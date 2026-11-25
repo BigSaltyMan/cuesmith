@@ -19,14 +19,29 @@ jobs:
           curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
 
-      - name: Show MoonBit version
-        run: moon version --all
+      - name: Show toolchain versions
+        run: |
+          moon version --all
+          node --version
+          cc --version
 
       - name: Check formatting
         run: moon fmt --check
 
-      - name: Check packages
-        run: moon check
+      - name: Check packages (wasm-gc)
+        run: moon check --deny-warn --target wasm-gc
 
-      - name: Run tests
-        run: moon test
+      - name: Run tests (wasm-gc)
+        run: moon test --target wasm-gc
+
+      - name: Check packages (js)
+        run: moon check --deny-warn --target js
+
+      - name: Run tests (js)
+        run: moon test --target js
+
+      - name: Check packages (native)
+        run: moon check --deny-warn --target native
+
+      - name: Run tests (native)
+        run: moon test --target native

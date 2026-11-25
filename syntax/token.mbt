@@ -14,7 +14,7 @@ pub(all) struct Span {
 } derive(Eq, Debug)
 
 ///|
-/// Token kinds supported by the initial CUE lexer slice.
+/// Token kinds supported by the CUE lexer.
 pub(all) enum TokenKind {
   // Identifiers & CUE-specific names
   Ident(String)
@@ -32,10 +32,19 @@ pub(all) enum TokenKind {
   For
   In
   If
-  // Literals
+  // Literals & interpolation
   IntLit(String)
   FloatLit(String)
   StringLit(String)
+  BytesLit(Bytes)
+  StringInterpStart(String)
+  StringInterpMid(String)
+  StringInterpEnd(String)
+  BytesInterpStart(Bytes)
+  BytesInterpMid(Bytes)
+  BytesInterpEnd(Bytes)
+  // Attributes
+  Attribute(String, String)
   // Delimiters & punctuation
   LBrace
   RBrace
@@ -50,6 +59,8 @@ pub(all) enum TokenKind {
   // Operators
   And
   Or
+  Land
+  Lor
   Star
   Question
   Bang
@@ -82,7 +93,11 @@ pub(all) struct Token {
 pub(all) enum LexErrorKind {
   UnexpectedChar(Char)
   UnterminatedString
+  UnterminatedBytes
+  UnterminatedAttribute
   InvalidEscape(Char)
+  InvalidEscapeSequence(String)
+  InvalidMultilineString(String)
   InvalidNumber(String)
 } derive(Eq, Debug)
 
