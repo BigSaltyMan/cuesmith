@@ -788,3 +788,89 @@ test "check_concrete: omitted #Unused does not starve tight max_eval_steps, prop
   assert_eq(@codec.check_concrete(single_disj), Ok(int_val(42)))
   assert_eq(@codec.export_json_value(single_disj), Ok("42"))
 }
+
+///|
+test "Constrained / matchN: check_concrete, export_json_value, and format_value" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let int_kind = @eval.Value::NumKind(@eval.NumBounds::of_kind(Int))
+  let str_kind = @eval.Value::StringKind(
+    @eval.StringBounds::any(),
+    @eval.RegexConstraints::empty(),
+  )
+  let c_top = @eval.make_constrained(
+    Top,
+    [MatchN(int_val(1), [int_kind, str_kind])],
+    budget,
+  )
+  assert_eq(@codec.format_value(c_top), "matchN(1, [int, string])")
+  match @codec.check_concrete(c_top) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, Incomplete)
+    }
+    Ok(_) => fail("expected Incomplete for Top Constrained validator")
+  }
+  let c_pass = @eval.unify(c_top, int_val(42), budget)
+  assert_eq(@codec.format_value(c_pass), "42 & matchN(1, [int, string])")
+  assert_eq(@codec.check_concrete(c_pass), Ok(int_val(42)))
+  assert_eq(@codec.export_json_value(c_pass), Ok("42"))
+  let c_fail = @eval.unify(c_top, @eval.Value::Bool(true), budget)
+  match @codec.check_concrete(c_fail) {
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    Ok(_) =>
+      fail("expected ValueConflict when bool fails matchN(1, [int, string])")
+  }
+  // Disjunction inner inside Constrained gets parenthesized in format_value
+  let raw_disj_constrained = @eval.Value::Constrained(
+    @eval.Value::Disjunction(
+      @eval.DisjunctionValue::new([
+        { value: int_val(1), is_default: false, },
+        { value: int_val(2), is_default: false, },
+      ]),
+    ),
+    [MatchN(int_val(1), [int_kind])],
+  )
+  assert_eq(
+    @codec.format_value(raw_disj_constrained),
+    "(1 | 2) & matchN(1, [int])",
+  )
+}
+
+///|
+test "commit 3 hardening: omitted field Exhausted -> ResourceLimit and full FNV-1a dedup_errors" {
+  // Deep (>128) omitted #Unused triggers scan Exhausted -> ResourceLimit
+  let mut deep : @eval.Value = int_val(1)
+  for _ in 0..<140 {
+    deep = @eval.Value::List({ elems: [deep], tail: None, })
+  }
+  let with_deep_omitted = mk_struct([
+    mk_field("ok", int_val(1)),
+    mk_field("#TooDeep", deep, kind=Def),
+  ])
+  match @codec.check_concrete(with_deep_omitted) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(_) => fail("expected ResourceLimit when omitted #TooDeep exhausts scan")
+  }
+  // Full FNV-1a dedup_errors distinguishes equal-length strings differing only in the middle
+  let prefix = String::make(80, 'p')
+  let suffix = String::make(80, 's')
+  let raw_errs : Array[@eval.CueError] = []
+  for i in 0..<300 {
+    let mid = "\{i / 100}\{(i / 10) % 10}\{i % 10}"
+    let msg = "\{prefix}\{mid}\{suffix}"
+    let e = @eval.CueError::new(ValueConflict, msg)
+    raw_errs.push(e)
+    raw_errs.push(e)
+  }
+  match @codec.check_concrete(@eval.Value::Bottom(raw_errs)) {
+    Err(errs) => {
+      assert_eq(errs.length(), 300)
+      assert_eq(errs[0].message, "\{prefix}000\{suffix}")
+      assert_eq(errs[299].message, "\{prefix}299\{suffix}")
+    }
+    Ok(_) => fail("expected 300 deduplicated errors")
+  }
+}

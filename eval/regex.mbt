@@ -1237,7 +1237,12 @@ fn Parser::parse_escape_atom(self : Parser) -> Result[Ast, String] {
     _ =>
       match self.parse_escape_char_or_shorthand(false) {
         Ok(Char(ch)) => Ok(AtomMatch(Literal(ch, self.flags.case_insensitive)))
-        Ok(Shorthand(kind)) => Ok(AtomMatch(Shorthand(kind)))
+        Ok(Shorthand(kind)) =>
+          if self.flags.case_insensitive {
+            Ok(AtomClass(compile_char_class(false, [Shorthand(kind)], true)))
+          } else {
+            Ok(AtomMatch(Shorthand(kind)))
+          }
         Ok(RangeSet(rs, is_neg)) =>
           Ok(
             AtomClass(

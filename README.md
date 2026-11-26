@@ -13,9 +13,9 @@ MoonCUE currently implements Phases 1 and 2 in pure MoonBit with zero external d
   - Complete recursive-descent CUE AST & parser (`syntax/ast.mbt`, `syntax/parser.mbt`) with JSON superset support, automatic comma insertion, definitions, hidden/optional/required/pattern/aliased fields, `let` bindings, embeddings, ellipsis, comprehensions (parsed), open lists, all 7 binary precedence levels, and bounded recursion depth.
   - Canonical `cue fmt`-style formatter (`syntax/format.mbt`) with idempotent output.
 - **Core Lattice Evaluator (`eval`)**:
-  - Full CUE value lattice (`eval/value.mbt`): `Top` (`_`), `Bottom` (`_|_`) with structured multi-error `CueError` diagnostics and exact field dot-paths, `null`, `bool`, `int`/`float`/`number` (`BigInt` + finite `Double`), `string`, `bytes`, open/closed structs, open/closed lists, and disjunctions (`|`) with defaults (`*`).
+  - Full CUE value lattice (`eval/value.mbt`): `Top` (`_`), `Bottom` (`_|_`) with structured multi-error `CueError` diagnostics and exact field dot-paths, `null`, `bool`, `int`/`float`/`number` (`BigInt` + finite `Double`), `string`, `bytes`, open/closed structs, open/closed lists, disjunctions (`|`) with defaults (`*`), and deferred validator constraints (`Constrained` / `matchN`).
   - Exact numeric, string, and bytes bounds simplification & contradiction detection (`eval/bounds.mbt`), plus a pure-MoonBit NFA regex engine (`eval/regex.mbt`) for `=~` and `!~` constraints.
-  - Commutative, associative, idempotent unification (`&`) and AND-of-ORs struct closedness propagation (`eval/unify.mbt`), disjunction distribution & default resolution (`eval/disjunction.mbt`), cycle detection, expression evaluation (arithmetic, comparisons, interpolation, selectors, indexing, slicing, core builtins `len`, `close`, `and`, `or`, `div`, `mod`, `quo`, `rem`), and bounded `EvalLimits` resource guardrails (`eval/limits.mbt`).
+  - Commutative, associative, idempotent unification (`&`) and AND-of-ORs struct closedness propagation (`eval/unify.mbt`), disjunction distribution & default resolution (`eval/disjunction.mbt`), struct & list comprehensions with chained `for`/`if`/`let` clauses and two-phase field discovery (`eval/comprehension.mbt`), cycle detection, expression evaluation (arithmetic, comparisons, interpolation, selectors, indexing, slicing, core builtins `len`, `close`, `and`, `or`, `div`, `mod`, `quo`, `rem`, `matchN`), extensible `EvalOptions` stdlib package resolver hooks (`eval_*_with_options`), and bounded `EvalLimits` resource guardrails (`eval/limits.mbt`).
 - **Validation & JSON Codec (`codec`)**:
   - Concreteness checking (`check_concrete`), deterministic RFC 8259 JSON export (`export_json_value`, `export_json`) with compact or indented output and base64-encoded `bytes`, strict RFC 8259 JSON input validation (`validate_strict_json`), `vet` / `vet_json` (including `-d` definition targeting via `def_name`), and canonical evaluated-value formatting (`format_value`).
 - **Root Facade API (`mooncue.mbt`)**:
@@ -79,8 +79,7 @@ match @mooncue.export_json([base_cue, prod_overlay_cue], indent=2) {
 
 The following roadmap items are planned for Phases 3–4 and are **not** yet implemented:
 
-- Comprehension evaluation (`for` / `if` / `let` struct & list comprehensions — parsed in `syntax`, evaluation pending)
-- Additional builtins (`matchN`) and standard library packages (`strings`, `list`, `math`, `struct`, `regexp`, `encoding/*`, `net`, `time`)
+- Standard library package implementations (`strings`, `list`, `math`, `struct`, `regexp`, `encoding/*`, `net`, `time` — evaluator `EvalOptions.pkg_resolver` slot is ready)
 - Additional codecs (`YAML` export/import and `JSON Schema` bidirectional conversion)
 - Official `cue` CLI differential oracle suite
 - Native CLI (`cmd/mooncue`) and zero-backend browser Lattice Playground (`cmd/playground`, `examples/web-playground`)

@@ -608,10 +608,10 @@ test "eval cycle detection, EvalLimits guardrails, and unsupported Phase 2 featu
   let r_out = eval_source("x: \"abcd\" * 4", limits=lim_out)
   assert_true(r_out.is_bottom())
   assert_eq(r_out.errors()[0].kind, ResourceLimit)
-  // Phase 2 explicit diagnostics for comprehensions & imported packages
+  // Duplicate comprehension field conflict & missing package resolver diagnostics
   let comp = eval_source("for k, v in [1, 2] { a: v }")
   assert_true(comp.is_bottom())
-  assert_eq(comp.errors()[0].kind, InvalidOp)
+  assert_eq(comp.errors()[0].kind, ValueConflict)
   let imp = eval_source("import \"strings\"\na: strings.ToUpper(\"hi\")")
   assert_true(imp.is_bottom())
   assert_eq(imp.errors()[0].kind, InvalidOp)
@@ -1335,4 +1335,231 @@ test "round 3 #8c: multi-embed disjunction correlation and multi-file branch spe
     lookup_regular_field(multi_field, "y"),
     Some(Int(BigInt::from_int(2))),
   )
+}
+
+///|
+test "commit 4: EvalOptions pkg_resolver, lexical shadowing, and duplicate import conflict" {
+  let resolver = fn(
+    pkg : String,
+    fn_name : String,
+    args : Array[Value],
+    _budget : EvalBudget,
+  ) -> Value? {
+    match (pkg, fn_name) {
+      ("strings", "ToUpper") =>
+        if args.length() == 1 {
+          match args[0] {
+            String(s) => Some(String(s.to_upper()))
+            _ => Some(bottom_err(InvalidArg, "expected string"))
+          }
+        } else {
+          Some(bottom_err(InvalidArg, "expected 1 arg"))
+        }
+      ("encoding/json", "Marshal") => Some(String("{\"ok\":true}"))
+      _ => None
+    }
+  }
+  let opts : EvalOptions = {
+    limits: EvalLimits::default(),
+    pkg_resolver: Some(resolver),
+  }
+  let ok = eval_source_with_options(
+    (
+      #|import (
+      #|  "strings"
+      #|  js "encoding/json"
+      #|)
+      #|up: strings.ToUpper("hello")
+      #|encoded: js.Marshal({a: 1})
+    ),
+    opts,
+  )
+  assert_false(ok.is_bottom())
+  assert_eq(lookup_regular_field(ok, "up"), Some(String("HELLO")))
+  assert_eq(lookup_regular_field(ok, "encoded"), Some(String("{\"ok\":true}")))
+
+  // Unknown function on known package returns descriptive InvalidOp mentioning pkg & fn
+  let unknown = eval_source_with_options(
+    (
+      #|import "strings"
+      #|x: strings.NoSuchFn("a")
+    ),
+    opts,
+  )
+  assert_true(unknown.is_bottom())
+  assert_eq(unknown.errors()[0].kind, InvalidOp)
+  assert_true(unknown.errors()[0].message.contains("strings"))
+  assert_true(unknown.errors()[0].message.contains("NoSuchFn"))
+
+  // Lexical shadowing: local `strings` binding must NOT be hijacked by import!
+  let shadowed = eval_source_with_options(
+    (
+      #|import "strings"
+      #|inner: {
+      #|  let strings = { ToUpper: 123 }
+      #|  bad: strings.ToUpper("hi")
+      #|}
+    ),
+    opts,
+  )
+  assert_true(shadowed.is_bottom())
+  assert_eq(shadowed.errors()[0].kind, InvalidOp)
+  assert_true(shadowed.errors()[0].message.contains("cannot call"))
+
+  // Duplicate same-alias different-path imports in the same file -> InvalidOp
+  let dup_conflict = eval_source_with_options(
+    (
+      #|import (
+      #|  s "strings"
+      #|  s "struct"
+      #|)
+      #|a: 1
+    ),
+    opts,
+  )
+  assert_true(dup_conflict.is_bottom())
+  assert_eq(dup_conflict.errors()[0].kind, InvalidOp)
+}
+
+///|
+test "commit 4: RawPattern closedness and open S coexisting with #D: S" {
+  // #D closes aliased pattern template without mutating open template S
+  let src =
+    #|S: {
+    #|  [K=string]: {
+    #|    name: "\(K)"
+    #|  }
+    #|}
+    #|#D: S
+    #|open_ok: S & { foo: { name: "foo", extra: 1 } }
+    #|closed_ok: #D & { foo: { name: "foo" } }
+  let ok = eval_source(src)
+  assert_false(ok.is_bottom())
+  let open_foo = lookup_regular_field(
+    lookup_regular_field(ok, "open_ok").unwrap(),
+    "foo",
+  ).unwrap()
+  assert_eq(lookup_regular_field(open_foo, "name"), Some(String("foo")))
+  assert_eq(
+    lookup_regular_field(open_foo, "extra"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  let closed_foo = lookup_regular_field(
+    lookup_regular_field(ok, "closed_ok").unwrap(),
+    "foo",
+  ).unwrap()
+  assert_eq(lookup_regular_field(closed_foo, "name"), Some(String("foo")))
+
+  // Closed #D must reject extra field inside aliased pattern instantiation!
+  let closed_bad = eval_source(
+    (
+      #|S: {
+      #|  [K=string]: {
+      #|    name: "\(K)"
+      #|  }
+      #|}
+      #|#D: S
+      #|bad: #D & { foo: { name: "foo", extra: 1 } }
+    ),
+  )
+  assert_true(closed_bad.is_bottom())
+  assert_eq(closed_bad.errors()[0].kind, FieldNotAllowed)
+  assert_eq(closed_bad.errors()[0].path, ["bad", "foo", "extra"])
+
+  // Direct #D with aliased pattern also rejects extra field
+  let direct_bad = eval_source(
+    (
+      #|#D: { [K=string]: { name: "\(K)" } }
+      #|bad: #D & { bar: { name: "bar", extra: 2 } }
+    ),
+  )
+  assert_true(direct_bad.is_bottom())
+  assert_eq(direct_bad.errors()[0].kind, FieldNotAllowed)
+  assert_eq(direct_bad.errors()[0].path, ["bad", "bar", "extra"])
+}
+
+///|
+test "commit 4: cross-dependent multi-disjunction embeds (single-file, multi-file, indirect)" {
+  // Single-file direct
+  let single_bad = eval_source(
+    (
+      #|s: {
+      #|  ({y: x, tag: 0} | {y: x, tag: 1})
+      #|  ({x: 1} | {x: 2})
+      #|} & { x: 1, y: 2 }
+    ),
+  )
+  assert_true(single_bad.is_bottom())
+  assert_eq(single_bad.errors()[0].kind, ValueConflict)
+
+  let single_ok = eval_source(
+    (
+      #|s: {
+      #|  ({y: x, tag: 0} | {y: x, tag: 1})
+      #|  ({x: 1} | {x: 2})
+      #|} & { x: 1, y: 1, tag: 1 }
+    ),
+  )
+  assert_false(single_ok.is_bottom())
+  let sv = lookup_regular_field(single_ok, "s").unwrap()
+  assert_eq(lookup_regular_field(sv, "x"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(sv, "y"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(sv, "tag"), Some(Int(BigInt::from_int(1))))
+
+  // Multi-file split across two files
+  let multi_bad = eval_sources([
+    "({y: x, tag: 0} | {y: x, tag: 1})", "({x: 1} | {x: 2})\nx: 1\ny: 2",
+  ])
+  assert_true(multi_bad.is_bottom())
+  assert_eq(multi_bad.errors()[0].kind, ValueConflict)
+
+  let multi_ok = eval_sources([
+    "({y: x, tag: 0} | {y: x, tag: 1})", "({x: 1} | {x: 2})\nx: 2\ny: 2\ntag: 0",
+  ])
+  assert_false(multi_ok.is_bottom())
+  assert_eq(lookup_regular_field(multi_ok, "y"), Some(Int(BigInt::from_int(2))))
+
+  // Indirect via let bindings & defs
+  let ind_let_bad = eval_source(
+    (
+      #|s: {
+      #|  let d1 = ({y: x, tag: 0} | {y: x, tag: 1})
+      #|  let d2 = ({x: 1} | {x: 2})
+      #|  d1
+      #|  d2
+      #|} & { x: 1, y: 2 }
+    ),
+  )
+  assert_true(ind_let_bad.is_bottom())
+  assert_eq(ind_let_bad.errors()[0].kind, ValueConflict)
+
+  let ind_def_bad = eval_source(
+    (
+      #|s: {
+      #|  #D1: ({y: x, tag: 0} | {y: x, tag: 1})
+      #|  #D2: ({x: 1} | {x: 2})
+      #|  #D1
+      #|  #D2
+      #|} & { x: 1, y: 2 }
+    ),
+  )
+  assert_true(ind_def_bad.is_bottom())
+  assert_eq(ind_def_bad.errors()[0].kind, ValueConflict)
+
+  // Branch product budget check before enumerating
+  let tight_br : EvalLimits = {
+    ..EvalLimits::default(),
+    max_disjunction_branches: 3,
+  }
+  let br_boom = eval_source(
+    (
+      #|s: {
+      #|  ({a: 1} | {a: 2})
+      #|  ({b: 1} | {b: 2})
+      #|}
+    ),
+    limits=tight_br,
+  )
+  assert_true(br_boom.is_bottom())
+  assert_eq(br_boom.errors()[0].kind, ResourceLimit)
 }

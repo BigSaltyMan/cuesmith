@@ -717,3 +717,69 @@ test "negated sub-classes fold before complement under (?i)" {
   assert_not_matches("(?i)^[\\S]$", " ")
   assert_matches("(?i)^[\\S]$", "a")
 }
+
+///|
+test "standalone and bracketed shorthands agree under (?i) while \\b/\\B stay ASCII" {
+  let kelvin = "\u{212A}" // U+212A KELVIN SIGN -> folds to 'k'
+  let long_s = "\u{017F}" // U+017F LATIN SMALL LETTER LONG S -> folds to 's'
+
+  // (?i) standalone \W agrees with (?i)[\W]: false on Kelvin and Long S, true on non-word
+  assert_not_matches("(?i)^\\W$", kelvin)
+  assert_not_matches("(?i)^[\\W]$", kelvin)
+  assert_not_matches("(?i)^\\W$", long_s)
+  assert_not_matches("(?i)^[\\W]$", long_s)
+  assert_not_matches("(?i)^\\W$", "A")
+  assert_not_matches("(?i)^\\W$", "a")
+  assert_matches("(?i)^\\W$", "!")
+  assert_matches("(?i)^[\\W]$", "!")
+
+  // (?i) standalone \w agrees with (?i)[\w]: true on Kelvin and Long S, false on non-word
+  assert_matches("(?i)^\\w$", kelvin)
+  assert_matches("(?i)^[\\w]$", kelvin)
+  assert_matches("(?i)^\\w$", long_s)
+  assert_matches("(?i)^[\\w]$", long_s)
+  assert_matches("(?i)^\\w$", "A")
+  assert_matches("(?i)^\\w$", "a")
+  assert_not_matches("(?i)^\\w$", "!")
+  assert_not_matches("(?i)^[\\w]$", "!")
+
+  // Case-sensitive \w / \W remain strictly ASCII
+  assert_matches("^\\W$", kelvin)
+  assert_matches("^[\\W]$", kelvin)
+  assert_not_matches("^\\w$", kelvin)
+  assert_not_matches("^[\\w]$", kelvin)
+  assert_matches("^\\W$", long_s)
+  assert_not_matches("^\\w$", long_s)
+
+  // Scoped flag toggling for standalone shorthands
+  assert_matches("^(?i:\\w)(?-i:\\W)$", kelvin + kelvin)
+  assert_not_matches("(?i)^(?-i:\\w)$", kelvin)
+  assert_matches("(?i)^(?-i:\\W)$", kelvin)
+
+  // \d, \D, \s, \S remain consistent between standalone and bracketed forms under (?i)
+  assert_matches("(?i)^\\d$", "5")
+  assert_matches("(?i)^[\\d]$", "5")
+  assert_not_matches("(?i)^\\d$", kelvin)
+  assert_not_matches("(?i)^[\\d]$", kelvin)
+  assert_not_matches("(?i)^\\D$", "5")
+  assert_not_matches("(?i)^[\\D]$", "5")
+  assert_matches("(?i)^\\D$", kelvin)
+  assert_matches("(?i)^[\\D]$", kelvin)
+  assert_matches("(?i)^\\s$", " ")
+  assert_matches("(?i)^[\\s]$", " ")
+  assert_not_matches("(?i)^\\s$", kelvin)
+  assert_not_matches("(?i)^[\\s]$", kelvin)
+  assert_not_matches("(?i)^\\S$", " ")
+  assert_not_matches("(?i)^[\\S]$", " ")
+  assert_matches("(?i)^\\S$", kelvin)
+  assert_matches("(?i)^[\\S]$", kelvin)
+
+  // \b / \B retain RE2 ASCII word-boundary semantics even under (?i)
+  assert_matches("(?i)\\bcat\\b", "CAT")
+  assert_not_matches("(?i)\\b" + kelvin + "\\b", kelvin)
+  assert_matches("(?i)\\B" + kelvin + "\\B", kelvin)
+  assert_matches("(?i)^a\\b" + kelvin + "$", "a" + kelvin)
+  assert_not_matches("(?i)^a\\B" + kelvin + "$", "a" + kelvin)
+  assert_not_matches("(?i)\\b" + long_s + "\\b", long_s)
+  assert_matches("(?i)^a\\b" + long_s + "$", "a" + long_s)
+}

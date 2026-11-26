@@ -219,46 +219,102 @@ pub fn unify_disjunction(a : Value, b : Value, budget : EvalBudget) -> Value {
 }
 
 ///|
-/// Resolves marked default branches in disjunctions recursively across structs and lists.
+const RESOURCE_SCAN_MAX_VISITS : Int = 10_000
+
+///|
+const RESOURCE_SCAN_MIN_DEPTH : Int = 128
+
+///|
+fn resource_scan_depth(budget : EvalBudget) -> Int {
+  let d = budget.limits().max_depth
+  if d > RESOURCE_SCAN_MIN_DEPTH {
+    d
+  } else {
+    RESOURCE_SCAN_MIN_DEPTH
+  }
+}
+
+///|
+fn check_resource_scan(
+  scan : ResourceScanResult,
+  exhausted_msg : String,
+) -> CueError? {
+  match scan {
+    Clean => None
+    Found(err) => Some(err)
+    Exhausted => Some(CueError::new(ResourceLimit, exhausted_msg))
+  }
+}
+
+///|
+/// Resolves marked default branches in disjunctions recursively across structs,
+/// lists, and constrained values.
 ///
-/// - Unique non-bottom marked default -> selects that branch (recursively resolved).
-/// - Multiple distinct marked defaults -> `Bottom(AmbiguousDefault)`.
-/// - No marked defaults -> keeps the disjunction with recursively resolved branches.
+/// - Scans all branches for embedded `ResourceLimit` before discarding non-defaults.
+/// - Prunes branches failing concrete `matchN` validation BEFORE selecting defaults.
+/// - Unique surviving marked default -> selects that branch (recursively resolved).
+/// - Multiple distinct surviving marked defaults -> `Bottom(AmbiguousDefault)`.
+/// - No surviving marked defaults -> keeps the disjunction with resolved branches.
 pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
   match budget.enter_depth() {
     Err(e) => return bottom_err(ResourceLimit, e.message())
     Ok(_) => ()
   }
+  let scan_depth = resource_scan_depth(budget)
   let res = match val {
     Disjunction(d) => {
       for item in d.items {
-        match item.value {
-          Bottom(errs) =>
-            match first_resource_limit_error(errs) {
-              Some(limit_err) => {
-                budget.leave_depth()
-                return Bottom([limit_err])
-              }
-              None => ()
-            }
-          _ => ()
+        match
+          check_resource_scan(
+            scan_resource_limit(
+              item.value,
+              RESOURCE_SCAN_MAX_VISITS,
+              scan_depth,
+            ),
+            "resource limit scan exhausted while inspecting disjunction branch",
+          ) {
+          Some(limit_err) => {
+            budget.leave_depth()
+            return Bottom([limit_err])
+          }
+          None => ()
         }
       }
       if d.items.length() == 1 {
         resolve_default(d.items[0].value, budget)
       } else {
-        let raw_defaults : Array[Value] = []
+        let surviving_defaults : Array[Value] = []
+        let pruned_default_bottoms : Array[Value] = []
+        let mut saw_default = false
         for item in d.items {
-          if item.is_default && !item.value.is_bottom() {
-            raw_defaults.push(item.value)
+          if item.is_default {
+            saw_default = true
+            if item.value.is_bottom() {
+              pruned_default_bottoms.push(item.value)
+              continue
+            }
+            let rv = resolve_default(item.value, budget)
+            let rv_errs = collect_errors(rv)
+            if !rv_errs.is_empty() {
+              match first_resource_limit_error(rv_errs) {
+                Some(limit_err) => {
+                  budget.leave_depth()
+                  return Bottom([limit_err])
+                }
+                None => ()
+              }
+              pruned_default_bottoms.push(Bottom(rv_errs))
+            } else {
+              surviving_defaults.push(rv)
+            }
           }
         }
-        if raw_defaults.length() == 1 {
-          resolve_default(raw_defaults[0], budget)
-        } else if raw_defaults.length() > 1 {
+        if surviving_defaults.length() == 1 {
+          surviving_defaults[0]
+        } else if surviving_defaults.length() > 1 {
           let defaults : Array[Value] = []
           let seen_default_keys : Map[String, Unit] = Map([])
-          for v in raw_defaults {
+          for v in surviving_defaults {
             let key = match value_sort_key_checked(v, budget) {
               Ok(k) => k
               Err(limit_err) => {
@@ -272,7 +328,7 @@ pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
             }
           }
           if defaults.length() == 1 {
-            resolve_default(defaults[0], budget)
+            defaults[0]
           } else {
             bottom_err(
               AmbiguousDefault,
@@ -281,24 +337,31 @@ pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
           }
         } else {
           let resolved : Array[Disjunct] = []
+          for bv in pruned_default_bottoms {
+            resolved.push({ value: bv, is_default: false, })
+          }
           for item in d.items {
-            let rv = resolve_default(item.value, budget)
-            match rv {
-              Bottom(errs) =>
-                match first_resource_limit_error(errs) {
-                  Some(limit_err) => {
-                    budget.leave_depth()
-                    return Bottom([limit_err])
-                  }
-                  None => ()
-                }
-              _ => ()
+            if item.is_default {
+              continue
             }
-            resolved.push({ value: rv, is_default: false, })
+            let rv = resolve_default(item.value, budget)
+            let rv_errs = collect_errors(rv)
+            if !rv_errs.is_empty() {
+              match first_resource_limit_error(rv_errs) {
+                Some(limit_err) => {
+                  budget.leave_depth()
+                  return Bottom([limit_err])
+                }
+                None => ()
+              }
+              resolved.push({ value: Bottom(rv_errs), is_default: false, })
+            } else {
+              resolved.push({ value: rv, is_default: false, })
+            }
           }
           let out = make_disjunction_with_flag(
             resolved,
-            d.default_eliminated,
+            d.default_eliminated || saw_default,
             budget,
           )
           match out {
@@ -306,6 +369,37 @@ pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
             _ => out
           }
         }
+      }
+    }
+    Constrained(inner, cs) => {
+      match
+        check_resource_scan(
+          scan_constraints_resource_limit(
+            cs,
+            RESOURCE_SCAN_MAX_VISITS,
+            scan_depth,
+          ),
+          "resource limit scan exhausted while inspecting validator constraints",
+        ) {
+        Some(limit_err) => {
+          budget.leave_depth()
+          return Bottom([limit_err])
+        }
+        None => ()
+      }
+      let inner_res = resolve_default(inner, budget)
+      match inner_res {
+        Bottom(errs) => Bottom(normalize_bottom_errors(errs))
+        _ =>
+          match is_resolved_deeply_concrete(inner_res, budget) {
+            Err(limit_err) => Bottom([limit_err])
+            Ok(true) =>
+              match validate_matchn_value(inner_res, cs, budget) {
+                Ok(_) => make_constrained(inner_res, cs, budget)
+                Err(errs) => Bottom(errs)
+              }
+            Ok(false) => make_constrained(inner_res, cs, budget)
+          }
       }
     }
     Struct(s) => {

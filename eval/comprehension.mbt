@@ -1,0 +1,1246 @@
+///|
+priv enum ScopedDecl {
+  StaticField(
+    Scope,
+    @syntax.IdentKind,
+    String,
+    @syntax.FieldConstraint,
+    @syntax.Expr,
+    @syntax.Span
+  )
+  DynamicField(Scope, @syntax.FieldLabel, @syntax.Expr)
+  PatternField(Scope, String?, @syntax.Expr, @syntax.Expr)
+  ScopedEmbed(Scope, @syntax.Expr, Int, @syntax.Span)
+  ScopedEllipsis
+}
+
+///|
+fn add_field_entry_checked(
+  field_scope : Scope,
+  decl_scope : Scope,
+  kind : @syntax.IdentKind,
+  name : String,
+  constraint : @syntax.FieldConstraint,
+  expr : @syntax.Expr,
+) -> Bool {
+  let entry : FieldEntry = { scope: decl_scope, expr, }
+  match find_field_group(field_scope, kind, name) {
+    Some(fg) => {
+      fg.constraint = merge_field_constraint(fg.constraint, constraint)
+      fg.entries.push(entry)
+      match fg.state {
+        Evaluated(_) => {
+          fg.state = Unstarted
+          true
+        }
+        _ => false
+      }
+    }
+    None => {
+      field_scope.fields.push({
+        name,
+        kind,
+        constraint,
+        entries: [entry],
+        state: Unstarted,
+      })
+      false
+    }
+  }
+}
+
+///|
+fn reset_evaluated_scope_states(scope : Scope) -> Unit {
+  for fg in scope.fields {
+    match fg.state {
+      Evaluated(_) => fg.state = Unstarted
+      _ => ()
+    }
+  }
+  for lb in scope.lets {
+    match lb.state {
+      Evaluated(_) => lb.state = Unstarted
+      _ => ()
+    }
+  }
+  for ab in scope.aliases {
+    match ab.target {
+      ValueAlias(_) => ()
+      _ =>
+        match ab.state {
+          Evaluated(_) => ab.state = Unstarted
+          _ => ()
+        }
+    }
+  }
+  for emb in scope.embeds {
+    match emb.state {
+      Evaluated(_) => emb.state = Unstarted
+      _ => ()
+    }
+  }
+}
+
+///|
+fn register_decls_scoped(
+  field_scope : Scope,
+  decl_scope : Scope,
+  decls : Array[@syntax.Decl],
+  out : Array[ScopedDecl],
+  register_into_scope : Bool,
+  embed_cursor : Ref[Int],
+) -> Unit {
+  for decl in decls {
+    match decl {
+      Field(labels, value, attrs, span) => {
+        if labels.is_empty() {
+          continue
+        }
+        let (first, rhs) = desugar_chained_field(labels, value, attrs, span)
+        match first.label {
+          Ident(name, kind, _) => {
+            if register_into_scope {
+              let _ = add_field_entry_checked(
+                field_scope,
+                decl_scope,
+                kind,
+                name,
+                first.constraint,
+                rhs,
+              )
+              match first.alias_name {
+                Some(alias_name) =>
+                  decl_scope.aliases.push({
+                    name: alias_name,
+                    target: FieldAlias(field_scope, kind, name),
+                    state: Unstarted,
+                  })
+                None => ()
+              }
+            }
+            out.push(
+              StaticField(decl_scope, kind, name, first.constraint, rhs, span),
+            )
+          }
+          StringLit(name, _) => {
+            if register_into_scope {
+              let _ = add_field_entry_checked(
+                field_scope,
+                decl_scope,
+                Regular,
+                name,
+                first.constraint,
+                rhs,
+              )
+              match first.alias_name {
+                Some(alias_name) =>
+                  decl_scope.aliases.push({
+                    name: alias_name,
+                    target: FieldAlias(field_scope, Regular, name),
+                    state: Unstarted,
+                  })
+                None => ()
+              }
+            }
+            out.push(
+              StaticField(
+                decl_scope,
+                Regular,
+                name,
+                first.constraint,
+                rhs,
+                span,
+              ),
+            )
+          }
+          DynamicExpr(_, _) | DynamicInterp(_, _) => {
+            if register_into_scope {
+              match first.alias_name {
+                Some(alias_name) =>
+                  decl_scope.aliases.push({
+                    name: alias_name,
+                    target: ExprAlias(decl_scope, rhs),
+                    state: Unstarted,
+                  })
+                None => ()
+              }
+            }
+            out.push(DynamicField(decl_scope, first, rhs))
+          }
+          Pattern(alias_opt, key_expr, _) =>
+            out.push(PatternField(decl_scope, alias_opt, key_expr, rhs))
+        }
+      }
+      Let(name, expr, _) =>
+        if register_into_scope {
+          decl_scope.lets.push({ name, expr, decl_scope, state: Unstarted, })
+        }
+      Embed(expr, _, span) => {
+        let idx = if register_into_scope {
+          let i = field_scope.embeds.length()
+          field_scope.embeds.push({
+            scope: decl_scope,
+            expr,
+            close_result: false,
+            state: Unstarted,
+          })
+          i
+        } else {
+          let i = embed_cursor.val
+          embed_cursor.val = i + 1
+          i
+        }
+        out.push(ScopedEmbed(decl_scope, expr, idx, span))
+      }
+      Ellipsis(_) => out.push(ScopedEllipsis)
+      Attribute(_) | Comprehension(_, _, _) => ()
+    }
+  }
+}
+
+///|
+priv struct PendingCompWork {
+  comp_idx : Int
+  decl_scope : Scope
+  cur_scope : Scope
+  clauses : Array[@syntax.Clause]
+  clause_idx : Int
+  body_decls : Array[@syntax.Decl]
+  span : @syntax.Span
+  out : Array[ScopedDecl]
+  last_errs : Array[CueError]
+}
+
+///|
+fn Evaluator::expand_comp_body_decls(
+  self : Evaluator,
+  field_scope : Scope,
+  decl_scope : Scope,
+  comp_idx : Int,
+  iter_scope : Scope,
+  body_decls : Array[@syntax.Decl],
+  comp_span : @syntax.Span,
+  out : Array[ScopedDecl],
+  errs : Array[CueError],
+  dirty : Ref[Bool],
+  progressed : Ref[Bool],
+  deferred : Array[PendingCompWork],
+  tracked_scopes : Array[Scope],
+  on_reset : () -> Unit,
+) -> Result[Unit, Value] {
+  let body_scope = self.new_scope(Some(iter_scope))
+  tracked_scopes.push(body_scope)
+  let out_before = out.length()
+  let embeds_before = field_scope.embeds.length()
+  let body_dirty : Ref[Bool] = { val: false, }
+  let mut deferred_any = false
+  let nested_comps : Array[
+    (Array[@syntax.Clause], Array[@syntax.Decl], @syntax.Span),
+  ] = []
+  for decl in body_decls {
+    match decl {
+      Let(name, expr, _) =>
+        body_scope.lets.push({
+          name,
+          expr,
+          decl_scope: body_scope,
+          state: Unstarted,
+        })
+      _ => ()
+    }
+  }
+  for decl in body_decls {
+    match decl {
+      Field(labels, value, attrs, span) => {
+        if labels.is_empty() {
+          continue
+        }
+        match self.budget.check_output_bytes(out.length() + 1) {
+          Err(e) => return Err(bottom_err(ResourceLimit, e.message(), span~))
+          Ok(_) => ()
+        }
+        let (first, rhs) = desugar_chained_field(labels, value, attrs, span)
+        match first.label {
+          Ident(name, kind, _) => {
+            if add_field_entry_checked(
+                field_scope,
+                body_scope,
+                kind,
+                name,
+                first.constraint,
+                rhs,
+              ) {
+              body_dirty.val = true
+            }
+            match first.alias_name {
+              Some(alias_name) =>
+                body_scope.aliases.push({
+                  name: alias_name,
+                  target: FieldAlias(field_scope, kind, name),
+                  state: Unstarted,
+                })
+              None => ()
+            }
+            out.push(
+              StaticField(body_scope, kind, name, first.constraint, rhs, span),
+            )
+          }
+          StringLit(name, _) => {
+            if add_field_entry_checked(
+                field_scope,
+                body_scope,
+                Regular,
+                name,
+                first.constraint,
+                rhs,
+              ) {
+              body_dirty.val = true
+            }
+            match first.alias_name {
+              Some(alias_name) =>
+                body_scope.aliases.push({
+                  name: alias_name,
+                  target: FieldAlias(field_scope, Regular, name),
+                  state: Unstarted,
+                })
+              None => ()
+            }
+            out.push(
+              StaticField(
+                body_scope,
+                Regular,
+                name,
+                first.constraint,
+                rhs,
+                span,
+              ),
+            )
+          }
+          DynamicExpr(label_expr, lspan) => {
+            let key_val = resolve_for_op(
+              self.eval_expr_in_scope(body_scope, label_expr),
+              self.budget,
+            )
+            match key_val {
+              Bottom(kerrs) => {
+                if has_resource_limit_error(kerrs) {
+                  return Err(Bottom(kerrs))
+                }
+                if all_retryable_comp_errors(kerrs) {
+                  deferred.push({
+                    comp_idx,
+                    decl_scope,
+                    cur_scope: body_scope,
+                    clauses: [],
+                    clause_idx: 0,
+                    body_decls: [decl],
+                    span: comp_span,
+                    out,
+                    last_errs: kerrs,
+                  })
+                  deferred_any = true
+                } else {
+                  for e in kerrs {
+                    errs.push(e)
+                  }
+                }
+              }
+              String(dyn_name) => {
+                if add_field_entry_checked(
+                    field_scope,
+                    body_scope,
+                    Regular,
+                    dyn_name,
+                    first.constraint,
+                    rhs,
+                  ) {
+                  body_dirty.val = true
+                }
+                match first.alias_name {
+                  Some(alias_name) =>
+                    body_scope.aliases.push({
+                      name: alias_name,
+                      target: FieldAlias(field_scope, Regular, dyn_name),
+                      state: Unstarted,
+                    })
+                  None => ()
+                }
+                out.push(
+                  StaticField(
+                    body_scope,
+                    Regular,
+                    dyn_name,
+                    first.constraint,
+                    rhs,
+                    span,
+                  ),
+                )
+              }
+              _ => {
+                let kind = if is_concrete_value(key_val) {
+                  TypeConflict
+                } else {
+                  Incomplete
+                }
+                let err = CueError::new(
+                  kind,
+                  "dynamic field label must evaluate to a concrete string",
+                  span=lspan,
+                )
+                if kind == Incomplete {
+                  deferred.push({
+                    comp_idx,
+                    decl_scope,
+                    cur_scope: body_scope,
+                    clauses: [],
+                    clause_idx: 0,
+                    body_decls: [decl],
+                    span: comp_span,
+                    out,
+                    last_errs: [err],
+                  })
+                  deferred_any = true
+                } else {
+                  errs.push(err)
+                }
+              }
+            }
+          }
+          DynamicInterp(parts, lspan) => {
+            let key_val = self.eval_string_interp(body_scope, parts, lspan)
+            match key_val {
+              Bottom(kerrs) => {
+                if has_resource_limit_error(kerrs) {
+                  return Err(Bottom(kerrs))
+                }
+                if all_retryable_comp_errors(kerrs) {
+                  deferred.push({
+                    comp_idx,
+                    decl_scope,
+                    cur_scope: body_scope,
+                    clauses: [],
+                    clause_idx: 0,
+                    body_decls: [decl],
+                    span: comp_span,
+                    out,
+                    last_errs: kerrs,
+                  })
+                  deferred_any = true
+                } else {
+                  for e in kerrs {
+                    errs.push(e)
+                  }
+                }
+              }
+              String(dyn_name) => {
+                if add_field_entry_checked(
+                    field_scope,
+                    body_scope,
+                    Regular,
+                    dyn_name,
+                    first.constraint,
+                    rhs,
+                  ) {
+                  body_dirty.val = true
+                }
+                match first.alias_name {
+                  Some(alias_name) =>
+                    body_scope.aliases.push({
+                      name: alias_name,
+                      target: FieldAlias(field_scope, Regular, dyn_name),
+                      state: Unstarted,
+                    })
+                  None => ()
+                }
+                out.push(
+                  StaticField(
+                    body_scope,
+                    Regular,
+                    dyn_name,
+                    first.constraint,
+                    rhs,
+                    span,
+                  ),
+                )
+              }
+              _ => {
+                let kind = if is_concrete_value(key_val) {
+                  TypeConflict
+                } else {
+                  Incomplete
+                }
+                let err = CueError::new(
+                  kind,
+                  "dynamic interpolated label must evaluate to a string",
+                  span=lspan,
+                )
+                if kind == Incomplete {
+                  deferred.push({
+                    comp_idx,
+                    decl_scope,
+                    cur_scope: body_scope,
+                    clauses: [],
+                    clause_idx: 0,
+                    body_decls: [decl],
+                    span: comp_span,
+                    out,
+                    last_errs: [err],
+                  })
+                  deferred_any = true
+                } else {
+                  errs.push(err)
+                }
+              }
+            }
+          }
+          Pattern(alias_opt, key_expr, _) =>
+            out.push(PatternField(body_scope, alias_opt, key_expr, rhs))
+        }
+      }
+      Embed(expr, _, span) => {
+        let idx = field_scope.embeds.length()
+        field_scope.embeds.push({
+          scope: body_scope,
+          expr,
+          close_result: false,
+          state: Unstarted,
+        })
+        out.push(ScopedEmbed(body_scope, expr, idx, span))
+      }
+      Ellipsis(_) => out.push(ScopedEllipsis)
+      Comprehension(clauses, inner_body, cspan) =>
+        nested_comps.push((clauses, inner_body, cspan))
+      Let(_, _, _) | Attribute(_) => ()
+    }
+  }
+  let emitted_or_dirty = out.length() > out_before ||
+    field_scope.embeds.length() > embeds_before ||
+    body_dirty.val
+  if emitted_or_dirty {
+    dirty.val = true
+    on_reset()
+  }
+  if !deferred_any || emitted_or_dirty {
+    progressed.val = true
+  }
+  for idx, comp in nested_comps {
+    let (clauses, inner_body, cspan) = comp
+    match
+      self.enter_active(
+        body_scope.id,
+        "C:" + idx.to_string(),
+        "<comprehension>",
+        Some(cspan),
+      ) {
+      Err(v) =>
+        match v {
+          Bottom(cerrs) =>
+            for e in cerrs {
+              errs.push(e)
+            }
+          _ => ()
+        }
+      Ok(_) => {
+        let r = self.eval_struct_comp_clauses(
+          field_scope, body_scope, idx, body_scope, clauses, 0, inner_body, cspan,
+          out, errs, dirty, progressed, deferred, tracked_scopes, on_reset,
+        )
+        self.leave_active()
+        match r {
+          Err(limit_v) => return Err(limit_v)
+          Ok(_) => ()
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+fn Evaluator::eval_struct_comp_clauses(
+  self : Evaluator,
+  field_scope : Scope,
+  decl_scope : Scope,
+  comp_idx : Int,
+  cur_scope : Scope,
+  clauses : Array[@syntax.Clause],
+  clause_idx : Int,
+  body_decls : Array[@syntax.Decl],
+  span : @syntax.Span,
+  out : Array[ScopedDecl],
+  errs : Array[CueError],
+  dirty : Ref[Bool],
+  progressed : Ref[Bool],
+  deferred : Array[PendingCompWork],
+  tracked_scopes : Array[Scope],
+  on_reset : () -> Unit,
+) -> Result[Unit, Value] {
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let res : Result[Unit, Value] = if clause_idx >= clauses.length() {
+    self.expand_comp_body_decls(
+      field_scope, decl_scope, comp_idx, cur_scope, body_decls, span, out, errs,
+      dirty, progressed, deferred, tracked_scopes, on_reset,
+    )
+  } else {
+    match clauses[clause_idx] {
+      For(key_opt, val_name, source_expr, cspan) => {
+        let src_val = resolve_for_op(
+          self.eval_expr_in_scope(cur_scope, source_expr),
+          self.budget,
+        )
+        match src_val {
+          Bottom(serrs) =>
+            if has_resource_limit_error(serrs) {
+              Err(Bottom(serrs))
+            } else if all_retryable_comp_errors(serrs) {
+              deferred.push({
+                comp_idx,
+                decl_scope,
+                cur_scope,
+                clauses,
+                clause_idx,
+                body_decls,
+                span,
+                out,
+                last_errs: serrs,
+              })
+              Ok(())
+            } else {
+              for e in serrs {
+                errs.push(e)
+              }
+              Ok(())
+            }
+          Struct(s) => {
+            let mut res_loop : Result[Unit, Value] = Ok(())
+            for f in s.fields {
+              if f.kind != Regular || f.constraint != Normal {
+                continue
+              }
+              match self.budget.consume_step() {
+                Err(e) => {
+                  res_loop = Err(
+                    bottom_err(ResourceLimit, e.message(), span=cspan),
+                  )
+                  break
+                }
+                Ok(_) => ()
+              }
+              let child = self.new_scope(Some(cur_scope))
+              tracked_scopes.push(child)
+              match key_opt {
+                Some(kname) if kname != "_" =>
+                  child.aliases.push({
+                    name: kname,
+                    target: ValueAlias(String(f.name)),
+                    state: Evaluated(String(f.name)),
+                  })
+                _ => ()
+              }
+              if val_name != "_" {
+                child.aliases.push({
+                  name: val_name,
+                  target: ValueAlias(f.value),
+                  state: Evaluated(f.value),
+                })
+              }
+              match
+                self.eval_struct_comp_clauses(
+                  field_scope,
+                  decl_scope,
+                  comp_idx,
+                  child,
+                  clauses,
+                  clause_idx + 1,
+                  body_decls,
+                  span,
+                  out,
+                  errs,
+                  dirty,
+                  progressed,
+                  deferred,
+                  tracked_scopes,
+                  on_reset,
+                ) {
+                Err(limit_v) => {
+                  res_loop = Err(limit_v)
+                  break
+                }
+                Ok(_) => ()
+              }
+            }
+            res_loop
+          }
+          List(l) => {
+            let mut res_loop : Result[Unit, Value] = Ok(())
+            for i, elem in l.elems {
+              match self.budget.consume_step() {
+                Err(e) => {
+                  res_loop = Err(
+                    bottom_err(ResourceLimit, e.message(), span=cspan),
+                  )
+                  break
+                }
+                Ok(_) => ()
+              }
+              let child = self.new_scope(Some(cur_scope))
+              tracked_scopes.push(child)
+              match key_opt {
+                Some(kname) if kname != "_" => {
+                  let kv = Value::Int(BigInt::from_int(i))
+                  child.aliases.push({
+                    name: kname,
+                    target: ValueAlias(kv),
+                    state: Evaluated(kv),
+                  })
+                }
+                _ => ()
+              }
+              if val_name != "_" {
+                child.aliases.push({
+                  name: val_name,
+                  target: ValueAlias(elem),
+                  state: Evaluated(elem),
+                })
+              }
+              match
+                self.eval_struct_comp_clauses(
+                  field_scope,
+                  decl_scope,
+                  comp_idx,
+                  child,
+                  clauses,
+                  clause_idx + 1,
+                  body_decls,
+                  span,
+                  out,
+                  errs,
+                  dirty,
+                  progressed,
+                  deferred,
+                  tracked_scopes,
+                  on_reset,
+                ) {
+                Err(limit_v) => {
+                  res_loop = Err(limit_v)
+                  break
+                }
+                Ok(_) => ()
+              }
+            }
+            res_loop
+          }
+          _ => {
+            let kind = if is_concrete_value(src_val) {
+              TypeConflict
+            } else {
+              Incomplete
+            }
+            let err = CueError::new(
+              kind,
+              "cannot iterate over \{value_kind_name(src_val)} in `for` clause",
+              span=cspan,
+            )
+            if kind == Incomplete {
+              deferred.push({
+                comp_idx,
+                decl_scope,
+                cur_scope,
+                clauses,
+                clause_idx,
+                body_decls,
+                span,
+                out,
+                last_errs: [err],
+              })
+            } else {
+              errs.push(err)
+            }
+            Ok(())
+          }
+        }
+      }
+      If(cond_expr, cspan) => {
+        let cond_val = resolve_for_op(
+          self.eval_expr_in_scope(cur_scope, cond_expr),
+          self.budget,
+        )
+        match cond_val {
+          Bottom(cerrs) =>
+            if has_resource_limit_error(cerrs) {
+              Err(Bottom(cerrs))
+            } else if all_retryable_comp_errors(cerrs) {
+              deferred.push({
+                comp_idx,
+                decl_scope,
+                cur_scope,
+                clauses,
+                clause_idx,
+                body_decls,
+                span,
+                out,
+                last_errs: cerrs,
+              })
+              Ok(())
+            } else {
+              for e in cerrs {
+                errs.push(e)
+              }
+              Ok(())
+            }
+          Bool(true) =>
+            self.eval_struct_comp_clauses(
+              field_scope,
+              decl_scope,
+              comp_idx,
+              cur_scope,
+              clauses,
+              clause_idx + 1,
+              body_decls,
+              span,
+              out,
+              errs,
+              dirty,
+              progressed,
+              deferred,
+              tracked_scopes,
+              on_reset,
+            )
+          Bool(false) => {
+            progressed.val = true
+            Ok(())
+          }
+          _ => {
+            let kind = if is_concrete_value(cond_val) {
+              TypeConflict
+            } else {
+              Incomplete
+            }
+            let err = CueError::new(
+              kind,
+              "`if` condition must be bool, got \{value_kind_name(cond_val)}",
+              span=cspan,
+            )
+            if kind == Incomplete {
+              deferred.push({
+                comp_idx,
+                decl_scope,
+                cur_scope,
+                clauses,
+                clause_idx,
+                body_decls,
+                span,
+                out,
+                last_errs: [err],
+              })
+            } else {
+              errs.push(err)
+            }
+            Ok(())
+          }
+        }
+      }
+      Let(name, expr, _) => {
+        let child = self.new_scope(Some(cur_scope))
+        tracked_scopes.push(child)
+        child.lets.push({ name, expr, decl_scope: cur_scope, state: Unstarted, })
+        self.eval_struct_comp_clauses(
+          field_scope,
+          decl_scope,
+          comp_idx,
+          child,
+          clauses,
+          clause_idx + 1,
+          body_decls,
+          span,
+          out,
+          errs,
+          dirty,
+          progressed,
+          deferred,
+          tracked_scopes,
+          on_reset,
+        )
+      }
+    }
+  }
+  self.budget.leave_depth()
+  res
+}
+
+///|
+fn all_retryable_comp_errors(comp_errs : Array[CueError]) -> Bool {
+  if comp_errs.is_empty() {
+    return false
+  }
+  for e in comp_errs {
+    match e.kind {
+      UndefinedRef | Incomplete => ()
+      _ => return false
+    }
+  }
+  true
+}
+
+///|
+fn Evaluator::expand_struct_comprehensions_multi(
+  self : Evaluator,
+  field_scope : Scope,
+  sources : Array[(Scope, Array[@syntax.Decl], Array[ScopedDecl])],
+  errs : Array[CueError],
+  dirty : Ref[Bool],
+  tracked_scopes : Array[Scope],
+  on_reset : () -> Unit,
+) -> Result[Unit, Value] {
+  let mut pending : Array[PendingCompWork] = []
+  for src in sources {
+    let (decl_scope, decls, out) = src
+    let mut comp_idx = 0
+    for decl in decls {
+      match decl {
+        Comprehension(clauses, body_decls, span) => {
+          pending.push({
+            comp_idx,
+            decl_scope,
+            cur_scope: decl_scope,
+            clauses,
+            clause_idx: 0,
+            body_decls,
+            span,
+            out,
+            last_errs: [],
+          })
+          comp_idx += 1
+        }
+        _ => ()
+      }
+    }
+  }
+  if pending.is_empty() {
+    return Ok(())
+  }
+  while !pending.is_empty() {
+    match self.budget.consume_step() {
+      Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let next_deferred : Array[PendingCompWork] = []
+    let pass_progress : Ref[Bool] = { val: false, }
+    for item in pending {
+      match
+        self.enter_active(
+          item.decl_scope.id,
+          "C:" + item.comp_idx.to_string(),
+          "<comprehension>",
+          Some(item.span),
+        ) {
+        Err(v) =>
+          match v {
+            Bottom(cerrs) =>
+              for e in cerrs {
+                errs.push(e)
+              }
+            _ => ()
+          }
+        Ok(_) => {
+          let r = self.eval_struct_comp_clauses(
+            field_scope,
+            item.decl_scope,
+            item.comp_idx,
+            item.cur_scope,
+            item.clauses,
+            item.clause_idx,
+            item.body_decls,
+            item.span,
+            item.out,
+            errs,
+            dirty,
+            pass_progress,
+            next_deferred,
+            tracked_scopes,
+            on_reset,
+          )
+          self.leave_active()
+          match r {
+            Err(limit_v) => return Err(limit_v)
+            Ok(_) => ()
+          }
+        }
+      }
+    }
+    if pass_progress.val && !next_deferred.is_empty() {
+      on_reset()
+      pending = next_deferred
+    } else {
+      for item in next_deferred {
+        for e in item.last_errs {
+          errs.push(e)
+        }
+      }
+      break
+    }
+  }
+  Ok(())
+}
+
+///|
+fn Evaluator::expand_struct_comprehensions(
+  self : Evaluator,
+  field_scope : Scope,
+  decl_scope : Scope,
+  decls : Array[@syntax.Decl],
+  out : Array[ScopedDecl],
+  errs : Array[CueError],
+  dirty : Ref[Bool],
+  tracked_scopes : Array[Scope],
+  on_reset : () -> Unit,
+) -> Result[Unit, Value] {
+  self.expand_struct_comprehensions_multi(
+    field_scope,
+    [(decl_scope, decls, out)],
+    errs,
+    dirty,
+    tracked_scopes,
+    on_reset,
+  )
+}
+
+///|
+fn Evaluator::eval_list_comp_clauses(
+  self : Evaluator,
+  cur_scope : Scope,
+  clauses : Array[@syntax.Clause],
+  clause_idx : Int,
+  body_expr : @syntax.Expr,
+  values : Array[Value],
+  errs : Array[CueError],
+) -> Result[Unit, Value] {
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let res : Result[Unit, Value] = if clause_idx >= clauses.length() {
+    match self.budget.check_output_bytes(values.length() + 1) {
+      Err(e) =>
+        Err(bottom_err(ResourceLimit, e.message(), span=body_expr.span()))
+      Ok(_) => {
+        let out_idx = values.length()
+        let v = self.eval_expr_in_scope(cur_scope, body_expr)
+        match v {
+          Bottom(verrs) =>
+            if has_resource_limit_error(verrs) {
+              Err(Bottom(verrs))
+            } else {
+              let seg = out_idx.to_string()
+              for err in verrs {
+                errs.push(err.with_prefix(seg))
+              }
+              values.push(v)
+              Ok(())
+            }
+          _ => {
+            values.push(v)
+            Ok(())
+          }
+        }
+      }
+    }
+  } else {
+    match clauses[clause_idx] {
+      For(key_opt, val_name, source_expr, span) => {
+        let src_val = resolve_for_op(
+          self.eval_expr_in_scope(cur_scope, source_expr),
+          self.budget,
+        )
+        match src_val {
+          Bottom(serrs) =>
+            if has_resource_limit_error(serrs) {
+              Err(Bottom(serrs))
+            } else {
+              for e in serrs {
+                errs.push(e)
+              }
+              Ok(())
+            }
+          Struct(s) => {
+            let mut res_loop : Result[Unit, Value] = Ok(())
+            for f in s.fields {
+              if f.kind != Regular || f.constraint != Normal {
+                continue
+              }
+              match self.budget.consume_step() {
+                Err(e) => {
+                  res_loop = Err(bottom_err(ResourceLimit, e.message(), span~))
+                  break
+                }
+                Ok(_) => ()
+              }
+              let child = self.new_scope(Some(cur_scope))
+              match key_opt {
+                Some(kname) if kname != "_" =>
+                  child.aliases.push({
+                    name: kname,
+                    target: ValueAlias(String(f.name)),
+                    state: Evaluated(String(f.name)),
+                  })
+                _ => ()
+              }
+              if val_name != "_" {
+                child.aliases.push({
+                  name: val_name,
+                  target: ValueAlias(f.value),
+                  state: Evaluated(f.value),
+                })
+              }
+              match
+                self.eval_list_comp_clauses(
+                  child,
+                  clauses,
+                  clause_idx + 1,
+                  body_expr,
+                  values,
+                  errs,
+                ) {
+                Err(limit_v) => {
+                  res_loop = Err(limit_v)
+                  break
+                }
+                Ok(_) => ()
+              }
+            }
+            res_loop
+          }
+          List(l) => {
+            let mut res_loop : Result[Unit, Value] = Ok(())
+            for i, elem in l.elems {
+              match self.budget.consume_step() {
+                Err(e) => {
+                  res_loop = Err(bottom_err(ResourceLimit, e.message(), span~))
+                  break
+                }
+                Ok(_) => ()
+              }
+              let child = self.new_scope(Some(cur_scope))
+              match key_opt {
+                Some(kname) if kname != "_" => {
+                  let kv = Value::Int(BigInt::from_int(i))
+                  child.aliases.push({
+                    name: kname,
+                    target: ValueAlias(kv),
+                    state: Evaluated(kv),
+                  })
+                }
+                _ => ()
+              }
+              if val_name != "_" {
+                child.aliases.push({
+                  name: val_name,
+                  target: ValueAlias(elem),
+                  state: Evaluated(elem),
+                })
+              }
+              match
+                self.eval_list_comp_clauses(
+                  child,
+                  clauses,
+                  clause_idx + 1,
+                  body_expr,
+                  values,
+                  errs,
+                ) {
+                Err(limit_v) => {
+                  res_loop = Err(limit_v)
+                  break
+                }
+                Ok(_) => ()
+              }
+            }
+            res_loop
+          }
+          _ => {
+            let kind = if is_concrete_value(src_val) {
+              TypeConflict
+            } else {
+              Incomplete
+            }
+            errs.push(
+              CueError::new(
+                kind,
+                "cannot iterate over \{value_kind_name(src_val)} in `for` clause",
+                span~,
+              ),
+            )
+            Ok(())
+          }
+        }
+      }
+      If(cond_expr, span) => {
+        let cond_val = resolve_for_op(
+          self.eval_expr_in_scope(cur_scope, cond_expr),
+          self.budget,
+        )
+        match cond_val {
+          Bottom(cerrs) =>
+            if has_resource_limit_error(cerrs) {
+              Err(Bottom(cerrs))
+            } else {
+              for e in cerrs {
+                errs.push(e)
+              }
+              Ok(())
+            }
+          Bool(true) =>
+            self.eval_list_comp_clauses(
+              cur_scope,
+              clauses,
+              clause_idx + 1,
+              body_expr,
+              values,
+              errs,
+            )
+          Bool(false) => Ok(())
+          _ => {
+            let kind = if is_concrete_value(cond_val) {
+              TypeConflict
+            } else {
+              Incomplete
+            }
+            errs.push(
+              CueError::new(
+                kind,
+                "`if` condition must be bool, got \{value_kind_name(cond_val)}",
+                span~,
+              ),
+            )
+            Ok(())
+          }
+        }
+      }
+      Let(name, expr, _) => {
+        let child = self.new_scope(Some(cur_scope))
+        child.lets.push({ name, expr, decl_scope: cur_scope, state: Unstarted, })
+        self.eval_list_comp_clauses(
+          child,
+          clauses,
+          clause_idx + 1,
+          body_expr,
+          values,
+          errs,
+        )
+      }
+    }
+  }
+  self.budget.leave_depth()
+  res
+}

@@ -992,3 +992,466 @@ test "round 3 #7: binary search AllowedSet.fields and step budget in write_allow
   assert_eq(res.errors().length(), 1)
   assert_eq(res.errors()[0].kind, ResourceLimit)
 }
+
+///|
+test "matchN: lattice associativity, commutativity, idempotence, and Int count narrowing" {
+  let b_int = mk_struct([mk_field("b", mk_int_kind())])
+  let m = make_constrained(Top, [MatchN(mk_int(1), [b_int])], fresh_budget())
+  let s_a = mk_struct([mk_field("a", mk_int(1))])
+  let s_bx = mk_struct([mk_field("b", String("x"))])
+  // Associativity: (matchN(1, [{b: int}]) & {a: 1}) & {b: "x"} == matchN(1, [{b: int}]) & ({a: 1} & {b: "x"})
+  let lhs = unify(unify(m, s_a, fresh_budget()), s_bx, fresh_budget())
+  let rhs = unify(m, unify(s_a, s_bx, fresh_budget()), fresh_budget())
+  assert_eq(lhs, rhs)
+  // Constraint stays attached (not stripped early during unify)
+  match lhs {
+    Constrained(Struct(sv), cs) => {
+      assert_eq(sv.fields.length(), 2)
+      assert_eq(cs.length(), 1)
+    }
+    _ => fail("expected Constrained(Struct, [MatchN])")
+  }
+  // Commutativity and idempotence
+  let m2 = make_constrained(
+    Top,
+    [MatchN(mk_int(1), [mk_str_kind()])],
+    fresh_budget(),
+  )
+  assert_eq(unify(m, s_a, fresh_budget()), unify(s_a, m, fresh_budget()))
+  assert_eq(unify(m, m2, fresh_budget()), unify(m2, m, fresh_budget()))
+  assert_eq(unify(m, m, fresh_budget()), m)
+  assert_eq(unify(Top, m, fresh_budget()), m)
+  assert_eq(unify(m, Top, fresh_budget()), m)
+  assert_true(
+    unify(bottom_err(ValueConflict, "boom"), m, fresh_budget()).is_bottom(),
+  )
+  // Number bound >=1 is narrowed to Int domain on construction
+  let ge1_num : Value = NumKind(
+    NumBounds::from_bound(Ge, NumValue::int(BigInt::from_int(1))).unwrap(),
+  )
+  let m_ge1 = make_constrained(
+    Top,
+    [MatchN(ge1_num, [mk_int_kind()])],
+    fresh_budget(),
+  )
+  match m_ge1 {
+    Constrained(Top, [MatchN(NumKind(nb), _)]) => assert_eq(nb.kind, Int)
+    _ => fail("expected Int-narrowed count in Constrained")
+  }
+}
+
+///|
+test "matchN: concrete matching rules (missing, default, optional, required, bounds)" {
+  let s_a1 = mk_struct([mk_field("a", mk_int(1))])
+  let s_a1_b2 = mk_struct([mk_field("a", mk_int(1)), mk_field("b", mk_int(2))])
+  let pat_b_int = mk_struct([mk_field("b", mk_int_kind())])
+  let pat_b_def = mk_struct([
+    mk_field(
+      "b",
+      mk_disj([
+        { value: mk_int(2), is_default: true, },
+        { value: mk_int_kind(), is_default: false, },
+      ]),
+    ),
+  ])
+  let pat_b_opt = mk_struct([
+    { name: "b", kind: Regular, constraint: Optional, value: mk_int_kind(), },
+  ])
+  let pat_b_req = mk_struct([
+    { name: "b", kind: Regular, constraint: Required, value: mk_int_kind(), },
+  ])
+  // {a: 1} vs matchN(1, [{b: int}]) -> 0 matches -> FAIL
+  match
+    validate_matchn_value(
+      s_a1,
+      [MatchN(mk_int(1), [pat_b_int])],
+      fresh_budget(),
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    Ok(_) => fail("expected missing field {b: int} not to match {a: 1}")
+  }
+  // {a: 1} vs matchN(1, [{b: *2 | int}]) -> 0 matches -> FAIL
+  match
+    validate_matchn_value(
+      s_a1,
+      [MatchN(mk_int(1), [pat_b_def])],
+      fresh_budget(),
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    Ok(_) => fail("expected default field {b: *2 | int} not to materialize")
+  }
+  // {a: 1} vs matchN(1, [{b!: int}]) -> 0 matches -> FAIL
+  match
+    validate_matchn_value(
+      s_a1,
+      [MatchN(mk_int(1), [pat_b_req])],
+      fresh_budget(),
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    Ok(_) => fail("expected required field {b!: int} not to match {a: 1}")
+  }
+  // {a: 1} vs matchN(1, [{b?: int}]) -> 1 match -> PASS
+  assert_eq(
+    validate_matchn_value(
+      s_a1,
+      [MatchN(mk_int(1), [pat_b_opt])],
+      fresh_budget(),
+    ),
+    Ok(s_a1),
+  )
+  // {a: 1, b: 2} vs matchN(1, [{b: int}]) -> 1 match -> PASS
+  assert_eq(
+    validate_matchn_value(
+      s_a1_b2,
+      [MatchN(mk_int(1), [pat_b_int])],
+      fresh_budget(),
+    ),
+    Ok(s_a1_b2),
+  )
+  // 5 vs matchN(1, [>0, <10]) -> 2 matches -> FAIL; vs matchN(>=1, [>0, <10]) -> PASS
+  let gt0 : Value = NumKind(
+    NumBounds::from_bound(Gt, NumValue::int(BigInt::from_int(0))).unwrap(),
+  )
+  let lt10 : Value = NumKind(
+    NumBounds::from_bound(Lt, NumValue::int(BigInt::from_int(10))).unwrap(),
+  )
+  let ge1 : Value = NumKind(
+    NumBounds::from_bound(Ge, NumValue::int(BigInt::from_int(1))).unwrap(),
+  )
+  match
+    validate_matchn_value(
+      mk_int(5),
+      [MatchN(mk_int(1), [gt0, lt10])],
+      fresh_budget(),
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    Ok(_) => fail("expected 2 matches to fail count 1")
+  }
+  assert_eq(
+    validate_matchn_value(mk_int(5), [MatchN(ge1, [gt0, lt10])], fresh_budget()),
+    Ok(mk_int(5)),
+  )
+  // is_deeply_concrete checks
+  assert_eq(is_deeply_concrete(s_a1_b2, fresh_budget()), Ok(true))
+  assert_eq(is_deeply_concrete(pat_b_opt, fresh_budget()), Ok(true))
+  assert_eq(is_deeply_concrete(pat_b_req, fresh_budget()), Ok(false))
+  assert_eq(is_deeply_concrete(Top, fresh_budget()), Ok(false))
+  let c1 = make_constrained(
+    mk_int(5),
+    [MatchN(ge1, [gt0, lt10])],
+    fresh_budget(),
+  )
+  assert_eq(is_deeply_concrete(c1, fresh_budget()), Ok(false))
+}
+
+///|
+test "matchN: disjunction pruning before default selection and close_value penetration" {
+  // *(1 & matchN(1, [string])) | *2 | int -> prunes failing *1 branch, picks 2
+  let bad_default = make_constrained(
+    mk_int(1),
+    [MatchN(mk_int(1), [mk_str_kind()])],
+    fresh_budget(),
+  )
+  let disj = mk_disj([
+    { value: bad_default, is_default: true, },
+    { value: mk_int(2), is_default: true, },
+    { value: mk_int_kind(), is_default: false, },
+  ])
+  assert_eq(resolve_default(disj, fresh_budget()), mk_int(2))
+  // make_constrained distributes into Disjunction preserving default_eliminated
+  let elim_disj : Value = Disjunction({
+    items: [{ value: mk_int(5), is_default: false, }],
+    default_eliminated: true,
+  })
+  let dist = make_constrained(
+    elim_disj,
+    [MatchN(mk_int(1), [mk_int_kind()])],
+    fresh_budget(),
+  )
+  match dist {
+    Disjunction(d) => {
+      assert_true(d.default_eliminated)
+      assert_eq(d.items.length(), 1)
+      match d.items[0].value {
+        Constrained(Int(_), cs) => assert_eq(cs.length(), 1)
+        _ => fail("expected Constrained inside branch")
+      }
+    }
+    _ => fail("expected Disjunction preserving default_eliminated")
+  }
+  // close_value penetrates Constrained and closes inner struct
+  let open_constrained = make_constrained(
+    mk_struct([mk_field("a", mk_int_kind())]),
+    [MatchN(mk_int(1), [mk_struct([mk_field("a", mk_int_kind())])])],
+    fresh_budget(),
+  )
+  let closed_c = close_value(open_constrained, fresh_budget())
+  let ok_u = unify(
+    closed_c,
+    mk_struct([mk_field("a", mk_int(1))]),
+    fresh_budget(),
+  )
+  assert_false(ok_u.is_bottom())
+  let bad_u = unify(
+    closed_c,
+    mk_struct([mk_field("a", mk_int(1)), mk_field("extra", mk_int(2))]),
+    fresh_budget(),
+  )
+  assert_true(bad_u.is_bottom())
+  assert_eq(bad_u.errors()[0].kind, FieldNotAllowed)
+}
+
+///|
+test "commit 3 hardening: unsorted AllowedSet, iterative collect_errors, scan_resource_limit" {
+  // Unsorted AllowedSet.fields = ["b", "a"] handled safely by check_struct_closedness
+  let unsorted_rule : AllowedSet = {
+    fields: ["b", "a"],
+    patterns: [],
+    allow_all: false,
+  }
+  let raw_ok : StructValue = {
+    fields: [mk_field("a", mk_int(1)), mk_field("b", mk_int(2))],
+    patterns: [],
+    closed_rules: [unsorted_rule],
+    allow_ellipsis: false,
+    deferred_ids: [],
+  }
+  assert_false(check_struct_closedness(raw_ok, fresh_budget()).is_bottom())
+  let raw_bad : StructValue = {
+    fields: [mk_field("c", mk_int(3))],
+    patterns: [],
+    closed_rules: [unsorted_rule],
+    allow_ellipsis: false,
+    deferred_ids: [],
+  }
+  let bad_res = check_struct_closedness(raw_bad, fresh_budget())
+  assert_true(bad_res.is_bottom())
+  assert_eq(bad_res.errors()[0].kind, FieldNotAllowed)
+  // collect_errors enters single-branch Disjunction and Constrained, preserving dot-paths
+  let inner_err = bottom_err(ValueConflict, "bad leaf")
+  let wrapped : Value = mk_struct([
+    mk_field(
+      "outer",
+      Disjunction({
+        items: [
+          {
+            value: Constrained(
+              List({ elems: [mk_int(0), inner_err], tail: None, }),
+              [MatchN(mk_int(1), [Top])],
+            ),
+            is_default: false,
+          },
+        ],
+        default_eliminated: true,
+      }),
+    ),
+  ])
+  let collected = collect_errors(wrapped)
+  assert_eq(collected.length(), 1)
+  assert_eq(collected[0].path, ["outer", "1"])
+  assert_eq(collected[0].message, "bad leaf")
+  // scan_resource_limit direct states: Clean, Found, Exhausted
+  let rl = CueError::new(ResourceLimit, "nested limit")
+  let nested_rl : Value = List({
+    elems: [mk_struct([mk_field("x", Bottom([rl]))])],
+    tail: None,
+  })
+  assert_eq(scan_resource_limit(nested_rl, 100, 10), Found(rl))
+  assert_eq(scan_resource_limit(mk_int(1), 10, 10), Clean)
+  assert_eq(scan_resource_limit(nested_rl, 1, 10), Exhausted)
+  assert_eq(scan_resource_limit(nested_rl, 100, 1), Exhausted)
+  // Nested ResourceLimit inside a discarded non-default disjunction branch propagates!
+  let disj_nested_rl : Value = Disjunction({
+    items: [
+      { value: mk_int(1), is_default: true, },
+      { value: nested_rl, is_default: false, },
+    ],
+    default_eliminated: false,
+  })
+  let resolved_rl = resolve_default(disj_nested_rl, fresh_budget())
+  assert_true(resolved_rl.is_bottom())
+  assert_eq(resolved_rl.errors()[0].kind, ResourceLimit)
+  // Excessively deep (>128) discarded branch hits Exhausted -> ResourceLimit
+  let mut deep : Value = mk_int(1)
+  for _ in 0..<140 {
+    deep = List({ elems: [deep], tail: None, })
+  }
+  let disj_deep : Value = Disjunction({
+    items: [
+      { value: mk_int(1), is_default: true, },
+      { value: deep, is_default: false, },
+    ],
+    default_eliminated: false,
+  })
+  let resolved_deep = resolve_default(disj_deep, fresh_budget())
+  assert_true(resolved_deep.is_bottom())
+  assert_eq(resolved_deep.errors()[0].kind, ResourceLimit)
+}
+
+///|
+test "matchN review fixes: nested struct/list branch pruning, nested Constrained outer validation, Constrained count, shared scan budget" {
+  // #1a: *({ a: 1 & matchN(1, [string]) }) | *({ a: 2 }) | { a: int } -> { a: 2 }
+  let bad_field_struct = mk_struct([
+    mk_field(
+      "a",
+      make_constrained(
+        mk_int(1),
+        [MatchN(mk_int(1), [mk_str_kind()])],
+        fresh_budget(),
+      ),
+    ),
+  ])
+  let good_struct = mk_struct([mk_field("a", mk_int(2))])
+  let open_struct = mk_struct([mk_field("a", mk_int_kind())])
+  let disj_struct = mk_disj([
+    { value: bad_field_struct, is_default: true, },
+    { value: good_struct, is_default: true, },
+    { value: open_struct, is_default: false, },
+  ])
+  assert_eq(resolve_default(disj_struct, fresh_budget()), good_struct)
+  // #1b: *([1 & matchN(1, [string])]) | *([2]) -> [2]
+  let bad_elem_list : Value = List({
+    elems: [
+      make_constrained(
+        mk_int(1),
+        [MatchN(mk_int(1), [mk_str_kind()])],
+        fresh_budget(),
+      ),
+    ],
+    tail: None,
+  })
+  let good_list : Value = List({ elems: [mk_int(2)], tail: None, })
+  let disj_list = mk_disj([
+    { value: bad_elem_list, is_default: true, },
+    { value: good_list, is_default: true, },
+  ])
+  assert_eq(resolve_default(disj_list, fresh_budget()), good_list)
+  // #1c: non-default struct branch with nested failing matchN is pruned
+  let non_def_disj = mk_disj([
+    { value: bad_field_struct, is_default: false, },
+    { value: good_struct, is_default: false, },
+  ])
+  assert_eq(resolve_default(non_def_disj, fresh_budget()), good_struct)
+  // #2: *({ a: 5 & matchN(1, [int]) } & matchN(1, [{ a: string }])) | *({ a: 2 }) | { a: int } -> { a: 2 }
+  let inner_constrained_struct = mk_struct([
+    mk_field(
+      "a",
+      make_constrained(
+        mk_int(5),
+        [MatchN(mk_int(1), [mk_int_kind()])],
+        fresh_budget(),
+      ),
+    ),
+  ])
+  let outer_failing = make_constrained(
+    inner_constrained_struct,
+    [MatchN(mk_int(1), [mk_struct([mk_field("a", mk_str_kind())])])],
+    fresh_budget(),
+  )
+  let disj_nested = mk_disj([
+    { value: outer_failing, is_default: true, },
+    { value: good_struct, is_default: true, },
+    { value: open_struct, is_default: false, },
+  ])
+  assert_eq(resolve_default(disj_nested, fresh_budget()), good_struct)
+  // #3: Constrained count constraint in matchN: matchN(matchN(1, [>0]), [int])
+  let gt0 : Value = NumKind(
+    NumBounds::from_bound(Gt, NumValue::int(BigInt::from_int(0))).unwrap(),
+  )
+  let constrained_count = make_constrained(
+    Top,
+    [MatchN(mk_int(1), [gt0])],
+    fresh_budget(),
+  )
+  // Candidate "abc" matches 0 of [int], count 0 fails matchN(1, [>0]) -> FAIL
+  match
+    validate_matchn_value(
+      String("abc"),
+      [MatchN(constrained_count, [mk_int_kind()])],
+      fresh_budget(),
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    Ok(_) =>
+      fail("expected constrained count matchN(1, [>0]) to reject matched=0")
+  }
+  // Candidate 42 matches 1 of [int], count 1 passes matchN(1, [>0]) -> PASS
+  assert_eq(
+    validate_matchn_value(
+      mk_int(42),
+      [MatchN(constrained_count, [mk_int_kind()])],
+      fresh_budget(),
+    ),
+    Ok(mk_int(42)),
+  )
+  // #4: scan_constraints_resource_limit shares max_visits across all patterns
+  let many_pats : Array[Value] = [mk_int(1), mk_int(2), mk_int(3), mk_int(4)]
+  assert_eq(
+    scan_constraints_resource_limit([MatchN(mk_int(1), many_pats)], 3, 10),
+    Exhausted,
+  )
+  assert_eq(
+    scan_constraints_resource_limit([MatchN(mk_int(1), many_pats)], 10, 10),
+    Clean,
+  )
+}
+
+///|
+test "check_struct_closedness handles unsorted AllowedSet.fields at first, middle, and last rule positions" {
+  let sorted_ab : AllowedSet = {
+    fields: ["a", "b"],
+    patterns: [],
+    allow_all: false,
+  }
+  let sorted_bc : AllowedSet = {
+    fields: ["b", "c"],
+    patterns: [],
+    allow_all: false,
+  }
+  let unsorted_ba : AllowedSet = {
+    fields: ["b", "a"],
+    patterns: [],
+    allow_all: false,
+  }
+  let unsorted_cb : AllowedSet = {
+    fields: ["c", "b"],
+    patterns: [],
+    allow_all: false,
+  }
+  let allow_all_rule : AllowedSet = {
+    fields: ["z", "a"],
+    patterns: [],
+    allow_all: true,
+  }
+  let cases : Array[Array[AllowedSet]] = [
+    // Unsorted at first position
+    [unsorted_ba, sorted_bc, allow_all_rule],
+    // Unsorted at middle position
+    [sorted_ab, unsorted_cb, allow_all_rule],
+    // Unsorted at last position
+    [allow_all_rule, sorted_ab, unsorted_cb],
+    // Multiple unsorted rules (first + last)
+    [unsorted_ba, allow_all_rule, unsorted_cb],
+  ]
+  for rules in cases {
+    let ok_s : StructValue = {
+      fields: [mk_field("b", mk_int(1))],
+      patterns: [],
+      closed_rules: rules,
+      allow_ellipsis: false,
+      deferred_ids: [],
+    }
+    assert_false(check_struct_closedness(ok_s, fresh_budget()).is_bottom())
+    for disallowed in ["a", "c", "d"] {
+      let bad_s : StructValue = {
+        fields: [mk_field(disallowed, mk_int(1))],
+        patterns: [],
+        closed_rules: rules,
+        allow_ellipsis: false,
+        deferred_ids: [],
+      }
+      let res = check_struct_closedness(bad_s, fresh_budget())
+      assert_true(res.is_bottom())
+      assert_eq(res.errors()[0].kind, FieldNotAllowed)
+    }
+  }
+}

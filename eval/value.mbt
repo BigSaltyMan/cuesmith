@@ -139,6 +139,20 @@ pub fn DisjunctionValue::new(
 }
 
 ///|
+/// A deferred validator constraint attached to a `Value` (such as `matchN`).
+pub(all) enum ValidatorConstraint {
+  MatchN(Value, Array[Value])
+} derive(Eq, Debug)
+
+///|
+/// Outcome of scanning a `Value` subtree for embedded `ResourceLimit` errors.
+pub(all) enum ResourceScanResult {
+  Found(CueError)
+  Clean
+  Exhausted
+} derive(Eq, Debug)
+
+///|
 /// Core CUE value lattice representation.
 pub(all) enum Value {
   Top
@@ -156,6 +170,7 @@ pub(all) enum Value {
   Struct(StructValue)
   List(ListValue)
   Disjunction(DisjunctionValue)
+  Constrained(Value, Array[ValidatorConstraint])
 } derive(Eq, Debug)
 
 ///|
@@ -350,41 +365,148 @@ pub fn merge_errors(
 }
 
 ///|
-fn collect_errors_rec(val : Value, out : Array[CueError]) -> Unit {
-  match val {
-    Bottom(errs) =>
-      for err in normalize_bottom_errors(errs) {
-        out.push(err)
-      }
-    Struct(s) =>
-      for f in s.fields {
-        if f.constraint == Optional {
-          continue
-        }
-        let sub : Array[CueError] = []
-        collect_errors_rec(f.value, sub)
-        for err in sub {
-          out.push(err.with_prefix(f.name))
-        }
-      }
-    List(l) =>
-      for i, elem in l.elems {
-        let sub : Array[CueError] = []
-        collect_errors_rec(elem, sub)
-        let seg = i.to_string()
-        for err in sub {
-          out.push(err.with_prefix(seg))
-        }
-      }
-    _ => ()
+fn scan_resource_limit_stack(
+  stack : Array[(Value, Int)],
+  max_visits : Int,
+  max_depth : Int,
+) -> ResourceScanResult {
+  if max_visits <= 0 || max_depth <= 0 {
+    return if stack.is_empty() { Clean } else { Exhausted }
   }
+  let mut visits = 0
+  while !stack.is_empty() {
+    let (cur, depth) = stack.pop().unwrap()
+    if depth >= max_depth || visits >= max_visits {
+      return Exhausted
+    }
+    visits += 1
+    let next_depth = depth + 1
+    match cur {
+      Bottom(errs) =>
+        match first_resource_limit_error(errs) {
+          Some(err) => return Found(err)
+          None => ()
+        }
+      Struct(s) => {
+        for i = s.closed_rules.length() - 1; i >= 0; i = i - 1 {
+          let pats = s.closed_rules[i].patterns
+          for j = pats.length() - 1; j >= 0; j = j - 1 {
+            stack.push((pats[j], next_depth))
+          }
+        }
+        for i = s.patterns.length() - 1; i >= 0; i = i - 1 {
+          let p = s.patterns[i]
+          stack.push((p.value_constraint, next_depth))
+          stack.push((p.key_constraint, next_depth))
+        }
+        for i = s.fields.length() - 1; i >= 0; i = i - 1 {
+          stack.push((s.fields[i].value, next_depth))
+        }
+      }
+      List(l) => {
+        match l.tail {
+          Some(t) => stack.push((t, next_depth))
+          None => ()
+        }
+        for i = l.elems.length() - 1; i >= 0; i = i - 1 {
+          stack.push((l.elems[i], next_depth))
+        }
+      }
+      Disjunction(d) =>
+        for i = d.items.length() - 1; i >= 0; i = i - 1 {
+          stack.push((d.items[i].value, next_depth))
+        }
+      Constrained(inner, cs) => {
+        for i = cs.length() - 1; i >= 0; i = i - 1 {
+          match cs[i] {
+            MatchN(count_c, pats) => {
+              for j = pats.length() - 1; j >= 0; j = j - 1 {
+                stack.push((pats[j], next_depth))
+              }
+              stack.push((count_c, next_depth))
+            }
+          }
+        }
+        stack.push((inner, next_depth))
+      }
+      _ => ()
+    }
+  }
+  Clean
 }
 
 ///|
-/// Recursively collects all `Bottom` errors across structs and lists with full dot-paths, deduplicated.
+/// Iteratively scans `val` for any embedded `ResourceLimit` diagnostic using an
+/// explicit stack, stopping cleanly with `Exhausted` if `max_visits` or
+/// `max_depth` is reached.
+pub fn scan_resource_limit(
+  val : Value,
+  max_visits : Int,
+  max_depth : Int,
+) -> ResourceScanResult {
+  scan_resource_limit_stack([(val, 0)], max_visits, max_depth)
+}
+
+///|
+priv enum CollectFrame {
+  Visit(Value)
+  PushSeg(String)
+  PopSeg
+}
+
+///|
+/// Iteratively collects all `Bottom` errors across structs, lists,
+/// single-branch disjunctions, and constrained values with full dot-paths,
+/// canonically sorted and deduplicated.
 pub fn collect_errors(val : Value) -> Array[CueError] {
   let out : Array[CueError] = []
-  collect_errors_rec(val, out)
+  let path : Array[String] = []
+  let stack : Array[CollectFrame] = [Visit(val)]
+  while !stack.is_empty() {
+    match stack.pop().unwrap() {
+      PushSeg(seg) => path.push(seg)
+      PopSeg => {
+        let _ = path.pop()
+      }
+      Visit(cur) =>
+        match cur {
+          Bottom(errs) =>
+            for err in normalize_bottom_errors(errs) {
+              if path.is_empty() {
+                out.push(err)
+              } else {
+                let full_path = path.copy()
+                for seg in err.path {
+                  full_path.push(seg)
+                }
+                out.push({ ..err, path: full_path, })
+              }
+            }
+          Struct(s) =>
+            for i = s.fields.length() - 1; i >= 0; i = i - 1 {
+              let f = s.fields[i]
+              if f.constraint == Optional {
+                continue
+              }
+              stack.push(PopSeg)
+              stack.push(Visit(f.value))
+              stack.push(PushSeg(f.name))
+            }
+          List(l) =>
+            for i = l.elems.length() - 1; i >= 0; i = i - 1 {
+              stack.push(PopSeg)
+              stack.push(Visit(l.elems[i]))
+              stack.push(PushSeg(i.to_string()))
+            }
+          Disjunction(d) =>
+            if d.items.length() == 1 {
+              stack.push(Visit(d.items[0].value))
+            }
+          Constrained(inner, _) => stack.push(Visit(inner))
+          _ => ()
+        }
+    }
+  }
   dedup_sorted_errors(out)
 }
 
@@ -546,6 +668,18 @@ fn write_value_key(val : Value, buf : StringBuilder) -> Unit {
         write_value_key(item.value, buf)
       }
       buf.write_char(')')
+    }
+    Constrained(inner, cs) => {
+      buf.write_string("F:(")
+      write_value_key(inner, buf)
+      buf.write_string(";v=[")
+      for i, c in cs {
+        if i > 0 {
+          buf.write_char(',')
+        }
+        write_validator_constraint_key(c, buf)
+      }
+      buf.write_string("])")
     }
   }
 }
@@ -779,9 +913,122 @@ fn write_value_key_checked(
         }
       }
     }
+    Constrained(inner, cs) => {
+      buf.write_string("F:(")
+      let mut err_opt : CueError? = match
+        write_value_key_checked(inner, buf, budget) {
+        Err(e) => Some(e)
+        Ok(_) => None
+      }
+      if err_opt is None {
+        buf.write_string(";v=[")
+        for i, c in cs {
+          if i > 0 {
+            buf.write_char(',')
+          }
+          match write_validator_constraint_key_checked(c, buf, budget) {
+            Err(e) => {
+              err_opt = Some(e)
+              break
+            }
+            Ok(_) => ()
+          }
+        }
+      }
+      match err_opt {
+        Some(e) => Err(e)
+        None => {
+          buf.write_string("])")
+          Ok(())
+        }
+      }
+    }
   }
   budget.leave_depth()
   res
+}
+
+///|
+fn write_validator_constraint_key(
+  c : ValidatorConstraint,
+  buf : StringBuilder,
+) -> Unit {
+  match c {
+    MatchN(count_c, pats) => {
+      buf.write_string("M(")
+      write_value_key(count_c, buf)
+      buf.write_string(";[")
+      for i, pat in pats {
+        if i > 0 {
+          buf.write_char(',')
+        }
+        write_value_key(pat, buf)
+      }
+      buf.write_string("])")
+    }
+  }
+}
+
+///|
+fn write_validator_constraint_key_checked(
+  c : ValidatorConstraint,
+  buf : StringBuilder,
+  budget : EvalBudget,
+) -> Result[Unit, CueError] {
+  match budget.consume_step() {
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let res : Result[Unit, CueError] = match c {
+    MatchN(count_c, pats) => {
+      buf.write_string("M(")
+      let mut err_opt : CueError? = match
+        write_value_key_checked(count_c, buf, budget) {
+        Err(e) => Some(e)
+        Ok(_) => None
+      }
+      if err_opt is None {
+        buf.write_string(";[")
+        for i, pat in pats {
+          if i > 0 {
+            buf.write_char(',')
+          }
+          match write_value_key_checked(pat, buf, budget) {
+            Err(e) => {
+              err_opt = Some(e)
+              break
+            }
+            Ok(_) => ()
+          }
+        }
+      }
+      match err_opt {
+        Some(e) => Err(e)
+        None => {
+          buf.write_string("])")
+          Ok(())
+        }
+      }
+    }
+  }
+  budget.leave_depth()
+  res
+}
+
+///|
+fn validator_constraint_sort_key_checked(
+  c : ValidatorConstraint,
+  budget : EvalBudget,
+) -> Result[String, CueError] {
+  let buf = StringBuilder()
+  match write_validator_constraint_key_checked(c, buf, budget) {
+    Err(e) => Err(e)
+    Ok(_) => Ok(buf.to_string())
+  }
 }
 
 ///|
@@ -1101,8 +1348,503 @@ pub fn close_value(val : Value, budget : EvalBudget) -> Value {
         budget,
       )
     }
+    Constrained(inner, cs) => {
+      let closed_inner = close_value(inner, budget)
+      match closed_inner {
+        Bottom(errs) if has_resource_limit_error(errs) => {
+          budget.leave_depth()
+          return Bottom(errs)
+        }
+        _ => make_constrained(closed_inner, cs, budget)
+      }
+    }
     _ => val
   }
   budget.leave_depth()
   res
+}
+
+///|
+/// Scans an array of `ValidatorConstraint` for any embedded `ResourceLimit`
+/// diagnostic using a single shared iterative stack and `max_visits` budget.
+pub fn scan_constraints_resource_limit(
+  constraints : Array[ValidatorConstraint],
+  max_visits : Int,
+  max_depth : Int,
+) -> ResourceScanResult {
+  let stack : Array[(Value, Int)] = []
+  for i = constraints.length() - 1; i >= 0; i = i - 1 {
+    match constraints[i] {
+      MatchN(count_c, pats) => {
+        for j = pats.length() - 1; j >= 0; j = j - 1 {
+          stack.push((pats[j], 0))
+        }
+        stack.push((count_c, 0))
+      }
+    }
+  }
+  scan_resource_limit_stack(stack, max_visits, max_depth)
+}
+
+///|
+/// Attaches validator `constraints` (such as `matchN`) onto `base` in canonical form.
+///
+/// Flattens nested `Constrained` wrappers, distributes across `Disjunction`
+/// branches (preserving `is_default` and `default_eliminated`), narrows `matchN`
+/// counts to the `int` domain, and canonically sorts & deduplicates constraints.
+/// Does NOT evaluate or strip constraints early, preserving `&` associativity.
+pub fn make_constrained(
+  base : Value,
+  constraints : Array[ValidatorConstraint],
+  budget : EvalBudget,
+) -> Value {
+  if constraints.is_empty() {
+    return base
+  }
+  match budget.consume_step() {
+    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  let res : Value = match base {
+    Bottom(errs) => Bottom(normalize_bottom_errors(errs))
+    Constrained(inner, existing) => {
+      let combined : Array[ValidatorConstraint] = []
+      for c in existing {
+        combined.push(c)
+      }
+      for c in constraints {
+        combined.push(c)
+      }
+      make_constrained(inner, combined, budget)
+    }
+    Disjunction(d) => {
+      let new_items : Array[Disjunct] = []
+      let mut limit_opt : CueError? = None
+      for item in d.items {
+        let cv = make_constrained(item.value, constraints, budget)
+        match cv {
+          Bottom(errs) =>
+            match first_resource_limit_error(errs) {
+              Some(rl) => {
+                limit_opt = Some(rl)
+                break
+              }
+              None => ()
+            }
+          _ => ()
+        }
+        new_items.push({ value: cv, is_default: item.is_default, })
+      }
+      match limit_opt {
+        Some(rl) => Bottom([rl])
+        None =>
+          make_disjunction_with_flag(
+            new_items,
+            d.default_eliminated || has_any_default(d.items),
+            budget,
+          )
+      }
+    }
+    _ => {
+      let int_domain : Value = NumKind(NumBounds::of_kind(Int))
+      let keyed : Array[(String, ValidatorConstraint)] = []
+      let seen : Map[String, Unit] = Map([])
+      let mut limit_opt : CueError? = None
+      for c in constraints {
+        let norm_c = match c {
+          MatchN(count_c, pats) => {
+            let narrowed = unify(count_c, int_domain, budget)
+            match narrowed {
+              Bottom(errs) =>
+                match first_resource_limit_error(errs) {
+                  Some(rl) => {
+                    limit_opt = Some(rl)
+                    break
+                  }
+                  None => ()
+                }
+              _ => ()
+            }
+            ValidatorConstraint::MatchN(narrowed, pats)
+          }
+        }
+        match validator_constraint_sort_key_checked(norm_c, budget) {
+          Err(rl) => {
+            limit_opt = Some(rl)
+            break
+          }
+          Ok(key) =>
+            if !seen.contains(key) {
+              seen.set(key, ())
+              keyed.push((key, norm_c))
+            }
+        }
+      }
+      match limit_opt {
+        Some(rl) => Bottom([rl])
+        None => {
+          keyed.sort_by(fn(a, b) { a.0.compare(b.0) })
+          let sorted_cs : Array[ValidatorConstraint] = []
+          for pair in keyed {
+            sorted_cs.push(pair.1)
+          }
+          Constrained(base, sorted_cs)
+        }
+      }
+    }
+  }
+  budget.leave_depth()
+  res
+}
+
+///|
+fn is_deeply_concrete_impl(
+  val : Value,
+  allow_constrained : Bool,
+  budget : EvalBudget,
+) -> Result[Bool, CueError] {
+  match budget.consume_step() {
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let res : Result[Bool, CueError] = match val {
+    Null | Bool(_) | Int(_) | String(_) | Bytes(_) => Ok(true)
+    Float(d) => Ok(!d.is_nan() && !d.is_inf())
+    Bottom(errs) =>
+      match first_resource_limit_error(errs) {
+        Some(rl) => Err(rl)
+        None => Ok(false)
+      }
+    Constrained(inner, _) =>
+      if allow_constrained {
+        is_deeply_concrete_impl(inner, true, budget)
+      } else {
+        Ok(false)
+      }
+    Top
+    | BoolKind
+    | NumKind(_)
+    | StringKind(_, _)
+    | BytesKind(_)
+    | Disjunction(_) => Ok(false)
+    Struct(s) => {
+      let mut out : Result[Bool, CueError] = Ok(true)
+      for f in s.fields {
+        if f.kind != Regular {
+          continue
+        }
+        match f.constraint {
+          Optional => continue
+          Required => {
+            out = Ok(false)
+            break
+          }
+          Normal =>
+            match is_deeply_concrete_impl(f.value, allow_constrained, budget) {
+              Err(e) => {
+                out = Err(e)
+                break
+              }
+              Ok(false) => {
+                out = Ok(false)
+                break
+              }
+              Ok(true) => ()
+            }
+        }
+      }
+      out
+    }
+    List(l) => {
+      let mut out : Result[Bool, CueError] = Ok(true)
+      for elem in l.elems {
+        match is_deeply_concrete_impl(elem, allow_constrained, budget) {
+          Err(e) => {
+            out = Err(e)
+            break
+          }
+          Ok(false) => {
+            out = Ok(false)
+            break
+          }
+          Ok(true) => ()
+        }
+      }
+      out
+    }
+  }
+  budget.leave_depth()
+  res
+}
+
+///|
+/// Returns `Ok(true)` iff `val` is deeply concrete: finite concrete scalars,
+/// structs with all `Regular && Normal` fields deeply concrete and zero
+/// `Required` fields, and lists with all prefix elements deeply concrete.
+/// Returns `Ok(false)` for `Top`, kinds, `Disjunction`, `Constrained`, and
+/// non-limit `Bottom`; propagates `ResourceLimit` as `Err`.
+pub fn is_deeply_concrete(
+  val : Value,
+  budget : EvalBudget,
+) -> Result[Bool, CueError] {
+  is_deeply_concrete_impl(val, false, budget)
+}
+
+///|
+fn is_resolved_deeply_concrete(
+  val : Value,
+  budget : EvalBudget,
+) -> Result[Bool, CueError] {
+  is_deeply_concrete_impl(val, true, budget)
+}
+
+///|
+fn find_regular_normal_field(
+  fields : Array[StructField],
+  name : String,
+) -> StructField? {
+  for f in fields {
+    if f.kind == Regular && f.constraint == Normal && f.name == name {
+      return Some(f)
+    }
+  }
+  None
+}
+
+///|
+fn check_match_result(
+  candidate : Value,
+  unified : Value,
+  budget : EvalBudget,
+) -> Result[Bool, CueError] {
+  match budget.consume_step() {
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let cand = match candidate {
+    Constrained(inner, _) => inner
+    _ => candidate
+  }
+  let res : Result[Bool, CueError] = match unified {
+    Bottom(errs) =>
+      match first_resource_limit_error(errs) {
+        Some(rl) => Err(rl)
+        None => Ok(false)
+      }
+    Null | Bool(_) | Int(_) | String(_) | Bytes(_) => Ok(true)
+    Float(d) => Ok(!d.is_nan() && !d.is_inf())
+    Top | BoolKind | NumKind(_) | StringKind(_, _) | BytesKind(_) => Ok(false)
+    Disjunction(d) =>
+      if d.items.length() == 1 {
+        check_match_result(cand, d.items[0].value, budget)
+      } else {
+        Ok(false)
+      }
+    Constrained(inner, cs) =>
+      match check_match_result(cand, inner, budget) {
+        Err(e) => Err(e)
+        Ok(false) => Ok(false)
+        Ok(true) =>
+          match validate_matchn_value(inner, cs, budget) {
+            Ok(_) => Ok(true)
+            Err(errs) =>
+              match first_resource_limit_error(errs) {
+                Some(rl) => Err(rl)
+                None => Ok(false)
+              }
+          }
+      }
+    Struct(us) =>
+      match cand {
+        Struct(cs) => {
+          let mut out : Result[Bool, CueError] = Ok(true)
+          for uf in us.fields {
+            if uf.kind != Regular {
+              continue
+            }
+            match uf.constraint {
+              Optional => continue
+              Required => {
+                out = Ok(false)
+                break
+              }
+              Normal =>
+                match find_regular_normal_field(cs.fields, uf.name) {
+                  None => {
+                    out = Ok(false)
+                    break
+                  }
+                  Some(cf) =>
+                    match check_match_result(cf.value, uf.value, budget) {
+                      Err(e) => {
+                        out = Err(e)
+                        break
+                      }
+                      Ok(false) => {
+                        out = Ok(false)
+                        break
+                      }
+                      Ok(true) => ()
+                    }
+                }
+            }
+          }
+          out
+        }
+        _ => Ok(false)
+      }
+    List(ul) =>
+      match cand {
+        List(cl) =>
+          if ul.elems.length() != cl.elems.length() {
+            Ok(false)
+          } else {
+            let mut out : Result[Bool, CueError] = Ok(true)
+            for i in 0..<ul.elems.length() {
+              match check_match_result(cl.elems[i], ul.elems[i], budget) {
+                Err(e) => {
+                  out = Err(e)
+                  break
+                }
+                Ok(false) => {
+                  out = Ok(false)
+                  break
+                }
+                Ok(true) => ()
+              }
+            }
+            out
+          }
+        _ => Ok(false)
+      }
+  }
+  budget.leave_depth()
+  res
+}
+
+///|
+fn pattern_matches_concrete(
+  candidate : Value,
+  pat : Value,
+  budget : EvalBudget,
+) -> Result[Bool, CueError] {
+  let u = unify(candidate, pat, budget)
+  match u {
+    Bottom(errs) =>
+      match first_resource_limit_error(errs) {
+        Some(rl) => return Err(rl)
+        None => return Ok(false)
+      }
+    _ => ()
+  }
+  let u_res = resolve_default(u, budget)
+  match u_res {
+    Bottom(errs) =>
+      match first_resource_limit_error(errs) {
+        Some(rl) => return Err(rl)
+        None => return Ok(false)
+      }
+    _ => ()
+  }
+  check_match_result(candidate, u_res, budget)
+}
+
+///|
+fn format_count_constraint(v : Value) -> String {
+  match v {
+    Int(n) => n.to_string()
+    NumKind(nb) => nb.format()
+    Disjunction(d) => {
+      let buf = StringBuilder()
+      for i, item in d.items {
+        if i > 0 {
+          buf.write_string(" | ")
+        }
+        buf.write_string(format_count_constraint(item.value))
+      }
+      buf.to_string()
+    }
+    _ => value_kind_name(v)
+  }
+}
+
+///|
+/// Validates a concrete `candidate` against all attached `matchN` validator `constraints`.
+///
+/// Each pattern matches iff unifying `candidate` with `pat` and resolving defaults
+/// succeeds, leaves no incomplete/required fields, satisfies any nested `Constrained`
+/// validators, and does NOT materialize new `Regular && Normal` fields (or list
+/// elements) that did not already exist on `candidate`.
+pub fn validate_matchn_value(
+  candidate : Value,
+  constraints : Array[ValidatorConstraint],
+  budget : EvalBudget,
+) -> Result[Value, Array[CueError]] {
+  let int_domain : Value = NumKind(NumBounds::of_kind(Int))
+  let raw_errs : Array[CueError] = []
+  for c in constraints {
+    match c {
+      MatchN(count_constraint, patterns) => {
+        let eff_count = unify(count_constraint, int_domain, budget)
+        match eff_count {
+          Bottom(errs) => {
+            match first_resource_limit_error(errs) {
+              Some(rl) => return Err([rl])
+              None => ()
+            }
+            for e in normalize_bottom_errors(errs) {
+              raw_errs.push(e)
+            }
+            continue
+          }
+          _ => ()
+        }
+        let mut matched = 0
+        for pat in patterns {
+          match pattern_matches_concrete(candidate, pat, budget) {
+            Err(rl) => return Err([rl])
+            Ok(true) => matched += 1
+            Ok(false) => ()
+          }
+        }
+        let count_check = resolve_default(
+          unify(Int(BigInt::from_int(matched)), eff_count, budget),
+          budget,
+        )
+        match count_check {
+          Bottom(errs) => {
+            match first_resource_limit_error(errs) {
+              Some(rl) => return Err([rl])
+              None => ()
+            }
+            let expected = format_count_constraint(eff_count)
+            raw_errs.push(
+              CueError::new(
+                ValueConflict,
+                "matchN: matched \{matched} pattern(s), expected \{expected}",
+              ),
+            )
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  if raw_errs.is_empty() {
+    Ok(candidate)
+  } else {
+    Err(dedup_sorted_errors(raw_errs))
+  }
 }

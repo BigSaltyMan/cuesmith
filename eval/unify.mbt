@@ -13,6 +13,7 @@ fn value_kind_name(v : Value) -> String {
     Struct(_) => "struct"
     List(_) => "list"
     Disjunction(_) => "disjunction"
+    Constrained(inner, _) => value_kind_name(inner)
   }
 }
 
@@ -82,10 +83,22 @@ fn field_allowed_by_rule(
 }
 
 ///|
-/// Validates that every regular non-optional field in `s` is permitted by every
-/// `AllowedSet` in `s.closed_rules` (hidden fields and definitions are exempt).
-pub fn check_struct_closedness(s : StructValue, budget : EvalBudget) -> Value {
-  if s.closed_rules.is_empty() {
+fn is_sorted_strings(arr : Array[String]) -> Bool {
+  for i in 1..<arr.length() {
+    if arr[i - 1].compare(arr[i]) > 0 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn check_struct_closedness_normalized(
+  s : StructValue,
+  rules : Array[AllowedSet],
+  budget : EvalBudget,
+) -> Value {
+  if rules.is_empty() {
     return Struct(s)
   }
   let raw_errs : Array[CueError] = []
@@ -97,7 +110,7 @@ pub fn check_struct_closedness(s : StructValue, budget : EvalBudget) -> Value {
     if f.kind != Regular || f.constraint == Optional {
       continue
     }
-    for rule in s.closed_rules {
+    for rule in rules {
       match budget.consume_step() {
         Err(e) => return bottom_err(ResourceLimit, e.message())
         Ok(_) => ()
@@ -121,6 +134,45 @@ pub fn check_struct_closedness(s : StructValue, budget : EvalBudget) -> Value {
   } else {
     Bottom(dedup_sorted_errors(raw_errs))
   }
+}
+
+///|
+/// Validates that every regular non-optional field in `s` is permitted by every
+/// `AllowedSet` in `s.closed_rules` (hidden fields and definitions are exempt).
+/// Handles unsorted `AllowedSet.fields` safely by sorting unsorted rules at most once.
+pub fn check_struct_closedness(s : StructValue, budget : EvalBudget) -> Value {
+  if s.closed_rules.is_empty() {
+    return Struct(s)
+  }
+  let mut first_unsorted = -1
+  for i, rule in s.closed_rules {
+    if !rule.allow_all && !is_sorted_strings(rule.fields) {
+      first_unsorted = i
+      break
+    }
+  }
+  if first_unsorted < 0 {
+    return check_struct_closedness_normalized(s, s.closed_rules, budget)
+  }
+  let prepared_rules : Array[AllowedSet] = []
+  for i in 0..<first_unsorted {
+    prepared_rules.push(s.closed_rules[i])
+  }
+  let first_rule = s.closed_rules[first_unsorted]
+  let first_sorted = first_rule.fields.copy()
+  first_sorted.sort()
+  prepared_rules.push({ ..first_rule, fields: first_sorted, })
+  for i in (first_unsorted + 1)..<s.closed_rules.length() {
+    let rule = s.closed_rules[i]
+    if rule.allow_all || is_sorted_strings(rule.fields) {
+      prepared_rules.push(rule)
+    } else {
+      let sorted_fields = rule.fields.copy()
+      sorted_fields.sort()
+      prepared_rules.push({ ..rule, fields: sorted_fields, })
+    }
+  }
+  check_struct_closedness_normalized(s, prepared_rules, budget)
 }
 
 ///|
@@ -240,7 +292,12 @@ fn unify_structs(
       _ => ()
     }
   }
-  match check_struct_closedness(result_struct, budget) {
+  match
+    check_struct_closedness_normalized(
+      result_struct,
+      result_struct.closed_rules,
+      budget,
+    ) {
     Bottom(cerrs) => {
       match first_resource_limit_error(cerrs) {
         Some(limit_err) => return Bottom([limit_err])
@@ -387,6 +444,20 @@ pub fn unify(a : Value, b : Value, budget : EvalBudget) -> Value {
     (Bottom(e), _) | (_, Bottom(e)) => Bottom(normalize_bottom_errors(e))
     (Top, x) | (x, Top) => x
     (Disjunction(_), _) | (_, Disjunction(_)) => unify_disjunction(a, b, budget)
+    (Constrained(va, ca), Constrained(vb, cb)) => {
+      let combined : Array[ValidatorConstraint] = []
+      for c in ca {
+        combined.push(c)
+      }
+      for c in cb {
+        combined.push(c)
+      }
+      make_constrained(unify(va, vb, budget), combined, budget)
+    }
+    (Constrained(va, ca), other) =>
+      make_constrained(unify(va, other, budget), ca, budget)
+    (other, Constrained(vb, cb)) =>
+      make_constrained(unify(other, vb, budget), cb, budget)
     (Null, Null) => Null
     (BoolKind, BoolKind) => BoolKind
     (BoolKind, Bool(v)) | (Bool(v), BoolKind) => Bool(v)

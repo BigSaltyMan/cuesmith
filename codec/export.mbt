@@ -47,24 +47,17 @@ fn hash_mix(h : Int, v : Int) -> Int {
 }
 
 ///|
-fn hash_string_sample(h0 : Int, s : String) -> Int {
+const RESOURCE_SCAN_MAX_VISITS : Int = 10_000
+
+///|
+const RESOURCE_SCAN_MIN_DEPTH : Int = 128
+
+///|
+fn hash_string_fnv1a(h0 : Int, s : String) -> Int {
   let len = s.length()
   let mut h = hash_mix(h0, len)
-  if len <= 64 {
-    for i in 0..<len {
-      h = hash_mix(h, s.code_unit_at(i).to_int())
-    }
-  } else {
-    for i in 0..<32 {
-      h = hash_mix(h, s.code_unit_at(i).to_int())
-    }
-    let mid = len / 2
-    for i in (mid - 8)..<(mid + 8) {
-      h = hash_mix(h, s.code_unit_at(i).to_int())
-    }
-    for i in (len - 32)..<len {
-      h = hash_mix(h, s.code_unit_at(i).to_int())
-    }
+  for i in 0..<len {
+    h = hash_mix(h, s.code_unit_at(i).to_int())
   }
   h
 }
@@ -74,9 +67,9 @@ fn cue_error_hash(err : @eval.CueError) -> Int {
   let mut h = hash_mix(-2128831035, error_kind_rank(err.kind))
   h = hash_mix(h, err.path.length())
   for seg in err.path {
-    h = hash_string_sample(h, seg)
+    h = hash_string_fnv1a(h, seg)
   }
-  h = hash_string_sample(h, err.message)
+  h = hash_string_fnv1a(h, err.message)
   match err.span {
     None => hash_mix(h, 0)
     Some(sp) => {
@@ -126,121 +119,59 @@ fn has_resource_limit_error(errs : Array[@eval.CueError]) -> Bool {
 }
 
 ///|
-fn find_resource_limit_in_value_rec(
-  val : @eval.Value,
-  depth : Int,
-  max_depth : Int,
-  visits : Ref[Int],
-  max_visits : Int,
-) -> Array[@eval.CueError]? {
-  if depth >= max_depth || visits.val >= max_visits {
-    return None
-  }
-  visits.val += 1
-  match val {
-    Bottom(errs) => {
-      let rl : Array[@eval.CueError] = []
-      for err in errs {
-        if err.kind == ResourceLimit {
-          rl.push(err)
-        }
-      }
-      if rl.is_empty() {
-        None
-      } else {
-        Some(rl)
-      }
-    }
-    Struct(s) => {
-      for f in s.fields {
-        match
-          find_resource_limit_in_value_rec(
-            f.value,
-            depth + 1,
-            max_depth,
-            visits,
-            max_visits,
-          ) {
-          Some(errs) => return Some(errs)
-          None => ()
-        }
-      }
-      for p in s.patterns {
-        match
-          find_resource_limit_in_value_rec(
-            p.key_constraint,
-            depth + 1,
-            max_depth,
-            visits,
-            max_visits,
-          ) {
-          Some(errs) => return Some(errs)
-          None => ()
-        }
-        match
-          find_resource_limit_in_value_rec(
-            p.value_constraint,
-            depth + 1,
-            max_depth,
-            visits,
-            max_visits,
-          ) {
-          Some(errs) => return Some(errs)
-          None => ()
-        }
-      }
-      None
-    }
-    List(l) => {
-      for elem in l.elems {
-        match
-          find_resource_limit_in_value_rec(
-            elem,
-            depth + 1,
-            max_depth,
-            visits,
-            max_visits,
-          ) {
-          Some(errs) => return Some(errs)
-          None => ()
-        }
-      }
-      match l.tail {
-        Some(tail) =>
-          find_resource_limit_in_value_rec(
-            tail,
-            depth + 1,
-            max_depth,
-            visits,
-            max_visits,
-          )
-        None => None
-      }
-    }
-    Disjunction(d) => {
-      for item in d.items {
-        match
-          find_resource_limit_in_value_rec(
-            item.value,
-            depth + 1,
-            max_depth,
-            visits,
-            max_visits,
-          ) {
-          Some(errs) => return Some(errs)
-          None => ()
-        }
-      }
-      None
-    }
-    _ => None
+fn resource_scan_depth(budget : @eval.EvalBudget) -> Int {
+  let d = budget.limits().max_depth
+  if d > RESOURCE_SCAN_MIN_DEPTH {
+    d
+  } else {
+    RESOURCE_SCAN_MIN_DEPTH
   }
 }
 
 ///|
-fn find_resource_limit_in_value(val : @eval.Value) -> Array[@eval.CueError]? {
-  let visits : Ref[Int] = { val: 0, }
-  find_resource_limit_in_value_rec(val, 0, 128, visits, 10_000)
+fn scan_for_resource_limit(
+  val : @eval.Value,
+  budget : @eval.EvalBudget,
+) -> Array[@eval.CueError]? {
+  match
+    @eval.scan_resource_limit(
+      val,
+      RESOURCE_SCAN_MAX_VISITS,
+      resource_scan_depth(budget),
+    ) {
+    Clean => None
+    Found(err) => Some([err])
+    Exhausted =>
+      Some([
+        @eval.CueError::new(
+          ResourceLimit,
+          "resource limit scan exhausted while inspecting omitted value",
+        ),
+      ])
+  }
+}
+
+///|
+fn scan_constraints_for_resource_limit(
+  cs : Array[@eval.ValidatorConstraint],
+  budget : @eval.EvalBudget,
+) -> Array[@eval.CueError]? {
+  match
+    @eval.scan_constraints_resource_limit(
+      cs,
+      RESOURCE_SCAN_MAX_VISITS,
+      resource_scan_depth(budget),
+    ) {
+    Clean => None
+    Found(err) => Some([err])
+    Exhausted =>
+      Some([
+        @eval.CueError::new(
+          ResourceLimit,
+          "resource limit scan exhausted while inspecting validator constraints",
+        ),
+      ])
+  }
 }
 
 ///|
@@ -352,7 +283,7 @@ fn check_concrete_rec(
     }
     Disjunction(d) => {
       for item in d.items {
-        match find_resource_limit_in_value(item.value) {
+        match scan_for_resource_limit(item.value, budget) {
           Some(rl_errs) => {
             budget.leave_depth()
             return (@eval.Bottom(rl_errs), rl_errs)
@@ -370,6 +301,39 @@ fn check_concrete_rec(
         (val, [err])
       }
     }
+    Constrained(inner, cs) => {
+      match scan_constraints_for_resource_limit(cs, budget) {
+        Some(rl_errs) => {
+          budget.leave_depth()
+          return (@eval.Bottom(rl_errs), rl_errs)
+        }
+        None => ()
+      }
+      match inner {
+        Top => {
+          let err = @eval.CueError::new(
+            Incomplete,
+            "incomplete value: \{format_value(val)}",
+          )
+          (val, [err])
+        }
+        _ => {
+          let (cv, sub_errs) = check_concrete_rec(inner, budget)
+          if has_resource_limit_error(sub_errs) {
+            budget.leave_depth()
+            return (@eval.Bottom(sub_errs), sub_errs)
+          }
+          if !sub_errs.is_empty() {
+            (val, sub_errs)
+          } else {
+            match @eval.validate_matchn_value(cv, cs, budget) {
+              Ok(validated) => (validated, [])
+              Err(val_errs) => (@eval.Bottom(val_errs), val_errs)
+            }
+          }
+        }
+      }
+    }
     Struct(s) => {
       let sorted = s.fields.copy()
       sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.name, b.name) })
@@ -378,7 +342,7 @@ fn check_concrete_rec(
       for f in sorted {
         match f.kind {
           Def | Hidden | HiddenDef =>
-            match find_resource_limit_in_value(f.value) {
+            match scan_for_resource_limit(f.value, budget) {
               Some(rl_errs) => {
                 budget.leave_depth()
                 return (@eval.Bottom(rl_errs), rl_errs)
@@ -388,7 +352,7 @@ fn check_concrete_rec(
           Regular =>
             match f.constraint {
               Optional =>
-                match find_resource_limit_in_value(f.value) {
+                match scan_for_resource_limit(f.value, budget) {
                   Some(rl_errs) => {
                     budget.leave_depth()
                     return (@eval.Bottom(rl_errs), rl_errs)
@@ -396,7 +360,7 @@ fn check_concrete_rec(
                   None => continue
                 }
               Required => {
-                match find_resource_limit_in_value(f.value) {
+                match scan_for_resource_limit(f.value, budget) {
                   Some(rl_errs) => {
                     budget.leave_depth()
                     return (@eval.Bottom(rl_errs), rl_errs)
@@ -425,19 +389,30 @@ fn check_concrete_rec(
         }
       }
       for p in s.patterns {
-        match find_resource_limit_in_value(p.key_constraint) {
+        match scan_for_resource_limit(p.key_constraint, budget) {
           Some(rl_errs) => {
             budget.leave_depth()
             return (@eval.Bottom(rl_errs), rl_errs)
           }
           None => ()
         }
-        match find_resource_limit_in_value(p.value_constraint) {
+        match scan_for_resource_limit(p.value_constraint, budget) {
           Some(rl_errs) => {
             budget.leave_depth()
             return (@eval.Bottom(rl_errs), rl_errs)
           }
           None => ()
+        }
+      }
+      for r in s.closed_rules {
+        for pat in r.patterns {
+          match scan_for_resource_limit(pat, budget) {
+            Some(rl_errs) => {
+              budget.leave_depth()
+              return (@eval.Bottom(rl_errs), rl_errs)
+            }
+            None => ()
+          }
         }
       }
       let out = @eval.Value::Struct(
@@ -462,7 +437,7 @@ fn check_concrete_rec(
       }
       match l.tail {
         Some(tail) =>
-          match find_resource_limit_in_value(tail) {
+          match scan_for_resource_limit(tail, budget) {
             Some(rl_errs) => {
               budget.leave_depth()
               return (@eval.Bottom(rl_errs), rl_errs)
@@ -1539,6 +1514,28 @@ fn write_struct_body(
 }
 
 ///|
+fn write_validator_constraint(
+  buf : StringBuilder,
+  c : @eval.ValidatorConstraint,
+  level : Int,
+) -> Unit {
+  match c {
+    MatchN(count_c, pats) => {
+      buf.write_string("matchN(")
+      write_formatted_value(buf, count_c, level)
+      buf.write_string(", [")
+      for i, pat in pats {
+        if i > 0 {
+          buf.write_string(", ")
+        }
+        write_formatted_value(buf, pat, level)
+      }
+      buf.write_string("])")
+    }
+  }
+}
+
+///|
 fn write_formatted_value(
   buf : StringBuilder,
   val : @eval.Value,
@@ -1625,7 +1622,11 @@ fn write_formatted_value(
             write_formatted_value(buf, item.value, level)
             buf.write_char(')')
           }
-          NumKind(_) | StringKind(_, _) | BytesKind(_) | Struct(_) if item.is_default => {
+          NumKind(_)
+          | StringKind(_, _)
+          | BytesKind(_)
+          | Struct(_)
+          | Constrained(_, _) if item.is_default => {
             let sub_buf = StringBuilder()
             write_formatted_value(sub_buf, item.value, level)
             let sub = sub_buf.to_string()
@@ -1638,6 +1639,32 @@ fn write_formatted_value(
             }
           }
           _ => write_formatted_value(buf, item.value, level)
+        }
+      }
+    Constrained(inner, cs) =>
+      if inner == Top {
+        if cs.is_empty() {
+          buf.write_char('_')
+        } else {
+          for i, c in cs {
+            if i > 0 {
+              buf.write_string(" & ")
+            }
+            write_validator_constraint(buf, c, level)
+          }
+        }
+      } else {
+        match inner {
+          Disjunction(_) => {
+            buf.write_char('(')
+            write_formatted_value(buf, inner, level)
+            buf.write_char(')')
+          }
+          _ => write_formatted_value(buf, inner, level)
+        }
+        for c in cs {
+          buf.write_string(" & ")
+          write_validator_constraint(buf, c, level)
         }
       }
   }
