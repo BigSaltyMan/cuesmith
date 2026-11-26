@@ -4,68 +4,85 @@ Pure MoonBit implementation of **CUE (Configure, Unify, Execute)**, a configurat
 
 See [`PLAN.md`](./PLAN.md) for the full project architecture and four-week roadmap.
 
-## Current Scope (Phase 1 Complete — `syntax` Package & Root Facade)
+## Current Scope (Phase 2 Complete — Core Lattice Evaluator & JSON Export)
 
-Phase 1 implements the full pure-MoonBit CUE frontend with zero external dependencies beyond `moonbitlang/core`:
+MoonCUE currently implements Phases 1 and 2 in pure MoonBit with zero external dependencies beyond `moonbitlang/core`:
 
-- **Full CUE lexer** (`syntax/token.mbt`, `syntax/lexer.mbt`):
-  - Line comments (`//`), 0-based UTF-8 byte offsets with 1-based line/column spans (`Position`, `Span`), and structured lexical diagnostics (`LexError`, `LexErrorKind`)
-  - Identifiers, definitions (`#Def`), hidden fields (`_hidden`), hidden definitions (`_#Def`), top (`_`), bottom (`_|_`), and keywords (`null`, `true`, `false`, `package`, `import`, `let`, `for`, `in`, `if`)
-  - Numeric literals: decimal, `0x` hex, `0o` octal, `0b` binary (with `_` separators), SI/IEC multipliers (`K`, `M`, `G`, `T`, `P`, `Ki`, `Mi`, `Gi`, `Ti`, `Pi`), scientific notation, and leading/trailing-dot floats
-  - Normal, multiline (`"""..."""`, `'''...'''` with CUE indentation stripping), and raw (`#"..."#`, `##"""..."""##`, `#'...'#`) strings & bytes literals, arbitrary nested string/bytes interpolation `\(...)`, and full Unicode (`\uXXXX`, `\UXXXXXXXX`) and byte (`\xXX`, `\NNN`) escape decoding
-  - Operators (`&&`, `||`, `&`, `|`, bounds `< <= > >= !=`, regex `=~ !~`, arithmetic, defaults `*`) and attributes `@name(...)`
-- **Complete CUE AST & recursive-descent parser** (`syntax/ast.mbt`, `syntax/parser.mbt`):
-  - Strict JSON superset compatibility and automatic comma insertion from token line spans
-  - File-level attributes, `package` clauses, and single/grouped/aliased `import` declarations
-  - Definitions, hidden, optional (`?`), required (`!`), quoted, dynamic (`(expr)`, `"\(k)"`), pattern (`[string]: T`), chained shorthand (`a: b: c`), and aliased (`X=a: v`) fields; `let` bindings; embeddings; ellipsis (`...`); struct & list comprehensions (`for`, `if`, `let`)
-  - Open lists (`[T, ...U]`), selectors, indexing, slicing, calls, expression aliases (`X=expr`), all 7 CUE binary precedence levels (including contextual `div`/`mod`/`quo`/`rem`), unified `SyntaxError` diagnostics (`Lex`/`Parse`) with exact `Span` and `message()`, and a bounded recursion depth guard
-- **Canonical `cue fmt`-style formatter** (`syntax/format.mbt`):
-  - `format`, `format_file`, and `format_expr` with tab indentation, minimal precedence-aware parenthesization, collision-safe unary and alias formatting, and idempotent output (`format(format(src)) == format(src)`)
-- **Root facade API** (`mooncue.mbt`):
+- **Frontend (`syntax`)**:
+  - Full CUE lexer (`syntax/token.mbt`, `syntax/lexer.mbt`) with UTF-8 byte-offset spans, numeric bases & SI/IEC multipliers, normal/multiline/raw strings & bytes, nested interpolation `\(...)`, and structured `LexError` diagnostics.
+  - Complete recursive-descent CUE AST & parser (`syntax/ast.mbt`, `syntax/parser.mbt`) with JSON superset support, automatic comma insertion, definitions, hidden/optional/required/pattern/aliased fields, `let` bindings, embeddings, ellipsis, comprehensions (parsed), open lists, all 7 binary precedence levels, and bounded recursion depth.
+  - Canonical `cue fmt`-style formatter (`syntax/format.mbt`) with idempotent output.
+- **Core Lattice Evaluator (`eval`)**:
+  - Full CUE value lattice (`eval/value.mbt`): `Top` (`_`), `Bottom` (`_|_`) with structured multi-error `CueError` diagnostics and exact field dot-paths, `null`, `bool`, `int`/`float`/`number` (`BigInt` + finite `Double`), `string`, `bytes`, open/closed structs, open/closed lists, and disjunctions (`|`) with defaults (`*`).
+  - Exact numeric, string, and bytes bounds simplification & contradiction detection (`eval/bounds.mbt`), plus a pure-MoonBit NFA regex engine (`eval/regex.mbt`) for `=~` and `!~` constraints.
+  - Commutative, associative, idempotent unification (`&`) and AND-of-ORs struct closedness propagation (`eval/unify.mbt`), disjunction distribution & default resolution (`eval/disjunction.mbt`), cycle detection, expression evaluation (arithmetic, comparisons, interpolation, selectors, indexing, slicing, core builtins `len`, `close`, `and`, `or`, `div`, `mod`, `quo`, `rem`), and bounded `EvalLimits` resource guardrails (`eval/limits.mbt`).
+- **Validation & JSON Codec (`codec`)**:
+  - Concreteness checking (`check_concrete`), deterministic RFC 8259 JSON export (`export_json_value`, `export_json`) with compact or indented output and base64-encoded `bytes`, strict RFC 8259 JSON input validation (`validate_strict_json`), `vet` / `vet_json` (including `-d` definition targeting via `def_name`), and canonical evaluated-value formatting (`format_value`).
+- **Root Facade API (`mooncue.mbt`)**:
   - `@mooncue.tokenize(source)` — tokenize CUE source into `Array[@syntax.Token]`
   - `@mooncue.parse(source)` — parse a CUE file into `@syntax.File`
   - `@mooncue.parse_expr(source)` — parse a standalone CUE expression into `@syntax.Expr`
-  - `@mooncue.format(source)` — parse and format CUE source into canonical `cue fmt`-style text
-- **Tests & multi-target CI**:
-  - Positive and negative test suites across lexer, parser, formatter, and root facade (`syntax/lexer_test.mbt`, `syntax/parser_test.mbt`, `syntax/format_test.mbt`, `mooncue_test.mbt`), covering strict JSON superset documents, error spans, formatting idempotency, and realistic Kubernetes/CI CUE round-trips
-  - GitHub Actions CI (`.github/workflows/ci.yml`) checking formatting and running `--deny-warn` checks and tests on `wasm-gc`, `js`, and `native`
+  - `@mooncue.format(source)` — format CUE source into canonical `cue fmt`-style text
+  - `@mooncue.eval(source, limits?)` — evaluate a CUE source string into `@eval.Value`
+  - `@mooncue.eval_all(sources, limits?)` — evaluate and unify multiple CUE sources in one package scope
+  - `@mooncue.vet(schema, data, def_name?, limits?)` — validate CUE data against a CUE schema and verify concreteness
+  - `@mooncue.vet_json(schema, json_data, def_name?, limits?)` — validate strict JSON data against a CUE schema
+  - `@mooncue.export_json(sources, limits?, indent?)` — unify CUE sources and export deterministic JSON
+  - `@mooncue.format_value(val)` — format an evaluated `@eval.Value` as canonical CUE text
 
 ## Usage
 
 ```moonbit
-let src =
-  #|package config
-  #|
+// 1. Validate external JSON configuration against a CUE schema
+let schema =
   #|#Server: {
   #|  host: string | *"127.0.0.1"
   #|  port: int & >=1 & <=65535
   #|  tls?: bool
   #|}
-  #|
-  #|server: #Server & {port: 8080}
+  #|server: #Server
+let data =
+  #|{"server": {"port": 8080}}
 
-match @mooncue.parse(src) {
-  Ok(file) => {
-    // Inspect parsed package clause, imports, and declarations
-    ignore(file.decls.length())
-  }
-  Err(err) => println(err.message())
+match @mooncue.vet_json(schema, data) {
+  Ok(val) => println(@mooncue.format_value(val))
+  Err(errs) =>
+    for err in errs {
+      println(err.format())
+    }
 }
 
-match @mooncue.format(src) {
-  Ok(formatted) => println(formatted)
-  Err(err) => println(err.message())
+// 2. Unify base configuration with an environment overlay and export JSON
+let base_cue =
+  #|#Service: {
+  #|  name: string
+  #|  replicas: int & >=1 | *1
+  #|  env: "dev" | "staging" | "prod" | *"dev"
+  #|}
+  #|service: #Service & {name: "api"}
+let prod_overlay_cue =
+  #|service: {
+  #|  replicas: 4
+  #|  env: "prod"
+  #|}
+
+match @mooncue.export_json([base_cue, prod_overlay_cue], indent=2) {
+  Ok(json_text) => println(json_text)
+  Err(errs) =>
+    for err in errs {
+      println(err.format())
+    }
 }
 ```
 
 ## Not Yet Implemented
 
-The following roadmap items are planned for Phases 2–4 and are **not** yet implemented:
+The following roadmap items are planned for Phases 3–4 and are **not** yet implemented:
 
-- Lattice evaluator (`eval`): value unification (`&`), disjunction (`|`) and default propagation, numeric/regex bounds simplification, comprehension evaluation, cycle detection, and bounded `EvalLimits`
-- Closedness semantics (`#Definition`, `close(...)`, `...`, pattern constraints)
-- Global builtins and standard library packages (`strings`, `list`, `math`, `struct`, `regexp`, `encoding/*`, `net`, `time`)
-- Codecs (`JSON` / `YAML` export, `vet` validation, JSON Schema conversion) and official `cue` CLI differential oracle
+- Comprehension evaluation (`for` / `if` / `let` struct & list comprehensions — parsed in `syntax`, evaluation pending)
+- Additional builtins (`matchN`) and standard library packages (`strings`, `list`, `math`, `struct`, `regexp`, `encoding/*`, `net`, `time`)
+- Additional codecs (`YAML` export/import and `JSON Schema` bidirectional conversion)
+- Official `cue` CLI differential oracle suite
 - Native CLI (`cmd/mooncue`) and zero-backend browser Lattice Playground (`cmd/playground`, `examples/web-playground`)
 
 ## Development Commands

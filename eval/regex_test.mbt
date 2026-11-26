@@ -1,0 +1,719 @@
+///|
+fn assert_matches(pattern : String, input : String) -> Unit raise {
+  match @eval.regex_match(pattern, input) {
+    Ok(true) => ()
+    Ok(false) =>
+      fail("expected pattern \"" + pattern + "\" to match \"" + input + "\"")
+    Err(e) => fail("unexpected compile error for \"" + pattern + "\": " + e)
+  }
+}
+
+///|
+fn assert_not_matches(pattern : String, input : String) -> Unit raise {
+  match @eval.regex_match(pattern, input) {
+    Ok(false) => ()
+    Ok(true) =>
+      fail(
+        "expected pattern \"" + pattern + "\" NOT to match \"" + input + "\"",
+      )
+    Err(e) => fail("unexpected compile error for \"" + pattern + "\": " + e)
+  }
+}
+
+///|
+fn assert_compile_err(pattern : String) -> Unit raise {
+  match @eval.compile_regex(pattern) {
+    Err(_) => ()
+    Ok(_) =>
+      fail("expected compile error for invalid pattern \"" + pattern + "\"")
+  }
+}
+
+///|
+fn repeat_str(s : String, count : Int) -> String {
+  let buf = StringBuilder()
+  for _ in 0..<count {
+    buf.write_string(s)
+  }
+  buf.to_string()
+}
+
+///|
+test "basic literals and unanchored substring vs anchored semantics" {
+  assert_matches("ell", "hello")
+  assert_not_matches("^ell$", "hello")
+  assert_matches("^hello$", "hello")
+  assert_matches("^hel", "hello")
+  assert_matches("llo$", "hello")
+  assert_not_matches("^llo", "hello")
+  assert_not_matches("hel$", "hello")
+
+  assert_matches("", "")
+  assert_matches("", "anything")
+  assert_matches("^$", "")
+  assert_not_matches("^$", "a")
+  assert_matches("$", "abc")
+  assert_matches("^", "abc")
+
+  // Alternation with anchors
+  assert_matches("^a|b$", "axxx")
+  assert_matches("^a|b$", "xxxb")
+  assert_not_matches("^a|b$", "xaxbx")
+}
+
+///|
+test "anchors \\A, \\z, \\b, \\B and multiline (?m)" {
+  assert_not_matches("^bar$", "foo\nbar\nbaz")
+  assert_matches("(?m)^bar$", "foo\nbar\nbaz")
+  assert_matches("(?m)^foo$", "foo\nbar\nbaz")
+  assert_matches("(?m)^baz$", "foo\nbar\nbaz")
+  assert_not_matches("(?m)^qux$", "foo\nbar\nbaz")
+
+  // Trailing empty line under (?m)
+  assert_matches("(?m)^$", "a\n\nb")
+  assert_matches("(?m)^$", "a\n")
+  assert_not_matches("(?m)^$", "abc")
+
+  // \A and \z are unaffected by (?m)
+  assert_matches("\\Afoo\\z", "foo")
+  assert_not_matches("\\Afoo\\z", "foo\nbar")
+  assert_not_matches("(?m)\\Abar\\z", "foo\nbar\nbaz")
+  assert_matches("(?m)\\Afoo", "foo\nbar")
+  assert_matches("(?m)baz\\z", "foo\nbaz")
+  assert_not_matches("(?m)foo\\z", "foo\nbar")
+
+  // Word boundaries \b and \B
+  assert_matches("\\bcat\\b", "cat")
+  assert_matches("\\bcat\\b", "a cat!")
+  assert_not_matches("\\bcat\\b", "catalog")
+  assert_not_matches("\\bcat\\b", "scat")
+  assert_matches("\\Bcat\\B", "scatters")
+  assert_not_matches("\\Bcat\\B", "cat")
+  assert_not_matches("\\Bcat\\B", "catalog")
+  assert_matches("\\B", "")
+  assert_not_matches("\\b", "")
+}
+
+///|
+test "inline flags (?i), (?m), (?s), negation, and scoped groups" {
+  // Case-insensitive (?i)
+  assert_not_matches("hello", "HELLO")
+  assert_matches("(?i)hello", "HELLO")
+  assert_matches("(?i)hello", "HeLLo")
+  assert_matches("(?i)a(?-i)b", "Ab")
+  assert_not_matches("(?i)a(?-i)b", "AB")
+
+  // Scoped flag groups
+  assert_matches("(?i:abc)def", "ABCdef")
+  assert_matches("(?i:abc)def", "abcdef")
+  assert_not_matches("(?i:abc)def", "abcDEF")
+  assert_matches("(?i)(?-i:abc)def", "abcDEF")
+  assert_not_matches("(?i)(?-i:abc)def", "ABCdef")
+
+  // Group boundary restores flags, alternation within same group preserves them
+  assert_matches("((?i)a)b", "Ab")
+  assert_not_matches("((?i)a)b", "AB")
+  assert_matches("(?i)a|b", "B")
+  assert_matches("((?i)a)|b", "A")
+  assert_matches("((?i)a)|b", "b")
+  assert_not_matches("((?i)a)|b", "B")
+  assert_matches("a|(?i)b", "B")
+  assert_not_matches("a|(?i)b", "A")
+
+  // Case-insensitive character classes including negated classes
+  assert_matches("(?i)^[a-z]+$", "HelloWorld")
+  assert_not_matches("(?i)^[^a-z]$", "M")
+  assert_not_matches("(?i)^[^a-z]$", "m")
+  assert_matches("(?i)^[^a-z]$", "5")
+  assert_matches("(?i)^[Z-a]$", "z")
+  assert_matches("(?i)^[Z-a]$", "A")
+
+  // Dotall (?s)
+  assert_not_matches("^a.b$", "a\nb")
+  assert_matches("(?s)^a.b$", "a\nb")
+  assert_matches("^(?s:.).$", "\na")
+  assert_not_matches("^(?s:.).$", "\n\n")
+  assert_matches("(?s)a.(?-s).", "a\nb")
+  assert_not_matches("(?s)a.(?-s).", "a\n\n")
+
+  // Combined flags (?ims)
+  assert_matches("(?ims)^a.b$", "prefix\nA\nB\nsuffix")
+  assert_not_matches("(?m)(?-m:^bar$)", "foo\nbar\nbaz")
+}
+
+///|
+test "alternation, grouping, and non-capturing groups" {
+  assert_matches("^(cat|dog|bird)$", "dog")
+  assert_not_matches("^(cat|dog|bird)$", "fish")
+  assert_matches("^(?:ab|cd)+$", "ababcdab")
+  assert_not_matches("^(?:ab|cd)+$", "abce")
+  assert_matches("^a(|b)c$", "ac")
+  assert_matches("^a(|b)c$", "abc")
+  assert_matches("^()$", "")
+  assert_matches("a|", "xyz")
+  assert_matches("|a", "xyz")
+}
+
+///|
+test "quantifiers greedy, lazy, counted, and empty-loop cycle safety" {
+  // *, +, ?
+  assert_matches("^a*b$", "b")
+  assert_matches("^a*b$", "aaaab")
+  assert_not_matches("^a+b$", "b")
+  assert_matches("^a+b$", "ab")
+  assert_matches("^a?b$", "b")
+  assert_matches("^a?b$", "ab")
+  assert_not_matches("^a?b$", "aab")
+
+  // {m}, {m,}, {m,n}
+  assert_matches("^a{0}b$", "b")
+  assert_not_matches("^a{0}b$", "ab")
+  assert_matches("^a{0,0}b$", "b")
+  assert_matches("^a{3}$", "aaa")
+  assert_not_matches("^a{3}$", "aa")
+  assert_not_matches("^a{3}$", "aaaa")
+  assert_not_matches("^a{2,}$", "a")
+  assert_matches("^a{2,}$", "aa")
+  assert_matches("^a{2,}$", "aaaaaaa")
+  assert_matches("^a{0,}$", "")
+  assert_matches("^a{1,}$", "a")
+  assert_not_matches("^a{1,}$", "")
+  assert_matches("^a{2,4}$", "aa")
+  assert_matches("^a{2,4}$", "aaa")
+  assert_matches("^a{2,4}$", "aaaa")
+  assert_not_matches("^a{2,4}$", "a")
+  assert_not_matches("^a{2,4}$", "aaaaa")
+  assert_matches("^a{0,2}$", "")
+  assert_matches("^a{0,2}$", "aa")
+  assert_not_matches("^a{0,2}$", "aaa")
+
+  // Lazy quantifiers have identical boolean match semantics
+  assert_matches("^a*?b$", "aaab")
+  assert_matches("^a+?b$", "aaab")
+  assert_not_matches("^a+?b$", "b")
+  assert_matches("^a??b$", "b")
+  assert_matches("^a??b$", "ab")
+  assert_matches("^a{1,3}?b$", "aab")
+  assert_not_matches("^a{1,3}?b$", "aaaab")
+  assert_matches("^a{2,}?b$", "aaaab")
+
+  // Empty-match loops must never infinite-loop
+  assert_matches("(a*)*", "")
+  assert_matches("(a*)*", "aaaa")
+  assert_matches("^(a*)*$", "aaaa")
+  assert_not_matches("^(a*)*b$", "aaaa")
+  assert_matches("^(|a)*$", "aaa")
+  assert_not_matches("^(|a)*$", "aab")
+  assert_matches("^(|)*$", "")
+  assert_not_matches("^(|)*$", "a")
+  assert_matches("^(?:)*$", "")
+  assert_matches("^()+$", "")
+  assert_matches("^*a$", "a")
+  assert_matches("^+a$", "a")
+}
+
+///|
+test "character classes, shorthands, escapes, and edge cases" {
+  // Basic classes and ranges
+  assert_matches("^[abc]+$", "cabba")
+  assert_not_matches("^[abc]+$", "cabd")
+  assert_matches("^[a-z0-9_-]+$", "foo_bar-09")
+
+  // Negated class matches newline
+  assert_matches("^[^a]$", "\n")
+  assert_not_matches("^[^a]$", "a")
+
+  // Literal ']' at first position and literal '-' at start/end
+  assert_matches("^[]a]+$", "]a]]a")
+  assert_not_matches("^[]a]+$", "b")
+  assert_not_matches("^[^]a]$", "]")
+  assert_not_matches("^[^]a]$", "a")
+  assert_matches("^[^]a]$", "b")
+  assert_matches("^[]-a]$", "^")
+  assert_matches("^[-a]+$", "-a-")
+  assert_matches("^[a-]+$", "a-a-")
+  assert_matches("^[-]$", "-")
+  assert_not_matches("^[^-a]$", "-")
+  assert_matches("^[a-z-0]+$", "a-0z")
+  assert_matches("^[a\\-z]+$", "a-z")
+  assert_not_matches("^[a\\-z]$", "m")
+  assert_matches("^[a\\]b]+$", "a]b")
+  assert_matches("^[[]$", "[")
+
+  // Shorthands outside and inside [...]
+  assert_matches("^\\d+$", "0123456789")
+  assert_not_matches("^\\d+$", "12a")
+  assert_matches("^\\D+$", "abc!")
+  assert_not_matches("^\\D$", "5")
+  assert_matches("^\\w+$", "Az_09")
+  assert_not_matches("^\\w+$", "a-b")
+  assert_matches("^\\W+$", " -!@")
+  assert_matches("^\\s+$", " \t\n\r\u{0c}")
+  assert_not_matches("^\\s$", "a")
+  assert_matches("^\\S+$", "abc123!")
+  assert_matches("^[\\d_]+$", "1_2_3")
+  assert_not_matches("^[\\d_]+$", "1a2")
+  assert_matches("^[^\\d\\s]+$", "abc!")
+  assert_not_matches("^[^\\d\\s]$", "5")
+  assert_not_matches("^[^\\d\\s]$", " ")
+  assert_matches("^[\\d-a]+$", "5-a")
+
+  // Control, hex, Unicode, and metacharacter escapes
+  assert_matches("^\\n\\r\\t\\f\\v\\a$", "\n\r\t\u{0c}\u{0b}\u{07}")
+  assert_matches("^\\x41\\x62$", "Ab")
+  assert_matches("^\\u0041\\u0062$", "Ab")
+  assert_matches("^\\x{41}\\x{0062}$", "Ab")
+  assert_matches("^[\\x61-\\x7a]+$", "hello")
+  assert_matches(
+    "^\\.\\*\\+\\?\\\\\\(\\)\\[\\]\\{\\}\\|\\^\\$\\-$", ".*+?\\()[]{}|^$-",
+  )
+
+  // Literal '{' / '}' when not a quantifier (RE2 / JSON compatibility)
+  assert_matches("^{\"a\":1}$", "{\"a\":1}")
+  assert_matches("^a{foo}$", "a{foo}")
+}
+
+///|
+test "Unicode codepoints (BMP and astral plane)" {
+  assert_matches("^[\\u4e00-\\u9fff]+$", "中文测试")
+  assert_not_matches("^[\\u4e00-\\u9fff]+$", "中文123")
+  assert_matches("^..$", "中文")
+  assert_matches("^.$", "🚀")
+  assert_matches("^\\x{1F680}$", "🚀")
+  assert_matches("^\\u{1F680}$", "🚀")
+  assert_matches("^[\\x{1F600}-\\x{1F6FF}]+$", "😀🚀")
+  assert_matches("é.*🚀.*世", "héllo 🚀 世界")
+}
+
+///|
+test "real-world CUE schema patterns" {
+  // Kubernetes / RFC 1123 DNS label
+  let dns = "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+  assert_matches(dns, "a")
+  assert_matches(dns, "my-service-01")
+  assert_not_matches(dns, "")
+  assert_not_matches(dns, "-bad")
+  assert_not_matches(dns, "bad-")
+  assert_not_matches(dns, "BadCase")
+  assert_not_matches(dns, "bad_underscore")
+
+  // Semver
+  let semver = "^v?[0-9]+\\.[0-9]+\\.[0-9]+$"
+  assert_matches(semver, "1.2.3")
+  assert_matches(semver, "v0.10.13")
+  assert_not_matches(semver, "1.2")
+  assert_not_matches(semver, "v1.2.3-rc1")
+
+  // ISO-8601 date
+  let iso_date = "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+  assert_matches(iso_date, "2026-11-25")
+  assert_not_matches(iso_date, "26-11-25")
+  assert_not_matches(iso_date, "2026-11-25T00:00:00Z")
+
+  // Hex color
+  let hex_color = "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+  assert_matches(hex_color, "#fff")
+  assert_matches(hex_color, "#1a2B3c")
+  assert_not_matches(hex_color, "#1234")
+  assert_not_matches(hex_color, "123456")
+  assert_not_matches(hex_color, "#gggggg")
+
+  // Email-like pattern
+  let email = "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"
+  assert_matches(email, "alice.smith+dev@example.co.uk")
+  assert_not_matches(email, "not-an-email")
+  assert_not_matches(email, "user@localhost")
+  assert_not_matches(email, "@example.com")
+}
+
+///|
+struct HolderWithRegex {
+  re : @eval.CompiledRegex
+} derive(Eq, Debug)
+
+///|
+test "CompiledRegex pattern, Eq, and Debug usability" {
+  let r1 = match @eval.compile_regex("^foo[0-9]+$") {
+    Ok(r) => r
+    Err(e) => fail("unexpected error: " + e)
+  }
+  let r2 = match @eval.compile_regex("^foo[0-9]+$") {
+    Ok(r) => r
+    Err(e) => fail("unexpected error: " + e)
+  }
+  let r3 = match @eval.compile_regex("^bar$") {
+    Ok(r) => r
+    Err(e) => fail("unexpected error: " + e)
+  }
+  assert_eq(r1.pattern(), "^foo[0-9]+$")
+  assert_true(r1.is_match("foo42"))
+  assert_false(r1.is_match("bar42"))
+  assert_eq(r1, r2)
+  assert_not_eq(r1, r3)
+
+  let h1 : HolderWithRegex = { re: r1, }
+  let h2 : HolderWithRegex = { re: r2, }
+  assert_eq(h1, h2)
+}
+
+///|
+test "RegexConstraints unification, contradiction, matching, formatting, and lattice laws" {
+  let empty = @eval.RegexConstraints::empty()
+  assert_true(empty.is_empty())
+  assert_eq(empty.format(), "")
+  assert_true(empty.matches("anything") is Ok(_))
+
+  // Validation on construction
+  assert_true(@eval.RegexConstraints::from_match("[unclosed") is Err(_))
+  assert_true(@eval.RegexConstraints::from_not_match("(unclosed") is Err(_))
+
+  let a = match @eval.RegexConstraints::from_match("^foo") {
+    Ok(c) => c
+    Err(e) => fail(e)
+  }
+  let b = match @eval.RegexConstraints::from_match("bar$") {
+    Ok(c) => c
+    Err(e) => fail(e)
+  }
+  let c = match @eval.RegexConstraints::from_not_match("bad") {
+    Ok(c) => c
+    Err(e) => fail(e)
+  }
+  let not_a = match @eval.RegexConstraints::from_not_match("^foo") {
+    Ok(c) => c
+    Err(e) => fail(e)
+  }
+
+  // Identity
+  assert_eq(a.unify(empty), Ok(a))
+  assert_eq(empty.unify(a), Ok(a))
+
+  // Idempotence
+  assert_eq(a.unify(a), Ok(a))
+
+  // Commutativity
+  let ab = a.unify(b)
+  let ba = b.unify(a)
+  assert_eq(ab, ba)
+
+  // Associativity
+  let ab_val = match ab {
+    Ok(v) => v
+    Err(e) => fail(e)
+  }
+  let bc_val = match b.unify(c) {
+    Ok(v) => v
+    Err(e) => fail(e)
+  }
+  let abc_left = ab_val.unify(c)
+  let abc_right = a.unify(bc_val)
+  assert_eq(abc_left, abc_right)
+
+  let combined = match abc_left {
+    Ok(v) => v
+    Err(e) => fail(e)
+  }
+  assert_false(combined.is_empty())
+  assert_eq(combined.positive, ["^foo", "bar$"])
+  assert_eq(combined.negative, ["bad"])
+  assert_eq(combined.format(), "=~\"^foo\" & =~\"bar$\" & !~\"bad\"")
+
+  // Matching semantics
+  assert_true(combined.matches("foo-ok-bar") is Ok(_))
+  assert_true(combined.matches("nope-bar") is Err(_))
+  assert_true(combined.matches("foo-bad-bar") is Err(_))
+
+  // Contradiction: =~"^foo" & !~"^foo" (commutative even on Err)
+  let clash1 = a.unify(not_a)
+  let clash2 = not_a.unify(a)
+  assert_true(clash1 is Err(_))
+  assert_eq(clash1, clash2)
+
+  // Formatting properly escapes backslashes and quotes in CUE strings
+  let escaped = match @eval.RegexConstraints::from_match("^v\\.[0-9]+$") {
+    Ok(v) => v
+    Err(e) => fail(e)
+  }
+  assert_eq(escaped.format(), "=~\"^v\\\\.[0-9]+$\"")
+}
+
+///|
+test "invalid regex syntax returns clean Err" {
+  // Unbalanced parentheses and brackets
+  assert_compile_err("(")
+  assert_compile_err(")")
+  assert_compile_err("(abc")
+  assert_compile_err("abc)")
+  assert_compile_err("((a)")
+  assert_compile_err("(a))")
+  assert_compile_err("[")
+  assert_compile_err("[abc")
+  assert_compile_err("[]")
+  assert_compile_err("[^]")
+
+  // Invalid character class ranges and escapes
+  assert_compile_err("[z-a]")
+  assert_compile_err("[9-0]")
+  assert_compile_err("[a-\\d]")
+  assert_compile_err("[\\A]")
+  assert_compile_err("[\\b]")
+  assert_compile_err("[a-\\")
+
+  // Invalid quantifiers
+  assert_compile_err("*")
+  assert_compile_err("+")
+  assert_compile_err("?")
+  assert_compile_err("{2}")
+  assert_compile_err("a{5,2}")
+  assert_compile_err("a**")
+  assert_compile_err("a+*")
+  assert_compile_err("a*??")
+  assert_compile_err("a{1,2}*")
+  assert_compile_err("a{1,2}{3}")
+  assert_compile_err("(?i)*")
+
+  // Trailing backslash and invalid escapes
+  assert_compile_err("\\")
+  assert_compile_err("abc\\")
+  assert_compile_err("\\q")
+  assert_compile_err("\\1")
+  assert_compile_err("\\x")
+  assert_compile_err("\\x4")
+  assert_compile_err("\\xGG")
+  assert_compile_err("\\x{}")
+  assert_compile_err("\\x{41")
+  assert_compile_err("\\x{110000}")
+  assert_compile_err("\\x{D800}")
+  assert_compile_err("\\u123")
+  assert_compile_err("\\uD800")
+
+  // Invalid inline flags and unsupported group syntax
+  assert_compile_err("(?q)")
+  assert_compile_err("(?q:a)")
+  assert_compile_err("(?)")
+  assert_compile_err("(?-)")
+  assert_compile_err("(?i-)")
+  assert_compile_err("(?--i)")
+  assert_compile_err("(?=a)")
+  assert_compile_err("(?!a)")
+  assert_compile_err("(?i")
+}
+
+///|
+test "ReDoS immunity and bounded compilation limits" {
+  // Classic catastrophic backtracking inputs finish in linear time
+  let many_a = repeat_str("a", 120) + "!"
+  assert_not_matches("^(a+)+b$", many_a)
+  assert_not_matches("^(a|aa)+b$", many_a)
+  assert_not_matches("^(a*)*b$", many_a)
+  assert_not_matches("^([a-zA-Z]+)*$", many_a)
+  assert_not_matches("^(a+){10}b$", many_a)
+  assert_matches("^(a+)+b$", repeat_str("a", 120) + "b")
+
+  // Bounded repeat count, state count, nesting depth, pattern length, and compile budget
+  assert_compile_err("a{100000}")
+  assert_compile_err("a{1,999999999999999999999}")
+  assert_compile_err("(a{100}){100}")
+  assert_compile_err("((((a{0}){100}){100}){100})")
+  assert_compile_err(repeat_str("(", 80) + "a" + repeat_str(")", 80))
+  assert_compile_err(repeat_str("a", 4100))
+
+  // Boundary within limit succeeds
+  assert_matches("^a{1000}$", repeat_str("a", 1000))
+  assert_not_matches("^a{1000}$", repeat_str("a", 999))
+}
+
+///|
+test "Unicode simple case folding for (?i) literals and character classes" {
+  // Latin-1 Supplement
+  assert_matches("(?i)^é$", "É")
+  assert_matches("(?i)^é$", "é")
+  assert_not_matches("(?i)^é$", "e")
+  assert_not_matches("(?i)^[^é]$", "É")
+  assert_not_matches("(?i)^[^é]$", "é")
+  assert_matches("(?i)^[^é]$", "a")
+  assert_matches("(?i)^[à-ö]+$", "ÉÀÖ")
+  assert_not_matches("(?i)^[à-ö]$", "\u{00D7}") // multiplication sign is not a letter
+
+  // Kelvin sign (U+212A), Long S (U+017F), Angstrom sign (U+212B), Ohm sign (U+2126)
+  assert_matches("(?i)^k$", "\u{212A}")
+  assert_not_matches("(?i)^[^k]$", "k")
+  assert_not_matches("(?i)^[^k]$", "K")
+  assert_not_matches("(?i)^[^k]$", "\u{212A}")
+  assert_matches("(?i)^[^k]$", "a")
+  assert_matches("(?i)^s$", "\u{017F}")
+  assert_not_matches("(?i)^[^s]$", "\u{017F}")
+  assert_matches("(?i)^å$", "\u{212B}")
+  assert_matches("(?i)^å$", "Å")
+  assert_matches("(?i)^ω$", "\u{2126}")
+
+  // Greek (including final sigma ς) & Cyrillic & Latin Extended-A
+  assert_matches("(?i)^σ$", "Σ")
+  assert_matches("(?i)^σ$", "ς")
+  assert_matches("(?i)^[α-ω]+$", "ΑΒΓΔΩς")
+  assert_matches("(?i)^[а-я]+$", "ПРИВЕТ")
+  assert_matches("(?i)^[а-я]+$", "привет")
+  assert_matches("(?i)^č$", "Č")
+  assert_not_matches("(?i)^[^č]$", "Č")
+}
+
+///|
+test "character class normalization and per-position caching with large repeated class" {
+  // Build a large overlapping character class repeated {0,500} so many states are active at once
+  let cls_buf = StringBuilder()
+  cls_buf.write_char('[')
+  for i in 0..<80 {
+    let ch = (0x61 + i % 26).to_char().unwrap()
+    cls_buf.write_char(ch)
+    if i % 4 == 0 {
+      cls_buf.write_string("a-z0-9")
+    }
+  }
+  cls_buf.write_char(']')
+  let large_cls = cls_buf.to_string()
+  let pat_exact = "^" + large_cls + "{500}$"
+  let pat_opt = "^" + large_cls + "{0,500}x$"
+  let s500 = repeat_str("a", 500)
+  let s499 = repeat_str("a", 499)
+  assert_matches(pat_exact, s500)
+  assert_not_matches(pat_exact, s499)
+  assert_matches(pat_opt, s500 + "x")
+  assert_not_matches(pat_opt, repeat_str("a", 600) + "!")
+}
+
+///|
+test "POSIX character classes and Unicode property escapes" {
+  // POSIX classes inside [...]
+  assert_matches("^[[:digit:]]+$", "0123456789")
+  assert_not_matches("^[[:digit:]]$", "d]")
+  assert_not_matches("^[[:digit:]]$", "a")
+  assert_matches("^[[:^alpha:]]+$", "123-_!")
+  assert_not_matches("^[[:^alpha:]]$", "A")
+  assert_not_matches("^[[:^alpha:]]$", "z")
+  assert_matches("^[[:alnum:]]+$", "Az09")
+  assert_not_matches("^[[:alnum:]]$", "_")
+  assert_matches("^[[:word:]]+$", "Az09_")
+  assert_matches("^[[:xdigit:]]+$", "09afAF")
+  assert_not_matches("^[[:xdigit:]]$", "g")
+  assert_matches("^[[:blank:]]+$", " \t")
+  assert_not_matches("^[[:blank:]]$", "\n")
+  assert_matches("^[[:space:]]+$", " \t\n\r\u{0b}\u{0c}")
+  assert_matches("^[[:lower:]]+$", "abc")
+  assert_not_matches("^[[:lower:]]$", "A")
+  assert_matches("(?i)^[[:lower:]]+$", "AbC")
+  assert_matches("^[[:upper:]]+$", "ABC")
+  assert_matches("^[[:punct:]]+$", "!@#$%^&*()")
+  assert_matches("^[[:cntrl:]]+$", "\u{00}\u{1f}\u{7f}")
+  assert_matches("^[[:ascii:]]+$", "Hello 123!\n")
+  assert_not_matches("^[[:ascii:]]$", "é")
+  assert_matches("^[[:graph:]]+$", "a1!")
+  assert_not_matches("^[[:graph:]]$", " ")
+  assert_matches("^[[:print:]]+$", "a1! ")
+  assert_not_matches("^[[:print:]]$", "\n")
+  assert_matches("^[[:digit:]_a-f]+$", "9_f0")
+
+  // Invalid / unclosed POSIX classes must error cleanly
+  assert_compile_err("[[:bogus:]]")
+  assert_compile_err("[[:^bogus:]]")
+  assert_compile_err("[[:digit:]")
+  assert_compile_err("[[:digit:")
+  assert_compile_err("[a-[:digit:]]")
+
+  // Unicode property escapes outside and inside [...]
+  assert_matches("^\\p{Greek}+$", "ΑβγΩ")
+  assert_not_matches("^\\p{Greek}$", "a")
+  assert_matches("^\\P{Greek}+$", "abc123")
+  assert_not_matches("^\\P{Greek}$", "α")
+  assert_matches("^\\p{Nd}+$", "09٠٩０９")
+  assert_not_matches("^\\p{Nd}$", "a")
+  assert_matches("^\\p{Latin}+$", "HelloÉñ")
+  assert_not_matches("^\\p{Latin}$", "α")
+  assert_matches("^\\p{Cyrillic}+$", "Привет")
+  assert_matches("^\\p{Han}+$", "中文汉字")
+  assert_matches("^\\p{Lu}+$", "ABCÉΩД")
+  assert_not_matches("^\\p{Lu}$", "a")
+  assert_matches("^\\p{Ll}+$", "abcéωд")
+  assert_not_matches("^\\p{Ll}$", "A")
+  assert_matches("^\\p{ASCII}+$", "abc123")
+  assert_not_matches("^\\p{ASCII}$", "é")
+  assert_matches("^\\pL+$", "HelloαПривет中文")
+  assert_matches("^\\PL+$", "123! ")
+  assert_matches("^\\pN+$", "123²")
+  assert_matches("^\\pP+$", ".,!?;:")
+  assert_matches("^\\pS+$", "$+€🚀")
+  assert_matches("^\\pZ+$", " \u{00A0}\u{3000}")
+  assert_matches("^\\p{C}+$", "\u{00}\u{1F}")
+  assert_matches("^[\\p{Greek}\\p{Nd}]+$", "αβ42")
+  assert_not_matches("^[\\p{Greek}\\p{Nd}]+$", "αβx")
+  assert_matches("^[\\P{ASCII}]+$", "éα中")
+  assert_not_matches("^[\\P{ASCII}]$", "a")
+
+  // Unsupported or malformed Unicode property escapes return clean Err
+  assert_compile_err("\\p{UnknownProp}")
+  assert_compile_err("\\P{UnknownProp}")
+  assert_compile_err("\\p{}")
+  assert_compile_err("\\p{Greek")
+  assert_compile_err("\\p")
+  assert_compile_err("\\p1")
+  assert_compile_err("[a-\\p{Nd}]")
+}
+
+///|
+test "negated sub-classes fold before complement under (?i)" {
+  // (?i)^[[:^upper:]]$ rejects both 'A' and 'a', accepts '1'
+  assert_not_matches("(?i)^[[:^upper:]]$", "A")
+  assert_not_matches("(?i)^[[:^upper:]]$", "a")
+  assert_matches("(?i)^[[:^upper:]]$", "1")
+  // Case-sensitive [[:^upper:]] still accepts 'a' and rejects 'A'
+  assert_not_matches("^[[:^upper:]]$", "A")
+  assert_matches("^[[:^upper:]]$", "a")
+
+  // (?i)^[[:^lower:]]$ rejects both 'A' and 'a', accepts '1'
+  assert_not_matches("(?i)^[[:^lower:]]$", "A")
+  assert_not_matches("(?i)^[[:^lower:]]$", "a")
+  assert_matches("(?i)^[[:^lower:]]$", "1")
+
+  // (?i)^[\P{Lu}]$ rejects both 'A' and 'a' (and Unicode upper/lower pairs), accepts '1'
+  assert_not_matches("(?i)^[\\P{Lu}]$", "A")
+  assert_not_matches("(?i)^[\\P{Lu}]$", "a")
+  assert_not_matches("(?i)^[\\P{Lu}]$", "Ω")
+  assert_not_matches("(?i)^[\\P{Lu}]$", "ω")
+  assert_matches("(?i)^[\\P{Lu}]$", "1")
+  // Case-sensitive [\P{Lu}] still accepts 'a' and rejects 'A'
+  assert_not_matches("^[\\P{Lu}]$", "A")
+  assert_matches("^[\\P{Lu}]$", "a")
+
+  // Standalone (?i)^\P{Lu}$ rejects both 'A' and 'a', accepts '1'
+  assert_not_matches("(?i)^\\P{Lu}$", "A")
+  assert_not_matches("(?i)^\\P{Lu}$", "a")
+  assert_not_matches("(?i)^\\P{Lu}$", "Ω")
+  assert_not_matches("(?i)^\\P{Lu}$", "ω")
+  assert_matches("(?i)^\\P{Lu}$", "1")
+
+  // Outer negation (?i)^[^[:upper:]]$ still rejects 'A' and 'a', accepts '1'
+  assert_not_matches("(?i)^[^[:upper:]]$", "A")
+  assert_not_matches("(?i)^[^[:upper:]]$", "a")
+  assert_matches("(?i)^[^[:upper:]]$", "1")
+
+  // Double negation (?i)^[^[:^upper:]]$ accepts 'A' and 'a', rejects '1'
+  assert_matches("(?i)^[^[:^upper:]]$", "A")
+  assert_matches("(?i)^[^[:^upper:]]$", "a")
+  assert_not_matches("(?i)^[^[:^upper:]]$", "1")
+
+  // Mixed negated sub-class + positive literal inside (?i)[...]
+  assert_matches("(?i)^[[:^upper:]A]$", "A")
+  assert_matches("(?i)^[[:^upper:]A]$", "a")
+  assert_not_matches("(?i)^[[:^upper:]A]$", "B")
+  assert_not_matches("(?i)^[[:^upper:]A]$", "b")
+  assert_matches("(?i)^[[:^upper:]A]$", "1")
+
+  // Negated shorthand inside (?i)[...] (\W, \D, \S)
+  assert_not_matches("(?i)^[\\W]$", "A")
+  assert_not_matches("(?i)^[\\W]$", "a")
+  assert_not_matches("(?i)^[\\W]$", "\u{212A}") // Kelvin sign folds to 'k'
+  assert_matches("(?i)^[\\W]$", "!")
+  assert_not_matches("(?i)^[\\D]$", "5")
+  assert_matches("(?i)^[\\D]$", "a")
+  assert_not_matches("(?i)^[\\S]$", " ")
+  assert_matches("(?i)^[\\S]$", "a")
+}

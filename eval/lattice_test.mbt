@@ -1,0 +1,994 @@
+///|
+fn fresh_budget() -> EvalBudget {
+  EvalBudget::new(EvalLimits::default())
+}
+
+///|
+fn mk_int(n : Int) -> Value {
+  Int(BigInt::from_int(n))
+}
+
+///|
+fn mk_int_kind() -> Value {
+  NumKind(NumBounds::of_kind(Int))
+}
+
+///|
+fn mk_float_kind() -> Value {
+  NumKind(NumBounds::of_kind(Float))
+}
+
+///|
+fn mk_num_kind() -> Value {
+  NumKind(NumBounds::of_kind(Number))
+}
+
+///|
+fn mk_str_kind() -> Value {
+  StringKind(StringBounds::any(), RegexConstraints::empty())
+}
+
+///|
+fn mk_bytes_kind() -> Value {
+  BytesKind(BytesBounds::any())
+}
+
+///|
+fn mk_field(name : String, value : Value) -> StructField {
+  { name, kind: Regular, constraint: Normal, value, }
+}
+
+///|
+fn mk_struct(fields : Array[StructField]) -> Value {
+  Struct(StructValue::normalized(fields, [], [], false))
+}
+
+///|
+fn mk_disj(items : Array[Disjunct]) -> Value {
+  make_disjunction(items, fresh_budget())
+}
+
+///|
+test "lattice laws: identity, absorption, idempotence, commutativity, associativity" {
+  let num_gt0 : Value = NumKind(
+    NumBounds::from_bound(Gt, NumValue::int(BigInt::from_int(0))).unwrap(),
+  )
+  let num_lt10 : Value = NumKind(
+    NumBounds::from_bound(Lt, NumValue::int(BigInt::from_int(10))).unwrap(),
+  )
+  let str_re : Value = StringKind(
+    StringBounds::any(),
+    RegexConstraints::from_match("^app-").unwrap(),
+  )
+  let b1 : Bytes = b"abc"
+  let b2 : Bytes = b"abd"
+  let samples : Array[Value] = [
+    Top,
+    bottom_err(ValueConflict, "err1"),
+    Null,
+    BoolKind,
+    Bool(true),
+    Bool(false),
+    mk_num_kind(),
+    mk_int_kind(),
+    mk_float_kind(),
+    num_gt0,
+    num_lt10,
+    mk_int(5),
+    Value::float(2.5),
+    mk_str_kind(),
+    str_re,
+    String("app-web"),
+    String("other"),
+    mk_bytes_kind(),
+    Bytes(b1),
+    Bytes(b2),
+    mk_struct([mk_field("a", mk_int_kind())]),
+    mk_struct([mk_field("a", mk_int(5)), mk_field("b", String("ok"))]),
+    List({ elems: [mk_int(1)], tail: Some(mk_int_kind()), }),
+    List({ elems: [mk_int(1), mk_int(2)], tail: None, }),
+    mk_disj([
+      { value: mk_int(5), is_default: true, },
+      { value: mk_int_kind(), is_default: false, },
+    ]),
+  ]
+  for x in samples {
+    // Top identity
+    assert_eq(unify(Top, x, fresh_budget()), x)
+    assert_eq(unify(x, Top, fresh_budget()), x)
+    // Idempotence
+    assert_eq(unify(x, x, fresh_budget()), x)
+    // Bottom absorption
+    let bot = bottom_err(ValueConflict, "boom")
+    assert_true(unify(bot, x, fresh_budget()).is_bottom())
+    assert_true(unify(x, bot, fresh_budget()).is_bottom())
+  }
+  // Commutativity for all pairs
+  for x in samples {
+    for y in samples {
+      let xy = unify(x, y, fresh_budget())
+      let yx = unify(y, x, fresh_budget())
+      assert_eq(xy, yx)
+    }
+  }
+  // Associativity on representative triples
+  let triples : Array[(Value, Value, Value)] = [
+    (mk_num_kind(), num_gt0, num_lt10),
+    (mk_int_kind(), num_gt0, mk_int(5)),
+    (mk_str_kind(), str_re, String("app-web")),
+    (
+      mk_struct([mk_field("a", mk_int_kind())]),
+      mk_struct([mk_field("a", num_gt0), mk_field("b", mk_str_kind())]),
+      mk_struct([mk_field("a", mk_int(5)), mk_field("b", String("hi"))]),
+    ),
+    (
+      List({ elems: [mk_int_kind()], tail: Some(mk_int_kind()), }),
+      List({ elems: [num_gt0, num_lt10], tail: Some(num_gt0), }),
+      List({ elems: [mk_int(5), mk_int(7)], tail: None, }),
+    ),
+    (
+      mk_disj([
+        { value: String("a"), is_default: true, },
+        { value: mk_str_kind(), is_default: false, },
+      ]),
+      mk_disj([
+        { value: String("b"), is_default: false, },
+        { value: mk_str_kind(), is_default: false, },
+      ]),
+      mk_str_kind(),
+    ),
+  ]
+  for triple in triples {
+    let (a, b, c) = triple
+    let lhs = unify(unify(a, b, fresh_budget()), c, fresh_budget())
+    let rhs = unify(a, unify(b, c, fresh_budget()), fresh_budget())
+    assert_eq(lhs, rhs)
+  }
+}
+
+///|
+test "scalars, float normalization, bounds, regexes, and error merging" {
+  // Float edge cases: -0.0 normalized to 0.0, NaN/Inf rejected
+  assert_eq(Value::float(-0.0), Float(0.0))
+  assert_eq(unify(Float(-0.0), Float(0.0), fresh_budget()), Float(0.0))
+  assert_true(Value::float(0.0 / 0.0).is_bottom())
+  assert_true(Value::float(1.0 / 0.0).is_bottom())
+  // Int vs Float is TypeConflict
+  let int_float = unify(mk_int(1), Float(1.0), fresh_budget())
+  assert_eq(int_float.errors()[0].kind, TypeConflict)
+  // Bottom & Bottom merges errors canonically
+  let b1 = bottom_err(ValueConflict, "e1")
+  let b2 = bottom_err(TypeConflict, "e2")
+  assert_eq(unify(b1, b2, fresh_budget()), unify(b2, b1, fresh_budget()))
+  assert_eq(unify(b1, b2, fresh_budget()).errors().length(), 2)
+  // Regex constraints
+  let re_pos : Value = StringKind(
+    StringBounds::any(),
+    RegexConstraints::from_match("^app-[0-9]+$").unwrap(),
+  )
+  let re_neg : Value = StringKind(
+    StringBounds::any(),
+    RegexConstraints::from_not_match("^app-0$").unwrap(),
+  )
+  let re_both = unify(re_pos, re_neg, fresh_budget())
+  assert_eq(unify(re_both, String("app-42"), fresh_budget()), String("app-42"))
+  let re_bad = unify(re_both, String("app-0"), fresh_budget())
+  assert_eq(re_bad.errors()[0].kind, RegexConflict)
+  // Conflicting same regex =~x & !~x
+  let re_same_neg : Value = StringKind(
+    StringBounds::any(),
+    RegexConstraints::from_not_match("^app-[0-9]+$").unwrap(),
+  )
+  assert_eq(
+    unify(re_pos, re_same_neg, fresh_budget()).errors()[0].kind,
+    RegexConflict,
+  )
+  // Bytes bounds
+  let b_ge : Value = BytesKind(BytesBounds::from_bound(Ge, b"aa"))
+  let b_lt : Value = BytesKind(BytesBounds::from_bound(Lt, b"az"))
+  let b_range = unify(b_ge, b_lt, fresh_budget())
+  assert_eq(unify(b_range, Bytes(b"am"), fresh_budget()), Bytes(b"am"))
+  assert_eq(
+    unify(b_range, Bytes(b"az"), fresh_budget()).errors()[0].kind,
+    BoundsConflict,
+  )
+}
+
+///|
+test "disjunctions, default propagation, resolution, and branch budget" {
+  let d_default_a = mk_disj([
+    { value: String("a"), is_default: true, },
+    { value: mk_str_kind(), is_default: false, },
+  ])
+  // (*"a" | string) & string keeps "a" default
+  let kept = unify(d_default_a, mk_str_kind(), fresh_budget())
+  assert_eq(kept, d_default_a)
+  assert_eq(resolve_default(kept, fresh_budget()), String("a"))
+  // (*"a" | string) & "b" preserves default_eliminated until resolve_default
+  let b_elim = unify(d_default_a, String("b"), fresh_budget())
+  assert_eq(
+    b_elim,
+    Disjunction({
+      items: [{ value: String("b"), is_default: false, }],
+      default_eliminated: true,
+    }),
+  )
+  assert_eq(resolve_default(b_elim, fresh_budget()), String("b"))
+  // (*1 | int) & (*2 | int) drops conflicting defaults
+  let d1 = mk_disj([
+    { value: mk_int(1), is_default: true, },
+    { value: mk_int_kind(), is_default: false, },
+  ])
+  let d2 = mk_disj([
+    { value: mk_int(2), is_default: true, },
+    { value: mk_int_kind(), is_default: false, },
+  ])
+  let conflict_def = unify(d1, d2, fresh_budget())
+  match conflict_def {
+    Disjunction(d) => {
+      for item in d.items {
+        assert_false(item.is_default)
+      }
+      assert_eq(d.items.length(), 3)
+      assert_true(d.default_eliminated)
+    }
+    _ => fail("expected disjunction without defaults")
+  }
+  // (*1 | int) & >5 -> preserves default_eliminated; resolves to int & >5
+  let gt5 : Value = NumKind(
+    NumBounds::from_bound(Gt, NumValue::int(BigInt::from_int(5))).unwrap(),
+  )
+  let expected_gt5 = unify(mk_int_kind(), gt5, fresh_budget())
+  let gt5_elim = unify(d1, gt5, fresh_budget())
+  assert_eq(
+    gt5_elim,
+    Disjunction({
+      items: [{ value: expected_gt5, is_default: false, }],
+      default_eliminated: true,
+    }),
+  )
+  assert_eq(resolve_default(gt5_elim, fresh_budget()), expected_gt5)
+  // Ambiguous default (*1 | *2)
+  let ambig = mk_disj([
+    { value: mk_int(1), is_default: true, },
+    { value: mk_int(2), is_default: true, },
+  ])
+  let resolved_ambig = resolve_default(ambig, fresh_budget())
+  assert_eq(resolved_ambig.errors()[0].kind, AmbiguousDefault)
+  // Unmarked disjunction stays unresolved
+  let unmarked = mk_disj([
+    { value: mk_int(1), is_default: false, },
+    { value: mk_int(2), is_default: false, },
+  ])
+  assert_eq(resolve_default(unmarked, fresh_budget()), unmarked)
+  // Nested flattening preserves default: (*"a" | "b") | "c" == *"a" | ("b" | "c")
+  let lhs_flat = mk_disj([
+    {
+      value: mk_disj([
+        { value: String("a"), is_default: true, },
+        { value: String("b"), is_default: false, },
+      ]),
+      is_default: false,
+    },
+    { value: String("c"), is_default: false, },
+  ])
+  let rhs_flat = mk_disj([
+    { value: String("a"), is_default: true, },
+    {
+      value: mk_disj([
+        { value: String("b"), is_default: false, },
+        { value: String("c"), is_default: false, },
+      ]),
+      is_default: false,
+    },
+  ])
+  assert_eq(lhs_flat, rhs_flat)
+  assert_eq(resolve_default(lhs_flat, fresh_budget()), String("a"))
+  // Struct disjunction elimination: ({a: 1} | {a: 2}) & {a: 2} -> {a: 2}
+  let sd = mk_disj([
+    { value: mk_struct([mk_field("a", mk_int(1))]), is_default: false, },
+    { value: mk_struct([mk_field("a", mk_int(2))]), is_default: false, },
+  ])
+  assert_eq(
+    unify(sd, mk_struct([mk_field("a", mk_int(2))]), fresh_budget()),
+    mk_struct([mk_field("a", mk_int(2))]),
+  )
+  // Combinatorial explosion hits DisjunctionBranchesExceeded
+  let tight_limits : EvalLimits = {
+    ..EvalLimits::default(),
+    max_disjunction_branches: 4,
+  }
+  let big_a = make_disjunction(
+    [
+      { value: mk_int(1), is_default: false, },
+      { value: mk_int(2), is_default: false, },
+      { value: mk_int(3), is_default: false, },
+    ],
+    EvalBudget::new(tight_limits),
+  )
+  let big_b = make_disjunction(
+    [
+      { value: mk_int(1), is_default: false, },
+      { value: mk_int(2), is_default: false, },
+      { value: mk_int(3), is_default: false, },
+    ],
+    EvalBudget::new(tight_limits),
+  )
+  let exploded = unify(big_a, big_b, EvalBudget::new(tight_limits))
+  assert_eq(exploded.errors()[0].kind, ResourceLimit)
+}
+
+///|
+test "struct closedness, pattern constraints, hidden/def exemption, and paths" {
+  // Basic close_value rejects extra regular field with exact path
+  let schema = close_value(
+    mk_struct([
+      mk_field("host", mk_str_kind()),
+      mk_field("nested", mk_struct([mk_field("port", mk_int_kind())])),
+    ]),
+    fresh_budget(),
+  )
+  let ok_data = mk_struct([
+    mk_field("host", String("localhost")),
+    mk_field("nested", mk_struct([mk_field("port", mk_int(8080))])),
+  ])
+  assert_false(unify(schema, ok_data, fresh_budget()).is_bottom())
+  // Extra top-level field
+  let bad_top = mk_struct([
+    mk_field("host", String("localhost")),
+    mk_field("extra", mk_int(1)),
+  ])
+  let res_top = unify(schema, bad_top, fresh_budget())
+  assert_true(res_top.is_bottom())
+  assert_eq(res_top.errors()[0].kind, FieldNotAllowed)
+  assert_eq(res_top.errors()[0].format_path(), "extra")
+  // Extra nested field (recursive closure)
+  let bad_nested = mk_struct([
+    mk_field("host", String("localhost")),
+    mk_field(
+      "nested",
+      mk_struct([mk_field("port", mk_int(80)), mk_field("tls", Bool(true))]),
+    ),
+  ])
+  let res_nested = unify(schema, bad_nested, fresh_budget())
+  assert_true(res_nested.is_bottom())
+  assert_eq(res_nested.errors()[0].kind, FieldNotAllowed)
+  assert_eq(res_nested.errors()[0].format_path(), "nested.tls")
+  // Hidden fields (_x), defs (#Def), hidden defs (_#H), and optional fields are exempt
+  let exempt_data = mk_struct([
+    mk_field("host", String("localhost")),
+    { name: "_secret", kind: Hidden, constraint: Normal, value: mk_int(42), },
+    { name: "#Helper", kind: Def, constraint: Normal, value: mk_str_kind(), },
+    {
+      name: "_#Internal",
+      kind: HiddenDef,
+      constraint: Normal,
+      value: BoolKind,
+    },
+    { name: "opt", kind: Regular, constraint: Optional, value: mk_int_kind(), },
+  ])
+  assert_false(unify(schema, exempt_data, fresh_budget()).is_bottom())
+  // Ellipsis (`...`) opens the struct so close_value does not reject extra fields
+  let open_with_ellipsis = close_value(
+    Struct(
+      StructValue::normalized([mk_field("a", mk_int_kind())], [], [], true),
+    ),
+    fresh_budget(),
+  )
+  assert_false(
+    unify(
+      open_with_ellipsis,
+      mk_struct([mk_field("a", mk_int(1)), mk_field("b", String("ok"))]),
+      fresh_budget(),
+    ).is_bottom(),
+  )
+  // Pattern constraint [string]: int and [=~"^app-"]: int on closed struct
+  let pat_all = close_value(
+    Struct(
+      StructValue::normalized(
+        [],
+        [
+          {
+            key_constraint: mk_str_kind(),
+            value_constraint: mk_int_kind(),
+            alias_name: None,
+          },
+        ],
+        [],
+        false,
+      ),
+    ),
+    fresh_budget(),
+  )
+  assert_false(
+    unify(pat_all, mk_struct([mk_field("anything", mk_int(7))]), fresh_budget()).is_bottom(),
+  )
+  let pat_bad_val = unify(
+    pat_all,
+    mk_struct([mk_field("anything", String("nope"))]),
+    fresh_budget(),
+  )
+  assert_eq(pat_bad_val.errors()[0].kind, TypeConflict)
+  assert_eq(pat_bad_val.errors()[0].format_path(), "anything")
+  let app_pat = close_value(
+    Struct(
+      StructValue::normalized(
+        [],
+        [
+          {
+            key_constraint: StringKind(
+              StringBounds::any(),
+              RegexConstraints::from_match("^app-").unwrap(),
+            ),
+            value_constraint: mk_int_kind(),
+            alias_name: None,
+          },
+        ],
+        [],
+        false,
+      ),
+    ),
+    fresh_budget(),
+  )
+  assert_false(
+    unify(app_pat, mk_struct([mk_field("app-api", mk_int(1))]), fresh_budget()).is_bottom(),
+  )
+  let app_bad_key = unify(
+    app_pat,
+    mk_struct([mk_field("db-main", mk_int(1))]),
+    fresh_budget(),
+  )
+  assert_eq(app_bad_key.errors()[0].kind, FieldNotAllowed)
+  assert_eq(app_bad_key.errors()[0].format_path(), "db-main")
+  // AllowedSet AND-merging: close({a, b}) & close({b, c}) only permits b
+  let c1 = close_value(
+    mk_struct([mk_field("a", mk_int_kind()), mk_field("b", mk_int_kind())]),
+    fresh_budget(),
+  )
+  let c2 = close_value(
+    mk_struct([mk_field("b", mk_int_kind()), mk_field("c", mk_int_kind())]),
+    fresh_budget(),
+  )
+  let both = unify(c1, c2, fresh_budget())
+  assert_true(both.is_bottom())
+  // With optional fields in schemas: close({a?: int, b?: int}) & close({b?: int, c?: int})
+  let s1 = close_value(
+    mk_struct([
+      { name: "a", kind: Regular, constraint: Optional, value: mk_int_kind(), },
+      { name: "b", kind: Regular, constraint: Optional, value: mk_int_kind(), },
+    ]),
+    fresh_budget(),
+  )
+  let s2 = close_value(
+    mk_struct([
+      { name: "b", kind: Regular, constraint: Optional, value: mk_int_kind(), },
+      { name: "c", kind: Regular, constraint: Optional, value: mk_int_kind(), },
+    ]),
+    fresh_budget(),
+  )
+  let inter = unify(s1, s2, fresh_budget())
+  assert_false(
+    unify(inter, mk_struct([mk_field("b", mk_int(1))]), fresh_budget()).is_bottom(),
+  )
+  let reject_a = unify(
+    inter,
+    mk_struct([mk_field("a", mk_int(1))]),
+    fresh_budget(),
+  )
+  assert_eq(reject_a.errors()[0].kind, FieldNotAllowed)
+  assert_eq(reject_a.errors()[0].format_path(), "a")
+  // collect_errors traverses nested manually constructed structs/lists
+  let manual = mk_struct([
+    mk_field(
+      "arr",
+      List({ elems: [mk_int(1), bottom_err(ValueConflict, "bad")], tail: None, }),
+    ),
+  ])
+  let collected = collect_errors(manual)
+  assert_eq(collected.length(), 1)
+  assert_eq(collected[0].format_path(), "arr.1")
+}
+
+///|
+test "list unification: closed, open, tail propagation, and error paths" {
+  // Closed & closed same length
+  let l1 : Value = List({ elems: [mk_int_kind(), String("x")], tail: None, })
+  let l2 : Value = List({ elems: [mk_int(10), mk_str_kind()], tail: None, })
+  assert_eq(
+    unify(l1, l2, fresh_budget()),
+    List({ elems: [mk_int(10), String("x")], tail: None, }),
+  )
+  // Closed & closed mismatched length
+  let l3 : Value = List({ elems: [mk_int(1)], tail: None, })
+  assert_eq(unify(l1, l3, fresh_budget()).errors()[0].kind, ValueConflict)
+  // Open & closed: tail applies to extra elements and result becomes closed
+  let open_int : Value = List({ elems: [mk_int(1)], tail: Some(mk_int_kind()), })
+  let closed_3 : Value = List({
+    elems: [mk_int_kind(), mk_int(2), mk_int(3)],
+    tail: None,
+  })
+  assert_eq(
+    unify(open_int, closed_3, fresh_budget()),
+    List({ elems: [mk_int(1), mk_int(2), mk_int(3)], tail: None, }),
+  )
+  // Open & closed fails with indexed path when extra element conflicts with tail
+  let bad_extra : Value = List({
+    elems: [mk_int(1), String("bad")],
+    tail: None,
+  })
+  let bad_res = unify(open_int, bad_extra, fresh_budget())
+  assert_eq(bad_res.errors()[0].kind, TypeConflict)
+  assert_eq(bad_res.errors()[0].format_path(), "1")
+  // Open & open propagates unified tail
+  let gt0 : Value = NumKind(
+    NumBounds::from_bound(Gt, NumValue::int(BigInt::from_int(0))).unwrap(),
+  )
+  let open_gt0 : Value = List({ elems: [], tail: Some(gt0), })
+  let open_merged = unify(open_int, open_gt0, fresh_budget())
+  let expected_tail = unify(mk_int_kind(), gt0, fresh_budget())
+  assert_eq(
+    open_merged,
+    List({ elems: [mk_int(1)], tail: Some(expected_tail), }),
+  )
+}
+
+///|
+test "regressions: optional bottom collect_errors, def resolve_default, injective keys" {
+  // 1. collect_errors skips Optional fields whose value is Bottom
+  let opt_a = mk_struct([
+    { name: "opt", kind: Regular, constraint: Optional, value: mk_int_kind(), },
+  ])
+  let opt_b = mk_struct([
+    { name: "opt", kind: Regular, constraint: Optional, value: mk_str_kind(), },
+  ])
+  let opt_merged = unify(opt_a, opt_b, fresh_budget())
+  assert_false(opt_merged.is_bottom())
+  assert_eq(collect_errors(opt_merged), [])
+  // 2. resolve_default leaves Def/HiddenDef untouched and propagates MaxDepthExceeded
+  let ambig_def = mk_disj([
+    { value: mk_int(1), is_default: true, },
+    { value: mk_int(2), is_default: true, },
+  ])
+  let unique_def = mk_disj([
+    { value: mk_int(7), is_default: true, },
+    { value: mk_int_kind(), is_default: false, },
+  ])
+  let s_with_defs = mk_struct([
+    mk_field("val", unique_def),
+    { name: "#Schema", kind: Def, constraint: Normal, value: ambig_def, },
+    {
+      name: "_#Internal",
+      kind: HiddenDef,
+      constraint: Normal,
+      value: ambig_def,
+    },
+  ])
+  let resolved_defs = resolve_default(s_with_defs, fresh_budget())
+  assert_eq(
+    resolved_defs,
+    mk_struct([
+      mk_field("val", mk_int(7)),
+      { name: "#Schema", kind: Def, constraint: Normal, value: ambig_def, },
+      {
+        name: "_#Internal",
+        kind: HiddenDef,
+        constraint: Normal,
+        value: ambig_def,
+      },
+    ]),
+  )
+  assert_eq(collect_errors(resolved_defs), [])
+  // MaxDepthExceeded propagation in Struct and List
+  let shallow_limits : EvalLimits = { ..EvalLimits::default(), max_depth: 1, }
+  let nested_struct = mk_struct([mk_field("x", unique_def)])
+  let depth_s = resolve_default(nested_struct, EvalBudget::new(shallow_limits))
+  assert_eq(depth_s.errors()[0].kind, ResourceLimit)
+  let nested_list : Value = List({ elems: [unique_def], tail: None, })
+  let depth_l = resolve_default(nested_list, EvalBudget::new(shallow_limits))
+  assert_eq(depth_l.errors()[0].kind, ResourceLimit)
+  let nested_tail : Value = List({ elems: [], tail: Some(unique_def), })
+  let depth_t = resolve_default(nested_tail, EvalBudget::new(shallow_limits))
+  assert_eq(depth_t.errors()[0].kind, ResourceLimit)
+  // 3a. merge_errors commutativity with same format() but distinct kind, path boundary, or span.end
+  let e_type = CueError::new(TypeConflict, "same msg")
+  let e_val = CueError::new(ValueConflict, "same msg")
+  assert_eq(merge_errors([e_type], [e_val]), merge_errors([e_val], [e_type]))
+  let e_dotted : CueError = {
+    path: ["a.b"],
+    kind: ValueConflict,
+    message: "boom",
+    span: None,
+  }
+  let e_split : CueError = {
+    path: ["a", "b"],
+    kind: ValueConflict,
+    message: "boom",
+    span: None,
+  }
+  assert_eq(
+    merge_errors([e_dotted], [e_split]),
+    merge_errors([e_split], [e_dotted]),
+  )
+  let p1 : @syntax.Position = { offset: 0, line: 1, column: 1, }
+  let p2 : @syntax.Position = { offset: 2, line: 1, column: 3, }
+  let p3 : @syntax.Position = { offset: 5, line: 1, column: 6, }
+  let e_sp1 = CueError::new(ValueConflict, "boom", span={ start: p1, end: p2, })
+  let e_sp2 = CueError::new(ValueConflict, "boom", span={ start: p1, end: p3, })
+  assert_eq(merge_errors([e_sp1], [e_sp2]), merge_errors([e_sp2], [e_sp1]))
+  // 3b. AllowedSet and Struct commutativity with comma/colon/equals in field names
+  let r_single : AllowedSet = {
+    fields: ["a,b"],
+    patterns: [],
+    allow_all: false,
+  }
+  let r_pair : AllowedSet = {
+    fields: ["a", "b"],
+    patterns: [],
+    allow_all: false,
+  }
+  let st_ab = StructValue::normalized([], [], [r_single, r_pair], false)
+  let st_ba = StructValue::normalized([], [], [r_pair, r_single], false)
+  assert_eq(st_ab, st_ba)
+  let f_weird_1 = mk_struct([mk_field("a,b:n=1", mk_int(1))])
+  let f_weird_2 = mk_struct([
+    mk_field("a", mk_int(1)),
+    mk_field("b:n=1", mk_int(1)),
+  ])
+  assert_eq(
+    mk_disj([
+      { value: f_weird_1, is_default: false, },
+      { value: f_weird_2, is_default: false, },
+    ]),
+    mk_disj([
+      { value: f_weird_2, is_default: false, },
+      { value: f_weird_1, is_default: false, },
+    ]),
+  )
+}
+
+///|
+test "wave B #1: disjunction default elimination preserves associativity" {
+  let a = mk_disj([
+    { value: mk_int(1), is_default: true, },
+    { value: mk_int(2), is_default: false, },
+  ])
+  let b = mk_disj([
+    { value: mk_int(1), is_default: false, },
+    { value: mk_int(2), is_default: true, },
+  ])
+  let ab = unify(a, b, fresh_budget())
+  let lhs = unify(ab, b, fresh_budget())
+  let rhs = unify(a, unify(b, b, fresh_budget()), fresh_budget())
+  assert_eq(lhs, rhs)
+  assert_eq(
+    resolve_default(lhs, fresh_budget()),
+    resolve_default(rhs, fresh_budget()),
+  )
+  match lhs {
+    Disjunction(d) => {
+      assert_true(d.default_eliminated)
+      assert_eq(d.items.length(), 2)
+      for item in d.items {
+        assert_false(item.is_default)
+      }
+    }
+    _ => fail("expected Disjunction with default_eliminated=true")
+  }
+  // (*1 | 2) & (1 | 2) still keeps *1 when right side has no defaults
+  let plain = mk_disj([
+    { value: mk_int(1), is_default: false, },
+    { value: mk_int(2), is_default: false, },
+  ])
+  let kept = unify(a, plain, fresh_budget())
+  assert_eq(resolve_default(kept, fresh_budget()), mk_int(1))
+  match kept {
+    Disjunction(d) => assert_false(d.default_eliminated)
+    _ => fail("expected Disjunction")
+  }
+  // Flattening a default-eliminated disjunction preserves default_eliminated
+  let flat_elim = mk_disj([
+    { value: ab, is_default: false, },
+    { value: mk_int(3), is_default: false, },
+  ])
+  match flat_elim {
+    Disjunction(d) => {
+      assert_true(d.default_eliminated)
+      assert_eq(d.items.length(), 3)
+    }
+    _ => fail("expected Disjunction with default_eliminated=true")
+  }
+}
+
+///|
+test "wave B #2: check_struct_closedness step budget and O(n log n) error dedup" {
+  let fields : Array[StructField] = []
+  for i in 0..<500 {
+    fields.push(mk_field("f_\{i}", mk_int(i)))
+  }
+  let closed = StructValue::normalized(
+    fields,
+    [],
+    [{ fields: ["only_allowed"], patterns: [], allow_all: false, }],
+    false,
+  )
+  let tight : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 50, }
+  let res = check_struct_closedness(closed, EvalBudget::new(tight))
+  assert_true(res.is_bottom())
+  assert_eq(res.errors().length(), 1)
+  assert_eq(res.errors()[0].kind, ResourceLimit)
+  assert_true(res.errors()[0].message.contains("evaluation steps"))
+  // dedup_sorted_errors collapses duplicates and sorts canonically
+  let e1 = CueError::new(ValueConflict, "b")
+  let e2 = CueError::new(TypeConflict, "a")
+  let deduped = dedup_sorted_errors([e1, e2, e1, e2, e1])
+  assert_eq(deduped, [e2, e1])
+}
+
+///|
+test "wave B #3: key_matches propagates actual ResourceLimit error, not errs[0]" {
+  let mixed_bottom : Value = Bottom([
+    CueError::new(ValueConflict, "non-limit first"),
+    CueError::new(ResourceLimit, "actual resource limit"),
+  ])
+  let pat_struct : Value = Struct(
+    StructValue::normalized(
+      [],
+      [
+        {
+          key_constraint: mixed_bottom,
+          value_constraint: mk_int_kind(),
+          alias_name: None,
+        },
+      ],
+      [],
+      false,
+    ),
+  )
+  let target = mk_struct([mk_field("a", mk_int(1))])
+  let res = unify(pat_struct, target, fresh_budget())
+  assert_true(res.is_bottom())
+  assert_eq(res.errors().length(), 1)
+  assert_eq(res.errors()[0].kind, ResourceLimit)
+  assert_eq(res.errors()[0].message, "actual resource limit")
+  // Also via check_struct_closedness rule patterns
+  let closed_pat = StructValue::normalized(
+    [mk_field("a", mk_int(1))],
+    [],
+    [{ fields: [], patterns: [mixed_bottom], allow_all: false, }],
+    false,
+  )
+  let res2 = check_struct_closedness(closed_pat, fresh_budget())
+  assert_true(res2.is_bottom())
+  assert_eq(res2.errors().length(), 1)
+  assert_eq(res2.errors()[0].kind, ResourceLimit)
+  assert_eq(res2.errors()[0].message, "actual resource limit")
+}
+
+///|
+test "wave B #4: make_disjunction respects max_depth in canonical key computation" {
+  fn wrap_list(inner : Value, depth : Int) -> Value {
+    let mut cur = inner
+    for _ in 0..<depth {
+      cur = List({ elems: [cur], tail: None, })
+    }
+    cur
+  }
+  let deep1 = wrap_list(mk_int(1), 6)
+  let deep2 = wrap_list(mk_int(2), 6)
+  let shallow : EvalLimits = { ..EvalLimits::default(), max_depth: 2, }
+  let res = make_disjunction(
+    [{ value: deep1, is_default: false, }, { value: deep2, is_default: false, }],
+    EvalBudget::new(shallow),
+  )
+  assert_true(res.is_bottom())
+  assert_eq(res.errors().length(), 1)
+  assert_eq(res.errors()[0].kind, ResourceLimit)
+  assert_true(res.errors()[0].message.contains("depth"))
+}
+
+///|
+test "wave B #5: count_file_ast_nodes short-circuits before pushing huge decls" {
+  let zero_pos : @syntax.Position = { offset: 0, line: 1, column: 1, }
+  let span : @syntax.Span = { start: zero_pos, end: zero_pos, }
+  let decls : Array[@syntax.Decl] = []
+  for _ in 0..<10000 {
+    decls.push(@syntax.Decl::Ellipsis(span))
+  }
+  let large_file : @syntax.File = {
+    pre_package_attrs: [],
+    package_clause: None,
+    imports: [],
+    decls,
+    span,
+  }
+  assert_eq(
+    count_file_ast_nodes(large_file, 1),
+    Err(LimitError::AstNodesExceeded(2, 1)),
+  )
+  // Also test huge List expr in run_ast_worklist
+  let elems : Array[@syntax.ListElem] = []
+  for _ in 0..<10000 {
+    elems.push(@syntax.ListElem::Expr(@syntax.Expr::Null(span)))
+  }
+  let large_list : @syntax.Expr = @syntax.Expr::List(elems, None, false, span)
+  assert_eq(
+    count_expr_ast_nodes(large_list, 2),
+    Err(LimitError::AstNodesExceeded(3, 2)),
+  )
+}
+
+///|
+test "wave B #6: empty Bottom([]) never slips through List, Struct, or Disjunction" {
+  let empty_bot : Value = Bottom([])
+  // List unification
+  let list_a : Value = List({ elems: [empty_bot, mk_int(1)], tail: None, })
+  let list_b : Value = List({ elems: [mk_int(1), mk_int(1)], tail: None, })
+  let list_res = unify(list_a, list_b, fresh_budget())
+  assert_true(list_res.is_bottom())
+  assert_true(!list_res.errors().is_empty())
+  assert_eq(list_res.errors()[0].format_path(), "0")
+  // Struct unification
+  let struct_a = mk_struct([mk_field("a", empty_bot)])
+  let struct_b = mk_struct([mk_field("a", mk_int(1))])
+  let struct_res = unify(struct_a, struct_b, fresh_budget())
+  assert_true(struct_res.is_bottom())
+  assert_true(!struct_res.errors().is_empty())
+  assert_eq(struct_res.errors()[0].format_path(), "a")
+  // Direct unify and make_disjunction
+  let direct = unify(empty_bot, mk_int(1), fresh_budget())
+  assert_true(direct.is_bottom())
+  assert_true(!direct.errors().is_empty())
+  let both_empty = unify(empty_bot, empty_bot, fresh_budget())
+  assert_true(both_empty.is_bottom())
+  assert_true(!both_empty.errors().is_empty())
+  let disj_empty = make_disjunction(
+    [{ value: empty_bot, is_default: false, }],
+    fresh_budget(),
+  )
+  assert_true(disj_empty.is_bottom())
+  assert_true(!disj_empty.errors().is_empty())
+}
+
+///|
+test "round 3 #2: single-branch disjunction preserves default_eliminated associativity" {
+  let a = mk_disj([
+    { value: mk_int(0), is_default: true, },
+    { value: BoolKind, is_default: false, },
+  ])
+  let b = mk_disj([
+    { value: BoolKind, is_default: false, },
+    { value: Null, is_default: false, },
+  ])
+  let c = mk_disj([
+    { value: Bool(true), is_default: true, },
+    { value: Bool(false), is_default: false, },
+  ])
+  let ab = unify(a, b, fresh_budget())
+  assert_eq(
+    ab,
+    Disjunction({
+      items: [{ value: BoolKind, is_default: false, }],
+      default_eliminated: true,
+    }),
+  )
+  assert_eq(resolve_default(ab, fresh_budget()), BoolKind)
+  let lhs = unify(ab, c, fresh_budget())
+  let rhs = unify(a, unify(b, c, fresh_budget()), fresh_budget())
+  assert_eq(lhs, rhs)
+  assert_eq(
+    resolve_default(lhs, fresh_budget()),
+    resolve_default(rhs, fresh_budget()),
+  )
+  match lhs {
+    Disjunction(d) => {
+      assert_true(d.default_eliminated)
+      assert_eq(d.items.length(), 2)
+      for item in d.items {
+        assert_false(item.is_default)
+      }
+    }
+    _ => fail("expected disjunction with eliminated default")
+  }
+}
+
+///|
+test "round 3 #3: resolve_default skips sort key for sole default candidate and propagates ResourceLimit" {
+  // Deep #Def inside the sole default candidate should not hit max_depth = 2
+  // because resolve_default does not descend into Def fields and skips
+  // value_sort_key_checked when there is only 1 default candidate.
+  let deep_def_val : Value = List({
+    elems: [
+      List({ elems: [List({ elems: [mk_int(1)], tail: None, })], tail: None, }),
+    ],
+    tail: None,
+  })
+  let struct_with_def : Value = Struct(
+    StructValue::normalized(
+      [
+        {
+          name: "#Def",
+          kind: @syntax.IdentKind::Def,
+          constraint: @syntax.FieldConstraint::Normal,
+          value: deep_def_val,
+        },
+      ],
+      [],
+      [],
+      false,
+    ),
+  )
+  let disj : Value = Disjunction({
+    items: [
+      { value: struct_with_def, is_default: true, },
+      { value: mk_int(0), is_default: false, },
+    ],
+    default_eliminated: false,
+  })
+  let shallow : EvalLimits = { ..EvalLimits::default(), max_depth: 2, }
+  let resolved = resolve_default(disj, EvalBudget::new(shallow))
+  assert_eq(resolved, struct_with_def)
+  // ResourceLimit on any branch propagates immediately from resolve_default
+  let limit_disj : Value = Disjunction({
+    items: [
+      { value: mk_int(1), is_default: true, },
+      {
+        value: bottom_err(ResourceLimit, "eval steps exceeded"),
+        is_default: false,
+      },
+    ],
+    default_eliminated: false,
+  })
+  let lim_res = resolve_default(limit_disj, fresh_budget())
+  assert_true(lim_res.is_bottom())
+  assert_eq(lim_res.errors().length(), 1)
+  assert_eq(lim_res.errors()[0].kind, ResourceLimit)
+}
+
+///|
+test "round 3 #7: binary search AllowedSet.fields and step budget in write_allowed_set_key_checked" {
+  let allowed_fields : Array[String] = []
+  for i in 0..<100 {
+    let tag = if i < 10 { "f0\{i}" } else { "f\{i}" }
+    allowed_fields.push(tag)
+  }
+  let rule : AllowedSet = {
+    fields: allowed_fields,
+    patterns: [],
+    allow_all: false,
+  }
+  let ok_struct = StructValue::normalized(
+    [
+      mk_field("f00", mk_int(0)),
+      mk_field("f50", mk_int(50)),
+      mk_field("f99", mk_int(99)),
+    ],
+    [],
+    [rule],
+    false,
+  )
+  assert_false(check_struct_closedness(ok_struct, fresh_budget()).is_bottom())
+  for bad_name in ["a00", "f50a", "z99"] {
+    let bad_struct = StructValue::normalized(
+      [mk_field(bad_name, mk_int(1))],
+      [],
+      [rule],
+      false,
+    )
+    let res = check_struct_closedness(bad_struct, fresh_budget())
+    assert_true(res.is_bottom())
+    assert_eq(res.errors()[0].kind, FieldNotAllowed)
+  }
+  // Wide AllowedSet in make_disjunction must hit max_eval_steps = 1
+  let wide1 : Value = Struct(StructValue::normalized([], [], [rule], false))
+  let wide2 : Value = Struct(
+    StructValue::normalized([mk_field("f00", mk_int(1))], [], [rule], false),
+  )
+  let tight : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
+  let res = make_disjunction(
+    [{ value: wide1, is_default: false, }, { value: wide2, is_default: false, }],
+    EvalBudget::new(tight),
+  )
+  assert_true(res.is_bottom())
+  assert_eq(res.errors().length(), 1)
+  assert_eq(res.errors()[0].kind, ResourceLimit)
+}

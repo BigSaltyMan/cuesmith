@@ -1,0 +1,790 @@
+///|
+fn mk_field(
+  name : String,
+  value : @eval.Value,
+  kind? : @syntax.IdentKind = Regular,
+  constraint? : @syntax.FieldConstraint = Normal,
+) -> @eval.StructField {
+  { name, kind, constraint, value, }
+}
+
+///|
+fn mk_struct(fields : Array[@eval.StructField]) -> @eval.Value {
+  @eval.Value::Struct(@eval.StructValue::normalized(fields, [], [], false))
+}
+
+///|
+fn int_val(n : Int) -> @eval.Value {
+  @eval.Value::Int(BigInt::from_int(n))
+}
+
+///|
+fn ascii_bytes(s : String) -> Bytes {
+  let arr : Array[Byte] = []
+  for ch in s {
+    arr.push(ch.to_int().to_byte())
+  }
+  Bytes::from_array(arr)
+}
+
+///|
+test "check_concrete: scalars, structs, lists, open list" {
+  assert_eq(@codec.check_concrete(@eval.Value::Null), Ok(@eval.Value::Null))
+  assert_eq(
+    @codec.check_concrete(@eval.Value::Bool(true)),
+    Ok(@eval.Value::Bool(true)),
+  )
+  assert_eq(@codec.check_concrete(int_val(42)), Ok(int_val(42)))
+  assert_eq(
+    @codec.check_concrete(@eval.Value::Float(-0.0)),
+    Ok(@eval.Value::Float(0.0)),
+  )
+  assert_eq(
+    @codec.check_concrete(@eval.Value::String("ok")),
+    Ok(@eval.Value::String("ok")),
+  )
+  let open_list = @eval.Value::List({
+    elems: [int_val(1), int_val(2)],
+    tail: Some(@eval.Value::NumKind(@eval.NumBounds::of_kind(Int))),
+  })
+  assert_eq(
+    @codec.check_concrete(open_list),
+    Ok(@eval.Value::List({ elems: [int_val(1), int_val(2)], tail: None, })),
+  )
+  let bad_open_list = @eval.Value::List({
+    elems: [@eval.Value::NumKind(@eval.NumBounds::of_kind(Int))],
+    tail: Some(@eval.Value::Top),
+  })
+  match @codec.check_concrete(bad_open_list) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, Incomplete)
+      assert_eq(errs[0].path, ["0"])
+    }
+    Ok(_) => fail("expected incomplete error on element 0")
+  }
+}
+
+///|
+test "check_concrete: defaults, ambiguous default, unresolved disjunction" {
+  let with_default = @eval.Value::Disjunction(
+    @eval.DisjunctionValue::new([
+      { value: int_val(8080), is_default: true, },
+      {
+        value: @eval.Value::NumKind(@eval.NumBounds::of_kind(Int)),
+        is_default: false,
+      },
+    ]),
+  )
+  assert_eq(@codec.check_concrete(with_default), Ok(int_val(8080)))
+  let ambiguous = @eval.Value::Disjunction(
+    @eval.DisjunctionValue::new([
+      { value: int_val(1), is_default: true, },
+      { value: int_val(2), is_default: true, },
+    ]),
+  )
+  match @codec.check_concrete(ambiguous) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, AmbiguousDefault)
+    }
+    Ok(_) => fail("expected AmbiguousDefault")
+  }
+  let unresolved = @eval.Value::Disjunction(
+    @eval.DisjunctionValue::new([
+      { value: int_val(1), is_default: false, },
+      { value: int_val(2), is_default: false, },
+    ]),
+  )
+  match @codec.check_concrete(unresolved) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, Incomplete)
+    }
+    Ok(_) => fail("expected Incomplete on unresolved disjunction")
+  }
+}
+
+///|
+test "check_concrete: optional, hidden, def omission and required error" {
+  let s = mk_struct([
+    mk_field("keep", @eval.Value::String("yes")),
+    mk_field(
+      "opt",
+      @eval.Value::StringKind(
+        @eval.StringBounds::any(),
+        @eval.RegexConstraints::empty(),
+      ),
+      constraint=Optional,
+    ),
+    mk_field("_hidden", @eval.Value::Top, kind=Hidden),
+    mk_field("#Def", @eval.Value::BoolKind, kind=Def),
+    mk_field("_#HDef", @eval.Value::Top, kind=HiddenDef),
+  ])
+  assert_eq(
+    @codec.check_concrete(s),
+    Ok(mk_struct([mk_field("keep", @eval.Value::String("yes"))])),
+  )
+  let missing_req = mk_struct([
+    mk_field("host", @eval.Value::String("localhost")),
+    mk_field(
+      "port",
+      @eval.Value::NumKind(@eval.NumBounds::of_kind(Int)),
+      constraint=Required,
+    ),
+  ])
+  match @codec.check_concrete(missing_req) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, MissingRequired)
+      assert_eq(errs[0].path, ["port"])
+    }
+    Ok(_) => fail("expected MissingRequired")
+  }
+}
+
+///|
+test "check_concrete: multi-error collection with exact dot-paths" {
+  let nested = mk_struct([
+    mk_field("a", @eval.Value::BoolKind),
+    mk_field(
+      "b",
+      mk_struct([
+        mk_field("req", @eval.Value::Top, constraint=Required),
+        mk_field(
+          "items",
+          @eval.Value::List({
+            elems: [
+              int_val(1),
+              @eval.Value::NumKind(@eval.NumBounds::of_kind(Int)),
+              @eval.bottom_err(ValueConflict, "boom"),
+            ],
+            tail: None,
+          }),
+        ),
+      ]),
+    ),
+    mk_field("c", @eval.Value::Top),
+  ])
+  match @codec.check_concrete(nested) {
+    Err(errs) => {
+      assert_eq(errs.length(), 5)
+      let paths = errs.map(fn(e) { e.format_path() })
+      assert_eq(paths, ["a", "b.items.1", "b.items.2", "b.req", "c"])
+      assert_eq(errs[0].kind, Incomplete)
+      assert_eq(errs[1].kind, Incomplete)
+      assert_eq(errs[2].kind, ValueConflict)
+      assert_eq(errs[3].kind, MissingRequired)
+      assert_eq(errs[4].kind, Incomplete)
+    }
+    Ok(_) => fail("expected 5 collected errors")
+  }
+}
+
+///|
+test "export_json_value: compact, indented, deterministic keys, big ints" {
+  let big = BigInt::from_string("1234567890123456789012345678901234567890")
+  let val = mk_struct([
+    mk_field("z", @eval.Value::Bool(false)),
+    mk_field("a", @eval.Value::Int(big)),
+    mk_field(
+      "m",
+      @eval.Value::List({
+        elems: [@eval.Value::Null, @eval.Value::Float(1.5)],
+        tail: Some(@eval.Value::Top),
+      }),
+    ),
+    mk_field("empty_obj", mk_struct([])),
+    mk_field("empty_arr", @eval.Value::List({ elems: [], tail: None, })),
+    mk_field("_ignored", @eval.Value::Top, kind=Hidden),
+  ])
+  assert_eq(
+    @codec.export_json_value(val),
+    Ok(
+      "{\"a\":1234567890123456789012345678901234567890,\"empty_arr\":[],\"empty_obj\":{},\"m\":[null,1.5],\"z\":false}",
+    ),
+  )
+  let small = mk_struct([
+    mk_field("b", int_val(2)),
+    mk_field("a", @eval.Value::List({ elems: [int_val(1)], tail: None, })),
+  ])
+  assert_eq(
+    @codec.export_json_value(small, indent=2),
+    Ok("{\n  \"a\": [\n    1\n  ],\n  \"b\": 2\n}"),
+  )
+}
+
+///|
+test "export_json_value: RFC 8259 string escaping" {
+  let s = "\"\\\u{07}\u{08}\u{0b}\u{0c}\n\r\t\u{00}\u{1f}你好😀"
+  assert_eq(
+    @codec.export_json_value(@eval.Value::String(s)),
+    Ok("\"\\\"\\\\\\u0007\\b\\u000b\\f\\n\\r\\t\\u0000\\u001f你好😀\""),
+  )
+}
+
+///|
+test "export_json_value: RFC 4648 base64 test vectors" {
+  let vectors : Array[(String, String)] = [
+    ("", "\"\""),
+    ("f", "\"Zg==\""),
+    ("fo", "\"Zm8=\""),
+    ("foo", "\"Zm9v\""),
+    ("foob", "\"Zm9vYg==\""),
+    ("fooba", "\"Zm9vYmE=\""),
+    ("foobar", "\"Zm9vYmFy\""),
+  ]
+  for pair in vectors {
+    let (raw, expected) = pair
+    assert_eq(
+      @codec.export_json_value(@eval.Value::Bytes(ascii_bytes(raw))),
+      Ok(expected),
+    )
+  }
+}
+
+///|
+test "export_json_value: OutputBytesExceeded guardrail" {
+  let limits = { ..@eval.EvalLimits::default(), max_output_bytes: 10, }
+  match @codec.export_json_value(@eval.Value::String("0123456789"), limits~) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(out) => fail("expected OutputBytesExceeded, got \{out}")
+  }
+}
+
+///|
+test "validate_strict_json: accepts valid RFC 8259 JSON" {
+  let doc =
+    #|{
+    #|  "name": "moon\tcue\/v1\u0020\uD83D\uDE00",
+    #|  "count": 0,
+    #|  "neg": -42,
+    #|  "pi": 3.14159,
+    #|  "sci": -1.5e+10,
+    #|  "exp": 2E-3,
+    #|  "ok": true,
+    #|  "no": false,
+    #|  "nil": null,
+    #|  "nested": [1, {"k": []}, {}]
+    #|}
+  match @codec.validate_strict_json(doc) {
+    Ok(@syntax.Expr::Struct(decls, _)) => {
+      assert_eq(decls.length(), 10)
+      match decls[0] {
+        @syntax.Decl::Field(_, @syntax.Expr::String(s, _), _, _) =>
+          assert_eq(s, "moon\tcue/v1 😀")
+        _ => fail("expected decoded string field")
+      }
+      match decls[2] {
+        @syntax.Decl::Field(
+          _,
+          @syntax.Expr::Unary(Minus, @syntax.Expr::Int("42", _), _),
+          _,
+          _
+        ) => ()
+        _ => fail("expected Unary(Minus, Int(\"42\"))")
+      }
+    }
+    Ok(_) => fail("expected Struct expr")
+    Err(errs) => fail("unexpected error: \{errs[0].format()}")
+  }
+}
+
+///|
+test "validate_strict_json: rejects CUE-only syntax and invalid JSON with spans" {
+  let invalid_inputs : Array[String] = [
+    "// comment\n{}", "{a: 1}", "[1,]", "{\"a\": 1,}", "0x10", "1K", ".5", "1.",
+    "'bytes'", "+1", "01", "-01", "NaN", "Infinity", "\"raw\nnewline\"", "\"\\a\"",
+    "\"\\v\"", "\"\\uD800\"", "\"\\uDC00\"", "{} {}", "",
+  ]
+  for src in invalid_inputs {
+    match @codec.validate_strict_json(src) {
+      Err(errs) => {
+        assert_eq(errs.length(), 1)
+        assert_eq(errs[0].kind, SyntaxError)
+        assert_true(errs[0].span is Some(_))
+      }
+      Ok(_) => fail("expected strict JSON rejection for: \{src}")
+    }
+  }
+  // Verify exact 1-based line/column span on line 2
+  match @codec.validate_strict_json("{\n  a: 1\n}") {
+    Err(errs) =>
+      match errs[0].span {
+        Some(sp) => {
+          assert_eq(sp.start.line, 2)
+          assert_eq(sp.start.column, 3)
+        }
+        None => fail("expected span")
+      }
+    Ok(_) => fail("expected unquoted key error")
+  }
+}
+
+///|
+test "validate_strict_json: enforces source byte and depth limits" {
+  let small_src = { ..@eval.EvalLimits::default(), max_source_bytes: 3, }
+  match @codec.validate_strict_json("true", limits=small_src) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected SourceBytesExceeded")
+  }
+  let shallow = { ..@eval.EvalLimits::default(), max_depth: 2, }
+  match @codec.validate_strict_json("[[[]]]", limits=shallow) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected MaxDepthExceeded")
+  }
+}
+
+///|
+test "format_value: scalars, bounds, regexes, defaults, disjunctions, Bottom" {
+  assert_eq(@codec.format_value(@eval.Value::Top), "_")
+  assert_eq(
+    @codec.format_value(@eval.bottom_err(ValueConflict, "conflict")),
+    "_|_",
+  )
+  assert_eq(@codec.format_value(@eval.Value::Null), "null")
+  assert_eq(@codec.format_value(@eval.Value::BoolKind), "bool")
+  assert_eq(@codec.format_value(@eval.Value::Bool(true)), "true")
+  assert_eq(@codec.format_value(int_val(7)), "7")
+  assert_eq(@codec.format_value(@eval.Value::Float(1.0)), "1.0")
+  assert_eq(@codec.format_value(@eval.Value::String("hi")), "\"hi\"")
+  assert_eq(@codec.format_value(@eval.Value::Bytes(ascii_bytes("ab"))), "'ab'")
+  let num_bound = @eval.NumBounds::from_bound(Ge, @eval.NumValue::int(0N)).unwrap()
+  assert_eq(@codec.format_value(@eval.Value::NumKind(num_bound)), ">=0")
+  let re = @eval.RegexConstraints::from_match("^[a-z]+$").unwrap()
+  assert_eq(
+    @codec.format_value(@eval.Value::StringKind(@eval.StringBounds::any(), re)),
+    "=~\"^[a-z]+$\"",
+  )
+  let disj = @eval.Value::Disjunction(
+    @eval.DisjunctionValue::new([
+      { value: @eval.Value::String("dev"), is_default: true, },
+      { value: @eval.Value::String("prod"), is_default: false, },
+    ]),
+  )
+  assert_eq(@codec.format_value(disj), "*\"dev\" | \"prod\"")
+}
+
+///|
+test "format_value: open/closed structs, field kinds, patterns, open/closed lists" {
+  let open_list = @eval.Value::List({
+    elems: [int_val(1), int_val(2)],
+    tail: Some(@eval.Value::NumKind(@eval.NumBounds::of_kind(Int))),
+  })
+  assert_eq(@codec.format_value(open_list), "[1, 2, ...int]")
+  let top_tail = @eval.Value::List({ elems: [], tail: Some(@eval.Value::Top), })
+  assert_eq(@codec.format_value(top_tail), "[...]")
+  let closed_struct = @eval.Value::Struct(
+    @eval.StructValue::normalized(
+      [
+        mk_field("a", int_val(1)),
+        mk_field("b-c", @eval.Value::BoolKind, constraint=Optional),
+        mk_field("req", @eval.Value::Top, constraint=Required),
+        mk_field("#Def", int_val(2), kind=Def),
+        mk_field("_hid", int_val(3), kind=Hidden),
+      ],
+      [
+        {
+          key_constraint: @eval.Value::StringKind(
+            @eval.StringBounds::any(),
+            @eval.RegexConstraints::empty(),
+          ),
+          value_constraint: @eval.Value::NumKind(@eval.NumBounds::of_kind(Int)),
+          alias_name: None,
+        },
+      ],
+      [{ fields: ["a", "b-c", "req"], patterns: [], allow_all: false, }],
+      false,
+    ),
+  )
+  let expected =
+    #|close({
+    #|  a: 1
+    #|  "b-c"?: bool
+    #|  req!: _
+    #|  #Def: 2
+    #|  _hid: 3
+    #|  [string]: int
+    #|})
+  assert_eq(@codec.format_value(closed_struct), expected)
+}
+
+///|
+test "format_value: aliased regex pattern and default conjunction precedence" {
+  let re = @eval.RegexConstraints::from_match("^a").unwrap()
+  let aliased = @eval.Value::Struct(
+    @eval.StructValue::normalized(
+      [],
+      [
+        {
+          key_constraint: @eval.Value::StringKind(@eval.StringBounds::any(), re),
+          value_constraint: @eval.Value::NumKind(@eval.NumBounds::of_kind(Int)),
+          alias_name: Some("K"),
+        },
+      ],
+      [],
+      false,
+    ),
+  )
+  assert_eq(@codec.format_value(aliased), "{\n  [K= =~\"^a\"]: int\n}")
+  let int_ge0 = @eval.NumBounds::of_kind(Int)
+    .unify(@eval.NumBounds::from_bound(Ge, @eval.NumValue::int(0N)).unwrap())
+    .unwrap()
+  let def_conj = @eval.Value::Disjunction(
+    @eval.DisjunctionValue::new([
+      { value: @eval.Value::NumKind(int_ge0), is_default: true, },
+      {
+        value: @eval.Value::StringKind(
+          @eval.StringBounds::any(),
+          @eval.RegexConstraints::empty(),
+        ),
+        is_default: false,
+      },
+    ]),
+  )
+  assert_eq(@codec.format_value(def_conj), "*(int & >=0) | string")
+}
+
+///|
+test "export_json_value: UTF-8 scalar key order for astral Unicode keys" {
+  let s = mk_struct([
+    mk_field("😀", int_val(2)),
+    mk_field("\u{FFFD}", int_val(1)),
+  ])
+  assert_eq(@codec.export_json_value(s), Ok("{\"\u{FFFD}\":1,\"😀\":2}"))
+}
+
+///|
+test "export_json_value: huge indent does not overflow byte_len (#7)" {
+  let limits = { ..@eval.EvalLimits::default(), max_output_bytes: 64, }
+  let nested_struct = mk_struct([
+    mk_field("a", mk_struct([mk_field("b", int_val(1))])),
+  ])
+  match @codec.export_json_value(nested_struct, limits~, indent=2147483647) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(out) => fail("expected ResourceLimit on huge struct indent, got \{out}")
+  }
+  let nested_list = @eval.Value::List({
+    elems: [@eval.Value::List({ elems: [int_val(1)], tail: None, })],
+    tail: None,
+  })
+  match @codec.export_json_value(nested_list, limits~, indent=2147483647) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(out) => fail("expected ResourceLimit on huge list indent, got \{out}")
+  }
+}
+
+///|
+test "export_json_value: pre-checks max_output_bytes for large Bytes and BigInt (#8)" {
+  let limits = { ..@eval.EvalLimits::default(), max_output_bytes: 64, }
+  let big_bytes = Bytes::make(10000, b'a')
+  match @codec.export_json_value(@eval.Value::Bytes(big_bytes), limits~) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(out) => fail("expected ResourceLimit on large Bytes, got \{out}")
+  }
+  let huge_pos = 1N << 100000
+  match @codec.export_json_value(@eval.Value::Int(huge_pos), limits~) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(out) =>
+      fail("expected ResourceLimit on huge positive BigInt, got \{out}")
+  }
+  let huge_neg = -huge_pos
+  match @codec.export_json_value(@eval.Value::Int(huge_neg), limits~) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(out) =>
+      fail("expected ResourceLimit on huge negative BigInt, got \{out}")
+  }
+  // Exact boundary checks for small Bytes and negative BigInt
+  let lim6 = { ..@eval.EvalLimits::default(), max_output_bytes: 6, }
+  let lim5 = { ..@eval.EvalLimits::default(), max_output_bytes: 5, }
+  let three_bytes = ascii_bytes("foo") // "Zm9v" -> 6 bytes including quotes
+  assert_eq(
+    @codec.export_json_value(@eval.Value::Bytes(three_bytes), limits=lim6),
+    Ok("\"Zm9v\""),
+  )
+  match @codec.export_json_value(@eval.Value::Bytes(three_bytes), limits=lim5) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(out) => fail("expected ResourceLimit at 5 bytes, got \{out}")
+  }
+  let lim3 = { ..@eval.EvalLimits::default(), max_output_bytes: 3, }
+  let lim2 = { ..@eval.EvalLimits::default(), max_output_bytes: 2, }
+  assert_eq(
+    @codec.export_json_value(@eval.Value::Int(-16N), limits=lim3),
+    Ok("-16"),
+  )
+  match @codec.export_json_value(@eval.Value::Int(-16N), limits=lim2) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(out) => fail("expected ResourceLimit at 2 bytes, got \{out}")
+  }
+}
+
+///|
+test "check_concrete: preserves ResourceLimit inside omitted fields and open list tail (#9)" {
+  let rl = @eval.bottom_err(ResourceLimit, "eval step limit exceeded")
+  let opt_rl = mk_struct([
+    mk_field("ok", int_val(1)),
+    mk_field("opt", rl, constraint=Optional),
+  ])
+  match @codec.check_concrete(opt_rl) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(_) => fail("expected ResourceLimit from optional field")
+  }
+  let def_rl = mk_struct([
+    mk_field("ok", int_val(1)),
+    mk_field("#D", mk_struct([mk_field("inner", rl)]), kind=Def),
+  ])
+  match @codec.check_concrete(def_rl) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(_) => fail("expected ResourceLimit from def field")
+  }
+  let hidden_rl = mk_struct([
+    mk_field("ok", int_val(1)),
+    mk_field("_h", rl, kind=Hidden),
+  ])
+  match @codec.check_concrete(hidden_rl) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(_) => fail("expected ResourceLimit from hidden field")
+  }
+  let tail_rl = @eval.Value::List({ elems: [int_val(1)], tail: Some(rl), })
+  match @codec.check_concrete(tail_rl) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(_) => fail("expected ResourceLimit from open list tail")
+  }
+}
+
+///|
+test "format_value: preserves AND intersection of multiple closed_rules (#10)" {
+  let schema_src = "close({[=~\"^x\"]: _}) & close({[=~\"z$\"]: _})"
+  let val = @eval.eval_source(schema_src)
+  let formatted = @codec.format_value(val)
+  // Re-parsing formatted value must accept xz and reject xa and az
+  match @codec.vet(formatted, "xz: 1") {
+    Ok(v) => assert_eq(@codec.export_json_value(v), Ok("{\"xz\":1}"))
+    Err(errs) => fail("expected xz to be accepted, got \{errs[0].format()}")
+  }
+  for bad_data in ["xa: 1", "az: 1"] {
+    match @codec.vet(formatted, bad_data) {
+      Ok(_) => fail("expected \{bad_data} to be rejected by \{formatted}")
+      Err(errs) => {
+        assert_eq(errs.length(), 1)
+        assert_eq(errs[0].kind, FieldNotAllowed)
+      }
+    }
+  }
+  // Also preserve value constraints alongside multiple closed rules
+  let constrained_src = "close({[=~\"^x\"]: int}) & close({[=~\"z$\"]: >0})"
+  let cval = @eval.eval_source(constrained_src)
+  let cfmt = @codec.format_value(cval)
+  match @codec.vet(cfmt, "xz: 5") {
+    Ok(v) => assert_eq(@codec.export_json_value(v), Ok("{\"xz\":5}"))
+    Err(errs) => fail("expected xz: 5 to succeed, got \{errs[0].format()}")
+  }
+  match @codec.vet(cfmt, "xz: -1") {
+    Ok(_) => fail("expected xz: -1 to fail bounds")
+    Err(errs) => assert_eq(errs[0].kind, BoundsConflict)
+  }
+  match @codec.vet(cfmt, "xa: 5") {
+    Ok(_) => fail("expected xa: 5 to fail closedness")
+    Err(errs) => assert_eq(errs[0].kind, FieldNotAllowed)
+  }
+}
+
+///|
+test "check_concrete: O(n) dedup_errors preserves order on large error sets (#11)" {
+  let raw_errs : Array[@eval.CueError] = []
+  for i in 0..<1000 {
+    let e = @eval.CueError::new(Incomplete, "err-\{i}")
+    raw_errs.push(e)
+    raw_errs.push(e)
+  }
+  let val = @eval.Value::Bottom(raw_errs)
+  match @codec.check_concrete(val) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1000)
+      assert_eq(errs[0].message, "err-0")
+      assert_eq(errs[999].message, "err-999")
+    }
+    Ok(_) => fail("expected deduplicated errors")
+  }
+  let list_elems : Array[@eval.Value] = []
+  for _ in 0..<1000 {
+    list_elems.push(@eval.Value::Top)
+  }
+  match
+    @codec.check_concrete(@eval.Value::List({ elems: list_elems, tail: None, })) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1000)
+      assert_eq(errs[0].path, ["0"])
+      assert_eq(errs[999].path, ["999"])
+    }
+    Ok(_) => fail("expected 1000 list incomplete errors")
+  }
+}
+
+///|
+test "check_concrete: dedup_errors preserves order on large shared messages without copying (#9a)" {
+  let buf = StringBuilder()
+  for _ in 0..<4096 {
+    buf.write_string("0123456789abcdef")
+  }
+  let shared_msg = buf.to_string() // 64 KiB shared message
+  let raw_errs : Array[@eval.CueError] = []
+  for i in 0..<200 {
+    let e : @eval.CueError = {
+      path: ["item_\{i}"],
+      kind: ValueConflict,
+      message: shared_msg,
+      span: None,
+    }
+    raw_errs.push(e)
+    raw_errs.push(e)
+  }
+  // Distinct long messages sharing identical prefix/mid/suffix (differing at index 40)
+  // to verify structural Eq collision handling inside hash buckets.
+  let pad_a = String::make(40, 'a')
+  let pad_b = String::make(200, 'b')
+  let m1 = "\{pad_a}X\{pad_b}"
+  let m2 = "\{pad_a}Y\{pad_b}"
+  raw_errs.push(@eval.CueError::new(ValueConflict, m1))
+  raw_errs.push(@eval.CueError::new(ValueConflict, m2))
+  raw_errs.push(@eval.CueError::new(ValueConflict, m1))
+  match @codec.check_concrete(@eval.Value::Bottom(raw_errs)) {
+    Err(errs) => {
+      assert_eq(errs.length(), 202)
+      assert_eq(errs[0].path, ["item_0"])
+      assert_eq(errs[199].path, ["item_199"])
+      assert_eq(errs[200].message, m1)
+      assert_eq(errs[201].message, m2)
+    }
+    Ok(_) => fail("expected 202 deduplicated errors")
+  }
+}
+
+///|
+test "export_json_value: BigInt exact critical-boundary pre-check (#9b)" {
+  let lim2 = { ..@eval.EvalLimits::default(), max_output_bytes: 2, }
+  assert_eq(
+    @codec.export_json_value(@eval.Value::Int(99N), limits=lim2),
+    Ok("99"),
+  )
+  assert_eq(
+    @codec.export_json_value(@eval.Value::Int(-9N), limits=lim2),
+    Ok("-9"),
+  )
+  match @codec.export_json_value(@eval.Value::Int(100N), limits=lim2) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(out) => fail("expected ResourceLimit for 100 under limit 2, got \{out}")
+  }
+  match @codec.export_json_value(@eval.Value::Int(-10N), limits=lim2) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(out) => fail("expected ResourceLimit for -10 under limit 2, got \{out}")
+  }
+  // Larger exact power-of-10 boundary (20 digits)
+  let lim20 = { ..@eval.EvalLimits::default(), max_output_bytes: 20, }
+  let max20 = BigInt::from_string("99999999999999999999")
+  let over20 = BigInt::from_string("100000000000000000000")
+  assert_eq(
+    @codec.export_json_value(@eval.Value::Int(max20), limits=lim20),
+    Ok("99999999999999999999"),
+  )
+  match @codec.export_json_value(@eval.Value::Int(over20), limits=lim20) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(out) =>
+      fail("expected ResourceLimit for 10^20 under limit 20, got \{out}")
+  }
+}
+
+///|
+test "check_concrete: omitted #Unused does not starve tight max_eval_steps, propagates RL & unwraps single-branch disjunction (#9c, #11)" {
+  // Large clean #Unused list must NOT exhaust a tight max_eval_steps budget
+  let unused_elems : Array[@eval.Value] = []
+  for i in 1..<=50 {
+    unused_elems.push(int_val(i))
+  }
+  let val = mk_struct([
+    mk_field("out", int_val(1)),
+    mk_field(
+      "#Unused",
+      @eval.Value::List({ elems: unused_elems, tail: None, }),
+      kind=Def,
+    ),
+  ])
+  let tight = { ..@eval.EvalLimits::default(), max_eval_steps: 5, }
+  assert_eq(@codec.export_json_value(val, limits=tight), Ok("{\"out\":1}"))
+  // ResourceLimit inside an omitted field is still propagated even under tight budget
+  let rl = @eval.bottom_err(ResourceLimit, "eval step limit exceeded")
+  let with_omitted_rl = mk_struct([
+    mk_field("out", int_val(1)),
+    mk_field(
+      "#Unused",
+      @eval.Value::List({ elems: [int_val(1), rl], tail: None, }),
+      kind=Def,
+    ),
+  ])
+  match @codec.check_concrete(with_omitted_rl, limits=tight) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(_) => fail("expected ResourceLimit from omitted #Unused field")
+  }
+  // ResourceLimit inside a disjunction branch is propagated immediately
+  let disj_rl = @eval.Value::Disjunction(
+    @eval.DisjunctionValue::new([
+      { value: int_val(1), is_default: false, },
+      { value: rl, is_default: false, },
+    ]),
+  )
+  match @codec.check_concrete(disj_rl) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(_) => fail("expected ResourceLimit from disjunction branch")
+  }
+  // Single-branch default_eliminated disjunction unwraps cleanly
+  let single_disj = @eval.Value::Disjunction(
+    @eval.DisjunctionValue::new(
+      [{ value: int_val(42), is_default: false, }],
+      default_eliminated=true,
+    ),
+  )
+  assert_eq(@codec.check_concrete(single_disj), Ok(int_val(42)))
+  assert_eq(@codec.export_json_value(single_disj), Ok("42"))
+}

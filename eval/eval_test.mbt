@@ -1,0 +1,1338 @@
+///|
+fn lookup_regular_field(val : Value, name : String) -> Value? {
+  match val {
+    Struct(s) =>
+      for f in s.fields {
+        if f.kind == Regular && f.name == name {
+          return Some(f.value)
+        }
+      }
+    _ => ()
+  }
+  None
+}
+
+///|
+fn eval_expr_src(src : String, limits? : EvalLimits) -> Value {
+  match @syntax.parse_expr(src) {
+    Err(err) => bottom_err(SyntaxError, err.message(), span=err.span())
+    Ok(expr) =>
+      match limits {
+        Some(lim) => eval_expr(expr, limits=lim)
+        None => eval_expr(expr)
+      }
+  }
+}
+
+///|
+test "eval scalars, SI/IEC ints, floats, strings, bytes, interpolations" {
+  let src =
+    #|n_null: null
+    #|b_t: true
+    #|b_f: false
+    #|i_dec: 42
+    #|i_hex: 0xff
+    #|i_si: 1.5K
+    #|i_iec: 2Mi
+    #|f_val: 3.5
+    #|s_val: "hello"
+    #|by_val: 'abc'
+    #|name: "moon"
+    #|port: 8080
+    #|interp_s: "svc=\(name):\(port)"
+    #|interp_b: 'id=\(name)-\(port)'
+  let v = eval_source(src)
+  assert_false(v.is_bottom())
+  assert_eq(lookup_regular_field(v, "n_null"), Some(Null))
+  assert_eq(lookup_regular_field(v, "b_t"), Some(Bool(true)))
+  assert_eq(lookup_regular_field(v, "b_f"), Some(Bool(false)))
+  assert_eq(lookup_regular_field(v, "i_dec"), Some(Int(BigInt::from_int(42))))
+  assert_eq(lookup_regular_field(v, "i_hex"), Some(Int(BigInt::from_int(255))))
+  assert_eq(lookup_regular_field(v, "i_si"), Some(Int(BigInt::from_int(1500))))
+  assert_eq(
+    lookup_regular_field(v, "i_iec"),
+    Some(Int(BigInt::from_int(2_097_152))),
+  )
+  assert_eq(lookup_regular_field(v, "f_val"), Some(Float(3.5)))
+  assert_eq(lookup_regular_field(v, "s_val"), Some(String("hello")))
+  assert_eq(lookup_regular_field(v, "by_val"), Some(Bytes(b"abc")))
+  assert_eq(lookup_regular_field(v, "interp_s"), Some(String("svc=moon:8080")))
+  assert_eq(lookup_regular_field(v, "interp_b"), Some(Bytes(b"id=moon-8080")))
+  assert_eq(eval_source("_"), Top)
+}
+
+///|
+test "eval arithmetic, negative div/mod vs quo/rem, logic, comparison" {
+  let src =
+    #|add_i: 10 + 5
+    #|sub_i: 10 - 25
+    #|mul_i: 6 * 7
+    #|div_f: 5 / 2
+    #|mix_add: 1 + 2.5
+    #|s_cat: "a" + "b"
+    #|s_rep: "ab" * 3
+    #|b_cat: 'a' + 'b'
+    #|b_rep: 'xy' * 2
+    #|l_cat: [1, 2] + [3]
+    #|l_rep: [1, 2] * 2
+    #|e_div1: -5 div 3
+    #|e_mod1: -5 mod 3
+    #|e_div2: -5 div -3
+    #|e_mod2: -5 mod -3
+    #|t_quo1: -5 quo 3
+    #|t_rem1: -5 rem 3
+    #|t_quo2: -5 quo -3
+    #|t_rem2: -5 rem -3
+    #|t_quo3: 5 quo -3
+    #|t_rem3: 5 rem -3
+    #|eq_num: 1 == 1.0
+    #|neq_num: 1 != 2
+    #|cmp_lt: 2 < 2.5
+    #|cmp_str: "apple" < "banana"
+    #|log_or: false || true
+    #|log_and: true && false
+    #|log_not: !false
+    #|neg_i: -42
+    #|pos_f: +1.5
+  let v = eval_source(src)
+  assert_false(v.is_bottom())
+  assert_eq(lookup_regular_field(v, "add_i"), Some(Int(BigInt::from_int(15))))
+  assert_eq(lookup_regular_field(v, "sub_i"), Some(Int(BigInt::from_int(-15))))
+  assert_eq(lookup_regular_field(v, "mul_i"), Some(Int(BigInt::from_int(42))))
+  assert_eq(lookup_regular_field(v, "div_f"), Some(Float(2.5)))
+  assert_eq(lookup_regular_field(v, "mix_add"), Some(Float(3.5)))
+  assert_eq(lookup_regular_field(v, "s_cat"), Some(String("ab")))
+  assert_eq(lookup_regular_field(v, "s_rep"), Some(String("ababab")))
+  assert_eq(lookup_regular_field(v, "b_cat"), Some(Bytes(b"ab")))
+  assert_eq(lookup_regular_field(v, "b_rep"), Some(Bytes(b"xyxy")))
+  assert_eq(
+    lookup_regular_field(v, "l_cat"),
+    Some(
+      List({
+        elems: [
+          Int(BigInt::from_int(1)),
+          Int(BigInt::from_int(2)),
+          Int(BigInt::from_int(3)),
+        ],
+        tail: None,
+      }),
+    ),
+  )
+  assert_eq(
+    lookup_regular_field(v, "l_rep"),
+    Some(
+      List({
+        elems: [
+          Int(BigInt::from_int(1)),
+          Int(BigInt::from_int(2)),
+          Int(BigInt::from_int(1)),
+          Int(BigInt::from_int(2)),
+        ],
+        tail: None,
+      }),
+    ),
+  )
+  // Euclidean div/mod: remainder always >= 0
+  assert_eq(lookup_regular_field(v, "e_div1"), Some(Int(BigInt::from_int(-2))))
+  assert_eq(lookup_regular_field(v, "e_mod1"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(v, "e_div2"), Some(Int(BigInt::from_int(2))))
+  assert_eq(lookup_regular_field(v, "e_mod2"), Some(Int(BigInt::from_int(1))))
+  // Truncated quo/rem: remainder has dividend's sign
+  assert_eq(lookup_regular_field(v, "t_quo1"), Some(Int(BigInt::from_int(-1))))
+  assert_eq(lookup_regular_field(v, "t_rem1"), Some(Int(BigInt::from_int(-2))))
+  assert_eq(lookup_regular_field(v, "t_quo2"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(v, "t_rem2"), Some(Int(BigInt::from_int(-2))))
+  assert_eq(lookup_regular_field(v, "t_quo3"), Some(Int(BigInt::from_int(-1))))
+  assert_eq(lookup_regular_field(v, "t_rem3"), Some(Int(BigInt::from_int(2))))
+  assert_eq(lookup_regular_field(v, "eq_num"), Some(Bool(true)))
+  assert_eq(lookup_regular_field(v, "neq_num"), Some(Bool(true)))
+  assert_eq(lookup_regular_field(v, "cmp_lt"), Some(Bool(true)))
+  assert_eq(lookup_regular_field(v, "cmp_str"), Some(Bool(true)))
+  assert_eq(lookup_regular_field(v, "log_or"), Some(Bool(true)))
+  assert_eq(lookup_regular_field(v, "log_and"), Some(Bool(false)))
+  assert_eq(lookup_regular_field(v, "log_not"), Some(Bool(true)))
+  assert_eq(lookup_regular_field(v, "neg_i"), Some(Int(BigInt::from_int(-42))))
+  assert_eq(lookup_regular_field(v, "pos_f"), Some(Float(1.5)))
+  // Division by zero & negative repeat
+  let div0 = eval_expr_src("10 div 0")
+  assert_true(div0.is_bottom())
+  assert_eq(div0.errors()[0].kind, InvalidOp)
+  let slash0 = eval_expr_src("1 / 0")
+  assert_true(slash0.is_bottom())
+  assert_eq(slash0.errors()[0].kind, InvalidOp)
+  let neg_rep = eval_expr_src("\"a\" * -1")
+  assert_true(neg_rep.is_bottom())
+  assert_eq(neg_rep.errors()[0].kind, InvalidOp)
+}
+
+///|
+test "eval bounds, regex, lists, selectors, indexing, and slicing" {
+  let src =
+    #|port: int & >=1 & <=65535 & 8080
+    #|narrow: int & >=1.5 & <4.2 & 3
+    #|bad_narrow: int & >=1.5 & <4.2
+    #|rx_ok: =~"^[a-z]+$" & !~"bad" & "hello"
+    #|rx_bool1: "hello123" =~ "[0-9]+"
+    #|rx_bool2: "hello" !~ "[0-9]+"
+    #|obj: {
+    #|  a: 10
+    #|  "k-v": 20
+    #|  _hidden: 30
+    #|  #D: { z: 99 }
+    #|}
+    #|sel_a: obj.a
+    #|sel_q: obj."k-v"
+    #|sel_h: obj._hidden
+    #|sel_d: obj.#D.z
+    #|idx_s: obj["k-v"]
+    #|xs: [10, 20, 30, 40]
+    #|xs_1: xs[1]
+    #|xs_slice: xs[1:3]
+    #|open_l: [1, ...int]
+    #|open_idx: open_l[5]
+    #|open_unify: [1, ...int] & [1, 2, 3]
+  let v = eval_source(src)
+  assert_false(v.is_bottom())
+  assert_eq(lookup_regular_field(v, "port"), Some(Int(BigInt::from_int(8080))))
+  assert_eq(lookup_regular_field(v, "narrow"), Some(Int(BigInt::from_int(3))))
+  assert_eq(
+    lookup_regular_field(v, "bad_narrow"),
+    Some(
+      NumKind({
+        kind: Int,
+        lower: Some((Int(BigInt::from_int(2)), true)),
+        upper: Some((Int(BigInt::from_int(4)), true)),
+        excluded: [],
+      }),
+    ),
+  )
+  assert_eq(lookup_regular_field(v, "rx_ok"), Some(String("hello")))
+  assert_eq(lookup_regular_field(v, "rx_bool1"), Some(Bool(true)))
+  assert_eq(lookup_regular_field(v, "rx_bool2"), Some(Bool(true)))
+  assert_eq(lookup_regular_field(v, "sel_a"), Some(Int(BigInt::from_int(10))))
+  assert_eq(lookup_regular_field(v, "sel_q"), Some(Int(BigInt::from_int(20))))
+  assert_eq(lookup_regular_field(v, "sel_h"), Some(Int(BigInt::from_int(30))))
+  assert_eq(lookup_regular_field(v, "sel_d"), Some(Int(BigInt::from_int(99))))
+  assert_eq(lookup_regular_field(v, "idx_s"), Some(Int(BigInt::from_int(20))))
+  assert_eq(lookup_regular_field(v, "xs_1"), Some(Int(BigInt::from_int(20))))
+  assert_eq(
+    lookup_regular_field(v, "xs_slice"),
+    Some(
+      List({
+        elems: [Int(BigInt::from_int(20)), Int(BigInt::from_int(30))],
+        tail: None,
+      }),
+    ),
+  )
+  assert_eq(
+    lookup_regular_field(v, "open_idx"),
+    Some(NumKind(NumBounds::of_kind(Int))),
+  )
+  assert_eq(
+    lookup_regular_field(v, "open_unify"),
+    Some(
+      List({
+        elems: [
+          Int(BigInt::from_int(1)),
+          Int(BigInt::from_int(2)),
+          Int(BigInt::from_int(3)),
+        ],
+        tail: None,
+      }),
+    ),
+  )
+  let bad_rx = eval_source("x: =~\"^a\" & \"bbb\"")
+  assert_true(bad_rx.is_bottom())
+  assert_eq(bad_rx.errors()[0].kind, RegexConflict)
+  assert_eq(bad_rx.errors()[0].path, ["x"])
+}
+
+///|
+test "eval forward refs, let, aliases, chained labels, dynamic labels, multi-source" {
+  let src =
+    #|a: b + 1
+    #|b: 2
+    #|server: #Server & { host: "localhost", port: 8080 }
+    #|#Server: {
+    #|  host: string
+    #|  port: int
+    #|}
+    #|nested_ref: box.x + 5
+    #|box: { x: 10 }
+    #|let factor = 3
+    #|scaled: b * factor
+    #|X=orig: 7
+    #|from_alias: X + 1
+    #|self_ref: S={ p: 4, q: S.p + 6 }
+    #|deep: mid: leaf: 99
+    #|deep_val: deep.mid.leaf
+    #|k: "dyn"
+    #|(k): 11
+    #|"\(k)_2": 22
+  let v = eval_source(src)
+  assert_false(v.is_bottom())
+  assert_eq(lookup_regular_field(v, "a"), Some(Int(BigInt::from_int(3))))
+  assert_eq(
+    lookup_regular_field(v, "nested_ref"),
+    Some(Int(BigInt::from_int(15))),
+  )
+  assert_eq(lookup_regular_field(v, "scaled"), Some(Int(BigInt::from_int(6))))
+  assert_eq(
+    lookup_regular_field(v, "from_alias"),
+    Some(Int(BigInt::from_int(8))),
+  )
+  assert_eq(
+    lookup_regular_field(v, "deep_val"),
+    Some(Int(BigInt::from_int(99))),
+  )
+  assert_eq(lookup_regular_field(v, "dyn"), Some(Int(BigInt::from_int(11))))
+  assert_eq(lookup_regular_field(v, "dyn_2"), Some(Int(BigInt::from_int(22))))
+  match lookup_regular_field(v, "self_ref") {
+    Some(sr) =>
+      assert_eq(lookup_regular_field(sr, "q"), Some(Int(BigInt::from_int(10))))
+    None => fail("expected self_ref struct")
+  }
+  // Multi-source: shared package fields/defs, file-scoped let
+  let base =
+    #|let offset = 100
+    #|#Cfg: { port: int }
+    #|base_port: offset + 80
+  let overlay =
+    #|svc: #Cfg & { port: base_port }
+  let merged = eval_sources([base, overlay])
+  assert_false(merged.is_bottom())
+  assert_eq(
+    lookup_regular_field(merged, "base_port"),
+    Some(Int(BigInt::from_int(180))),
+  )
+  match lookup_regular_field(merged, "svc") {
+    Some(svc) =>
+      assert_eq(
+        lookup_regular_field(svc, "port"),
+        Some(Int(BigInt::from_int(180))),
+      )
+    None => fail("expected svc struct")
+  }
+  // File-scoped let must NOT leak across files
+  let leak = eval_sources(["let secret = 1\na: secret", "b: secret"])
+  assert_true(leak.is_bottom())
+  assert_eq(leak.errors()[0].kind, UndefinedRef)
+  assert_eq(leak.errors()[0].path, ["b"])
+  // Separate file closedness conjunct: file 1 embeds closed #A, file 2 adds extra field
+  let closed_f1 =
+    #|#A: { a: int }
+    #|#A
+    #|a: 1
+  let closed_f2 = "extra: 2"
+  let cross_closed = eval_sources([closed_f1, closed_f2])
+  assert_true(cross_closed.is_bottom())
+  assert_eq(cross_closed.errors()[0].kind, FieldNotAllowed)
+  assert_eq(cross_closed.errors()[0].path, ["extra"])
+}
+
+///|
+test "eval closedness end-to-end: defs, close(), ellipsis, patterns, embedding OR vs AND" {
+  // #A & { extra: 1 } -> FieldNotAllowed with exact path ["x", "extra"]
+  let bad_extra = eval_source(
+    (
+      #|#A: { a: int, nested: { p: int } }
+      #|x: #A & { a: 1, nested: { p: 2 }, extra: 1 }
+    ),
+  )
+  assert_true(bad_extra.is_bottom())
+  assert_eq(bad_extra.errors()[0].kind, FieldNotAllowed)
+  assert_eq(bad_extra.errors()[0].path, ["x", "extra"])
+  // Recursive closure inside #A rejects nested extra field
+  let bad_nested = eval_source(
+    (
+      #|#A: { nested: { p: int } }
+      #|x: #A & { nested: { p: 1, q: 2 } }
+    ),
+  )
+  assert_true(bad_nested.is_bottom())
+  assert_eq(bad_nested.errors()[0].kind, FieldNotAllowed)
+  assert_eq(bad_nested.errors()[0].path, ["x", "nested", "q"])
+  // Embedding-group OR: { #A, b: int } allows a and b, rejects c
+  let embed_ok = eval_source(
+    (
+      #|#A: { a: int }
+      #|#Ext: { #A, b: int }
+      #|ok: #Ext & { a: 1, b: 2 }
+    ),
+  )
+  assert_false(embed_ok.is_bottom())
+  let embed_bad_c = eval_source(
+    (
+      #|#A: { a: int }
+      #|#Ext: { #A, b: int }
+      #|bad: #Ext & { a: 1, b: 2, c: 3 }
+    ),
+  )
+  assert_true(embed_bad_c.is_bottom())
+  assert_eq(embed_bad_c.errors()[0].kind, FieldNotAllowed)
+  assert_eq(embed_bad_c.errors()[0].path, ["bad", "c"])
+  // Conjunction #A & { b: int } rejects b!
+  let and_bad_b = eval_source(
+    (
+      #|#A: { a: int }
+      #|bad: #A & { b: int }
+    ),
+  )
+  assert_true(and_bad_b.is_bottom())
+  assert_eq(and_bad_b.errors()[0].kind, FieldNotAllowed)
+  assert_eq(and_bad_b.errors()[0].path, ["bad", "b"])
+  // #A & #B AND closedness rejects non-overlapping required fields, allows shared
+  let ab_conflict = eval_source(
+    (
+      #|#A: { a: int }
+      #|#B: { b: int }
+      #|x: #A & #B
+    ),
+  )
+  assert_true(ab_conflict.is_bottom())
+  assert_eq(ab_conflict.errors()[0].kind, FieldNotAllowed)
+  let ab_overlap = eval_source(
+    (
+      #|#A: { a: int, b?: int }
+      #|#B: { a?: int, b: int }
+      #|x: #A & #B & { a: 1, b: 2 }
+    ),
+  )
+  assert_false(ab_overlap.is_bottom())
+  // close({...}), ellipsis (...), pattern constraints, hidden/def exempt, optional & required
+  let features = eval_source(
+    (
+      #|#OpenDef: { a: int, ... }
+      #|open_ok: #OpenDef & { a: 1, any_extra: "ok" }
+      #|#Map: { [string]: int }
+      #|map_ok: #Map & { foo: 1, bar: 2 }
+      #|#App: { [=~"^app-"]: string }
+      #|app_ok: #App & { "app-web": "running" }
+      #|#Named: { [K=string]: { name: K, port: int } }
+      #|aliased: { [K=string]: { name: K, port: int }, web: { port: 80 } }
+      #|#Closed: { a: int, opt?: string, req!: int }
+      #|with_exempt: #Closed & { a: 1, req: 2, _h: "ok", #Sub: { z: 1 } }
+      #|explicit_close: close({ x: int }) & { x: 10 }
+    ),
+  )
+  assert_false(features.is_bottom())
+  match lookup_regular_field(features, "aliased") {
+    Some(al) =>
+      match lookup_regular_field(al, "web") {
+        Some(web) => {
+          assert_eq(lookup_regular_field(web, "name"), Some(String("web")))
+          assert_eq(
+            lookup_regular_field(web, "port"),
+            Some(Int(BigInt::from_int(80))),
+          )
+        }
+        None => fail("expected aliased.web")
+      }
+    None => fail("expected aliased")
+  }
+  let app_bad = eval_source(
+    (
+      #|#App: { [=~"^app-"]: string }
+      #|bad: #App & { "db-main": "nope" }
+    ),
+  )
+  assert_true(app_bad.is_bottom())
+  assert_eq(app_bad.errors()[0].kind, FieldNotAllowed)
+  assert_eq(app_bad.errors()[0].path, ["bad", "db-main"])
+  let close_bad = eval_source("x: close({ a: int }) & { a: 1, b: 2 }")
+  assert_true(close_bad.is_bottom())
+  assert_eq(close_bad.errors()[0].kind, FieldNotAllowed)
+  assert_eq(close_bad.errors()[0].path, ["x", "b"])
+}
+
+///|
+test "eval disjunctions, defaults, overrides, and branch explosion limit" {
+  let budget = EvalBudget::new(EvalLimits::default())
+  let src =
+    #|def_v: *8080 | int
+    #|overridden: (*8080 | int) & 9090
+    #|filtered: (*1 | int) & >5
+    #|no_def: (*1 | int) & (*2 | int)
+    #|ambig: *1 | *2 | int
+    #|use_def: def_v + 1
+  let v = eval_source(src)
+  assert_false(v.is_bottom())
+  match lookup_regular_field(v, "def_v") {
+    Some(dv) =>
+      assert_eq(resolve_default(dv, budget), Int(BigInt::from_int(8080)))
+    None => fail("expected def_v")
+  }
+  match lookup_regular_field(v, "overridden") {
+    Some(ov) => {
+      assert_eq(
+        ov,
+        Disjunction({
+          items: [{ value: Int(BigInt::from_int(9090)), is_default: false, }],
+          default_eliminated: true,
+        }),
+      )
+      assert_eq(resolve_default(ov, budget), Int(BigInt::from_int(9090)))
+    }
+    None => fail("expected overridden")
+  }
+  match lookup_regular_field(v, "filtered") {
+    Some(fv) =>
+      match resolve_default(fv, budget) {
+        NumKind(nb) =>
+          assert_eq(nb, {
+            kind: Int,
+            lower: Some((Int(BigInt::from_int(6)), true)),
+            upper: None,
+            excluded: [],
+          })
+        _ => fail("expected narrowed Int >5 NumKind")
+      }
+    None => fail("expected filtered")
+  }
+  // default((*1|int) & (*2|int)) = 1 & 2 = _|_ -> no default survives
+  match lookup_regular_field(v, "no_def") {
+    Some(nv) =>
+      match resolve_default(nv, budget) {
+        Disjunction(d) => assert_eq(d.items.length(), 3)
+        _ =>
+          fail("expected unresolved 3-branch disjunction for (*1|int)&(*2|int)")
+      }
+    None => fail("expected no_def")
+  }
+  // Multiple distinct marked defaults -> AmbiguousDefault
+  match lookup_regular_field(v, "ambig") {
+    Some(av) => {
+      let resolved = resolve_default(av, budget)
+      assert_true(resolved.is_bottom())
+      assert_eq(resolved.errors()[0].kind, AmbiguousDefault)
+    }
+    None => fail("expected ambig")
+  }
+  assert_eq(
+    lookup_regular_field(v, "use_def"),
+    Some(Int(BigInt::from_int(8081))),
+  )
+  // Combinatorial disjunction explosion hits DisjunctionBranchesExceeded
+  let small_lim : EvalLimits = {
+    ..EvalLimits::default(),
+    max_disjunction_branches: 16,
+  }
+  let explode = eval_source(
+    "x: (1|2|3) & (1|2|3) & (1|2|3) & (1|2|3) & (1|2|3)",
+    limits=small_lim,
+  )
+  // Note: (1|2|3)&(1|2|3) deduplicates to 3 branches; use distinct structs/tuples!
+  let _ = explode
+  let explode2 = eval_source(
+    "x: ({a:1}|{a:2}) & ({b:1}|{b:2}) & ({c:1}|{c:2}) & ({d:1}|{d:2}) & ({e:1}|{e:2})",
+    limits=small_lim,
+  )
+  assert_true(explode2.is_bottom())
+  assert_eq(explode2.errors()[0].kind, ResourceLimit)
+}
+
+///|
+test "eval core builtins: close, len, and, or, div, mod, quo, rem" {
+  let src =
+    #|l_ascii: len("hello")
+    #|l_utf8: len("你好")
+    #|l_bytes: len('abcd')
+    #|l_list: len([1, 2, 3])
+    #|l_struct: len({ a: 1, b: 2, c?: 3, _h: 4, #D: { z: 5 } })
+    #|a_empty: and([])
+    #|a_vals: and([int, >=1, <=10, 5])
+    #|o_vals: or([1, 2, 3]) & 2
+    #|b_div: div(-5, 3)
+    #|b_mod: mod(-5, 3)
+    #|b_quo: quo(-5, 3)
+    #|b_rem: rem(-5, 3)
+    #|c_ok: close({ x: int }) & { x: 42 }
+  let v = eval_source(src)
+  assert_false(v.is_bottom())
+  assert_eq(lookup_regular_field(v, "l_ascii"), Some(Int(BigInt::from_int(5))))
+  assert_eq(lookup_regular_field(v, "l_utf8"), Some(Int(BigInt::from_int(6))))
+  assert_eq(lookup_regular_field(v, "l_bytes"), Some(Int(BigInt::from_int(4))))
+  assert_eq(lookup_regular_field(v, "l_list"), Some(Int(BigInt::from_int(3))))
+  assert_eq(lookup_regular_field(v, "l_struct"), Some(Int(BigInt::from_int(2))))
+  assert_eq(lookup_regular_field(v, "a_empty"), Some(Top))
+  assert_eq(lookup_regular_field(v, "a_vals"), Some(Int(BigInt::from_int(5))))
+  assert_eq(lookup_regular_field(v, "o_vals"), Some(Int(BigInt::from_int(2))))
+  assert_eq(lookup_regular_field(v, "b_div"), Some(Int(BigInt::from_int(-2))))
+  assert_eq(lookup_regular_field(v, "b_mod"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(v, "b_quo"), Some(Int(BigInt::from_int(-1))))
+  assert_eq(lookup_regular_field(v, "b_rem"), Some(Int(BigInt::from_int(-2))))
+  let o_empty = eval_expr_src("or([])")
+  assert_true(o_empty.is_bottom())
+  assert_eq(o_empty.errors()[0].kind, ValueConflict)
+  let len_open = eval_expr_src("len([1, ...int])")
+  assert_true(len_open.is_bottom())
+  assert_eq(len_open.errors()[0].kind, Incomplete)
+}
+
+///|
+test "eval cycle detection, EvalLimits guardrails, and unsupported Phase 2 features" {
+  // Direct cycle: a: a
+  let cyc1 = eval_source("a: a")
+  assert_true(cyc1.is_bottom())
+  assert_eq(cyc1.errors()[0].kind, CycleError)
+  // Mutual cycle: a: b, b: a
+  let cyc2 = eval_source("a: b\nb: a")
+  assert_true(cyc2.is_bottom())
+  assert_eq(cyc2.errors()[0].kind, CycleError)
+  // Arithmetic mutual cycle: a: b + 1, b: a + 1
+  let cyc3 = eval_source("a: b + 1\nb: a + 1")
+  assert_true(cyc3.is_bottom())
+  assert_eq(cyc3.errors()[0].kind, CycleError)
+  // Guardrail: source bytes
+  let lim_src : EvalLimits = { ..EvalLimits::default(), max_source_bytes: 5, }
+  let r_src = eval_source("a: 123456", limits=lim_src)
+  assert_true(r_src.is_bottom())
+  assert_eq(r_src.errors()[0].kind, ResourceLimit)
+  // Guardrail: AST nodes
+  let lim_ast : EvalLimits = { ..EvalLimits::default(), max_ast_nodes: 3, }
+  let r_ast = eval_source("a: 1 + 2 + 3 + 4", limits=lim_ast)
+  assert_true(r_ast.is_bottom())
+  assert_eq(r_ast.errors()[0].kind, ResourceLimit)
+  // Guardrail: eval steps
+  let lim_steps : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 4, }
+  let r_steps = eval_source("a: 1 + 2 + 3 + 4 + 5", limits=lim_steps)
+  assert_true(r_steps.is_bottom())
+  assert_eq(r_steps.errors()[0].kind, ResourceLimit)
+  // Guardrail: max depth
+  let lim_depth : EvalLimits = { ..EvalLimits::default(), max_depth: 3, }
+  let r_depth = eval_source("a: { b: { c: { d: 1 } } }", limits=lim_depth)
+  assert_true(r_depth.is_bottom())
+  assert_eq(r_depth.errors()[0].kind, ResourceLimit)
+  // Guardrail: output bytes on string repeat & concat
+  let lim_out : EvalLimits = { ..EvalLimits::default(), max_output_bytes: 10, }
+  let r_out = eval_source("x: \"abcd\" * 4", limits=lim_out)
+  assert_true(r_out.is_bottom())
+  assert_eq(r_out.errors()[0].kind, ResourceLimit)
+  // Phase 2 explicit diagnostics for comprehensions & imported packages
+  let comp = eval_source("for k, v in [1, 2] { a: v }")
+  assert_true(comp.is_bottom())
+  assert_eq(comp.errors()[0].kind, InvalidOp)
+  let imp = eval_source("import \"strings\"\na: strings.ToUpper(\"hi\")")
+  assert_true(imp.is_bottom())
+  assert_eq(imp.errors()[0].kind, InvalidOp)
+}
+
+///|
+test "eval regressions: embedded field unify, open embed ellipsis, list concat limit, eq/utf8/paren default" {
+  let budget = EvalBudget::new(EvalLimits::default())
+  // 1. Embedded field lookup unifies across local field and multiple embeds
+  let emb_unify = eval_source(
+    (
+      #|#A: { port: int }
+      #|#B: { port: 8080 }
+      #|#A
+      #|#B
+      #|url1: ":\(port)"
+      #|#Base: { host: "localhost" }
+      #|sub: {
+      #|  #Base
+      #|  host: string
+      #|  url2: "http://\(host)"
+      #|}
+    ),
+  )
+  assert_false(emb_unify.is_bottom())
+  assert_eq(lookup_regular_field(emb_unify, "url1"), Some(String(":8080")))
+  match lookup_regular_field(emb_unify, "sub") {
+    Some(sub) =>
+      assert_eq(
+        lookup_regular_field(sub, "url2"),
+        Some(String("http://localhost")),
+      )
+    None => fail("expected sub struct")
+  }
+  // 2. Embedding an ellipsis-opened definition preserves allow_ellipsis
+  let open_embed = eval_source(
+    (
+      #|#Open: { a: int, ... }
+      #|#Sub: { #Open, b: int }
+      #|x: #Sub & { a: 1, b: 2, extra: 3 }
+    ),
+  )
+  assert_false(open_embed.is_bottom())
+  match lookup_regular_field(open_embed, "x") {
+    Some(x) =>
+      assert_eq(
+        lookup_regular_field(x, "extra"),
+        Some(Int(BigInt::from_int(3))),
+      )
+    None => fail("expected x struct")
+  }
+  // 3. List + List enforces max_output_bytes against exponential doubling
+  let lim_list : EvalLimits = { ..EvalLimits::default(), max_output_bytes: 16, }
+  let list_boom = eval_source(
+    (
+      #|a0: [1, 2]
+      #|a1: a0 + a0
+      #|a2: a1 + a1
+      #|a3: a2 + a2
+      #|a4: a3 + a3
+    ),
+    limits=lim_list,
+  )
+  assert_true(list_boom.is_bottom())
+  assert_eq(list_boom.errors()[0].kind, ResourceLimit)
+  // 4a. Equality: null vs concrete -> false/true; mismatched non-null concrete -> InvalidOp
+  assert_eq(eval_expr_src("null == 1"), Bool(false))
+  assert_eq(eval_expr_src("null != \"a\""), Bool(true))
+  let eq_bad1 = eval_expr_src("1 == \"1\"")
+  assert_true(eq_bad1.is_bottom())
+  assert_eq(eq_bad1.errors()[0].kind, InvalidOp)
+  let eq_bad2 = eval_expr_src("true == 1")
+  assert_true(eq_bad2.is_bottom())
+  assert_eq(eq_bad2.errors()[0].kind, InvalidOp)
+  // 4b. UTF-8 multi-byte Bytes interpolation succeeds; invalid UTF-8 bytes rejected
+  let utf8_ok = eval_source(
+    (
+      #|b: '你好😀'
+      #|s: "hi-\(b)"
+    ),
+  )
+  assert_false(utf8_ok.is_bottom())
+  assert_eq(lookup_regular_field(utf8_ok, "s"), Some(String("hi-你好😀")))
+  let utf8_bad = eval_source(
+    (
+      #|b: '\xff\xfe'
+      #|s: "\(b)"
+    ),
+  )
+  assert_true(utf8_bad.is_bottom())
+  assert_eq(utf8_bad.errors()[0].kind, InvalidOp)
+  // 4c. Nested parentheses around default disjunct preserve default marker
+  let nested_def = eval_expr_src("((*1)) | 2")
+  assert_eq(resolve_default(nested_def, budget), Int(BigInt::from_int(1)))
+}
+
+///|
+test "eval codex review fixes #19-#25 regressions" {
+  let budget = EvalBudget::new(EvalLimits::default())
+  // #19: Int * Int / Int + Int / Int - Int BigInt bit-length DoS guard
+  let lim_bits : EvalLimits = { ..EvalLimits::default(), max_output_bytes: 16, }
+  let sq_boom = eval_source(
+    (
+      #|a0: 2
+      #|a1: a0 * a0
+      #|a2: a1 * a1
+      #|a3: a2 * a2
+      #|a4: a3 * a3
+      #|a5: a4 * a4
+      #|a6: a5 * a5
+      #|a7: a6 * a6
+      #|a8: a7 * a7
+    ),
+    limits=lim_bits,
+  )
+  assert_true(sq_boom.is_bottom())
+  assert_eq(sq_boom.errors()[0].kind, ResourceLimit)
+  let add_boom = eval_source(
+    (
+      #|a0: 2
+      #|a1: a0 * a0
+      #|a2: a1 * a1
+      #|a3: a2 * a2
+      #|a4: a3 * a3
+      #|a5: a4 * a4
+      #|a6: a5 * a5
+      #|a7: a6 * a6
+      #|b: a7 + a7
+    ),
+    limits=lim_bits,
+  )
+  assert_true(add_boom.is_bottom())
+  assert_eq(add_boom.errors()[0].kind, ResourceLimit)
+  // #20: speculative embed probing must not permanently cache transient CycleError
+  let probe1 = eval_source(
+    (
+      #|a: b
+      #|{ b: 1 }
+      #|{ c: d }
+      #|d: a
+    ),
+  )
+  assert_false(probe1.is_bottom())
+  assert_eq(lookup_regular_field(probe1, "a"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(probe1, "d"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(probe1, "c"), Some(Int(BigInt::from_int(1))))
+  let probe2 = eval_source(
+    (
+      #|{ c: d }
+      #|a: b
+      #|{ b: 1 }
+      #|d: a
+    ),
+  )
+  assert_false(probe2.is_bottom())
+  assert_eq(lookup_regular_field(probe2, "a"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(probe2, "d"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(probe2, "c"), Some(Int(BigInt::from_int(1))))
+  let probe_opaque = eval_source(
+    (
+      #|e: { c: d }
+      #|a: b
+      #|e
+      #|{ b: 1 }
+      #|d: a
+    ),
+  )
+  assert_false(probe_opaque.is_bottom())
+  assert_eq(
+    lookup_regular_field(probe_opaque, "a"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  assert_eq(
+    lookup_regular_field(probe_opaque, "d"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  assert_eq(
+    lookup_regular_field(probe_opaque, "c"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  // #21: finite recursive definitions (#Node: { val?: int, next?: #Node })
+  let rec_ok = eval_source(
+    (
+      #|#Node: { val?: int, next?: #Node }
+      #|x: #Node & { val: 1, next: { val: 2, next: {} } }
+    ),
+  )
+  assert_false(rec_ok.is_bottom())
+  match lookup_regular_field(rec_ok, "x") {
+    Some(xv) => {
+      assert_eq(lookup_regular_field(xv, "val"), Some(Int(BigInt::from_int(1))))
+      match lookup_regular_field(xv, "next") {
+        Some(n1) => {
+          assert_eq(
+            lookup_regular_field(n1, "val"),
+            Some(Int(BigInt::from_int(2))),
+          )
+          assert_true(lookup_regular_field(n1, "next") is Some(Struct(_)))
+        }
+        None => fail("expected x.next")
+      }
+    }
+    None => fail("expected x")
+  }
+  let rec_extra = eval_source(
+    (
+      #|#Node: { val?: int, next?: #Node }
+      #|bad: #Node & { next: { extra: 1 } }
+    ),
+  )
+  assert_true(rec_extra.is_bottom())
+  assert_eq(rec_extra.errors()[0].kind, FieldNotAllowed)
+  assert_eq(rec_extra.errors()[0].path, ["bad", "next", "extra"])
+  let rec_type = eval_source(
+    (
+      #|#Node: { val?: int, next?: #Node }
+      #|bad2: #Node & { next: { val: "oops" } }
+    ),
+  )
+  assert_true(rec_type.is_bottom())
+  assert_eq(rec_type.errors()[0].kind, TypeConflict)
+  assert_eq(rec_type.errors()[0].path, ["bad2", "next", "val"])
+  let rec_bad_cycle = eval_source(
+    (
+      #|#Bad: { next: #Bad }
+    ),
+  )
+  assert_true(rec_bad_cycle.is_bottom())
+  assert_eq(rec_bad_cycle.errors()[0].kind, CycleError)
+  let rec_two_step = eval_source(
+    (
+      #|#Node: { val?: int, next?: #Node }
+      #|x: #Node & { val: 1 }
+      #|y: x & { next: { val: "oops" } }
+    ),
+  )
+  assert_true(rec_two_step.is_bottom())
+  assert_eq(rec_two_step.errors()[0].kind, TypeConflict)
+  assert_eq(rec_two_step.errors()[0].path, ["y", "next", "val"])
+  let rec_embed = eval_source(
+    (
+      #|#Node: { val?: int, next?: #Node }
+      #|z: { #Node, next: { extra: 1 } }
+    ),
+  )
+  assert_true(rec_embed.is_bottom())
+  assert_eq(rec_embed.errors()[0].kind, FieldNotAllowed)
+  assert_eq(rec_embed.errors()[0].path, ["z", "next", "extra"])
+  // #22: aliased pattern [K=string]: "\(K)" must not pollute concrete fields
+  let alias_pat = eval_source(
+    (
+      #|x: { [K=string]: "\(K)", foo: string }
+    ),
+  )
+  assert_false(alias_pat.is_bottom())
+  match lookup_regular_field(alias_pat, "x") {
+    Some(xv) => assert_eq(lookup_regular_field(xv, "foo"), Some(String("foo")))
+    None => fail("expected x")
+  }
+  let alias_pat_bad = eval_source(
+    (
+      #|x: { [K=string]: "\(K)", foo: "bar" }
+    ),
+  )
+  assert_true(alias_pat_bad.is_bottom())
+  assert_eq(alias_pat_bad.errors()[0].kind, ValueConflict)
+  // #23: self-alias selector with embeds & disjunction embed sibling correlation
+  let self_alias = eval_source(
+    (
+      #|s: S={{x: 1}, y: S.x}
+    ),
+  )
+  assert_false(self_alias.is_bottom())
+  match lookup_regular_field(self_alias, "s") {
+    Some(sv) => {
+      assert_eq(lookup_regular_field(sv, "x"), Some(Int(BigInt::from_int(1))))
+      assert_eq(lookup_regular_field(sv, "y"), Some(Int(BigInt::from_int(1))))
+    }
+    None => fail("expected s")
+  }
+  let disj_emb = eval_source(
+    (
+      #|({x: 1} | {x: 2})
+      #|y: x
+    ),
+  )
+  match disj_emb {
+    Disjunction(d) => {
+      assert_eq(d.items.length(), 2)
+      assert_eq(
+        lookup_regular_field(d.items[0].value, "x"),
+        Some(Int(BigInt::from_int(1))),
+      )
+      assert_eq(
+        lookup_regular_field(d.items[0].value, "y"),
+        Some(Int(BigInt::from_int(1))),
+      )
+      assert_eq(
+        lookup_regular_field(d.items[1].value, "x"),
+        Some(Int(BigInt::from_int(2))),
+      )
+      assert_eq(
+        lookup_regular_field(d.items[1].value, "y"),
+        Some(Int(BigInt::from_int(2))),
+      )
+    }
+    _ => fail("expected correlated disjunction of structs")
+  }
+  let disj_emb_def = eval_source(
+    (
+      #|y: x
+      #|*({x: 1}) | {x: 2}
+    ),
+  )
+  let disj_def_res = resolve_default(disj_emb_def, budget)
+  assert_eq(
+    lookup_regular_field(disj_def_res, "x"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  assert_eq(
+    lookup_regular_field(disj_def_res, "y"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  // #24: iterative collect_or_branches & combine_struct_with_embeds depth/branch guards
+  let long_or_buf = StringBuilder()
+  for i in 0..<300 {
+    if i > 0 {
+      long_or_buf.write_string(" | ")
+    }
+    long_or_buf.write_string(i.to_string())
+  }
+  let long_or = eval_expr_src(long_or_buf.to_string())
+  assert_true(long_or.is_bottom())
+  assert_eq(long_or.errors()[0].kind, ResourceLimit)
+  let small_depth : EvalLimits = { ..EvalLimits::default(), max_depth: 4, }
+  let deep_emb = eval_source(
+    (
+      #|({a: 1} | {a: 2})
+      #|({b: 1} | {b: 2})
+      #|({c: 1} | {c: 2})
+      #|({d: 1} | {d: 2})
+      #|({e: 1} | {e: 2})
+    ),
+    limits=small_depth,
+  )
+  assert_true(deep_emb.is_bottom())
+  assert_eq(deep_emb.errors()[0].kind, ResourceLimit)
+  // #25: scalar embed order sensitivity with _
+  assert_eq(eval_source("_\n1"), Int(BigInt::from_int(1)))
+  assert_eq(eval_source("1\n_"), Int(BigInt::from_int(1)))
+  assert_eq(eval_source("_\n_"), Top)
+}
+
+///|
+test "eval verifier regressions: deferred disjunction defaults, multi-embed defaults, pattern/tail deferred" {
+  let budget = EvalBudget::new(EvalLimits::default())
+  // 1a. unify_with_deferred preserves CUE disjunction default rules when recursive defs exist in file
+  let def_conflict = eval_source(
+    (
+      #|#Node: { val?: int, next?: #Node }
+      #|a: (*1 | int) & (*2 | int)
+      #|b: (*{x: 1} | {x: 2}) & (*{y: 1} | {y: 2})
+      #|c: (*#Node | { val: 1 }) & (*{ val: 2 } | { val: int })
+    ),
+  )
+  assert_false(def_conflict.is_bottom())
+  match lookup_regular_field(def_conflict, "a") {
+    Some(Disjunction(d)) =>
+      for item in d.items {
+        assert_false(item.is_default)
+      }
+    _ => fail("expected disjunction without conflicting defaults for a")
+  }
+  match lookup_regular_field(def_conflict, "b") {
+    Some(bv) => {
+      let resolved = resolve_default(bv, budget)
+      assert_false(resolved.is_bottom())
+      assert_eq(
+        lookup_regular_field(resolved, "x"),
+        Some(Int(BigInt::from_int(1))),
+      )
+      assert_eq(
+        lookup_regular_field(resolved, "y"),
+        Some(Int(BigInt::from_int(1))),
+      )
+    }
+    None => fail("expected b")
+  }
+  match lookup_regular_field(def_conflict, "c") {
+    Some(cv) => {
+      let resolved = resolve_default(cv, budget)
+      assert_false(resolved.is_bottom())
+      assert_eq(
+        lookup_regular_field(resolved, "val"),
+        Some(Int(BigInt::from_int(2))),
+      )
+    }
+    None => fail("expected c")
+  }
+  // 1b. unify_with_deferred enforces branch-product cap
+  let lim_br : EvalLimits = {
+    ..EvalLimits::default(),
+    max_disjunction_branches: 4,
+  }
+  let prod_boom = eval_source(
+    (
+      #|#Node: { val?: int, next?: #Node }
+      #|x: (#Node | {a: 1} | {a: 2}) & ({b: 1} | {b: 2})
+    ),
+    limits=lim_br,
+  )
+  assert_true(prod_boom.is_bottom())
+  assert_eq(prod_boom.errors()[0].kind, ResourceLimit)
+  // 2. Multi-disjunction-embed default propagation: default(D1 & D2) = default(D1) & default(D2)
+  let emb_def1 = eval_source(
+    (
+      #|s: {
+      #|  (*{x: 1} | {x: 2})
+      #|  (*{y: 10} | {y: 20})
+      #|}
+    ),
+  )
+  assert_false(emb_def1.is_bottom())
+  match lookup_regular_field(emb_def1, "s") {
+    Some(sv) => {
+      let res = resolve_default(sv, budget)
+      assert_false(res.is_bottom())
+      assert_eq(lookup_regular_field(res, "x"), Some(Int(BigInt::from_int(1))))
+      assert_eq(lookup_regular_field(res, "y"), Some(Int(BigInt::from_int(10))))
+    }
+    None => fail("expected s")
+  }
+  let emb_def2 = eval_source(
+    (
+      #|s: {
+      #|  (*{x: 1} | {x: int})
+      #|  (*{x: 2} | {x: int})
+      #|}
+    ),
+  )
+  assert_false(emb_def2.is_bottom())
+  match lookup_regular_field(emb_def2, "s") {
+    Some(Disjunction(d)) =>
+      for item in d.items {
+        assert_false(item.is_default)
+      }
+    _ => fail("expected disjunction with no defaults for s")
+  }
+  // 3a. Deferred recursive template inside struct pattern constraint
+  let pat_rec_bad = eval_source(
+    (
+      #|#Node: { val?: int, next?: #Node }
+      #|x: { [string]: #Node } & { a: { next: { val: "bad" } } }
+    ),
+  )
+  assert_true(pat_rec_bad.is_bottom())
+  assert_eq(pat_rec_bad.errors()[0].kind, TypeConflict)
+  assert_eq(pat_rec_bad.errors()[0].path, ["x", "a", "next", "val"])
+  let pat_rec_ok = eval_source(
+    (
+      #|#Node: { val?: int, next?: #Node }
+      #|x: { [string]: #Node } & { a: { val: 1, next: { val: 2 } } }
+    ),
+  )
+  assert_false(pat_rec_ok.is_bottom())
+  // 3b. Deferred recursive template inside open list tail
+  let tail_rec_bad = eval_source(
+    (
+      #|#Node: { val?: int, next?: #Node }
+      #|l: [...#Node] & [...{ next: { val: "bad" } }]
+      #|bad: l & [{}]
+    ),
+  )
+  assert_true(tail_rec_bad.is_bottom())
+  assert_eq(tail_rec_bad.errors()[0].kind, TypeConflict)
+  assert_eq(tail_rec_bad.errors()[0].path, ["bad", "0", "next", "val"])
+  let tail_rec_closed = eval_source(
+    (
+      #|#Node: { val?: int, next?: #Node }
+      #|#ListWrap: [...#Node]
+      #|bad: #ListWrap & [...{ val: 1 }] & [{ next: { extra: 1 } }]
+    ),
+  )
+  assert_true(tail_rec_closed.is_bottom())
+  assert_eq(tail_rec_closed.errors()[0].kind, FieldNotAllowed)
+  assert_eq(tail_rec_closed.errors()[0].path, ["bad", "0", "next", "extra"])
+}
+
+///|
+test "round 3 #1 & #5: deferred_ids prevents template collision and bounds DAG-shared lists" {
+  // #5: #A has deferred recursive optional `next?: #A`, while #B has `next?: _`.
+  // Unifying #B with `{next: 0}` must NOT inherit #A's deferred constraint!
+  let ok = eval_source(
+    (
+      #|#A: { next?: #A }
+      #|#B: { next?: _ }
+      #|x: #B & { next: 0 }
+    ),
+  )
+  assert_false(ok.is_bottom())
+  match lookup_regular_field(ok, "x") {
+    Some(xv) =>
+      assert_eq(
+        lookup_regular_field(xv, "next"),
+        Some(Int(BigInt::from_int(0))),
+      )
+    None => fail("expected x")
+  }
+  let bad = eval_source(
+    (
+      #|#A: { next?: #A }
+      #|#B: { next?: _ }
+      #|y: #A & { next: 0 }
+    ),
+  )
+  assert_true(bad.is_bottom())
+  assert_eq(bad.errors()[0].kind, TypeConflict)
+  assert_eq(bad.errors()[0].path, ["y", "next"])
+  // #1: DAG-shared list DoS must hit EvalStepsExceeded under tight budget
+  let buf = StringBuilder()
+  buf.write_string("#Node: { next?: #Node }\n")
+  buf.write_string("a0: [0]\n")
+  for i in 1..<=25 {
+    buf.write_string("a\{i}: [a\{i - 1}, a\{i - 1}]\n")
+  }
+  buf.write_string("x: a25 & a25\n")
+  let tight : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 500, }
+  let dag_res = eval_source(buf.to_string(), limits=tight)
+  assert_true(dag_res.is_bottom())
+  assert_eq(dag_res.errors()[0].kind, ResourceLimit)
+}
+
+///|
+test "round 3 #2: eval associativity of eliminated single-branch default" {
+  let budget = EvalBudget::new(EvalLimits::default())
+  let src =
+    #|a: *0 | bool
+    #|b: bool | null
+    #|c: *true | false
+    #|lhs: (a & b) & c
+    #|rhs: a & (b & c)
+  let v = eval_source(src)
+  assert_false(v.is_bottom())
+  let lhs = lookup_regular_field(v, "lhs").unwrap()
+  let rhs = lookup_regular_field(v, "rhs").unwrap()
+  assert_eq(lhs, rhs)
+  assert_eq(resolve_default(lhs, budget), resolve_default(rhs, budget))
+  match lhs {
+    Disjunction(d) => {
+      assert_true(d.default_eliminated)
+      for item in d.items {
+        assert_false(item.is_default)
+      }
+    }
+    _ => fail("expected disjunction with eliminated default")
+  }
+}
+
+///|
+test "round 3 #6: exact bigint boundary on +, -, * under max_output_bytes = 1" {
+  let lim1 : EvalLimits = { ..EvalLimits::default(), max_output_bytes: 1, }
+  let ok = eval_source(
+    (
+      #|a: 128 * 1
+      #|b: 128 - 128
+      #|c: 128 + 127
+      #|d: 16 * 15
+    ),
+    limits=lim1,
+  )
+  assert_false(ok.is_bottom())
+  assert_eq(lookup_regular_field(ok, "a"), Some(Int(BigInt::from_int(128))))
+  assert_eq(lookup_regular_field(ok, "b"), Some(Int(BigInt::from_int(0))))
+  assert_eq(lookup_regular_field(ok, "c"), Some(Int(BigInt::from_int(255))))
+  assert_eq(lookup_regular_field(ok, "d"), Some(Int(BigInt::from_int(240))))
+  let over_add = eval_source("x: 128 + 128", limits=lim1)
+  assert_true(over_add.is_bottom())
+  assert_eq(over_add.errors()[0].kind, ResourceLimit)
+  let over_mul = eval_source("x: 16 * 16", limits=lim1)
+  assert_true(over_mul.is_bottom())
+  assert_eq(over_mul.errors()[0].kind, ResourceLimit)
+  // Repeated squaring still blocked before multiplying
+  let lim16 : EvalLimits = { ..EvalLimits::default(), max_output_bytes: 16, }
+  let sq_boom = eval_source(
+    (
+      #|a0: 65536
+      #|a1: a0 * a0
+      #|a2: a1 * a1
+      #|a3: a2 * a2
+      #|a4: a3 * a3
+    ),
+    limits=lim16,
+  )
+  assert_true(sq_boom.is_bottom())
+  assert_eq(sq_boom.errors()[0].kind, ResourceLimit)
+}
+
+///|
+test "round 3 #8a: nested outer cycle inside optional field does not poison let cache" {
+  let src =
+    #|{b: d}
+    #|E
+    #|let E = {c?: d}
+    #|d: e
+    #|e: 1
+    #|c: 1
+  let v = eval_source(src)
+  assert_false(v.is_bottom())
+  assert_eq(lookup_regular_field(v, "b"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(v, "c"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(v, "d"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(v, "e"), Some(Int(BigInt::from_int(1))))
+}
+
+///|
+test "round 3 #8b: cross-embed and conjunction aliased pattern propagation" {
+  let emb_bad = eval_source(
+    (
+      #|x: {
+      #|  { [K=string]: "\(K)" }
+      #|  foo: "bar"
+      #|}
+    ),
+  )
+  assert_true(emb_bad.is_bottom())
+  assert_eq(emb_bad.errors()[0].kind, ValueConflict)
+  assert_eq(emb_bad.errors()[0].path, ["x", "foo"])
+  let emb_ok = eval_source(
+    (
+      #|x: {
+      #|  { [K=string]: "\(K)" }
+      #|  foo: "foo"
+      #|}
+    ),
+  )
+  assert_false(emb_ok.is_bottom())
+  match lookup_regular_field(emb_ok, "x") {
+    Some(xv) => assert_eq(lookup_regular_field(xv, "foo"), Some(String("foo")))
+    None => fail("expected x")
+  }
+  let conj_bad = eval_source(
+    (
+      #|x: { [K=string]: "\(K)" } & { foo: "bar" }
+    ),
+  )
+  assert_true(conj_bad.is_bottom())
+  assert_eq(conj_bad.errors()[0].kind, ValueConflict)
+  assert_eq(conj_bad.errors()[0].path, ["x", "foo"])
+  let conj_ok = eval_source(
+    (
+      #|x: { [K=string]: "\(K)" } & { foo: "foo" }
+    ),
+  )
+  assert_false(conj_ok.is_bottom())
+  match lookup_regular_field(conj_ok, "x") {
+    Some(xv) => assert_eq(lookup_regular_field(xv, "foo"), Some(String("foo")))
+    None => fail("expected x")
+  }
+}
+
+///|
+test "round 3 #8c: multi-embed disjunction correlation and multi-file branch specialization" {
+  // Single-file multi-embed correlation
+  let single_bad = eval_source(
+    (
+      #|s: {
+      #|  { y: x }
+      #|  ({ x: 1 } | { x: 2 })
+      #|} & { x: 1, y: 2 }
+    ),
+  )
+  assert_true(single_bad.is_bottom())
+  assert_eq(single_bad.errors()[0].kind, ValueConflict)
+  let single_ok = eval_source(
+    (
+      #|s: {
+      #|  { y: x }
+      #|  ({ x: 1 } | { x: 2 })
+      #|} & { x: 1, y: 1 }
+    ),
+  )
+  assert_false(single_ok.is_bottom())
+  match lookup_regular_field(single_ok, "s") {
+    Some(sv) => {
+      assert_eq(lookup_regular_field(sv, "x"), Some(Int(BigInt::from_int(1))))
+      assert_eq(lookup_regular_field(sv, "y"), Some(Int(BigInt::from_int(1))))
+    }
+    None => fail("expected s")
+  }
+  // Two disjunction embeds in the same struct
+  let two_disj = eval_source(
+    (
+      #|s: {
+      #|  ({ x: 1 } | { x: 2 })
+      #|  ({ y: 10 } | { y: 20 })
+      #|  { z: x + y }
+      #|} & { x: 2, y: 10 }
+    ),
+  )
+  assert_false(two_disj.is_bottom())
+  match lookup_regular_field(two_disj, "s") {
+    Some(sv) =>
+      assert_eq(lookup_regular_field(sv, "z"), Some(Int(BigInt::from_int(12))))
+    None => fail("expected s")
+  }
+  // Multi-file disjunction embed correlation
+  let multi_bad = eval_sources(["({ x: 1 } | { x: 2 })", "{ y: x }\nx: 1\ny: 2"])
+  assert_true(multi_bad.is_bottom())
+  assert_eq(multi_bad.errors()[0].kind, ValueConflict)
+  let multi_ok = eval_sources(["({ x: 1 } | { x: 2 })", "{ y: x }\nx: 1\ny: 1"])
+  assert_false(multi_ok.is_bottom())
+  assert_eq(lookup_regular_field(multi_ok, "x"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(multi_ok, "y"), Some(Int(BigInt::from_int(1))))
+  let multi_field = eval_sources(["({ x: 1 } | { x: 2 })", "y: x\nx: 2"])
+  assert_false(multi_field.is_bottom())
+  assert_eq(
+    lookup_regular_field(multi_field, "x"),
+    Some(Int(BigInt::from_int(2))),
+  )
+  assert_eq(
+    lookup_regular_field(multi_field, "y"),
+    Some(Int(BigInt::from_int(2))),
+  )
+}

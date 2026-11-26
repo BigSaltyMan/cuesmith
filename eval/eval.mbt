@@ -1,0 +1,4534 @@
+///|
+priv enum EvalState {
+  Unstarted
+  Evaluating
+  Evaluated(Value)
+}
+
+///|
+priv struct FieldEntry {
+  scope : Scope
+  expr : @syntax.Expr
+}
+
+///|
+priv struct FieldGroup {
+  name : String
+  kind : @syntax.IdentKind
+  mut constraint : @syntax.FieldConstraint
+  entries : Array[FieldEntry]
+  mut state : EvalState
+}
+
+///|
+priv struct LetBinding {
+  name : String
+  expr : @syntax.Expr
+  decl_scope : Scope
+  mut state : EvalState
+}
+
+///|
+priv enum AliasTarget {
+  FieldAlias(Scope, @syntax.IdentKind, String)
+  ExprAlias(Scope, @syntax.Expr)
+  SelfStructAlias(Scope)
+  ValueAlias(Value)
+}
+
+///|
+priv struct AliasBinding {
+  name : String
+  target : AliasTarget
+  mut state : EvalState
+}
+
+///|
+priv struct EmbedEntry {
+  scope : Scope
+  expr : @syntax.Expr
+  mut state : EvalState
+}
+
+///|
+priv struct Scope {
+  id : Int
+  parent : Scope?
+  fields : Array[FieldGroup]
+  lets : Array[LetBinding]
+  aliases : Array[AliasBinding]
+  embeds : Array[EmbedEntry]
+  imports : Array[String]
+}
+
+///|
+priv struct DeferredOptField {
+  name : String
+  kind : @syntax.IdentKind
+  entries : Array[FieldEntry]
+}
+
+///|
+priv struct Evaluator {
+  budget : EvalBudget
+  mut next_scope_id : Int
+  mut next_template_id : Int
+  active_keys : Array[(Int, String)]
+  mut min_cycle_depth : Int
+  deferred_opt_templates : Map[Int, Array[DeferredOptField]]
+  aliased_raw_patterns : Map[Int, Array[RawPattern]]
+}
+
+///|
+fn Evaluator::new(limits : EvalLimits) -> Evaluator {
+  {
+    budget: EvalBudget::new(limits),
+    next_scope_id: 1,
+    next_template_id: 1,
+    active_keys: [],
+    min_cycle_depth: -1,
+    deferred_opt_templates: Map([]),
+    aliased_raw_patterns: Map([]),
+  }
+}
+
+///|
+fn Evaluator::new_scope(self : Evaluator, parent : Scope?) -> Scope {
+  let id = self.next_scope_id
+  self.next_scope_id += 1
+  { id, parent, fields: [], lets: [], aliases: [], embeds: [], imports: [], }
+}
+
+///|
+fn Evaluator::record_cycle_target(
+  self : Evaluator,
+  scope_id : Int,
+  key : String,
+) -> Unit {
+  for i, pair in self.active_keys {
+    if pair.0 == scope_id && pair.1 == key {
+      if self.min_cycle_depth < 0 || i < self.min_cycle_depth {
+        self.min_cycle_depth = i
+      }
+      return
+    }
+  }
+}
+
+///|
+fn Evaluator::has_active_def(self : Evaluator) -> Bool {
+  for pair in self.active_keys {
+    if pair.1.has_prefix("D:") || pair.1.has_prefix("HD:") {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn Evaluator::enter_active(
+  self : Evaluator,
+  scope_id : Int,
+  key : String,
+  label : String,
+  span : @syntax.Span?,
+) -> Result[Unit, Value] {
+  for i, pair in self.active_keys {
+    if pair.0 == scope_id && pair.1 == key {
+      if self.min_cycle_depth < 0 || i < self.min_cycle_depth {
+        self.min_cycle_depth = i
+      }
+      return Err(
+        bottom_err(CycleError, "cyclic reference involving `\{label}`", span?),
+      )
+    }
+  }
+  self.active_keys.push((scope_id, key))
+  Ok(())
+}
+
+///|
+fn Evaluator::leave_active(self : Evaluator) -> Unit {
+  if !self.active_keys.is_empty() {
+    ignore(self.active_keys.pop())
+  }
+}
+
+///|
+fn Evaluator::alloc_template_id(self : Evaluator) -> Int {
+  let id = self.next_template_id
+  self.next_template_id += 1
+  id
+}
+
+///|
+fn Evaluator::has_any_deferred_templates(self : Evaluator) -> Bool {
+  !self.deferred_opt_templates.is_empty() ||
+  !self.aliased_raw_patterns.is_empty()
+}
+
+///|
+fn Evaluator::register_deferred_opt_id(
+  self : Evaluator,
+  fields : Array[DeferredOptField],
+) -> Int? {
+  if fields.is_empty() {
+    return None
+  }
+  let id = self.alloc_template_id()
+  self.deferred_opt_templates.set(id, fields)
+  Some(id)
+}
+
+///|
+fn Evaluator::register_aliased_patterns_id(
+  self : Evaluator,
+  raw_patterns : Array[RawPattern],
+) -> Int? {
+  let aliased : Array[RawPattern] = []
+  for rp in raw_patterns {
+    if rp.alias_name is Some(_) {
+      aliased.push(rp)
+    }
+  }
+  if aliased.is_empty() {
+    return None
+  }
+  let id = self.alloc_template_id()
+  self.aliased_raw_patterns.set(id, aliased)
+  Some(id)
+}
+
+///|
+fn Evaluator::find_deferred_opt(
+  self : Evaluator,
+  sv : StructValue,
+) -> Array[DeferredOptField] {
+  if sv.deferred_ids.is_empty() || self.deferred_opt_templates.is_empty() {
+    return []
+  }
+  let merged : Array[DeferredOptField] = []
+  for id in sv.deferred_ids {
+    match self.deferred_opt_templates.get(id) {
+      Some(fields) =>
+        for df in fields {
+          let mut found = false
+          for j, existing in merged {
+            if existing.kind == df.kind && existing.name == df.name {
+              let entries = existing.entries.copy()
+              for e in df.entries {
+                entries.push(e)
+              }
+              merged[j] = { ..existing, entries, }
+              found = true
+              break
+            }
+          }
+          if !found {
+            merged.push(df)
+          }
+        }
+      None => ()
+    }
+  }
+  merged
+}
+
+///|
+fn Evaluator::find_aliased_raw_patterns(
+  self : Evaluator,
+  sv : StructValue,
+) -> Array[RawPattern] {
+  if sv.deferred_ids.is_empty() || self.aliased_raw_patterns.is_empty() {
+    return []
+  }
+  let out : Array[RawPattern] = []
+  for id in sv.deferred_ids {
+    match self.aliased_raw_patterns.get(id) {
+      Some(rps) =>
+        for rp in rps {
+          out.push(rp)
+        }
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+fn Evaluator::value_has_deferred(
+  self : Evaluator,
+  v : Value,
+) -> Result[Bool, CueError] {
+  if !self.has_any_deferred_templates() {
+    return Ok(false)
+  }
+  let stack : Array[Value] = [v]
+  while !stack.is_empty() {
+    match self.budget.consume_step() {
+      Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    match stack.pop().unwrap() {
+      Struct(s) => {
+        if !s.deferred_ids.is_empty() {
+          return Ok(true)
+        }
+        for f in s.fields {
+          stack.push(f.value)
+        }
+        for p in s.patterns {
+          stack.push(p.value_constraint)
+        }
+      }
+      Disjunction(d) =>
+        for item in d.items {
+          stack.push(item.value)
+        }
+      List(l) => {
+        for elem in l.elems {
+          stack.push(elem)
+        }
+        match l.tail {
+          Some(t) => stack.push(t)
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  Ok(false)
+}
+
+///|
+fn Evaluator::close_value_with_deferred(self : Evaluator, v : Value) -> Value {
+  close_value(v, self.budget)
+}
+
+///|
+fn Evaluator::expand_deferred_on_struct(
+  self : Evaluator,
+  sv : StructValue,
+) -> Value {
+  let deferred = self.find_deferred_opt(sv)
+  if deferred.is_empty() {
+    return Struct(sv)
+  }
+  let fields = sv.fields.copy()
+  let remaining : Array[DeferredOptField] = []
+  let mut errs : Array[CueError] = []
+  let mut expanded_any = false
+  for df in deferred {
+    match find_field_index(fields, df.kind, df.name) {
+      Some(fidx) if fields[fidx].constraint != Optional => {
+        expanded_any = true
+        match self.budget.consume_step() {
+          Err(e) => return bottom_err(ResourceLimit, e.message())
+          Ok(_) => ()
+        }
+        match self.budget.enter_depth() {
+          Err(e) => return bottom_err(ResourceLimit, e.message())
+          Ok(_) => ()
+        }
+        let mut cval : Value = Top
+        for entry in df.entries {
+          let ev = self.eval_expr_in_scope(entry.scope, entry.expr)
+          cval = self.unify_with_deferred(cval, ev)
+          match cval {
+            Bottom(cerrs) if has_resource_limit_error(cerrs) => {
+              self.budget.leave_depth()
+              return Bottom(cerrs)
+            }
+            _ => ()
+          }
+        }
+        let expanded = self.unify_with_deferred(fields[fidx].value, cval)
+        self.budget.leave_depth()
+        match expanded {
+          Bottom(ferrs) => {
+            if has_resource_limit_error(ferrs) {
+              return Bottom(ferrs)
+            }
+            for err in ferrs {
+              errs = merge_errors(errs, [err.with_prefix(df.name)])
+            }
+            fields[fidx] = { ..fields[fidx], value: expanded, }
+          }
+          _ => fields[fidx] = { ..fields[fidx], value: expanded, }
+        }
+      }
+      _ => remaining.push(df)
+    }
+  }
+  if !errs.is_empty() {
+    return Bottom(errs)
+  }
+  if !expanded_any {
+    return Struct(sv)
+  }
+  let next_ids : Array[Int] = []
+  for id in sv.deferred_ids {
+    if self.aliased_raw_patterns.contains(id) {
+      next_ids.push(id)
+    }
+  }
+  match self.register_deferred_opt_id(remaining) {
+    Some(new_id) => next_ids.push(new_id)
+    None => ()
+  }
+  Struct(
+    StructValue::normalized(
+      fields,
+      sv.patterns,
+      sv.closed_rules,
+      sv.allow_ellipsis,
+      deferred_ids=next_ids,
+    ),
+  )
+}
+
+///|
+fn Evaluator::unify_with_deferred(
+  self : Evaluator,
+  a : Value,
+  b : Value,
+) -> Value {
+  match (a, b) {
+    (Bottom(_), _) | (_, Bottom(_)) => return unify(a, b, self.budget)
+    (Top, v) | (v, Top) => return v
+    _ => ()
+  }
+  if !self.has_any_deferred_templates() {
+    return unify(a, b, self.budget)
+  }
+  let a_has = match self.value_has_deferred(a) {
+    Err(limit_err) => return Bottom([limit_err])
+    Ok(flag) => flag
+  }
+  let b_has = if a_has {
+    false
+  } else {
+    match self.value_has_deferred(b) {
+      Err(limit_err) => return Bottom([limit_err])
+      Ok(flag) => flag
+    }
+  }
+  if !a_has && !b_has {
+    return unify(a, b, self.budget)
+  }
+  match (a, b) {
+    (Disjunction(_), _) | (_, Disjunction(_)) => {
+      match self.budget.enter_depth() {
+        Err(e) => return bottom_err(ResourceLimit, e.message())
+        Ok(_) => ()
+      }
+      let left = as_disjuncts(a)
+      let right = as_disjuncts(b)
+      let limit = self.budget.limits().max_disjunction_branches
+      if left.length() > 0 && right.length() > limit / left.length() {
+        self.budget.leave_depth()
+        let prod = left.length() * right.length()
+        return bottom_err(
+          ResourceLimit,
+          LimitError::DisjunctionBranchesExceeded(prod, limit).message(),
+        )
+      }
+      let left_has_def = value_had_defaults(a)
+      let right_has_def = value_had_defaults(b)
+      let any_def = left_has_def || right_has_def
+      let results : Array[Disjunct] = []
+      for l in left {
+        for r in right {
+          let unified = self.unify_with_deferred(l.value, r.value)
+          match unified {
+            Bottom(errs) if has_resource_limit_error(errs) => {
+              self.budget.leave_depth()
+              return Bottom(errs)
+            }
+            _ => ()
+          }
+          let is_def = any_def &&
+            (!left_has_def || l.is_default) &&
+            (!right_has_def || r.is_default)
+          results.push({ value: unified, is_default: is_def, })
+        }
+      }
+      self.budget.leave_depth()
+      make_disjunction_with_flag(results, any_def, self.budget)
+    }
+    (Struct(sa), Struct(sb)) => {
+      let base = unify(Struct(sa), Struct(sb), self.budget)
+      let res_s = match base {
+        Struct(s) => s
+        _ => return base
+      }
+      let fields = res_s.fields.copy()
+      let mut errs : Array[CueError] = []
+      for i, f in fields {
+        match
+          (
+            find_field_index(sa.fields, f.kind, f.name),
+            find_field_index(sb.fields, f.kind, f.name),
+          ) {
+          (Some(ia), Some(ib)) => {
+            let va = sa.fields[ia].value
+            let vb = sb.fields[ib].value
+            let va_def = match self.value_has_deferred(va) {
+              Err(limit_err) => return Bottom([limit_err])
+              Ok(flag) => flag
+            }
+            let vb_def = if va_def {
+              false
+            } else {
+              match self.value_has_deferred(vb) {
+                Err(limit_err) => return Bottom([limit_err])
+                Ok(flag) => flag
+              }
+            }
+            if va_def || vb_def {
+              match self.budget.enter_depth() {
+                Err(e) => return bottom_err(ResourceLimit, e.message())
+                Ok(_) => ()
+              }
+              let uv = self.unify_with_deferred(va, vb)
+              self.budget.leave_depth()
+              match uv {
+                Bottom(ferrs) => {
+                  if has_resource_limit_error(ferrs) {
+                    return Bottom(ferrs)
+                  }
+                  if f.constraint != Optional {
+                    for err in ferrs {
+                      errs = merge_errors(errs, [err.with_prefix(f.name)])
+                    }
+                  }
+                  fields[i] = { ..f, value: uv, }
+                }
+                _ => fields[i] = { ..f, value: uv, }
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      if !errs.is_empty() {
+        return Bottom(errs)
+      }
+      let aliased_raw = self.find_aliased_raw_patterns(res_s)
+      for i, f in fields {
+        if f.kind != Regular {
+          continue
+        }
+        let mut cur_val = f.value
+        let mut changed = false
+        for pat in res_s.patterns {
+          if has_matching_raw_aliased_pattern(aliased_raw, pat) {
+            continue
+          }
+          let pat_has_def = match
+            self.value_has_deferred(pat.value_constraint) {
+            Err(limit_err) => return Bottom([limit_err])
+            Ok(flag) => flag
+          }
+          if !pat_has_def {
+            continue
+          }
+          match key_matches(pat.key_constraint, f.name, self.budget) {
+            Err(limit_err) => return Bottom([limit_err])
+            Ok(true) => {
+              match self.budget.enter_depth() {
+                Err(e) => return bottom_err(ResourceLimit, e.message())
+                Ok(_) => ()
+              }
+              cur_val = self.unify_with_deferred(cur_val, pat.value_constraint)
+              self.budget.leave_depth()
+              changed = true
+              match cur_val {
+                Bottom(ferrs) if has_resource_limit_error(ferrs) =>
+                  return Bottom(ferrs)
+                _ => ()
+              }
+            }
+            Ok(false) => ()
+          }
+        }
+        for rp in aliased_raw {
+          match rp.alias_name {
+            Some(alias_name) =>
+              match key_matches(rp.key_constraint, f.name, self.budget) {
+                Err(limit_err) => return Bottom([limit_err])
+                Ok(true) => {
+                  match self.budget.enter_depth() {
+                    Err(e) => return bottom_err(ResourceLimit, e.message())
+                    Ok(_) => ()
+                  }
+                  let child = self.new_scope(Some(rp.decl_scope))
+                  child.aliases.push({
+                    name: alias_name,
+                    target: ValueAlias(String(f.name)),
+                    state: Evaluated(String(f.name)),
+                  })
+                  let inst_val = self.eval_expr_in_scope(child, rp.value_expr)
+                  cur_val = self.unify_with_deferred(cur_val, inst_val)
+                  self.budget.leave_depth()
+                  changed = true
+                  match cur_val {
+                    Bottom(ferrs) if has_resource_limit_error(ferrs) =>
+                      return Bottom(ferrs)
+                    _ => ()
+                  }
+                }
+                Ok(false) => ()
+              }
+            None => ()
+          }
+        }
+        if changed {
+          match cur_val {
+            Bottom(ferrs) => {
+              if f.constraint != Optional {
+                for err in ferrs {
+                  errs = merge_errors(errs, [err.with_prefix(f.name)])
+                }
+              }
+              fields[i] = { ..f, value: cur_val, }
+            }
+            _ => fields[i] = { ..f, value: cur_val, }
+          }
+        }
+      }
+      if !errs.is_empty() {
+        return Bottom(errs)
+      }
+      let next_s : StructValue = { ..res_s, fields, }
+      self.expand_deferred_on_struct(next_s)
+    }
+    (List(la), List(lb)) => {
+      let base = unify(a, b, self.budget)
+      let rl = match base {
+        List(l) => l
+        _ => return base
+      }
+      let elems = rl.elems.copy()
+      let mut errs : Array[CueError] = []
+      for i in 0..<elems.length() {
+        let va = if i < la.elems.length() {
+          la.elems[i]
+        } else {
+          la.tail.unwrap_or(Top)
+        }
+        let vb = if i < lb.elems.length() {
+          lb.elems[i]
+        } else {
+          lb.tail.unwrap_or(Top)
+        }
+        let va_def = match self.value_has_deferred(va) {
+          Err(limit_err) => return Bottom([limit_err])
+          Ok(flag) => flag
+        }
+        let vb_def = if va_def {
+          false
+        } else {
+          match self.value_has_deferred(vb) {
+            Err(limit_err) => return Bottom([limit_err])
+            Ok(flag) => flag
+          }
+        }
+        if va_def || vb_def {
+          match self.budget.enter_depth() {
+            Err(e) => return bottom_err(ResourceLimit, e.message())
+            Ok(_) => ()
+          }
+          let uv = self.unify_with_deferred(va, vb)
+          self.budget.leave_depth()
+          match uv {
+            Bottom(eerrs) => {
+              if has_resource_limit_error(eerrs) {
+                return Bottom(eerrs)
+              }
+              for err in eerrs {
+                errs = merge_errors(errs, [err.with_prefix(i.to_string())])
+              }
+            }
+            _ => elems[i] = uv
+          }
+        }
+      }
+      if !errs.is_empty() {
+        return Bottom(errs)
+      }
+      let tail = match (la.tail, lb.tail) {
+        (Some(ta), Some(tb)) => {
+          let ta_def = match self.value_has_deferred(ta) {
+            Err(limit_err) => return Bottom([limit_err])
+            Ok(flag) => flag
+          }
+          let tb_def = if ta_def {
+            false
+          } else {
+            match self.value_has_deferred(tb) {
+              Err(limit_err) => return Bottom([limit_err])
+              Ok(flag) => flag
+            }
+          }
+          if ta_def || tb_def {
+            match self.budget.enter_depth() {
+              Err(e) => return bottom_err(ResourceLimit, e.message())
+              Ok(_) => ()
+            }
+            let ut = self.unify_with_deferred(ta, tb)
+            self.budget.leave_depth()
+            match ut {
+              Bottom(terrs) if has_resource_limit_error(terrs) =>
+                return Bottom(terrs)
+              _ => Some(ut)
+            }
+          } else {
+            rl.tail
+          }
+        }
+        _ => rl.tail
+      }
+      List({ elems, tail, })
+    }
+    _ => unify(a, b, self.budget)
+  }
+}
+
+///|
+fn utf8_byte_len(s : String) -> Int {
+  let mut total = 0
+  for ch in s {
+    let code = ch.to_int()
+    if code <= 0x7F {
+      total += 1
+    } else if code <= 0x7FF {
+      total += 2
+    } else if code <= 0xFFFF {
+      total += 3
+    } else {
+      total += 4
+    }
+  }
+  total
+}
+
+///|
+fn encode_utf8_bytes(s : String, out : Array[Byte]) -> Unit {
+  for ch in s {
+    let code = ch.to_int()
+    if code <= 0x7F {
+      out.push(code.to_byte())
+    } else if code <= 0x7FF {
+      out.push((0xC0 | (code >> 6)).to_byte())
+      out.push((0x80 | (code & 0x3F)).to_byte())
+    } else if code <= 0xFFFF {
+      out.push((0xE0 | (code >> 12)).to_byte())
+      out.push((0x80 | ((code >> 6) & 0x3F)).to_byte())
+      out.push((0x80 | (code & 0x3F)).to_byte())
+    } else {
+      out.push((0xF0 | (code >> 18)).to_byte())
+      out.push((0x80 | ((code >> 12) & 0x3F)).to_byte())
+      out.push((0x80 | ((code >> 6) & 0x3F)).to_byte())
+      out.push((0x80 | (code & 0x3F)).to_byte())
+    }
+  }
+}
+
+///|
+fn bigint_to_finite_double(n : BigInt) -> Result[Double, String] {
+  if n.is_zero() {
+    return Ok(0.0)
+  }
+  let zero = BigInt::from_int(0)
+  if n < zero {
+    match parse_float_literal((-n).to_string()) {
+      Ok(d) => Ok(-d)
+      Err(msg) => Err(msg)
+    }
+  } else {
+    parse_float_literal(n.to_string())
+  }
+}
+
+///|
+fn bigint_to_nonneg_int(n : BigInt, max_val : Int) -> Int? {
+  let zero = BigInt::from_int(0)
+  if n < zero || n > BigInt::from_int(max_val) {
+    None
+  } else {
+    Some(n.to_int())
+  }
+}
+
+///|
+fn check_bigint_bits(
+  bits : Int64,
+  budget : EvalBudget,
+  span : @syntax.Span,
+) -> Result[Unit, Value] {
+  let limit_bytes = budget.limits().max_output_bytes
+  let max_bits = limit_bytes.to_int64() * 8L
+  if bits > max_bits {
+    let est_bytes = (bits + 7L) / 8L
+    let actual = if est_bytes > 2_147_483_647L {
+      2_147_483_647
+    } else {
+      est_bytes.to_int()
+    }
+    Err(
+      bottom_err(
+        ResourceLimit,
+        LimitError::OutputBytesExceeded(actual, limit_bytes).message(),
+        span~,
+      ),
+    )
+  } else {
+    Ok(())
+  }
+}
+
+///|
+fn int_quo_rem(
+  a : BigInt,
+  b : BigInt,
+  span : @syntax.Span?,
+) -> Result[(BigInt, BigInt), Value] {
+  if b.is_zero() {
+    return Err(bottom_err(InvalidOp, "division by zero", span?))
+  }
+  let zero = BigInt::from_int(0)
+  let a_neg = a < zero
+  let b_neg = b < zero
+  let ua = if a_neg { -a } else { a }
+  let ub = if b_neg { -b } else { b }
+  let uq = ua / ub
+  let ur = ua % ub
+  let q = if a_neg != b_neg { -uq } else { uq }
+  let r = if a_neg { -ur } else { ur }
+  Ok((q, r))
+}
+
+///|
+fn int_div_mod(
+  a : BigInt,
+  b : BigInt,
+  span : @syntax.Span?,
+) -> Result[(BigInt, BigInt), Value] {
+  let (q0, r0) = match int_quo_rem(a, b, span) {
+    Ok(pair) => pair
+    Err(v) => return Err(v)
+  }
+  let zero = BigInt::from_int(0)
+  let one = BigInt::from_int(1)
+  if r0 < zero {
+    if b > zero {
+      Ok((q0 - one, r0 + b))
+    } else {
+      Ok((q0 + one, r0 - b))
+    }
+  } else {
+    Ok((q0, r0))
+  }
+}
+
+///|
+fn field_active_key(kind : @syntax.IdentKind, name : String) -> String {
+  let prefix = match kind {
+    Regular => "R:"
+    Def => "D:"
+    Hidden => "H:"
+    HiddenDef => "HD:"
+  }
+  prefix + name
+}
+
+///|
+fn is_concrete_value(v : Value) -> Bool {
+  match v {
+    Null | Bool(_) | Int(_) | Float(_) | String(_) | Bytes(_) => true
+    List(l) => l.tail is None
+    Struct(_) => true
+    _ => false
+  }
+}
+
+///|
+fn syntax_error_to_bottom(err : @syntax.SyntaxError) -> Value {
+  bottom_err(SyntaxError, err.message(), span=err.span())
+}
+
+///|
+fn import_alias_name(spec : @syntax.ImportSpec) -> String {
+  match spec.alias_name {
+    Some(a) => a
+    None => {
+      let mut last_slash = -1
+      let chars = spec.path.to_array()
+      for i, ch in chars {
+        if ch == '/' {
+          last_slash = i
+        }
+      }
+      let start = last_slash + 1
+      let buf = StringBuilder()
+      for i in start..<chars.length() {
+        if chars[i] == ':' {
+          buf.reset()
+        } else {
+          buf.write_char(chars[i])
+        }
+      }
+      buf.to_string()
+    }
+  }
+}
+
+///|
+/// Evaluates a parsed `@syntax.File` AST into a CUE `Value`.
+pub fn eval_file(file : @syntax.File, limits? : EvalLimits) -> Value {
+  let eff_limits = limits.unwrap_or(EvalLimits::default())
+  match count_file_ast_nodes(file, eff_limits.max_ast_nodes) {
+    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  let ev = Evaluator::new(eff_limits)
+  let scope = ev.new_scope(None)
+  ev.register_file_imports(scope, file)
+  ev.eval_struct_decls_in_scope(scope, file.decls, None)
+}
+
+///|
+/// Evaluates multiple parsed `@syntax.File` ASTs belonging to the same package.
+///
+/// Package-level fields and definitions are shared across files while `let`
+/// bindings remain file-scoped and each file's closedness conjunct is unified
+/// via conjunction.
+pub fn eval_files(files : Array[@syntax.File], limits? : EvalLimits) -> Value {
+  let eff_limits = limits.unwrap_or(EvalLimits::default())
+  let mut total_nodes = 0
+  for file in files {
+    let remaining = eff_limits.max_ast_nodes - total_nodes
+    match count_file_ast_nodes(file, remaining) {
+      Err(_) =>
+        return bottom_err(
+          ResourceLimit,
+          LimitError::AstNodesExceeded(
+            eff_limits.max_ast_nodes + 1,
+            eff_limits.max_ast_nodes,
+          ).message(),
+        )
+      Ok(n) => total_nodes += n
+    }
+  }
+  if files.is_empty() {
+    return Struct(StructValue::normalized([], [], [], false))
+  }
+  if files.length() == 1 {
+    let ev = Evaluator::new(eff_limits)
+    let scope = ev.new_scope(None)
+    ev.register_file_imports(scope, files[0])
+    return ev.eval_struct_decls_in_scope(scope, files[0].decls, None)
+  }
+  let ev = Evaluator::new(eff_limits)
+  ev.eval_files_impl(files)
+}
+
+///|
+/// Evaluates a standalone `@syntax.Expr` AST into a CUE `Value`.
+pub fn eval_expr(expr : @syntax.Expr, limits? : EvalLimits) -> Value {
+  let eff_limits = limits.unwrap_or(EvalLimits::default())
+  match count_expr_ast_nodes(expr, eff_limits.max_ast_nodes) {
+    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  let ev = Evaluator::new(eff_limits)
+  let scope = ev.new_scope(None)
+  ev.eval_expr_in_scope(scope, expr)
+}
+
+///|
+/// Parses and evaluates a single CUE source string into a CUE `Value`.
+pub fn eval_source(source : String, limits? : EvalLimits) -> Value {
+  let eff_limits = limits.unwrap_or(EvalLimits::default())
+  let budget = EvalBudget::new(eff_limits)
+  match budget.check_source_bytes(utf8_byte_len(source)) {
+    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  match @syntax.parse_file(source) {
+    Err(err) => syntax_error_to_bottom(err)
+    Ok(file) => eval_file(file, limits=eff_limits)
+  }
+}
+
+///|
+/// Parses and evaluates multiple CUE source strings in the same package.
+pub fn eval_sources(sources : Array[String], limits? : EvalLimits) -> Value {
+  let eff_limits = limits.unwrap_or(EvalLimits::default())
+  let budget = EvalBudget::new(eff_limits)
+  let mut total_bytes = 0
+  for src in sources {
+    total_bytes += utf8_byte_len(src)
+    match budget.check_source_bytes(total_bytes) {
+      Err(e) => return bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+  }
+  let files : Array[@syntax.File] = []
+  for src in sources {
+    match @syntax.parse_file(src) {
+      Err(err) => return syntax_error_to_bottom(err)
+      Ok(file) => files.push(file)
+    }
+  }
+  eval_files(files, limits=eff_limits)
+}
+
+///|
+fn Evaluator::register_file_imports(
+  self : Evaluator,
+  scope : Scope,
+  file : @syntax.File,
+) -> Unit {
+  let _ = self
+  for imp in file.imports {
+    for spec in imp.specs {
+      let name = import_alias_name(spec)
+      if !name.is_empty() && !scope.imports.contains(name) {
+        scope.imports.push(name)
+      }
+    }
+  }
+}
+
+///|
+fn desugar_chained_field(
+  labels : Array[@syntax.FieldLabel],
+  value : @syntax.Expr,
+  attrs : Array[@syntax.Attribute],
+  span : @syntax.Span,
+) -> (@syntax.FieldLabel, @syntax.Expr) {
+  let first = labels[0]
+  if labels.length() <= 1 {
+    (first, value)
+  } else {
+    let rest : Array[@syntax.FieldLabel] = []
+    for i in 1..<labels.length() {
+      rest.push(labels[i])
+    }
+    let nested_decl = @syntax.Decl::Field(rest, value, attrs, span)
+    (first, @syntax.Expr::Struct([nested_decl], span))
+  }
+}
+
+///|
+fn find_field_group(
+  scope : Scope,
+  kind : @syntax.IdentKind,
+  name : String,
+) -> FieldGroup? {
+  for fg in scope.fields {
+    if fg.kind == kind && fg.name == name {
+      return Some(fg)
+    }
+  }
+  None
+}
+
+///|
+fn add_field_entry(
+  field_scope : Scope,
+  decl_scope : Scope,
+  kind : @syntax.IdentKind,
+  name : String,
+  constraint : @syntax.FieldConstraint,
+  expr : @syntax.Expr,
+) -> Unit {
+  let entry : FieldEntry = { scope: decl_scope, expr, }
+  match find_field_group(field_scope, kind, name) {
+    Some(fg) => {
+      fg.constraint = merge_field_constraint(fg.constraint, constraint)
+      fg.entries.push(entry)
+    }
+    None =>
+      field_scope.fields.push({
+        name,
+        kind,
+        constraint,
+        entries: [entry],
+        state: Unstarted,
+      })
+  }
+}
+
+///|
+fn register_decls(
+  field_scope : Scope,
+  decl_scope : Scope,
+  decls : Array[@syntax.Decl],
+) -> Unit {
+  for decl in decls {
+    match decl {
+      Field(labels, value, attrs, span) => {
+        if labels.is_empty() {
+          continue
+        }
+        let (first, rhs) = desugar_chained_field(labels, value, attrs, span)
+        match first.label {
+          Ident(name, kind, _) => {
+            add_field_entry(
+              field_scope,
+              decl_scope,
+              kind,
+              name,
+              first.constraint,
+              rhs,
+            )
+            match first.alias_name {
+              Some(alias_name) =>
+                decl_scope.aliases.push({
+                  name: alias_name,
+                  target: FieldAlias(field_scope, kind, name),
+                  state: Unstarted,
+                })
+              None => ()
+            }
+          }
+          StringLit(name, _) => {
+            add_field_entry(
+              field_scope,
+              decl_scope,
+              Regular,
+              name,
+              first.constraint,
+              rhs,
+            )
+            match first.alias_name {
+              Some(alias_name) =>
+                decl_scope.aliases.push({
+                  name: alias_name,
+                  target: FieldAlias(field_scope, Regular, name),
+                  state: Unstarted,
+                })
+              None => ()
+            }
+          }
+          DynamicExpr(_, _) | DynamicInterp(_, _) =>
+            match first.alias_name {
+              Some(alias_name) =>
+                decl_scope.aliases.push({
+                  name: alias_name,
+                  target: ExprAlias(decl_scope, rhs),
+                  state: Unstarted,
+                })
+              None => ()
+            }
+          Pattern(_, _, _) => ()
+        }
+      }
+      Let(name, expr, _) =>
+        decl_scope.lets.push({ name, expr, decl_scope, state: Unstarted, })
+      Embed(expr, _, _) =>
+        field_scope.embeds.push({ scope: decl_scope, expr, state: Unstarted, })
+      Ellipsis(_) | Attribute(_) | Comprehension(_, _, _) => ()
+    }
+  }
+}
+
+///|
+fn Evaluator::eval_field_group(
+  self : Evaluator,
+  scope : Scope,
+  fg : FieldGroup,
+  ref_span : @syntax.Span?,
+) -> Value {
+  let key = field_active_key(fg.kind, fg.name)
+  match fg.state {
+    Evaluated(v) => return v
+    Evaluating => {
+      self.record_cycle_target(scope.id, key)
+      return bottom_err(
+        CycleError,
+        "cyclic reference involving `\{fg.name}`",
+        span?=ref_span,
+      )
+    }
+    Unstarted => ()
+  }
+  match self.enter_active(scope.id, key, fg.name, ref_span) {
+    Err(v) => return v
+    Ok(_) => ()
+  }
+  let my_depth = self.active_keys.length() - 1
+  let prev_min_cycle = self.min_cycle_depth
+  self.min_cycle_depth = -1
+  fg.state = Evaluating
+  let mut acc : Value = Top
+  for entry in fg.entries {
+    let ev_val = self.eval_expr_in_scope(entry.scope, entry.expr)
+    acc = self.unify_with_deferred(acc, ev_val)
+    match acc {
+      Bottom(errs) if has_resource_limit_error(errs) => break
+      _ => ()
+    }
+  }
+  let final_val = match fg.kind {
+    Def | HiddenDef =>
+      if acc.is_bottom() {
+        acc
+      } else {
+        self.close_value_with_deferred(acc)
+      }
+    Regular | Hidden => acc
+  }
+  let hit_outer_cycle = self.min_cycle_depth >= 0 &&
+    self.min_cycle_depth < my_depth
+  if hit_outer_cycle {
+    fg.state = Unstarted
+  } else {
+    fg.state = Evaluated(final_val)
+  }
+  if hit_outer_cycle {
+    if prev_min_cycle >= 0 && prev_min_cycle < self.min_cycle_depth {
+      self.min_cycle_depth = prev_min_cycle
+    }
+  } else {
+    self.min_cycle_depth = prev_min_cycle
+  }
+  self.leave_active()
+  final_val
+}
+
+///|
+fn Evaluator::eval_let_binding(
+  self : Evaluator,
+  scope : Scope,
+  lb : LetBinding,
+  ref_span : @syntax.Span?,
+) -> Value {
+  let key = "L:" + lb.name
+  match lb.state {
+    Evaluated(v) => return v
+    Evaluating => {
+      self.record_cycle_target(scope.id, key)
+      return bottom_err(
+        CycleError,
+        "cyclic reference involving `\{lb.name}`",
+        span?=ref_span,
+      )
+    }
+    Unstarted => ()
+  }
+  match self.enter_active(scope.id, key, lb.name, ref_span) {
+    Err(v) => return v
+    Ok(_) => ()
+  }
+  let my_depth = self.active_keys.length() - 1
+  let prev_min_cycle = self.min_cycle_depth
+  self.min_cycle_depth = -1
+  lb.state = Evaluating
+  let v = self.eval_expr_in_scope(lb.decl_scope, lb.expr)
+  let hit_outer_cycle = self.min_cycle_depth >= 0 &&
+    self.min_cycle_depth < my_depth
+  if hit_outer_cycle {
+    lb.state = Unstarted
+  } else {
+    lb.state = Evaluated(v)
+  }
+  if hit_outer_cycle {
+    if prev_min_cycle >= 0 && prev_min_cycle < self.min_cycle_depth {
+      self.min_cycle_depth = prev_min_cycle
+    }
+  } else {
+    self.min_cycle_depth = prev_min_cycle
+  }
+  self.leave_active()
+  v
+}
+
+///|
+fn Evaluator::eval_alias_binding(
+  self : Evaluator,
+  scope : Scope,
+  ab : AliasBinding,
+  ref_span : @syntax.Span?,
+) -> Value {
+  let key = "A:" + ab.name
+  match ab.state {
+    Evaluated(v) => return v
+    Evaluating => {
+      self.record_cycle_target(scope.id, key)
+      return bottom_err(
+        CycleError,
+        "cyclic reference involving `\{ab.name}`",
+        span?=ref_span,
+      )
+    }
+    Unstarted => ()
+  }
+  match self.enter_active(scope.id, key, ab.name, ref_span) {
+    Err(v) => return v
+    Ok(_) => ()
+  }
+  let my_depth = self.active_keys.length() - 1
+  let prev_min_cycle = self.min_cycle_depth
+  self.min_cycle_depth = -1
+  ab.state = Evaluating
+  let v = match ab.target {
+    ValueAlias(val) => val
+    ExprAlias(target_scope, expr) => self.eval_expr_in_scope(target_scope, expr)
+    SelfStructAlias(_) =>
+      bottom_err(
+        CycleError,
+        "cyclic reference involving `\{ab.name}`",
+        span?=ref_span,
+      )
+    FieldAlias(field_scope, kind, fname) =>
+      match find_field_group(field_scope, kind, fname) {
+        Some(fg) => self.eval_field_group(field_scope, fg, ref_span)
+        None =>
+          bottom_err(
+            UndefinedRef,
+            "undefined reference `\{fname}`",
+            span?=ref_span,
+          )
+      }
+  }
+  let hit_outer_cycle = self.min_cycle_depth >= 0 &&
+    self.min_cycle_depth < my_depth
+  if hit_outer_cycle {
+    ab.state = Unstarted
+  } else {
+    ab.state = Evaluated(v)
+  }
+  if hit_outer_cycle {
+    if prev_min_cycle >= 0 && prev_min_cycle < self.min_cycle_depth {
+      self.min_cycle_depth = prev_min_cycle
+    }
+  } else {
+    self.min_cycle_depth = prev_min_cycle
+  }
+  self.leave_active()
+  v
+}
+
+///|
+fn has_cycle_error(errs : Array[CueError]) -> Bool {
+  for err in errs {
+    if err.kind == CycleError {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn Evaluator::eval_embed_entry(
+  self : Evaluator,
+  scope : Scope,
+  idx : Int,
+  ref_span : @syntax.Span?,
+) -> Value {
+  let emb = scope.embeds[idx]
+  let key = "E:" + idx.to_string()
+  match emb.state {
+    Evaluated(v) => return v
+    Evaluating => {
+      self.record_cycle_target(scope.id, key)
+      return bottom_err(
+        CycleError,
+        "cyclic reference in embedded expression",
+        span?=ref_span,
+      )
+    }
+    Unstarted => ()
+  }
+  match self.enter_active(scope.id, key, "<embed>", ref_span) {
+    Err(v) => return v
+    Ok(_) => ()
+  }
+  let my_depth = self.active_keys.length() - 1
+  let prev_min_cycle = self.min_cycle_depth
+  self.min_cycle_depth = -1
+  emb.state = Evaluating
+  let v = self.eval_expr_in_scope(emb.scope, emb.expr)
+  let has_cyc = match v {
+    Bottom(errs) => has_cycle_error(errs)
+    _ => false
+  }
+  let hit_outer_cycle = self.min_cycle_depth >= 0 &&
+    self.min_cycle_depth < my_depth
+  if has_cyc || hit_outer_cycle {
+    emb.state = Unstarted
+  } else {
+    emb.state = Evaluated(v)
+  }
+  if hit_outer_cycle {
+    if prev_min_cycle >= 0 && prev_min_cycle < self.min_cycle_depth {
+      self.min_cycle_depth = prev_min_cycle
+    }
+  } else {
+    self.min_cycle_depth = prev_min_cycle
+  }
+  self.leave_active()
+  v
+}
+
+///|
+fn lookup_predeclared(name : String) -> Value? {
+  match name {
+    "_" => Some(Top)
+    "null" => Some(Null)
+    "bool" => Some(BoolKind)
+    "string" => Some(StringKind(StringBounds::any(), RegexConstraints::empty()))
+    "bytes" => Some(BytesKind(BytesBounds::any()))
+    _ =>
+      match predeclared_num_bounds(name) {
+        Some(nb) => Some(NumKind(nb))
+        None => None
+      }
+  }
+}
+
+///|
+fn is_bound_in_scope(
+  scope : Scope,
+  name : String,
+  kind : @syntax.IdentKind,
+) -> Bool {
+  let mut cur : Scope? = Some(scope)
+  while cur is Some(sc) {
+    if kind == Regular {
+      for ab in sc.aliases {
+        if ab.name == name {
+          return true
+        }
+      }
+      for lb in sc.lets {
+        if lb.name == name {
+          return true
+        }
+      }
+    }
+    if find_field_group(sc, kind, name) is Some(_) {
+      return true
+    }
+    cur = sc.parent
+  }
+  false
+}
+
+///|
+fn embed_expr_may_provide_field(
+  expr : @syntax.Expr,
+  kind : @syntax.IdentKind,
+  name : String,
+) -> Bool {
+  let mut cur = expr
+  while cur is Paren(inner, _) {
+    cur = inner
+  }
+  match cur {
+    Struct(decls, _) => {
+      for decl in decls {
+        match decl {
+          Embed(_, _, _) | Comprehension(_, _, _) => return true
+          Field(labels, _, _, _) =>
+            if !labels.is_empty() {
+              match labels[0].label {
+                Ident(n, k, _) => if k == kind && n == name { return true }
+                StringLit(n, _) =>
+                  if kind == Regular && n == name {
+                    return true
+                  }
+                DynamicExpr(_, _) | DynamicInterp(_, _) | Pattern(_, _, _) =>
+                  return true
+              }
+            }
+          Let(_, _, _) | Ellipsis(_) | Attribute(_) => ()
+        }
+      }
+      false
+    }
+    _ => true
+  }
+}
+
+///|
+fn extract_embed_field(
+  ev : Value,
+  kind : @syntax.IdentKind,
+  name : String,
+  budget : EvalBudget,
+) -> Result[Value?, Value] {
+  match ev {
+    Struct(s) =>
+      match find_field_index(s.fields, kind, name) {
+        Some(fidx) =>
+          if s.fields[fidx].constraint != Optional {
+            Ok(Some(s.fields[fidx].value))
+          } else {
+            Ok(None)
+          }
+        None => Ok(None)
+      }
+    Disjunction(d) => {
+      if d.items.is_empty() {
+        return Ok(None)
+      }
+      match budget.enter_depth() {
+        Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+        Ok(_) => ()
+      }
+      let branch_vals : Array[Disjunct] = []
+      for item in d.items {
+        match extract_embed_field(item.value, kind, name, budget) {
+          Err(limit_v) => {
+            budget.leave_depth()
+            return Err(limit_v)
+          }
+          Ok(Some(bv)) =>
+            branch_vals.push({ value: bv, is_default: item.is_default, })
+          Ok(None) => {
+            budget.leave_depth()
+            return Ok(None)
+          }
+        }
+      }
+      budget.leave_depth()
+      let disj = make_disjunction_with_flag(
+        branch_vals,
+        d.default_eliminated || has_any_default(d.items),
+        budget,
+      )
+      match disj {
+        Bottom(errs) if has_resource_limit_error(errs) => Err(Bottom(errs))
+        _ => Ok(Some(disj))
+      }
+    }
+    Bottom(errs) if has_resource_limit_error(errs) => Err(Bottom(errs))
+    _ => Ok(None)
+  }
+}
+
+///|
+fn Evaluator::lookup_field_in_single_scope(
+  self : Evaluator,
+  sc : Scope,
+  kind : @syntax.IdentKind,
+  name : String,
+  span : @syntax.Span,
+  skip_optional_local : Bool,
+) -> Result[(Bool, Bool, Value), Value] {
+  let mut found = false
+  let mut saw_optional_local = false
+  let mut acc : Value = Top
+  match find_field_group(sc, kind, name) {
+    Some(fg) =>
+      if skip_optional_local && fg.constraint == Optional {
+        saw_optional_local = true
+      } else {
+        let v = self.eval_field_group(sc, fg, Some(span))
+        match v {
+          Bottom(errs) if has_resource_limit_error(errs) =>
+            return Err(Bottom(errs))
+          _ => ()
+        }
+        acc = v
+        found = true
+      }
+    None => ()
+  }
+  for i in 0..<sc.embeds.length() {
+    match sc.embeds[i].state {
+      Evaluating => continue
+      Unstarted =>
+        if !embed_expr_may_provide_field(sc.embeds[i].expr, kind, name) {
+          continue
+        }
+      Evaluated(_) => ()
+    }
+    let ev = self.eval_embed_entry(sc, i, Some(span))
+    match extract_embed_field(ev, kind, name, self.budget) {
+      Err(limit_v) => return Err(limit_v)
+      Ok(Some(fv)) => {
+        acc = if found { self.unify_with_deferred(acc, fv) } else { fv }
+        found = true
+        match acc {
+          Bottom(errs) if has_resource_limit_error(errs) =>
+            return Err(Bottom(errs))
+          _ => ()
+        }
+      }
+      Ok(None) => ()
+    }
+  }
+  Ok((found, saw_optional_local, acc))
+}
+
+///|
+fn Evaluator::lookup_ident(
+  self : Evaluator,
+  scope : Scope,
+  name : String,
+  kind : @syntax.IdentKind,
+  span : @syntax.Span,
+) -> Value {
+  let mut cur : Scope? = Some(scope)
+  while cur is Some(sc) {
+    if kind == Regular {
+      for ab in sc.aliases {
+        if ab.name == name {
+          return self.eval_alias_binding(sc, ab, Some(span))
+        }
+      }
+      for lb in sc.lets {
+        if lb.name == name {
+          return self.eval_let_binding(sc, lb, Some(span))
+        }
+      }
+    }
+    if find_field_group(sc, kind, name) is None &&
+      kind == Regular &&
+      sc.imports.contains(name) {
+      return bottom_err(
+        InvalidOp,
+        "imported package `\{name}` is not yet implemented in Phase 2",
+        span~,
+      )
+    }
+    match self.lookup_field_in_single_scope(sc, kind, name, span, false) {
+      Err(limit_v) => return limit_v
+      Ok((true, _, acc)) => return acc
+      Ok((false, _, _)) => ()
+    }
+    cur = sc.parent
+  }
+  if kind == Regular {
+    match lookup_predeclared(name) {
+      Some(v) => return v
+      None => ()
+    }
+  }
+  bottom_err(UndefinedRef, "undefined reference `\{name}`", span~)
+}
+
+///|
+priv struct RawPattern {
+  alias_name : String?
+  key_constraint : Value
+  value_expr : @syntax.Expr
+  decl_scope : Scope
+}
+
+///|
+fn merge_allowed_sets_or(a : AllowedSet, b : AllowedSet) -> AllowedSet {
+  if a.allow_all || b.allow_all {
+    return { fields: [], patterns: [], allow_all: true, }
+  }
+  let fields : Array[String] = []
+  for f in a.fields {
+    fields.push(f)
+  }
+  for f in b.fields {
+    fields.push(f)
+  }
+  let patterns : Array[Value] = []
+  for p in a.patterns {
+    patterns.push(p)
+  }
+  for p in b.patterns {
+    patterns.push(p)
+  }
+  normalize_allowed_set({ fields, patterns, allow_all: false, })
+}
+
+///|
+fn combine_closed_rules_or(
+  rules_a : Array[AllowedSet],
+  rules_b : Array[AllowedSet],
+  budget : EvalBudget,
+) -> Result[Array[AllowedSet], CueError] {
+  if rules_a.is_empty() || rules_b.is_empty() {
+    return Ok([])
+  }
+  let limit = budget.limits().max_disjunction_branches
+  if rules_a.length() > 0 && rules_b.length() > limit / rules_a.length() {
+    let prod = rules_a.length() * rules_b.length()
+    return Err(
+      CueError::new(
+        ResourceLimit,
+        LimitError::DisjunctionBranchesExceeded(prod, limit).message(),
+      ),
+    )
+  }
+  let out : Array[AllowedSet] = []
+  for ra in rules_a {
+    for rb in rules_b {
+      let merged = merge_allowed_sets_or(ra, rb)
+      if !merged.allow_all && !out.contains(merged) {
+        out.push(merged)
+      }
+    }
+  }
+  Ok(out)
+}
+
+///|
+fn embed_allowed_rules(emb : StructValue) -> Array[AllowedSet] {
+  if emb.allow_ellipsis {
+    []
+  } else if emb.closed_rules.is_empty() {
+    [emb.allowed_set_from_literal()]
+  } else {
+    emb.closed_rules
+  }
+}
+
+///|
+fn has_incomplete_error(errs : Array[CueError]) -> Bool {
+  for err in errs {
+    if err.kind == Incomplete {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn has_matching_raw_aliased_pattern(
+  raw_patterns : Array[RawPattern],
+  pat : PatternConstraint,
+) -> Bool {
+  match pat.alias_name {
+    Some(aname) => {
+      for rp in raw_patterns {
+        if rp.alias_name == Some(aname) &&
+          rp.key_constraint == pat.key_constraint {
+          return true
+        }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+///|
+fn merge_struct_fields_and_patterns(
+  fields : Array[StructField],
+  patterns : Array[PatternConstraint],
+  raw_patterns : Array[RawPattern],
+  ev : Evaluator,
+  closed_rules : Array[AllowedSet],
+  allow_ellipsis : Bool,
+  deferred_ids : Array[Int],
+) -> Value {
+  let merged_fields : Array[StructField] = []
+  for f in fields {
+    match find_field_index(merged_fields, f.kind, f.name) {
+      Some(idx) => {
+        let prev = merged_fields[idx]
+        let unified_val = ev.unify_with_deferred(prev.value, f.value)
+        match unified_val {
+          Bottom(errs) if has_resource_limit_error(errs) => return Bottom(errs)
+          _ => ()
+        }
+        merged_fields[idx] = {
+          name: prev.name,
+          kind: prev.kind,
+          constraint: merge_field_constraint(prev.constraint, f.constraint),
+          value: unified_val,
+        }
+      }
+      None => merged_fields.push(f)
+    }
+  }
+  let norm = StructValue::normalized(
+    merged_fields,
+    patterns,
+    closed_rules,
+    allow_ellipsis,
+    deferred_ids~,
+  )
+  let final_fields = norm.fields.copy()
+  for i, f in final_fields {
+    if f.kind != Regular {
+      continue
+    }
+    let mut cur_val = f.value
+    for pat in norm.patterns {
+      if has_matching_raw_aliased_pattern(raw_patterns, pat) {
+        continue
+      }
+      match key_matches(pat.key_constraint, f.name, ev.budget) {
+        Err(limit_err) => return Bottom([limit_err])
+        Ok(true) => {
+          cur_val = ev.unify_with_deferred(cur_val, pat.value_constraint)
+          match cur_val {
+            Bottom(errs) if has_resource_limit_error(errs) =>
+              return Bottom(errs)
+            _ => ()
+          }
+        }
+        Ok(false) => ()
+      }
+    }
+    for rp in raw_patterns {
+      match rp.alias_name {
+        Some(alias_name) =>
+          match key_matches(rp.key_constraint, f.name, ev.budget) {
+            Err(limit_err) => return Bottom([limit_err])
+            Ok(true) => {
+              let child = ev.new_scope(Some(rp.decl_scope))
+              child.aliases.push({
+                name: alias_name,
+                target: ValueAlias(String(f.name)),
+                state: Evaluated(String(f.name)),
+              })
+              let inst_val = ev.eval_expr_in_scope(child, rp.value_expr)
+              cur_val = ev.unify_with_deferred(cur_val, inst_val)
+              match cur_val {
+                Bottom(errs) if has_resource_limit_error(errs) =>
+                  return Bottom(errs)
+                _ => ()
+              }
+            }
+            Ok(false) => ()
+          }
+        None => ()
+      }
+    }
+    final_fields[i] = { ..f, value: cur_val, }
+  }
+  let result_struct : StructValue = { ..norm, fields: final_fields, }
+  let mut errs : Array[CueError] = []
+  for f in result_struct.fields {
+    if f.constraint == Optional {
+      continue
+    }
+    match f.value {
+      Bottom(ferrs) =>
+        for err in ferrs {
+          errs = merge_errors(errs, [err.with_prefix(f.name)])
+        }
+      _ => ()
+    }
+  }
+  match check_struct_closedness(result_struct, ev.budget) {
+    Bottom(cerrs) => {
+      if has_resource_limit_error(cerrs) {
+        return Bottom(cerrs)
+      }
+      errs = merge_errors(errs, cerrs)
+    }
+    _ => ()
+  }
+  if errs.is_empty() {
+    Struct(result_struct)
+  } else {
+    Bottom(errs)
+  }
+}
+
+///|
+priv struct RawDisjunctResult {
+  items : Array[Disjunct]
+  had_default : Bool
+}
+
+///|
+fn raw_single(v : Value) -> RawDisjunctResult {
+  { items: [{ value: v, is_default: false, }], had_default: false, }
+}
+
+///|
+fn finalize_raw_disjuncts(
+  raw : RawDisjunctResult,
+  budget : EvalBudget,
+) -> Value {
+  if raw.items.length() == 1 && !raw.had_default {
+    raw.items[0].value
+  } else {
+    make_disjunction_with_flag(raw.items, raw.had_default, budget)
+  }
+}
+
+///|
+fn Evaluator::combine_struct_with_embeds_raw(
+  self : Evaluator,
+  local_fields : Array[StructField],
+  local_patterns : Array[PatternConstraint],
+  raw_patterns : Array[RawPattern],
+  local_deferred : Array[DeferredOptField],
+  local_allow_ellipsis : Bool,
+  embed_values : Array[Value],
+  embed_idx : Int,
+  accum_structs : Array[StructValue],
+  had_any_embed : Bool,
+) -> Result[RawDisjunctResult, Value] {
+  let structs = accum_structs.copy()
+  let scalars : Array[Value] = []
+  let mut saw_embed = had_any_embed || !embed_values.is_empty()
+  for i in embed_idx..<embed_values.length() {
+    saw_embed = true
+    let ev = embed_values[i]
+    match ev {
+      Bottom(errs) => return Ok(raw_single(Bottom(errs)))
+      Top => continue
+      Struct(s) => structs.push(s)
+      Disjunction(d) => {
+        match self.budget.consume_step() {
+          Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+        match self.budget.enter_depth() {
+          Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+        match self.budget.check_branches(d.items.length()) {
+          Err(e) => {
+            self.budget.leave_depth()
+            return Err(bottom_err(ResourceLimit, e.message()))
+          }
+          Ok(_) => ()
+        }
+        let outer_has_def = d.default_eliminated || has_any_default(d.items)
+        let mut any_def = outer_has_def
+        let results : Array[Disjunct] = []
+        for item in d.items {
+          let next_embeds : Array[Value] = []
+          for sv in scalars {
+            next_embeds.push(sv)
+          }
+          next_embeds.push(item.value)
+          for j in (i + 1)..<embed_values.length() {
+            next_embeds.push(embed_values[j])
+          }
+          let inner = match
+            self.combine_struct_with_embeds_raw(
+              local_fields, local_patterns, raw_patterns, local_deferred, local_allow_ellipsis,
+              next_embeds, 0, structs, saw_embed,
+            ) {
+            Err(limit_v) => {
+              self.budget.leave_depth()
+              return Err(limit_v)
+            }
+            Ok(r) => r
+          }
+          match
+            self.budget.check_branches(results.length() + inner.items.length()) {
+            Err(e) => {
+              self.budget.leave_depth()
+              return Err(bottom_err(ResourceLimit, e.message()))
+            }
+            Ok(_) => ()
+          }
+          let branch_any_def = outer_has_def || inner.had_default
+          if branch_any_def {
+            any_def = true
+          }
+          for sub in inner.items {
+            match sub.value {
+              Bottom(errs) if has_resource_limit_error(errs) => {
+                self.budget.leave_depth()
+                return Err(Bottom(errs))
+              }
+              _ => ()
+            }
+            let is_def = branch_any_def &&
+              (!outer_has_def || item.is_default) &&
+              (!inner.had_default || sub.is_default)
+            results.push({ value: sub.value, is_default: is_def, })
+          }
+        }
+        self.budget.leave_depth()
+        return Ok({ items: results, had_default: any_def, })
+      }
+      _ => scalars.push(ev)
+    }
+  }
+  let has_local_decls = !local_fields.is_empty() ||
+    !local_patterns.is_empty() ||
+    local_allow_ellipsis
+  if !scalars.is_empty() {
+    let mut scalar_val = scalars[0]
+    for i in 1..<scalars.length() {
+      scalar_val = self.unify_with_deferred(scalar_val, scalars[i])
+      match scalar_val {
+        Bottom(errs) if has_resource_limit_error(errs) =>
+          return Err(Bottom(errs))
+        _ => ()
+      }
+    }
+    if !has_local_decls && structs.is_empty() {
+      return Ok(raw_single(scalar_val))
+    }
+    let struct_raw = match
+      self.combine_struct_with_embeds_raw(
+        local_fields,
+        local_patterns,
+        raw_patterns,
+        local_deferred,
+        local_allow_ellipsis,
+        [],
+        0,
+        structs,
+        false,
+      ) {
+      Err(limit_v) => return Err(limit_v)
+      Ok(r) => r
+    }
+    let struct_val = finalize_raw_disjuncts(struct_raw, self.budget)
+    return Ok(raw_single(self.unify_with_deferred(scalar_val, struct_val)))
+  }
+  if structs.is_empty() {
+    if !has_local_decls && saw_embed {
+      return Ok(raw_single(Top))
+    }
+    let all_deferred_ids : Array[Int] = []
+    match self.register_deferred_opt_id(local_deferred) {
+      Some(id) => all_deferred_ids.push(id)
+      None => ()
+    }
+    match self.register_aliased_patterns_id(raw_patterns) {
+      Some(id) => all_deferred_ids.push(id)
+      None => ()
+    }
+    let merged = merge_struct_fields_and_patterns(
+      local_fields,
+      local_patterns,
+      raw_patterns,
+      self,
+      [],
+      local_allow_ellipsis,
+      all_deferred_ids,
+    )
+    let res = match merged {
+      Struct(rs) => self.expand_deferred_on_struct(rs)
+      _ => merged
+    }
+    return Ok(raw_single(res))
+  }
+  let mut any_closed = false
+  let mut any_embed_ellipsis = false
+  for emb in structs {
+    if !emb.closed_rules.is_empty() {
+      any_closed = true
+    }
+    if emb.allow_ellipsis {
+      any_embed_ellipsis = true
+    }
+  }
+  let all_fields : Array[StructField] = []
+  let all_patterns : Array[PatternConstraint] = []
+  let all_raw_patterns : Array[RawPattern] = []
+  let all_deferred_ids : Array[Int] = []
+  for emb in structs {
+    for f in emb.fields {
+      all_fields.push(f)
+    }
+    for p in emb.patterns {
+      all_patterns.push(p)
+    }
+    for id in emb.deferred_ids {
+      all_deferred_ids.push(id)
+    }
+    for rp in self.find_aliased_raw_patterns(emb) {
+      all_raw_patterns.push(rp)
+    }
+  }
+  for f in local_fields {
+    all_fields.push(f)
+  }
+  for p in local_patterns {
+    all_patterns.push(p)
+  }
+  for rp in raw_patterns {
+    all_raw_patterns.push(rp)
+  }
+  match self.register_deferred_opt_id(local_deferred) {
+    Some(id) => all_deferred_ids.push(id)
+    None => ()
+  }
+  match self.register_aliased_patterns_id(raw_patterns) {
+    Some(id) => all_deferred_ids.push(id)
+    None => ()
+  }
+  let closed_rules : Array[AllowedSet] = if !any_closed || local_allow_ellipsis {
+    []
+  } else {
+    let mut or_rules : Array[AllowedSet] = embed_allowed_rules(structs[0])
+    for i in 1..<structs.length() {
+      match
+        combine_closed_rules_or(
+          or_rules,
+          embed_allowed_rules(structs[i]),
+          self.budget,
+        ) {
+        Err(limit_err) => return Err(Bottom([limit_err]))
+        Ok(next) => or_rules = next
+      }
+    }
+    if has_local_decls {
+      let local_struct = StructValue::normalized(
+        local_fields,
+        local_patterns,
+        [],
+        local_allow_ellipsis,
+      )
+      let local_allowed = local_struct.allowed_set_from_literal()
+      match combine_closed_rules_or(or_rules, [local_allowed], self.budget) {
+        Err(limit_err) => return Err(Bottom([limit_err]))
+        Ok(next) => or_rules = next
+      }
+    }
+    or_rules
+  }
+  let eff_ellipsis = (local_allow_ellipsis || any_embed_ellipsis) &&
+    closed_rules.is_empty()
+  let merged = merge_struct_fields_and_patterns(
+    all_fields, all_patterns, all_raw_patterns, self, closed_rules, eff_ellipsis,
+    all_deferred_ids,
+  )
+  let res = match merged {
+    Struct(rs) => self.expand_deferred_on_struct(rs)
+    _ => merged
+  }
+  Ok(raw_single(res))
+}
+
+///|
+fn decls_have_sibling_decls(decls : Array[@syntax.Decl]) -> Bool {
+  let mut embed_count = 0
+  for decl in decls {
+    match decl {
+      Field(_, _, _, _) => return true
+      Embed(_, _, _) => {
+        embed_count += 1
+        if embed_count > 1 {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn Evaluator::eval_struct_decls_in_scope(
+  self : Evaluator,
+  scope : Scope,
+  decls : Array[@syntax.Decl],
+  pkg_scope : Scope?,
+  embed_offset? : Int = 0,
+) -> Value {
+  match self.eval_struct_decls_raw(scope, decls, pkg_scope, embed_offset~) {
+    Err(limit_v) => limit_v
+    Ok(raw) => finalize_raw_disjuncts(raw, self.budget)
+  }
+}
+
+///|
+fn Evaluator::eval_struct_decls_raw(
+  self : Evaluator,
+  scope : Scope,
+  decls : Array[@syntax.Decl],
+  pkg_scope : Scope?,
+  already_registered? : Bool = false,
+  pinned_embeds? : Array[(Int, Value)] = [],
+  embed_offset? : Int = 0,
+) -> Result[RawDisjunctResult, Value] {
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let lookup_field_scope = match pkg_scope {
+    Some(ps) => ps
+    None => {
+      if !already_registered {
+        register_decls(scope, scope, decls)
+      }
+      scope
+    }
+  }
+  let local_fields : Array[StructField] = []
+  let local_patterns : Array[PatternConstraint] = []
+  let raw_patterns : Array[RawPattern] = []
+  let local_deferred : Array[DeferredOptField] = []
+  let embed_values : Array[Value] = []
+  let mut allow_ellipsis = false
+  let seen_static : Array[String] = []
+  let mut embed_cursor = 0
+  let mut errs : Array[CueError] = []
+  let has_siblings = pkg_scope is None && decls_have_sibling_decls(decls)
+  for decl in decls {
+    match decl {
+      Embed(expr, _, span) => {
+        let cur_idx = embed_offset + embed_cursor
+        let ev = if cur_idx < lookup_field_scope.embeds.length() {
+          let v = self.eval_embed_entry(lookup_field_scope, cur_idx, Some(span))
+          embed_cursor += 1
+          v
+        } else {
+          self.eval_expr_in_scope(scope, expr)
+        }
+        match ev {
+          Bottom(eerrs) if has_resource_limit_error(eerrs) => {
+            self.budget.leave_depth()
+            return Err(Bottom(eerrs))
+          }
+          Disjunction(d) if has_siblings => {
+            match self.budget.check_branches(d.items.length()) {
+              Err(e) => {
+                self.budget.leave_depth()
+                return Err(bottom_err(ResourceLimit, e.message()))
+              }
+              Ok(_) => ()
+            }
+            let outer_has_def = d.default_eliminated || has_any_default(d.items)
+            let mut any_def = outer_has_def
+            let branch_results : Array[Disjunct] = []
+            for item in d.items {
+              let bscope = self.new_scope(scope.parent)
+              for imp in scope.imports {
+                bscope.imports.push(imp)
+              }
+              for ab in scope.aliases {
+                match ab.target {
+                  SelfStructAlias(ts) if ts.id == scope.id =>
+                    bscope.aliases.push({
+                      name: ab.name,
+                      target: SelfStructAlias(bscope),
+                      state: Unstarted,
+                    })
+                  _ => ()
+                }
+              }
+              register_decls(bscope, bscope, decls)
+              let next_pinned = pinned_embeds.copy()
+              next_pinned.push((cur_idx, item.value))
+              for pair in next_pinned {
+                if pair.0 < bscope.embeds.length() {
+                  bscope.embeds[pair.0].state = Evaluated(pair.1)
+                }
+              }
+              let inner = match
+                self.eval_struct_decls_raw(
+                  bscope,
+                  decls,
+                  None,
+                  already_registered=true,
+                  pinned_embeds=next_pinned,
+                ) {
+                Err(limit_v) => {
+                  self.budget.leave_depth()
+                  return Err(limit_v)
+                }
+                Ok(r) => r
+              }
+              match
+                self.budget.check_branches(
+                  branch_results.length() + inner.items.length(),
+                ) {
+                Err(e) => {
+                  self.budget.leave_depth()
+                  return Err(bottom_err(ResourceLimit, e.message()))
+                }
+                Ok(_) => ()
+              }
+              let branch_any_def = outer_has_def || inner.had_default
+              if branch_any_def {
+                any_def = true
+              }
+              for sub in inner.items {
+                match sub.value {
+                  Bottom(berrs) if has_resource_limit_error(berrs) => {
+                    self.budget.leave_depth()
+                    return Err(Bottom(berrs))
+                  }
+                  _ => ()
+                }
+                let is_def = branch_any_def &&
+                  (!outer_has_def || item.is_default) &&
+                  (!inner.had_default || sub.is_default)
+                branch_results.push({ value: sub.value, is_default: is_def, })
+              }
+            }
+            self.budget.leave_depth()
+            return Ok({ items: branch_results, had_default: any_def, })
+          }
+          _ => embed_values.push(ev)
+        }
+      }
+      _ => ()
+    }
+  }
+  for decl in decls {
+    match decl {
+      Ellipsis(_) => allow_ellipsis = true
+      Attribute(_) => ()
+      Let(_, _, _) => ()
+      Embed(_, _, _) => ()
+      Comprehension(_, _, span) => {
+        self.budget.leave_depth()
+        return Ok(
+          raw_single(
+            bottom_err(
+              InvalidOp,
+              "comprehensions are not yet implemented in Phase 2",
+              span~,
+            ),
+          ),
+        )
+      }
+      Field(labels, value, attrs, span) => {
+        if labels.is_empty() {
+          continue
+        }
+        let (first, rhs) = desugar_chained_field(labels, value, attrs, span)
+        match first.label {
+          Ident(name, kind, _) => {
+            let key = field_active_key(kind, name)
+            if !seen_static.contains(key) {
+              seen_static.push(key)
+              let fg_opt = find_field_group(lookup_field_scope, kind, name)
+              let constraint = match fg_opt {
+                Some(fg) if pkg_scope is None => fg.constraint
+                _ => first.constraint
+              }
+              let v = match fg_opt {
+                Some(fg) =>
+                  self.eval_field_group(lookup_field_scope, fg, Some(span))
+                None => self.eval_expr_in_scope(scope, rhs)
+              }
+              match v {
+                Bottom(verrs) if has_resource_limit_error(verrs) => {
+                  self.budget.leave_depth()
+                  return Err(Bottom(verrs))
+                }
+                Bottom(verrs) if constraint == Optional &&
+                  has_cycle_error(verrs) &&
+                  self.has_active_def() => {
+                  let entries = match fg_opt {
+                    Some(fg) => fg.entries.copy()
+                    None => [{ scope, expr: rhs, }]
+                  }
+                  local_deferred.push({ name, kind, entries, })
+                  local_fields.push({ name, kind, constraint, value: Top, })
+                }
+                _ => local_fields.push({ name, kind, constraint, value: v, })
+              }
+            } else if pkg_scope is Some(_) {
+              match find_field_index(local_fields, kind, name) {
+                Some(idx) => {
+                  let prev = local_fields[idx]
+                  local_fields[idx] = {
+                    ..prev,
+                    constraint: merge_field_constraint(
+                      prev.constraint,
+                      first.constraint,
+                    ),
+                  }
+                }
+                None => ()
+              }
+            }
+          }
+          StringLit(name, _) => {
+            let key = field_active_key(Regular, name)
+            if !seen_static.contains(key) {
+              seen_static.push(key)
+              let fg_opt = find_field_group(lookup_field_scope, Regular, name)
+              let constraint = match fg_opt {
+                Some(fg) if pkg_scope is None => fg.constraint
+                _ => first.constraint
+              }
+              let v = match fg_opt {
+                Some(fg) =>
+                  self.eval_field_group(lookup_field_scope, fg, Some(span))
+                None => self.eval_expr_in_scope(scope, rhs)
+              }
+              match v {
+                Bottom(verrs) if has_resource_limit_error(verrs) => {
+                  self.budget.leave_depth()
+                  return Err(Bottom(verrs))
+                }
+                Bottom(verrs) if constraint == Optional &&
+                  has_cycle_error(verrs) &&
+                  self.has_active_def() => {
+                  let entries = match fg_opt {
+                    Some(fg) => fg.entries.copy()
+                    None => [{ scope, expr: rhs, }]
+                  }
+                  local_deferred.push({ name, kind: Regular, entries, })
+                  local_fields.push({
+                    name,
+                    kind: Regular,
+                    constraint,
+                    value: Top,
+                  })
+                }
+                _ =>
+                  local_fields.push({
+                    name,
+                    kind: Regular,
+                    constraint,
+                    value: v,
+                  })
+              }
+            } else if pkg_scope is Some(_) {
+              match find_field_index(local_fields, Regular, name) {
+                Some(idx) => {
+                  let prev = local_fields[idx]
+                  local_fields[idx] = {
+                    ..prev,
+                    constraint: merge_field_constraint(
+                      prev.constraint,
+                      first.constraint,
+                    ),
+                  }
+                }
+                None => ()
+              }
+            }
+          }
+          DynamicExpr(label_expr, lspan) => {
+            let raw_key = self.eval_expr_in_scope(scope, label_expr)
+            let key_val = resolve_default(raw_key, self.budget)
+            match key_val {
+              Bottom(kerrs) => {
+                if has_resource_limit_error(kerrs) {
+                  self.budget.leave_depth()
+                  return Err(Bottom(kerrs))
+                }
+                errs = merge_errors(errs, kerrs)
+              }
+              String(dyn_name) => {
+                let v = self.eval_expr_in_scope(scope, rhs)
+                match v {
+                  Bottom(verrs) if has_resource_limit_error(verrs) => {
+                    self.budget.leave_depth()
+                    return Err(Bottom(verrs))
+                  }
+                  _ => ()
+                }
+                local_fields.push({
+                  name: dyn_name,
+                  kind: Regular,
+                  constraint: first.constraint,
+                  value: v,
+                })
+              }
+              _ => {
+                let kind = if is_concrete_value(key_val) {
+                  TypeConflict
+                } else {
+                  Incomplete
+                }
+                errs = merge_errors(errs, [
+                  CueError::new(
+                    kind,
+                    "dynamic field label must evaluate to a concrete string",
+                    span=lspan,
+                  ),
+                ])
+              }
+            }
+          }
+          DynamicInterp(parts, lspan) => {
+            let key_val = self.eval_string_interp(scope, parts, lspan)
+            match key_val {
+              Bottom(kerrs) => {
+                if has_resource_limit_error(kerrs) {
+                  self.budget.leave_depth()
+                  return Err(Bottom(kerrs))
+                }
+                errs = merge_errors(errs, kerrs)
+              }
+              String(dyn_name) => {
+                let v = self.eval_expr_in_scope(scope, rhs)
+                match v {
+                  Bottom(verrs) if has_resource_limit_error(verrs) => {
+                    self.budget.leave_depth()
+                    return Err(Bottom(verrs))
+                  }
+                  _ => ()
+                }
+                local_fields.push({
+                  name: dyn_name,
+                  kind: Regular,
+                  constraint: first.constraint,
+                  value: v,
+                })
+              }
+              _ =>
+                errs = merge_errors(errs, [
+                  CueError::new(
+                    TypeConflict,
+                    "dynamic interpolated label must evaluate to a string",
+                    span=lspan,
+                  ),
+                ])
+            }
+          }
+          Pattern(alias_opt, key_expr, _) => {
+            let key_constraint = self.eval_expr_in_scope(scope, key_expr)
+            match key_constraint {
+              Bottom(kerrs) if has_resource_limit_error(kerrs) => {
+                self.budget.leave_depth()
+                return Err(Bottom(kerrs))
+              }
+              _ => ()
+            }
+            let raw_val_constraint = match alias_opt {
+              Some(alias_name) => {
+                let child = self.new_scope(Some(scope))
+                child.aliases.push({
+                  name: alias_name,
+                  target: ValueAlias(key_constraint),
+                  state: Evaluated(key_constraint),
+                })
+                self.eval_expr_in_scope(child, rhs)
+              }
+              None => self.eval_expr_in_scope(scope, rhs)
+            }
+            let val_constraint = match raw_val_constraint {
+              Bottom(verrs) if has_resource_limit_error(verrs) => {
+                self.budget.leave_depth()
+                return Err(Bottom(verrs))
+              }
+              Bottom(verrs) if alias_opt is Some(_) &&
+                has_incomplete_error(verrs) => Top
+              _ => raw_val_constraint
+            }
+            local_patterns.push({
+              key_constraint,
+              value_constraint: val_constraint,
+              alias_name: alias_opt,
+            })
+            raw_patterns.push({
+              alias_name: alias_opt,
+              key_constraint,
+              value_expr: rhs,
+              decl_scope: scope,
+            })
+          }
+        }
+      }
+    }
+  }
+  let res = if !errs.is_empty() {
+    Ok(raw_single(Bottom(errs)))
+  } else {
+    self.combine_struct_with_embeds_raw(
+      local_fields,
+      local_patterns,
+      raw_patterns,
+      local_deferred,
+      allow_ellipsis,
+      embed_values,
+      0,
+      [],
+      false,
+    )
+  }
+  self.budget.leave_depth()
+  res
+}
+
+///|
+fn files_have_siblings(files : Array[@syntax.File], pkg_scope : Scope) -> Bool {
+  if pkg_scope.embeds.length() > 1 || !pkg_scope.fields.is_empty() {
+    return true
+  }
+  for file in files {
+    for decl in file.decls {
+      match decl {
+        Field(_, _, _, _) => return true
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+///|
+fn Evaluator::eval_files_raw(
+  self : Evaluator,
+  files : Array[@syntax.File],
+  pinned_embeds : Array[(Int, Value)],
+) -> Result[RawDisjunctResult, Value] {
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let pkg_scope = self.new_scope(None)
+  let file_scopes : Array[Scope] = []
+  let embed_offsets : Array[Int] = []
+  for file in files {
+    embed_offsets.push(pkg_scope.embeds.length())
+    let fscope = self.new_scope(Some(pkg_scope))
+    self.register_file_imports(fscope, file)
+    register_decls(pkg_scope, fscope, file.decls)
+    file_scopes.push(fscope)
+  }
+  for pair in pinned_embeds {
+    if pair.0 < pkg_scope.embeds.length() {
+      pkg_scope.embeds[pair.0].state = Evaluated(pair.1)
+    }
+  }
+  let has_siblings = files_have_siblings(files, pkg_scope)
+  if has_siblings && !pkg_scope.embeds.is_empty() {
+    for cur_idx in 0..<pkg_scope.embeds.length() {
+      let ev = self.eval_embed_entry(pkg_scope, cur_idx, None)
+      match ev {
+        Bottom(eerrs) if has_resource_limit_error(eerrs) => {
+          self.budget.leave_depth()
+          return Err(Bottom(eerrs))
+        }
+        Disjunction(d) => {
+          match self.budget.check_branches(d.items.length()) {
+            Err(e) => {
+              self.budget.leave_depth()
+              return Err(bottom_err(ResourceLimit, e.message()))
+            }
+            Ok(_) => ()
+          }
+          let outer_has_def = d.default_eliminated || has_any_default(d.items)
+          let mut any_def = outer_has_def
+          let branch_results : Array[Disjunct] = []
+          for item in d.items {
+            let next_pinned = pinned_embeds.copy()
+            next_pinned.push((cur_idx, item.value))
+            let inner = match self.eval_files_raw(files, next_pinned) {
+              Err(limit_v) => {
+                self.budget.leave_depth()
+                return Err(limit_v)
+              }
+              Ok(r) => r
+            }
+            match
+              self.budget.check_branches(
+                branch_results.length() + inner.items.length(),
+              ) {
+              Err(e) => {
+                self.budget.leave_depth()
+                return Err(bottom_err(ResourceLimit, e.message()))
+              }
+              Ok(_) => ()
+            }
+            let branch_any_def = outer_has_def || inner.had_default
+            if branch_any_def {
+              any_def = true
+            }
+            for sub in inner.items {
+              match sub.value {
+                Bottom(berrs) if has_resource_limit_error(berrs) => {
+                  self.budget.leave_depth()
+                  return Err(Bottom(berrs))
+                }
+                _ => ()
+              }
+              let is_def = branch_any_def &&
+                (!outer_has_def || item.is_default) &&
+                (!inner.had_default || sub.is_default)
+              branch_results.push({ value: sub.value, is_default: is_def, })
+            }
+          }
+          self.budget.leave_depth()
+          return Ok({ items: branch_results, had_default: any_def, })
+        }
+        _ => ()
+      }
+    }
+  }
+  let mut acc : Value = Top
+  for i, file in files {
+    let fval = self.eval_struct_decls_in_scope(
+      file_scopes[i],
+      file.decls,
+      Some(pkg_scope),
+      embed_offset=embed_offsets[i],
+    )
+    acc = self.unify_with_deferred(acc, fval)
+    match acc {
+      Bottom(errs) if has_resource_limit_error(errs) => {
+        self.budget.leave_depth()
+        return Err(Bottom(errs))
+      }
+      _ => ()
+    }
+  }
+  self.budget.leave_depth()
+  Ok(raw_single(acc))
+}
+
+///|
+fn Evaluator::eval_files_impl(
+  self : Evaluator,
+  files : Array[@syntax.File],
+) -> Value {
+  match self.eval_files_raw(files, []) {
+    Err(limit_v) => limit_v
+    Ok(raw) => finalize_raw_disjuncts(raw, self.budget)
+  }
+}
+
+///|
+fn decode_utf8_bytes(bs : Bytes, span : @syntax.Span) -> Result[String, Value] {
+  let buf = StringBuilder()
+  let len = bs.length()
+  let mut i = 0
+  while i < len {
+    let b0 = bs[i].to_int()
+    if b0 <= 0x7F {
+      buf.write_char(b0.to_char().unwrap())
+      i += 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= len {
+        return Err(
+          bottom_err(
+            InvalidOp,
+            "cannot interpolate invalid UTF-8 bytes into string",
+            span~,
+          ),
+        )
+      }
+      let b1 = bs[i + 1].to_int()
+      if b1 < 0x80 || b1 > 0xBF {
+        return Err(
+          bottom_err(
+            InvalidOp,
+            "cannot interpolate invalid UTF-8 bytes into string",
+            span~,
+          ),
+        )
+      }
+      let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      buf.write_char(cp.to_char().unwrap())
+      i += 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if i + 2 >= len {
+        return Err(
+          bottom_err(
+            InvalidOp,
+            "cannot interpolate invalid UTF-8 bytes into string",
+            span~,
+          ),
+        )
+      }
+      let b1 = bs[i + 1].to_int()
+      let b2 = bs[i + 2].to_int()
+      let b1_ok = if b0 == 0xE0 {
+        b1 >= 0xA0 && b1 <= 0xBF
+      } else if b0 == 0xED {
+        b1 >= 0x80 && b1 <= 0x9F
+      } else {
+        b1 >= 0x80 && b1 <= 0xBF
+      }
+      if !b1_ok || b2 < 0x80 || b2 > 0xBF {
+        return Err(
+          bottom_err(
+            InvalidOp,
+            "cannot interpolate invalid UTF-8 bytes into string",
+            span~,
+          ),
+        )
+      }
+      let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      buf.write_char(cp.to_char().unwrap())
+      i += 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if i + 3 >= len {
+        return Err(
+          bottom_err(
+            InvalidOp,
+            "cannot interpolate invalid UTF-8 bytes into string",
+            span~,
+          ),
+        )
+      }
+      let b1 = bs[i + 1].to_int()
+      let b2 = bs[i + 2].to_int()
+      let b3 = bs[i + 3].to_int()
+      let b1_ok = if b0 == 0xF0 {
+        b1 >= 0x90 && b1 <= 0xBF
+      } else if b0 == 0xF4 {
+        b1 >= 0x80 && b1 <= 0x8F
+      } else {
+        b1 >= 0x80 && b1 <= 0xBF
+      }
+      if !b1_ok || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+        return Err(
+          bottom_err(
+            InvalidOp,
+            "cannot interpolate invalid UTF-8 bytes into string",
+            span~,
+          ),
+        )
+      }
+      let cp = ((b0 & 0x07) << 18) |
+        ((b1 & 0x3F) << 12) |
+        ((b2 & 0x3F) << 6) |
+        (b3 & 0x3F)
+      buf.write_char(cp.to_char().unwrap())
+      i += 4
+    } else {
+      return Err(
+        bottom_err(
+          InvalidOp,
+          "cannot interpolate invalid UTF-8 bytes into string",
+          span~,
+        ),
+      )
+    }
+  }
+  Ok(buf.to_string())
+}
+
+///|
+fn format_interp_scalar(
+  v : Value,
+  span : @syntax.Span,
+) -> Result[String, Value] {
+  match v {
+    Bottom(errs) => Err(Bottom(errs))
+    String(s) => Ok(s)
+    Int(n) => Ok(n.to_string())
+    Float(d) => Ok(NumValue::Float(d).format())
+    Bool(b) => Ok(if b { "true" } else { "false" })
+    Null => Ok("null")
+    Bytes(bs) => decode_utf8_bytes(bs, span)
+    Struct(_) | List(_) =>
+      Err(
+        bottom_err(
+          InvalidOp,
+          "cannot interpolate \{value_kind_name(v)} into string",
+          span~,
+        ),
+      )
+    _ =>
+      Err(
+        bottom_err(
+          Incomplete,
+          "cannot interpolate non-concrete value (\{value_kind_name(v)})",
+          span~,
+        ),
+      )
+  }
+}
+
+///|
+fn Evaluator::eval_string_interp(
+  self : Evaluator,
+  scope : Scope,
+  parts : Array[@syntax.StringInterpPart],
+  span : @syntax.Span,
+) -> Value {
+  let buf = StringBuilder()
+  let mut total_bytes = 0
+  for part in parts {
+    match part {
+      Text(t) => {
+        total_bytes += utf8_byte_len(t)
+        match self.budget.check_output_bytes(total_bytes) {
+          Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
+          Ok(_) => ()
+        }
+        buf.write_string(t)
+      }
+      Expr(expr) => {
+        let raw = self.eval_expr_in_scope(scope, expr)
+        let resolved = resolve_default(raw, self.budget)
+        match format_interp_scalar(resolved, expr.span()) {
+          Err(err_val) => return err_val
+          Ok(text) => {
+            total_bytes += utf8_byte_len(text)
+            match self.budget.check_output_bytes(total_bytes) {
+              Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
+              Ok(_) => ()
+            }
+            buf.write_string(text)
+          }
+        }
+      }
+    }
+  }
+  String(buf.to_string())
+}
+
+///|
+fn Evaluator::eval_bytes_interp(
+  self : Evaluator,
+  scope : Scope,
+  parts : Array[@syntax.BytesInterpPart],
+  span : @syntax.Span,
+) -> Value {
+  let out : Array[Byte] = []
+  for part in parts {
+    match part {
+      BytesChunk(bs) => {
+        match self.budget.check_output_bytes(out.length() + bs.length()) {
+          Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
+          Ok(_) => ()
+        }
+        for b in bs {
+          out.push(b)
+        }
+      }
+      Expr(expr) => {
+        let raw = self.eval_expr_in_scope(scope, expr)
+        let resolved = resolve_default(raw, self.budget)
+        match resolved {
+          Bottom(errs) => return Bottom(errs)
+          Bytes(bs) => {
+            match self.budget.check_output_bytes(out.length() + bs.length()) {
+              Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
+              Ok(_) => ()
+            }
+            for b in bs {
+              out.push(b)
+            }
+          }
+          _ =>
+            match format_interp_scalar(resolved, expr.span()) {
+              Err(err_val) => return err_val
+              Ok(text) => {
+                match
+                  self.budget.check_output_bytes(
+                    out.length() + utf8_byte_len(text),
+                  ) {
+                  Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
+                  Ok(_) => ()
+                }
+                encode_utf8_bytes(text, out)
+              }
+            }
+        }
+      }
+    }
+  }
+  Bytes(Bytes::from_array(out))
+}
+
+///|
+fn Evaluator::eval_list_expr(
+  self : Evaluator,
+  scope : Scope,
+  elems : Array[@syntax.ListElem],
+  ellipsis_type : @syntax.Expr?,
+  has_ellipsis : Bool,
+) -> Value {
+  let values : Array[Value] = []
+  let mut errs : Array[CueError] = []
+  for i, elem in elems {
+    match elem {
+      Expr(expr) => {
+        let v = self.eval_expr_in_scope(scope, expr)
+        match v {
+          Bottom(verrs) => {
+            if has_resource_limit_error(verrs) {
+              return Bottom(verrs)
+            }
+            let seg = i.to_string()
+            for err in verrs {
+              errs = merge_errors(errs, [err.with_prefix(seg)])
+            }
+          }
+          _ => ()
+        }
+        values.push(v)
+      }
+      Comprehension(_, _, span) =>
+        return bottom_err(
+          InvalidOp,
+          "comprehensions are not yet implemented in Phase 2",
+          span~,
+        )
+    }
+  }
+  if !errs.is_empty() {
+    return Bottom(errs)
+  }
+  let tail : Value? = if has_ellipsis {
+    match ellipsis_type {
+      Some(ty_expr) => {
+        let tv = self.eval_expr_in_scope(scope, ty_expr)
+        match tv {
+          Bottom(terrs) if has_resource_limit_error(terrs) =>
+            return Bottom(terrs)
+          _ => Some(tv)
+        }
+      }
+      None => Some(Top)
+    }
+  } else {
+    None
+  }
+  List({ elems: values, tail, })
+}
+
+///|
+fn find_self_struct_alias(scope : Scope, name : String) -> Scope? {
+  let mut cur : Scope? = Some(scope)
+  while cur is Some(sc) {
+    for ab in sc.aliases {
+      if ab.name == name {
+        return match ab.target {
+          SelfStructAlias(target_scope) => Some(target_scope)
+          _ => None
+        }
+      }
+    }
+    cur = sc.parent
+  }
+  None
+}
+
+///|
+fn Evaluator::eval_selector(
+  self : Evaluator,
+  scope : Scope,
+  target_expr : @syntax.Expr,
+  label : @syntax.SelectorLabel,
+  span : @syntax.Span,
+) -> Value {
+  match target_expr {
+    Ident(aname, Regular, _) =>
+      match find_self_struct_alias(scope, aname) {
+        Some(target_scope) => {
+          let (kind, name) = match label {
+            Ident(n, k) => (k, n)
+            StringLit(n) => (@syntax.IdentKind::Regular, n)
+          }
+          match
+            self.lookup_field_in_single_scope(
+              target_scope, kind, name, span, true,
+            ) {
+            Err(limit_v) => return limit_v
+            Ok((true, _, acc)) => return acc
+            Ok((false, true, _)) =>
+              return bottom_err(
+                UndefinedRef,
+                "optional field `\{name}` is not present",
+                span~,
+              )
+            Ok((false, false, _)) =>
+              return bottom_err(
+                UndefinedRef,
+                "field `\{name}` not found",
+                span~,
+              )
+          }
+        }
+        None => ()
+      }
+    _ => ()
+  }
+  let raw_target = self.eval_expr_in_scope(scope, target_expr)
+  let target = resolve_default(raw_target, self.budget)
+  match target {
+    Bottom(errs) => Bottom(errs)
+    Struct(s) => {
+      let (kind, name) = match label {
+        Ident(n, k) => (k, n)
+        StringLit(n) => (@syntax.IdentKind::Regular, n)
+      }
+      match find_field_index(s.fields, kind, name) {
+        Some(idx) => {
+          let f = s.fields[idx]
+          if f.constraint == Optional {
+            bottom_err(
+              UndefinedRef,
+              "optional field `\{name}` is not present",
+              span~,
+            )
+          } else {
+            f.value
+          }
+        }
+        None => bottom_err(UndefinedRef, "field `\{name}` not found", span~)
+      }
+    }
+    _ =>
+      if is_concrete_value(target) {
+        bottom_err(
+          InvalidOp,
+          "cannot select field on \{value_kind_name(target)}",
+          span~,
+        )
+      } else {
+        bottom_err(
+          Incomplete,
+          "cannot select field on non-concrete \{value_kind_name(target)}",
+          span~,
+        )
+      }
+  }
+}
+
+///|
+fn Evaluator::eval_index(
+  self : Evaluator,
+  scope : Scope,
+  target_expr : @syntax.Expr,
+  index_expr : @syntax.Expr,
+  span : @syntax.Span,
+) -> Value {
+  let target = resolve_default(
+    self.eval_expr_in_scope(scope, target_expr),
+    self.budget,
+  )
+  let index = resolve_default(
+    self.eval_expr_in_scope(scope, index_expr),
+    self.budget,
+  )
+  match (target, index) {
+    (Bottom(ea), Bottom(eb)) => Bottom(merge_errors(ea, eb))
+    (Bottom(e), _) | (_, Bottom(e)) => Bottom(e)
+    (List(l), Int(i)) => {
+      let zero = BigInt::from_int(0)
+      if i < zero {
+        return bottom_err(
+          InvalidOp,
+          "list index \{i.to_string()} out of bounds",
+          span~,
+        )
+      }
+      let len_big = BigInt::from_int(l.elems.length())
+      if i < len_big {
+        l.elems[i.to_int()]
+      } else {
+        match l.tail {
+          Some(t) => t
+          None =>
+            bottom_err(
+              InvalidOp,
+              "list index \{i.to_string()} out of bounds",
+              span~,
+            )
+        }
+      }
+    }
+    (Struct(s), String(name)) =>
+      match find_field_index(s.fields, Regular, name) {
+        Some(idx) => {
+          let f = s.fields[idx]
+          if f.constraint == Optional {
+            bottom_err(
+              UndefinedRef,
+              "optional field `\{name}` is not present",
+              span~,
+            )
+          } else {
+            f.value
+          }
+        }
+        None => bottom_err(UndefinedRef, "field `\{name}` not found", span~)
+      }
+    _ =>
+      if !is_concrete_value(target) || !is_concrete_value(index) {
+        bottom_err(
+          Incomplete,
+          "indexing requires concrete target and index",
+          span~,
+        )
+      } else {
+        bottom_err(
+          InvalidOp,
+          "cannot index \{value_kind_name(target)} with \{value_kind_name(index)}",
+          span~,
+        )
+      }
+  }
+}
+
+///|
+fn Evaluator::eval_slice(
+  self : Evaluator,
+  scope : Scope,
+  target_expr : @syntax.Expr,
+  low_expr : @syntax.Expr?,
+  high_expr : @syntax.Expr?,
+  span : @syntax.Span,
+) -> Value {
+  let target = resolve_default(
+    self.eval_expr_in_scope(scope, target_expr),
+    self.budget,
+  )
+  let elems = match target {
+    Bottom(errs) => return Bottom(errs)
+    List(l) =>
+      match l.tail {
+        Some(_) =>
+          return bottom_err(Incomplete, "cannot slice open list", span~)
+        None => l.elems
+      }
+    _ =>
+      if is_concrete_value(target) {
+        return bottom_err(
+          InvalidOp,
+          "cannot slice \{value_kind_name(target)}",
+          span~,
+        )
+      } else {
+        return bottom_err(
+          Incomplete,
+          "cannot slice non-concrete \{value_kind_name(target)}",
+          span~,
+        )
+      }
+  }
+  let len = elems.length()
+  let lo = match low_expr {
+    None => 0
+    Some(le) => {
+      let lv = resolve_default(self.eval_expr_in_scope(scope, le), self.budget)
+      match lv {
+        Bottom(errs) => return Bottom(errs)
+        Int(n) =>
+          match bigint_to_nonneg_int(n, len) {
+            Some(v) => v
+            None =>
+              return bottom_err(
+                InvalidOp,
+                "slice lower bound \{n.to_string()} out of range [0:\{len}]",
+                span~,
+              )
+          }
+        _ =>
+          return bottom_err(
+            if is_concrete_value(lv) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "slice lower bound must be an integer",
+            span~,
+          )
+      }
+    }
+  }
+  let hi = match high_expr {
+    None => len
+    Some(he) => {
+      let hv = resolve_default(self.eval_expr_in_scope(scope, he), self.budget)
+      match hv {
+        Bottom(errs) => return Bottom(errs)
+        Int(n) =>
+          match bigint_to_nonneg_int(n, len) {
+            Some(v) => v
+            None =>
+              return bottom_err(
+                InvalidOp,
+                "slice upper bound \{n.to_string()} out of range [0:\{len}]",
+                span~,
+              )
+          }
+        _ =>
+          return bottom_err(
+            if is_concrete_value(hv) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "slice upper bound must be an integer",
+            span~,
+          )
+      }
+    }
+  }
+  if lo > hi {
+    return bottom_err(InvalidOp, "invalid slice bounds [\{lo}:\{hi}]", span~)
+  }
+  let sliced : Array[Value] = []
+  for i in lo..<hi {
+    sliced.push(elems[i])
+  }
+  List({ elems: sliced, tail: None, })
+}
+
+///|
+fn Evaluator::eval_builtin_call(
+  self : Evaluator,
+  scope : Scope,
+  name : String,
+  args : Array[@syntax.Expr],
+  span : @syntax.Span,
+) -> Value {
+  match name {
+    "close" => {
+      if args.length() != 1 {
+        return bottom_err(
+          InvalidArg,
+          "close() expects 1 argument, got \{args.length()}",
+          span~,
+        )
+      }
+      let v = self.eval_expr_in_scope(scope, args[0])
+      if v.is_bottom() {
+        v
+      } else {
+        self.close_value_with_deferred(v)
+      }
+    }
+    "len" => {
+      if args.length() != 1 {
+        return bottom_err(
+          InvalidArg,
+          "len() expects 1 argument, got \{args.length()}",
+          span~,
+        )
+      }
+      let v = resolve_default(
+        self.eval_expr_in_scope(scope, args[0]),
+        self.budget,
+      )
+      match v {
+        Bottom(errs) => Bottom(errs)
+        String(s) => Int(BigInt::from_int(utf8_byte_len(s)))
+        Bytes(bs) => Int(BigInt::from_int(bs.length()))
+        List(l) =>
+          match l.tail {
+            Some(_) =>
+              bottom_err(Incomplete, "len() requires a closed list", span~)
+            None => Int(BigInt::from_int(l.elems.length()))
+          }
+        Struct(s) => {
+          let mut count = 0
+          for f in s.fields {
+            if f.kind == Regular && f.constraint != Optional {
+              count += 1
+            }
+          }
+          Int(BigInt::from_int(count))
+        }
+        _ =>
+          if is_concrete_value(v) {
+            bottom_err(
+              InvalidArg,
+              "len() does not support \{value_kind_name(v)}",
+              span~,
+            )
+          } else {
+            bottom_err(Incomplete, "len() requires a concrete value", span~)
+          }
+      }
+    }
+    "and" => {
+      if args.length() != 1 {
+        return bottom_err(
+          InvalidArg,
+          "and() expects 1 argument, got \{args.length()}",
+          span~,
+        )
+      }
+      let v = resolve_default(
+        self.eval_expr_in_scope(scope, args[0]),
+        self.budget,
+      )
+      match v {
+        Bottom(errs) => Bottom(errs)
+        List(l) =>
+          match l.tail {
+            Some(_) =>
+              bottom_err(Incomplete, "and() requires a closed list", span~)
+            None => {
+              let mut acc : Value = Top
+              for elem in l.elems {
+                acc = self.unify_with_deferred(acc, elem)
+                match acc {
+                  Bottom(errs) if has_resource_limit_error(errs) =>
+                    return Bottom(errs)
+                  _ => ()
+                }
+              }
+              acc
+            }
+          }
+        _ =>
+          bottom_err(
+            if is_concrete_value(v) {
+              InvalidArg
+            } else {
+              Incomplete
+            },
+            "and() expects a list argument",
+            span~,
+          )
+      }
+    }
+    "or" => {
+      if args.length() != 1 {
+        return bottom_err(
+          InvalidArg,
+          "or() expects 1 argument, got \{args.length()}",
+          span~,
+        )
+      }
+      let v = resolve_default(
+        self.eval_expr_in_scope(scope, args[0]),
+        self.budget,
+      )
+      match v {
+        Bottom(errs) => Bottom(errs)
+        List(l) =>
+          match l.tail {
+            Some(_) =>
+              bottom_err(Incomplete, "or() requires a closed list", span~)
+            None => {
+              if l.elems.is_empty() {
+                return bottom_err(ValueConflict, "empty disjunction", span~)
+              }
+              let items : Array[Disjunct] = []
+              for elem in l.elems {
+                items.push({ value: elem, is_default: false, })
+              }
+              make_disjunction(items, self.budget)
+            }
+          }
+        _ =>
+          bottom_err(
+            if is_concrete_value(v) {
+              InvalidArg
+            } else {
+              Incomplete
+            },
+            "or() expects a list argument",
+            span~,
+          )
+      }
+    }
+    "div" | "mod" | "quo" | "rem" => {
+      if args.length() != 2 {
+        return bottom_err(
+          InvalidArg,
+          "\{name}() expects 2 arguments, got \{args.length()}",
+          span~,
+        )
+      }
+      let lhs = resolve_default(
+        self.eval_expr_in_scope(scope, args[0]),
+        self.budget,
+      )
+      let rhs = resolve_default(
+        self.eval_expr_in_scope(scope, args[1]),
+        self.budget,
+      )
+      eval_int_div_op(name, lhs, rhs, span)
+    }
+    _ =>
+      bottom_err(
+        InvalidOp,
+        "builtin or function `\{name}` is not supported in Phase 2",
+        span~,
+      )
+  }
+}
+
+///|
+fn Evaluator::eval_call(
+  self : Evaluator,
+  scope : Scope,
+  callee : @syntax.Expr,
+  args : Array[@syntax.Expr],
+  span : @syntax.Span,
+) -> Value {
+  match callee {
+    Ident(name, Regular, _) =>
+      if !is_bound_in_scope(scope, name, Regular) {
+        match name {
+          "close" | "len" | "and" | "or" | "div" | "mod" | "quo" | "rem" =>
+            return self.eval_builtin_call(scope, name, args, span)
+          _ => ()
+        }
+      }
+    _ => ()
+  }
+  let callee_val = self.eval_expr_in_scope(scope, callee)
+  match callee_val {
+    Bottom(errs) => Bottom(errs)
+    _ =>
+      bottom_err(
+        InvalidOp,
+        "cannot call value of type \{value_kind_name(callee_val)}",
+        span~,
+      )
+  }
+}
+
+///|
+fn eval_int_div_op(
+  op_name : String,
+  lhs : Value,
+  rhs : Value,
+  span : @syntax.Span,
+) -> Value {
+  match (lhs, rhs) {
+    (Bottom(ea), Bottom(eb)) => Bottom(merge_errors(ea, eb))
+    (Bottom(e), _) | (_, Bottom(e)) => Bottom(e)
+    (Int(a), Int(b)) =>
+      match op_name {
+        "div" =>
+          match int_div_mod(a, b, Some(span)) {
+            Ok((q, _)) => Int(q)
+            Err(v) => v
+          }
+        "mod" =>
+          match int_div_mod(a, b, Some(span)) {
+            Ok((_, r)) => Int(r)
+            Err(v) => v
+          }
+        "quo" =>
+          match int_quo_rem(a, b, Some(span)) {
+            Ok((q, _)) => Int(q)
+            Err(v) => v
+          }
+        "rem" =>
+          match int_quo_rem(a, b, Some(span)) {
+            Ok((_, r)) => Int(r)
+            Err(v) => v
+          }
+        _ =>
+          bottom_err(
+            InvalidOp,
+            "unknown integer division op `\{op_name}`",
+            span~,
+          )
+      }
+    _ =>
+      if !is_concrete_value(lhs) || !is_concrete_value(rhs) {
+        bottom_err(
+          Incomplete,
+          "\{op_name} requires concrete integer operands",
+          span~,
+        )
+      } else {
+        bottom_err(
+          InvalidOp,
+          "\{op_name} requires integer operands, got \{value_kind_name(lhs)} and \{value_kind_name(rhs)}",
+          span~,
+        )
+      }
+  }
+}
+
+///|
+fn unary_bound_op(op : @syntax.UnaryOp) -> BoundOp? {
+  match op {
+    Lt => Some(BoundOp::Lt)
+    Le => Some(BoundOp::Le)
+    Gt => Some(BoundOp::Gt)
+    Ge => Some(BoundOp::Ge)
+    Neq => Some(BoundOp::Neq)
+    _ => None
+  }
+}
+
+///|
+fn Evaluator::eval_unary(
+  self : Evaluator,
+  scope : Scope,
+  op : @syntax.UnaryOp,
+  operand : @syntax.Expr,
+  span : @syntax.Span,
+) -> Value {
+  match op {
+    Default => return self.eval_expr_in_scope(scope, operand)
+    _ => ()
+  }
+  let v = resolve_default(self.eval_expr_in_scope(scope, operand), self.budget)
+  match v {
+    Bottom(errs) => return Bottom(errs)
+    _ => ()
+  }
+  match op {
+    Plus =>
+      match v {
+        Int(n) => Int(n)
+        Float(d) => Value::float(d)
+        _ =>
+          bottom_err(
+            if is_concrete_value(v) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "unary `+` requires a number, got \{value_kind_name(v)}",
+            span~,
+          )
+      }
+    Minus =>
+      match v {
+        Int(n) => Int(-n)
+        Float(d) => Value::float(-d)
+        _ =>
+          bottom_err(
+            if is_concrete_value(v) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "unary `-` requires a number, got \{value_kind_name(v)}",
+            span~,
+          )
+      }
+    Not =>
+      match v {
+        Bool(b) => Bool(!b)
+        _ =>
+          bottom_err(
+            if is_concrete_value(v) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "unary `!` requires a bool, got \{value_kind_name(v)}",
+            span~,
+          )
+      }
+    Match =>
+      match v {
+        String(pat) =>
+          match RegexConstraints::from_match(pat) {
+            Ok(rc) => StringKind(StringBounds::any(), rc)
+            Err(msg) => bottom_err(RegexConflict, msg, span~)
+          }
+        _ =>
+          bottom_err(
+            if is_concrete_value(v) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "regex constraint `=~` requires a string pattern, got \{value_kind_name(v)}",
+            span~,
+          )
+      }
+    NotMatch =>
+      match v {
+        String(pat) =>
+          match RegexConstraints::from_not_match(pat) {
+            Ok(rc) => StringKind(StringBounds::any(), rc)
+            Err(msg) => bottom_err(RegexConflict, msg, span~)
+          }
+        _ =>
+          bottom_err(
+            if is_concrete_value(v) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "regex constraint `!~` requires a string pattern, got \{value_kind_name(v)}",
+            span~,
+          )
+      }
+    Lt | Le | Gt | Ge | Neq => {
+      let bop = unary_bound_op(op).unwrap()
+      match v {
+        Int(n) =>
+          match NumBounds::from_bound(bop, NumValue::int(n)) {
+            Ok(nb) => NumKind(nb)
+            Err(msg) => bottom_err(BoundsConflict, msg, span~)
+          }
+        Float(d) =>
+          match NumValue::float(d) {
+            Err(msg) => bottom_err(InvalidOp, msg, span~)
+            Ok(nv) =>
+              match NumBounds::from_bound(bop, nv) {
+                Ok(nb) => NumKind(nb)
+                Err(msg) => bottom_err(BoundsConflict, msg, span~)
+              }
+          }
+        String(s) =>
+          StringKind(
+            StringBounds::from_bound(bop, s),
+            RegexConstraints::empty(),
+          )
+        Bytes(bs) => BytesKind(BytesBounds::from_bound(bop, bs))
+        _ =>
+          bottom_err(
+            if is_concrete_value(v) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "unary bound operator not supported for \{value_kind_name(v)}",
+            span~,
+          )
+      }
+    }
+    Default => v
+  }
+}
+
+///|
+fn collect_or_branches(
+  expr : @syntax.Expr,
+  out : Array[(Bool, @syntax.Expr)],
+  budget : EvalBudget,
+) -> Result[Unit, Value] {
+  let stack : Array[@syntax.Expr] = [expr]
+  while !stack.is_empty() {
+    match budget.consume_step() {
+      Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let mut cur = stack.pop().unwrap()
+    while cur is Paren(inner, _) {
+      match budget.consume_step() {
+        Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+        Ok(_) => ()
+      }
+      cur = inner
+    }
+    match cur {
+      Binary(Or, left, right, _) => {
+        stack.push(right)
+        stack.push(left)
+      }
+      Unary(Default, inner, _) => {
+        out.push((true, inner))
+        match budget.check_branches(out.length()) {
+          Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+      }
+      _ => {
+        out.push((false, cur))
+        match budget.check_branches(out.length()) {
+          Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+fn Evaluator::eval_disjunction_expr(
+  self : Evaluator,
+  scope : Scope,
+  left : @syntax.Expr,
+  right : @syntax.Expr,
+) -> Value {
+  let branches : Array[(Bool, @syntax.Expr)] = []
+  match collect_or_branches(left, branches, self.budget) {
+    Err(v) => return v
+    Ok(_) => ()
+  }
+  match collect_or_branches(right, branches, self.budget) {
+    Err(v) => return v
+    Ok(_) => ()
+  }
+  let items : Array[Disjunct] = []
+  for pair in branches {
+    let (is_default, br_expr) = pair
+    let v = self.eval_expr_in_scope(scope, br_expr)
+    match v {
+      Bottom(errs) if has_resource_limit_error(errs) => return Bottom(errs)
+      _ => ()
+    }
+    items.push({ value: v, is_default, })
+  }
+  make_disjunction(items, self.budget)
+}
+
+///|
+fn Evaluator::eval_values_equal(
+  self : Evaluator,
+  a : Value,
+  b : Value,
+  span : @syntax.Span,
+) -> Result[Bool, Value] {
+  match self.budget.enter_depth() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message(), span~))
+    Ok(_) => ()
+  }
+  let res : Result[Bool, Value] = match (a, b) {
+    (Bottom(ea), Bottom(eb)) => Err(Bottom(merge_errors(ea, eb)))
+    (Bottom(e), _) | (_, Bottom(e)) => Err(Bottom(e))
+    (Null, Null) => Ok(true)
+    (Bool(x), Bool(y)) => Ok(x == y)
+    (Int(x), Int(y)) => Ok(x == y)
+    (Float(x), Float(y)) => Ok(x == y)
+    (Int(x), Float(y)) => Ok(compare_num(Int(x), Float(y)) == 0)
+    (Float(x), Int(y)) => Ok(compare_num(Float(x), Int(y)) == 0)
+    (String(x), String(y)) => Ok(x == y)
+    (Bytes(x), Bytes(y)) => Ok(x == y)
+    (List(la), List(lb)) =>
+      if la.tail is Some(_) || lb.tail is Some(_) {
+        Err(
+          bottom_err(
+            Incomplete,
+            "cannot compare open lists for equality",
+            span~,
+          ),
+        )
+      } else if la.elems.length() != lb.elems.length() {
+        Ok(false)
+      } else {
+        let mut eq = true
+        for i in 0..<la.elems.length() {
+          let ea = resolve_default(la.elems[i], self.budget)
+          let eb = resolve_default(lb.elems[i], self.budget)
+          match self.eval_values_equal(ea, eb, span) {
+            Err(err_val) => {
+              self.budget.leave_depth()
+              return Err(err_val)
+            }
+            Ok(false) => {
+              eq = false
+              break
+            }
+            Ok(true) => ()
+          }
+        }
+        Ok(eq)
+      }
+    (Struct(sa), Struct(sb)) => {
+      let fa : Array[StructField] = []
+      for f in sa.fields {
+        if f.kind == Regular && f.constraint != Optional {
+          fa.push(f)
+        }
+      }
+      let fb : Array[StructField] = []
+      for f in sb.fields {
+        if f.kind == Regular && f.constraint != Optional {
+          fb.push(f)
+        }
+      }
+      if fa.length() != fb.length() {
+        Ok(false)
+      } else {
+        let mut eq = true
+        for i in 0..<fa.length() {
+          if fa[i].name != fb[i].name {
+            eq = false
+            break
+          }
+          let va = resolve_default(fa[i].value, self.budget)
+          let vb = resolve_default(fb[i].value, self.budget)
+          match self.eval_values_equal(va, vb, span) {
+            Err(err_val) => {
+              self.budget.leave_depth()
+              return Err(err_val)
+            }
+            Ok(false) => {
+              eq = false
+              break
+            }
+            Ok(true) => ()
+          }
+        }
+        Ok(eq)
+      }
+    }
+    (Null, other) | (other, Null) =>
+      if is_concrete_value(other) {
+        Ok(false)
+      } else {
+        Err(
+          bottom_err(
+            Incomplete,
+            "cannot compare non-concrete values for equality",
+            span~,
+          ),
+        )
+      }
+    _ =>
+      if !is_concrete_value(a) || !is_concrete_value(b) {
+        Err(
+          bottom_err(
+            Incomplete,
+            "cannot compare non-concrete values for equality",
+            span~,
+          ),
+        )
+      } else {
+        Err(
+          bottom_err(
+            InvalidOp,
+            "cannot compare \{value_kind_name(a)} and \{value_kind_name(b)} for equality",
+            span~,
+          ),
+        )
+      }
+  }
+  self.budget.leave_depth()
+  res
+}
+
+///|
+fn eval_ordered_compare(
+  a : Value,
+  b : Value,
+  span : @syntax.Span,
+) -> Result[Int, Value] {
+  match (a, b) {
+    (Bottom(ea), Bottom(eb)) => Err(Bottom(merge_errors(ea, eb)))
+    (Bottom(e), _) | (_, Bottom(e)) => Err(Bottom(e))
+    (Int(x), Int(y)) => Ok(compare_num(Int(x), Int(y)))
+    (Float(x), Float(y)) => Ok(compare_num(Float(x), Float(y)))
+    (Int(x), Float(y)) => Ok(compare_num(Int(x), Float(y)))
+    (Float(x), Int(y)) => Ok(compare_num(Float(x), Int(y)))
+    (String(x), String(y)) => Ok(compare_cue_string(x, y))
+    (Bytes(x), Bytes(y)) => Ok(compare_cue_bytes(x, y))
+    _ =>
+      if !is_concrete_value(a) || !is_concrete_value(b) {
+        Err(
+          bottom_err(Incomplete, "comparison requires concrete operands", span~),
+        )
+      } else {
+        Err(
+          bottom_err(
+            InvalidOp,
+            "cannot compare \{value_kind_name(a)} and \{value_kind_name(b)}",
+            span~,
+          ),
+        )
+      }
+  }
+}
+
+///|
+fn Evaluator::repeat_string(
+  self : Evaluator,
+  s : String,
+  n : BigInt,
+  span : @syntax.Span,
+) -> Value {
+  let zero = BigInt::from_int(0)
+  if n < zero {
+    return bottom_err(
+      InvalidOp,
+      "negative string repeat count \{n.to_string()}",
+      span~,
+    )
+  }
+  if n.is_zero() || s.is_empty() {
+    return String("")
+  }
+  let unit_bytes = utf8_byte_len(s)
+  let limit = self.budget.limits().max_output_bytes
+  let max_count = limit / unit_bytes
+  match bigint_to_nonneg_int(n, max_count) {
+    None =>
+      bottom_err(
+        ResourceLimit,
+        LimitError::OutputBytesExceeded(limit + 1, limit).message(),
+        span~,
+      )
+    Some(count) => {
+      match self.budget.check_output_bytes(unit_bytes * count) {
+        Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
+        Ok(_) => ()
+      }
+      let buf = StringBuilder()
+      for _ in 0..<count {
+        buf.write_string(s)
+      }
+      String(buf.to_string())
+    }
+  }
+}
+
+///|
+fn Evaluator::repeat_bytes(
+  self : Evaluator,
+  bs : Bytes,
+  n : BigInt,
+  span : @syntax.Span,
+) -> Value {
+  let zero = BigInt::from_int(0)
+  if n < zero {
+    return bottom_err(
+      InvalidOp,
+      "negative bytes repeat count \{n.to_string()}",
+      span~,
+    )
+  }
+  if n.is_zero() || bs.is_empty() {
+    return Bytes(Bytes::from_array([]))
+  }
+  let unit_bytes = bs.length()
+  let limit = self.budget.limits().max_output_bytes
+  let max_count = limit / unit_bytes
+  match bigint_to_nonneg_int(n, max_count) {
+    None =>
+      bottom_err(
+        ResourceLimit,
+        LimitError::OutputBytesExceeded(limit + 1, limit).message(),
+        span~,
+      )
+    Some(count) => {
+      match self.budget.check_output_bytes(unit_bytes * count) {
+        Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
+        Ok(_) => ()
+      }
+      let out : Array[Byte] = []
+      for _ in 0..<count {
+        for b in bs {
+          out.push(b)
+        }
+      }
+      Bytes(Bytes::from_array(out))
+    }
+  }
+}
+
+///|
+fn Evaluator::repeat_list(
+  self : Evaluator,
+  l : ListValue,
+  n : BigInt,
+  span : @syntax.Span,
+) -> Value {
+  if l.tail is Some(_) {
+    return bottom_err(Incomplete, "cannot repeat open list", span~)
+  }
+  let zero = BigInt::from_int(0)
+  if n < zero {
+    return bottom_err(
+      InvalidOp,
+      "negative list repeat count \{n.to_string()}",
+      span~,
+    )
+  }
+  if n.is_zero() || l.elems.is_empty() {
+    return List({ elems: [], tail: None, })
+  }
+  let unit = l.elems.length()
+  let limit = self.budget.limits().max_output_bytes
+  let max_count = limit / unit
+  match bigint_to_nonneg_int(n, max_count) {
+    None =>
+      bottom_err(
+        ResourceLimit,
+        LimitError::OutputBytesExceeded(limit + 1, limit).message(),
+        span~,
+      )
+    Some(count) => {
+      let out : Array[Value] = []
+      for _ in 0..<count {
+        for elem in l.elems {
+          out.push(elem)
+        }
+      }
+      List({ elems: out, tail: None, })
+    }
+  }
+}
+
+///|
+fn Evaluator::eval_binary(
+  self : Evaluator,
+  scope : Scope,
+  op : @syntax.BinaryOp,
+  left_expr : @syntax.Expr,
+  right_expr : @syntax.Expr,
+  span : @syntax.Span,
+) -> Value {
+  match op {
+    Or => return self.eval_disjunction_expr(scope, left_expr, right_expr)
+    And => {
+      let l = self.eval_expr_in_scope(scope, left_expr)
+      match l {
+        Bottom(errs) if has_resource_limit_error(errs) => return Bottom(errs)
+        _ => ()
+      }
+      let r = self.eval_expr_in_scope(scope, right_expr)
+      return self.unify_with_deferred(l, r)
+    }
+    Lor => {
+      let l = resolve_default(
+        self.eval_expr_in_scope(scope, left_expr),
+        self.budget,
+      )
+      match l {
+        Bottom(e) => return Bottom(e)
+        Bool(true) => return Bool(true)
+        Bool(false) => {
+          let r = resolve_default(
+            self.eval_expr_in_scope(scope, right_expr),
+            self.budget,
+          )
+          return match r {
+            Bottom(e) => Bottom(e)
+            Bool(b) => Bool(b)
+            _ =>
+              bottom_err(
+                if is_concrete_value(r) {
+                  InvalidOp
+                } else {
+                  Incomplete
+                },
+                "`||` requires bool operands, got \{value_kind_name(r)}",
+                span~,
+              )
+          }
+        }
+        _ =>
+          return bottom_err(
+            if is_concrete_value(l) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "`||` requires bool operands, got \{value_kind_name(l)}",
+            span~,
+          )
+      }
+    }
+    Land => {
+      let l = resolve_default(
+        self.eval_expr_in_scope(scope, left_expr),
+        self.budget,
+      )
+      match l {
+        Bottom(e) => return Bottom(e)
+        Bool(false) => return Bool(false)
+        Bool(true) => {
+          let r = resolve_default(
+            self.eval_expr_in_scope(scope, right_expr),
+            self.budget,
+          )
+          return match r {
+            Bottom(e) => Bottom(e)
+            Bool(b) => Bool(b)
+            _ =>
+              bottom_err(
+                if is_concrete_value(r) {
+                  InvalidOp
+                } else {
+                  Incomplete
+                },
+                "`&&` requires bool operands, got \{value_kind_name(r)}",
+                span~,
+              )
+          }
+        }
+        _ =>
+          return bottom_err(
+            if is_concrete_value(l) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "`&&` requires bool operands, got \{value_kind_name(l)}",
+            span~,
+          )
+      }
+    }
+    _ => ()
+  }
+  let lhs = resolve_default(
+    self.eval_expr_in_scope(scope, left_expr),
+    self.budget,
+  )
+  match lhs {
+    Bottom(errs) if has_resource_limit_error(errs) => return Bottom(errs)
+    _ => ()
+  }
+  let rhs = resolve_default(
+    self.eval_expr_in_scope(scope, right_expr),
+    self.budget,
+  )
+  match (lhs, rhs) {
+    (Bottom(ea), Bottom(eb)) => return Bottom(merge_errors(ea, eb))
+    (Bottom(e), _) | (_, Bottom(e)) => return Bottom(e)
+    _ => ()
+  }
+  match op {
+    Eq =>
+      match self.eval_values_equal(lhs, rhs, span) {
+        Ok(b) => Bool(b)
+        Err(v) => v
+      }
+    Neq =>
+      match self.eval_values_equal(lhs, rhs, span) {
+        Ok(b) => Bool(!b)
+        Err(v) => v
+      }
+    Lt | Le | Gt | Ge =>
+      match eval_ordered_compare(lhs, rhs, span) {
+        Err(v) => v
+        Ok(cmp) =>
+          Bool(
+            match op {
+              Lt => cmp < 0
+              Le => cmp <= 0
+              Gt => cmp > 0
+              Ge => cmp >= 0
+              _ => false
+            },
+          )
+      }
+    Match | NotMatch =>
+      match (lhs, rhs) {
+        (String(input), String(pat)) =>
+          match regex_match(pat, input) {
+            Ok(matched) => Bool(if op == Match { matched } else { !matched })
+            Err(msg) => bottom_err(RegexConflict, msg, span~)
+          }
+        _ =>
+          bottom_err(
+            if is_concrete_value(lhs) && is_concrete_value(rhs) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "regex operator requires string operands",
+            span~,
+          )
+      }
+    Add =>
+      match (lhs, rhs) {
+        (Int(a), Int(b)) => {
+          match
+            check_bigint_bits(a.bit_length().to_int64(), self.budget, span) {
+            Err(v) => return v
+            Ok(_) => ()
+          }
+          match
+            check_bigint_bits(b.bit_length().to_int64(), self.budget, span) {
+            Err(v) => return v
+            Ok(_) => ()
+          }
+          let res = a + b
+          match
+            check_bigint_bits(res.bit_length().to_int64(), self.budget, span) {
+            Err(v) => return v
+            Ok(_) => Int(res)
+          }
+        }
+        (Float(a), Float(b)) => Value::float(a + b)
+        (Int(a), Float(b)) =>
+          match bigint_to_finite_double(a) {
+            Ok(da) => Value::float(da + b)
+            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          }
+        (Float(a), Int(b)) =>
+          match bigint_to_finite_double(b) {
+            Ok(db) => Value::float(a + db)
+            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          }
+        (String(a), String(b)) => {
+          match
+            self.budget.check_output_bytes(utf8_byte_len(a) + utf8_byte_len(b)) {
+            Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
+            Ok(_) => ()
+          }
+          String(a + b)
+        }
+        (Bytes(a), Bytes(b)) => {
+          match self.budget.check_output_bytes(a.length() + b.length()) {
+            Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
+            Ok(_) => ()
+          }
+          let out : Array[Byte] = []
+          for byte in a {
+            out.push(byte)
+          }
+          for byte in b {
+            out.push(byte)
+          }
+          Bytes(Bytes::from_array(out))
+        }
+        (List(la), List(lb)) =>
+          if la.tail is Some(_) || lb.tail is Some(_) {
+            bottom_err(Incomplete, "cannot concatenate open lists", span~)
+          } else {
+            match
+              self.budget.check_output_bytes(
+                la.elems.length() + lb.elems.length(),
+              ) {
+              Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
+              Ok(_) => ()
+            }
+            let out : Array[Value] = []
+            for elem in la.elems {
+              out.push(elem)
+            }
+            for elem in lb.elems {
+              out.push(elem)
+            }
+            List({ elems: out, tail: None, })
+          }
+        _ =>
+          bottom_err(
+            if is_concrete_value(lhs) && is_concrete_value(rhs) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "cannot apply `+` to \{value_kind_name(lhs)} and \{value_kind_name(rhs)}",
+            span~,
+          )
+      }
+    Sub =>
+      match (lhs, rhs) {
+        (Int(a), Int(b)) => {
+          match
+            check_bigint_bits(a.bit_length().to_int64(), self.budget, span) {
+            Err(v) => return v
+            Ok(_) => ()
+          }
+          match
+            check_bigint_bits(b.bit_length().to_int64(), self.budget, span) {
+            Err(v) => return v
+            Ok(_) => ()
+          }
+          let res = a - b
+          match
+            check_bigint_bits(res.bit_length().to_int64(), self.budget, span) {
+            Err(v) => return v
+            Ok(_) => Int(res)
+          }
+        }
+        (Float(a), Float(b)) => Value::float(a - b)
+        (Int(a), Float(b)) =>
+          match bigint_to_finite_double(a) {
+            Ok(da) => Value::float(da - b)
+            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          }
+        (Float(a), Int(b)) =>
+          match bigint_to_finite_double(b) {
+            Ok(db) => Value::float(a - db)
+            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          }
+        _ =>
+          bottom_err(
+            if is_concrete_value(lhs) && is_concrete_value(rhs) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "cannot apply `-` to \{value_kind_name(lhs)} and \{value_kind_name(rhs)}",
+            span~,
+          )
+      }
+    Mul =>
+      match (lhs, rhs) {
+        (Int(a), Int(b)) =>
+          if a.is_zero() || b.is_zero() {
+            Int(BigInt::from_int(0))
+          } else {
+            let one = BigInt::from_int(1)
+            let neg_one = BigInt::from_int(-1)
+            if a == one || a == neg_one || b == one || b == neg_one {
+              let res = a * b
+              match
+                check_bigint_bits(
+                  res.bit_length().to_int64(),
+                  self.budget,
+                  span,
+                ) {
+                Err(v) => return v
+                Ok(_) => Int(res)
+              }
+            } else {
+              let ab = a.bit_length().to_int64()
+              let bb = b.bit_length().to_int64()
+              let max_bits = self.budget.limits().max_output_bytes.to_int64() *
+                8L
+              match check_bigint_bits(ab, self.budget, span) {
+                Err(v) => return v
+                Ok(_) => ()
+              }
+              match check_bigint_bits(bb, self.budget, span) {
+                Err(v) => return v
+                Ok(_) => ()
+              }
+              if ab + bb > max_bits + 1L {
+                match check_bigint_bits(ab + bb - 1L, self.budget, span) {
+                  Err(v) => return v
+                  Ok(_) => ()
+                }
+              }
+              let res = a * b
+              match
+                check_bigint_bits(
+                  res.bit_length().to_int64(),
+                  self.budget,
+                  span,
+                ) {
+                Err(v) => return v
+                Ok(_) => Int(res)
+              }
+            }
+          }
+        (Float(a), Float(b)) => Value::float(a * b)
+        (Int(a), Float(b)) =>
+          match bigint_to_finite_double(a) {
+            Ok(da) => Value::float(da * b)
+            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          }
+        (Float(a), Int(b)) =>
+          match bigint_to_finite_double(b) {
+            Ok(db) => Value::float(a * db)
+            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          }
+        (String(s), Int(n)) | (Int(n), String(s)) =>
+          self.repeat_string(s, n, span)
+        (Bytes(bs), Int(n)) | (Int(n), Bytes(bs)) =>
+          self.repeat_bytes(bs, n, span)
+        (List(l), Int(n)) | (Int(n), List(l)) => self.repeat_list(l, n, span)
+        _ =>
+          bottom_err(
+            if is_concrete_value(lhs) && is_concrete_value(rhs) {
+              InvalidOp
+            } else {
+              Incomplete
+            },
+            "cannot apply `*` to \{value_kind_name(lhs)} and \{value_kind_name(rhs)}",
+            span~,
+          )
+      }
+    QuoSlash => {
+      let da_res : Result[Double, Value] = match lhs {
+        Float(d) => Ok(d)
+        Int(n) =>
+          match bigint_to_finite_double(n) {
+            Ok(d) => Ok(d)
+            Err(msg) => Err(bottom_err(InvalidOp, msg, span~))
+          }
+        _ =>
+          Err(
+            bottom_err(
+              if is_concrete_value(lhs) {
+                InvalidOp
+              } else {
+                Incomplete
+              },
+              "operator `/` requires numeric operands",
+              span~,
+            ),
+          )
+      }
+      let db_res : Result[Double, Value] = match rhs {
+        Float(d) => Ok(d)
+        Int(n) =>
+          match bigint_to_finite_double(n) {
+            Ok(d) => Ok(d)
+            Err(msg) => Err(bottom_err(InvalidOp, msg, span~))
+          }
+        _ =>
+          Err(
+            bottom_err(
+              if is_concrete_value(rhs) {
+                InvalidOp
+              } else {
+                Incomplete
+              },
+              "operator `/` requires numeric operands",
+              span~,
+            ),
+          )
+      }
+      match (da_res, db_res) {
+        (Err(v), _) | (_, Err(v)) => v
+        (Ok(da), Ok(db)) =>
+          if db == 0.0 {
+            bottom_err(InvalidOp, "division by zero", span~)
+          } else {
+            Value::float(da / db)
+          }
+      }
+    }
+    Div => eval_int_div_op("div", lhs, rhs, span)
+    Mod => eval_int_div_op("mod", lhs, rhs, span)
+    Quo => eval_int_div_op("quo", lhs, rhs, span)
+    Rem => eval_int_div_op("rem", lhs, rhs, span)
+    Or | And | Lor | Land =>
+      bottom_err(InvalidOp, "unreachable binary op", span~)
+  }
+}
+
+///|
+fn Evaluator::eval_expr_in_scope(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+) -> Value {
+  match self.budget.consume_step() {
+    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  let res = match expr {
+    Null(_) => Null
+    Bool(b, _) => Bool(b)
+    Int(raw, span) =>
+      match parse_int_literal(raw) {
+        Ok(n) => Int(n)
+        Err(msg) => bottom_err(SyntaxError, msg, span~)
+      }
+    Float(raw, span) =>
+      match parse_float_literal(raw) {
+        Ok(d) => Value::float(d)
+        Err(msg) => bottom_err(SyntaxError, msg, span~)
+      }
+    String(s, _) => String(s)
+    Bytes(bs, _) => Bytes(bs)
+    Bottom(span) => bottom_err(ValueConflict, "explicit bottom `_|_`", span~)
+    StringInterp(parts, span) => self.eval_string_interp(scope, parts, span)
+    BytesInterp(parts, span) => self.eval_bytes_interp(scope, parts, span)
+    Ident(name, kind, span) => self.lookup_ident(scope, name, kind, span)
+    Unary(op, inner, span) => self.eval_unary(scope, op, inner, span)
+    Binary(op, left, right, span) =>
+      self.eval_binary(scope, op, left, right, span)
+    Struct(decls, _) => {
+      let struct_scope = self.new_scope(Some(scope))
+      self.eval_struct_decls_in_scope(struct_scope, decls, None)
+    }
+    List(elems, ellipsis_type, has_ellipsis, _) =>
+      self.eval_list_expr(scope, elems, ellipsis_type, has_ellipsis)
+    Selector(target, label, span) =>
+      self.eval_selector(scope, target, label, span)
+    Index(target, index, span) => self.eval_index(scope, target, index, span)
+    Slice(target, low, high, span) =>
+      self.eval_slice(scope, target, low, high, span)
+    Call(callee, args, span) => self.eval_call(scope, callee, args, span)
+    Paren(inner, _) => self.eval_expr_in_scope(scope, inner)
+    Alias(name, inner, _) =>
+      match inner {
+        Struct(decls, _) => {
+          let struct_scope = self.new_scope(Some(scope))
+          struct_scope.aliases.push({
+            name,
+            target: SelfStructAlias(struct_scope),
+            state: Unstarted,
+          })
+          self.eval_struct_decls_in_scope(struct_scope, decls, None)
+        }
+        _ => {
+          let child = self.new_scope(Some(scope))
+          child.aliases.push({
+            name,
+            target: ExprAlias(scope, inner),
+            state: Unstarted,
+          })
+          self.eval_expr_in_scope(child, inner)
+        }
+      }
+  }
+  self.budget.leave_depth()
+  res
+}
