@@ -4,17 +4,17 @@ Pure MoonBit implementation of **CUE (Configure, Unify, Execute)**, a configurat
 
 See [`PLAN.md`](./PLAN.md) for the full project architecture and four-week roadmap.
 
-## Current Scope (Phase 3 — Core Lattice, Standard Library & JSON/YAML Codecs)
+## Current Scope (Phase 4 — Core Lattice, Stdlib, Codecs, Native CLI & Differential Oracle)
 
 MoonCUE implements a pure-MoonBit CUE engine with zero external dependencies beyond `moonbitlang/core`:
 
 - **Frontend (`syntax`)**:
-  - Full CUE lexer (`syntax/token.mbt`, `syntax/lexer.mbt`) with UTF-8 byte-offset spans, numeric bases & SI/IEC multipliers, normal/multiline/raw strings & bytes, nested interpolation `\(...)`, and structured `LexError` diagnostics.
+  - Full CUE lexer (`syntax/token.mbt`, `syntax/lexer.mbt`) with UTF-8 byte-offset spans, CRLF-safe comment collection (`tokenize_with_comments`), numeric bases & SI/IEC multipliers, normal/multiline/raw strings & bytes, nested interpolation `\(...)`, and structured `LexError` diagnostics.
   - Complete recursive-descent CUE AST & parser (`syntax/ast.mbt`, `syntax/parser.mbt`) with JSON superset support, automatic comma insertion, definitions, hidden/optional/required/pattern/aliased fields, `let` bindings, embeddings, ellipsis, comprehensions, open lists, all 7 binary precedence levels, and bounded recursion depth.
-  - Canonical `cue fmt`-style formatter (`syntax/format.mbt`) with idempotent output.
+  - Comment-preserving canonical `cue fmt`-style formatter (`syntax/format.mbt`: `format`, `format_file_with_comments`) preserving leading, inline, between-declaration, and EOF comments with strict idempotence.
 - **Core Lattice Evaluator (`eval`)**:
   - Full CUE value lattice (`eval/value.mbt`): `Top` (`_`), `Bottom` (`_|_`) with structured multi-error `CueError` diagnostics and exact field dot-paths, `null`, `bool`, `int`/`float`/`number` (`BigInt` + finite `Double`), `string`, `bytes`, open/closed structs, open/closed lists, disjunctions (`|`) with defaults (`*`), and deferred validator constraints (`Constrained` / `matchN` / `ValidatorConstraint::Builtin`).
-  - Exact numeric, string, and bytes bounds simplification & contradiction detection (`eval/bounds.mbt`), plus a pure-MoonBit NFA regex engine (`eval/regex.mbt`) for `=~` and `!~` constraints.
+  - Exact numeric, string, and bytes bounds simplification & contradiction detection (`eval/bounds.mbt`), plus a pure-MoonBit RE2-compatible NFA regex engine (`eval/regex.mbt`, `eval/regex_unicode.mbt`, generated reproducibly from UCD 16.0.0 via `scripts/gen_regex_unicode.py`) supporting full Simple Case Folding (`C+S`), all 39 Unicode General Category tables, all 170 Unicode Scripts, and `\p{^...}` / `\P{^...}` negation for `=~` and `!~` constraints.
   - Commutative, associative, idempotent unification (`&`) and AND-of-ORs struct closedness propagation (`eval/unify.mbt`), disjunction distribution & default resolution (`eval/disjunction.mbt`), struct & list comprehensions with chained `for`/`if`/`let` clauses and two-phase field discovery (`eval/comprehension.mbt`), cycle detection, core builtins (`len`, `close`, `and`, `or`, `div`, `mod`, `quo`, `rem`, `matchN`), `EvalConfig` stdlib package resolver & validator hooks, and bounded `EvalLimits` resource guardrails (`eval/limits.mbt`).
 - **Standard Library (`builtins`)**:
   - Unified registry (`builtins/registry.mbt`: `resolve_call`, `resolve_value`, `validate_builtin`, `default_eval_config`) wired automatically into the root facade across all supported CUE standard library packages:
@@ -31,6 +31,9 @@ MoonCUE implements a pure-MoonBit CUE engine with zero external dependencies bey
     - `time`: `Time`, `Duration`, `Format`, plus standard Go/CUE layout constants (`RFC3339`, `RFC3339Nano`, `DateOnly`, `TimeOnly`, `DateTime`, `RFC822`, `RFC822Z`, `RFC850`, `RFC1123`, `RFC1123Z`, `ANSIC`, `UnixDate`, `RubyDate`, `Kitchen`, `Stamp`, `StampMilli`, `StampMicro`, `StampNano`)
 - **Validation & Codecs (`codec`)**:
   - Concreteness checking (`check_concrete`), deterministic RFC 8259 JSON export (`export_json_value`, `export_json`) with compact or indented output and base64-encoded `bytes`, strict RFC 8259 JSON input validation (`validate_strict_json`), YAML 1.2 Core Schema parser & deterministic emitter (`vet_yaml`, `export_yaml`), `vet` / `vet_json` / `vet_yaml` (including `-d` definition targeting via `def_name`), and canonical evaluated-value formatting (`format_value`).
+- **CLI & Differential Oracle (`cli`, `cmd/mooncue`, `testdata/oracle`)**:
+  - Pure 3-target CLI dispatcher (`cli/cli.mbt`) + standalone native binary (`cmd/mooncue/main.mbt`, portable C11 OS I/O shim `cmd/mooncue/io_native.c`, cross-platform builder `scripts/build_cli.py`, real-subprocess E2E suite `scripts/test_cli_native.py`) providing `eval`, `vet` (with `-d`, multi-data isolation, and `--json`), `export`, `def`, comment-preserving atomic `fmt`, `version`, and `help` — see [`docs/cli.md`](./docs/cli.md).
+  - 200+ vector differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/`) validating MoonCUE against pinned official `cue v0.12.1`, backed by a 3-platform GitHub Actions CI matrix (`ubuntu-latest`, `windows-latest`, `macos-latest`).
 - **Root Facade API (`mooncue.mbt`)**:
   - `@mooncue.tokenize(source)` — tokenize CUE source into `Array[@syntax.Token]`
   - `@mooncue.parse(source)` — parse a CUE file into `@syntax.File`
@@ -125,11 +128,11 @@ match @mooncue.export_yaml([base_cue, prod_overlay_cue]) {
 
 ## Not Yet Implemented
 
-The following roadmap items are planned for upcoming milestones and are **not** yet implemented:
+The following roadmap items are planned for the final milestone (Commit 7) and are **not** yet implemented:
 
-- Bidirectional `JSON Schema` import/export codec
-- Official `cue` CLI differential oracle suite
-- Native CLI (`cmd/mooncue`) and zero-backend browser Lattice Playground (`cmd/playground`, `examples/web-playground`)
+- Bidirectional `JSON Schema` import/export codec and `import-schema` CLI subcommand
+- Zero-backend browser Lattice Playground (`cmd/playground`, `examples/web-playground`)
+- Bilingual documentation, end-to-end examples, and final release audit
 
 ## Development Commands
 
@@ -151,6 +154,14 @@ moon test --target js
 
 moon check --deny-warn --target native
 moon test --target native
+```
+
+Build the native CLI, run real-subprocess E2E tests, and run the differential oracle (see [`docs/cli.md`](./docs/cli.md)):
+
+```sh
+python3 scripts/build_cli.py
+python3 scripts/test_cli_native.py
+python3 scripts/differential_oracle.py --mode self
 ```
 
 ## Toolchain

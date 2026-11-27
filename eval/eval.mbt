@@ -116,6 +116,7 @@ priv struct Scope {
   aliases : Array[AliasBinding]
   embeds : Array[EmbedEntry]
   imports : Array[(String, String)]
+  skip_optional_local : Bool
 }
 
 ///|
@@ -156,10 +157,23 @@ fn Evaluator::new_with_config(config : EvalConfig) -> Evaluator {
 }
 
 ///|
-fn Evaluator::new_scope(self : Evaluator, parent : Scope?) -> Scope {
+fn Evaluator::new_scope(
+  self : Evaluator,
+  parent : Scope?,
+  skip_optional_local? : Bool = false,
+) -> Scope {
   let id = self.next_scope_id
   self.next_scope_id += 1
-  { id, parent, fields: [], lets: [], aliases: [], embeds: [], imports: [], }
+  {
+    id,
+    parent,
+    fields: [],
+    lets: [],
+    aliases: [],
+    embeds: [],
+    imports: [],
+    skip_optional_local,
+  }
 }
 
 ///|
@@ -951,21 +965,68 @@ fn Evaluator::unify_with_deferred(
 }
 
 ///|
-fn utf8_byte_len(s : String) -> Int {
-  let mut total = 0
+fn utf8_byte_len(s : String) -> Int64 {
+  let mut total : Int64 = 0L
   for ch in s {
     let code = ch.to_int()
     if code <= 0x7F {
-      total += 1
+      total += 1L
     } else if code <= 0x7FF {
-      total += 2
+      total += 2L
     } else if code <= 0xFFFF {
-      total += 3
+      total += 3L
     } else {
-      total += 4
+      total += 4L
     }
   }
   total
+}
+
+///|
+fn add_utf8_bytes_bounded(
+  running_total : Int64,
+  s : String,
+  limit : Int64,
+) -> Int64 {
+  let mut total = running_total
+  if limit < 0L || total > limit {
+    return total
+  }
+  for ch in s {
+    let code = ch.to_int()
+    if code <= 0x7F {
+      total += 1L
+    } else if code <= 0x7FF {
+      total += 2L
+    } else if code <= 0xFFFF {
+      total += 3L
+    } else {
+      total += 4L
+    }
+    if total > limit {
+      return total
+    }
+  }
+  total
+}
+
+///|
+fn check_output_bytes_i64(
+  total_bytes : Int64,
+  max_bytes : Int,
+  span : @syntax.Span,
+) -> Value? {
+  let max_i64 = max_bytes.to_int64()
+  if max_i64 < 0L || total_bytes > max_i64 {
+    let msg = if total_bytes <= 2147483647L {
+      LimitError::OutputBytesExceeded(total_bytes.to_int(), max_bytes).message()
+    } else {
+      "output size (>2147483647 bytes) exceeds limit (\{max_bytes} bytes)"
+    }
+    Some(bottom_err(ResourceLimit, msg, span~))
+  } else {
+    None
+  }
 }
 
 ///|
@@ -1247,6 +1308,109 @@ pub fn eval_files(files : Array[@syntax.File], limits? : EvalLimits) -> Value {
 }
 
 ///|
+/// Evaluates `expr` inside the shared package scope of `files` using `config`.
+///
+/// Counts AST nodes cumulatively across all `files` and `expr` against
+/// `config.limits.max_ast_nodes`. Package-level fields, definitions, expanded
+/// comprehensions, and root embeddings are visible to `expr`, while each file's
+/// `let` bindings and `import` aliases remain isolated to that file.
+pub fn eval_files_expr_with_config(
+  files : Array[@syntax.File],
+  expr : @syntax.Expr,
+  config : EvalConfig,
+) -> Value {
+  let eff_limits = config.limits
+  let mut total_nodes = 0
+  for file in files {
+    let remaining = eff_limits.max_ast_nodes - total_nodes
+    match count_file_ast_nodes(file, remaining) {
+      Err(_) =>
+        return bottom_err(
+          ResourceLimit,
+          LimitError::AstNodesExceeded(
+            eff_limits.max_ast_nodes + 1,
+            eff_limits.max_ast_nodes,
+          ).message(),
+        )
+      Ok(n) => total_nodes += n
+    }
+  }
+  let remaining = eff_limits.max_ast_nodes - total_nodes
+  match count_expr_ast_nodes(expr, remaining) {
+    Err(_) =>
+      return bottom_err(
+        ResourceLimit,
+        LimitError::AstNodesExceeded(
+          eff_limits.max_ast_nodes + 1,
+          eff_limits.max_ast_nodes,
+        ).message(),
+      )
+    Ok(_) => ()
+  }
+  let ev = Evaluator::new_with_config(config)
+  ev.eval_files_expr_impl(files, expr)
+}
+
+///|
+fn check_cumulative_source_bytes(
+  total_bytes : Int64,
+  max_bytes : Int,
+) -> Value? {
+  let max_i64 = max_bytes.to_int64()
+  if max_i64 < 0L || total_bytes > max_i64 {
+    let msg = if total_bytes <= 2147483647L {
+      LimitError::SourceBytesExceeded(total_bytes.to_int(), max_bytes).message()
+    } else {
+      "source size (>2147483647 bytes) exceeds limit (\{max_bytes} bytes)"
+    }
+    Some(bottom_err(ResourceLimit, msg))
+  } else {
+    None
+  }
+}
+
+///|
+/// Parses and evaluates `expr_source` inside the shared package scope of
+/// `sources` using `config`.
+///
+/// Enforces `config.limits.max_source_bytes` cumulatively across all `sources`
+/// and `expr_source`, and `config.limits.max_ast_nodes` cumulatively across all
+/// parsed files and the parsed expression.
+pub fn eval_sources_expr_with_config(
+  sources : Array[String],
+  expr_source : String,
+  config : EvalConfig,
+) -> Value {
+  let max_bytes = config.limits.max_source_bytes
+  let max_i64 = max_bytes.to_int64()
+  let mut total_bytes : Int64 = 0L
+  for src in sources {
+    total_bytes = add_utf8_bytes_bounded(total_bytes, src, max_i64)
+    match check_cumulative_source_bytes(total_bytes, max_bytes) {
+      Some(err_v) => return err_v
+      None => ()
+    }
+  }
+  total_bytes = add_utf8_bytes_bounded(total_bytes, expr_source, max_i64)
+  match check_cumulative_source_bytes(total_bytes, max_bytes) {
+    Some(err_v) => return err_v
+    None => ()
+  }
+  let files : Array[@syntax.File] = []
+  for src in sources {
+    match @syntax.parse_file(src) {
+      Err(err) => return syntax_error_to_bottom(err)
+      Ok(file) => files.push(file)
+    }
+  }
+  let expr = match @syntax.parse_expr(expr_source) {
+    Err(err) => return syntax_error_to_bottom(err)
+    Ok(e) => e
+  }
+  eval_files_expr_with_config(files, expr, config)
+}
+
+///|
 /// Evaluates a standalone `@syntax.Expr` AST into a CUE `Value` using `config`.
 pub fn eval_expr_with_config(expr : @syntax.Expr, config : EvalConfig) -> Value {
   match count_expr_ast_nodes(expr, config.limits.max_ast_nodes) {
@@ -1277,10 +1441,11 @@ pub fn eval_expr(expr : @syntax.Expr, limits? : EvalLimits) -> Value {
 ///|
 /// Parses and evaluates a single CUE source string into a CUE `Value` using `config`.
 pub fn eval_source_with_config(source : String, config : EvalConfig) -> Value {
-  let budget = EvalBudget::new(config.limits)
-  match budget.check_source_bytes(utf8_byte_len(source)) {
-    Err(e) => return bottom_err(ResourceLimit, e.message())
-    Ok(_) => ()
+  let max_bytes = config.limits.max_source_bytes
+  let total_bytes = add_utf8_bytes_bounded(0L, source, max_bytes.to_int64())
+  match check_cumulative_source_bytes(total_bytes, max_bytes) {
+    Some(err_v) => return err_v
+    None => ()
   }
   match @syntax.parse_file(source) {
     Err(err) => syntax_error_to_bottom(err)
@@ -1313,13 +1478,14 @@ pub fn eval_sources_with_config(
   sources : Array[String],
   config : EvalConfig,
 ) -> Value {
-  let budget = EvalBudget::new(config.limits)
-  let mut total_bytes = 0
+  let max_bytes = config.limits.max_source_bytes
+  let max_i64 = max_bytes.to_int64()
+  let mut total_bytes : Int64 = 0L
   for src in sources {
-    total_bytes += utf8_byte_len(src)
-    match budget.check_source_bytes(total_bytes) {
-      Err(e) => return bottom_err(ResourceLimit, e.message())
-      Ok(_) => ()
+    total_bytes = add_utf8_bytes_bounded(total_bytes, src, max_i64)
+    match check_cumulative_source_bytes(total_bytes, max_bytes) {
+      Some(err_v) => return err_v
+      None => ()
     }
   }
   let files : Array[@syntax.File] = []
@@ -1717,8 +1883,12 @@ fn is_bound_in_scope(
         }
       }
     }
-    if find_field_group(sc, kind, name) is Some(_) {
-      return true
+    match find_field_group(sc, kind, name) {
+      Some(fg) =>
+        if !(sc.skip_optional_local && fg.constraint == Optional) {
+          return true
+        }
+      None => ()
     }
     cur = sc.parent
   }
@@ -1883,6 +2053,7 @@ fn Evaluator::lookup_ident(
   span : @syntax.Span,
 ) -> Value {
   let mut cur : Scope? = Some(scope)
+  let mut saw_optional_local = false
   while cur is Some(sc) {
     if kind == Regular {
       for ab in sc.aliases {
@@ -1896,10 +2067,18 @@ fn Evaluator::lookup_ident(
         }
       }
     }
-    match self.lookup_field_in_single_scope(sc, kind, name, span, false) {
+    match
+      self.lookup_field_in_single_scope(
+        sc,
+        kind,
+        name,
+        span,
+        sc.skip_optional_local,
+      ) {
       Err(limit_v) => return limit_v
       Ok((true, _, acc)) => return acc
-      Ok((false, _, _)) => ()
+      Ok((false, true, _)) => saw_optional_local = true
+      Ok((false, false, _)) => ()
     }
     if kind == Regular {
       match find_scope_import(sc, name) {
@@ -1920,7 +2099,11 @@ fn Evaluator::lookup_ident(
       None => ()
     }
   }
-  bottom_err(UndefinedRef, "undefined reference `\{name}`", span~)
+  if saw_optional_local {
+    bottom_err(UndefinedRef, "optional field `\{name}` is not present", span~)
+  } else {
+    bottom_err(UndefinedRef, "undefined reference `\{name}`", span~)
+  }
 }
 
 ///|
@@ -3284,6 +3467,16 @@ fn Evaluator::eval_files_raw(
   files : Array[@syntax.File],
   pinned_embeds : Array[EmbedPin],
 ) -> Result[RawDisjunctResult, Value] {
+  self.eval_files_raw_with_expr(files, None, pinned_embeds)
+}
+
+///|
+fn Evaluator::eval_files_raw_with_expr(
+  self : Evaluator,
+  files : Array[@syntax.File],
+  target_expr : @syntax.Expr?,
+  pinned_embeds : Array[EmbedPin],
+) -> Result[RawDisjunctResult, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
@@ -3332,7 +3525,8 @@ fn Evaluator::eval_files_raw(
         }
     }
   }
-  let has_siblings = files_have_siblings(files, pkg_scope)
+  let has_siblings = target_expr is Some(_) ||
+    files_have_siblings(files, pkg_scope)
   if has_siblings && !pkg_scope.embeds.is_empty() {
     let ast_sources = match
       collect_ast_disj_embeds(pkg_scope.embeds, self.budget) {
@@ -3382,7 +3576,8 @@ fn Evaluator::eval_files_raw(
       let branch_results : Array[Disjunct] = []
       for combo in combos {
         let (next_pinned, combo_is_def) = combo
-        let inner = match self.eval_files_raw(files, next_pinned) {
+        let inner = match
+          self.eval_files_raw_with_expr(files, target_expr, next_pinned) {
           Err(limit_v) => {
             self.budget.leave_depth()
             return Err(limit_v)
@@ -3490,7 +3685,8 @@ fn Evaluator::eval_files_raw(
           for item in d.items {
             let next_pinned = pinned_embeds.copy()
             next_pinned.push(PinVal(cur_idx, item.value))
-            let inner = match self.eval_files_raw(files, next_pinned) {
+            let inner = match
+              self.eval_files_raw_with_expr(files, target_expr, next_pinned) {
               Err(limit_v) => {
                 self.budget.leave_depth()
                 return Err(limit_v)
@@ -3549,8 +3745,119 @@ fn Evaluator::eval_files_raw(
       _ => ()
     }
   }
+  match target_expr {
+    None => {
+      self.budget.leave_depth()
+      Ok(raw_single(acc))
+    }
+    Some(expr) => {
+      let res = self.eval_expr_against_root_value(acc, expr)
+      self.budget.leave_depth()
+      res
+    }
+  }
+}
+
+///|
+fn Evaluator::eval_expr_against_root_value(
+  self : Evaluator,
+  root_val : Value,
+  expr : @syntax.Expr,
+) -> Result[RawDisjunctResult, Value] {
+  match self.budget.enter_depth() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let out : Result[RawDisjunctResult, Value] = match root_val {
+    Bottom(errs) =>
+      if has_resource_limit_error(errs) {
+        Err(Bottom(errs))
+      } else {
+        Ok(raw_single(Bottom(errs)))
+      }
+    Constrained(inner, _) => self.eval_expr_against_root_value(inner, expr)
+    Disjunction(d) =>
+      match self.budget.check_branches(d.items.length()) {
+        Err(e) => Err(bottom_err(ResourceLimit, e.message()))
+        Ok(_) => {
+          let outer_has_def = d.default_eliminated || has_any_default(d.items)
+          let mut any_def = outer_has_def
+          let branch_results : Array[Disjunct] = []
+          let mut limit_err : Value? = None
+          for item in d.items {
+            match self.eval_expr_against_root_value(item.value, expr) {
+              Err(limit_v) => {
+                limit_err = Some(limit_v)
+                break
+              }
+              Ok(inner) => {
+                match
+                  self.budget.check_branches(
+                    branch_results.length() + inner.items.length(),
+                  ) {
+                  Err(e) => {
+                    limit_err = Some(bottom_err(ResourceLimit, e.message()))
+                    break
+                  }
+                  Ok(_) => ()
+                }
+                let branch_any_def = outer_has_def || inner.had_default
+                if branch_any_def {
+                  any_def = true
+                }
+                for sub in inner.items {
+                  match sub.value {
+                    Bottom(berrs) if has_resource_limit_error(berrs) => {
+                      limit_err = Some(Bottom(berrs))
+                      break
+                    }
+                    _ => ()
+                  }
+                  let is_def = branch_any_def &&
+                    (!outer_has_def || item.is_default) &&
+                    (!inner.had_default || sub.is_default)
+                  branch_results.push({ value: sub.value, is_default: is_def, })
+                }
+                if limit_err is Some(_) {
+                  break
+                }
+              }
+            }
+          }
+          match limit_err {
+            Some(lv) => Err(lv)
+            None => Ok({ items: branch_results, had_default: any_def, })
+          }
+        }
+      }
+    Struct(root_s) => {
+      let eval_scope = self.new_scope(None, skip_optional_local=true)
+      for f in root_s.fields {
+        eval_scope.fields.push({
+          name: f.name,
+          kind: f.kind,
+          constraint: f.constraint,
+          entries: [],
+          state: Evaluated(f.value),
+        })
+      }
+      let res = self.eval_expr_in_scope(eval_scope, expr)
+      match res {
+        Bottom(errs) if has_resource_limit_error(errs) => Err(Bottom(errs))
+        _ => Ok(raw_single(res))
+      }
+    }
+    _ => {
+      let eval_scope = self.new_scope(None)
+      let res = self.eval_expr_in_scope(eval_scope, expr)
+      match res {
+        Bottom(errs) if has_resource_limit_error(errs) => Err(Bottom(errs))
+        _ => Ok(raw_single(res))
+      }
+    }
+  }
   self.budget.leave_depth()
-  Ok(raw_single(acc))
+  out
 }
 
 ///|
@@ -3559,6 +3866,18 @@ fn Evaluator::eval_files_impl(
   files : Array[@syntax.File],
 ) -> Value {
   match self.eval_files_raw(files, []) {
+    Err(limit_v) => limit_v
+    Ok(raw) => finalize_raw_disjuncts(raw, self.budget)
+  }
+}
+
+///|
+fn Evaluator::eval_files_expr_impl(
+  self : Evaluator,
+  files : Array[@syntax.File],
+  expr : @syntax.Expr,
+) -> Value {
+  match self.eval_files_raw_with_expr(files, Some(expr), []) {
     Err(limit_v) => limit_v
     Ok(raw) => finalize_raw_disjuncts(raw, self.budget)
   }
@@ -3716,14 +4035,16 @@ fn Evaluator::eval_string_interp(
   span : @syntax.Span,
 ) -> Value {
   let buf = StringBuilder()
-  let mut total_bytes = 0
+  let max_out = self.budget.limits().max_output_bytes
+  let max_out_i64 = max_out.to_int64()
+  let mut total_bytes : Int64 = 0L
   for part in parts {
     match part {
       Text(t) => {
-        total_bytes += utf8_byte_len(t)
-        match self.budget.check_output_bytes(total_bytes) {
-          Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
-          Ok(_) => ()
+        total_bytes = add_utf8_bytes_bounded(total_bytes, t, max_out_i64)
+        match check_output_bytes_i64(total_bytes, max_out, span) {
+          Some(err_v) => return err_v
+          None => ()
         }
         buf.write_string(t)
       }
@@ -3733,10 +4054,10 @@ fn Evaluator::eval_string_interp(
         match format_interp_scalar(resolved, expr.span()) {
           Err(err_val) => return err_val
           Ok(text) => {
-            total_bytes += utf8_byte_len(text)
-            match self.budget.check_output_bytes(total_bytes) {
-              Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
-              Ok(_) => ()
+            total_bytes = add_utf8_bytes_bounded(total_bytes, text, max_out_i64)
+            match check_output_bytes_i64(total_bytes, max_out, span) {
+              Some(err_v) => return err_v
+              None => ()
             }
             buf.write_string(text)
           }
@@ -3784,12 +4105,15 @@ fn Evaluator::eval_bytes_interp(
             match format_interp_scalar(resolved, expr.span()) {
               Err(err_val) => return err_val
               Ok(text) => {
-                match
-                  self.budget.check_output_bytes(
-                    out.length() + utf8_byte_len(text),
-                  ) {
-                  Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
-                  Ok(_) => ()
+                let max_out = self.budget.limits().max_output_bytes
+                let total = add_utf8_bytes_bounded(
+                  out.length().to_int64(),
+                  text,
+                  max_out.to_int64(),
+                )
+                match check_output_bytes_i64(total, max_out, span) {
+                  Some(err_v) => return err_v
+                  None => ()
                 }
                 encode_utf8_bytes(text, out)
               }
@@ -4200,7 +4524,7 @@ fn Evaluator::eval_builtin_call(
       let v = self.resolve_for_op(self.eval_expr_in_scope(scope, args[0]))
       match v {
         Bottom(errs) => Bottom(errs)
-        String(s) => Int(BigInt::from_int(utf8_byte_len(s)))
+        String(s) => Int(BigInt::from_int64(utf8_byte_len(s)))
         Bytes(bs) => Int(BigInt::from_int(bs.length()))
         List(l) =>
           match l.tail {
@@ -4407,7 +4731,13 @@ fn Evaluator::resolve_import_for_call(
       }
     }
     match
-      self.lookup_field_in_single_scope(sc, Regular, alias_name, span, false) {
+      self.lookup_field_in_single_scope(
+        sc,
+        Regular,
+        alias_name,
+        span,
+        sc.skip_optional_local,
+      ) {
       Err(limit_v) => return Err(limit_v)
       Ok((true, _, _)) => return Ok(None)
       Ok((false, _, _)) => ()
@@ -4956,9 +5286,14 @@ fn Evaluator::repeat_string(
   if n.is_zero() || s.is_empty() {
     return String("")
   }
-  let unit_bytes = utf8_byte_len(s)
   let limit = self.budget.limits().max_output_bytes
-  let max_count = limit / unit_bytes
+  let limit_i64 = limit.to_int64()
+  let unit_bytes = add_utf8_bytes_bounded(0L, s, limit_i64)
+  match check_output_bytes_i64(unit_bytes, limit, span) {
+    Some(err_v) => return err_v
+    None => ()
+  }
+  let max_count = (limit_i64 / unit_bytes).to_int()
   match bigint_to_nonneg_int(n, max_count) {
     None =>
       bottom_err(
@@ -4967,9 +5302,9 @@ fn Evaluator::repeat_string(
         span~,
       )
     Some(count) => {
-      match self.budget.check_output_bytes(unit_bytes * count) {
-        Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
-        Ok(_) => ()
+      match check_output_bytes_i64(unit_bytes * count.to_int64(), limit, span) {
+        Some(err_v) => return err_v
+        None => ()
       }
       let buf = StringBuilder()
       for _ in 0..<count {
@@ -5247,10 +5582,13 @@ fn Evaluator::eval_binary(
             Err(msg) => bottom_err(InvalidOp, msg, span~)
           }
         (String(a), String(b)) => {
-          match
-            self.budget.check_output_bytes(utf8_byte_len(a) + utf8_byte_len(b)) {
-            Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
-            Ok(_) => ()
+          let max_out = self.budget.limits().max_output_bytes
+          let max_out_i64 = max_out.to_int64()
+          let mut total = add_utf8_bytes_bounded(0L, a, max_out_i64)
+          total = add_utf8_bytes_bounded(total, b, max_out_i64)
+          match check_output_bytes_i64(total, max_out, span) {
+            Some(err_v) => return err_v
+            None => ()
           }
           String(a + b)
         }

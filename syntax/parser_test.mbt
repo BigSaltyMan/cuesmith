@@ -231,7 +231,7 @@ test "parse_file handles empty and comment-only files" {
 
   let f2 = must_parse_file("// header comment\n  // indented\n")
   assert_eq(f2.decls.length(), 0)
-  assert_eq(must_format("// only comment\n"), "")
+  assert_eq(must_format("// only comment\n"), "// only comment\n")
 }
 
 ///|

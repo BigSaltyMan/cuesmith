@@ -99,6 +99,7 @@ priv struct Lexer {
   mut line : Int
   mut column : Int
   interp_stack : Array[InterpFrame]
+  comments : Array[Comment]
 }
 
 ///|
@@ -110,6 +111,7 @@ fn Lexer::new(source : String) -> Lexer {
     line: 1,
     column: 1,
     interp_stack: [],
+    comments: [],
   }
 }
 
@@ -235,16 +237,26 @@ fn Lexer::skip_whitespace_and_comments(self : Lexer) -> Unit {
         let _ = self.advance()
       }
       Some('/') if self.peek_at(1) == Some('/') => {
+        let start = self.position()
+        let buf = StringBuilder()
         let _ = self.advance()
         let _ = self.advance()
+        buf.write_string("//")
         while true {
           match self.peek() {
             Some('\n') | None => break
-            Some(_) => {
+            Some('\r') if self.peek_at(1) == Some('\n') ||
+              self.peek_at(1) == None => break
+            Some(ch) => {
               let _ = self.advance()
+              buf.write_char(ch)
             }
           }
         }
+        self.comments.push({
+          text: buf.to_string(),
+          span: { start, end: self.position(), },
+        })
       }
       _ => break
     }
@@ -2067,8 +2079,11 @@ fn Lexer::next_token(self : Lexer) -> Result[Token, LexError] {
 }
 
 ///|
-/// Tokenizes a CUE source string into a sequence of tokens ending with `Eof`.
-pub fn tokenize(source : String) -> Result[Array[Token], LexError] {
+/// Tokenizes a CUE source string into tokens (ending with `Eof`) and all line
+/// comments in source order.
+pub fn tokenize_with_comments(
+  source : String,
+) -> Result[(Array[Token], Array[Comment]), LexError] {
   let lexer = Lexer::new(source)
   let tokens : Array[Token] = []
   let mut done = false
@@ -2081,5 +2096,14 @@ pub fn tokenize(source : String) -> Result[Array[Token], LexError] {
       Err(err) => return Err(err)
     }
   }
-  Ok(tokens)
+  Ok((tokens, lexer.comments))
+}
+
+///|
+/// Tokenizes a CUE source string into a sequence of tokens ending with `Eof`.
+pub fn tokenize(source : String) -> Result[Array[Token], LexError] {
+  match tokenize_with_comments(source) {
+    Ok((tokens, _)) => Ok(tokens)
+    Err(err) => Err(err)
+  }
 }

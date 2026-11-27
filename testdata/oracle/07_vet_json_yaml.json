@@ -1,0 +1,296 @@
+[
+  {
+    "id": "s07_vet_json_ok",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "ok",
+    "files": {
+      "schema.cue": "host: string\nport: int & >0 & <=65535\n",
+      "data.json": "{\"host\": \"127.0.0.1\", \"port\": 8080}\n"
+    }
+  },
+  {
+    "id": "s07_vet_json_type_err",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "files": {
+      "schema.cue": "host: string\nport: int & >0\n",
+      "data.json": "{\"host\": \"127.0.0.1\", \"port\": \"eighty\"}\n"
+    },
+    "expected_error_paths": ["port"]
+  },
+  {
+    "id": "s07_vet_json_bound_err",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "files": {
+      "schema.cue": "server: {\n\tport: int & >0 & <=65535\n}\n",
+      "data.json": "{\"server\": {\"port\": 70000}}\n"
+    },
+    "expected_error_paths": ["server.port"]
+  },
+  {
+    "id": "s07_vet_yaml_ok",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "ok",
+    "files": {
+      "schema.cue": "service: string\nreplicas: int & >=1\n",
+      "data.yaml": "service: billing\nreplicas: 3\n"
+    }
+  },
+  {
+    "id": "s07_vet_yaml_err",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "files": {
+      "schema.cue": "service: string\nreplicas: int & >=1\n",
+      "data.yaml": "service: billing\nreplicas: 0\n"
+    },
+    "expected_error_paths": ["replicas"]
+  },
+  {
+    "id": "s07_vet_def_flag_json_ok",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "ok",
+    "mooncue_args": ["-d", "#Server"],
+    "files": {
+      "schema.cue": "#Server: {\n\thost: string\n\tport: int & >0\n}\n",
+      "data.json": "{\"host\": \"api.internal\", \"port\": 443}\n"
+    }
+  },
+  {
+    "id": "s07_vet_def_flag_json_extra_err",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "mooncue_args": ["-d", "#Server"],
+    "files": {
+      "schema.cue": "#Server: {\n\thost: string\n\tport: int & >0\n}\n",
+      "data.json": "{\"host\": \"api.internal\", \"port\": 443, \"unexpected\": true}\n"
+    },
+    "expected_error_paths": ["unexpected"]
+  },
+  {
+    "id": "s07_vet_def_flag_yaml_ok",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "ok",
+    "mooncue_args": ["-d", "#Deploy"],
+    "files": {
+      "schema.cue": "#Deploy: {\n\timage: string\n\tenv: \"dev\" | \"prod\"\n}\n",
+      "data.yaml": "image: app:v1\nenv: prod\n"
+    }
+  },
+  {
+    "id": "s07_vet_def_flag_yaml_err",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "mooncue_args": ["-d", "#Deploy"],
+    "files": {
+      "schema.cue": "#Deploy: {\n\timage: string\n\tenv: \"dev\" | \"prod\"\n}\n",
+      "data.yaml": "image: app:v1\nenv: staging\n"
+    },
+    "expected_error_paths": ["env"]
+  },
+  {
+    "id": "s07_vet_multi_data_both_ok",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "ok",
+    "files": {
+      "schema.cue": "host: string\nport: int & >0\n",
+      "d1.json": "{\"host\": \"a.local\", \"port\": 80}\n",
+      "d2.yaml": "host: b.local\nport: 443\n"
+    }
+  },
+  {
+    "id": "s07_vet_multi_data_isolation_err",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "files": {
+      "schema.cue": "host: string\nport: int & >0\n",
+      "d1.json": "{\"host\": \"a.local\", \"port\": 80}\n",
+      "d2.json": "{\"port\": 9090}\n"
+    },
+    "expected_error_paths": ["host"]
+  },
+  {
+    "id": "s07_vet_multi_data_second_bad_val_err",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "files": {
+      "schema.cue": "id: int & >0\n",
+      "d1.json": "{\"id\": 1}\n",
+      "d2.json": "{\"id\": -5}\n"
+    },
+    "expected_error_paths": ["id"]
+  },
+  {
+    "id": "s07_vet_stdlib_validator_json_ok",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "ok",
+    "files": {
+      "schema.cue": "import \"net\"\n\naddr: net.IPv4\n",
+      "data.json": "{\"addr\": \"10.20.30.40\"}\n"
+    }
+  },
+  {
+    "id": "s07_vet_stdlib_validator_json_err",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "files": {
+      "schema.cue": "import \"net\"\n\naddr: net.IPv4\n",
+      "data.json": "{\"addr\": \"not-an-ip\"}\n"
+    },
+    "expected_error_paths": ["addr"]
+  },
+  {
+    "id": "s07_export_cue_plus_json_yaml",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "base.cue": "env: string\nreplicas: *2 | int\nservice: string\n",
+      "part.json": "{\"env\": \"prod\"}\n",
+      "part.yaml": "service: auth\n"
+    },
+    "expected_json": {"env": "prod", "replicas": 2, "service": "auth"}
+  },
+  {
+    "id": "s07_export_out_yaml_simple",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "mooncue_args": ["--out", "yaml"],
+    "files": {
+      "main.cue": "name: \"api\"\nport: 8080\nenabled: true\n"
+    },
+    "expected_substrings": ["name: api", "port: 8080", "enabled: true"],
+    "expected_json": {"name": "api", "port": 8080, "enabled": true}
+  },
+  {
+    "id": "s07_export_out_yaml_nested",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "mooncue_args": ["--out", "yaml"],
+    "files": {
+      "main.cue": "app: {\n\thost: \"localhost\"\n\ttags: [\"v1\", \"stable\"]\n}\n"
+    },
+    "expected_substrings": ["app:", "host: localhost"],
+    "expected_json": {"app": {"host": "localhost", "tags": ["v1", "stable"]}}
+  },
+  {
+    "id": "s07_ext_vet_json_ok",
+    "scope": "mooncue_ext",
+    "kind": "vet",
+    "expect": "ok",
+    "mooncue_args": ["--json"],
+    "files": {
+      "schema.cue": "a: int\n",
+      "data.json": "{\"a\": 42}\n"
+    },
+    "expected_json": {"ok": true, "errors": []}
+  },
+  {
+    "id": "s07_ext_vet_json_dotted_key_raw_path",
+    "scope": "mooncue_ext",
+    "kind": "vet",
+    "expect": "error",
+    "mooncue_args": ["--json"],
+    "files": {
+      "schema.cue": "\"a.b\": int & >0\n",
+      "data.json": "{\"a.b\": \"wrong\"}\n"
+    },
+    "expected_exit_code": 1,
+    "expected_json_paths": [["a.b"]]
+  },
+  {
+    "id": "s07_ext_vet_json_nested_path_segments",
+    "scope": "mooncue_ext",
+    "kind": "vet",
+    "expect": "error",
+    "mooncue_args": ["--json"],
+    "files": {
+      "schema.cue": "a: {b: int & >0}\n",
+      "data.json": "{\"a\": {\"b\": -1}}\n"
+    },
+    "expected_exit_code": 1,
+    "expected_json_paths": [["a", "b"]]
+  },
+  {
+    "id": "s07_ext_fmt_check_clean_ok",
+    "scope": "mooncue_ext",
+    "kind": "fmt",
+    "expect": "ok",
+    "mooncue_args": ["--check"],
+    "files": {
+      "clean.cue": "a: 1\nb: 2\n"
+    }
+  },
+  {
+    "id": "s07_ext_fmt_check_dirty_exit1",
+    "scope": "mooncue_ext",
+    "kind": "fmt",
+    "expect": "error",
+    "mooncue_args": ["--check"],
+    "files": {
+      "dirty.cue": "a:1\nb:   2\n"
+    },
+    "expected_exit_code": 1
+  },
+  {
+    "id": "s07_ext_vet_unknown_flag_exit2",
+    "scope": "mooncue_ext",
+    "kind": "vet",
+    "expect": "error",
+    "mooncue_args": ["--no-such-flag"],
+    "files": {
+      "a.cue": "a: 1\n"
+    },
+    "expected_exit_code": 2,
+    "expected_error_substrings": ["unknown flag"]
+  },
+  {
+    "id": "s07_ext_export_dup_stdin_exit2",
+    "scope": "mooncue_ext",
+    "kind": "export",
+    "expect": "error",
+    "mooncue_args": ["--out", "json"],
+    "files": {},
+    "input_order": ["-", "-"],
+    "stdin": "a: 1\n",
+    "expected_exit_code": 2,
+    "expected_error_substrings": ["stdin"]
+  },
+  {
+    "id": "s07_ext_vet_missing_file_exit2",
+    "scope": "mooncue_ext",
+    "kind": "vet",
+    "expect": "error",
+    "files": {},
+    "input_order": ["does_not_exist.cue"],
+    "expected_exit_code": 2
+  },
+  {
+    "id": "s07_ext_fmt_dup_stdin_exit2",
+    "scope": "mooncue_ext",
+    "kind": "fmt",
+    "expect": "error",
+    "files": {},
+    "input_order": ["-", "-"],
+    "stdin": "a: 1\n",
+    "expected_exit_code": 2,
+    "expected_error_substrings": ["stdin"]
+  }
+]

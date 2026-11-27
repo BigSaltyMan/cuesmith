@@ -89,6 +89,13 @@ pub(all) struct Token {
 } derive(Eq, Debug)
 
 ///|
+/// A lexed line comment (`//...`) without trailing CR/LF and its exact source span.
+pub(all) struct Comment {
+  text : String
+  span : Span
+} derive(Eq, Debug)
+
+///|
 /// Lexical diagnostic categories produced by `tokenize`.
 pub(all) enum LexErrorKind {
   UnexpectedChar(Char)

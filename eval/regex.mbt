@@ -159,171 +159,6 @@ fn is_ascii_punct(ch : Char) -> Bool {
 }
 
 ///|
-/// Unicode Simple Case Folding (status C + S) on scalar codepoints.
-fn unicode_fold_code(code : Int) -> Int {
-  // Fast path: ASCII
-  if code < 0x80 {
-    return if code >= 0x41 && code <= 0x5A { code + 32 } else { code }
-  }
-  // Latin-1 Supplement
-  if code <= 0xFF {
-    if code == 0xB5 {
-      return 0x03BC
-    }
-    if (code >= 0xC0 && code <= 0xD6) || (code >= 0xD8 && code <= 0xDE) {
-      return code + 32
-    }
-    return code
-  }
-  // Latin Extended-A
-  if code <= 0x017F {
-    if code == 0x017F {
-      return 0x73 // 'ſ' -> 's'
-    }
-    if code == 0x0178 {
-      return 0x00FF // 'Ÿ' -> 'ÿ'
-    }
-    if (code >= 0x0100 && code <= 0x012E && (code & 1) == 0) ||
-      (code >= 0x0132 && code <= 0x0136 && (code & 1) == 0) ||
-      (code >= 0x0139 && code <= 0x0147 && (code & 1) == 1) ||
-      (code >= 0x014A && code <= 0x0176 && (code & 1) == 0) ||
-      (code >= 0x0179 && code <= 0x017D && (code & 1) == 1) {
-      return code + 1
-    }
-    return code
-  }
-  // Latin Extended-B
-  if code <= 0x024F {
-    if (code >= 0x01CD && code <= 0x01DB && (code & 1) == 1) ||
-      (code >= 0x01DE && code <= 0x01EE && (code & 1) == 0) ||
-      (code >= 0x01F8 && code <= 0x021E && (code & 1) == 0) ||
-      (code >= 0x0222 && code <= 0x0232 && (code & 1) == 0) ||
-      (code >= 0x0246 && code <= 0x024E && (code & 1) == 0) {
-      return code + 1
-    }
-    return match code {
-      0x0181 => 0x0253
-      0x0182 | 0x0184 | 0x0187 | 0x018B | 0x0191 | 0x0198 => code + 1
-      0x0186 => 0x0254
-      0x0189 => 0x0256
-      0x018A => 0x0257
-      0x018E => 0x01DD
-      0x018F => 0x0259
-      0x0190 => 0x025B
-      0x0193 => 0x0260
-      0x0194 => 0x0263
-      0x0196 => 0x0269
-      0x0197 => 0x0268
-      0x019C => 0x026F
-      0x019D => 0x0272
-      0x019F => 0x0275
-      0x01A0 | 0x01A2 | 0x01A4 | 0x01A7 | 0x01AC | 0x01AF => code + 1
-      0x01A6 => 0x0280
-      0x01A9 => 0x0283
-      0x01AE => 0x0288
-      0x01B1 => 0x028A
-      0x01B2 => 0x028B
-      0x01B3 | 0x01B5 | 0x01B8 | 0x01BC => code + 1
-      0x01B7 => 0x0292
-      0x01C4 | 0x01C5 => 0x01C6
-      0x01C7 | 0x01C8 => 0x01C9
-      0x01CA | 0x01CB => 0x01CC
-      0x01F1 | 0x01F2 => 0x01F3
-      0x01F4 => 0x01F5
-      0x01F6 => 0x0195
-      0x01F7 => 0x01BF
-      0x0220 => 0x019E
-      0x023A => 0x2C65
-      0x023B | 0x0241 => code + 1
-      0x023D => 0x019A
-      0x023E => 0x2C66
-      0x0243 => 0x0180
-      0x0244 => 0x0289
-      0x0245 => 0x028C
-      _ => code
-    }
-  }
-  // Greek and Coptic
-  if code >= 0x0370 && code <= 0x03FF {
-    if code >= 0x0391 && code <= 0x03A1 {
-      return code + 32
-    }
-    if code >= 0x03A3 && code <= 0x03AB {
-      return code + 32
-    }
-    if code >= 0x03D8 && code <= 0x03EE && (code & 1) == 0 {
-      return code + 1
-    }
-    if code >= 0x0388 && code <= 0x038A {
-      return code + 0x25
-    }
-    if code >= 0x038E && code <= 0x038F {
-      return code + 0x3F
-    }
-    if code >= 0x03FD && code <= 0x03FF {
-      return code - 0x82
-    }
-    return match code {
-      0x0370 | 0x0372 | 0x0376 | 0x03F7 | 0x03FA => code + 1
-      0x037F => 0x03F3
-      0x0386 => 0x03AC
-      0x038C => 0x03CC
-      0x03C2 => 0x03C3 // final sigma 'ς' -> 'σ'
-      0x03CF => 0x03D7
-      0x03D0 => 0x03B2
-      0x03D1 | 0x03F4 => 0x03B8
-      0x03D5 => 0x03C6
-      0x03D6 => 0x03C0
-      0x03F0 => 0x03BA
-      0x03F1 => 0x03C1
-      0x03F5 => 0x03B5
-      0x03F9 => 0x03F2
-      _ => code
-    }
-  }
-  // Cyrillic
-  if code >= 0x0400 && code <= 0x052F {
-    if code <= 0x040F {
-      return code + 0x50
-    }
-    if code <= 0x042F {
-      return code + 32
-    }
-    if code == 0x04C0 {
-      return 0x04CF
-    }
-    if (code >= 0x0460 && code <= 0x0480 && (code & 1) == 0) ||
-      (code >= 0x048A && code <= 0x04BE && (code & 1) == 0) ||
-      (code >= 0x04C1 && code <= 0x04CD && (code & 1) == 1) ||
-      (code >= 0x04D0 && code <= 0x052E && (code & 1) == 0) {
-      return code + 1
-    }
-    return code
-  }
-  // Latin Extended Additional
-  if code >= 0x1E00 && code <= 0x1EFF {
-    if code == 0x1E9B {
-      return 0x1E61
-    }
-    if code == 0x1E9E {
-      return 0x00DF
-    }
-    if (code <= 0x1E94 && (code & 1) == 0) ||
-      (code >= 0x1EA0 && code <= 0x1EFE && (code & 1) == 0) {
-      return code + 1
-    }
-    return code
-  }
-  // Letterlike symbols & Fullwidth Latin
-  match code {
-    0x2126 => 0x03C9 // Ohm sign 'Ω' -> 'ω'
-    0x212A => 0x006B // Kelvin sign 'K' -> 'k'
-    0x212B => 0x00E5 // Angstrom sign 'Å' -> 'å'
-    _ => if code >= 0xFF21 && code <= 0xFF3A { code + 32 } else { code }
-  }
-}
-
-///|
 fn posix_class_ranges(name : String) -> Array[(Int, Int)]? {
   match name {
     "alnum" => Some([(0x30, 0x39), (0x41, 0x5A), (0x61, 0x7A)])
@@ -340,304 +175,6 @@ fn posix_class_ranges(name : String) -> Array[(Int, Int)]? {
     "upper" => Some([(0x41, 0x5A)])
     "word" => Some([(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)])
     "xdigit" => Some([(0x30, 0x39), (0x41, 0x46), (0x61, 0x66)])
-    _ => None
-  }
-}
-
-///|
-fn unicode_property_ranges(name : String) -> Array[(Int, Int)]? {
-  match name {
-    "ASCII" => Some([(0x00, 0x7F)])
-    "Nd" =>
-      Some([
-        (0x0030, 0x0039),
-        (0x0660, 0x0669),
-        (0x06F0, 0x06F9),
-        (0x0966, 0x096F),
-        (0x09E6, 0x09EF),
-        (0x0E50, 0x0E59),
-        (0xFF10, 0xFF19),
-      ])
-    "N" =>
-      Some([
-        (0x0030, 0x0039),
-        (0x00B2, 0x00B3),
-        (0x00B9, 0x00B9),
-        (0x00BC, 0x00BE),
-        (0x0660, 0x0669),
-        (0x06F0, 0x06F9),
-        (0x0966, 0x096F),
-        (0x09E6, 0x09EF),
-        (0x0E50, 0x0E59),
-        (0x2150, 0x2188),
-        (0x2460, 0x249B),
-        (0xFF10, 0xFF19),
-      ])
-    "Lu" => {
-      let out : Array[(Int, Int)] = [
-        (0x0041, 0x005A),
-        (0x00C0, 0x00D6),
-        (0x00D8, 0x00DE),
-        (0x0130, 0x0130),
-        (0x0178, 0x0178),
-        (0x0370, 0x0370),
-        (0x0372, 0x0372),
-        (0x0376, 0x0376),
-        (0x037F, 0x037F),
-        (0x0386, 0x0386),
-        (0x0388, 0x038A),
-        (0x038C, 0x038C),
-        (0x038E, 0x038F),
-        (0x0391, 0x03A1),
-        (0x03A3, 0x03AB),
-        (0x03CF, 0x03CF),
-        (0x03D2, 0x03D4),
-        (0x03F4, 0x03F4),
-        (0x03F7, 0x03F7),
-        (0x03F9, 0x03FA),
-        (0x03FD, 0x03FF),
-        (0x0400, 0x042F),
-        (0x1E9E, 0x1E9E),
-        (0x2126, 0x2126),
-        (0x212A, 0x212B),
-        (0xFF21, 0xFF3A),
-      ]
-      for c in 0x0100..<=0x024E {
-        if unicode_fold_code(c) != c && c != 0x017F {
-          out.push((c, c))
-        }
-      }
-      for c in 0x1E00..<=0x1EFE {
-        if (c <= 0x1E94 || c >= 0x1EA0) && (c & 1) == 0 {
-          out.push((c, c))
-        }
-      }
-      Some(normalize_ranges(out))
-    }
-    "Ll" => {
-      let out : Array[(Int, Int)] = [
-        (0x0061, 0x007A),
-        (0x00B5, 0x00B5),
-        (0x00DF, 0x00F6),
-        (0x00F8, 0x00FF),
-        (0x0131, 0x0131),
-        (0x017F, 0x017F),
-        (0x0371, 0x0371),
-        (0x0373, 0x0373),
-        (0x0377, 0x0377),
-        (0x037B, 0x037D),
-        (0x0390, 0x0390),
-        (0x03AC, 0x03CE),
-        (0x03D0, 0x03D1),
-        (0x03D5, 0x03D7),
-        (0x03F0, 0x03F3),
-        (0x03F5, 0x03F5),
-        (0x03F8, 0x03F8),
-        (0x03FB, 0x03FC),
-        (0x0430, 0x045F),
-        (0x1E9B, 0x1E9B),
-        (0xFF41, 0xFF5A),
-      ]
-      for c in 0x0100..<=0x024F {
-        if unicode_fold_code(c) == c && c != 0x0130 {
-          out.push((c, c))
-        }
-      }
-      for c in 0x1E01..<=0x1EFF {
-        if (c <= 0x1E95 || c >= 0x1EA1) && (c & 1) == 1 {
-          out.push((c, c))
-        }
-      }
-      Some(normalize_ranges(out))
-    }
-    "L" =>
-      Some([
-        (0x0041, 0x005A),
-        (0x0061, 0x007A),
-        (0x00AA, 0x00AA),
-        (0x00B5, 0x00B5),
-        (0x00BA, 0x00BA),
-        (0x00C0, 0x00D6),
-        (0x00D8, 0x00F6),
-        (0x00F8, 0x02C1),
-        (0x02C6, 0x02D1),
-        (0x02E0, 0x02E4),
-        (0x02EC, 0x02EC),
-        (0x02EE, 0x02EE),
-        (0x0370, 0x0374),
-        (0x0376, 0x0377),
-        (0x037A, 0x037D),
-        (0x037F, 0x037F),
-        (0x0386, 0x0386),
-        (0x0388, 0x038A),
-        (0x038C, 0x038C),
-        (0x038E, 0x03A1),
-        (0x03A3, 0x03F5),
-        (0x03F7, 0x0481),
-        (0x048A, 0x052F),
-        (0x0531, 0x0556),
-        (0x0560, 0x0588),
-        (0x05D0, 0x05EA),
-        (0x0620, 0x064A),
-        (0x0904, 0x0939),
-        (0x1E00, 0x1EFF),
-        (0x1F00, 0x1FFF),
-        (0x2126, 0x2126),
-        (0x212A, 0x212B),
-        (0x3041, 0x3096),
-        (0x30A1, 0x30FA),
-        (0x3400, 0x4DBF),
-        (0x4E00, 0x9FFF),
-        (0xAC00, 0xD7A3),
-        (0xFF21, 0xFF3A),
-        (0xFF41, 0xFF5A),
-        (0x20000, 0x2A6DF),
-      ])
-    "P" =>
-      Some([
-        (0x0021, 0x0023),
-        (0x0025, 0x002A),
-        (0x002C, 0x002F),
-        (0x003A, 0x003B),
-        (0x003F, 0x0040),
-        (0x005B, 0x005D),
-        (0x005F, 0x005F),
-        (0x007B, 0x007B),
-        (0x007D, 0x007D),
-        (0x00A1, 0x00A1),
-        (0x00A7, 0x00A7),
-        (0x00AB, 0x00AB),
-        (0x00B6, 0x00B7),
-        (0x00BB, 0x00BB),
-        (0x00BF, 0x00BF),
-        (0x2010, 0x2027),
-        (0x2030, 0x205E),
-        (0x3001, 0x3003),
-        (0x3008, 0x3011),
-        (0x3014, 0x301F),
-        (0x3030, 0x3030),
-        (0xFF01, 0xFF03),
-        (0xFF05, 0xFF0A),
-        (0xFF0C, 0xFF0F),
-        (0xFF1A, 0xFF1B),
-        (0xFF1F, 0xFF20),
-        (0xFF3B, 0xFF3D),
-        (0xFF3F, 0xFF3F),
-        (0xFF5B, 0xFF5B),
-        (0xFF5D, 0xFF5D),
-      ])
-    "S" =>
-      Some([
-        (0x0024, 0x0024),
-        (0x002B, 0x002B),
-        (0x003C, 0x003E),
-        (0x005E, 0x005E),
-        (0x0060, 0x0060),
-        (0x007C, 0x007C),
-        (0x007E, 0x007E),
-        (0x00A2, 0x00A6),
-        (0x00A8, 0x00A9),
-        (0x00AC, 0x00AC),
-        (0x00AE, 0x00B1),
-        (0x00B4, 0x00B4),
-        (0x00B8, 0x00B8),
-        (0x00D7, 0x00D7),
-        (0x00F7, 0x00F7),
-        (0x20A0, 0x20CF),
-        (0x2190, 0x2BFF),
-        (0x1F300, 0x1FAFF),
-      ])
-    "Z" =>
-      Some([
-        (0x0020, 0x0020),
-        (0x00A0, 0x00A0),
-        (0x1680, 0x1680),
-        (0x2000, 0x200A),
-        (0x2028, 0x2029),
-        (0x202F, 0x202F),
-        (0x205F, 0x205F),
-        (0x3000, 0x3000),
-      ])
-    "C" =>
-      Some([
-        (0x0000, 0x001F),
-        (0x007F, 0x009F),
-        (0x00AD, 0x00AD),
-        (0x200B, 0x200F),
-        (0x202A, 0x202E),
-        (0xFEFF, 0xFEFF),
-      ])
-    "Latin" =>
-      Some([
-        (0x0041, 0x005A),
-        (0x0061, 0x007A),
-        (0x00AA, 0x00AA),
-        (0x00BA, 0x00BA),
-        (0x00C0, 0x00D6),
-        (0x00D8, 0x00F6),
-        (0x00F8, 0x02B8),
-        (0x02E0, 0x02E4),
-        (0x1D00, 0x1D25),
-        (0x1D2C, 0x1D5C),
-        (0x1D62, 0x1D65),
-        (0x1D6B, 0x1D77),
-        (0x1D79, 0x1DBE),
-        (0x1E00, 0x1EFF),
-        (0x2071, 0x2071),
-        (0x207F, 0x207F),
-        (0x2090, 0x209C),
-        (0x212A, 0x212B),
-        (0x2C60, 0x2C7F),
-        (0xA722, 0xA7FF),
-        (0xFF21, 0xFF3A),
-        (0xFF41, 0xFF5A),
-      ])
-    "Greek" =>
-      Some([
-        (0x0370, 0x0373),
-        (0x0375, 0x0377),
-        (0x037A, 0x037D),
-        (0x037F, 0x037F),
-        (0x0384, 0x0384),
-        (0x0386, 0x0386),
-        (0x0388, 0x038A),
-        (0x038C, 0x038C),
-        (0x038E, 0x03A1),
-        (0x03A3, 0x03E1),
-        (0x03F0, 0x03FF),
-        (0x1D26, 0x1D2A),
-        (0x1D5D, 0x1D61),
-        (0x1D66, 0x1D6A),
-        (0x1F00, 0x1FFF),
-        (0x2126, 0x2126),
-      ])
-    "Cyrillic" =>
-      Some([
-        (0x0400, 0x0484),
-        (0x0487, 0x052F),
-        (0x1C80, 0x1C88),
-        (0x1D2B, 0x1D2B),
-        (0x1D78, 0x1D78),
-        (0x2DE0, 0x2DFF),
-        (0xA640, 0xA69F),
-      ])
-    "Han" =>
-      Some([
-        (0x2E80, 0x2E99),
-        (0x2E9B, 0x2EF3),
-        (0x2F00, 0x2FD5),
-        (0x3005, 0x3005),
-        (0x3007, 0x3007),
-        (0x3021, 0x3029),
-        (0x3038, 0x303B),
-        (0x3400, 0x4DBF),
-        (0x4E00, 0x9FFF),
-        (0xF900, 0xFA6D),
-        (0xFA70, 0xFAD9),
-        (0x20000, 0x2A6DF),
-        (0x2A700, 0x2EE5D),
-        (0x30000, 0x323AF),
-      ])
     _ => None
   }
 }
@@ -715,62 +252,20 @@ fn complement_ranges(ranges : Array[(Int, Int)]) -> Array[(Int, Int)] {
 }
 
 ///|
-/// Active codepoint blocks where `unicode_fold_code(c)` may differ from `c`.
-let fold_active_blocks : Array[(Int, Int)] = [
-  (0x0041, 0x005A),
-  (0x00B5, 0x024F),
-  (0x0370, 0x052F),
-  (0x1E00, 0x1EFF),
-  (0x2126, 0x212B),
-  (0xFF21, 0xFF3A),
-]
-
-///|
-/// Appends the image of `[lo, hi]` under `unicode_fold_code` into `out`.
-/// Segments outside `fold_active_blocks` are emitted in O(1).
-fn fold_range_into(lo : Int, hi : Int, out : Array[(Int, Int)]) -> Unit {
-  let mut cur = lo
-  for blk in fold_active_blocks {
-    let (blo, bhi) = blk
-    if cur > hi {
-      break
-    }
-    if bhi < cur {
-      continue
-    }
-    if blo > hi {
-      break
-    }
-    if cur < blo {
-      out.push((cur, blo - 1))
-      cur = blo
-    }
-    let seg_hi = if hi < bhi { hi } else { bhi }
-    if blo == 0x0041 && bhi == 0x005A {
-      out.push((cur + 32, seg_hi + 32))
-    } else if blo == 0xFF21 && bhi == 0xFF3A {
-      out.push((cur + 32, seg_hi + 32))
+/// Binary searches `unicode_fold_ranges` for the smallest index whose `end`
+/// is `>= target` (or `unicode_fold_ranges.length()` if none).
+fn find_first_fold_entry(target : Int) -> Int {
+  let mut lo = 0
+  let mut hi = unicode_fold_ranges.length()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if unicode_fold_ranges[mid].1 < target {
+      lo = mid + 1
     } else {
-      for c in cur..<=seg_hi {
-        let f = unicode_fold_code(c)
-        out.push((f, f))
-      }
+      hi = mid
     }
-    cur = seg_hi + 1
   }
-  if cur <= hi {
-    out.push((cur, hi))
-  }
-}
-
-///|
-fn fold_ranges(ranges : Array[(Int, Int)]) -> Array[(Int, Int)] {
-  let norm = normalize_ranges(ranges)
-  let folded : Array[(Int, Int)] = []
-  for r in norm {
-    fold_range_into(r.0, r.1, folded)
-  }
-  normalize_ranges(folded)
+  lo
 }
 
 ///|
@@ -783,65 +278,6 @@ fn shorthand_positive_ranges(kind : ShorthandKind) -> (Array[(Int, Int)], Bool) 
     Space => ([(0x09, 0x0A), (0x0C, 0x0D), (0x20, 0x20)], false)
     NotSpace => ([(0x09, 0x0A), (0x0C, 0x0D), (0x20, 0x20)], true)
   }
-}
-
-///|
-fn compile_range_set_item(
-  pos : Array[(Int, Int)],
-  is_neg : Bool,
-  case_insensitive : Bool,
-) -> Array[(Int, Int)] {
-  if case_insensitive {
-    let folded = fold_ranges(pos)
-    if is_neg {
-      complement_ranges(folded)
-    } else {
-      folded
-    }
-  } else if is_neg {
-    complement_ranges(pos)
-  } else {
-    pos
-  }
-}
-
-///|
-fn compile_char_class(
-  negated : Bool,
-  items : Array[ClassItem],
-  case_insensitive : Bool,
-) -> CompiledClass {
-  let compiled : Array[(Int, Int)] = []
-  for item in items {
-    match item {
-      Single(c) => {
-        let code = c.to_int()
-        if case_insensitive {
-          let f = unicode_fold_code(code)
-          compiled.push((f, f))
-        } else {
-          compiled.push((code, code))
-        }
-      }
-      Range(lo, hi) =>
-        if case_insensitive {
-          fold_range_into(lo.to_int(), hi.to_int(), compiled)
-        } else {
-          compiled.push((lo.to_int(), hi.to_int()))
-        }
-      Shorthand(kind) => {
-        let (pos, is_neg) = shorthand_positive_ranges(kind)
-        for r in compile_range_set_item(pos, is_neg, case_insensitive) {
-          compiled.push(r)
-        }
-      }
-      RangeSet(pos, is_neg) =>
-        for r in compile_range_set_item(pos, is_neg, case_insensitive) {
-          compiled.push(r)
-        }
-    }
-  }
-  { negated, case_insensitive, ranges: normalize_ranges(compiled), }
 }
 
 ///|
@@ -937,6 +373,7 @@ priv struct Parser {
   mut index : Int
   mut flags : Flags
   mut depth : Int
+  mut compile_ops : Int
   budget : EvalBudget?
   mut limit_err : LimitError?
 }
@@ -948,9 +385,249 @@ fn Parser::new(chars : Array[Char], budget? : EvalBudget) -> Parser {
     index: 0,
     flags: Flags::default(),
     depth: 0,
+    compile_ops: 0,
     budget,
     limit_err: None,
   }
+}
+
+///|
+fn Parser::consume_compile_ops(
+  self : Parser,
+  count : Int,
+) -> Result[Unit, String] {
+  if count <= 0 {
+    return Ok(())
+  }
+  match self.limit_err {
+    Some(e) => return Err(e.message())
+    None => ()
+  }
+  for _ in 0..<count {
+    match self.budget {
+      Some(b) =>
+        match b.consume_step() {
+          Ok(_) => ()
+          Err(e) => {
+            self.limit_err = Some(e)
+            return Err(e.message())
+          }
+        }
+      None => ()
+    }
+    self.compile_ops += 1
+    if self.compile_ops > MAX_COMPILE_OPS {
+      return Err("regex too complex: exceeds compilation budget")
+    }
+  }
+  Ok(())
+}
+
+///|
+/// Appends the image of `[lo, hi]` under `unicode_fold_code` into `out`,
+/// advancing `cursor` monotonically across `unicode_fold_ranges` in O(active)
+/// time while charging emitted ranges against compile limits and `EvalBudget`.
+fn Parser::fold_range_with_cursor(
+  self : Parser,
+  lo : Int,
+  hi : Int,
+  cursor : Ref[Int],
+  out : Array[(Int, Int)],
+) -> Result[Unit, String] {
+  let n_fold = unicode_fold_ranges.length()
+  let mut idx = cursor.val
+  while idx < n_fold && unicode_fold_ranges[idx].1 < lo {
+    idx += 1
+  }
+  let mut cur = lo
+  while cur <= hi && idx < n_fold {
+    let (start, end, step, delta) = unicode_fold_ranges[idx]
+    if start > hi {
+      break
+    }
+    if cur < start {
+      match self.consume_compile_ops(1) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      out.push((cur, start - 1))
+      cur = start
+    }
+    let seg_hi = if hi < end { hi } else { end }
+    if step == 1 {
+      match self.consume_compile_ops(1) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      out.push((cur + delta, seg_hi + delta))
+    } else {
+      let span = seg_hi - cur + 1
+      match self.consume_compile_ops(span) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      for c in cur..<=seg_hi {
+        let f = if (c - start) % step == 0 { c + delta } else { c }
+        out.push((f, f))
+      }
+    }
+    cur = seg_hi + 1
+    if end <= hi {
+      idx += 1
+    }
+  }
+  if cur <= hi {
+    match self.consume_compile_ops(1) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    out.push((cur, hi))
+  }
+  cursor.val = idx
+  Ok(())
+}
+
+///|
+/// Appends the image of an isolated range `[lo, hi]` under `unicode_fold_code`
+/// into `out` via binary search into `unicode_fold_ranges`.
+fn Parser::fold_range_into(
+  self : Parser,
+  lo : Int,
+  hi : Int,
+  out : Array[(Int, Int)],
+) -> Result[Unit, String] {
+  let cursor : Ref[Int] = { val: find_first_fold_entry(lo), }
+  self.fold_range_with_cursor(lo, hi, cursor, out)
+}
+
+///|
+/// Folds a range set using an O(N + active_entries) two-pointer merge against
+/// `unicode_fold_ranges`.
+fn Parser::fold_ranges(
+  self : Parser,
+  ranges : Array[(Int, Int)],
+) -> Result[Array[(Int, Int)], String] {
+  if ranges.is_empty() {
+    return Ok([])
+  }
+  match self.consume_compile_ops(ranges.length()) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let norm = normalize_ranges(ranges)
+  let folded : Array[(Int, Int)] = []
+  let cursor : Ref[Int] = { val: find_first_fold_entry(norm[0].0), }
+  for r in norm {
+    match self.fold_range_with_cursor(r.0, r.1, cursor, folded) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(normalize_ranges(folded))
+}
+
+///|
+/// Compiles a positive or negated range set item, preserving RE2 `(?i)\P{...}`
+/// semantics (`complement(fold(pos))`).
+fn Parser::compile_range_set_item(
+  self : Parser,
+  pos : Array[(Int, Int)],
+  is_neg : Bool,
+  case_insensitive : Bool,
+) -> Result[Array[(Int, Int)], String] {
+  if case_insensitive {
+    let folded = match self.fold_ranges(pos) {
+      Ok(rs) => rs
+      Err(e) => return Err(e)
+    }
+    if is_neg {
+      match self.consume_compile_ops(folded.length()) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      Ok(complement_ranges(folded))
+    } else {
+      Ok(folded)
+    }
+  } else if is_neg {
+    match self.consume_compile_ops(pos.length()) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    Ok(complement_ranges(pos))
+  } else {
+    Ok(pos)
+  }
+}
+
+///|
+fn Parser::compile_char_class(
+  self : Parser,
+  negated : Bool,
+  items : Array[ClassItem],
+  case_insensitive : Bool,
+) -> Result[CompiledClass, String] {
+  let compiled : Array[(Int, Int)] = []
+  for item in items {
+    match item {
+      Single(c) => {
+        match self.consume_compile_ops(1) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        let code = c.to_int()
+        if case_insensitive {
+          let f = unicode_fold_code(code)
+          compiled.push((f, f))
+        } else {
+          compiled.push((code, code))
+        }
+      }
+      Range(lo, hi) =>
+        if case_insensitive {
+          match self.fold_range_into(lo.to_int(), hi.to_int(), compiled) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        } else {
+          match self.consume_compile_ops(1) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          compiled.push((lo.to_int(), hi.to_int()))
+        }
+      Shorthand(kind) => {
+        let (pos, is_neg) = shorthand_positive_ranges(kind)
+        let expanded = match
+          self.compile_range_set_item(pos, is_neg, case_insensitive) {
+          Ok(rs) => rs
+          Err(e) => return Err(e)
+        }
+        match self.consume_compile_ops(expanded.length()) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        for r in expanded {
+          compiled.push(r)
+        }
+      }
+      RangeSet(pos, is_neg) => {
+        let expanded = match
+          self.compile_range_set_item(pos, is_neg, case_insensitive) {
+          Ok(rs) => rs
+          Err(e) => return Err(e)
+        }
+        match self.consume_compile_ops(expanded.length()) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        for r in expanded {
+          compiled.push(r)
+        }
+      }
+    }
+  }
+  Ok({ negated, case_insensitive, ranges: normalize_ranges(compiled), })
 }
 
 ///|
@@ -1066,12 +743,18 @@ fn Parser::parse_hex_braced(self : Parser) -> Result[Char, String] {
 fn Parser::parse_unicode_property(
   self : Parser,
   is_upper_p : Bool,
-) -> Result[Array[(Int, Int)], String] {
+) -> Result[(Array[(Int, Int)], Bool), String] {
   let prefix = if is_upper_p { "P" } else { "p" }
-  let name = match self.peek() {
+  let (raw_name, prop_name, inner_neg) = match self.peek() {
     None => return Err("truncated Unicode property escape in regex")
     Some('{') => {
       ignore(self.advance())
+      let inner_neg = if self.peek() == Some('^') {
+        ignore(self.advance())
+        true
+      } else {
+        false
+      }
       let buf = StringBuilder()
       let mut closed = false
       while true {
@@ -1091,12 +774,14 @@ fn Parser::parse_unicode_property(
       if s.is_empty() {
         return Err("empty Unicode property escape in regex")
       }
-      s
+      let raw = if inner_neg { "^" + s } else { s }
+      (raw, s, inner_neg)
     }
     Some(ch) =>
       if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') {
         ignore(self.advance())
-        ch.to_string()
+        let s = ch.to_string()
+        (s, s, false)
       } else {
         return Err(
           "invalid Unicode property escape '\\" +
@@ -1106,11 +791,16 @@ fn Parser::parse_unicode_property(
         )
       }
   }
-  match unicode_property_ranges(name) {
-    Some(ranges) => Ok(ranges)
+  let is_neg = if inner_neg { !is_upper_p } else { is_upper_p }
+  match unicode_property_ranges(prop_name) {
+    Some(ranges) => Ok((ranges, is_neg))
     None =>
       Err(
-        "unsupported Unicode property '\\" + prefix + "{" + name + "}' in regex",
+        "unsupported Unicode property '\\" +
+        prefix +
+        "{" +
+        raw_name +
+        "}' in regex",
       )
   }
 }
@@ -1172,12 +862,12 @@ fn Parser::parse_escape_char_or_shorthand(
     Some('S') => Ok(Shorthand(NotSpace))
     Some('p') =>
       match self.parse_unicode_property(false) {
-        Ok(rs) => Ok(RangeSet(rs, false))
+        Ok((rs, is_neg)) => Ok(RangeSet(rs, is_neg))
         Err(e) => Err(e)
       }
     Some('P') =>
       match self.parse_unicode_property(true) {
-        Ok(rs) => Ok(RangeSet(rs, true))
+        Ok((rs, is_neg)) => Ok(RangeSet(rs, is_neg))
         Err(e) => Err(e)
       }
     Some('n') => Ok(Char('\n'))
@@ -1248,18 +938,18 @@ fn Parser::parse_escape_atom(self : Parser) -> Result[Ast, String] {
       Ok(AtomAssert(NotWordBoundary))
     }
     Some('p') | Some('P') => {
-      let negated = self.advance() == Some('P')
-      match self.parse_unicode_property(negated) {
-        Ok(rs) =>
-          Ok(
-            AtomClass(
-              compile_char_class(
-                negated,
-                [RangeSet(rs, false)],
-                self.flags.case_insensitive,
-              ),
-            ),
-          )
+      let is_upper = self.advance() == Some('P')
+      match self.parse_unicode_property(is_upper) {
+        Ok((rs, is_neg)) =>
+          match
+            self.compile_char_class(
+              is_neg,
+              [RangeSet(rs, false)],
+              self.flags.case_insensitive,
+            ) {
+            Ok(cls) => Ok(AtomClass(cls))
+            Err(e) => Err(e)
+          }
         Err(e) => Err(e)
       }
     }
@@ -1268,20 +958,23 @@ fn Parser::parse_escape_atom(self : Parser) -> Result[Ast, String] {
         Ok(Char(ch)) => Ok(AtomMatch(Literal(ch, self.flags.case_insensitive)))
         Ok(Shorthand(kind)) =>
           if self.flags.case_insensitive {
-            Ok(AtomClass(compile_char_class(false, [Shorthand(kind)], true)))
+            match self.compile_char_class(false, [Shorthand(kind)], true) {
+              Ok(cls) => Ok(AtomClass(cls))
+              Err(e) => Err(e)
+            }
           } else {
             Ok(AtomMatch(Shorthand(kind)))
           }
         Ok(RangeSet(rs, is_neg)) =>
-          Ok(
-            AtomClass(
-              compile_char_class(
-                false,
-                [RangeSet(rs, is_neg)],
-                self.flags.case_insensitive,
-              ),
-            ),
-          )
+          match
+            self.compile_char_class(
+              false,
+              [RangeSet(rs, is_neg)],
+              self.flags.case_insensitive,
+            ) {
+            Ok(cls) => Ok(AtomClass(cls))
+            Err(e) => Err(e)
+          }
         Err(e) => Err(e)
       }
   }
@@ -1324,11 +1017,11 @@ fn Parser::parse_char_class(self : Parser) -> Result[Ast, String] {
       None => return Err("unclosed character class in regex")
       Some(']') if !first => {
         ignore(self.advance())
-        return Ok(
-          AtomClass(
-            compile_char_class(negated, items, self.flags.case_insensitive),
-          ),
-        )
+        match
+          self.compile_char_class(negated, items, self.flags.case_insensitive) {
+          Ok(cls) => return Ok(AtomClass(cls))
+          Err(e) => return Err(e)
+        }
       }
       _ => {
         let atom = match self.parse_class_atom() {
@@ -1779,8 +1472,14 @@ priv struct Compiler {
 }
 
 ///|
-fn Compiler::new(budget? : EvalBudget) -> Compiler {
-  { states: [Accept], class_pool: [], ops: 0, budget, limit_err: None, }
+fn Compiler::new(budget? : EvalBudget, initial_ops? : Int = 0) -> Compiler {
+  {
+    states: [Accept],
+    class_pool: [],
+    ops: initial_ops,
+    budget,
+    limit_err: None,
+  }
 }
 
 ///|
@@ -2040,7 +1739,7 @@ pub fn compile_regex(pattern : String) -> Result[CompiledRegex, String] {
   if parser.peek() != None {
     return Err("unmatched ')' in regex")
   }
-  let compiler = Compiler::new()
+  let compiler = Compiler::new(initial_ops=parser.compile_ops)
   let start = match compiler.compile(ast, 0) {
     Ok(id) => id
     Err(e) => return Err(e)
@@ -2407,7 +2106,7 @@ pub fn compile_regex_with_budget(
   if parser.peek() != None {
     return Err(CueError::new(RegexConflict, "unmatched ')' in regex"))
   }
-  let compiler = Compiler::new(budget~)
+  let compiler = Compiler::new(budget~, initial_ops=parser.compile_ops)
   let start_res = compiler.compile(ast, 0)
   match compiler.limit_err {
     Some(e) => return Err(CueError::new(ResourceLimit, e.message()))

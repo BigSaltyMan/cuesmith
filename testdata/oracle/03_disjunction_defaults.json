@@ -1,0 +1,262 @@
+[
+  {
+    "id": "s03_simple_default_int",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "port: *8080 | int\n"
+    },
+    "expected_json": {"port": 8080}
+  },
+  {
+    "id": "s03_default_overridden_by_concrete",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "port: (*8080 | int) & 9090\n"
+    },
+    "expected_json": {"port": 9090}
+  },
+  {
+    "id": "s03_default_string_enum",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "env: *\"dev\" | \"staging\" | \"prod\"\n"
+    },
+    "expected_json": {"env": "dev"}
+  },
+  {
+    "id": "s03_default_enum_override_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "env: (*\"dev\" | \"staging\" | \"prod\") & \"prod\"\n"
+    },
+    "expected_json": {"env": "prod"}
+  },
+  {
+    "id": "s03_default_enum_invalid_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "env: (*\"dev\" | \"staging\" | \"prod\") & \"qa\"\n"
+    },
+    "expected_error_paths": ["env"]
+  },
+  {
+    "id": "s03_disj_distribute_over_conj",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "x: (1 | 2 | 3) & (>1 & <3)\n"
+    },
+    "expected_json": {"x": 2}
+  },
+  {
+    "id": "s03_disj_struct_distribute",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Shape: {kind: \"circle\", r: number} | {kind: \"square\", side: number}\ns: #Shape & {kind: \"square\", side: 4}\n"
+    },
+    "expected_json": {"s": {"kind": "square", "side": 4}}
+  },
+  {
+    "id": "s03_disj_dead_branch_pruned",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a: ({k: \"a\", v: 1} | {k: \"b\", v: 2}) & {k: \"b\"}\n"
+    },
+    "expected_json": {"a": {"k": "b", "v": 2}}
+  },
+  {
+    "id": "s03_default_pruned_leaves_surviving_branch",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "v: (*1 | 2) & >1\n"
+    },
+    "expected_json": {"v": 2}
+  },
+  {
+    "id": "s03_default_propagates_through_bound",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "v: (*10 | 20 | 30) & >=10 & <25\n"
+    },
+    "expected_json": {"v": 10}
+  },
+  {
+    "id": "s03_default_eliminated_ambiguous_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "v: (*1 | 2 | 3) & >1\n"
+    },
+    "expected_error_paths": ["v"]
+  },
+  {
+    "id": "s03_two_conflicting_defaults_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "v: (*1 | 2) & (1 | *2)\n"
+    },
+    "expected_error_paths": ["v"]
+  },
+  {
+    "id": "s03_same_default_unifies_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "v: (*1 | 2) & (*1 | 3)\n"
+    },
+    "expected_json": {"v": 1}
+  },
+  {
+    "id": "s03_incomplete_disjunction_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "mode: \"fast\" | \"safe\"\n"
+    },
+    "expected_error_paths": ["mode"]
+  },
+  {
+    "id": "s03_disj_all_branches_fail_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "x: (1 | 2) & (3 | 4)\n"
+    },
+    "expected_error_paths": ["x"]
+  },
+  {
+    "id": "s03_nested_disj_defaults",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a: *(*\"x\" | \"y\") | \"z\"\n"
+    },
+    "expected_json": {"a": "x"}
+  },
+  {
+    "id": "s03_disj_struct_embed",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Base: {name: string}\n#A: {type: \"a\", x: int}\n#B: {type: \"b\", y: string}\n#Obj: {\n\t#Base\n\t#A | #B\n}\nitem: #Obj & {name: \"t1\", type: \"b\", y: \"ok\"}\n"
+    },
+    "expected_json": {"item": {"name": "t1", "type": "b", "y": "ok"}}
+  },
+  {
+    "id": "s03_multi_disj_embeds",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Cfg: {\n\t*{tls: false} | {tls: true, cert: string}\n\t*{log: \"info\"} | {log: \"debug\", verbose: true}\n}\nres: #Cfg\n"
+    },
+    "expected_json": {"res": {"tls": false, "log": "info"}}
+  },
+  {
+    "id": "s03_multi_disj_embeds_override",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Cfg: {\n\t*{tls: false} | {tls: true, cert: string}\n\t*{log: \"info\"} | {log: \"debug\", verbose: true}\n}\nres: #Cfg & {tls: true, cert: \"pem\", log: \"debug\", verbose: true}\n"
+    },
+    "expected_json": {"res": {"tls": true, "cert": "pem", "log": "debug", "verbose": true}}
+  },
+  {
+    "id": "s03_default_null_or_string",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a: *null | string\nb: (*null | string) & \"set\"\n"
+    },
+    "expected_json": {"a": null, "b": "set"}
+  },
+  {
+    "id": "s03_default_bool_false",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "enabled: *false | bool\nforced: (*false | bool) & true\n"
+    },
+    "expected_json": {"enabled": false, "forced": true}
+  },
+  {
+    "id": "s03_default_list_value",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "tags: *[\"default\"] | [...string]\ncustom: (*[\"default\"] | [...string]) & [\"a\", \"b\"]\n"
+    },
+    "expected_json": {"tags": ["default"], "custom": ["a", "b"]}
+  },
+  {
+    "id": "s03_disj_in_list_elem",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "xs: [*1 | int, *\"a\" | string]\n"
+    },
+    "expected_json": {"xs": [1, "a"]}
+  },
+  {
+    "id": "s03_disj_struct_field_conflict_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#Choice: {kind: \"a\", n: int} | {kind: \"b\", s: string}\nbad: #Choice & {kind: \"a\", n: \"oops\"}\n"
+    },
+    "expected_error_paths": ["bad"]
+  },
+  {
+    "id": "s03_default_survives_conj_with_type",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a: (*42 | int) & number & >0\n"
+    },
+    "expected_json": {"a": 42}
+  },
+  {
+    "id": "s03_disj_cross_product_prune",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a: (1 | 2 | 3) & (2 | 4)\n"
+    },
+    "expected_json": {"a": 2}
+  }
+]

@@ -1731,3 +1731,313 @@ test "commit 5: EvalConfig pkg_value_resolver, lexical shadowing, and validator_
   assert_true(match_bad_res.is_bottom())
   assert_eq(match_bad_res.errors()[0].kind, ValueConflict)
 }
+
+///|
+test "eval_files_expr_with_config: cross-file fields, defs, selectors, and isolation" {
+  let pkg_resolver = fn(
+    pkg : String,
+    fn_name : String,
+    args : Array[Value],
+    _budget : EvalBudget,
+  ) -> Value? {
+    if pkg == "strings" && fn_name == "ToUpper" && args.length() == 1 {
+      match args[0] {
+        String(s) => Some(String(s.to_upper()))
+        _ => None
+      }
+    } else if pkg == "strings" && fn_name == "ToLower" && args.length() == 1 {
+      match args[0] {
+        String(s) => Some(String(s.to_lower()))
+        _ => None
+      }
+    } else {
+      None
+    }
+  }
+  let cfg = EvalConfig::new(pkg_resolver~)
+  let file_a =
+    #|import s "strings"
+    #|let secret = 10
+    #|a: secret + 5
+    #|#Def: {
+    #|  x: int & >0
+    #|  tag: s.ToUpper("ok")
+    #|}
+    #|nested: {
+    #|  b: [100, 200]
+    #|}
+  let file_b =
+    #|import st "strings"
+    #|let secret = 20
+    #|b: secret + 7
+    #|label: st.ToLower("HI")
+    #|for k, v in {dyn1: 1, dyn2: 2} {
+    #|  (k): v * 10
+    #|}
+  // Cross-file arithmetic
+  assert_eq(
+    eval_sources_expr_with_config([file_a, file_b], "a + b", cfg),
+    Int(42N),
+  )
+  // Definition lookup
+  let def_v = eval_sources_expr_with_config([file_a, file_b], "#Def", cfg)
+  assert_false(def_v.is_bottom())
+  assert_eq(lookup_regular_field(def_v, "tag"), Some(String("OK")))
+  // Nested selector and index
+  assert_eq(
+    eval_sources_expr_with_config([file_a, file_b], "nested.b[0]", cfg),
+    Int(100N),
+  )
+  // Dynamic comprehension fields visible in package scope
+  assert_eq(
+    eval_sources_expr_with_config([file_a, file_b], "dyn1 + dyn2", cfg),
+    Int(30N),
+  )
+  // Cross-file distinct import aliases do not interfere
+  assert_eq(
+    eval_sources_expr_with_config([file_a, file_b], "label", cfg),
+    String("hi"),
+  )
+  // File-private let does NOT leak into expr (both multi-file and single-file)
+  let leak_multi = eval_sources_expr_with_config(
+    [file_a, file_b],
+    "secret",
+    cfg,
+  )
+  assert_true(leak_multi.is_bottom())
+  assert_eq(leak_multi.errors()[0].kind, UndefinedRef)
+  let leak_single = eval_sources_expr_with_config([file_a], "secret", cfg)
+  assert_true(leak_single.is_bottom())
+  assert_eq(leak_single.errors()[0].kind, UndefinedRef)
+  // File-private import alias does NOT leak into expr
+  let leak_imp = eval_sources_expr_with_config(
+    [file_a],
+    "s.ToUpper(\"x\")",
+    cfg,
+  )
+  assert_true(leak_imp.is_bottom())
+  assert_eq(leak_imp.errors()[0].kind, UndefinedRef)
+  // Root embedded struct fields visible to expr
+  let emb_src =
+    #|#Base: {x: 7}
+    #|#Base
+  assert_eq(eval_sources_expr_with_config([emb_src], "x", cfg), Int(7N))
+
+  // Package-root pattern constraint conflict MUST be enforced when evaluating `-e x`
+  let pat_bad =
+    #|[string]: int
+    #|x: "bad"
+  let pat_bad_res = eval_sources_expr_with_config([pat_bad], "x", cfg)
+  assert_true(pat_bad_res.is_bottom())
+  assert_eq(pat_bad_res.errors()[0].kind, TypeConflict)
+
+  // Cross-file package-root pattern constraint conflict MUST also be enforced
+  let cross_pat_bad = eval_sources_expr_with_config(
+    ["[string]: int", "x: \"bad\""],
+    "x",
+    cfg,
+  )
+  assert_true(cross_pat_bad.is_bottom())
+  assert_eq(cross_pat_bad.errors()[0].kind, TypeConflict)
+
+  // Satisfied package-root pattern constraint returns constrained field value
+  let pat_ok =
+    #|[string]: int
+    #|x: 42
+  assert_eq(eval_sources_expr_with_config([pat_ok], "x", cfg), Int(42N))
+
+  // Package-root pattern injecting nested fields is visible to `-e svc.port`
+  let pat_inject =
+    #|[string]: { port: *80 | int }
+    #|svc: { name: "web" }
+  assert_eq(
+    eval_sources_expr_with_config([pat_inject], "svc.name", cfg),
+    String("web"),
+  )
+  let port_v = eval_sources_expr_with_config([pat_inject], "svc.port", cfg)
+  assert_false(port_v.is_bottom())
+  assert_eq(
+    resolve_default(port_v, EvalBudget::new(EvalLimits::default())),
+    Int(80N),
+  )
+
+  // Package-root closedness violation MUST be enforced on `-e` (cross-file and close() conjunction)
+  let closed_schema =
+    #|#Strict: { a: int }
+    #|#Strict
+  let closed_extra =
+    #|a: 1
+    #|extra: 2
+  let closed_bad_res = eval_sources_expr_with_config(
+    [closed_schema, closed_extra],
+    "a",
+    cfg,
+  )
+  assert_true(closed_bad_res.is_bottom())
+  assert_eq(closed_bad_res.errors()[0].kind, FieldNotAllowed)
+  let closed_single_bad = eval_sources_expr_with_config(
+    ["close({ a: int }) & { a: 1, extra: 2 }"],
+    "a",
+    cfg,
+  )
+  assert_true(closed_single_bad.is_bottom())
+  assert_eq(closed_single_bad.errors()[0].kind, FieldNotAllowed)
+}
+
+///|
+test "eval_files_expr_with_config: cumulative source bytes, AST nodes, and step budgets" {
+  let tiny_bytes = EvalConfig::new(limits={
+    ..EvalLimits::default(),
+    max_source_bytes: 10,
+  })
+  let b_res = eval_sources_expr_with_config(
+    ["a: 1", "b: 2"],
+    "a + b",
+    tiny_bytes,
+  )
+  assert_true(b_res.is_bottom())
+  assert_eq(b_res.errors()[0].kind, ResourceLimit)
+  let f1 = @syntax.parse_file("a: 1").unwrap()
+  let f2 = @syntax.parse_file("b: 2").unwrap()
+  let expr = @syntax.parse_expr("a + b").unwrap()
+  let tiny_ast = EvalConfig::new(limits={
+    ..EvalLimits::default(),
+    max_ast_nodes: 8,
+  })
+  let ast_res = eval_files_expr_with_config([f1, f2], expr, tiny_ast)
+  assert_true(ast_res.is_bottom())
+  assert_eq(ast_res.errors()[0].kind, ResourceLimit)
+  let tiny_steps = EvalConfig::new(limits={
+    ..EvalLimits::default(),
+    max_eval_steps: 2,
+  })
+  let step_res = eval_files_expr_with_config([f1, f2], expr, tiny_steps)
+  assert_true(step_res.is_bottom())
+  assert_eq(step_res.errors()[0].kind, ResourceLimit)
+}
+
+///|
+test "eval_sources_expr_with_config: optional fields, defs, hidden fields, and root constraints" {
+  let cfg = EvalConfig::default()
+
+  // Uninstantiated optional field MUST fail on `-e a`
+  let opt_only = eval_sources_expr_with_config(["a?: 1"], "a", cfg)
+  assert_true(opt_only.is_bottom())
+  assert_eq(opt_only.errors()[0].kind, UndefinedRef)
+  assert_true(opt_only.errors()[0].message.contains("optional field"))
+
+  // Expression referencing uninstantiated optional field in arithmetic or nested struct MUST fail
+  let opt_expr = eval_sources_expr_with_config(["a?: 1"], "a + 1", cfg)
+  assert_true(opt_expr.is_bottom())
+  assert_eq(opt_expr.errors()[0].kind, UndefinedRef)
+  let opt_nested = eval_sources_expr_with_config(["a?: 1"], "{ x: a }", cfg)
+  assert_true(opt_nested.is_bottom())
+  assert_eq(opt_nested.errors()[0].kind, UndefinedRef)
+
+  // Embedded uninstantiated optional field MUST fail, instantiated MUST succeed
+  let emb_opt_missing = eval_sources_expr_with_config(
+    ["#Base: { a?: 1 }\n#Base"],
+    "a",
+    cfg,
+  )
+  assert_true(emb_opt_missing.is_bottom())
+  assert_eq(emb_opt_missing.errors()[0].kind, UndefinedRef)
+  assert_eq(
+    eval_sources_expr_with_config(["#Base: { a?: 1 }\n#Base\na: 1"], "a", cfg),
+    Int(1N),
+  )
+
+  // Instantiated optional field `{a?: 1, a: 1}` MUST succeed and return 1
+  assert_eq(eval_sources_expr_with_config(["a?: 1\na: 1"], "a", cfg), Int(1N))
+
+  // `{a?: 1, b: a}`: `b` matches normal evaluation, while `-e a` still fails
+  let normal_ab = eval_source("a?: 1\nb: a")
+  assert_eq(
+    Some(eval_sources_expr_with_config(["a?: 1\nb: a"], "b", cfg)),
+    lookup_regular_field(normal_ab, "b"),
+  )
+  let opt_a_in_ab = eval_sources_expr_with_config(["a?: 1\nb: a"], "a", cfg)
+  assert_true(opt_a_in_ab.is_bottom())
+  assert_eq(opt_a_in_ab.errors()[0].kind, UndefinedRef)
+
+  // Uninstantiated optional field named like predeclared/builtin does NOT shadow it
+  assert_eq(
+    eval_sources_expr_with_config(["int?: 1"], "int", cfg),
+    eval_source("x: int") |> v => { lookup_regular_field(v, "x").unwrap() },
+  )
+  assert_eq(
+    eval_sources_expr_with_config(["len?: 1"], "len([1, 2])", cfg),
+    Int(2N),
+  )
+
+  // Definitions (#User, _#Secret) and hidden fields (_x) remain resolvable
+  let defs_src =
+    #|#User: {
+    #|  name: string
+    #|  role?: string
+    #|}
+    #|_#Secret: {
+    #|  token: string
+    #|}
+    #|_x: 42
+  let user_def = eval_sources_expr_with_config([defs_src], "#User", cfg)
+  assert_false(user_def.is_bottom())
+  assert_true(lookup_regular_field(user_def, "name") is Some(_))
+  let user_opt = eval_sources_expr_with_config([defs_src], "#User.role", cfg)
+  assert_true(user_opt.is_bottom())
+  assert_eq(user_opt.errors()[0].kind, UndefinedRef)
+  let secret_def = eval_sources_expr_with_config([defs_src], "_#Secret", cfg)
+  assert_false(secret_def.is_bottom())
+  assert_true(lookup_regular_field(secret_def, "token") is Some(_))
+  assert_eq(eval_sources_expr_with_config([defs_src], "_x", cfg), Int(42N))
+
+  // Root pattern constraint & closedness violations remain enforced with optional fields
+  let pat_conflict = eval_sources_expr_with_config(
+    ["[string]: int\na?: 1\nb: \"bad\""],
+    "a",
+    cfg,
+  )
+  assert_true(pat_conflict.is_bottom())
+  assert_eq(pat_conflict.errors()[0].kind, TypeConflict)
+  let closed_conflict = eval_sources_expr_with_config(
+    ["#Strict: { a?: int }\n#Strict", "extra: 1"],
+    "a",
+    cfg,
+  )
+  assert_true(closed_conflict.is_bottom())
+  assert_eq(closed_conflict.errors()[0].kind, FieldNotAllowed)
+  let closed_conj_conflict = eval_sources_expr_with_config(
+    ["close({ a?: int }) & { extra: 1 }"],
+    "a",
+    cfg,
+  )
+  assert_true(closed_conj_conflict.is_bottom())
+  assert_eq(closed_conj_conflict.errors()[0].kind, FieldNotAllowed)
+}
+
+///|
+test "eval_source_with_config: UTF-8 byte limit counts exact bytes with Int64 early exit" {
+  // Four 3-byte Chinese characters in `a: "你好世界"` -> 18 UTF-8 bytes (`a: "`=4 + 12 + `"`=1 = 17 bytes)
+  let src = "a: \"你好世界\""
+  let ok_limits = EvalConfig::new(limits={
+    ..EvalLimits::default(),
+    max_source_bytes: 17,
+  })
+  let ok_v = eval_source_with_config(src, ok_limits)
+  assert_false(ok_v.is_bottom())
+  assert_eq(lookup_regular_field(ok_v, "a"), Some(String("你好世界")))
+  let tight_limits = EvalConfig::new(limits={
+    ..EvalLimits::default(),
+    max_source_bytes: 16,
+  })
+  let err_v = eval_source_with_config(src, tight_limits)
+  assert_true(err_v.is_bottom())
+  assert_eq(err_v.errors()[0].kind, ResourceLimit)
+  let neg_limits = EvalConfig::new(limits={
+    ..EvalLimits::default(),
+    max_source_bytes: -1,
+  })
+  let neg_v = eval_source_with_config("", neg_limits)
+  assert_true(neg_v.is_bottom())
+  assert_eq(neg_v.errors()[0].kind, ResourceLimit)
+}

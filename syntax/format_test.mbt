@@ -1189,3 +1189,349 @@ test "formats pre-package file attributes before package, imports, and decls" {
   }
   assert_eq(@syntax.format_file(attrs_only), "@if(prod)\n")
 }
+
+///|
+fn extract_comment_texts(source : String) -> Array[String] raise {
+  match @syntax.tokenize_with_comments(source) {
+    Ok((_, comments)) => comments.map(fn(c) { c.text })
+    Err(err) =>
+      fail("unexpected lex error: \{@syntax.SyntaxError::Lex(err).message()}")
+  }
+}
+
+///|
+fn assert_format_comments(input : String, expected : String) -> Unit raise {
+  let formatted = match @syntax.format(input) {
+    Ok(out) => out
+    Err(err) => fail("format failed: \{err.message()}")
+  }
+  assert_eq(formatted, expected)
+  // Strict idempotence: format(format(x)) == format(x)
+  let second = match @syntax.format(formatted) {
+    Ok(out) => out
+    Err(err) => fail("re-format failed: \{err.message()}")
+  }
+  assert_eq(second, expected)
+  // Invariant: every comment emitted exactly once in original order
+  assert_eq(extract_comment_texts(formatted), extract_comment_texts(input))
+}
+
+///|
+test "tokenize_with_comments records exact spans, strips CRLF, and ignores string slashes" {
+  let src = "// first\r\n" +
+    "a: \"http://example.com\" // inline 中文\r\n" +
+    "b: #\"raw // not comment\"#\n" +
+    "c: \"\"\"\n" +
+    "\t// inside multiline\n" +
+    "\t\"\"\"\n" +
+    "d: 'bytes // here'\n" +
+    "e: \"url: http://\\(a)\" @tag(a://b)\n" +
+    "// eof no newline"
+  let (tokens, comments) = match @syntax.tokenize_with_comments(src) {
+    Ok(res) => res
+    Err(err) => fail("lex error: \{@syntax.SyntaxError::Lex(err).message()}")
+  }
+  // tokenize() must stay identical to tokenize_with_comments().0
+  match @syntax.tokenize(src) {
+    Ok(plain_tokens) => assert_eq(tokens, plain_tokens)
+    Err(err) =>
+      fail("plain tokenize error: \{@syntax.SyntaxError::Lex(err).message()}")
+  }
+  assert_eq(comments.length(), 3)
+  assert_eq(comments[0].text, "// first")
+  assert_eq(comments[0].span.start, { offset: 0, line: 1, column: 1, })
+  assert_eq(comments[0].span.end, { offset: 8, line: 1, column: 9, })
+  assert_eq(comments[1].text, "// inline 中文")
+  assert_eq(comments[1].span.start.line, 2)
+  assert_eq(comments[1].span.end.line, 2)
+  assert_eq(comments[1].span.end.offset - comments[1].span.start.offset, 16)
+  assert_eq(comments[2].text, "// eof no newline")
+  assert_eq(comments[2].span.start.line, 9)
+}
+
+///|
+test "formats file header, pre-package attrs, package, and imports with comments" {
+  let input =
+    #|// Copyright 2026 MoonCue
+    #|// All rights reserved.
+    #|
+    #|
+    #|package app // main package
+    #|
+    #|// Standard library
+    #|import "strings" // str helper
+    #|// Grouped imports
+    #|import (
+    #|  // JSON codec
+    #|  "encoding/json" // json
+    #|
+    #|  // Math alias
+    #|  m "math"
+    #|  // trailing import note
+    #|) // end imports
+    #|
+    #|// App name
+    #|name: "api"
+  let expected = "// Copyright 2026 MoonCue\n" +
+    "// All rights reserved.\n" +
+    "\n" +
+    "package app // main package\n" +
+    "\n" +
+    "// Standard library\n" +
+    "import \"strings\" // str helper\n" +
+    "// Grouped imports\n" +
+    "import (\n" +
+    "\t// JSON codec\n" +
+    "\t\"encoding/json\" // json\n" +
+    "\n" +
+    "\t// Math alias\n" +
+    "\tm \"math\"\n" +
+    "\t// trailing import note\n" +
+    ") // end imports\n" +
+    "\n" +
+    "// App name\n" +
+    "name: \"api\"\n"
+  assert_format_comments(input, expected)
+
+  // Doc comment directly attached to package (no blank line) + pre-package attr
+  let attached = "// Header\n\n@if(prod) // build tag\n// Package doc\npackage app\n"
+  let expected_attached = "// Header\n\n@if(prod) // build tag\n\n// Package doc\npackage app\n"
+  assert_format_comments(attached, expected_attached)
+
+  // Empty grouped import with comment
+  assert_format_comments(
+    "import (\n// no imports yet\n)\n", "import (\n\t// no imports yet\n)\n",
+  )
+}
+
+///|
+test "formats leading, between, inline, and same-line sibling comments on fields" {
+  let input =
+    #|// Leading field comment
+    #|host: "127.0.0.1" // loopback
+    #|a: 1, // note after comma
+    #|
+    #|
+    #|// Detached group comment
+    #|
+    #|port: 8080 // HTTP port
+    #|x: 1, y: 2 // comment belongs to y
+  let expected = "// Leading field comment\n" +
+    "host: \"127.0.0.1\" // loopback\n" +
+    "a: 1 // note after comma\n" +
+    "\n" +
+    "// Detached group comment\n" +
+    "\n" +
+    "port: 8080 // HTTP port\n" +
+    "x: 1\n" +
+    "y: 2 // comment belongs to y\n"
+  assert_format_comments(input, expected)
+}
+
+///|
+test "formats comments inside nested structs, empty structs, and after closing braces" {
+  let input =
+    #|server: { // server block
+    #|  // Listening port
+    #|  port: 8080 // HTTP port
+    #|
+    #|  empty: {
+    #|    // todo
+    #|  } // empty struct
+    #|  nested: { a: 1 } // single-line nested
+    #|
+    #|  // trailing inside server
+    #|} @go(Server) // end server
+  let expected = "server: { // server block\n" +
+    "\t// Listening port\n" +
+    "\tport: 8080 // HTTP port\n" +
+    "\tempty: {\n" +
+    "\t\t// todo\n" +
+    "\t} // empty struct\n" +
+    "\tnested: {\n" +
+    "\t\ta: 1\n" +
+    "\t} // single-line nested\n" +
+    "\n" +
+    "\t// trailing inside server\n" +
+    "} @go(Server) // end server\n"
+  assert_format_comments(input, expected)
+}
+
+///|
+test "formats comments inside lists, empty lists, ellipses, and comprehensions" {
+  let input =
+    #|emptyList: [
+    #|  // nothing here yet
+    #|] // end empty
+    #|nums: [
+    #|  // first item
+    #|  1, // one
+    #|  2,
+    #|  // open tail
+    #|  ...int, // more ints
+    #|  // after ellipsis
+    #|]
+    #|bareOpen: [
+    #|  1,
+    #|  // trailing open
+    #|  ...
+    #|]
+    #|compList: [
+    #|  for x in nums {
+    #|    // double it
+    #|    x * 2 // doubled
+    #|  },
+    #|]
+    #|// struct comprehension
+    #|for k, v in items if v != null {
+    #|  // dynamic key
+    #|  (k): v // value
+    #|}
+    #|if true {
+    #|  // empty comprehension body
+    #|}
+  let expected = "emptyList: [\n" +
+    "\t// nothing here yet\n" +
+    "] // end empty\n" +
+    "nums: [\n" +
+    "\t// first item\n" +
+    "\t1, // one\n" +
+    "\t2,\n" +
+    "\t// open tail\n" +
+    "\t...int, // more ints\n" +
+    "\t// after ellipsis\n" +
+    "]\n" +
+    "bareOpen: [\n" +
+    "\t1,\n" +
+    "\t...,\n" +
+    "\t// trailing open\n" +
+    "]\n" +
+    "compList: [\n" +
+    "\tfor x in nums {\n" +
+    "\t\t// double it\n" +
+    "\t\tx * 2 // doubled\n" +
+    "\t},\n" +
+    "]\n" +
+    "// struct comprehension\n" +
+    "for k, v in items if v != null {\n" +
+    "\t// dynamic key\n" +
+    "\t(k): v // value\n" +
+    "}\n" +
+    "if true {\n" +
+    "\t// empty comprehension body\n" +
+    "}\n"
+  assert_format_comments(input, expected)
+}
+
+///|
+test "formats comments in binary chains, calls, EOF, comment-only files, and string slashes" {
+  // Binary chain & call arguments with comments
+  let exprs =
+    #|srv: #Base & // base schema
+    #|  {
+    #|    port: 8080
+    #|  }
+    #|sum: a +
+    #|  // add b
+    #|  b
+    #|joined: strings.Join(
+    #|  // parts
+    #|  parts, // list
+    #|  ",",
+    #|)
+    #|
+    #|// EOF comment
+  let expected_exprs = "srv: #Base & // base schema\n" +
+    "{\n" +
+    "\tport: 8080\n" +
+    "}\n" +
+    "sum: a +\n" +
+    "// add b\n" +
+    "b\n" +
+    "joined: strings.Join(\n" +
+    "\t// parts\n" +
+    "\tparts, // list\n" +
+    "\t\",\",\n" +
+    ")\n" +
+    "\n" +
+    "// EOF comment\n"
+  assert_format_comments(exprs, expected_exprs)
+
+  // Comment-only files (single, multi-block, CRLF)
+  assert_format_comments("// License header\n", "// License header\n")
+  assert_format_comments(
+    "  // Line 1\r\n// Line 2\r\n\r\n\r\n// Block 2", "// Line 1\n// Line 2\n\n// Block 2\n",
+  )
+
+  // Slashes inside strings/raw/multiline strings are NOT comments
+  let slashes =
+    #|// real comment
+    #|url: "https://example.com//path" // trailing
+    #|raw: #"http://a//b"#
+    #|multi: """
+    #|  // literal slash line
+    #|  """
+    #|interp: "https://\(host)//v1"
+  let expected_slashes = "// real comment\n" +
+    "url: \"https://example.com//path\" // trailing\n" +
+    "raw: \"http://a//b\"\n" +
+    "multi: \"// literal slash line\"\n" +
+    "interp: \"https://\\(host)//v1\"\n"
+  assert_format_comments(slashes, expected_slashes)
+
+  // Empty comment array produces identical output to format_file
+  let parsed = match @syntax.parse_file("package p\na: 1\n") {
+    Ok(f) => f
+    Err(err) => fail(err.message())
+  }
+  assert_eq(
+    @syntax.format_file_with_comments(parsed, []),
+    @syntax.format_file(parsed),
+  )
+}
+
+///|
+test "formats comments inside parentheses without drifting ownership and stays idempotent" {
+  // Inline comment after `(` must remain owned by `a`, never drifting to `b`
+  assert_format_comments(
+    "a: ( // 属于 a\n1), b: 2", "a: ( // 属于 a\n\t1\n)\nb: 2\n",
+  )
+
+  // Leading, inline, and trailing comments inside parentheses
+  let full =
+    #|a: (
+    #|  // lead
+    #|  1 // inline
+    #|  // trail
+    #|), b: 2
+  let expected_full = "a: (\n" +
+    "\t// lead\n" +
+    "\t1 // inline\n" +
+    "\t// trail\n" +
+    ")\n" +
+    "b: 2\n"
+  assert_format_comments(full, expected_full)
+
+  // Nested parentheses with comments preserve ownership and are idempotent
+  let nested =
+    #|a: ( // outer
+    #|  ( // inner
+    #|    1 + 2 // sum
+    #|  ) // after inner
+    #|), b: 2
+  let expected_nested = "a: ( // outer\n" +
+    "\t( // inner\n" +
+    "\t\t1 + 2 // sum\n" +
+    "\t) // after inner\n" +
+    ")\n" +
+    "b: 2\n"
+  assert_format_comments(nested, expected_nested)
+
+  // Parenthesized expression with comments in higher-precedence context does not double-wrap
+  assert_format_comments(
+    "x: ( // group\n  a | b\n) & c", "x: ( // group\n\ta | b\n) & c\n",
+  )
+
+  // Comment-free parens still unwrap cleanly, and outside comment stays outside
+  assert_format_comments("a: ((1)) // outside\nb: 2", "a: 1 // outside\nb: 2\n")
+}

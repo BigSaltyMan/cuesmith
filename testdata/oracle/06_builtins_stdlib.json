@@ -1,0 +1,463 @@
+[
+  {
+    "id": "s06_global_len_all_types",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "lList: len([1, 2, 3])\nlStruct: len({a: 1, b: 2})\nlStr: len(\"hello\")\nlBytes: len('abcd')\n"
+    },
+    "expected_json": {"lList": 3, "lStruct": 2, "lStr": 5, "lBytes": 4}
+  },
+  {
+    "id": "s06_global_and_or",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "merged: and([{a: 1}, {b: 2}])\nchoice: or([\"a\", \"b\", \"c\"]) & \"b\"\n"
+    },
+    "expected_json": {"merged": {"a": 1, "b": 2}, "choice": "b"}
+  },
+  {
+    "id": "s06_global_div_mod_quo_rem_pos",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "d: div(7, 3)\nm: mod(7, 3)\nq: quo(7, 3)\nr: rem(7, 3)\n"
+    },
+    "expected_json": {"d": 2, "m": 1, "q": 2, "r": 1}
+  },
+  {
+    "id": "s06_global_div_mod_quo_rem_neg",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "d: div(-7, 3)\nm: mod(-7, 3)\nq: quo(-7, 3)\nr: rem(-7, 3)\n"
+    },
+    "expected_json": {"d": -3, "m": 2, "q": -2, "r": -1}
+  },
+  {
+    "id": "s06_global_div_by_zero_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "bad: div(10, 0)\n"
+    },
+    "expected_error_paths": ["bad"]
+  },
+  {
+    "id": "s06_global_matchN_exact_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "x: matchN(1, [>0, >10]) & 5\n"
+    },
+    "expected_json": {"x": 5}
+  },
+  {
+    "id": "s06_global_matchN_exact_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "x: matchN(1, [>0, >10]) & 20\n"
+    },
+    "expected_error_paths": ["x"]
+  },
+  {
+    "id": "s06_global_matchN_range_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "x: matchN(>=1 & <=2, [int, >0, >100]) & 50\n"
+    },
+    "expected_json": {"x": 50}
+  },
+  {
+    "id": "s06_global_matchN_zero_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "x: matchN(0, [string, bool]) & 42\n"
+    },
+    "expected_json": {"x": 42}
+  },
+  {
+    "id": "s06_global_matchN_disj_pruning_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "x: (\"bad\" | 42) & matchN(1, [int, >100])\n"
+    },
+    "expected_json": {"x": 42}
+  },
+  {
+    "id": "s06_strings_predicates_case_trim",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"strings\"\n\npref: strings.HasPrefix(\"mooncue\", \"moon\")\nsuff: strings.HasSuffix(\"mooncue\", \"cue\")\ncont: strings.Contains(\"mooncue\", \"nc\")\nlow: strings.ToLower(\"AbC\")\nup: strings.ToUpper(\"AbC\")\ntrim: strings.TrimSpace(\"  hi \\t\\n\")\n"
+    },
+    "expected_json": {"pref": true, "suff": true, "cont": true, "low": "abc", "up": "ABC", "trim": "hi"}
+  },
+  {
+    "id": "s06_strings_split_join_replace_slice",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"strings\"\n\nparts: strings.Split(\"a,b,c\", \",\")\njoined: strings.Join([\"x\", \"y\", \"z\"], \"-\")\nrep: strings.Replace(\"foo-bar-foo\", \"foo\", \"baz\", 1)\nbs: strings.ByteSlice(\"abcdef\", 1, 4)\n"
+    },
+    "expected_json": {"parts": ["a", "b", "c"], "joined": "x-y-z", "rep": "baz-bar-foo", "bs": "YmNk"}
+  },
+  {
+    "id": "s06_strings_runes_validator_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"strings\"\n\nname: strings.MinRunes(2) & strings.MaxRunes(4) & \"你好世界\"\n"
+    },
+    "expected_json": {"name": "你好世界"}
+  },
+  {
+    "id": "s06_strings_minrunes_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"strings\"\n\nname: strings.MinRunes(5) & \"hi\"\n"
+    },
+    "expected_error_paths": ["name"]
+  },
+  {
+    "id": "s06_strings_maxrunes_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"strings\"\n\nname: strings.MaxRunes(2) & \"hello\"\n"
+    },
+    "expected_error_paths": ["name"]
+  },
+  {
+    "id": "s06_list_ops_basic",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"list\"\n\nhas: list.Contains([1, 2, 3], 2)\ncat: list.Concat([[1, 2], [3]])\nflat: list.FlattenN([[1, [2]], [3]], 2)\nsl: list.Slice([10, 20, 30, 40], 1, 3)\nrep: list.Repeat([1, 2], 2)\n"
+    },
+    "expected_json": {"has": true, "cat": [1, 2, 3], "flat": [1, 2, 3], "sl": [20, 30], "rep": [1, 2, 1, 2]}
+  },
+  {
+    "id": "s06_list_sort_orders",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"list\"\n\nasc: list.Sort([3, 1, 2], list.Ascending)\ndesc: list.Sort([3, 1, 2], list.Descending)\nstrs: list.SortStrings([\"b\", \"a\", \"c\"])\n"
+    },
+    "expected_json": {"asc": [1, 2, 3], "desc": [3, 2, 1], "strs": ["a", "b", "c"]}
+  },
+  {
+    "id": "s06_list_validators_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"list\"\n\nitems: list.UniqueItems() & list.MinItems(2) & list.MaxItems(4) & [\"a\", \"b\", \"c\"]\n"
+    },
+    "expected_json": {"items": ["a", "b", "c"]}
+  },
+  {
+    "id": "s06_list_unique_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"list\"\n\nitems: list.UniqueItems() & [1, 2, 1]\n"
+    },
+    "expected_error_paths": ["items"]
+  },
+  {
+    "id": "s06_list_minitems_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"list\"\n\nitems: list.MinItems(3) & [1, 2]\n"
+    },
+    "expected_error_paths": ["items"]
+  },
+  {
+    "id": "s06_math_ops",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"math\"\n\na: math.Abs(-7)\nc: math.Ceil(2.1)\nf: math.Floor(2.9)\nr: math.Round(2.6)\np: math.Pow(2, 10)\ns: math.Sqrt(9)\npiFloor: math.Floor(math.Pi)\n"
+    },
+    "expected_json": {"a": 7, "c": 3, "f": 2, "r": 3, "p": 1024, "s": 3, "piFloor": 3}
+  },
+  {
+    "id": "s06_math_multipleof_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"math\"\n\nn: math.MultipleOf(5) & 25\n"
+    },
+    "expected_json": {"n": 25}
+  },
+  {
+    "id": "s06_math_multipleof_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"math\"\n\nn: math.MultipleOf(5) & 23\n"
+    },
+    "expected_error_paths": ["n"]
+  },
+  {
+    "id": "s06_struct_fields_validators_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"struct\"\n\nobj: struct.MinFields(1) & struct.MaxFields(3) & {a: 1, b: 2}\n"
+    },
+    "expected_json": {"obj": {"a": 1, "b": 2}}
+  },
+  {
+    "id": "s06_struct_minfields_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"struct\"\n\nobj: struct.MinFields(2) & {a: 1}\n"
+    },
+    "expected_error_paths": ["obj"]
+  },
+  {
+    "id": "s06_struct_maxfields_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"struct\"\n\nobj: struct.MaxFields(1) & {a: 1, b: 2}\n"
+    },
+    "expected_error_paths": ["obj"]
+  },
+  {
+    "id": "s06_regexp_ops_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"regexp\"\n\nm: regexp.Match(\"^[a-z]+$\", \"hello\")\nf: regexp.Find(\"[0-9]+\", \"port=8080\")\npat: regexp.Valid & \"^[a-z]+$\"\n"
+    },
+    "expected_json": {"m": true, "f": "8080", "pat": "^[a-z]+$"}
+  },
+  {
+    "id": "s06_regexp_valid_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"regexp\"\n\npat: regexp.Valid & \"[unclosed\"\n"
+    },
+    "expected_error_paths": ["pat"]
+  },
+  {
+    "id": "s06_json_marshal_unmarshal_indent",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"encoding/json\"\n\nm: json.Marshal({a: 1, b: \"x\"})\nu: json.Unmarshal(\"{\\\"k\\\": [1, 2]}\")\ni: json.Indent(\"{\\\"a\\\":1}\", \"\", \"  \")\n"
+    },
+    "expected_json": {"m": "{\"a\":1,\"b\":\"x\"}", "u": {"k": [1, 2]}, "i": "{\n  \"a\": 1\n}"}
+  },
+  {
+    "id": "s06_json_validate_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"encoding/json\"\n\n#S: {port: int & >0}\nraw: json.Validate(#S) & \"{\\\"port\\\": 80}\"\n"
+    },
+    "expected_json": {"raw": "{\"port\": 80}"}
+  },
+  {
+    "id": "s06_json_validate_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"encoding/json\"\n\n#S: {port: int & >0}\nraw: json.Validate(#S) & \"{\\\"port\\\": -5}\"\n"
+    },
+    "expected_error_paths": ["raw"]
+  },
+  {
+    "id": "s06_yaml_marshal_unmarshal_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import (\n\t\"encoding/yaml\"\n\t\"strings\"\n)\n\nm: strings.TrimSpace(yaml.Marshal({a: 1}))\nu: yaml.Unmarshal(\"host: localhost\\nport: 8080\\n\")\nrt: yaml.Unmarshal(yaml.Marshal({k: \"v\", n: 3}))\n"
+    },
+    "expected_json": {"m": "a: 1", "u": {"host": "localhost", "port": 8080}, "rt": {"k": "v", "n": 3}}
+  },
+  {
+    "id": "s06_yaml_marshal_trailing_newline_diff",
+    "scope": "known_diff",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"encoding/yaml\"\n\nm: yaml.Marshal({a: 1})\n"
+    },
+    "expected_json": {"m": "a: 1"}
+  },
+  {
+    "id": "s06_yaml_validate_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"encoding/yaml\"\n\n#S: {name: string}\nraw: yaml.Validate(#S) & \"name: moon\\n\"\n"
+    },
+    "expected_json": {"raw": "name: moon\n"}
+  },
+  {
+    "id": "s06_yaml_validate_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"encoding/yaml\"\n\n#S: {port: int}\nraw: yaml.Validate(#S) & \"port: not-int\\n\"\n"
+    },
+    "expected_error_paths": ["raw"]
+  },
+  {
+    "id": "s06_base64_encode_decode_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"encoding/base64\"\n\nenc: base64.Encode(null, \"hello\")\ndec: base64.Decode(null, \"aGVsbG8=\")\n"
+    },
+    "expected_json": {"enc": "aGVsbG8=", "dec": "aGVsbG8="}
+  },
+  {
+    "id": "s06_base64_decode_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"encoding/base64\"\n\ndec: base64.Decode(null, \"!!!not-base64!!!\")\n"
+    },
+    "expected_error_paths": ["dec"]
+  },
+  {
+    "id": "s06_hex_encode_decode_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"encoding/hex\"\n\nenc: hex.Encode(\"abc\")\ndec: hex.Decode(\"616263\")\n"
+    },
+    "expected_json": {"enc": "616263", "dec": "YWJj"}
+  },
+  {
+    "id": "s06_hex_decode_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"encoding/hex\"\n\ndec: hex.Decode(\"zzzz\")\n"
+    },
+    "expected_error_paths": ["dec"]
+  },
+  {
+    "id": "s06_net_validators_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"net\"\n\nip: net.IP & \"192.168.1.1\"\nv4: net.IPv4 & \"10.0.0.1\"\nv6: net.IPv6 & \"2001:db8::1\"\ncidr: net.IPCIDR & \"10.0.0.0/24\"\nfqdn: net.FQDN & \"api.example.com\"\n"
+    },
+    "expected_json": {
+      "ip": "192.168.1.1",
+      "v4": "10.0.0.1",
+      "v6": "2001:db8::1",
+      "cidr": "10.0.0.0/24",
+      "fqdn": "api.example.com"
+    }
+  },
+  {
+    "id": "s06_net_ipv4_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"net\"\n\nv4: net.IPv4 & \"999.0.0.1\"\n"
+    },
+    "expected_error_paths": ["v4"]
+  },
+  {
+    "id": "s06_net_cidr_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"net\"\n\ncidr: net.IPCIDR & \"10.0.0.1/99\"\n"
+    },
+    "expected_error_paths": ["cidr"]
+  },
+  {
+    "id": "s06_time_validators_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"time\"\n\nts: time.Time & \"2025-06-15T10:30:00Z\"\ndur: time.Duration & \"5m30s\"\ndate: time.Format(\"2006-01-02\") & \"2025-06-15\"\nrfc: time.Format(time.RFC3339) & \"2025-06-15T10:30:00Z\"\n"
+    },
+    "expected_json": {
+      "ts": "2025-06-15T10:30:00Z",
+      "dur": "5m30s",
+      "date": "2025-06-15",
+      "rfc": "2025-06-15T10:30:00Z"
+    }
+  },
+  {
+    "id": "s06_time_rfc3339_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"time\"\n\nts: time.Time & \"not-a-timestamp\"\n"
+    },
+    "expected_error_paths": ["ts"]
+  },
+  {
+    "id": "s06_time_duration_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"time\"\n\ndur: time.Duration & \"5weeks\"\n"
+    },
+    "expected_error_paths": ["dur"]
+  }
+]

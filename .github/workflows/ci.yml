@@ -45,3 +45,124 @@ jobs:
 
       - name: Run tests (native)
         run: moon test --target native
+
+  cli-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MoonBit (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Install MoonBit (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.moon\bin"
+
+      - name: Show MoonBit toolchain version
+        shell: bash
+        if: runner.os != 'Windows'
+        run: |
+          moon version --all
+          python3 --version
+
+      - name: Show MoonBit toolchain version (Windows)
+        shell: pwsh
+        if: runner.os == 'Windows'
+        run: |
+          moon version --all
+          python --version
+
+      - name: Build native CLI (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          BIN="$(python3 scripts/build_cli.py)"
+          echo "MOONCUE_BIN=$BIN" >> "$GITHUB_ENV"
+
+      - name: Build native CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = (python scripts/build_cli.py).Trim()
+          Add-Content -Path $env:GITHUB_ENV -Value "MOONCUE_BIN=$bin"
+
+      - name: Run native CLI E2E tests (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 scripts/test_cli_native.py
+
+      - name: Run native CLI E2E tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/test_cli_native.py
+
+      - name: Run differential oracle self-check (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 scripts/differential_oracle.py --mode self --mooncue-bin "$MOONCUE_BIN"
+
+      - name: Run differential oracle self-check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/differential_oracle.py --mode self --mooncue-bin "$env:MOONCUE_BIN"
+
+  differential-oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Build native CLI
+        run: |
+          BIN="$(python3 scripts/build_cli.py)"
+          echo "MOONCUE_BIN=$BIN" >> "$GITHUB_ENV"
+
+      - name: Install pinned official CUE v0.12.1
+        run: |
+          set -euo pipefail
+          CUE_VERSION="v0.12.1"
+          CUE_ARCHIVE="cue_${CUE_VERSION}_linux_amd64.tar.gz"
+          CUE_SHA256="40ef0a84594494c953945fb297842d3168c92170694928c9565cc0b581235ac5"
+          CUE_DIR="${RUNNER_TEMP}/cue-${CUE_VERSION}"
+          mkdir -p "${CUE_DIR}"
+          curl -fsSL "https://github.com/cue-lang/cue/releases/download/${CUE_VERSION}/${CUE_ARCHIVE}" -o "${CUE_DIR}/${CUE_ARCHIVE}"
+          echo "${CUE_SHA256}  ${CUE_DIR}/${CUE_ARCHIVE}" | sha256sum -c -
+          tar -xzf "${CUE_DIR}/${CUE_ARCHIVE}" -C "${CUE_DIR}" cue
+          chmod +x "${CUE_DIR}/cue"
+          echo "${CUE_DIR}" >> "$GITHUB_PATH"
+
+      - name: Show toolchain and CLI versions
+        run: |
+          moon version --all
+          cue version
+          "$MOONCUE_BIN" --version
+
+      - name: Run differential oracle against official CUE v0.12.1
+        run: python3 scripts/differential_oracle.py --mode oracle --mooncue-bin "$MOONCUE_BIN"

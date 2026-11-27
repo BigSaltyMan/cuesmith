@@ -1,0 +1,307 @@
+[
+  {
+    "id": "s04_def_closed_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#User: {\n\tname: string\n\tage: int\n}\nu: #User & {name: \"ada\", age: 36}\n"
+    },
+    "expected_json": {"u": {"name": "ada", "age": 36}}
+  },
+  {
+    "id": "s04_def_closed_extra_field_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#User: {\n\tname: string\n}\nu: #User & {name: \"ada\", extra: 1}\n"
+    },
+    "expected_error_paths": ["u.extra"]
+  },
+  {
+    "id": "s04_def_recursive_closed_nested_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#App: {\n\tdb: {\n\t\thost: string\n\t}\n}\na: #App & {db: {host: \"pg\", bogus: true}}\n"
+    },
+    "expected_error_paths": ["a.db.bogus"]
+  },
+  {
+    "id": "s04_def_recursive_closed_list_elem_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#Config: {\n\titems: [...{id: int}]\n}\nc: #Config & {items: [{id: 1, bad: 2}]}\n"
+    },
+    "expected_error_paths": ["c.items.0.bad"]
+  },
+  {
+    "id": "s04_hidden_def_closed_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "_#Secret: {\n\ttoken: string\n}\ns: _#Secret & {token: \"xyz\"}\n"
+    },
+    "expected_json": {"s": {"token": "xyz"}}
+  },
+  {
+    "id": "s04_hidden_def_closed_extra_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "_#Secret: {\n\ttoken: string\n}\ns: _#Secret & {token: \"xyz\", leak: 1}\n"
+    },
+    "expected_error_paths": ["s.leak"]
+  },
+  {
+    "id": "s04_close_builtin_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "x: close({a: int, b: string}) & {a: 1, b: \"hi\"}\n"
+    },
+    "expected_json": {"x": {"a": 1, "b": "hi"}}
+  },
+  {
+    "id": "s04_close_builtin_extra_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "x: close({a: int}) & {a: 1, extra: 2}\n"
+    },
+    "expected_error_paths": ["x.extra"]
+  },
+  {
+    "id": "s04_def_open_ellipsis_escape",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Open: {\n\tid: int\n\t...\n}\nx: #Open & {id: 1, extra: \"allowed\"}\n"
+    },
+    "expected_json": {"x": {"id": 1, "extra": "allowed"}}
+  },
+  {
+    "id": "s04_def_nested_ellipsis_escape",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Outer: {\n\tmeta: {\n\t\tversion: int\n\t\t...\n\t}\n}\nx: #Outer & {meta: {version: 2, note: \"ok\"}}\n"
+    },
+    "expected_json": {"x": {"meta": {"version": 2, "note": "ok"}}}
+  },
+  {
+    "id": "s04_def_conjunction_rejects_extra_closed",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#A: {a: int}\n#B: {b: string}\nx: #A & #B & {a: 1, b: \"x\"}\n"
+    },
+    "expected_error_paths": ["x"]
+  },
+  {
+    "id": "s04_def_embed_allows_union_of_fields",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#A: {a: int}\n#B: {b: string}\n#AB: {\n\t#A\n\t#B\n}\nx: #AB & {a: 1, b: \"x\"}\n"
+    },
+    "expected_json": {"x": {"a": 1, "b": "x"}}
+  },
+  {
+    "id": "s04_pattern_string_map_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Counts: [string]: int & >=0\nc: #Counts & {apples: 3, pears: 5}\n"
+    },
+    "expected_json": {"c": {"apples": 3, "pears": 5}}
+  },
+  {
+    "id": "s04_pattern_string_map_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#Counts: [string]: int & >=0\nc: #Counts & {apples: -2}\n"
+    },
+    "expected_error_paths": ["c.apples"]
+  },
+  {
+    "id": "s04_pattern_regex_key_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#XMap: [=~\"^x_\"]: int\nm: #XMap & {x_one: 1, x_two: 2}\n"
+    },
+    "expected_json": {"m": {"x_one": 1, "x_two": 2}}
+  },
+  {
+    "id": "s04_pattern_regex_key_disallowed_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#XMap: [=~\"^x_\"]: int\nm: #XMap & {x_one: 1, y_bad: 2}\n"
+    },
+    "expected_error_paths": ["m.y_bad"]
+  },
+  {
+    "id": "s04_pattern_regex_val_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#XMap: [=~\"^x_\"]: int\nm: #XMap & {x_one: \"str\"}\n"
+    },
+    "expected_error_paths": ["m.x_one"]
+  },
+  {
+    "id": "s04_pattern_aliased_key_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Services: [K=string]: {\n\tname: K\n\tport: int\n}\nsvcs: #Services & {\n\tapi: {port: 8080}\n\tweb: {port: 80}\n}\n"
+    },
+    "expected_json": {
+      "svcs": {
+        "api": {"name": "api", "port": 8080},
+        "web": {"name": "web", "port": 80}
+      }
+    }
+  },
+  {
+    "id": "s04_pattern_aliased_key_conflict_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#Services: [K=string]: {\n\tname: K\n}\nsvcs: #Services & {\n\tapi: {name: \"wrong\"}\n}\n"
+    },
+    "expected_error_paths": ["svcs.api.name"]
+  },
+  {
+    "id": "s04_pattern_multiple_overlapping_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "m: {\n\t[string]: int\n\t[=~\"^pos_\"]: >0\n\tpos_a: 5\n\tneg_b: -3\n}\n"
+    },
+    "expected_json": {"m": {"pos_a": 5, "neg_b": -3}}
+  },
+  {
+    "id": "s04_pattern_multiple_overlapping_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "m: {\n\t[string]: int\n\t[=~\"^pos_\"]: >0\n\tpos_a: -1\n}\n"
+    },
+    "expected_error_paths": ["m.pos_a"]
+  },
+  {
+    "id": "s04_optional_field_omitted_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Item: {\n\tid: int\n\tnote?: string\n}\nx: #Item & {id: 1}\n"
+    },
+    "expected_json": {"x": {"id": 1}}
+  },
+  {
+    "id": "s04_optional_field_present_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Item: {\n\tid: int\n\tnote?: string\n}\nx: #Item & {id: 1, note: \"hi\"}\n"
+    },
+    "expected_json": {"x": {"id": 1, "note": "hi"}}
+  },
+  {
+    "id": "s04_optional_field_wrong_type_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#Item: {\n\tid: int\n\tnote?: string\n}\nx: #Item & {id: 1, note: 99}\n"
+    },
+    "expected_error_paths": ["x.note"]
+  },
+  {
+    "id": "s04_required_field_present_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Req: {\n\tid!: int\n\ttag?: string\n}\nx: #Req & {id: 7}\n"
+    },
+    "expected_json": {"x": {"id": 7}}
+  },
+  {
+    "id": "s04_required_field_missing_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#Req: {\n\tid!: int\n\ttag?: string\n}\nx: #Req & {tag: \"only-opt\"}\n"
+    },
+    "expected_error_paths": ["x.id"]
+  },
+  {
+    "id": "s04_required_with_default_missing_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#Req: {\n\tname!: *\"anon\" | string\n}\nx: #Req & {}\n"
+    },
+    "expected_error_paths": ["x.name"]
+  },
+  {
+    "id": "s04_required_nested_missing_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#Wrap: {\n\tinner: {\n\t\tkey!: string\n\t}\n}\nx: #Wrap & {inner: {}}\n"
+    },
+    "expected_error_paths": ["x.inner.key"]
+  },
+  {
+    "id": "s04_hidden_field_not_exported",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "_secret: 42\npublic: _secret + 1\n"
+    },
+    "expected_json": {"public": 43}
+  },
+  {
+    "id": "s04_def_field_not_exported",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Schema: {a: int}\nval: #Schema & {a: 10}\n"
+    },
+    "expected_json": {"val": {"a": 10}}
+  }
+]

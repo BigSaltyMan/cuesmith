@@ -1037,3 +1037,490 @@ test "check_concrete_with_budget and export_json_value_with_budget thread valida
     Ok(_) => fail("expected ValueConflict from builtin validator")
   }
 }
+
+///|
+test "format_value_with_budget: self-contained imports round-trip and alias collision" {
+  let pkg_resolver = fn(
+    pkg : String,
+    fn_name : String,
+    args : Array[@eval.Value],
+    _budget : @eval.EvalBudget,
+  ) -> @eval.Value? {
+    if pkg == "strings" && fn_name == "MinRunes" && args.length() == 1 {
+      Some(
+        @eval.Value::Constrained(
+          @eval.Value::StringKind(
+            @eval.StringBounds::any(),
+            @eval.RegexConstraints::empty(),
+          ),
+          [@eval.ValidatorConstraint::Builtin("strings", "MinRunes", args)],
+        ),
+      )
+    } else if pkg == "list" && fn_name == "UniqueItems" && args.is_empty() {
+      Some(
+        @eval.Value::Constrained(
+          @eval.Value::List({ elems: [], tail: Some(@eval.Value::Top), }),
+          [@eval.ValidatorConstraint::Builtin("list", "UniqueItems", [])],
+        ),
+      )
+    } else {
+      None
+    }
+  }
+  let validator = fn(
+    pkg : String,
+    fn_name : String,
+    args : Array[@eval.Value],
+    cand : @eval.Value,
+    _budget : @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult {
+    if pkg == "strings" && fn_name == "MinRunes" && args.length() == 1 {
+      match (args[0], cand) {
+        (Int(min), String(s)) => {
+          let mut count = 0
+          for _ in s {
+            count += 1
+          }
+          if BigInt::from_int(count) >= min {
+            Pass
+          } else {
+            Fail([@eval.CueError::new(ValueConflict, "too short")])
+          }
+        }
+        _ => Pending
+      }
+    } else if pkg == "list" && fn_name == "UniqueItems" && args.is_empty() {
+      match cand {
+        List(l) if l.tail is None => Pass
+        _ => Pending
+      }
+    } else {
+      Unknown
+    }
+  }
+  let cfg = @eval.EvalConfig::new(pkg_resolver~, validator_resolver=validator)
+  // Case 1: plain self-contained import round-trip
+  let src1 =
+    #|import "strings"
+    #|#User: {
+    #|  name: strings.MinRunes(3)
+    #|}
+  let val1 = @eval.eval_source_with_config(src1, cfg)
+  let budget1 = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let formatted1 = match
+    @codec.format_value_with_budget(val1, budget1, include_imports=true) {
+    Ok(s) => s
+    Err(errs) => fail("unexpected format error: \{errs[0].format()}")
+  }
+  assert_true(formatted1.has_prefix("import \"strings\"\n\n"))
+  let reparsed1 = @eval.eval_source_with_config(formatted1, cfg)
+  assert_eq(reparsed1, val1)
+  // Case 2: field named `strings` forces deterministic alias `strings_1`
+  let src2 =
+    #|import s "strings"
+    #|import "list"
+    #|strings: "hi"
+    #|name: s.MinRunes(3)
+    #|tags: list.UniqueItems()
+  let val2 = @eval.eval_source_with_config(src2, cfg)
+  let budget2 = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let formatted2 = match
+    @codec.format_value_with_budget(val2, budget2, include_imports=true) {
+    Ok(s) => s
+    Err(errs) => fail("unexpected format error: \{errs[0].format()}")
+  }
+  assert_true(
+    formatted2.contains("import (\n  \"list\"\n  strings_1 \"strings\"\n)\n\n"),
+  )
+  assert_true(formatted2.contains("strings_1.MinRunes(3)"))
+  assert_true(formatted2.contains("list.UniqueItems()"))
+  let reparsed2 = @eval.eval_source_with_config(formatted2, cfg)
+  assert_eq(reparsed2, val2)
+  // Verify checking a concrete candidate against reparsed2 enforces strings.MinRunes(3)
+  let unified_bad = @eval.eval_sources_with_config(
+    [formatted2, "name: \"ab\"\ntags: [1, 2]"],
+    cfg,
+  )
+  match @codec.check_concrete(unified_bad, validator~) {
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    Ok(_) => fail("expected ValueConflict after round-trip")
+  }
+  let unified_ok = @eval.eval_sources_with_config(
+    [formatted2, "name: \"abc\"\ntags: [1, 2]"],
+    cfg,
+  )
+  assert_true(@codec.check_concrete(unified_ok, validator~) is Ok(_))
+}
+
+///|
+test "format_value_with_budget: max_output_bytes and depth ResourceLimit" {
+  let big_str = @eval.Value::String("abcdefghijklmnopqrstuvwxyz")
+  let small_budget = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 10,
+  })
+  match @codec.format_value_with_budget(big_str, small_budget) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(s) => fail("expected ResourceLimit, got \{s}")
+  }
+  // BigInt digit guard
+  let mut big_n = 1N
+  for _ in 0..<200 {
+    big_n = big_n * 10N
+  }
+  let int_budget = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 20,
+  })
+  match @codec.format_value_with_budget(@eval.Value::Int(big_n), int_budget) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(s) => fail("expected ResourceLimit for huge BigInt, got \{s}")
+  }
+  // Depth guard
+  let nested = @eval.Value::List({
+    elems: [
+      @eval.Value::List({
+        elems: [@eval.Value::List({ elems: [int_val(1)], tail: None, })],
+        tail: None,
+      }),
+    ],
+    tail: None,
+  })
+  let depth_budget = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_depth: 2,
+  })
+  match @codec.format_value_with_budget(nested, depth_budget) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(s) => fail("expected ResourceLimit for deep list, got \{s}")
+  }
+}
+
+///|
+test "format_value_with_budget: list.Ascending and list.Descending auto-import and collision alias" {
+  let make_cmp = fn(tag : String) -> @eval.Value {
+    @eval.Value::Struct(
+      @eval.StructValue::normalized(
+        [
+          {
+            name: tag,
+            kind: @syntax.IdentKind::Hidden,
+            constraint: @syntax.FieldConstraint::Normal,
+            value: @eval.Value::Null,
+          },
+        ],
+        [],
+        [],
+        false,
+      ),
+    )
+  }
+  let pkg_value_resolver = fn(
+    pkg : String,
+    member_name : String,
+    _budget : @eval.EvalBudget,
+  ) -> @eval.Value? {
+    if pkg == "list" && member_name == "Ascending" {
+      Some(make_cmp("_list.Ascending"))
+    } else if pkg == "list" && member_name == "Descending" {
+      Some(make_cmp("_list.Descending"))
+    } else {
+      None
+    }
+  }
+  let cfg = @eval.EvalConfig::new(pkg_value_resolver~)
+
+  // Plain case: import "list" and format list.Ascending / list.Descending
+  let src1 =
+    #|import "list"
+    #|order: list.Ascending
+    #|rev: list.Descending
+  let val1 = @eval.eval_source_with_config(src1, cfg)
+  assert_false(val1.is_bottom())
+  // Unbudgeted format_value also formats comparator sentinels cleanly
+  let plain = @codec.format_value(val1)
+  assert_true(plain.contains("order: list.Ascending"))
+  assert_true(plain.contains("rev: list.Descending"))
+  assert_false(plain.contains("_list.Ascending"))
+
+  let budget1 = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let formatted1 = match
+    @codec.format_value_with_budget(val1, budget1, include_imports=true) {
+    Ok(s) => s
+    Err(errs) => fail("unexpected format error: \{errs[0].format()}")
+  }
+  assert_true(formatted1.has_prefix("import \"list\"\n\n"))
+  assert_true(formatted1.contains("order: list.Ascending"))
+  assert_true(formatted1.contains("rev: list.Descending"))
+  assert_false(formatted1.contains("_list.Ascending"))
+  assert_eq(@eval.eval_source_with_config(formatted1, cfg), val1)
+
+  // Collision case: field named `list` forces alias `list_1`
+  let src2 =
+    #|import list_pkg "list"
+    #|list: "shadow"
+    #|order: list_pkg.Ascending
+    #|rev: list_pkg.Descending
+  let val2 = @eval.eval_source_with_config(src2, cfg)
+  assert_false(val2.is_bottom())
+  let budget2 = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let formatted2 = match
+    @codec.format_value_with_budget(val2, budget2, include_imports=true) {
+    Ok(s) => s
+    Err(errs) => fail("unexpected format error: \{errs[0].format()}")
+  }
+  assert_true(formatted2.has_prefix("import list_1 \"list\"\n\n"))
+  assert_true(formatted2.contains("list: \"shadow\""))
+  assert_true(formatted2.contains("order: list_1.Ascending"))
+  assert_true(formatted2.contains("rev: list_1.Descending"))
+  assert_eq(@eval.eval_source_with_config(formatted2, cfg), val2)
+}
+
+///|
+test "format_value_with_budget: pre-allocation guards for NumKind BigInt bounds and escaped String/Bytes" {
+  // 1000-digit BigInt inside NumKind lower, upper, and excluded bounds
+  let mut big_1000 = 1N
+  for _ in 0..<1000 {
+    big_1000 = big_1000 * 10N
+  }
+  let nb_lower : @eval.NumBounds = {
+    kind: @eval.NumKind::Int,
+    lower: Some((@eval.NumValue::Int(big_1000), true)),
+    upper: None,
+    excluded: [],
+  }
+  let nb_upper : @eval.NumBounds = {
+    kind: @eval.NumKind::Int,
+    lower: None,
+    upper: Some((@eval.NumValue::Int(big_1000), true)),
+    excluded: [],
+  }
+  let nb_excl : @eval.NumBounds = {
+    kind: @eval.NumKind::Int,
+    lower: None,
+    upper: None,
+    excluded: [@eval.NumValue::Int(big_1000)],
+  }
+  for nb in [nb_lower, nb_upper, nb_excl] {
+    let b = @eval.EvalBudget::new({
+      ..@eval.EvalLimits::default(),
+      max_output_bytes: 32,
+    })
+    match @codec.format_value_with_budget(@eval.Value::NumKind(nb), b) {
+      Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+      Ok(s) =>
+        fail("expected ResourceLimit for 1000-digit NumKind bound, got \{s}")
+    }
+  }
+  // Normal NumBounds formatting matches unbudgeted format_value identically
+  let normal_nb : @eval.NumBounds = {
+    kind: @eval.NumKind::Number,
+    lower: Some((@eval.NumValue::Int(1N), false)),
+    upper: Some((@eval.NumValue::Float(9.5), true)),
+    excluded: [@eval.NumValue::Int(5N)],
+  }
+  let normal_val = @eval.Value::NumKind(normal_nb)
+  assert_eq(
+    @codec.format_value_with_budget(
+      normal_val,
+      @eval.EvalBudget::new(@eval.EvalLimits::default()),
+    ),
+    Ok(@codec.format_value(normal_val)),
+  )
+
+  // Heavily-escaped Bytes: 10 raw bytes expand to 42 output bytes (`'\x01\x02...'`)
+  let ctrl_bytes = Bytes::makei(10, fn(i) { (i + 1).to_byte() })
+  let bytes_budget = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 20,
+  })
+  match
+    @codec.format_value_with_budget(
+      @eval.Value::Bytes(ctrl_bytes),
+      bytes_budget,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(s) => fail("expected ResourceLimit for escaped Bytes, got \{s}")
+  }
+  // Bytes formatting matches unbudgeted format_value identically
+  let sample_bytes = Bytes::from_array([
+    b'\x00', b'\x01', b'\x07', b'\x08', b'\x09', b'\x0a', b'\x0b', b'\x0c', b'\x0d',
+    b'\x27', b'\x5c', b'A', b'~', b'\x7f', b'\xff',
+  ])
+  let sample_bytes_val = @eval.Value::Bytes(sample_bytes)
+  assert_eq(
+    @codec.format_value_with_budget(
+      sample_bytes_val,
+      @eval.EvalBudget::new(@eval.EvalLimits::default()),
+    ),
+    Ok(@codec.format_value(sample_bytes_val)),
+  )
+
+  // Heavily-escaped String: 8 control chars (8 raw bytes) expand to 50 output bytes
+  let ctrl_str = "\u{01}\u{02}\u{03}\u{04}\u{05}\u{06}\u{0e}\u{0f}"
+  let str_budget = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 20,
+  })
+  match
+    @codec.format_value_with_budget(@eval.Value::String(ctrl_str), str_budget) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(s) => fail("expected ResourceLimit for escaped String, got \{s}")
+  }
+  // String formatting matches unbudgeted format_value identically across escapes + UTF-8
+  let sample_str = "\"\\\n\r\t\u{07}\u{08}\u{0c}\u{0b}\u{01}\u{7f}\u{85}中文🚀"
+  let sample_str_val = @eval.Value::String(sample_str)
+  assert_eq(
+    @codec.format_value_with_budget(
+      sample_str_val,
+      @eval.EvalBudget::new(@eval.EvalLimits::default()),
+    ),
+    Ok(@codec.format_value(sample_str_val)),
+  )
+}
+
+///|
+test "format_value_with_budget & export_json_value: exact BigInt digit pre-check beyond 1024 digits" {
+  // 10^1025 has 1026 decimal digits; `>=10^1025` is 1028 bytes (`>=` = 2 bytes + 1026 digits).
+  let mut p1025 = 1N
+  for _ in 0..<1025 {
+    p1025 = p1025 * 10N
+  }
+  let nb_ge_p1025 : @eval.NumBounds = {
+    kind: @eval.NumKind::Number,
+    lower: Some((@eval.NumValue::Int(p1025), true)),
+    upper: None,
+    excluded: [],
+  }
+  let val_ge_p1025 = @eval.Value::NumKind(nb_ge_p1025)
+  let b1027 = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 1027,
+  })
+  match @codec.format_value_with_budget(val_ge_p1025, b1027) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(s) =>
+      fail(
+        "expected ResourceLimit for >=10^1025 with max_output_bytes=1027, got len=\{s.length()}",
+      )
+  }
+  let b1028 = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 1028,
+  })
+  match @codec.format_value_with_budget(val_ge_p1025, b1028) {
+    Ok(s) => {
+      assert_eq(s.length(), 1028)
+      assert_true(s.has_prefix(">=1000"))
+    }
+    Err(errs) =>
+      fail(
+        "expected >=10^1025 to fit in 1028 bytes, got error: \{errs[0].format()}",
+      )
+  }
+
+  // 10^1025 - 1 has 1025 decimal digits; `>=` + 1025 digits = 1027 bytes.
+  let p1025_m1 = p1025 - 1N
+  let nb_ge_m1 : @eval.NumBounds = {
+    kind: @eval.NumKind::Number,
+    lower: Some((@eval.NumValue::Int(p1025_m1), true)),
+    upper: None,
+    excluded: [],
+  }
+  let val_ge_m1 = @eval.Value::NumKind(nb_ge_m1)
+  match
+    @codec.format_value_with_budget(
+      val_ge_m1,
+      @eval.EvalBudget::new({
+        ..@eval.EvalLimits::default(),
+        max_output_bytes: 1026,
+      }),
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(s) =>
+      fail(
+        "expected ResourceLimit for >=(10^1025-1) with max_output_bytes=1026, got len=\{s.length()}",
+      )
+  }
+  match
+    @codec.format_value_with_budget(
+      val_ge_m1,
+      @eval.EvalBudget::new({
+        ..@eval.EvalLimits::default(),
+        max_output_bytes: 1027,
+      }),
+    ) {
+    Ok(s) => {
+      assert_eq(s.length(), 1027)
+      assert_true(s.has_prefix(">=9999"))
+    }
+    Err(errs) =>
+      fail(
+        "expected >=(10^1025-1) to fit in 1027 bytes, got error: \{errs[0].format()}",
+      )
+  }
+
+  // Negative `-10^1025`: `>=-` (3 bytes) + 1026 digits = 1029 bytes.
+  let nb_ge_neg : @eval.NumBounds = {
+    kind: @eval.NumKind::Number,
+    lower: Some((@eval.NumValue::Int(-p1025), true)),
+    upper: None,
+    excluded: [],
+  }
+  let val_ge_neg = @eval.Value::NumKind(nb_ge_neg)
+  match
+    @codec.format_value_with_budget(
+      val_ge_neg,
+      @eval.EvalBudget::new({
+        ..@eval.EvalLimits::default(),
+        max_output_bytes: 1028,
+      }),
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(s) =>
+      fail(
+        "expected ResourceLimit for >=-10^1025 with max_output_bytes=1028, got len=\{s.length()}",
+      )
+  }
+  match
+    @codec.format_value_with_budget(
+      val_ge_neg,
+      @eval.EvalBudget::new({
+        ..@eval.EvalLimits::default(),
+        max_output_bytes: 1029,
+      }),
+    ) {
+    Ok(s) => {
+      assert_eq(s.length(), 1029)
+      assert_true(s.has_prefix(">=-1000"))
+    }
+    Err(errs) =>
+      fail(
+        "expected >=-10^1025 to fit in 1029 bytes, got error: \{errs[0].format()}",
+      )
+  }
+
+  // JsonWriter exact pre-check for 10^1025 (1026 bytes)
+  let j_fail = @codec.export_json_value(@eval.Value::Int(p1025), limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 1025,
+  })
+  match j_fail {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(s) =>
+      fail(
+        "expected ResourceLimit for JSON 10^1025 with max_output_bytes=1025, got len=\{s.length()}",
+      )
+  }
+  let j_ok = @codec.export_json_value(@eval.Value::Int(p1025), limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 1026,
+  })
+  match j_ok {
+    Ok(s) => assert_eq(s.length(), 1026)
+    Err(errs) =>
+      fail(
+        "expected JSON 10^1025 to fit in 1026 bytes, got error: \{errs[0].format()}",
+      )
+  }
+}

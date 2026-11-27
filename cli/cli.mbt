@@ -1,0 +1,1687 @@
+///|
+/// Maximum number of input files accepted in a single CLI invocation.
+pub const MAX_CLI_FILES : Int = 256
+
+///|
+/// Structured IO error returned by `CliIo` host callbacks.
+pub(all) enum CliIoError {
+  NotFound(String)
+  TooLarge(Int, Int)
+  InvalidUtf8(String, Int)
+  IoFailure(String)
+} derive(Eq, Debug)
+
+///|
+/// Pure target-agnostic IO interface for the MoonCUE CLI.
+///
+/// `read_file` and `read_stdin` receive the caller's remaining byte budget so
+/// host implementations can stop reading early before loading oversized inputs.
+pub(all) struct CliIo {
+  read_file : (String, Int) -> Result[String, CliIoError]
+  write_file_atomic : (String, String) -> Result[Unit, CliIoError]
+  read_stdin : (Int) -> Result[String, CliIoError]
+  write_stdout : (String) -> Result[Unit, CliIoError]
+  write_stderr : (String) -> Result[Unit, CliIoError]
+}
+
+///|
+priv enum InputKind {
+  Cue
+  Json
+  Yaml
+} derive(Eq)
+
+///|
+priv enum OutputFormat {
+  OutCue
+  OutJson
+  OutYaml
+} derive(Eq)
+
+///|
+priv struct InputSpec {
+  kind : InputKind
+  path : String
+  is_stdin : Bool
+  display : String
+}
+
+///|
+priv struct LoadedInput {
+  spec : InputSpec
+  content : String
+}
+
+///|
+priv struct TaggedError {
+  file : String
+  err : @eval.CueError
+}
+
+///|
+priv struct VetError {
+  file : String
+  path : Array[String]
+  kind : String
+  message : String
+  span : @syntax.Span?
+  text_line : String
+}
+
+///|
+priv struct ByteBudget {
+  mut remaining : Int64
+  limit : Int64
+}
+
+///|
+fn clamp_int64_to_int(v : Int64) -> Int {
+  if v > 2147483647L {
+    2147483647
+  } else if v < -2147483648L {
+    -2147483648
+  } else {
+    v.to_int()
+  }
+}
+
+///|
+fn ByteBudget::new(limit : Int) -> ByteBudget {
+  let lim = if limit < 0 { 0L } else { limit.to_int64() }
+  { remaining: lim, limit: lim, }
+}
+
+///|
+fn ByteBudget::remaining_int(self : ByteBudget) -> Int {
+  if self.remaining <= 0L {
+    0
+  } else {
+    clamp_int64_to_int(self.remaining)
+  }
+}
+
+///|
+fn utf8_char_len(ch : Char) -> Int64 {
+  let code = ch.to_int()
+  if code <= 0x7F {
+    1L
+  } else if code <= 0x7FF {
+    2L
+  } else if code <= 0xFFFF {
+    3L
+  } else {
+    4L
+  }
+}
+
+///|
+fn utf8_byte_len(s : String) -> Int64 {
+  let mut n = 0L
+  for ch in s {
+    n += utf8_char_len(ch)
+  }
+  n
+}
+
+///|
+fn ByteBudget::consume_text(
+  self : ByteBudget,
+  text : String,
+) -> Result[Unit, @eval.CueError] {
+  let n = utf8_byte_len(text)
+  if n > self.remaining {
+    let used = self.limit - self.remaining
+    let actual = if used > 2147483647L - n {
+      2147483647
+    } else {
+      (used + n).to_int()
+    }
+    self.remaining = 0L
+    Err(
+      @eval.CueError::new(
+        ResourceLimit,
+        @eval.LimitError::SourceBytesExceeded(
+          actual,
+          clamp_int64_to_int(self.limit),
+        ).message(),
+      ),
+    )
+  } else {
+    self.remaining -= n
+    Ok(())
+  }
+}
+
+///|
+fn has_nul_byte(s : String) -> Bool {
+  for ch in s {
+    if ch == '\u{0000}' {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn ascii_lower(s : String) -> String {
+  let buf = StringBuilder()
+  for ch in s {
+    let c = ch.to_int()
+    if c >= 65 && c <= 90 {
+      buf.write_char((c + 32).to_char().unwrap())
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn strip_known_prefix(raw : String) -> (InputKind?, String) {
+  if raw.has_prefix("cue:") {
+    (Some(Cue), raw.view(start_offset=4).to_owned())
+  } else if raw.has_prefix("json:") {
+    (Some(Json), raw.view(start_offset=5).to_owned())
+  } else if raw.has_prefix("yaml:") {
+    (Some(Yaml), raw.view(start_offset=5).to_owned())
+  } else {
+    (None, raw)
+  }
+}
+
+///|
+fn classify_input(raw : String) -> Result[InputSpec, String] {
+  if has_nul_byte(raw) {
+    return Err("invalid path containing NUL byte")
+  }
+  let (prefix_kind, path) = strip_known_prefix(raw)
+  if path.is_empty() {
+    return Err("empty file path in argument '\{raw}'")
+  }
+  match prefix_kind {
+    Some(kind) => {
+      let is_stdin = path == "-"
+      let display = if is_stdin { raw } else { path }
+      Ok({ kind, path, is_stdin, display, })
+    }
+    None =>
+      if path == "-" {
+        Ok({ kind: Cue, path: "-", is_stdin: true, display: "<stdin>", })
+      } else {
+        let lower = ascii_lower(path)
+        if lower.has_suffix(".cue") {
+          Ok({ kind: Cue, path, is_stdin: false, display: path, })
+        } else if lower.has_suffix(".json") {
+          Ok({ kind: Json, path, is_stdin: false, display: path, })
+        } else if lower.has_suffix(".yaml") || lower.has_suffix(".yml") {
+          Ok({ kind: Yaml, path, is_stdin: false, display: path, })
+        } else {
+          Err("unsupported file extension for '\{raw}'")
+        }
+      }
+  }
+}
+
+///|
+fn write_stderr_line(io : CliIo, line : String) -> Bool {
+  match (io.write_stderr)(line + "\n") {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+///|
+fn exit_with_stderr(io : CliIo, line : String, code : Int) -> Int {
+  if write_stderr_line(io, line) {
+    code
+  } else {
+    2
+  }
+}
+
+///|
+fn write_stdout_checked(io : CliIo, text : String) -> Int {
+  match (io.write_stdout)(text) {
+    Ok(_) => 0
+    Err(err) => {
+      let _ = write_stderr_line(io, format_io_error("stdout", err))
+      2
+    }
+  }
+}
+
+///|
+fn format_io_error(target : String, err : CliIoError) -> String {
+  match err {
+    NotFound(msg) => "\{target}: file not found: \{msg}"
+    TooLarge(actual, limit) =>
+      "\{target}: " +
+      @eval.LimitError::SourceBytesExceeded(actual, limit).message()
+    InvalidUtf8(msg, _) => "\{target}: invalid UTF-8: \{msg}"
+    IoFailure(msg) => "\{target}: IO error: \{msg}"
+  }
+}
+
+///|
+fn io_error_exit_code(err : CliIoError) -> Int {
+  match err {
+    TooLarge(_, _) | InvalidUtf8(_, _) => 1
+    NotFound(_) | IoFailure(_) => 2
+  }
+}
+
+///|
+fn vet_error_from_tagged(te : TaggedError) -> VetError {
+  {
+    file: te.file,
+    path: te.err.path,
+    kind: error_kind_name(te.err.kind),
+    message: te.err.message,
+    span: te.err.span,
+    text_line: format_tagged_error(te),
+  }
+}
+
+///|
+fn vet_error_from_io(file : String, err : CliIoError) -> VetError {
+  let (kind, message) = match err {
+    TooLarge(actual, limit) =>
+      (
+        "ResourceLimit",
+        @eval.LimitError::SourceBytesExceeded(actual, limit).message(),
+      )
+    InvalidUtf8(msg, _) => ("SyntaxError", "invalid UTF-8: \{msg}")
+    NotFound(msg) => ("IoError", "file not found: \{msg}")
+    IoFailure(msg) => ("IoError", "IO error: \{msg}")
+  }
+  {
+    file,
+    path: [],
+    kind,
+    message,
+    span: None,
+    text_line: format_io_error(file, err),
+  }
+}
+
+///|
+fn read_input_with_budget(
+  spec : InputSpec,
+  io : CliIo,
+  budget : ByteBudget,
+) -> Result[LoadedInput, (Int, CliIoError)] {
+  let rem = budget.remaining_int()
+  let raw_res = if spec.is_stdin {
+    (io.read_stdin)(rem)
+  } else {
+    (io.read_file)(spec.path, rem)
+  }
+  match raw_res {
+    Err(io_err) => {
+      match io_err {
+        TooLarge(_, _) => budget.remaining = 0L
+        InvalidUtf8(_, bytes_read) => {
+          let consumed = if bytes_read > 0 { bytes_read.to_int64() } else { 0L }
+          if consumed >= budget.remaining {
+            budget.remaining = 0L
+          } else {
+            budget.remaining -= consumed
+          }
+        }
+        _ => ()
+      }
+      Err((io_error_exit_code(io_err), io_err))
+    }
+    Ok(content) => {
+      let bytes = utf8_byte_len(content)
+      if bytes > budget.remaining {
+        let used = budget.limit - budget.remaining
+        let actual = if used > 2147483647L - bytes {
+          2147483647
+        } else {
+          (used + bytes).to_int()
+        }
+        budget.remaining = 0L
+        Err((1, TooLarge(actual, clamp_int64_to_int(budget.limit))))
+      } else {
+        budget.remaining -= bytes
+        Ok({ spec, content, })
+      }
+    }
+  }
+}
+
+///|
+fn error_kind_name(kind : @eval.CueErrorKind) -> String {
+  match kind {
+    SyntaxError => "SyntaxError"
+    TypeConflict => "TypeConflict"
+    ValueConflict => "ValueConflict"
+    BoundsConflict => "BoundsConflict"
+    RegexConflict => "RegexConflict"
+    FieldNotAllowed => "FieldNotAllowed"
+    MissingRequired => "MissingRequired"
+    Incomplete => "Incomplete"
+    AmbiguousDefault => "AmbiguousDefault"
+    CycleError => "CycleError"
+    UndefinedRef => "UndefinedRef"
+    InvalidOp => "InvalidOp"
+    ResourceLimit => "ResourceLimit"
+    InvalidArg => "InvalidArg"
+  }
+}
+
+///|
+fn format_tagged_error(te : TaggedError) -> String {
+  let body = te.err.format()
+  if te.file.is_empty() {
+    body
+  } else {
+    "\{te.file}: \{body}"
+  }
+}
+
+///|
+fn write_cue_errors_stderr(io : CliIo, errs : Array[TaggedError]) -> Bool {
+  let mut ok = true
+  for te in errs {
+    if !write_stderr_line(io, format_tagged_error(te)) {
+      ok = false
+    }
+  }
+  ok
+}
+
+///|
+fn write_vet_errors_stderr(io : CliIo, errs : Array[VetError]) -> Bool {
+  let mut ok = true
+  for ve in errs {
+    if !write_stderr_line(io, ve.text_line) {
+      ok = false
+    }
+  }
+  ok
+}
+
+///|
+fn hex_digit_lower(n : Int) -> Char {
+  match n & 0xF {
+    0 => '0'
+    1 => '1'
+    2 => '2'
+    3 => '3'
+    4 => '4'
+    5 => '5'
+    6 => '6'
+    7 => '7'
+    8 => '8'
+    9 => '9'
+    10 => 'a'
+    11 => 'b'
+    12 => 'c'
+    13 => 'd'
+    14 => 'e'
+    _ => 'f'
+  }
+}
+
+///|
+fn write_json_escaped(buf : StringBuilder, s : String) -> Unit {
+  buf.write_char('"')
+  for ch in s {
+    match ch {
+      '"' => buf.write_string("\\\"")
+      '\\' => buf.write_string("\\\\")
+      '\u{08}' => buf.write_string("\\b")
+      '\u{0c}' => buf.write_string("\\f")
+      '\n' => buf.write_string("\\n")
+      '\r' => buf.write_string("\\r")
+      '\t' => buf.write_string("\\t")
+      _ => {
+        let code = ch.to_int()
+        if code < 0x20 {
+          buf.write_string("\\u00")
+          buf.write_char(hex_digit_lower(code >> 4))
+          buf.write_char(hex_digit_lower(code))
+        } else {
+          buf.write_char(ch)
+        }
+      }
+    }
+  }
+  buf.write_char('"')
+}
+
+///|
+fn format_vet_json(errs : Array[VetError]) -> String {
+  let buf = StringBuilder()
+  buf.write_string("{\"ok\":")
+  buf.write_string(if errs.is_empty() { "true" } else { "false" })
+  buf.write_string(",\"errors\":[")
+  for i, ve in errs {
+    if i > 0 {
+      buf.write_char(',')
+    }
+    buf.write_string("{\"file\":")
+    write_json_escaped(buf, ve.file)
+    buf.write_string(",\"path\":[")
+    for j, seg in ve.path {
+      if j > 0 {
+        buf.write_char(',')
+      }
+      write_json_escaped(buf, seg)
+    }
+    buf.write_string("],\"kind\":")
+    write_json_escaped(buf, ve.kind)
+    buf.write_string(",\"message\":")
+    write_json_escaped(buf, ve.message)
+    match ve.span {
+      Some(sp) => {
+        buf.write_string(",\"line\":")
+        buf.write_string(sp.start.line.to_string())
+        buf.write_string(",\"column\":")
+        buf.write_string(sp.start.column.to_string())
+      }
+      None => ()
+    }
+    buf.write_char('}')
+  }
+  buf.write_string("]}\n")
+  buf.to_string()
+}
+
+///|
+fn parse_nonneg_int(s : String) -> Int? {
+  if s.is_empty() {
+    return None
+  }
+  let mut acc = 0
+  for ch in s {
+    if ch < '0' || ch > '9' {
+      return None
+    }
+    let digit = ch.to_int() - 48
+    if acc > (2147483647 - digit) / 10 {
+      return None
+    }
+    acc = acc * 10 + digit
+  }
+  Some(acc)
+}
+
+///|
+fn parse_output_format(s : String) -> OutputFormat? {
+  match s {
+    "cue" => Some(OutCue)
+    "json" => Some(OutJson)
+    "yaml" => Some(OutYaml)
+    _ => None
+  }
+}
+
+///|
+fn split_flag_eq(arg : String) -> (String, String?) {
+  let chars = arg.to_array()
+  for i, ch in chars {
+    if ch == '=' {
+      let left = StringBuilder()
+      for j in 0..<i {
+        left.write_char(chars[j])
+      }
+      let right = StringBuilder()
+      for j in (i + 1)..<chars.length() {
+        right.write_char(chars[j])
+      }
+      return (left.to_string(), Some(right.to_string()))
+    }
+  }
+  (arg, None)
+}
+
+///|
+fn main_help_text() -> String {
+  let help =
+    #|Usage: mooncue <command> [flags] [files...]
+    #|
+    #|Commands:
+    #|  eval     Evaluate CUE files or stdin
+    #|  vet      Validate CUE, JSON, or YAML inputs against schemas
+    #|  export   Export unified CUE/JSON/YAML data as JSON, YAML, or CUE
+    #|  def      Print evaluated CUE definitions and constraints
+    #|  fmt      Format CUE source files or stdin
+    #|  version  Print version information
+    #|  help     Show help information
+    #|
+  help
+}
+
+///|
+fn subcommand_help_text_opt(subcmd : String) -> String? {
+  match subcmd {
+    "eval" =>
+      Some(
+        (
+          #|Usage: mooncue eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--indent N] [files...]
+          #|
+        ),
+      )
+    "vet" =>
+      Some(
+        (
+          #|Usage: mooncue vet [-d|--schema EXPR] [--json] [files...]
+          #|
+        ),
+      )
+    "export" =>
+      Some(
+        (
+          #|Usage: mooncue export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [files...]
+          #|
+        ),
+      )
+    "def" =>
+      Some(
+        (
+          #|Usage: mooncue def [-e|--expression EXPR] [files...]
+          #|
+        ),
+      )
+    "fmt" =>
+      Some(
+        (
+          #|Usage: mooncue fmt [--check] [-w|--write] [files...]
+          #|
+        ),
+      )
+    "version" =>
+      Some(
+        (
+          #|Usage: mooncue version
+          #|
+        ),
+      )
+    "help" =>
+      Some(
+        (
+          #|Usage: mooncue help [command]
+          #|
+        ),
+      )
+    _ => None
+  }
+}
+
+///|
+fn subcommand_help_text(subcmd : String) -> String {
+  subcommand_help_text_opt(subcmd).unwrap_or(main_help_text())
+}
+
+///|
+fn expr_to_file(expr : @syntax.Expr) -> @syntax.File {
+  match expr {
+    @syntax.Expr::Struct(decls, span) =>
+      { pre_package_attrs: [], package_clause: None, imports: [], decls, span, }
+    _ => {
+      let span = expr.span()
+      {
+        pre_package_attrs: [],
+        package_clause: None,
+        imports: [],
+        decls: [@syntax.Decl::Embed(expr, [], span)],
+        span,
+      }
+    }
+  }
+}
+
+///|
+fn validate_and_classify_inputs(
+  raw_files : Array[String],
+  allow_non_cue : Bool,
+  cmd_name : String,
+) -> Result[Array[InputSpec], (Int, String)] {
+  if raw_files.length() > MAX_CLI_FILES {
+    return Err(
+      (
+        1,
+        "input file count (\{raw_files.length()}) exceeds limit (\{MAX_CLI_FILES})",
+      ),
+    )
+  }
+  let specs : Array[InputSpec] = []
+  let mut seen_stdin = false
+  for raw in raw_files {
+    let spec = match classify_input(raw) {
+      Ok(s) => s
+      Err(msg) => return Err((2, msg))
+    }
+    if spec.is_stdin {
+      if seen_stdin {
+        return Err((2, "stdin cannot be specified more than once"))
+      }
+      seen_stdin = true
+    }
+    if !allow_non_cue && spec.kind != Cue {
+      return Err((2, "\{cmd_name} only accepts CUE inputs, got '\{raw}'"))
+    }
+    specs.push(spec)
+  }
+  Ok(specs)
+}
+
+///|
+fn load_all_inputs(
+  specs : Array[InputSpec],
+  io : CliIo,
+  budget : ByteBudget,
+) -> Result[Array[LoadedInput], (Int, String, CliIoError)] {
+  let loaded : Array[LoadedInput] = []
+  for spec in specs {
+    match read_input_with_budget(spec, io, budget) {
+      Ok(item) => loaded.push(item)
+      Err((code, io_err)) => return Err((code, spec.display, io_err))
+    }
+  }
+  Ok(loaded)
+}
+
+///|
+fn parse_cue_loaded(item : LoadedInput) -> Result[@syntax.File, TaggedError] {
+  match @syntax.parse_file(item.content) {
+    Ok(file) => Ok(file)
+    Err(err) =>
+      Err({
+        file: item.spec.display,
+        err: @eval.CueError::new(SyntaxError, err.message(), span=err.span()),
+      })
+  }
+}
+
+///|
+fn parse_data_loaded(
+  item : LoadedInput,
+  eval_budget : @eval.EvalBudget,
+) -> Result[@syntax.Expr, Array[TaggedError]] {
+  let res = match item.spec.kind {
+    Json => @codec.validate_strict_json_with_budget(item.content, eval_budget)
+    Yaml => @codec.parse_yaml_expr_with_budget(item.content, eval_budget)
+    Cue =>
+      Err([@eval.CueError::new(InvalidOp, "expected JSON or YAML data input")])
+  }
+  match res {
+    Ok(expr) => Ok(expr)
+    Err(errs) => {
+      let tagged : Array[TaggedError] = []
+      for e in errs {
+        tagged.push({ file: item.spec.display, err: e, })
+      }
+      Err(tagged)
+    }
+  }
+}
+
+///|
+fn collect_data_parse_errors(
+  data_loaded : Array[LoadedInput],
+  eval_budget : @eval.EvalBudget,
+  all_errs : Array[VetError],
+) -> Unit {
+  for item in data_loaded {
+    match parse_data_loaded(item, eval_budget) {
+      Ok(_) => ()
+      Err(tes) =>
+        for te in tes {
+          all_errs.push(vet_error_from_tagged(te))
+        }
+    }
+  }
+}
+
+///|
+fn emit_formatted_value(
+  val : @eval.Value,
+  out_fmt : OutputFormat,
+  concrete : Bool,
+  indent : Int,
+  cfg : @eval.EvalConfig,
+  io : CliIo,
+  default_file : String,
+) -> Int {
+  let budget = @eval.EvalBudget::new(cfg.limits)
+  let rendered_res : Result[String, Array[@eval.CueError]] = match out_fmt {
+    OutJson =>
+      @codec.export_json_value_with_budget(
+        val,
+        budget,
+        indent~,
+        validator?=cfg.validator_resolver,
+      )
+    OutYaml =>
+      @codec.export_yaml_value_with_budget(
+        val,
+        budget,
+        validator?=cfg.validator_resolver,
+      )
+    OutCue =>
+      if concrete {
+        match
+          @codec.check_concrete_with_budget(
+            val,
+            budget,
+            validator?=cfg.validator_resolver,
+          ) {
+          Ok(cv) =>
+            @codec.format_value_with_budget(cv, budget, include_imports=true)
+          Err(errs) => Err(errs)
+        }
+      } else {
+        let checked = @eval.validate_determined_constraints(
+          val,
+          budget,
+          validator?=cfg.validator_resolver,
+        )
+        let errs = @eval.collect_errors(checked)
+        if !errs.is_empty() {
+          Err(errs)
+        } else {
+          @codec.format_value_with_budget(checked, budget, include_imports=true)
+        }
+      }
+  }
+  match rendered_res {
+    Ok(text) => write_stdout_checked(io, text + "\n")
+    Err(errs) => {
+      let tagged : Array[TaggedError] = []
+      for e in errs {
+        tagged.push({ file: default_file, err: e, })
+      }
+      if write_cue_errors_stderr(io, tagged) {
+        1
+      } else {
+        2
+      }
+    }
+  }
+}
+
+///|
+fn take_flag_value(
+  args : Array[String],
+  idx : Ref[Int],
+  inline_val : String?,
+  flag_name : String,
+) -> Result[String, String] {
+  match inline_val {
+    Some(v) => Ok(v)
+    None =>
+      if idx.val + 1 < args.length() && args[idx.val + 1] != "--" {
+        idx.val += 1
+        Ok(args[idx.val])
+      } else {
+        Err("missing argument for flag '\{flag_name}'")
+      }
+  }
+}
+
+///|
+fn run_eval_or_def(
+  args : Array[String],
+  io : CliIo,
+  limits : @eval.EvalLimits,
+  is_def : Bool,
+) -> Int {
+  let cmd_name = if is_def { "def" } else { "eval" }
+  let mut concrete = false
+  let mut expr_opt : String? = None
+  let mut out_fmt : OutputFormat = OutCue
+  let mut indent : Int = 2
+  let mut indent_explicit = false
+  let raw_files : Array[String] = []
+  let mut end_flags = false
+  let idx : Ref[Int] = { val: 0, }
+  while idx.val < args.length() {
+    let arg = args[idx.val]
+    if !end_flags && arg == "--" {
+      end_flags = true
+      idx.val += 1
+      continue
+    }
+    if !end_flags && arg.length() > 1 && arg.has_prefix("-") {
+      let (flag, inline_val) = split_flag_eq(arg)
+      match flag {
+        "-h" | "--help" =>
+          return write_stdout_checked(io, subcommand_help_text(cmd_name))
+        "-e" | "--expression" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) => expr_opt = Some(v)
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "-c" | "--concrete" if !is_def => {
+          if inline_val is Some(_) {
+            let _ = write_stderr_line(
+              io,
+              "flag '\{flag}' does not take a value",
+            )
+            return 2
+          }
+          concrete = true
+        }
+        "--out" if !is_def =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_output_format(v) {
+                Some(f) => out_fmt = f
+                None => {
+                  let _ = write_stderr_line(
+                    io,
+                    "invalid --out format '\{v}' (expected cue, json, or yaml)",
+                  )
+                  return 2
+                }
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--indent" if !is_def =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_nonneg_int(v) {
+                Some(n) => {
+                  indent = n
+                  indent_explicit = true
+                }
+                None => {
+                  let _ = write_stderr_line(
+                    io,
+                    "invalid --indent value '\{v}' (expected non-negative integer)",
+                  )
+                  return 2
+                }
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        _ => {
+          let _ = write_stderr_line(
+            io,
+            "unknown flag '\{flag}' for \{cmd_name}",
+          )
+          return 2
+        }
+      }
+    } else {
+      raw_files.push(arg)
+    }
+    idx.val += 1
+  }
+  if indent_explicit && out_fmt != OutJson {
+    let _ = write_stderr_line(io, "--indent is only supported with --out json")
+    return 2
+  }
+  let effective_raw = if raw_files.is_empty() { ["-"] } else { raw_files }
+  let specs = match
+    validate_and_classify_inputs(effective_raw, false, cmd_name) {
+    Ok(s) => s
+    Err((code, msg)) => return exit_with_stderr(io, msg, code)
+  }
+  let byte_budget = ByteBudget::new(limits.max_source_bytes)
+  match expr_opt {
+    Some(expr_src) =>
+      match byte_budget.consume_text(expr_src) {
+        Err(err) =>
+          return if write_cue_errors_stderr(io, [{ file: "-e", err, }]) {
+            1
+          } else {
+            2
+          }
+        Ok(_) => ()
+      }
+    None => ()
+  }
+  let loaded = match load_all_inputs(specs, io, byte_budget) {
+    Ok(items) => items
+    Err((code, disp, io_err)) =>
+      return exit_with_stderr(io, format_io_error(disp, io_err), code)
+  }
+  let files : Array[@syntax.File] = []
+  let parse_errs : Array[TaggedError] = []
+  for item in loaded {
+    match parse_cue_loaded(item) {
+      Ok(f) => files.push(f)
+      Err(te) => parse_errs.push(te)
+    }
+  }
+  let parsed_expr : @syntax.Expr? = match expr_opt {
+    Some(expr_src) =>
+      match @syntax.parse_expr(expr_src) {
+        Ok(e) => Some(e)
+        Err(err) => {
+          parse_errs.push({
+            file: "-e",
+            err: @eval.CueError::new(
+              SyntaxError,
+              err.message(),
+              span=err.span(),
+            ),
+          })
+          None
+        }
+      }
+    None => None
+  }
+  if !parse_errs.is_empty() {
+    return if write_cue_errors_stderr(io, parse_errs) { 1 } else { 2 }
+  }
+  let cfg = @builtins.default_eval_config(limits~)
+  let val = match parsed_expr {
+    Some(expr) => @eval.eval_files_expr_with_config(files, expr, cfg)
+    None => @eval.eval_files_with_config(files, cfg)
+  }
+  let default_file = if loaded.length() == 1 {
+    loaded[0].spec.display
+  } else {
+    ""
+  }
+  emit_formatted_value(val, out_fmt, concrete, indent, cfg, io, default_file)
+}
+
+///|
+fn run_export(
+  args : Array[String],
+  io : CliIo,
+  limits : @eval.EvalLimits,
+) -> Int {
+  let mut expr_opt : String? = None
+  let mut out_fmt : OutputFormat = OutJson
+  let mut indent : Int = 2
+  let mut indent_explicit = false
+  let raw_files : Array[String] = []
+  let mut end_flags = false
+  let idx : Ref[Int] = { val: 0, }
+  while idx.val < args.length() {
+    let arg = args[idx.val]
+    if !end_flags && arg == "--" {
+      end_flags = true
+      idx.val += 1
+      continue
+    }
+    if !end_flags && arg.length() > 1 && arg.has_prefix("-") {
+      let (flag, inline_val) = split_flag_eq(arg)
+      match flag {
+        "-h" | "--help" =>
+          return write_stdout_checked(io, subcommand_help_text("export"))
+        "-e" | "--expression" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) => expr_opt = Some(v)
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--out" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_output_format(v) {
+                Some(f) => out_fmt = f
+                None => {
+                  let _ = write_stderr_line(
+                    io,
+                    "invalid --out format '\{v}' (expected json, yaml, or cue)",
+                  )
+                  return 2
+                }
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--indent" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_nonneg_int(v) {
+                Some(n) => {
+                  indent = n
+                  indent_explicit = true
+                }
+                None => {
+                  let _ = write_stderr_line(
+                    io,
+                    "invalid --indent value '\{v}' (expected non-negative integer)",
+                  )
+                  return 2
+                }
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        _ => {
+          let _ = write_stderr_line(io, "unknown flag '\{flag}' for export")
+          return 2
+        }
+      }
+    } else {
+      raw_files.push(arg)
+    }
+    idx.val += 1
+  }
+  if indent_explicit && out_fmt != OutJson {
+    let _ = write_stderr_line(io, "--indent is only supported with --out json")
+    return 2
+  }
+  let effective_raw = if raw_files.is_empty() { ["-"] } else { raw_files }
+  let specs = match
+    validate_and_classify_inputs(effective_raw, true, "export") {
+    Ok(s) => s
+    Err((code, msg)) => return exit_with_stderr(io, msg, code)
+  }
+  let byte_budget = ByteBudget::new(limits.max_source_bytes)
+  match expr_opt {
+    Some(expr_src) =>
+      match byte_budget.consume_text(expr_src) {
+        Err(err) =>
+          return if write_cue_errors_stderr(io, [{ file: "-e", err, }]) {
+            1
+          } else {
+            2
+          }
+        Ok(_) => ()
+      }
+    None => ()
+  }
+  let loaded = match load_all_inputs(specs, io, byte_budget) {
+    Ok(items) => items
+    Err((code, disp, io_err)) =>
+      return exit_with_stderr(io, format_io_error(disp, io_err), code)
+  }
+  let parse_budget = @eval.EvalBudget::new(limits)
+  let files : Array[@syntax.File] = []
+  let parse_errs : Array[TaggedError] = []
+  for item in loaded {
+    match item.spec.kind {
+      Cue =>
+        match parse_cue_loaded(item) {
+          Ok(f) => files.push(f)
+          Err(te) => parse_errs.push(te)
+        }
+      Json | Yaml =>
+        match parse_data_loaded(item, parse_budget) {
+          Ok(expr) => files.push(expr_to_file(expr))
+          Err(tes) =>
+            for te in tes {
+              parse_errs.push(te)
+            }
+        }
+    }
+  }
+  let parsed_expr : @syntax.Expr? = match expr_opt {
+    Some(expr_src) =>
+      match @syntax.parse_expr(expr_src) {
+        Ok(e) => Some(e)
+        Err(err) => {
+          parse_errs.push({
+            file: "-e",
+            err: @eval.CueError::new(
+              SyntaxError,
+              err.message(),
+              span=err.span(),
+            ),
+          })
+          None
+        }
+      }
+    None => None
+  }
+  if !parse_errs.is_empty() {
+    return if write_cue_errors_stderr(io, parse_errs) { 1 } else { 2 }
+  }
+  let cfg = @builtins.default_eval_config(limits~)
+  let val = match parsed_expr {
+    Some(expr) => @eval.eval_files_expr_with_config(files, expr, cfg)
+    None => @eval.eval_files_with_config(files, cfg)
+  }
+  let default_file = if loaded.length() == 1 {
+    loaded[0].spec.display
+  } else {
+    ""
+  }
+  emit_formatted_value(val, out_fmt, true, indent, cfg, io, default_file)
+}
+
+///|
+fn finish_vet(
+  io : CliIo,
+  json_out : Bool,
+  errs : Array[VetError],
+  has_io_err : Bool,
+) -> Int {
+  let desired_code = if has_io_err {
+    2
+  } else if !errs.is_empty() {
+    1
+  } else {
+    0
+  }
+  if json_out {
+    let payload = format_vet_json(errs)
+    let code = write_stdout_checked(io, payload)
+    if code != 0 {
+      return code
+    }
+    desired_code
+  } else if errs.is_empty() {
+    desired_code
+  } else if write_vet_errors_stderr(io, errs) {
+    desired_code
+  } else {
+    2
+  }
+}
+
+///|
+fn run_vet(args : Array[String], io : CliIo, limits : @eval.EvalLimits) -> Int {
+  let mut schema_expr_opt : String? = None
+  let mut json_out = false
+  let raw_files : Array[String] = []
+  let mut end_flags = false
+  let idx : Ref[Int] = { val: 0, }
+  while idx.val < args.length() {
+    let arg = args[idx.val]
+    if !end_flags && arg == "--" {
+      end_flags = true
+      idx.val += 1
+      continue
+    }
+    if !end_flags && arg.length() > 1 && arg.has_prefix("-") {
+      let (flag, inline_val) = split_flag_eq(arg)
+      match flag {
+        "-h" | "--help" =>
+          return write_stdout_checked(io, subcommand_help_text("vet"))
+        "-d" | "--schema" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) => schema_expr_opt = Some(v)
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--json" => {
+          if inline_val is Some(_) {
+            let _ = write_stderr_line(io, "flag '--json' does not take a value")
+            return 2
+          }
+          json_out = true
+        }
+        _ => {
+          let _ = write_stderr_line(io, "unknown flag '\{flag}' for vet")
+          return 2
+        }
+      }
+    } else {
+      raw_files.push(arg)
+    }
+    idx.val += 1
+  }
+  if raw_files.is_empty() {
+    let _ = write_stderr_line(io, "vet requires at least one input file or '-'")
+    return 2
+  }
+  let specs = match validate_and_classify_inputs(raw_files, true, "vet") {
+    Ok(s) => s
+    Err((code, msg)) => {
+      if code == 1 && json_out {
+        return finish_vet(
+          io,
+          true,
+          [
+            vet_error_from_tagged({
+              file: "",
+              err: @eval.CueError::new(ResourceLimit, msg),
+            }),
+          ],
+          false,
+        )
+      }
+      return exit_with_stderr(io, msg, code)
+    }
+  }
+  let byte_budget = ByteBudget::new(limits.max_source_bytes)
+  match schema_expr_opt {
+    Some(expr_src) =>
+      match byte_budget.consume_text(expr_src) {
+        Err(err) =>
+          return finish_vet(
+            io,
+            json_out,
+            [vet_error_from_tagged({ file: "-d", err, })],
+            false,
+          )
+        Ok(_) => ()
+      }
+    None => ()
+  }
+  let cue_loaded : Array[LoadedInput] = []
+  let data_loaded : Array[LoadedInput] = []
+  let all_errs : Array[VetError] = []
+  let mut has_data_spec = false
+  let mut has_io_err = false
+  let mut cue_load_failed = false
+  for spec in specs {
+    if spec.kind != Cue {
+      has_data_spec = true
+    }
+    match read_input_with_budget(spec, io, byte_budget) {
+      Ok(item) =>
+        match item.spec.kind {
+          Cue => cue_loaded.push(item)
+          Json | Yaml => data_loaded.push(item)
+        }
+      Err((code, io_err)) => {
+        if code == 2 {
+          has_io_err = true
+        }
+        if spec.kind == Cue {
+          cue_load_failed = true
+        }
+        all_errs.push(vet_error_from_io(spec.display, io_err))
+      }
+    }
+  }
+  let cue_files : Array[@syntax.File] = []
+  let mut cue_parse_failed = false
+  for item in cue_loaded {
+    match parse_cue_loaded(item) {
+      Ok(f) => cue_files.push(f)
+      Err(te) => {
+        cue_parse_failed = true
+        all_errs.push(vet_error_from_tagged(te))
+      }
+    }
+  }
+  let schema_expr : @syntax.Expr? = match schema_expr_opt {
+    Some(expr_src) =>
+      match @syntax.parse_expr(expr_src) {
+        Ok(e) => Some(e)
+        Err(err) => {
+          cue_parse_failed = true
+          all_errs.push(
+            vet_error_from_tagged({
+              file: "-d",
+              err: @eval.CueError::new(
+                SyntaxError,
+                err.message(),
+                span=err.span(),
+              ),
+            }),
+          )
+          None
+        }
+      }
+    None => None
+  }
+  let eval_budget = @eval.EvalBudget::new(limits)
+  if cue_load_failed || cue_parse_failed {
+    collect_data_parse_errors(data_loaded, eval_budget, all_errs)
+    return finish_vet(io, json_out, all_errs, has_io_err)
+  }
+  let cfg = @builtins.default_eval_config(limits~)
+  if !has_data_spec {
+    let val = match schema_expr {
+      Some(expr) => @eval.eval_files_expr_with_config(cue_files, expr, cfg)
+      None => @eval.eval_files_with_config(cue_files, cfg)
+    }
+    let file_tag = if cue_loaded.length() == 1 {
+      cue_loaded[0].spec.display
+    } else {
+      ""
+    }
+    match
+      @codec.check_concrete_with_budget(
+        val,
+        eval_budget,
+        validator?=cfg.validator_resolver,
+      ) {
+      Ok(_) => ()
+      Err(errs) =>
+        for e in errs {
+          all_errs.push(vet_error_from_tagged({ file: file_tag, err: e, }))
+        }
+    }
+    return finish_vet(io, json_out, all_errs, has_io_err)
+  }
+  if data_loaded.is_empty() {
+    return finish_vet(io, json_out, all_errs, has_io_err)
+  }
+  match schema_expr {
+    Some(expr) => {
+      let raw_schema = @eval.eval_files_expr_with_config(cue_files, expr, cfg)
+      let checked_schema = @eval.validate_determined_constraints(
+        raw_schema,
+        eval_budget,
+        validator?=cfg.validator_resolver,
+      )
+      let schema_errs = @eval.collect_errors(checked_schema)
+      if !schema_errs.is_empty() {
+        for e in schema_errs {
+          all_errs.push(vet_error_from_tagged({ file: "-d", err: e, }))
+        }
+        collect_data_parse_errors(data_loaded, eval_budget, all_errs)
+        return finish_vet(io, json_out, all_errs, has_io_err)
+      }
+      for item in data_loaded {
+        let data_expr = match parse_data_loaded(item, eval_budget) {
+          Ok(e) => e
+          Err(tes) => {
+            for te in tes {
+              all_errs.push(vet_error_from_tagged(te))
+            }
+            continue
+          }
+        }
+        let data_val = @eval.eval_expr_with_config(data_expr, cfg)
+        let unified = @eval.unify(checked_schema, data_val, eval_budget)
+        match
+          @codec.check_concrete_with_budget(
+            unified,
+            eval_budget,
+            validator?=cfg.validator_resolver,
+          ) {
+          Ok(_) => ()
+          Err(errs) =>
+            for e in errs {
+              all_errs.push(
+                vet_error_from_tagged({ file: item.spec.display, err: e, }),
+              )
+            }
+        }
+      }
+    }
+    None =>
+      for item in data_loaded {
+        let data_expr = match parse_data_loaded(item, eval_budget) {
+          Ok(e) => e
+          Err(tes) => {
+            for te in tes {
+              all_errs.push(vet_error_from_tagged(te))
+            }
+            continue
+          }
+        }
+        let combined = cue_files.copy()
+        combined.push(expr_to_file(data_expr))
+        let val = @eval.eval_files_with_config(combined, cfg)
+        match
+          @codec.check_concrete_with_budget(
+            val,
+            eval_budget,
+            validator?=cfg.validator_resolver,
+          ) {
+          Ok(_) => ()
+          Err(errs) =>
+            for e in errs {
+              all_errs.push(
+                vet_error_from_tagged({ file: item.spec.display, err: e, }),
+              )
+            }
+        }
+      }
+  }
+  finish_vet(io, json_out, all_errs, has_io_err)
+}
+
+///|
+fn run_fmt(args : Array[String], io : CliIo, limits : @eval.EvalLimits) -> Int {
+  let mut check_only = false
+  let raw_files : Array[String] = []
+  let mut end_flags = false
+  for arg in args {
+    if !end_flags && arg == "--" {
+      end_flags = true
+      continue
+    }
+    if !end_flags && arg.length() > 1 && arg.has_prefix("-") {
+      let (flag, inline_val) = split_flag_eq(arg)
+      match flag {
+        "-h" | "--help" =>
+          return write_stdout_checked(io, subcommand_help_text("fmt"))
+        "--check" => {
+          if inline_val is Some(_) {
+            let _ = write_stderr_line(
+              io, "flag '--check' does not take a value",
+            )
+            return 2
+          }
+          check_only = true
+        }
+        "-w" | "--write" =>
+          if inline_val is Some(_) {
+            let _ = write_stderr_line(
+              io,
+              "flag '\{flag}' does not take a value",
+            )
+            return 2
+          }
+        _ => {
+          let _ = write_stderr_line(io, "unknown flag '\{flag}' for fmt")
+          return 2
+        }
+      }
+    } else {
+      raw_files.push(arg)
+    }
+  }
+  let effective_raw = if raw_files.is_empty() { ["-"] } else { raw_files }
+  if effective_raw.length() > MAX_CLI_FILES {
+    return exit_with_stderr(
+      io,
+      "input file count (\{effective_raw.length()}) exceeds limit (\{MAX_CLI_FILES})",
+      1,
+    )
+  }
+  let specs : Array[InputSpec] = []
+  let mut seen_stdin = false
+  for raw in effective_raw {
+    if has_nul_byte(raw) {
+      let _ = write_stderr_line(io, "invalid path containing NUL byte")
+      return 2
+    }
+    let (prefix_kind, path) = strip_known_prefix(raw)
+    if path.is_empty() {
+      let _ = write_stderr_line(io, "empty file path in argument '\{raw}'")
+      return 2
+    }
+    match prefix_kind {
+      Some(Cue) => {
+        let is_stdin = path == "-"
+        if is_stdin {
+          if seen_stdin {
+            let _ = write_stderr_line(
+              io, "stdin cannot be specified more than once",
+            )
+            return 2
+          }
+          seen_stdin = true
+        }
+        let display = if is_stdin { raw } else { path }
+        specs.push({ kind: Cue, path, is_stdin, display, })
+      }
+      Some(Json) | Some(Yaml) => {
+        let _ = write_stderr_line(
+          io,
+          "fmt only accepts CUE inputs, got '\{raw}'",
+        )
+        return 2
+      }
+      None =>
+        if path == "-" {
+          if seen_stdin {
+            let _ = write_stderr_line(
+              io, "stdin cannot be specified more than once",
+            )
+            return 2
+          }
+          seen_stdin = true
+          specs.push({
+            kind: Cue,
+            path: "-",
+            is_stdin: true,
+            display: "<stdin>",
+          })
+        } else {
+          specs.push({ kind: Cue, path, is_stdin: false, display: path, })
+        }
+    }
+  }
+  let byte_budget = ByteBudget::new(limits.max_source_bytes)
+  let mut has_error = false
+  let mut stderr_failed = false
+  let unformatted : Array[String] = []
+  for spec in specs {
+    let loaded = match read_input_with_budget(spec, io, byte_budget) {
+      Ok(item) => item
+      Err((code, io_err)) =>
+        return exit_with_stderr(
+          io,
+          format_io_error(spec.display, io_err),
+          if stderr_failed {
+            2
+          } else {
+            code
+          },
+        )
+    }
+    let formatted = match @mooncue.format(loaded.content) {
+      Ok(s) => s
+      Err(err) => {
+        if !write_cue_errors_stderr(io, [
+            {
+              file: spec.display,
+              err: @eval.CueError::new(
+                SyntaxError,
+                err.message(),
+                span=err.span(),
+              ),
+            },
+          ]) {
+          stderr_failed = true
+        }
+        has_error = true
+        continue
+      }
+    }
+    if check_only {
+      if formatted != loaded.content {
+        unformatted.push(spec.display)
+      }
+    } else if spec.is_stdin {
+      let code = write_stdout_checked(io, formatted)
+      if code != 0 {
+        return code
+      }
+    } else if formatted != loaded.content {
+      match (io.write_file_atomic)(spec.path, formatted) {
+        Ok(_) => ()
+        Err(io_err) => {
+          let _ = write_stderr_line(io, format_io_error(spec.display, io_err))
+          return 2
+        }
+      }
+    }
+  }
+  if check_only {
+    if !unformatted.is_empty() {
+      let buf = StringBuilder()
+      for name in unformatted {
+        buf.write_string(name)
+        buf.write_char('\n')
+      }
+      let code = write_stdout_checked(io, buf.to_string())
+      if code != 0 {
+        return code
+      }
+      return if stderr_failed { 2 } else { 1 }
+    }
+  }
+  if stderr_failed {
+    2
+  } else if has_error {
+    1
+  } else {
+    0
+  }
+}
+
+///|
+/// Runs the pure MoonCUE CLI command dispatcher on `args` (subcommand + flags
+/// + paths, with `argv[0]` stripped by the caller) using `io` callbacks.
+///
+/// Exit codes:
+/// - `0`: success
+/// - `1`: CUE syntax/evaluation/validation/resource-limit/UTF-8 error, or
+///   `fmt --check` found unformatted input(s)
+/// - `2`: CLI usage error or host IO failure (`NotFound`, `IoFailure`, write
+///   failure)
+pub fn run_cli(
+  args : Array[String],
+  io : CliIo,
+  limits? : @eval.EvalLimits,
+) -> Int {
+  let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
+  if args.is_empty() {
+    let _ = write_stderr_line(io, main_help_text())
+    return 2
+  }
+  let subcmd = args[0]
+  let rest : Array[String] = []
+  for i in 1..<args.length() {
+    rest.push(args[i])
+  }
+  match subcmd {
+    "eval" => run_eval_or_def(rest, io, eff_limits, false)
+    "def" => run_eval_or_def(rest, io, eff_limits, true)
+    "export" => run_export(rest, io, eff_limits)
+    "vet" => run_vet(rest, io, eff_limits)
+    "fmt" => run_fmt(rest, io, eff_limits)
+    "version" | "--version" | "-V" =>
+      if !rest.is_empty() {
+        let _ = write_stderr_line(
+          io,
+          "unexpected argument '\{rest[0]}' for \{subcmd}",
+        )
+        2
+      } else {
+        write_stdout_checked(io, "mooncue 0.1.0\n")
+      }
+    "help" | "--help" | "-h" =>
+      if rest.is_empty() {
+        write_stdout_checked(io, main_help_text())
+      } else if rest.length() > 1 {
+        let _ = write_stderr_line(io, "too many arguments for \{subcmd}")
+        2
+      } else {
+        match subcommand_help_text_opt(rest[0]) {
+          Some(text) => write_stdout_checked(io, text)
+          None => {
+            let _ = write_stderr_line(io, "unknown help topic '\{rest[0]}'")
+            2
+          }
+        }
+      }
+    _ => {
+      let _ = write_stderr_line(
+        io,
+        "unknown command '\{subcmd}'\n" + main_help_text(),
+      )
+      2
+    }
+  }
+}

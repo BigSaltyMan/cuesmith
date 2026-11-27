@@ -1,0 +1,275 @@
+[
+  {
+    "id": "s05_list_comp_for_v",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "xs: [1, 2, 3, 4]\ndoubled: [for v in xs {v * 2}]\n"
+    },
+    "expected_json": {"xs": [1, 2, 3, 4], "doubled": [2, 4, 6, 8]}
+  },
+  {
+    "id": "s05_list_comp_for_kv_if",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "xs: [10, 20, 30, 40]\nevenIdx: [for i, v in xs if mod(i, 2) == 0 {v}]\n"
+    },
+    "expected_json": {"xs": [10, 20, 30, 40], "evenIdx": [10, 30]}
+  },
+  {
+    "id": "s05_list_comp_for_let_chain",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "xs: [1, 2, 3]\nout: [for v in xs let sq = v * v if sq > 2 {sq + 1}]\n"
+    },
+    "expected_json": {"xs": [1, 2, 3], "out": [5, 10]}
+  },
+  {
+    "id": "s05_list_comp_nested_for",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a: [1, 2]\nb: [10, 20]\npairs: [for x in a for y in b {x + y}]\n"
+    },
+    "expected_json": {"a": [1, 2], "b": [10, 20], "pairs": [11, 21, 12, 22]}
+  },
+  {
+    "id": "s05_list_comp_over_struct",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "m: {a: 1, b: 2, c: 3}\nkeys: [for k, _ in m {k}]\nvals: [for _, v in m {v * 10}]\n"
+    },
+    "expected_json": {"m": {"a": 1, "b": 2, "c": 3}, "keys": ["a", "b", "c"], "vals": [10, 20, 30]}
+  },
+  {
+    "id": "s05_struct_comp_basic",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "src: {a: 1, b: 2}\ndst: {\n\tfor k, v in src {\n\t\t(k): v + 10\n\t}\n}\n"
+    },
+    "expected_json": {"src": {"a": 1, "b": 2}, "dst": {"a": 11, "b": 12}}
+  },
+  {
+    "id": "s05_struct_comp_dynamic_interp_key",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "names: [\"web\", \"api\"]\nports: {\n\tfor i, n in names {\n\t\t\"svc_\\(n)\": 8000 + i\n\t}\n}\n"
+    },
+    "expected_json": {"names": ["web", "api"], "ports": {"svc_web": 8000, "svc_api": 8001}}
+  },
+  {
+    "id": "s05_struct_comp_if_guard_true",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "prod: true\ncfg: {\n\tname: \"app\"\n\tif prod {\n\t\treplicas: 3\n\t}\n}\n"
+    },
+    "expected_json": {"prod": true, "cfg": {"name": "app", "replicas": 3}}
+  },
+  {
+    "id": "s05_struct_comp_if_guard_false",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "prod: false\ncfg: {\n\tname: \"app\"\n\tif prod {\n\t\treplicas: 3\n\t}\n}\n"
+    },
+    "expected_json": {"prod": false, "cfg": {"name": "app"}}
+  },
+  {
+    "id": "s05_struct_comp_let_clause",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "items: [\"x\", \"y\"]\nres: {\n\tfor k in items let full = \"k_\\(k)\" {\n\t\t(full): true\n\t}\n}\n"
+    },
+    "expected_json": {"items": ["x", "y"], "res": {"k_x": true, "k_y": true}}
+  },
+  {
+    "id": "s05_struct_comp_filter_if",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "scores: {alice: 90, bob: 45, carol: 82}\npassed: {\n\tfor k, v in scores if v >= 60 {\n\t\t(k): v\n\t}\n}\n"
+    },
+    "expected_json": {
+      "scores": {"alice": 90, "bob": 45, "carol": 82},
+      "passed": {"alice": 90, "carol": 82}
+    }
+  },
+  {
+    "id": "s05_dynamic_field_key_expr",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "k: \"hello\"\nobj: {\n\t(k): 123\n\t\"pre_\\(k)\": 456\n}\n"
+    },
+    "expected_json": {"k": "hello", "obj": {"hello": 123, "pre_hello": 456}}
+  },
+  {
+    "id": "s05_comp_inside_def_closed_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Def: {\n\ta: int\n\tif true {\n\t\tb: string\n\t}\n\tif false {\n\t\tskipped: int\n\t}\n}\nx: #Def & {a: 1, b: \"ok\"}\ny: #Def & {\n\tfor k in [\"a\"] {\n\t\t(k): 42\n\t}\n\tb: \"hi\"\n}\n"
+    },
+    "expected_json": {
+      "x": {"a": 1, "b": "ok"},
+      "y": {"a": 42, "b": "hi"}
+    }
+  },
+  {
+    "id": "s05_comp_inside_def_closed_extra_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#Def: {\n\ta: int\n\tif true {\n\t\tb: string\n\t}\n}\ne: #Def & {\n\tfor k in [\"a\", \"extra\"] {\n\t\t(k): 1\n\t}\n\tb: \"ok\"\n}\n"
+    },
+    "expected_error_paths": ["e.extra"]
+  },
+  {
+    "id": "s05_comp_validates_against_def_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Pair: {a: int, b: int}\n#Out: [string]: #Pair\nkeys: [\"p1\", \"p2\"]\nres: #Out & {\n\tfor i, k in keys {\n\t\t(k): {a: i, b: i + 1}\n\t}\n}\n"
+    },
+    "expected_json": {
+      "keys": ["p1", "p2"],
+      "res": {"p1": {"a": 0, "b": 1}, "p2": {"a": 1, "b": 2}}
+    }
+  },
+  {
+    "id": "s05_comp_validates_against_def_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#Pair: {a: int}\n#Out: [string]: #Pair\nkeys: [\"p1\"]\nres: #Out & {\n\tfor k in keys {\n\t\t(k): {a: 1, bad: 2}\n\t}\n}\n"
+    },
+    "expected_error_paths": ["res.p1.bad"]
+  },
+  {
+    "id": "s05_comp_duplicate_key_unify_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "xs: [{k: \"a\", v: {x: 1}}, {k: \"a\", v: {y: 2}}]\nmerged: {\n\tfor item in xs {\n\t\t(item.k): item.v\n\t}\n}\n"
+    },
+    "expected_json": {"xs": [{"k": "a", "v": {"x": 1}}, {"k": "a", "v": {"y": 2}}], "merged": {"a": {"x": 1, "y": 2}}}
+  },
+  {
+    "id": "s05_comp_duplicate_key_conflict_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "xs: [{k: \"a\", v: 1}, {k: \"a\", v: 2}]\nmerged: {\n\tfor item in xs {\n\t\t(item.k): item.v\n\t}\n}\n"
+    },
+    "expected_error_paths": ["merged.a"]
+  },
+  {
+    "id": "s05_comp_empty_list_produces_empty",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "xs: []\nl: [for x in xs {x}]\ns: {for x in xs {(x): 1}}\n"
+    },
+    "expected_json": {"xs": [], "l": [], "s": {}}
+  },
+  {
+    "id": "s05_structural_recursion_tree_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Node: {\n\tval: int\n\tleft?: #Node\n\tright?: #Node\n}\ntree: #Node & {\n\tval: 1\n\tleft: {val: 2}\n\tright: {val: 3, left: {val: 4}}\n}\n"
+    },
+    "expected_json": {
+      "tree": {"val": 1, "left": {"val": 2}, "right": {"val": 3, "left": {"val": 4}}}
+    }
+  },
+  {
+    "id": "s05_structural_recursion_deep_chain_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Link: {\n\tid: string\n\tnext?: #Link\n}\nchain: #Link & {\n\tid: \"n1\"\n\tnext: {id: \"n2\", next: {id: \"n3\"}}\n}\n"
+    },
+    "expected_json": {
+      "chain": {"id": "n1", "next": {"id": "n2", "next": {"id": "n3"}}}
+    }
+  },
+  {
+    "id": "s05_structural_recursion_invalid_leaf_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "#Node: {\n\tval: int\n\tnext?: #Node\n}\nchain: #Node & {val: 1, next: {val: \"bad\"}}\n"
+    },
+    "expected_error_paths": ["chain.next.val"]
+  },
+  {
+    "id": "s05_forward_field_ref_acyclic_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a: b + 1\nb: c * 2\nc: 5\n"
+    },
+    "expected_json": {"a": 11, "b": 10, "c": 5}
+  },
+  {
+    "id": "s05_cycle_direct_arith_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "x: x + 1\n"
+    },
+    "expected_error_paths": ["x"]
+  },
+  {
+    "id": "s05_cycle_mutual_arith_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "a: b + 1\nb: a + 1\n"
+    },
+    "expected_error_paths": ["a"]
+  },
+  {
+    "id": "s05_cycle_comp_self_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "x: {for k, v in x {(k): v}}\n"
+    },
+    "expected_error_paths": ["x"]
+  }
+]

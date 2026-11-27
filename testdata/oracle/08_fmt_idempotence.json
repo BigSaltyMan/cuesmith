@@ -1,0 +1,315 @@
+[
+  {
+    "id": "s08_fmt_license_header",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "// Copyright 2026 MoonCUE Authors.\n// SPDX-License-Identifier: Apache-2.0\n\nname:\"svc\"\nport:  8080\n"
+    },
+    "expected_comments": [
+      "// Copyright 2026 MoonCUE Authors.",
+      "// SPDX-License-Identifier: Apache-2.0"
+    ],
+    "expected_json": {"name": "svc", "port": 8080}
+  },
+  {
+    "id": "s08_fmt_inline_comments",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "host:\"localhost\" // loopback address\nport:8080 // default HTTP port\n"
+    },
+    "expected_comments": [
+      "// loopback address",
+      "// default HTTP port"
+    ],
+    "expected_json": {"host": "localhost", "port": 8080}
+  },
+  {
+    "id": "s08_fmt_between_field_comments",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a:1\n// separator comment\n// second line\nb:2\n"
+    },
+    "expected_comments": [
+      "// separator comment",
+      "// second line"
+    ],
+    "expected_json": {"a": 1, "b": 2}
+  },
+  {
+    "id": "s08_fmt_nested_struct_comments",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "app:{\n// inner host\nhost:\"127.0.0.1\"\n// inner port\nport:443 // tls\n}\n"
+    },
+    "expected_comments": [
+      "// inner host",
+      "// inner port",
+      "// tls"
+    ],
+    "expected_json": {"app": {"host": "127.0.0.1", "port": 443}}
+  },
+  {
+    "id": "s08_fmt_empty_struct_comment",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "empty: {\n// intentionally empty\n}\nval: 1\n"
+    },
+    "expected_comments": [
+      "// intentionally empty"
+    ],
+    "expected_json": {"empty": {}, "val": 1}
+  },
+  {
+    "id": "s08_fmt_list_comments",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "ports: [\n// HTTP\n80,\n// HTTPS\n443, // secure\n]\n"
+    },
+    "expected_comments": [
+      "// HTTP",
+      "// HTTPS",
+      "// secure"
+    ],
+    "expected_json": {"ports": [80, 443]}
+  },
+  {
+    "id": "s08_fmt_eof_comment",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "x:1\ny:2\n// trailing eof note\n"
+    },
+    "expected_comments": [
+      "// trailing eof note"
+    ],
+    "expected_json": {"x": 1, "y": 2}
+  },
+  {
+    "id": "s08_fmt_slashes_inside_strings",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "// real comment\nurl:\"https://example.com//v1/api\" // trailing\n"
+    },
+    "expected_comments": [
+      "// real comment",
+      "// trailing"
+    ],
+    "expected_json": {"url": "https://example.com//v1/api"}
+  },
+  {
+    "id": "s08_fmt_package_and_import_comments",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "// package doc\npackage demo\n\n// import strings\nimport \"strings\"\n\nout:strings.ToUpper(\"hi\")\n"
+    },
+    "expected_comments": [
+      "// package doc",
+      "// import strings"
+    ],
+    "expected_json": {"out": "HI"}
+  },
+  {
+    "id": "s08_fmt_comprehension_comments",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "xs:[1,2,3]\n// doubled values\nd:[for x in xs {x*2}]\n"
+    },
+    "expected_comments": [
+      "// doubled values"
+    ],
+    "expected_json": {"xs": [1, 2, 3], "d": [2, 4, 6]}
+  },
+  {
+    "id": "s08_fmt_disjunction_default_expr",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "// mode selection\nmode:*\"fast\"|\"safe\"\ncount:1+2*3\n"
+    },
+    "expected_comments": [
+      "// mode selection"
+    ],
+    "expected_json": {"mode": "fast", "count": 7}
+  },
+  {
+    "id": "s08_fmt_interpolation_and_let",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "// local helper\nlet host=\"api.local\"\nurl:\"https://\\(host)/health\"\n"
+    },
+    "expected_comments": [
+      "// local helper"
+    ],
+    "expected_json": {"url": "https://api.local/health"}
+  },
+  {
+    "id": "s08_fmt_unicode_comments_and_strings",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "// 中文注释：服务配置\n\"名称\":\"月亮\"\n\"端口\":  8080\n"
+    },
+    "expected_comments": [
+      "// 中文注释：服务配置"
+    ],
+    "expected_json": {"名称": "月亮", "端口": 8080}
+  },
+  {
+    "id": "s08_fmt_pattern_constraint_concrete",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "// map schema\nm:{\n[string]:int&>0\na:1\nb:2\n}\n"
+    },
+    "expected_comments": [
+      "// map schema"
+    ],
+    "expected_json": {"m": {"a": 1, "b": 2}}
+  },
+  {
+    "id": "s08_fmt_already_canonical_idempotent",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "files": {
+      "main.cue": "// already clean\na: 1\nb: {\n\tc: \"ok\"\n}\n"
+    },
+    "expected_comments": [
+      "// already clean"
+    ],
+    "expected_json": {"a": 1, "b": {"c": "ok"}}
+  },
+  {
+    "id": "s08_fmt_schema_server_nonconcrete",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "concrete": false,
+    "files": {
+      "schema.cue": "// Server schema definition\n#Server:{\n// hostname required\nhost:string\n// valid tcp port\nport:int&>0&<=65535\n}\n"
+    },
+    "expected_comments": [
+      "// Server schema definition",
+      "// hostname required",
+      "// valid tcp port"
+    ],
+    "valid_sample": {
+      "inst.cue": "srv: #Server & {host: \"127.0.0.1\", port: 8080}\n"
+    },
+    "invalid_sample": {
+      "inst.cue": "srv: #Server & {host: \"127.0.0.1\", port: 99999}\n"
+    },
+    "expected_json": {"srv": {"host": "127.0.0.1", "port": 8080}},
+    "expected_error_paths": ["srv.port"]
+  },
+  {
+    "id": "s08_fmt_schema_closed_extra_nonconcrete",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "concrete": false,
+    "files": {
+      "schema.cue": "// Strict user record\n#User:{\nid!:int&>0\nname:string\nrole?:*\"member\"|\"admin\"\n}\n"
+    },
+    "expected_comments": [
+      "// Strict user record"
+    ],
+    "valid_sample": {
+      "inst.cue": "u: #User & {id: 7, name: \"ada\"}\n"
+    },
+    "invalid_sample": {
+      "inst.cue": "u: #User & {id: 7, name: \"ada\", bogus: true}\n"
+    },
+    "expected_json": {"u": {"id": 7, "name": "ada"}},
+    "expected_error_paths": ["u.bogus"]
+  },
+  {
+    "id": "s08_fmt_schema_stdlib_validators_nonconcrete",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "concrete": false,
+    "files": {
+      "schema.cue": "// App validator schema\nimport \"strings\"\n\n#App:{\n// 3..10 runes\nname:strings.MinRunes(3)&strings.MaxRunes(10)\n}\n"
+    },
+    "expected_comments": [
+      "// App validator schema",
+      "// 3..10 runes"
+    ],
+    "valid_sample": {
+      "inst.cue": "app: #App & {name: \"mooncue\"}\n"
+    },
+    "invalid_sample": {
+      "inst.cue": "app: #App & {name: \"no\"}\n"
+    },
+    "expected_json": {"app": {"name": "mooncue"}},
+    "expected_error_paths": ["app.name"]
+  },
+  {
+    "id": "s08_fmt_schema_pattern_nonconcrete",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "concrete": false,
+    "files": {
+      "schema.cue": "// Dynamic service map\n#Registry:{\n// keys must be lowercase\n[=~\"^[a-z]+$\"]:{port:int&>0}\n}\n"
+    },
+    "expected_comments": [
+      "// Dynamic service map",
+      "// keys must be lowercase"
+    ],
+    "valid_sample": {
+      "inst.cue": "reg: #Registry & {api: {port: 8080}}\n"
+    },
+    "invalid_sample": {
+      "inst.cue": "reg: #Registry & {BAD: {port: 8080}}\n"
+    },
+    "expected_json": {"reg": {"api": {"port": 8080}}},
+    "expected_error_paths": ["reg.BAD"]
+  },
+  {
+    "id": "s08_fmt_schema_disjunction_nonconcrete",
+    "scope": "common",
+    "kind": "fmt",
+    "expect": "ok",
+    "concrete": false,
+    "files": {
+      "schema.cue": "// Tagged auth union\n#Auth:{kind:\"none\"}|{kind:\"token\",secret:string}\n"
+    },
+    "expected_comments": [
+      "// Tagged auth union"
+    ],
+    "valid_sample": {
+      "inst.cue": "auth: #Auth & {kind: \"token\", secret: \"s3cr3t\"}\n"
+    },
+    "invalid_sample": {
+      "inst.cue": "auth: #Auth & {kind: \"password\"}\n"
+    },
+    "expected_json": {"auth": {"kind": "token", "secret": "s3cr3t"}},
+    "expected_error_paths": ["auth"]
+  }
+]

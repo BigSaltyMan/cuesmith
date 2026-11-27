@@ -620,6 +620,52 @@ fn pow10_bigint(exp : Int) -> BigInt {
 }
 
 ///|
+fn mul_log10_2_floor_lower(b : Int) -> Int64 {
+  if b <= 0 {
+    return 0L
+  }
+  let bi = b.to_int64()
+  (bi * 301029L + bi * 995663981L / 1000000000L) / 1000000L
+}
+
+///|
+fn mul_log10_2_floor_upper(b : Int) -> Int64 {
+  if b <= 0 {
+    return 0L
+  }
+  let bi = b.to_int64()
+  (bi * 301029L + bi * 995663982L / 1000000000L) / 1000000L
+}
+
+///|
+fn check_bigint_fits_remaining(n : BigInt, remaining : Int64) -> Int64? {
+  if n.is_zero() {
+    return if remaining < 1L { Some(1L) } else { None }
+  }
+  let sign_bytes : Int64 = if n < 0N { 1L } else { 0L }
+  let abs_n = if n < 0N { -n } else { n }
+  let bits = abs_n.bit_length()
+  let min_digits = mul_log10_2_floor_lower(bits - 1) + 1L
+  let max_digits = mul_log10_2_floor_upper(bits) + 1L
+  let min_bytes = min_digits + sign_bytes
+  if min_bytes > remaining {
+    return Some(min_bytes)
+  }
+  let max_bytes_needed = max_digits + sign_bytes
+  if max_bytes_needed > remaining {
+    let digit_budget = remaining - sign_bytes
+    if digit_budget <= 0L {
+      return Some(remaining + 1L)
+    }
+    let threshold = pow10_bigint(digit_budget.to_int())
+    if abs_n >= threshold {
+      return Some(remaining + 1L)
+    }
+  }
+  None
+}
+
+///|
 fn JsonWriter::check_bigint_fits(
   self : JsonWriter,
   n : BigInt,
@@ -628,28 +674,10 @@ fn JsonWriter::check_bigint_fits(
   if max_bytes < 0L || self.byte_len >= max_bytes {
     self.check_additional_bytes(1L)
   }
-  if n.is_zero() {
-    return
-  }
   let remaining = max_bytes - self.byte_len
-  let sign_bytes : Int64 = if n < 0N { 1L } else { 0L }
-  let abs_n = if n < 0N { -n } else { n }
-  let bits = abs_n.bit_length()
-  let min_digits : Int64 = (bits - 1).to_int64() * 301029L / 1000000L + 1L
-  let max_digits : Int64 = bits.to_int64() * 301030L / 1000000L + 1L
-  let min_bytes = min_digits + sign_bytes
-  if min_bytes > remaining {
-    self.check_additional_bytes(min_bytes)
-  }
-  let max_bytes_needed = max_digits + sign_bytes
-  if max_bytes_needed > remaining {
-    let digit_budget = remaining - sign_bytes
-    if digit_budget <= 1024L {
-      let threshold = pow10_bigint(digit_budget.to_int())
-      if abs_n >= threshold {
-        self.check_additional_bytes(remaining + 1L)
-      }
-    }
+  match check_bigint_fits_remaining(n, remaining) {
+    Some(needed) => self.check_additional_bytes(needed)
+    None => ()
   }
 }
 
@@ -1894,6 +1922,29 @@ fn write_validator_constraint(
 }
 
 ///|
+fn detect_list_comparator(s : @eval.StructValue) -> String? {
+  if s.fields.length() != 1 ||
+    !s.patterns.is_empty() ||
+    !s.closed_rules.is_empty() ||
+    s.allow_ellipsis {
+    return None
+  }
+  let f = s.fields[0]
+  if f.kind != @syntax.IdentKind::Hidden ||
+    f.constraint != @syntax.FieldConstraint::Normal ||
+    f.value != @eval.Value::Null {
+    return None
+  }
+  if f.name == "_list.Ascending" {
+    Some("Ascending")
+  } else if f.name == "_list.Descending" {
+    Some("Descending")
+  } else {
+    None
+  }
+}
+
+///|
 fn write_formatted_value(
   buf : StringBuilder,
   val : @eval.Value,
@@ -1914,35 +1965,42 @@ fn write_formatted_value(
     BytesKind(bb) => buf.write_string(bb.format())
     Bytes(bs) => buf.write_string(format_cue_bytes_val(bs))
     Struct(s) =>
-      if s.closed_rules.length() > 1 && !s.allow_ellipsis {
-        let has_entries = !s.fields.is_empty() || !s.patterns.is_empty()
-        let mut need_amp = false
-        if has_entries {
-          write_struct_body(buf, s, level)
-          need_amp = true
+      match detect_list_comparator(s) {
+        Some(cmp_name) => {
+          buf.write_string("list.")
+          buf.write_string(cmp_name)
         }
-        for rule in s.closed_rules {
-          if rule.allow_all {
-            continue
+        None =>
+          if s.closed_rules.length() > 1 && !s.allow_ellipsis {
+            let has_entries = !s.fields.is_empty() || !s.patterns.is_empty()
+            let mut need_amp = false
+            if has_entries {
+              write_struct_body(buf, s, level)
+              need_amp = true
+            }
+            for rule in s.closed_rules {
+              if rule.allow_all {
+                continue
+              }
+              if need_amp {
+                buf.write_string(" & ")
+              }
+              write_allowed_set(buf, rule, level)
+              need_amp = true
+            }
+            if !need_amp {
+              buf.write_string("{}")
+            }
+          } else {
+            let is_closed = !s.closed_rules.is_empty() && !s.allow_ellipsis
+            if is_closed {
+              buf.write_string("close(")
+            }
+            write_struct_body(buf, s, level)
+            if is_closed {
+              buf.write_char(')')
+            }
           }
-          if need_amp {
-            buf.write_string(" & ")
-          }
-          write_allowed_set(buf, rule, level)
-          need_amp = true
-        }
-        if !need_amp {
-          buf.write_string("{}")
-        }
-      } else {
-        let is_closed = !s.closed_rules.is_empty() && !s.allow_ellipsis
-        if is_closed {
-          buf.write_string("close(")
-        }
-        write_struct_body(buf, s, level)
-        if is_closed {
-          buf.write_char(')')
-        }
       }
     List(l) => {
       buf.write_char('[')
@@ -2036,4 +2094,820 @@ pub fn format_value(val : @eval.Value) -> String {
   let buf = StringBuilder()
   write_formatted_value(buf, val, 0)
   buf.to_string()
+}
+
+///|
+priv struct CueFormatWriter {
+  buf : StringBuilder
+  mut byte_len : Int64
+  budget : @eval.EvalBudget
+  pkg_aliases : Map[String, String]
+}
+
+///|
+fn CueFormatWriter::new(
+  budget : @eval.EvalBudget,
+  pkg_aliases : Map[String, String],
+) -> CueFormatWriter {
+  { buf: StringBuilder(), byte_len: 0L, budget, pkg_aliases, }
+}
+
+///|
+fn CueFormatWriter::check_additional_bytes(
+  self : CueFormatWriter,
+  add : Int64,
+) -> Unit raise ExportFail {
+  if add <= 0L {
+    return
+  }
+  let max_int = self.budget.limits().max_output_bytes
+  let max_bytes = max_int.to_int64()
+  if max_bytes < 0L ||
+    self.byte_len > max_bytes ||
+    add > max_bytes - self.byte_len {
+    let msg = if add <= 2147483647L - self.byte_len {
+      @eval.LimitError::OutputBytesExceeded(
+        (self.byte_len + add).to_int(),
+        max_int,
+      ).message()
+    } else {
+      "output size (>2147483647 bytes) exceeds limit (\{max_int} bytes)"
+    }
+    raise ExportFail(@eval.CueError::new(ResourceLimit, msg))
+  }
+}
+
+///|
+fn CueFormatWriter::reserve_bytes(
+  self : CueFormatWriter,
+  add : Int64,
+) -> Unit raise ExportFail {
+  if add <= 0L {
+    return
+  }
+  self.check_additional_bytes(add)
+  self.byte_len += add
+}
+
+///|
+fn CueFormatWriter::write_ascii(
+  self : CueFormatWriter,
+  s : String,
+) -> Unit raise ExportFail {
+  self.reserve_bytes(s.length().to_int64())
+  self.buf.write_string(s)
+}
+
+///|
+fn CueFormatWriter::write_char(
+  self : CueFormatWriter,
+  ch : Char,
+) -> Unit raise ExportFail {
+  self.reserve_bytes(utf8_char_byte_len(ch).to_int64())
+  self.buf.write_char(ch)
+}
+
+///|
+fn CueFormatWriter::write_utf8(
+  self : CueFormatWriter,
+  s : String,
+) -> Unit raise ExportFail {
+  self.reserve_bytes(utf8_string_byte_len(s).to_int64())
+  self.buf.write_string(s)
+}
+
+///|
+fn CueFormatWriter::write_indent(
+  self : CueFormatWriter,
+  level : Int,
+) -> Unit raise ExportFail {
+  if level <= 0 {
+    return
+  }
+  let count = level.to_int64() * 2L
+  self.reserve_bytes(count)
+  for _ in 0..<level {
+    self.buf.write_string("  ")
+  }
+}
+
+///|
+fn CueFormatWriter::check_bigint_fits(
+  self : CueFormatWriter,
+  n : BigInt,
+) -> Unit raise ExportFail {
+  let max_bytes = self.budget.limits().max_output_bytes.to_int64()
+  if max_bytes < 0L || self.byte_len >= max_bytes {
+    self.check_additional_bytes(1L)
+  }
+  let remaining = max_bytes - self.byte_len
+  match check_bigint_fits_remaining(n, remaining) {
+    Some(needed) => self.check_additional_bytes(needed)
+    None => ()
+  }
+}
+
+///|
+fn CueFormatWriter::write_num_value(
+  self : CueFormatWriter,
+  v : @eval.NumValue,
+) -> Unit raise ExportFail {
+  match v {
+    Int(n) => {
+      self.check_bigint_fits(n)
+      self.write_ascii(n.to_string())
+    }
+    Float(d) => self.write_utf8(@eval.NumValue::Float(d).format())
+  }
+}
+
+///|
+fn CueFormatWriter::write_num_bounds(
+  self : CueFormatWriter,
+  nb : @eval.NumBounds,
+) -> Unit raise ExportFail {
+  let mut need_amp = false
+  match nb.kind {
+    Int => {
+      self.write_ascii("int")
+      need_amp = true
+    }
+    Float => {
+      self.write_ascii("float")
+      need_amp = true
+    }
+    Number =>
+      if nb.lower is None && nb.upper is None && nb.excluded.is_empty() {
+        self.write_ascii("number")
+        need_amp = true
+      }
+  }
+  match nb.lower {
+    Some((v, inc)) => {
+      if need_amp {
+        self.write_ascii(" & ")
+      }
+      self.write_ascii(if inc { ">=" } else { ">" })
+      self.write_num_value(v)
+      need_amp = true
+    }
+    None => ()
+  }
+  match nb.upper {
+    Some((v, inc)) => {
+      if need_amp {
+        self.write_ascii(" & ")
+      }
+      self.write_ascii(if inc { "<=" } else { "<" })
+      self.write_num_value(v)
+      need_amp = true
+    }
+    None => ()
+  }
+  for e in nb.excluded {
+    match self.budget.consume_step() {
+      Err(err) =>
+        raise ExportFail(@eval.CueError::new(ResourceLimit, err.message()))
+      Ok(_) => ()
+    }
+    if need_amp {
+      self.write_ascii(" & ")
+    }
+    self.write_ascii("!=")
+    self.write_num_value(e)
+    need_amp = true
+  }
+}
+
+///|
+fn CueFormatWriter::write_cue_string_budgeted(
+  self : CueFormatWriter,
+  text : String,
+) -> Unit raise ExportFail {
+  self.write_char('"')
+  for ch in text {
+    match self.budget.consume_step() {
+      Err(e) =>
+        raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    match ch {
+      '"' => self.write_ascii("\\\"")
+      '\\' => self.write_ascii("\\\\")
+      '\n' => self.write_ascii("\\n")
+      '\r' => self.write_ascii("\\r")
+      '\t' => self.write_ascii("\\t")
+      '\u{07}' => self.write_ascii("\\a")
+      '\u{08}' => self.write_ascii("\\b")
+      '\u{0c}' => self.write_ascii("\\f")
+      '\u{0b}' => self.write_ascii("\\v")
+      _ => {
+        let code = ch.to_int()
+        if code < 0x20 || code == 0x7f || (code >= 0x80 && code <= 0x9f) {
+          self.write_ascii("\\u")
+          self.write_char(hex_lower(code >> 12))
+          self.write_char(hex_lower(code >> 8))
+          self.write_char(hex_lower(code >> 4))
+          self.write_char(hex_lower(code))
+        } else {
+          self.write_char(ch)
+        }
+      }
+    }
+  }
+  self.write_char('"')
+}
+
+///|
+fn CueFormatWriter::write_cue_bytes_budgeted(
+  self : CueFormatWriter,
+  data : Bytes,
+) -> Unit raise ExportFail {
+  self.write_char('\'')
+  for byte in data {
+    match self.budget.consume_step() {
+      Err(e) =>
+        raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let b = byte.to_int()
+    match b {
+      0x27 => self.write_ascii("\\'")
+      0x5c => self.write_ascii("\\\\")
+      0x0a => self.write_ascii("\\n")
+      0x0d => self.write_ascii("\\r")
+      0x09 => self.write_ascii("\\t")
+      0x07 => self.write_ascii("\\a")
+      0x08 => self.write_ascii("\\b")
+      0x0c => self.write_ascii("\\f")
+      0x0b => self.write_ascii("\\v")
+      _ if b >= 0x20 && b <= 0x7e =>
+        match b.to_char() {
+          Some(ch) => self.write_char(ch)
+          None => {
+            self.write_ascii("\\x")
+            self.write_char(hex_lower(b >> 4))
+            self.write_char(hex_lower(b))
+          }
+        }
+      _ => {
+        self.write_ascii("\\x")
+        self.write_char(hex_lower(b >> 4))
+        self.write_char(hex_lower(b))
+      }
+    }
+  }
+  self.write_char('\'')
+}
+
+///|
+fn CueFormatWriter::write_cue_string(
+  self : CueFormatWriter,
+  text : String,
+) -> Unit raise ExportFail {
+  self.write_cue_string_budgeted(text)
+}
+
+///|
+fn CueFormatWriter::write_field_label(
+  self : CueFormatWriter,
+  f : @eval.StructField,
+) -> Unit raise ExportFail {
+  match f.kind {
+    Regular =>
+      if is_plain_regular_ident(f.name) {
+        self.write_ascii(f.name)
+      } else {
+        self.write_cue_string(f.name)
+      }
+    Def =>
+      if f.name.has_prefix("#") {
+        self.write_utf8(f.name)
+      } else {
+        self.write_char('#')
+        self.write_utf8(f.name)
+      }
+    Hidden =>
+      if f.name.has_prefix("_") {
+        self.write_utf8(f.name)
+      } else {
+        self.write_char('_')
+        self.write_utf8(f.name)
+      }
+    HiddenDef =>
+      if f.name.has_prefix("_#") {
+        self.write_utf8(f.name)
+      } else if f.name.has_prefix("#") {
+        self.write_char('_')
+        self.write_utf8(f.name)
+      } else {
+        self.write_ascii("_#")
+        self.write_utf8(f.name)
+      }
+  }
+  match f.constraint {
+    Normal => ()
+    Optional => self.write_char('?')
+    Required => self.write_char('!')
+  }
+}
+
+///|
+fn CueFormatWriter::write_allowed_set(
+  self : CueFormatWriter,
+  rule : @eval.AllowedSet,
+  level : Int,
+) -> Unit raise ExportFail {
+  if rule.allow_all {
+    self.write_ascii("{...}")
+    return
+  }
+  self.write_ascii("close(")
+  if rule.fields.is_empty() && rule.patterns.is_empty() {
+    self.write_ascii("{}")
+  } else {
+    self.write_ascii("{\n")
+    for fname in rule.fields {
+      self.write_indent(level + 1)
+      if is_plain_regular_ident(fname) {
+        self.write_ascii(fname)
+      } else {
+        self.write_cue_string(fname)
+      }
+      self.write_ascii("?: _\n")
+    }
+    for pat in rule.patterns {
+      self.write_indent(level + 1)
+      self.write_char('[')
+      self.write_value(pat, level + 1)
+      self.write_ascii("]: _\n")
+    }
+    self.write_indent(level)
+    self.write_char('}')
+  }
+  self.write_char(')')
+}
+
+///|
+fn CueFormatWriter::write_struct_body(
+  self : CueFormatWriter,
+  s : @eval.StructValue,
+  level : Int,
+) -> Unit raise ExportFail {
+  let has_entries = !s.fields.is_empty() ||
+    !s.patterns.is_empty() ||
+    s.allow_ellipsis
+  if !has_entries {
+    self.write_ascii("{}")
+  } else {
+    self.write_ascii("{\n")
+    for f in s.fields {
+      self.write_indent(level + 1)
+      self.write_field_label(f)
+      self.write_ascii(": ")
+      self.write_value(f.value, level + 1)
+      self.write_char('\n')
+    }
+    for p in s.patterns {
+      self.write_indent(level + 1)
+      self.write_char('[')
+      let sub_writer = CueFormatWriter::new(self.budget, self.pkg_aliases)
+      sub_writer.byte_len = self.byte_len
+      sub_writer.write_value(p.key_constraint, level + 1)
+      let key_str = sub_writer.buf.to_string()
+      match p.alias_name {
+        Some(a) => {
+          self.write_utf8(a)
+          self.write_char('=')
+          if key_str.has_prefix("=") {
+            self.write_char(' ')
+          }
+        }
+        None => ()
+      }
+      self.write_utf8(key_str)
+      self.write_ascii("]: ")
+      self.write_value(p.value_constraint, level + 1)
+      self.write_char('\n')
+    }
+    if s.allow_ellipsis {
+      self.write_indent(level + 1)
+      self.write_ascii("...\n")
+    }
+    self.write_indent(level)
+    self.write_char('}')
+  }
+}
+
+///|
+fn CueFormatWriter::write_validator_constraint(
+  self : CueFormatWriter,
+  c : @eval.ValidatorConstraint,
+  level : Int,
+) -> Unit raise ExportFail {
+  match self.budget.consume_step() {
+    Err(e) => raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match c {
+    MatchN(count_c, pats) => {
+      self.write_ascii("matchN(")
+      self.write_value(count_c, level)
+      self.write_ascii(", [")
+      for i, pat in pats {
+        if i > 0 {
+          self.write_ascii(", ")
+        }
+        self.write_value(pat, level)
+      }
+      self.write_ascii("])")
+    }
+    Builtin(pkg, name, args) => {
+      let alias_name = match self.pkg_aliases.get(pkg) {
+        Some(a) => a
+        None => short_pkg_name(pkg)
+      }
+      self.write_utf8(alias_name)
+      self.write_char('.')
+      self.write_utf8(name)
+      if args.is_empty() {
+        if pkg == "list" && name == "UniqueItems" {
+          self.write_ascii("()")
+        }
+      } else {
+        self.write_char('(')
+        for i, arg in args {
+          if i > 0 {
+            self.write_ascii(", ")
+          }
+          self.write_value(arg, level)
+        }
+        self.write_char(')')
+      }
+    }
+  }
+}
+
+///|
+fn CueFormatWriter::write_value(
+  self : CueFormatWriter,
+  val : @eval.Value,
+  level : Int,
+) -> Unit raise ExportFail {
+  match self.budget.consume_step() {
+    Err(e) => raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) => raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  defer self.budget.leave_depth()
+  match val {
+    Top => self.write_char('_')
+    Bottom(_) => self.write_ascii("_|_")
+    Null => self.write_ascii("null")
+    BoolKind => self.write_ascii("bool")
+    Bool(true) => self.write_ascii("true")
+    Bool(false) => self.write_ascii("false")
+    NumKind(nb) => self.write_num_bounds(nb)
+    Int(n) => {
+      self.check_bigint_fits(n)
+      self.write_ascii(n.to_string())
+    }
+    Float(d) => self.write_utf8(@eval.NumValue::Float(d).format())
+    StringKind(sb, rc) => self.write_utf8(format_string_kind(sb, rc))
+    String(s) => self.write_cue_string_budgeted(s)
+    BytesKind(bb) => self.write_utf8(bb.format())
+    Bytes(bs) => self.write_cue_bytes_budgeted(bs)
+    Struct(s) =>
+      match detect_list_comparator(s) {
+        Some(cmp_name) => {
+          let alias_name = match self.pkg_aliases.get("list") {
+            Some(a) => a
+            None => "list"
+          }
+          self.write_utf8(alias_name)
+          self.write_char('.')
+          self.write_ascii(cmp_name)
+        }
+        None =>
+          if s.closed_rules.length() > 1 && !s.allow_ellipsis {
+            let has_entries = !s.fields.is_empty() || !s.patterns.is_empty()
+            let mut need_amp = false
+            if has_entries {
+              self.write_struct_body(s, level)
+              need_amp = true
+            }
+            for rule in s.closed_rules {
+              if rule.allow_all {
+                continue
+              }
+              if need_amp {
+                self.write_ascii(" & ")
+              }
+              self.write_allowed_set(rule, level)
+              need_amp = true
+            }
+            if !need_amp {
+              self.write_ascii("{}")
+            }
+          } else {
+            let is_closed = !s.closed_rules.is_empty() && !s.allow_ellipsis
+            if is_closed {
+              self.write_ascii("close(")
+            }
+            self.write_struct_body(s, level)
+            if is_closed {
+              self.write_char(')')
+            }
+          }
+      }
+    List(l) => {
+      self.write_char('[')
+      for i, elem in l.elems {
+        if i > 0 {
+          self.write_ascii(", ")
+        }
+        self.write_value(elem, level)
+      }
+      match l.tail {
+        Some(t) => {
+          if !l.elems.is_empty() {
+            self.write_ascii(", ")
+          }
+          self.write_ascii("...")
+          if t != Top {
+            self.write_value(t, level)
+          }
+        }
+        None => ()
+      }
+      self.write_char(']')
+    }
+    Disjunction(d) =>
+      for i, item in d.items {
+        if i > 0 {
+          self.write_ascii(" | ")
+        }
+        if item.is_default {
+          self.write_char('*')
+        }
+        match item.value {
+          Disjunction(_) => {
+            self.write_char('(')
+            self.write_value(item.value, level)
+            self.write_char(')')
+          }
+          NumKind(_)
+          | StringKind(_, _)
+          | BytesKind(_)
+          | Struct(_)
+          | Constrained(_, _) if item.is_default => {
+            let sub_writer = CueFormatWriter::new(self.budget, self.pkg_aliases)
+            sub_writer.byte_len = self.byte_len
+            sub_writer.write_value(item.value, level)
+            let sub = sub_writer.buf.to_string()
+            if sub.contains(" & ") {
+              self.write_char('(')
+              self.write_utf8(sub)
+              self.write_char(')')
+            } else {
+              self.write_utf8(sub)
+            }
+          }
+          _ => self.write_value(item.value, level)
+        }
+      }
+    Constrained(inner, cs) =>
+      if inner == Top {
+        if cs.is_empty() {
+          self.write_char('_')
+        } else {
+          for i, c in cs {
+            if i > 0 {
+              self.write_ascii(" & ")
+            }
+            self.write_validator_constraint(c, level)
+          }
+        }
+      } else {
+        match inner {
+          Disjunction(_) => {
+            self.write_char('(')
+            self.write_value(inner, level)
+            self.write_char(')')
+          }
+          _ => self.write_value(inner, level)
+        }
+        for c in cs {
+          self.write_ascii(" & ")
+          self.write_validator_constraint(c, level)
+        }
+      }
+  }
+}
+
+///|
+fn scan_imports_and_names(
+  val : @eval.Value,
+  budget : @eval.EvalBudget,
+  pkgs : Map[String, Bool],
+  used_names : Map[String, Bool],
+) -> Unit raise ExportFail {
+  match budget.consume_step() {
+    Err(e) => raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  defer budget.leave_depth()
+  match val {
+    Top
+    | Bottom(_)
+    | Null
+    | BoolKind
+    | Bool(_)
+    | NumKind(_)
+    | Int(_)
+    | Float(_)
+    | StringKind(_, _)
+    | String(_)
+    | BytesKind(_)
+    | Bytes(_) => ()
+    Struct(s) =>
+      match detect_list_comparator(s) {
+        Some(_) => pkgs["list"] = true
+        None => {
+          for f in s.fields {
+            used_names[f.name] = true
+            scan_imports_and_names(f.value, budget, pkgs, used_names)
+          }
+          for p in s.patterns {
+            match p.alias_name {
+              Some(a) => used_names[a] = true
+              None => ()
+            }
+            scan_imports_and_names(p.key_constraint, budget, pkgs, used_names)
+            scan_imports_and_names(p.value_constraint, budget, pkgs, used_names)
+          }
+          for rule in s.closed_rules {
+            for fname in rule.fields {
+              used_names[fname] = true
+            }
+            for pat in rule.patterns {
+              scan_imports_and_names(pat, budget, pkgs, used_names)
+            }
+          }
+        }
+      }
+    List(l) => {
+      for elem in l.elems {
+        scan_imports_and_names(elem, budget, pkgs, used_names)
+      }
+      match l.tail {
+        Some(t) => scan_imports_and_names(t, budget, pkgs, used_names)
+        None => ()
+      }
+    }
+    Disjunction(d) =>
+      for item in d.items {
+        scan_imports_and_names(item.value, budget, pkgs, used_names)
+      }
+    Constrained(inner, cs) => {
+      scan_imports_and_names(inner, budget, pkgs, used_names)
+      for c in cs {
+        match budget.consume_step() {
+          Err(e) =>
+            raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+        match c {
+          MatchN(count_c, pats) => {
+            scan_imports_and_names(count_c, budget, pkgs, used_names)
+            for pat in pats {
+              scan_imports_and_names(pat, budget, pkgs, used_names)
+            }
+          }
+          Builtin(pkg, _, args) => {
+            pkgs[pkg] = true
+            for arg in args {
+              scan_imports_and_names(arg, budget, pkgs, used_names)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+fn build_import_aliases(
+  pkgs : Map[String, Bool],
+  used_names : Map[String, Bool],
+) -> (Array[String], Map[String, String]) {
+  let sorted_pkgs : Array[String] = []
+  for entry in pkgs {
+    sorted_pkgs.push(entry.0)
+  }
+  sorted_pkgs.sort_by(fn(a, b) { @eval.compare_cue_string(a, b) })
+  let reserved : Map[String, Bool] = Map([])
+  for entry in used_names {
+    reserved[entry.0] = true
+  }
+  for
+    kw in [
+      "null", "true", "false", "bool", "int", "float", "string", "bytes", "number",
+      "len", "close", "and", "or", "div", "mod", "quo", "rem", "matchN",
+    ] {
+    reserved[kw] = true
+  }
+  let aliases : Map[String, String] = Map([])
+  for pkg in sorted_pkgs {
+    let raw_base = short_pkg_name(pkg)
+    let base = if is_plain_regular_ident(raw_base) { raw_base } else { "pkg" }
+    let chosen = if !reserved.contains(base) {
+      base
+    } else {
+      let mut n = 1
+      let mut cand = "\{base}_\{n}"
+      while reserved.contains(cand) {
+        n += 1
+        cand = "\{base}_\{n}"
+      }
+      cand
+    }
+    reserved[chosen] = true
+    aliases[pkg] = chosen
+  }
+  (sorted_pkgs, aliases)
+}
+
+///|
+fn CueFormatWriter::write_imports_header(
+  self : CueFormatWriter,
+  sorted_pkgs : Array[String],
+) -> Unit raise ExportFail {
+  if sorted_pkgs.is_empty() {
+    return
+  }
+  if sorted_pkgs.length() == 1 {
+    let pkg = sorted_pkgs[0]
+    let alias_name = self.pkg_aliases.get(pkg).unwrap_or(short_pkg_name(pkg))
+    self.write_ascii("import ")
+    if alias_name != short_pkg_name(pkg) {
+      self.write_utf8(alias_name)
+      self.write_char(' ')
+    }
+    self.write_cue_string(pkg)
+    self.write_ascii("\n\n")
+  } else {
+    self.write_ascii("import (\n")
+    for pkg in sorted_pkgs {
+      let alias_name = self.pkg_aliases.get(pkg).unwrap_or(short_pkg_name(pkg))
+      self.write_indent(1)
+      if alias_name != short_pkg_name(pkg) {
+        self.write_utf8(alias_name)
+        self.write_char(' ')
+      }
+      self.write_cue_string(pkg)
+      self.write_char('\n')
+    }
+    self.write_ascii(")\n\n")
+  }
+}
+
+///|
+/// Formats any `@eval.Value` into canonical CUE text while enforcing the
+/// caller's `EvalBudget` (`max_eval_steps`, `max_depth`, and `max_output_bytes`).
+///
+/// When `include_imports` is `true`, emits a deterministic conflict-free
+/// `import` header for all stdlib packages referenced by deferred
+/// `ValidatorConstraint::Builtin` constraints so the output is self-contained
+/// CUE source.
+pub fn format_value_with_budget(
+  val : @eval.Value,
+  budget : @eval.EvalBudget,
+  include_imports? : Bool = false,
+) -> Result[String, Array[@eval.CueError]] {
+  try {
+    let (sorted_pkgs, pkg_aliases) = if include_imports {
+      let pkgs : Map[String, Bool] = Map([])
+      let used_names : Map[String, Bool] = Map([])
+      scan_imports_and_names(val, budget, pkgs, used_names)
+      build_import_aliases(pkgs, used_names)
+    } else {
+      ([], Map([]))
+    }
+    let writer = CueFormatWriter::new(budget, pkg_aliases)
+    if include_imports {
+      writer.write_imports_header(sorted_pkgs)
+    }
+    writer.write_value(val, 0)
+    Ok(writer.buf.to_string())
+  } catch {
+    ExportFail(err) => Err([err])
+  }
 }

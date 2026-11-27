@@ -1,0 +1,323 @@
+[
+  {
+    "id": "s02_deep_struct_merge",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "app: {net: {host: \"127.0.0.1\"}}\napp: {net: {port: 8080}, debug: false}\n"
+    },
+    "expected_json": {"app": {"net": {"host": "127.0.0.1", "port": 8080}, "debug": false}}
+  },
+  {
+    "id": "s02_unify_commutativity_ab",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a: {x: 1, y: 2}\nb: {y: 2, z: \"ok\"}\nab: a & b\nba: b & a\n"
+    },
+    "expected_json": {
+      "a": {"x": 1, "y": 2},
+      "b": {"y": 2, "z": "ok"},
+      "ab": {"x": 1, "y": 2, "z": "ok"},
+      "ba": {"x": 1, "y": 2, "z": "ok"}
+    }
+  },
+  {
+    "id": "s02_unify_commutativity_pure",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "_a: {x: 1, y: int & >0}\n_b: {y: 2, z: \"ok\"}\nab: _a & _b\nba: _b & _a\n"
+    },
+    "expected_json": {
+      "ab": {"x": 1, "y": 2, "z": "ok"},
+      "ba": {"x": 1, "y": 2, "z": "ok"}
+    }
+  },
+  {
+    "id": "s02_unify_associativity",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "_a: {x: int & >0}\n_b: {x: <10, y: 2}\n_c: {x: 5, z: 3}\nlhs: (_a & _b) & _c\nrhs: _a & (_b & _c)\n"
+    },
+    "expected_json": {
+      "lhs": {"x": 5, "y": 2, "z": 3},
+      "rhs": {"x": 5, "y": 2, "z": 3}
+    }
+  },
+  {
+    "id": "s02_unify_idempotence",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#S: {a: 1, b: [2, 3]}\nonce: #S\ntwice: #S & #S\n"
+    },
+    "expected_json": {
+      "once": {"a": 1, "b": [2, 3]},
+      "twice": {"a": 1, "b": [2, 3]}
+    }
+  },
+  {
+    "id": "s02_nested_conflict_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "server: {port: 80}\nserver: {port: 443}\n"
+    },
+    "expected_error_paths": ["server.port"]
+  },
+  {
+    "id": "s02_type_conflict_struct_scalar_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "cfg: {a: 1}\ncfg: \"scalar\"\n"
+    },
+    "expected_error_paths": ["cfg"]
+  },
+  {
+    "id": "s02_fixed_list_unify",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "nums: [1, int & >0, 3] & [int, 2, int]\n"
+    },
+    "expected_json": {"nums": [1, 2, 3]}
+  },
+  {
+    "id": "s02_fixed_list_len_mismatch_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "items: [1, 2] & [1, 2, 3]\n"
+    },
+    "expected_error_paths": ["items"]
+  },
+  {
+    "id": "s02_open_list_tail_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "ports: [int, ...int] & [80, 443, 8080]\n"
+    },
+    "expected_json": {"ports": [80, 443, 8080]}
+  },
+  {
+    "id": "s02_open_list_tail_constraint_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "xs: [string, ...int & >0] & [\"head\", 1, 2, 3]\n"
+    },
+    "expected_json": {"xs": ["head", 1, 2, 3]}
+  },
+  {
+    "id": "s02_open_list_tail_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "ports: [int, ...int & >0] & [80, -1]\n"
+    },
+    "expected_error_paths": ["ports"]
+  },
+  {
+    "id": "s02_open_list_empty_tail",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "empty: [...int] & []\n"
+    },
+    "expected_json": {"empty": []}
+  },
+  {
+    "id": "s02_string_interpolation_basic",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "host: \"api.local\"\nport: 8443\nurl: \"https://\\(host):\\(port)/v1\"\n"
+    },
+    "expected_json": {"host": "api.local", "port": 8443, "url": "https://api.local:8443/v1"}
+  },
+  {
+    "id": "s02_string_interpolation_expr",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a: 10\nb: 32\nmsg: \"sum=\\(a + b)\"\n"
+    },
+    "expected_json": {"a": 10, "b": 32, "msg": "sum=42"}
+  },
+  {
+    "id": "s02_bytes_interpolation",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "prefix: \"hi\"\nraw: '\\(prefix)!'\n"
+    },
+    "expected_json": {"prefix": "hi", "raw": "aGkh"}
+  },
+  {
+    "id": "s02_let_top_and_local",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "let base = 100\nresult: {\n\tlet step = base + 23\n\tvalue: step * 2\n}\n"
+    },
+    "expected_json": {"result": {"value": 246}}
+  },
+  {
+    "id": "s02_let_chain_not_emitted",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "let x = \"moon\"\nlet y = \"\\(x)-cue\"\nout: y\n"
+    },
+    "expected_json": {"out": "moon-cue"}
+  },
+  {
+    "id": "s02_alias_value_ref",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "X=orig: \"shared\"\na: X\nb: {inner: X}\n"
+    },
+    "expected_json": {"orig": "shared", "a": "shared", "b": {"inner": "shared"}}
+  },
+  {
+    "id": "s02_alias_field_shadow",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "A=a: \"outer\"\nb: {\n\ta: \"inner\"\n\tparentA: A\n}\n"
+    },
+    "expected_json": {"a": "outer", "b": {"a": "inner", "parentA": "outer"}}
+  },
+  {
+    "id": "s02_alias_struct_member",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "box: S={base: 5, sum: S.base + 7}\n"
+    },
+    "expected_json": {"box": {"base": 5, "sum": 12}}
+  },
+  {
+    "id": "s02_cross_file_package_unify",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "a.cue": "package app\n\nhost: string\nport: int & >0\nurl: \"http://\\(host):\\(port)\"\n",
+      "b.cue": "package app\n\nhost: \"svc.internal\"\nport: 9000\n"
+    },
+    "expected_json": {"host": "svc.internal", "port": 9000, "url": "http://svc.internal:9000"}
+  },
+  {
+    "id": "s02_cross_file_shared_def",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "schema.cue": "package cfg\n\n#Node: {\n\tname: string\n\tcpus: int & >0\n}\n",
+      "data.cue": "package cfg\n\nnode: #Node & {name: \"n1\", cpus: 4}\n"
+    },
+    "expected_json": {"node": {"name": "n1", "cpus": 4}}
+  },
+  {
+    "id": "s02_cross_file_conflict_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "a.cue": "package app\n\ndb: {pool: 10}\n",
+      "b.cue": "package app\n\ndb: {pool: 20}\n"
+    },
+    "expected_error_paths": ["db.pool"]
+  },
+  {
+    "id": "s02_expr_extract_arith",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "mooncue_args": ["--out", "json", "-e", "a + b"],
+    "files": {
+      "main.cue": "a: 19\nb: 23\n"
+    },
+    "expected_json": 42
+  },
+  {
+    "id": "s02_expr_extract_nested_index",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "mooncue_args": ["--out", "json", "-e", "a.b[0]"],
+    "files": {
+      "main.cue": "a: {b: [\"first\", \"second\"]}\n"
+    },
+    "expected_json": "first"
+  },
+  {
+    "id": "s02_expr_extract_def_concrete",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "mooncue_args": ["--out", "json", "-e", "#Defaults"],
+    "files": {
+      "main.cue": "#Defaults: {retries: 3, timeout: 30}\n"
+    },
+    "expected_json": {"retries": 3, "timeout": 30}
+  },
+  {
+    "id": "s02_expr_extract_def_unify",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "mooncue_args": ["--out", "json", "-e", "#Item & {id: 7}"],
+    "files": {
+      "main.cue": "#Item: {id: int, enabled: *true | bool}\n"
+    },
+    "expected_json": {"id": 7, "enabled": true}
+  },
+  {
+    "id": "s02_quoted_field_names",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "\"a.b\": 1\n\"k-1\": \"v\"\n"
+    },
+    "expected_json": {"a.b": 1, "k-1": "v"}
+  },
+  {
+    "id": "s02_arithmetic_ops",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "add: 7 + 5\nsub: 7 - 5\nmul: 7 * 5\nconcat: \"a\" + \"b\"\nlistAdd: [1, 2] + [3]\n"
+    },
+    "expected_json": {"add": 12, "sub": 2, "mul": 35, "concat": "ab", "listAdd": [1, 2, 3]}
+  }
+]

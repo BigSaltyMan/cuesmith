@@ -1,0 +1,335 @@
+[
+  {
+    "id": "s01_null_bool_scalars",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "n: null\nt: true\nf: false\n"
+    },
+    "expected_json": {"n": null, "t": true, "f": false}
+  },
+  {
+    "id": "s01_int_bases_and_neg",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "dec: 42\nneg: -17\nzero: 0\nhex: 0xff\noct: 0o755\nbin: 0b101010\n"
+    },
+    "expected_json": {"dec": 42, "neg": -17, "zero": 0, "hex": 255, "oct": 493, "bin": 42}
+  },
+  {
+    "id": "s01_bigint_exact",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "big: 123456789012345678901234567890\nplus: big + 1\n"
+    },
+    "expected_json": {
+      "big": 123456789012345678901234567890,
+      "plus": 123456789012345678901234567891
+    }
+  },
+  {
+    "id": "s01_si_multipliers",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "k: 1K\nm: 2M\ng: 3G\nfrac: 1.5K\n"
+    },
+    "expected_json": {"k": 1000, "m": 2000000, "g": 3000000000, "frac": 1500}
+  },
+  {
+    "id": "s01_iec_multipliers",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "ki: 1Ki\nmi: 2Mi\ngi: 1Gi\n"
+    },
+    "expected_json": {"ki": 1024, "mi": 2097152, "gi": 1073741824}
+  },
+  {
+    "id": "s01_floats_and_sci",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "pi: 3.14\nneg: -0.25\nsci: 1.5e2\n"
+    },
+    "expected_json": {"pi": 3.14, "neg": -0.25, "sci": 150}
+  },
+  {
+    "id": "s01_int_bounds_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a: int & >0 & <10 & 5\nb: int & >=0 & <=100 & 0\nc: int & >=0 & <=100 & 100\nd: int & !=0 & -1\n"
+    },
+    "expected_json": {"a": 5, "b": 0, "c": 100, "d": -1}
+  },
+  {
+    "id": "s01_float_bounds_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "x: number & >1.5 & <2.5 & 2.25\ny: float & >=-1.0 & <=1.0 & -0.5\n"
+    },
+    "expected_json": {"x": 2.25, "y": -0.5}
+  },
+  {
+    "id": "s01_bound_simplification_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "v: (>0 & >5 & <20 & <10) & 7\n"
+    },
+    "expected_json": {"v": 7}
+  },
+  {
+    "id": "s01_bound_contradiction_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "limit: >10 & <5\n"
+    },
+    "expected_error_paths": ["limit"]
+  },
+  {
+    "id": "s01_bound_exclusive_eq_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "port: <10 & 10\n"
+    },
+    "expected_error_paths": ["port"]
+  },
+  {
+    "id": "s01_bound_ge_violation_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "count: >=5 & 4\n"
+    },
+    "expected_error_paths": ["count"]
+  },
+  {
+    "id": "s01_bound_neq_violation_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "val: !=5 & 5\n"
+    },
+    "expected_error_paths": ["val"]
+  },
+  {
+    "id": "s01_int_rejects_float_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "n: int & >0 & 1.5\n"
+    },
+    "expected_error_paths": ["n"]
+  },
+  {
+    "id": "s01_bool_not_int_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "flag: int & true\n"
+    },
+    "expected_error_paths": ["flag"]
+  },
+  {
+    "id": "s01_string_bounds_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "a: >\"a\" & <\"z\" & \"m\"\nb: >=\"alpha\" & <=\"beta\" & \"alpha\"\nc: !=\"bad\" & \"good\"\n"
+    },
+    "expected_json": {"a": "m", "b": "alpha", "c": "good"}
+  },
+  {
+    "id": "s01_string_bound_contradiction_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "name: >\"z\" & <\"a\"\n"
+    },
+    "expected_error_paths": ["name"]
+  },
+  {
+    "id": "s01_string_neq_violation_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "tag: !=\"latest\" & \"latest\"\n"
+    },
+    "expected_error_paths": ["tag"]
+  },
+  {
+    "id": "s01_regex_match_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "slug: =~\"^[a-z0-9-]+$\" & \"web-01\"\nnotAdmin: !~\"^admin\" & \"guest\"\n"
+    },
+    "expected_json": {"slug": "web-01", "notAdmin": "guest"}
+  },
+  {
+    "id": "s01_regex_match_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "slug: =~\"^[a-z]+$\" & \"Web123\"\n"
+    },
+    "expected_error_paths": ["slug"]
+  },
+  {
+    "id": "s01_regex_not_match_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "user: !~\"^admin\" & \"admin-root\"\n"
+    },
+    "expected_error_paths": ["user"]
+  },
+  {
+    "id": "s01_regex_unicode_lu_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "asciiUp: =~\"^\\\\p{Lu}+$\" & \"ABC\"\ngreekUp: =~\"^\\\\p{Lu}+$\" & \"ΩΔ\"\n"
+    },
+    "expected_json": {"asciiUp": "ABC", "greekUp": "ΩΔ"}
+  },
+  {
+    "id": "s01_regex_unicode_lu_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "code: =~\"^\\\\p{Lu}+$\" & \"abc\"\n"
+    },
+    "expected_error_paths": ["code"]
+  },
+  {
+    "id": "s01_regex_unicode_neg_lu_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "low: =~\"^\\\\p{^Lu}+$\" & \"abc123\"\n"
+    },
+    "expected_json": {"low": "abc123"}
+  },
+  {
+    "id": "s01_regex_unicode_neg_lu_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "low: =~\"^\\\\p{^Lu}+$\" & \"aBc\"\n"
+    },
+    "expected_error_paths": ["low"]
+  },
+  {
+    "id": "s01_regex_casefold_P_lu_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "digits: =~\"^(?i)\\\\P{Lu}+$\" & \"123_\"\n"
+    },
+    "expected_json": {"digits": "123_"}
+  },
+  {
+    "id": "s01_regex_casefold_P_lu_rejects_lower_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "v: =~\"^(?i)\\\\P{Lu}+$\" & \"abc\"\n"
+    },
+    "expected_error_paths": ["v"]
+  },
+  {
+    "id": "s01_regex_armenian_casefold_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "arm: =~\"^(?i)ա$\" & \"Ա\"\n"
+    },
+    "expected_json": {"arm": "Ա"}
+  },
+  {
+    "id": "s01_regex_deseret_smp_casefold_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "smp: =~\"^(?i)𐐨$\" & \"𐐀\"\n"
+    },
+    "expected_json": {"smp": "𐐀"}
+  },
+  {
+    "id": "s01_bytes_literal_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "raw: 'hello'\nhex: '\\x61\\x62\\x63'\n"
+    },
+    "expected_json": {"raw": "aGVsbG8=", "hex": "YWJj"}
+  },
+  {
+    "id": "s01_bytes_bounds_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "b: bytes & >'a' & <'z' & 'm'\n"
+    },
+    "expected_json": {"b": "bQ=="}
+  },
+  {
+    "id": "s01_bytes_bound_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "payload: bytes & >'m' & 'a'\n"
+    },
+    "expected_error_paths": ["payload"]
+  },
+  {
+    "id": "s01_bytes_conflict_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "blob: 'abc' & 'def'\n"
+    },
+    "expected_error_paths": ["blob"]
+  }
+]

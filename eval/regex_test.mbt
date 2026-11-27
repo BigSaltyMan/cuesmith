@@ -964,3 +964,198 @@ test "non-nullable star keeps single Split (4096 states exact) and incremental s
     Ok(_) => fail("expected ResourceLimit scanning huge input in find")
   }
 }
+
+///|
+test "UCD 16.0.0 full Simple Case Folding (C + S only, BMP and SMP)" {
+  // Armenian (BMP): U+0531 <-> U+0561
+  assert_matches("(?i)^Ա$", "ա")
+  assert_matches("(?i)^ա$", "Ա")
+  assert_matches("(?i)^[Ա-Ֆ]+$", "աբգդե")
+
+  // Deseret (SMP): U+10400 <-> U+10428
+  assert_matches("(?i)^\\u{10400}$", "\u{10428}")
+  assert_matches("(?i)^\\u{10428}$", "\u{10400}")
+  assert_matches("(?i)^[\\u{10400}-\\u{10427}]+$", "\u{10428}\u{1044F}")
+
+  // Additional BMP & SMP scripts: Georgian Mtavruli, Cherokee, Osage, Warang Citi, Medefaidrin, Adlam
+  assert_matches("(?i)^\\u{1C90}$", "\u{10D0}")
+  assert_matches("(?i)^\\u{13A0}$", "\u{AB70}")
+  assert_matches("(?i)^\\u{104B0}$", "\u{104D8}")
+  assert_matches("(?i)^\\u{118A0}$", "\u{118C0}")
+  assert_matches("(?i)^\\u{16E40}$", "\u{16E60}")
+  assert_matches("(?i)^\\u{1E900}$", "\u{1E922}")
+
+  // Sharp S: U+00DF <-> U+1E9E (status S), NEVER expands to "ss" (status F excluded)
+  assert_matches("(?i)^ß$", "\u{1E9E}")
+  assert_matches("(?i)^\\u{1E9E}$", "ß")
+  assert_not_matches("(?i)^ß$", "ss")
+  assert_not_matches("(?i)^ß$", "SS")
+
+  // Multi-member equivalence classes: K/k/K, S/s/ſ, Σ/σ/ς, Μ/μ/µ
+  assert_matches("(?i)^k$", "\u{212A}")
+  assert_matches("(?i)^K$", "\u{212A}")
+  assert_matches("(?i)^s$", "\u{017F}")
+  assert_matches("(?i)^S$", "\u{017F}")
+  assert_matches("(?i)^σ$", "ς")
+  assert_matches("(?i)^σ$", "Σ")
+  assert_matches("(?i)^ς$", "Σ")
+  assert_matches("(?i)^μ$", "\u{00B5}")
+  assert_matches("(?i)^Μ$", "\u{00B5}")
+
+  // Turkic status T mappings excluded (U+0049 'I' does not fold to U+0131 'ı')
+  assert_not_matches("(?i)^I$", "\u{0131}")
+  assert_not_matches("(?i)^i$", "\u{0130}")
+}
+
+///|
+test "Unicode property inner negation \\p{^Name} and \\P{^Name}" {
+  // Case-sensitive standalone and bracketed equivalence:
+  // \p{^Lu} == \P{Lu}, \P{^Lu} == \p{Lu}
+  assert_not_matches("^\\p{^Lu}$", "A")
+  assert_matches("^\\p{^Lu}$", "a")
+  assert_matches("^\\p{^Lu}$", "1")
+  assert_not_matches("^[\\p{^Lu}]$", "A")
+  assert_matches("^[\\p{^Lu}]$", "a")
+  assert_matches("^[\\p{^Lu}]$", "1")
+
+  assert_matches("^\\P{^Lu}$", "A")
+  assert_not_matches("^\\P{^Lu}$", "a")
+  assert_not_matches("^\\P{^Lu}$", "1")
+  assert_matches("^[\\P{^Lu}]$", "A")
+  assert_not_matches("^[\\P{^Lu}]$", "a")
+  assert_not_matches("^[\\P{^Lu}]$", "1")
+
+  // Case-insensitive (?i) RE2 semantics: complement(fold(pos))
+  // Both (?i)\P{Lu} and (?i)\p{^Lu} reject BOTH 'A' and 'a' (and 'Ω'/'ω'), accept '1'
+  assert_not_matches("(?i)^\\p{^Lu}$", "A")
+  assert_not_matches("(?i)^\\p{^Lu}$", "a")
+  assert_not_matches("(?i)^\\p{^Lu}$", "Ω")
+  assert_not_matches("(?i)^\\p{^Lu}$", "ω")
+  assert_matches("(?i)^\\p{^Lu}$", "1")
+  assert_not_matches("(?i)^[\\p{^Lu}]$", "A")
+  assert_not_matches("(?i)^[\\p{^Lu}]$", "a")
+  assert_not_matches("(?i)^[\\p{^Lu}]$", "Ω")
+  assert_not_matches("(?i)^[\\p{^Lu}]$", "ω")
+  assert_matches("(?i)^[\\p{^Lu}]$", "1")
+
+  // Double negation (?i)\P{^Lu} == (?i)\p{Lu}: accepts BOTH 'A' and 'a', rejects '1'
+  assert_matches("(?i)^\\P{^Lu}$", "A")
+  assert_matches("(?i)^\\P{^Lu}$", "a")
+  assert_not_matches("(?i)^\\P{^Lu}$", "1")
+  assert_matches("(?i)^[\\P{^Lu}]$", "A")
+  assert_matches("(?i)^[\\P{^Lu}]$", "a")
+  assert_not_matches("(?i)^[\\P{^Lu}]$", "1")
+
+  // Scripts with inner negation
+  assert_not_matches("^\\p{^Greek}$", "α")
+  assert_matches("^\\p{^Greek}$", "a")
+  assert_matches("^\\P{^Greek}$", "α")
+  assert_not_matches("^\\P{^Greek}$", "a")
+
+  // Invalid inner negation syntax rejected cleanly
+  assert_compile_err("\\p{^}")
+  assert_compile_err("\\P{^}")
+  assert_compile_err("[\\p{^}]")
+  assert_compile_err("[\\P{^}]")
+  assert_compile_err("\\p{^^Lu}")
+  assert_compile_err("\\p{^UnknownProp}")
+  assert_compile_err("\\p^")
+}
+
+///|
+test "UCD 16.0.0 full General Categories and Scripts" {
+  // All General Category subcategories + Any
+  assert_matches("^\\p{Lu}$", "A")
+  assert_matches("^\\p{Ll}$", "a")
+  assert_matches("^\\p{Lt}$", "\u{01C5}") // LATIN CAPITAL LETTER D WITH SMALL LETTER Z WITH CARON
+  assert_matches("^\\p{Lm}$", "\u{02B0}") // MODIFIER LETTER SMALL H
+  assert_matches("^\\p{Lo}$", "中")
+  assert_matches("^\\p{Mn}$", "\u{0301}") // COMBINING ACUTE ACCENT
+  assert_matches("^\\p{Mc}$", "\u{0903}") // DEVANAGARI SIGN VISARGA
+  assert_matches("^\\p{Me}$", "\u{20DD}") // COMBINING ENCLOSING CIRCLE
+  assert_matches("^\\p{M}+$", "\u{0301}\u{0903}\u{20DD}")
+  assert_matches("^\\p{Nd}$", "7")
+  assert_matches("^\\p{Nl}$", "\u{2160}") // ROMAN NUMERAL ONE
+  assert_matches("^\\p{No}$", "²")
+  assert_matches("^\\p{Pc}$", "_")
+  assert_matches("^\\p{Pd}$", "—")
+  assert_matches("^\\p{Ps}$", "(")
+  assert_matches("^\\p{Pe}$", ")")
+  assert_matches("^\\p{Pi}$", "«")
+  assert_matches("^\\p{Pf}$", "»")
+  assert_matches("^\\p{Po}$", "!")
+  assert_matches("^\\p{Sm}$", "+")
+  assert_matches("^\\p{Sc}$", "€")
+  assert_matches("^\\p{Sk}$", "^")
+  assert_matches("^\\p{So}$", "🚀")
+  assert_matches("^\\p{Zs}$", "\u{00A0}")
+  assert_matches("^\\p{Zl}$", "\u{2028}")
+  assert_matches("^\\p{Zp}$", "\u{2029}")
+  assert_matches("^\\p{Cc}$", "\u{00}")
+  assert_matches("^\\p{Cf}$", "\u{200D}")
+  assert_matches("^\\p{Co}$", "\u{E000}")
+  assert_matches("^\\p{Cn}$", "\u{0378}") // Unassigned in Unicode 16.0.0
+  assert_not_matches("^\\p{Cn}$", "A")
+  assert_matches("^\\p{C}$", "\u{0378}")
+  // Cs compiles cleanly (RE2 syntax acceptance), never matches scalar Char
+  assert_not_matches("^\\p{Cs}$", "a")
+  assert_matches("^\\P{Cs}$", "a")
+  assert_matches("^\\P{Cs}$", "🚀")
+  // Any matches full Unicode scalar range
+  assert_matches("^\\p{Any}+$", "Aé中🚀\u{10FFFF}")
+
+  // Diverse UCD 16.0.0 Scripts (BMP + SMP)
+  assert_matches("^\\p{Deseret}+$", "\u{10400}\u{10428}")
+  assert_not_matches("^\\p{Deseret}$", "A")
+  assert_matches("^\\p{Adlam}+$", "\u{1E900}\u{1E922}")
+  assert_matches("^\\p{Hiragana}+$", "あいう")
+  assert_not_matches("^\\p{Hiragana}$", "ア")
+  assert_matches("^\\p{Katakana}+$", "アイウ")
+  assert_matches("^\\p{Hangul}+$", "한글")
+  assert_matches("^\\p{Arabic}+$", "العربية")
+  assert_matches("^\\p{Hebrew}+$", "עברית")
+  assert_matches("^\\p{Devanagari}+$", "हिन्दी")
+  assert_matches("^\\p{Armenian}+$", "Աբգ")
+  assert_matches("^\\p{Georgian}+$", "ქართული")
+  assert_matches("^\\p{Thai}+$", "ไทย")
+  assert_matches("^\\p{Common}+$", "09! ")
+  assert_matches("^\\p{Inherited}+$", "\u{0301}")
+  // Unknown (Zzzz) script matches unassigned U+0378 and rejects assigned 'a'
+  assert_matches("^\\p{Unknown}$", "\u{0378}")
+  assert_not_matches("^\\p{Unknown}$", "a")
+  assert_not_matches("^\\P{Unknown}$", "\u{0378}")
+  assert_matches("^\\P{Unknown}$", "a")
+}
+
+///|
+test "fast giant-range (?i) folding and compile budget guardrails for Unicode classes" {
+  // (?i)[\x00-\x{10FFFF}] and (?i)\p{Any} compile via O(active_entries) two-pointer merge
+  assert_matches("(?i)^[\\x00-\\x{10FFFF}]+$", "Aa\u{10400}🚀")
+  assert_matches("(?i)^\\p{Any}+$", "Aa\u{10400}🚀")
+
+  // Repeated huge Unicode property references cannot bypass MAX_COMPILE_OPS
+  let repeated_l = "[" + repeat_str("\\p{L}", 30) + "]"
+  assert_compile_err(repeated_l)
+  let repeated_any_ci = "(?i)[" + repeat_str("\\p{Any}", 15) + "]"
+  assert_compile_err(repeated_any_ci)
+
+  // Tight EvalBudget fails cleanly with ResourceLimit when expanding large Unicode properties
+  let tight_l = EvalBudget::new({
+    ..EvalLimits::default(),
+    max_eval_steps: 200,
+  })
+  match compile_regex_with_budget("[\\p{L}]", tight_l) {
+    Err(err) => assert_eq(err.kind, ResourceLimit)
+    Ok(_) =>
+      fail("expected ResourceLimit expanding [\\p{L}] under tight budget")
+  }
+  let tight_any = EvalBudget::new({
+    ..EvalLimits::default(),
+    max_eval_steps: 200,
+  })
+  match compile_regex_with_budget("(?i)[\\p{Any}]", tight_any) {
+    Err(err) => assert_eq(err.kind, ResourceLimit)
+    Ok(_) =>
+      fail("expected ResourceLimit folding (?i)[\\p{Any}] under tight budget")
+  }
+}
