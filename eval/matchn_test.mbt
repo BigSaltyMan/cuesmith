@@ -139,3 +139,381 @@ test "matchN builtin: argument validation and operator unwrapping" {
     _ => fail("expected sliced list")
   }
 }
+
+///|
+fn mock_builtin_validator(
+  pkg : String,
+  name : String,
+  args : Array[Value],
+  candidate : Value,
+  _budget : EvalBudget,
+) -> BuiltinValidationResult {
+  match (pkg, name) {
+    ("strings", "MinRunes") =>
+      match (args, candidate) {
+        ([Int(min_n)], String(s)) => {
+          let runes = BigInt::from_int(s.to_array().length())
+          if runes >= min_n {
+            Pass
+          } else {
+            Fail([
+              CueError::new(
+                BoundsConflict,
+                "string has fewer than \{min_n.to_string()} runes",
+              ),
+            ])
+          }
+        }
+        ([Int(_)], StringKind(_, _)) | ([Int(_)], Top) => Pending
+        _ =>
+          Fail([CueError::new(TypeConflict, "strings.MinRunes expects string")])
+      }
+    ("strings", "MaxRunes") =>
+      match (args, candidate) {
+        ([Int(max_n)], String(s)) => {
+          let runes = BigInt::from_int(s.to_array().length())
+          if runes <= max_n {
+            Pass
+          } else {
+            Fail([
+              CueError::new(
+                BoundsConflict,
+                "string exceeds \{max_n.to_string()} runes",
+              ),
+            ])
+          }
+        }
+        ([Int(_)], StringKind(_, _)) | ([Int(_)], Top) => Pending
+        _ =>
+          Fail([CueError::new(TypeConflict, "strings.MaxRunes expects string")])
+      }
+    ("list", "MinItems") =>
+      match (args, candidate) {
+        ([Int(min_n)], List(l)) => {
+          let len = BigInt::from_int(l.elems.length())
+          if len >= min_n {
+            Pass
+          } else if l.tail is Some(_) {
+            Pending
+          } else {
+            Fail([
+              CueError::new(
+                BoundsConflict,
+                "list has fewer than \{min_n.to_string()} items",
+              ),
+            ])
+          }
+        }
+        ([Int(_)], Top) => Pending
+        _ => Fail([CueError::new(TypeConflict, "list.MinItems expects list")])
+      }
+    ("struct", "MinFields") =>
+      match (args, candidate) {
+        ([Int(min_n)], Struct(s)) => {
+          let mut count = 0
+          for f in s.fields {
+            if f.kind == Regular && f.constraint == Normal {
+              count += 1
+            }
+          }
+          if BigInt::from_int(count) >= min_n {
+            Pass
+          } else if s.closed_rules.is_empty() {
+            Pending
+          } else {
+            Fail([
+              CueError::new(
+                BoundsConflict,
+                "struct has fewer than \{min_n.to_string()} fields",
+              ),
+            ])
+          }
+        }
+        ([Int(_)], Top) => Pending
+        _ =>
+          Fail([CueError::new(TypeConflict, "struct.MinFields expects struct")])
+      }
+    ("test", "BoomLimit") =>
+      Fail([CueError::new(ResourceLimit, "simulated validator resource limit")])
+    _ => Unknown
+  }
+}
+
+///|
+test "ValidatorConstraint::Builtin: associativity, commutativity, idempotence, and matchN nesting" {
+  let budget = EvalBudget::new(EvalLimits::default())
+  let c1 = ValidatorConstraint::Builtin("strings", "MinRunes", [
+    Int(BigInt::from_int(3)),
+  ])
+  let c2 = ValidatorConstraint::Builtin("strings", "MaxRunes", [
+    Int(BigInt::from_int(5)),
+  ])
+  let v1 = make_constrained(Top, [c1], budget)
+  let v2 = make_constrained(Top, [c2], budget)
+  let s_ok : Value = String("abcd")
+  let s_bad : Value = String("ab")
+
+  // Commutativity: v1 & v2 == v2 & v1
+  assert_eq(unify(v1, v2, budget), unify(v2, v1, budget))
+  // Associativity: (v1 & v2) & s == v1 & (v2 & s)
+  assert_eq(
+    unify(unify(v1, v2, budget), s_ok, budget),
+    unify(v1, unify(v2, s_ok, budget), budget),
+  )
+  // Idempotence: v1 & v1 == v1
+  assert_eq(unify(v1, v1, budget), v1)
+
+  // Validation via validate_constraints_value
+  assert_true(
+    validate_constraints_value(
+      s_ok,
+      [c1, c2],
+      budget,
+      validator=mock_builtin_validator,
+    )
+    is Ok(_),
+  )
+  match
+    validate_constraints_value(
+      s_bad,
+      [c1, c2],
+      budget,
+      validator=mock_builtin_validator,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, BoundsConflict)
+    Ok(_) => fail("expected BoundsConflict for short string")
+  }
+  // Missing validator resolver -> InvalidOp
+  match validate_constraints_value(s_ok, [c1], budget) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidOp)
+    Ok(_) => fail("expected InvalidOp without validator")
+  }
+  // Unknown validator -> InvalidOp
+  let c_unk = ValidatorConstraint::Builtin("strings", "NoSuch", [])
+  match
+    validate_constraints_value(
+      s_ok,
+      [c_unk],
+      budget,
+      validator=mock_builtin_validator,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidOp)
+    Ok(_) => fail("expected InvalidOp for unknown validator")
+  }
+  // matchN wrapping Builtin validator pattern
+  let mn = ValidatorConstraint::MatchN(Int(BigInt::from_int(1)), [v1])
+  assert_true(
+    validate_matchn_value(s_ok, [mn], budget, validator=mock_builtin_validator)
+    is Ok(_),
+  )
+  assert_true(
+    validate_matchn_value(s_bad, [mn], budget, validator=mock_builtin_validator)
+    is Err(_),
+  )
+  // ResourceLimit propagation in Builtin validator args & return
+  let rl_arg = ValidatorConstraint::Builtin("strings", "MinRunes", [
+    bottom_err(ResourceLimit, "arg limit"),
+  ])
+  let attached_rl = make_constrained(Top, [rl_arg], budget)
+  assert_true(attached_rl.is_bottom())
+  assert_eq(attached_rl.errors()[0].kind, ResourceLimit)
+  let boom = ValidatorConstraint::Builtin("test", "BoomLimit", [])
+  match
+    validate_constraints_value(
+      s_ok,
+      [boom],
+      budget,
+      validator=mock_builtin_validator,
+    ) {
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].kind, ResourceLimit)
+    }
+    Ok(_) => fail("expected ResourceLimit")
+  }
+}
+
+///|
+test "validate_determined_constraints: catches determined conflicts while preserving open schemas and defaults" {
+  let budget = EvalBudget::new(EvalLimits::default())
+  let min3 = make_constrained(
+    Top,
+    [
+      ValidatorConstraint::Builtin("strings", "MinRunes", [
+        Int(BigInt::from_int(3)),
+      ]),
+    ],
+    budget,
+  )
+  let min2_items = make_constrained(
+    Top,
+    [
+      ValidatorConstraint::Builtin("list", "MinItems", [
+        Int(BigInt::from_int(2)),
+      ]),
+    ],
+    budget,
+  )
+  let min2_fields = make_constrained(
+    Top,
+    [
+      ValidatorConstraint::Builtin("struct", "MinFields", [
+        Int(BigInt::from_int(2)),
+      ]),
+    ],
+    budget,
+  )
+  // Incomplete / open schemas & unresolved defaults stay intact
+  let open_struct : Value = Struct(
+    StructValue::normalized(
+      [
+        {
+          name: "a",
+          kind: Regular,
+          constraint: Normal,
+          value: Int(BigInt::from_int(1)),
+        },
+      ],
+      [],
+      [],
+      false,
+    ),
+  )
+  let disj = make_disjunction(
+    [
+      { value: String("x"), is_default: true, },
+      { value: String("abcd"), is_default: false, },
+    ],
+    budget,
+  )
+  let schema : Value = Struct(
+    StructValue::normalized(
+      [
+        { name: "items", kind: Regular, constraint: Normal, value: min2_items, },
+        {
+          name: "s",
+          kind: Regular,
+          constraint: Normal,
+          value: unify(min2_fields, open_struct, budget),
+        },
+        {
+          name: "choice",
+          kind: Regular,
+          constraint: Normal,
+          value: unify(min3, disj, budget),
+        },
+      ],
+      [],
+      [],
+      false,
+    ),
+  )
+  let checked_schema = validate_determined_constraints(
+    schema,
+    budget,
+    validator=mock_builtin_validator,
+  )
+  assert_true(collect_errors(checked_schema).is_empty())
+  // Default remains unresolved (still a Disjunction)
+  assert_true(
+    lookup_regular_field(checked_schema, "choice").unwrap() is Disjunction(_),
+  )
+
+  // Determined conflicts report full field & list element paths
+  let bad_root : Value = Struct(
+    StructValue::normalized(
+      [
+        {
+          name: "nested",
+          kind: Regular,
+          constraint: Normal,
+          value: Struct(
+            StructValue::normalized(
+              [
+                {
+                  name: "name",
+                  kind: Regular,
+                  constraint: Normal,
+                  value: unify(min3, String("ab"), budget),
+                },
+                {
+                  name: "tags",
+                  kind: Regular,
+                  constraint: Normal,
+                  value: List({
+                    elems: [
+                      unify(min3, String("ok!"), budget),
+                      unify(min3, String("x"), budget),
+                    ],
+                    tail: None,
+                  }),
+                },
+              ],
+              [],
+              [],
+              false,
+            ),
+          ),
+        },
+      ],
+      [],
+      [],
+      false,
+    ),
+  )
+  let checked_bad = validate_determined_constraints(
+    bad_root,
+    budget,
+    validator=mock_builtin_validator,
+  )
+  let errs = collect_errors(checked_bad)
+  assert_eq(errs.length(), 2)
+  assert_eq(errs[0].path, ["nested", "name"])
+  assert_eq(errs[0].kind, BoundsConflict)
+  assert_eq(errs[1].path, ["nested", "tags", "1"])
+  assert_eq(errs[1].kind, BoundsConflict)
+}
+
+///|
+test "validate_determined_constraints validates hidden normal fields and skips optional fields" {
+  let budget = EvalBudget::new(EvalLimits::default())
+  let min3 = make_constrained(
+    Top,
+    [
+      ValidatorConstraint::Builtin("strings", "MinRunes", [
+        Int(BigInt::from_int(3)),
+      ]),
+    ],
+    budget,
+  )
+  let root : Value = Struct(
+    StructValue::normalized(
+      [
+        {
+          name: "_x",
+          kind: Hidden,
+          constraint: Normal,
+          value: unify(min3, String("ab"), budget),
+        },
+        {
+          name: "y",
+          kind: Regular,
+          constraint: Optional,
+          value: unify(min3, String("z"), budget),
+        },
+      ],
+      [],
+      [],
+      false,
+    ),
+  )
+  let checked = validate_determined_constraints(
+    root,
+    budget,
+    validator=mock_builtin_validator,
+  )
+  let errs = collect_errors(checked)
+  assert_eq(errs.length(), 1)
+  assert_eq(errs[0].path, ["_x"])
+  assert_eq(errs[0].kind, BoundsConflict)
+}

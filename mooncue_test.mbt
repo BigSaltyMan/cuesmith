@@ -184,3 +184,136 @@ test "root facade eval, eval_all, vet with def_name, and format_value" {
     Err(errs) => fail("unexpected vet error: \{format_cue_errors(errs)}")
   }
 }
+
+///|
+test "root facade eval enforces determined stdlib constraints while keeping open schemas" {
+  let bad =
+    #|import "strings"
+    #|a: strings.MinRunes(3) & "ab"
+  match @mooncue.eval(bad) {
+    Ok(_) => fail("expected determined constraint failure on field a")
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].format_path(), "a")
+    }
+  }
+
+  let open_schema =
+    #|import (
+    #|  "list"
+    #|  "struct"
+    #|)
+    #|x: list.MinItems(2)
+    #|s: struct.MinFields(2) & {a: 1}
+  match @mooncue.eval(open_schema) {
+    Ok(val) => {
+      let formatted = @mooncue.format_value(val)
+      assert_true(formatted.contains("x:"))
+      assert_true(formatted.contains("s:"))
+    }
+    Err(errs) =>
+      fail("unexpected error on open schema: \{format_cue_errors(errs)}")
+  }
+
+  let part1 =
+    #|import "strings"
+    #|name: strings.MinRunes(3)
+  let part2 =
+    #|name: "ab"
+  match @mooncue.eval_all([part1, part2]) {
+    Ok(_) => fail("expected eval_all failure on determined constraint")
+    Err(errs) => {
+      assert_eq(errs.length(), 1)
+      assert_eq(errs[0].format_path(), "name")
+    }
+  }
+}
+
+///|
+test "root facade vet, vet_json, vet_yaml, export_json, export_yaml with stdlib imports" {
+  let schema =
+    #|import (
+    #|  "net"
+    #|  "strings"
+    #|  "time"
+    #|)
+    #|#Endpoint: {
+    #|  host: net.IPv4 | *"127.0.0.1"
+    #|  name: strings.MinRunes(3)
+    #|  timeout: time.Duration | *"30s"
+    #|}
+    #|endpoint: #Endpoint
+
+  match @mooncue.vet(schema, "endpoint: {name: \"api\", host: \"10.0.0.1\"}") {
+    Ok(val) =>
+      assert_eq(
+        @codec.export_json_value(val),
+        Ok(
+          "{\"endpoint\":{\"host\":\"10.0.0.1\",\"name\":\"api\",\"timeout\":\"30s\"}}",
+        ),
+      )
+    Err(errs) => fail("unexpected vet error: \{format_cue_errors(errs)}")
+  }
+
+  match
+    @mooncue.vet_json(
+      schema,
+      "{\"name\":\"gateway\",\"host\":\"192.168.1.5\"}",
+      def_name="#Endpoint",
+    ) {
+    Ok(val) =>
+      assert_eq(
+        @codec.export_json_value(val),
+        Ok(
+          "{\"host\":\"192.168.1.5\",\"name\":\"gateway\",\"timeout\":\"30s\"}",
+        ),
+      )
+    Err(errs) => fail("unexpected vet_json error: \{format_cue_errors(errs)}")
+  }
+
+  match
+    @mooncue.vet_yaml(
+      schema, "endpoint:\n  host: 10.1.2.3\n  name: worker\n  timeout: 5m\n",
+    ) {
+    Ok(val) =>
+      assert_eq(
+        @codec.export_json_value(val),
+        Ok(
+          "{\"endpoint\":{\"host\":\"10.1.2.3\",\"name\":\"worker\",\"timeout\":\"5m\"}}",
+        ),
+      )
+    Err(errs) => fail("unexpected vet_yaml error: \{format_cue_errors(errs)}")
+  }
+
+  match
+    @mooncue.vet_yaml(schema, "endpoint:\n  host: not-an-ip\n  name: worker\n") {
+    Ok(_) => fail("expected vet_yaml failure for invalid IPv4")
+    Err(errs) => {
+      assert_true(errs.length() >= 1)
+      assert_eq(errs[0].format_path(), "endpoint.host")
+    }
+  }
+
+  let export_src =
+    #|import (
+    #|  "strings"
+    #|  "list"
+    #|  "math"
+    #|)
+    #|app: strings.ToUpper("demo")
+    #|ports: list.Sort([443, 80], list.Ascending)
+    #|limit: math.Ceil(math.Pi)
+  assert_eq(
+    @mooncue.export_json([export_src]),
+    Ok("{\"app\":\"DEMO\",\"limit\":4,\"ports\":[80,443]}"),
+  )
+  match @mooncue.export_yaml([export_src]) {
+    Ok(yaml_out) => {
+      assert_true(yaml_out.contains("app: DEMO"))
+      assert_true(yaml_out.contains("limit: 4"))
+      assert_true(yaml_out.contains("ports:\n  - 80\n  - 443"))
+    }
+    Err(errs) =>
+      fail("unexpected export_yaml error: \{format_cue_errors(errs)}")
+  }
+}

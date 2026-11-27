@@ -217,6 +217,13 @@ fn format_string_kind(
 fn check_concrete_rec(
   val : @eval.Value,
   budget : @eval.EvalBudget,
+  validator? : (
+    String,
+    String,
+    Array[@eval.Value],
+    @eval.Value,
+    @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult,
 ) -> (@eval.Value, Array[@eval.CueError]) {
   match budget.consume_step() {
     Err(e) => {
@@ -292,7 +299,7 @@ fn check_concrete_rec(
         }
       }
       if d.items.length() == 1 {
-        check_concrete_rec(d.items[0].value, budget)
+        check_concrete_rec(d.items[0].value, budget, validator?)
       } else {
         let err = @eval.CueError::new(
           Incomplete,
@@ -318,7 +325,7 @@ fn check_concrete_rec(
           (val, [err])
         }
         _ => {
-          let (cv, sub_errs) = check_concrete_rec(inner, budget)
+          let (cv, sub_errs) = check_concrete_rec(inner, budget, validator?)
           if has_resource_limit_error(sub_errs) {
             budget.leave_depth()
             return (@eval.Bottom(sub_errs), sub_errs)
@@ -326,7 +333,7 @@ fn check_concrete_rec(
           if !sub_errs.is_empty() {
             (val, sub_errs)
           } else {
-            match @eval.validate_matchn_value(cv, cs, budget) {
+            match @eval.validate_matchn_value(cv, cs, budget, validator?) {
               Ok(validated) => (validated, [])
               Err(val_errs) => (@eval.Bottom(val_errs), val_errs)
             }
@@ -375,7 +382,11 @@ fn check_concrete_rec(
                 })
               }
               Normal => {
-                let (cv, sub_errs) = check_concrete_rec(f.value, budget)
+                let (cv, sub_errs) = check_concrete_rec(
+                  f.value,
+                  budget,
+                  validator?,
+                )
                 if has_resource_limit_error(sub_errs) {
                   budget.leave_depth()
                   return (@eval.Bottom(sub_errs), sub_errs)
@@ -424,7 +435,7 @@ fn check_concrete_rec(
       let concrete_elems : Array[@eval.Value] = []
       let errs : Array[@eval.CueError] = []
       for i, elem in l.elems {
-        let (ce, sub_errs) = check_concrete_rec(elem, budget)
+        let (ce, sub_errs) = check_concrete_rec(elem, budget, validator?)
         if has_resource_limit_error(sub_errs) {
           budget.leave_depth()
           return (@eval.Bottom(sub_errs), sub_errs)
@@ -454,6 +465,29 @@ fn check_concrete_rec(
 }
 
 ///|
+/// Validates that a CUE value is completely concrete after resolving defaults,
+/// sharing the caller's `EvalBudget` and optional builtin validator resolver.
+pub fn check_concrete_with_budget(
+  val : @eval.Value,
+  budget : @eval.EvalBudget,
+  validator? : (
+    String,
+    String,
+    Array[@eval.Value],
+    @eval.Value,
+    @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  let resolved = @eval.resolve_default(val, budget, validator?)
+  let (concrete, errs) = check_concrete_rec(resolved, budget, validator?)
+  if errs.is_empty() {
+    Ok(concrete)
+  } else {
+    Err(dedup_errors(errs))
+  }
+}
+
+///|
 /// Validates that a CUE value is completely concrete after resolving defaults.
 ///
 /// Collects all errors across the entire value tree (non-concrete types,
@@ -464,19 +498,20 @@ fn check_concrete_rec(
 pub fn check_concrete(
   val : @eval.Value,
   limits? : @eval.EvalLimits,
+  validator? : (
+    String,
+    String,
+    Array[@eval.Value],
+    @eval.Value,
+    @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
   let eff_limits = match limits {
     Some(l) => l
     None => @eval.EvalLimits::default()
   }
   let budget = @eval.EvalBudget::new(eff_limits)
-  let resolved = @eval.resolve_default(val, budget)
-  let (concrete, errs) = check_concrete_rec(resolved, budget)
-  if errs.is_empty() {
-    Ok(concrete)
-  } else {
-    Err(dedup_errors(errs))
-  }
+  check_concrete_with_budget(val, budget, validator?)
 }
 
 ///|
@@ -825,6 +860,38 @@ fn JsonWriter::write_value(
 }
 
 ///|
+/// Exports a concrete CUE value to deterministic RFC 8259 JSON text, sharing
+/// the caller's `EvalBudget` and optional builtin validator resolver.
+pub fn export_json_value_with_budget(
+  val : @eval.Value,
+  budget : @eval.EvalBudget,
+  indent? : Int,
+  validator? : (
+    String,
+    String,
+    Array[@eval.Value],
+    @eval.Value,
+    @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult,
+) -> Result[String, Array[@eval.CueError]] {
+  let concrete = match check_concrete_with_budget(val, budget, validator?) {
+    Ok(v) => v
+    Err(errs) => return Err(errs)
+  }
+  let eff_indent = match indent {
+    Some(n) if n > 0 => n
+    _ => 0
+  }
+  let writer = JsonWriter::new(budget, eff_indent)
+  try {
+    writer.write_value(concrete, 0)
+    Ok(writer.buf.to_string())
+  } catch {
+    ExportFail(err) => Err([err])
+  }
+}
+
+///|
 /// Exports a concrete CUE value to deterministic RFC 8259 JSON text.
 ///
 /// Resolves defaults and verifies concreteness first; returns all collected
@@ -834,27 +901,20 @@ pub fn export_json_value(
   val : @eval.Value,
   limits? : @eval.EvalLimits,
   indent? : Int,
+  validator? : (
+    String,
+    String,
+    Array[@eval.Value],
+    @eval.Value,
+    @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult,
 ) -> Result[String, Array[@eval.CueError]] {
   let eff_limits = match limits {
     Some(l) => l
     None => @eval.EvalLimits::default()
   }
-  let concrete = match check_concrete(val, limits=eff_limits) {
-    Ok(v) => v
-    Err(errs) => return Err(errs)
-  }
-  let eff_indent = match indent {
-    Some(n) if n > 0 => n
-    _ => 0
-  }
   let budget = @eval.EvalBudget::new(eff_limits)
-  let writer = JsonWriter::new(budget, eff_indent)
-  try {
-    writer.write_value(concrete, 0)
-    Ok(writer.buf.to_string())
-  } catch {
-    ExportFail(err) => Err([err])
-  }
+  export_json_value_with_budget(val, budget, indent?, validator?)
 }
 
 ///|
@@ -1299,20 +1359,12 @@ fn StrictJsonParser::parse_array(
 }
 
 ///|
-/// Validates that `source` is strict RFC 8259 JSON and returns its `@syntax.Expr` AST.
-///
-/// Rejects CUE-only syntax including comments, unquoted keys, trailing commas,
-/// single-quoted bytes, non-decimal/SI numbers, leading/trailing decimal points,
-/// unary `+`, `NaN`/`Infinity`, non-JSON escapes, and unescaped control characters.
-pub fn validate_strict_json(
+/// Validates that `source` is strict RFC 8259 JSON using an explicit
+/// `EvalBudget` and returns its `@syntax.Expr` AST.
+pub fn validate_strict_json_with_budget(
   source : String,
-  limits? : @eval.EvalLimits,
+  budget : @eval.EvalBudget,
 ) -> Result[@syntax.Expr, Array[@eval.CueError]] {
-  let eff_limits = match limits {
-    Some(l) => l
-    None => @eval.EvalLimits::default()
-  }
-  let budget = @eval.EvalBudget::new(eff_limits)
   let byte_len = utf8_string_byte_len(source)
   match budget.check_source_bytes(byte_len) {
     Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
@@ -1330,6 +1382,274 @@ pub fn validate_strict_json(
     Ok(expr)
   } catch {
     JsonParseFail(err) => Err([err])
+  }
+}
+
+///|
+/// Validates that `source` is strict RFC 8259 JSON and returns its `@syntax.Expr` AST.
+///
+/// Rejects CUE-only syntax including comments, unquoted keys, trailing commas,
+/// single-quoted bytes, non-decimal/SI numbers, leading/trailing decimal points,
+/// unary `+`, `NaN`/`Infinity`, non-JSON escapes, and unescaped control characters.
+pub fn validate_strict_json(
+  source : String,
+  limits? : @eval.EvalLimits,
+) -> Result[@syntax.Expr, Array[@eval.CueError]] {
+  let eff_limits = match limits {
+    Some(l) => l
+    None => @eval.EvalLimits::default()
+  }
+  let budget = @eval.EvalBudget::new(eff_limits)
+  validate_strict_json_with_budget(source, budget)
+}
+
+///|
+priv struct JsonIndentWriter {
+  buf : StringBuilder
+  mut byte_len : Int64
+  budget : @eval.EvalBudget
+  prefix : String
+  prefix_bytes : Int64
+  indent : String
+  indent_bytes : Int64
+}
+
+///|
+fn JsonIndentWriter::new(
+  budget : @eval.EvalBudget,
+  prefix : String,
+  indent : String,
+) -> JsonIndentWriter {
+  {
+    buf: StringBuilder(),
+    byte_len: 0L,
+    budget,
+    prefix,
+    prefix_bytes: utf8_string_byte_len(prefix).to_int64(),
+    indent,
+    indent_bytes: utf8_string_byte_len(indent).to_int64(),
+  }
+}
+
+///|
+fn JsonIndentWriter::reserve_bytes(
+  self : JsonIndentWriter,
+  add : Int64,
+) -> Unit raise ExportFail {
+  if add <= 0L {
+    return
+  }
+  let max_int = self.budget.limits().max_output_bytes
+  let max_bytes = max_int.to_int64()
+  if max_bytes < 0L ||
+    self.byte_len > max_bytes ||
+    add > max_bytes - self.byte_len {
+    let msg = if add <= 2147483647L - self.byte_len {
+      @eval.LimitError::OutputBytesExceeded(
+        (self.byte_len + add).to_int(),
+        max_int,
+      ).message()
+    } else {
+      "output size (>2147483647 bytes) exceeds limit (\{max_int} bytes)"
+    }
+    raise ExportFail(@eval.CueError::new(ResourceLimit, msg))
+  }
+  self.byte_len += add
+}
+
+///|
+fn JsonIndentWriter::write_ascii(
+  self : JsonIndentWriter,
+  s : String,
+) -> Unit raise ExportFail {
+  self.reserve_bytes(s.length().to_int64())
+  self.buf.write_string(s)
+}
+
+///|
+fn JsonIndentWriter::write_char(
+  self : JsonIndentWriter,
+  ch : Char,
+) -> Unit raise ExportFail {
+  self.reserve_bytes(utf8_char_byte_len(ch).to_int64())
+  self.buf.write_char(ch)
+}
+
+///|
+fn JsonIndentWriter::write_newline_indent(
+  self : JsonIndentWriter,
+  level : Int,
+) -> Unit raise ExportFail {
+  let lvl = if level > 0 { level.to_int64() } else { 0L }
+  self.reserve_bytes(1L)
+  self.buf.write_char('\n')
+  if self.prefix_bytes > 0L {
+    self.reserve_bytes(self.prefix_bytes)
+    self.buf.write_string(self.prefix)
+  }
+  if lvl > 0L && self.indent_bytes > 0L {
+    let max_bytes = self.budget.limits().max_output_bytes.to_int64()
+    if max_bytes < 0L || self.byte_len > max_bytes {
+      self.reserve_bytes(1L)
+    }
+    let remaining = max_bytes - self.byte_len
+    if lvl > remaining / self.indent_bytes {
+      self.reserve_bytes(remaining + 1L)
+    }
+    self.reserve_bytes(lvl * self.indent_bytes)
+    for _ in 0..<level {
+      self.buf.write_string(self.indent)
+    }
+  }
+}
+
+///|
+fn is_json_ws(ch : Char) -> Bool {
+  ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
+///|
+fn JsonIndentWriter::format_raw_json(
+  self : JsonIndentWriter,
+  source : String,
+) -> Unit raise ExportFail {
+  let chars = source.to_array()
+  let len = chars.length()
+  let mut i = 0
+  while i < len && is_json_ws(chars[i]) {
+    i += 1
+  }
+  let mut depth = 0
+  let mut just_opened = false
+  let mut done_root = false
+  while i < len {
+    match self.budget.consume_step() {
+      Err(e) =>
+        raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    if done_root {
+      self.write_char(chars[i])
+      i += 1
+      continue
+    }
+    let ch = chars[i]
+    if is_json_ws(ch) {
+      i += 1
+      continue
+    }
+    if just_opened && ch != '}' && ch != ']' {
+      just_opened = false
+      self.write_newline_indent(depth)
+    }
+    match ch {
+      '{' | '[' => {
+        self.write_char(ch)
+        depth += 1
+        just_opened = true
+        i += 1
+      }
+      '}' | ']' => {
+        depth -= 1
+        if just_opened {
+          just_opened = false
+        } else {
+          self.write_newline_indent(depth)
+        }
+        self.write_char(ch)
+        i += 1
+        if depth == 0 {
+          done_root = true
+        }
+      }
+      ',' => {
+        self.write_char(',')
+        self.write_newline_indent(depth)
+        i += 1
+      }
+      ':' => {
+        self.write_ascii(": ")
+        i += 1
+      }
+      '"' => {
+        self.write_char('"')
+        i += 1
+        while i < len {
+          match self.budget.consume_step() {
+            Err(e) =>
+              raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
+            Ok(_) => ()
+          }
+          let c = chars[i]
+          self.write_char(c)
+          i += 1
+          if c == '\\' && i < len {
+            match self.budget.consume_step() {
+              Err(e) =>
+                raise ExportFail(
+                  @eval.CueError::new(ResourceLimit, e.message()),
+                )
+              Ok(_) => ()
+            }
+            self.write_char(chars[i])
+            i += 1
+          } else if c == '"' {
+            break
+          }
+        }
+        if depth == 0 {
+          done_root = true
+        }
+      }
+      _ => {
+        while i < len {
+          match self.budget.consume_step() {
+            Err(e) =>
+              raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
+            Ok(_) => ()
+          }
+          let c = chars[i]
+          if is_json_ws(c) ||
+            c == ',' ||
+            c == '}' ||
+            c == ']' ||
+            c == ':' ||
+            c == '{' ||
+            c == '[' ||
+            c == '"' {
+            break
+          }
+          self.write_char(c)
+          i += 1
+        }
+        if depth == 0 {
+          done_root = true
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Validates strict RFC 8259 JSON and reformats it with the given line
+/// `prefix` and per-level `indent` (matching Go `encoding/json.Indent`),
+/// sharing the caller's `EvalBudget`.
+pub fn indent_json_with_budget(
+  source : String,
+  prefix : String,
+  indent : String,
+  budget : @eval.EvalBudget,
+) -> Result[String, Array[@eval.CueError]] {
+  match validate_strict_json_with_budget(source, budget) {
+    Ok(_) => ()
+    Err(errs) => return Err(errs)
+  }
+  let writer = JsonIndentWriter::new(budget, prefix, indent)
+  try {
+    writer.format_raw_json(source)
+    Ok(writer.buf.to_string())
+  } catch {
+    ExportFail(err) => Err([err])
   }
 }
 
@@ -1514,6 +1834,24 @@ fn write_struct_body(
 }
 
 ///|
+fn short_pkg_name(pkg : String) -> String {
+  let mut cur = StringBuilder()
+  for ch in pkg {
+    if ch == '/' {
+      cur = StringBuilder()
+    } else {
+      cur.write_char(ch)
+    }
+  }
+  let out = cur.to_string()
+  if out.is_empty() {
+    pkg
+  } else {
+    out
+  }
+}
+
+///|
 fn write_validator_constraint(
   buf : StringBuilder,
   c : @eval.ValidatorConstraint,
@@ -1531,6 +1869,26 @@ fn write_validator_constraint(
         write_formatted_value(buf, pat, level)
       }
       buf.write_string("])")
+    }
+    Builtin(pkg, name, args) => {
+      let short_pkg = short_pkg_name(pkg)
+      buf.write_string(short_pkg)
+      buf.write_char('.')
+      buf.write_string(name)
+      if args.is_empty() {
+        if short_pkg == "list" && name == "UniqueItems" {
+          buf.write_string("()")
+        }
+      } else {
+        buf.write_char('(')
+        for i, arg in args {
+          if i > 0 {
+            buf.write_string(", ")
+          }
+          write_formatted_value(buf, arg, level)
+        }
+        buf.write_char(')')
+      }
     }
   }
 }

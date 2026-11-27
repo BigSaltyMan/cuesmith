@@ -98,7 +98,7 @@ priv enum Ast {
   AtomAssert(AnchorKind)
   Concat(Array[Ast])
   Alt(Array[Ast])
-  Repeat(Ast, Int, Int?)
+  Repeat(Ast, Int, Int?, Bool)
 }
 
 ///|
@@ -937,15 +937,27 @@ priv struct Parser {
   mut index : Int
   mut flags : Flags
   mut depth : Int
+  budget : EvalBudget?
+  mut limit_err : LimitError?
 }
 
 ///|
-fn Parser::new(chars : Array[Char]) -> Parser {
-  { chars, index: 0, flags: Flags::default(), depth: 0, }
+fn Parser::new(chars : Array[Char], budget? : EvalBudget) -> Parser {
+  {
+    chars,
+    index: 0,
+    flags: Flags::default(),
+    depth: 0,
+    budget,
+    limit_err: None,
+  }
 }
 
 ///|
 fn Parser::peek(self : Parser) -> Char? {
+  if self.limit_err is Some(_) {
+    return None
+  }
   if self.index < self.chars.length() {
     Some(self.chars[self.index])
   } else {
@@ -955,6 +967,9 @@ fn Parser::peek(self : Parser) -> Char? {
 
 ///|
 fn Parser::peek_at(self : Parser, delta : Int) -> Char? {
+  if self.limit_err is Some(_) {
+    return None
+  }
   let target = self.index + delta
   if target >= 0 && target < self.chars.length() {
     Some(self.chars[target])
@@ -965,6 +980,20 @@ fn Parser::peek_at(self : Parser, delta : Int) -> Char? {
 
 ///|
 fn Parser::advance(self : Parser) -> Char? {
+  if self.limit_err is Some(_) {
+    return None
+  }
+  match self.budget {
+    Some(b) =>
+      match b.consume_step() {
+        Ok(_) => ()
+        Err(e) => {
+          self.limit_err = Some(e)
+          return None
+        }
+      }
+    None => ()
+  }
   if self.index < self.chars.length() {
     let ch = self.chars[self.index]
     self.index += 1
@@ -1651,32 +1680,44 @@ fn Parser::parse_piece(self : Parser) -> Result[PieceResult, String] {
   match self.peek() {
     Some('*') => {
       ignore(self.advance())
-      if self.peek() == Some('?') {
+      let greedy = if self.peek() == Some('?') {
         ignore(self.advance())
+        false
+      } else {
+        true
       }
-      Ok(Node(Repeat(atom, 0, None)))
+      Ok(Node(Repeat(atom, 0, None, greedy)))
     }
     Some('+') => {
       ignore(self.advance())
-      if self.peek() == Some('?') {
+      let greedy = if self.peek() == Some('?') {
         ignore(self.advance())
+        false
+      } else {
+        true
       }
-      Ok(Node(Repeat(atom, 1, None)))
+      Ok(Node(Repeat(atom, 1, None, greedy)))
     }
     Some('?') => {
       ignore(self.advance())
-      if self.peek() == Some('?') {
+      let greedy = if self.peek() == Some('?') {
         ignore(self.advance())
+        false
+      } else {
+        true
       }
-      Ok(Node(Repeat(atom, 0, Some(1))))
+      Ok(Node(Repeat(atom, 0, Some(1), greedy)))
     }
     Some('{') =>
       match self.try_parse_counted_quantifier() {
         Ok(Some((min_val, max_val))) => {
-          if self.peek() == Some('?') {
+          let greedy = if self.peek() == Some('?') {
             ignore(self.advance())
+            false
+          } else {
+            true
           }
-          Ok(Node(Repeat(atom, min_val, max_val)))
+          Ok(Node(Repeat(atom, min_val, max_val, greedy)))
         }
         Ok(None) => Ok(Node(atom))
         Err(e) => Err(e)
@@ -1733,11 +1774,13 @@ priv struct Compiler {
   states : Array[NfaState]
   class_pool : Array[CompiledClass]
   mut ops : Int
+  budget : EvalBudget?
+  mut limit_err : LimitError?
 }
 
 ///|
-fn Compiler::new() -> Compiler {
-  { states: [Accept], class_pool: [], ops: 0, }
+fn Compiler::new(budget? : EvalBudget) -> Compiler {
+  { states: [Accept], class_pool: [], ops: 0, budget, limit_err: None, }
 }
 
 ///|
@@ -1754,6 +1797,17 @@ fn Compiler::intern_class(self : Compiler, cls : CompiledClass) -> Int {
 
 ///|
 fn Compiler::consume_op(self : Compiler) -> Result[Unit, String] {
+  match self.budget {
+    Some(b) =>
+      match b.consume_step() {
+        Ok(_) => ()
+        Err(e) => {
+          self.limit_err = Some(e)
+          return Err(e.message())
+        }
+      }
+    None => ()
+  }
   self.ops += 1
   if self.ops > MAX_COMPILE_OPS {
     Err("regex too complex: exceeds compilation budget")
@@ -1781,6 +1835,7 @@ fn Compiler::compile_plus(
   self : Compiler,
   inner : Ast,
   next : Int,
+  greedy : Bool,
 ) -> Result[Int, String] {
   let split_id = match self.emit(Accept) {
     Ok(id) => id
@@ -1790,8 +1845,37 @@ fn Compiler::compile_plus(
     Ok(id) => id
     Err(e) => return Err(e)
   }
-  self.states[split_id] = Split(body, next)
+  self.states[split_id] = if greedy {
+    Split(body, next)
+  } else {
+    Split(next, body)
+  }
   Ok(body)
+}
+
+///|
+fn ast_can_match_empty(node : Ast) -> Bool {
+  match node {
+    Empty | AtomAssert(_) => true
+    AtomMatch(_) | AtomClass(_) => false
+    Concat(parts) => {
+      for part in parts {
+        if !ast_can_match_empty(part) {
+          return false
+        }
+      }
+      true
+    }
+    Alt(branches) => {
+      for branch in branches {
+        if ast_can_match_empty(branch) {
+          return true
+        }
+      }
+      false
+    }
+    Repeat(inner, min_val, _, _) => min_val == 0 || ast_can_match_empty(inner)
+  }
 }
 
 ///|
@@ -1846,22 +1930,39 @@ fn Compiler::compile(
       }
       Ok(cur)
     }
-    Repeat(inner, min_val, max_opt) =>
+    Repeat(inner, min_val, max_opt, greedy) =>
       match max_opt {
         None =>
           if min_val == 0 {
-            let split_id = match self.emit(Accept) {
-              Ok(id) => id
-              Err(e) => return Err(e)
+            if ast_can_match_empty(inner) {
+              let plus_entry = match self.compile_plus(inner, next, greedy) {
+                Ok(id) => id
+                Err(e) => return Err(e)
+              }
+              let entry_split = if greedy {
+                Split(plus_entry, next)
+              } else {
+                Split(next, plus_entry)
+              }
+              self.emit(entry_split)
+            } else {
+              let split_id = match self.emit(Accept) {
+                Ok(id) => id
+                Err(e) => return Err(e)
+              }
+              let body = match self.compile(inner, split_id) {
+                Ok(id) => id
+                Err(e) => return Err(e)
+              }
+              self.states[split_id] = if greedy {
+                Split(body, next)
+              } else {
+                Split(next, body)
+              }
+              Ok(split_id)
             }
-            let body = match self.compile(inner, split_id) {
-              Ok(id) => id
-              Err(e) => return Err(e)
-            }
-            self.states[split_id] = Split(body, next)
-            Ok(split_id)
           } else {
-            let mut cur = match self.compile_plus(inner, next) {
+            let mut cur = match self.compile_plus(inner, next, greedy) {
               Ok(id) => id
               Err(e) => return Err(e)
             }
@@ -1889,7 +1990,12 @@ fn Compiler::compile(
               Ok(id) => id
               Err(e) => return Err(e)
             }
-            cur = match self.emit(Split(copy, next)) {
+            let split_state = if greedy {
+              Split(copy, next)
+            } else {
+              Split(next, copy)
+            }
+            cur = match self.emit(split_state) {
               Ok(id) => id
               Err(e) => return Err(e)
             }
@@ -1915,13 +2021,16 @@ fn Compiler::compile(
 ///
 /// Rejects invalid syntax and patterns that exceed bounded compilation limits.
 pub fn compile_regex(pattern : String) -> Result[CompiledRegex, String] {
-  let chars = pattern.to_array()
-  if chars.length() > MAX_PATTERN_CHARS {
-    return Err(
-      "regex too complex: pattern length exceeds limit (" +
-      MAX_PATTERN_CHARS.to_string() +
-      ")",
-    )
+  let chars : Array[Char] = []
+  for ch in pattern {
+    if chars.length() >= MAX_PATTERN_CHARS {
+      return Err(
+        "regex too complex: pattern length exceeds limit (" +
+        MAX_PATTERN_CHARS.to_string() +
+        ")",
+      )
+    }
+    chars.push(ch)
   }
   let parser = Parser::new(chars)
   let ast = match parser.parse_alt() {
@@ -2063,10 +2172,650 @@ pub fn CompiledRegex::is_match(self : CompiledRegex, input : String) -> Bool {
 }
 
 ///|
+fn add_find_epsilon_closure(
+  states : Array[NfaState],
+  chars : Array[Char],
+  pos : Int,
+  initial : Int,
+  start_pos : Int,
+  out_states : Array[Int],
+  out_starts : Array[Int],
+  visited : Array[Int],
+  gen : Int,
+  stack : Array[Int],
+) -> Bool {
+  stack.clear()
+  stack.push(initial)
+  while true {
+    match stack.pop() {
+      None => break
+      Some(s) => {
+        if visited[s] == gen {
+          continue
+        }
+        visited[s] = gen
+        match states[s] {
+          Accept => return true
+          Match(_, _) => {
+            out_states.push(s)
+            out_starts.push(start_pos)
+          }
+          Assert(anchor, next) =>
+            if anchor.matches(chars, pos) {
+              stack.push(next)
+            }
+          Split(out1, out2) => {
+            stack.push(out2)
+            stack.push(out1)
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Finds the leftmost-first RE2 match of this compiled regex in `input`,
+/// executing in linear `O(states * chars)` time with zero backtracking.
+///
+/// Explicitly distinguishes `None` (no match) from `Some("")` (empty match).
+pub fn CompiledRegex::find(self : CompiledRegex, input : String) -> String? {
+  let chars = input.to_array()
+  let n_states = self.states.length()
+  let n_classes = self.classes.length()
+  let visited = Array::make(n_states, 0)
+  let class_cache_gen = Array::make(n_classes, 0)
+  let class_cache_val = Array::make(n_classes, false)
+  let stack : Array[Int] = []
+  let mut curr_states : Array[Int] = []
+  let mut curr_starts : Array[Int] = []
+  let mut next_states : Array[Int] = []
+  let mut next_starts : Array[Int] = []
+  let mut best_match : (Int, Int)? = None
+  let mut gen = 1
+  if add_find_epsilon_closure(
+      self.states,
+      chars,
+      0,
+      self.start,
+      0,
+      curr_states,
+      curr_starts,
+      visited,
+      gen,
+      stack,
+    ) {
+    best_match = Some((0, 0))
+  }
+  for pos in 0..<chars.length() {
+    if curr_states.is_empty() && best_match is Some(_) {
+      break
+    }
+    let ch = chars[pos]
+    gen += 1
+    if gen == 0x7FFFFFFF {
+      for i in 0..<n_states {
+        visited[i] = 0
+      }
+      for i in 0..<n_classes {
+        class_cache_gen[i] = 0
+      }
+      gen = 1
+    }
+    next_states.clear()
+    next_starts.clear()
+    for i in 0..<curr_states.length() {
+      let s = curr_states[i]
+      let sp = curr_starts[i]
+      match self.states[s] {
+        Match(matcher, target) =>
+          if matcher.matches(
+              ch,
+              self.classes,
+              class_cache_gen,
+              class_cache_val,
+              gen,
+            ) {
+            if add_find_epsilon_closure(
+                self.states,
+                chars,
+                pos + 1,
+                target,
+                sp,
+                next_states,
+                next_starts,
+                visited,
+                gen,
+                stack,
+              ) {
+              best_match = Some((sp, pos + 1))
+              break
+            }
+          }
+        _ => ()
+      }
+    }
+    if best_match is None {
+      if add_find_epsilon_closure(
+          self.states,
+          chars,
+          pos + 1,
+          self.start,
+          pos + 1,
+          next_states,
+          next_starts,
+          visited,
+          gen,
+          stack,
+        ) {
+        best_match = Some((pos + 1, pos + 1))
+      }
+    }
+    let tmp_s = curr_states
+    curr_states = next_states
+    next_states = tmp_s
+    let tmp_p = curr_starts
+    curr_starts = next_starts
+    next_starts = tmp_p
+  }
+  match best_match {
+    None => None
+    Some((start_idx, end_idx)) => {
+      let buf = StringBuilder()
+      for i in start_idx..<end_idx {
+        buf.write_char(chars[i])
+      }
+      Some(buf.to_string())
+    }
+  }
+}
+
+///|
 /// Compiles `pattern` and tests whether it matches `input`.
 pub fn regex_match(pattern : String, input : String) -> Result[Bool, String] {
   match compile_regex(pattern) {
     Ok(re) => Ok(re.is_match(input))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Compiles `pattern` and finds the leftmost-first match in `input`.
+pub fn regex_find(pattern : String, input : String) -> Result[String?, String] {
+  match compile_regex(pattern) {
+    Ok(re) => Ok(re.find(input))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+fn scan_chars_with_budget(
+  s : String,
+  max_chars : Int?,
+  budget : EvalBudget,
+) -> Result[Array[Char], CueError] {
+  let out : Array[Char] = []
+  for ch in s {
+    match budget.consume_step() {
+      Ok(_) => ()
+      Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    }
+    match max_chars {
+      Some(limit) =>
+        if out.length() >= limit {
+          return Err(
+            CueError::new(
+              RegexConflict,
+              "regex pattern exceeds maximum length of \{limit} characters",
+            ),
+          )
+        }
+      None => ()
+    }
+    out.push(ch)
+  }
+  Ok(out)
+}
+
+///|
+/// Compiles a regular expression pattern into a linear-time Thompson NFA while
+/// accounting parsing and compilation steps against `budget`.
+pub fn compile_regex_with_budget(
+  pattern : String,
+  budget : EvalBudget,
+) -> Result[CompiledRegex, CueError] {
+  match budget.consume_step() {
+    Ok(_) => ()
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+  }
+  let chars = match
+    scan_chars_with_budget(pattern, Some(MAX_PATTERN_CHARS), budget) {
+    Ok(cs) => cs
+    Err(e) => return Err(e)
+  }
+  let parser = Parser::new(chars, budget~)
+  let ast_res = parser.parse_alt()
+  match parser.limit_err {
+    Some(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    None => ()
+  }
+  let ast = match ast_res {
+    Ok(a) => a
+    Err(e) => return Err(CueError::new(RegexConflict, e))
+  }
+  if parser.peek() != None {
+    return Err(CueError::new(RegexConflict, "unmatched ')' in regex"))
+  }
+  let compiler = Compiler::new(budget~)
+  let start_res = compiler.compile(ast, 0)
+  match compiler.limit_err {
+    Some(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    None => ()
+  }
+  let start = match start_res {
+    Ok(id) => id
+    Err(e) => return Err(CueError::new(RegexConflict, e))
+  }
+  Ok({ pattern, start, states: compiler.states, classes: compiler.class_pool, })
+}
+
+///|
+fn add_epsilon_closure_with_budget(
+  states : Array[NfaState],
+  chars : Array[Char],
+  pos : Int,
+  initial : Int,
+  out : Array[Int],
+  visited : Array[Int],
+  gen : Int,
+  stack : Array[Int],
+  budget : EvalBudget,
+) -> Result[Bool, CueError] {
+  stack.clear()
+  stack.push(initial)
+  while true {
+    match stack.pop() {
+      None => break
+      Some(s) => {
+        match budget.consume_step() {
+          Ok(_) => ()
+          Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+        }
+        if visited[s] == gen {
+          continue
+        }
+        visited[s] = gen
+        match states[s] {
+          Accept => return Ok(true)
+          Match(_, _) => out.push(s)
+          Assert(anchor, next) =>
+            if anchor.matches(chars, pos) {
+              stack.push(next)
+            }
+          Split(out1, out2) => {
+            stack.push(out2)
+            stack.push(out1)
+          }
+        }
+      }
+    }
+  }
+  Ok(false)
+}
+
+///|
+/// Returns `true` if `input` matches this compiled regular expression while
+/// charging NFA execution steps against `budget`.
+pub fn CompiledRegex::is_match_with_budget(
+  self : CompiledRegex,
+  input : String,
+  budget : EvalBudget,
+) -> Result[Bool, CueError] {
+  match budget.consume_step() {
+    Ok(_) => ()
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+  }
+  let chars = match scan_chars_with_budget(input, None, budget) {
+    Ok(cs) => cs
+    Err(e) => return Err(e)
+  }
+  let n_states = self.states.length()
+  let n_classes = self.classes.length()
+  let visited = Array::make(n_states, 0)
+  let class_cache_gen = Array::make(n_classes, 0)
+  let class_cache_val = Array::make(n_classes, false)
+  let stack : Array[Int] = []
+  let mut curr : Array[Int] = []
+  let mut next : Array[Int] = []
+  let mut gen = 1
+  match
+    add_epsilon_closure_with_budget(
+      self.states,
+      chars,
+      0,
+      self.start,
+      curr,
+      visited,
+      gen,
+      stack,
+      budget,
+    ) {
+    Ok(true) => return Ok(true)
+    Ok(false) => ()
+    Err(e) => return Err(e)
+  }
+  for pos in 0..<chars.length() {
+    match budget.consume_step() {
+      Ok(_) => ()
+      Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    }
+    let ch = chars[pos]
+    gen += 1
+    if gen == 0x7FFFFFFF {
+      for i in 0..<n_states {
+        visited[i] = 0
+      }
+      for i in 0..<n_classes {
+        class_cache_gen[i] = 0
+      }
+      gen = 1
+    }
+    next.clear()
+    for s in curr {
+      match budget.consume_step() {
+        Ok(_) => ()
+        Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+      }
+      match self.states[s] {
+        Match(matcher, target) =>
+          if matcher.matches(
+              ch,
+              self.classes,
+              class_cache_gen,
+              class_cache_val,
+              gen,
+            ) {
+            match
+              add_epsilon_closure_with_budget(
+                self.states,
+                chars,
+                pos + 1,
+                target,
+                next,
+                visited,
+                gen,
+                stack,
+                budget,
+              ) {
+              Ok(true) => return Ok(true)
+              Ok(false) => ()
+              Err(e) => return Err(e)
+            }
+          }
+        _ => ()
+      }
+    }
+    match
+      add_epsilon_closure_with_budget(
+        self.states,
+        chars,
+        pos + 1,
+        self.start,
+        next,
+        visited,
+        gen,
+        stack,
+        budget,
+      ) {
+      Ok(true) => return Ok(true)
+      Ok(false) => ()
+      Err(e) => return Err(e)
+    }
+    let tmp = curr
+    curr = next
+    next = tmp
+  }
+  Ok(false)
+}
+
+///|
+fn add_find_epsilon_closure_with_budget(
+  states : Array[NfaState],
+  chars : Array[Char],
+  pos : Int,
+  initial : Int,
+  start_pos : Int,
+  out_states : Array[Int],
+  out_starts : Array[Int],
+  visited : Array[Int],
+  gen : Int,
+  stack : Array[Int],
+  budget : EvalBudget,
+) -> Result[Bool, CueError] {
+  stack.clear()
+  stack.push(initial)
+  while true {
+    match stack.pop() {
+      None => break
+      Some(s) => {
+        match budget.consume_step() {
+          Ok(_) => ()
+          Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+        }
+        if visited[s] == gen {
+          continue
+        }
+        visited[s] = gen
+        match states[s] {
+          Accept => return Ok(true)
+          Match(_, _) => {
+            out_states.push(s)
+            out_starts.push(start_pos)
+          }
+          Assert(anchor, next) =>
+            if anchor.matches(chars, pos) {
+              stack.push(next)
+            }
+          Split(out1, out2) => {
+            stack.push(out2)
+            stack.push(out1)
+          }
+        }
+      }
+    }
+  }
+  Ok(false)
+}
+
+///|
+/// Finds the leftmost-first RE2 match of this compiled regex in `input` while
+/// charging NFA steps and output UTF-8 byte length against `budget`.
+pub fn CompiledRegex::find_with_budget(
+  self : CompiledRegex,
+  input : String,
+  budget : EvalBudget,
+) -> Result[String?, CueError] {
+  match budget.consume_step() {
+    Ok(_) => ()
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+  }
+  let chars = match scan_chars_with_budget(input, None, budget) {
+    Ok(cs) => cs
+    Err(e) => return Err(e)
+  }
+  let n_states = self.states.length()
+  let n_classes = self.classes.length()
+  let visited = Array::make(n_states, 0)
+  let class_cache_gen = Array::make(n_classes, 0)
+  let class_cache_val = Array::make(n_classes, false)
+  let stack : Array[Int] = []
+  let mut curr_states : Array[Int] = []
+  let mut curr_starts : Array[Int] = []
+  let mut next_states : Array[Int] = []
+  let mut next_starts : Array[Int] = []
+  let mut best_match : (Int, Int)? = None
+  let mut gen = 1
+  match
+    add_find_epsilon_closure_with_budget(
+      self.states,
+      chars,
+      0,
+      self.start,
+      0,
+      curr_states,
+      curr_starts,
+      visited,
+      gen,
+      stack,
+      budget,
+    ) {
+    Ok(true) => best_match = Some((0, 0))
+    Ok(false) => ()
+    Err(e) => return Err(e)
+  }
+  for pos in 0..<chars.length() {
+    if curr_states.is_empty() && best_match is Some(_) {
+      break
+    }
+    match budget.consume_step() {
+      Ok(_) => ()
+      Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    }
+    let ch = chars[pos]
+    gen += 1
+    if gen == 0x7FFFFFFF {
+      for i in 0..<n_states {
+        visited[i] = 0
+      }
+      for i in 0..<n_classes {
+        class_cache_gen[i] = 0
+      }
+      gen = 1
+    }
+    next_states.clear()
+    next_starts.clear()
+    for i in 0..<curr_states.length() {
+      match budget.consume_step() {
+        Ok(_) => ()
+        Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+      }
+      let s = curr_states[i]
+      let sp = curr_starts[i]
+      match self.states[s] {
+        Match(matcher, target) =>
+          if matcher.matches(
+              ch,
+              self.classes,
+              class_cache_gen,
+              class_cache_val,
+              gen,
+            ) {
+            match
+              add_find_epsilon_closure_with_budget(
+                self.states,
+                chars,
+                pos + 1,
+                target,
+                sp,
+                next_states,
+                next_starts,
+                visited,
+                gen,
+                stack,
+                budget,
+              ) {
+              Ok(true) => {
+                best_match = Some((sp, pos + 1))
+                break
+              }
+              Ok(false) => ()
+              Err(e) => return Err(e)
+            }
+          }
+        _ => ()
+      }
+    }
+    if best_match is None {
+      match
+        add_find_epsilon_closure_with_budget(
+          self.states,
+          chars,
+          pos + 1,
+          self.start,
+          pos + 1,
+          next_states,
+          next_starts,
+          visited,
+          gen,
+          stack,
+          budget,
+        ) {
+        Ok(true) => best_match = Some((pos + 1, pos + 1))
+        Ok(false) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    let tmp_s = curr_states
+    curr_states = next_states
+    next_states = tmp_s
+    let tmp_p = curr_starts
+    curr_starts = next_starts
+    next_starts = tmp_p
+  }
+  match best_match {
+    None => Ok(None)
+    Some((start_idx, end_idx)) => {
+      let mut utf8_len = 0
+      for i in start_idx..<end_idx {
+        let code = chars[i].to_int()
+        let clen = if code <= 0x7F {
+          1
+        } else if code <= 0x7FF {
+          2
+        } else if code <= 0xFFFF {
+          3
+        } else {
+          4
+        }
+        utf8_len += clen
+      }
+      match budget.check_output_bytes(utf8_len) {
+        Ok(_) => ()
+        Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+      }
+      let buf = StringBuilder()
+      for i in start_idx..<end_idx {
+        buf.write_char(chars[i])
+      }
+      Ok(Some(buf.to_string()))
+    }
+  }
+}
+
+///|
+/// Compiles `pattern` and tests whether it matches `input`, enforcing `budget`.
+pub fn regex_match_with_budget(
+  pattern : String,
+  input : String,
+  budget : EvalBudget,
+) -> Result[Bool, CueError] {
+  match compile_regex_with_budget(pattern, budget) {
+    Ok(re) => re.is_match_with_budget(input, budget)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Compiles `pattern` and finds the leftmost-first match in `input`, enforcing
+/// `budget`.
+pub fn regex_find_with_budget(
+  pattern : String,
+  input : String,
+  budget : EvalBudget,
+) -> Result[String?, CueError] {
+  match compile_regex_with_budget(pattern, budget) {
+    Ok(re) => re.find_with_budget(input, budget)
     Err(e) => Err(e)
   }
 }

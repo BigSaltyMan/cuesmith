@@ -317,9 +317,8 @@ fn Evaluator::expand_comp_body_decls(
             )
           }
           DynamicExpr(label_expr, lspan) => {
-            let key_val = resolve_for_op(
+            let key_val = self.resolve_for_op(
               self.eval_expr_in_scope(body_scope, label_expr),
-              self.budget,
             )
             match key_val {
               Bottom(kerrs) => {
@@ -591,9 +590,8 @@ fn Evaluator::eval_struct_comp_clauses(
   } else {
     match clauses[clause_idx] {
       For(key_opt, val_name, source_expr, cspan) => {
-        let src_val = resolve_for_op(
+        let src_val = self.resolve_for_op(
           self.eval_expr_in_scope(cur_scope, source_expr),
-          self.budget,
         )
         match src_val {
           Bottom(serrs) =>
@@ -768,9 +766,8 @@ fn Evaluator::eval_struct_comp_clauses(
         }
       }
       If(cond_expr, cspan) => {
-        let cond_val = resolve_for_op(
+        let cond_val = self.resolve_for_op(
           self.eval_expr_in_scope(cur_scope, cond_expr),
-          self.budget,
         )
         match cond_val {
           Bottom(cerrs) =>
@@ -1059,9 +1056,8 @@ fn Evaluator::eval_list_comp_clauses(
   } else {
     match clauses[clause_idx] {
       For(key_opt, val_name, source_expr, span) => {
-        let src_val = resolve_for_op(
+        let src_val = self.resolve_for_op(
           self.eval_expr_in_scope(cur_scope, source_expr),
-          self.budget,
         )
         match src_val {
           Bottom(serrs) =>
@@ -1186,9 +1182,8 @@ fn Evaluator::eval_list_comp_clauses(
         }
       }
       If(cond_expr, span) => {
-        let cond_val = resolve_for_op(
+        let cond_val = self.resolve_for_op(
           self.eval_expr_in_scope(cur_scope, cond_expr),
-          self.budget,
         )
         match cond_val {
           Bottom(cerrs) =>

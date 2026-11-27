@@ -2,4 +2,5 @@ import {
   "BigSaltyMan/mooncue/syntax",
   "BigSaltyMan/mooncue/eval",
   "BigSaltyMan/mooncue/codec",
+  "BigSaltyMan/mooncue/builtins",
 }

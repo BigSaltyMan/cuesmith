@@ -874,3 +874,166 @@ test "commit 3 hardening: omitted field Exhausted -> ResourceLimit and full FNV-
     Ok(_) => fail("expected 300 deduplicated errors")
   }
 }
+
+///|
+test "format_value formats ValidatorConstraint::Builtin variants" {
+  let c_zero = @eval.Value::Constrained(Top, [
+    Builtin("encoding/json", "Valid", []),
+  ])
+  assert_eq(@codec.format_value(c_zero), "json.Valid")
+  let c_unique = @eval.Value::Constrained(Top, [
+    Builtin("list", "UniqueItems", []),
+  ])
+  assert_eq(@codec.format_value(c_unique), "list.UniqueItems()")
+  let c_one = @eval.Value::Constrained(Top, [
+    Builtin("strings", "MinRunes", [int_val(3)]),
+  ])
+  assert_eq(@codec.format_value(c_one), "strings.MinRunes(3)")
+  let c_multi = @eval.Value::Constrained(@eval.Value::String("abc"), [
+    Builtin("encoding/json", "Validate", [@eval.Value::String("s"), int_val(2)]),
+  ])
+  assert_eq(@codec.format_value(c_multi), "\"abc\" & json.Validate(\"s\", 2)")
+}
+
+///|
+test "indent_json_with_budget formats nested JSON and enforces limits" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  assert_eq(@codec.indent_json_with_budget("{}", ">", "  ", budget), Ok("{}"))
+  assert_eq(@codec.indent_json_with_budget("[]", ">", "  ", budget), Ok("[]"))
+  assert_eq(
+    @codec.indent_json_with_budget("  42  ", ">", "  ", budget),
+    Ok("42  "),
+  )
+  // Verbatim escape spelling, number tokens, and trailing whitespace preserved
+  assert_eq(
+    @codec.indent_json_with_budget("\"\\u0061\"\n", "", "  ", budget),
+    Ok("\"\\u0061\"\n"),
+  )
+  assert_eq(
+    @codec.indent_json_with_budget(
+      "{\"n\":1e+02,\"s\":\"\\u0061\"}\n", "", "  ", budget,
+    ),
+    Ok("{\n  \"n\": 1e+02,\n  \"s\": \"\\u0061\"\n}\n"),
+  )
+  let tiny_trailing = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 8,
+  })
+  match
+    @codec.indent_json_with_budget("\"\\u0061\"\n", "", "  ", tiny_trailing) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit when trailing newline exceeds budget")
+  }
+  let raw = "{\"b\":1.00,\"a\":[true,-0,{\"k\":\"v\\n\"},{},[]]}"
+  let expected = "{\n>  \"b\": 1.00,\n>  \"a\": [\n>    true,\n>    -0,\n>    {\n>      \"k\": \"v\\n\"\n>    },\n>    {},\n>    []\n>  ]\n>}"
+  assert_eq(
+    @codec.indent_json_with_budget(raw, ">", "  ", budget),
+    Ok(expected),
+  )
+  // Invalid JSON rejected
+  match @codec.indent_json_with_budget("[1,]", "", "  ", budget) {
+    Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+    Ok(_) => fail("expected SyntaxError on trailing comma")
+  }
+  // Output byte budget enforced
+  let tight = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 12,
+  })
+  match @codec.indent_json_with_budget("{\"a\":[1,2,3]}", ">>", "    ", tight) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit on indented output exceeding limit")
+  }
+  // Depth budget enforced
+  let shallow = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_depth: 2,
+  })
+  match @codec.indent_json_with_budget("[[[1]]]", "", "  ", shallow) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit on depth limit")
+  }
+  // Long string and number tokens charge eval steps inside indent copy loops
+  let long_str = "\"" + String::make(500, 'a') + "\""
+  let low_steps_str = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 50,
+  })
+  match @codec.indent_json_with_budget(long_str, "", "  ", low_steps_str) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) =>
+      fail(
+        "expected ResourceLimit on long JSON string under low max_eval_steps",
+      )
+  }
+  let long_num = String::make(500, '9')
+  let low_steps_num = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 50,
+  })
+  match @codec.indent_json_with_budget(long_num, "", "  ", low_steps_num) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) =>
+      fail(
+        "expected ResourceLimit on long JSON number under low max_eval_steps",
+      )
+  }
+  // String with many escapes charges 1 step per copied character (including escaped char)
+  let esc_buf = StringBuilder()
+  esc_buf.write_char('"')
+  for _ in 0..<200 {
+    esc_buf.write_string("\\n")
+  }
+  esc_buf.write_char('"')
+  let escaped_str = esc_buf.to_string()
+  let low_steps_esc = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 50,
+  })
+  match @codec.indent_json_with_budget(escaped_str, "", "  ", low_steps_esc) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) =>
+      fail(
+        "expected ResourceLimit on escaped JSON string under low max_eval_steps",
+      )
+  }
+}
+
+///|
+test "check_concrete_with_budget and export_json_value_with_budget thread validator" {
+  let validator = fn(
+    pkg : String,
+    name : String,
+    _args : Array[@eval.Value],
+    cand : @eval.Value,
+    _budget : @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult {
+    if pkg == "testpkg" && name == "Positive" {
+      match cand {
+        Int(n) if n > 0N => Pass
+        _ => Fail([@eval.CueError::new(ValueConflict, "must be positive")])
+      }
+    } else {
+      Unknown
+    }
+  }
+  let v_ok = @eval.Value::Constrained(int_val(5), [
+    Builtin("testpkg", "Positive", []),
+  ])
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  assert_eq(
+    @codec.check_concrete_with_budget(v_ok, budget, validator~),
+    Ok(int_val(5)),
+  )
+  assert_eq(
+    @codec.export_json_value_with_budget(v_ok, budget, validator~),
+    Ok("5"),
+  )
+  let v_bad = @eval.Value::Constrained(int_val(-1), [
+    Builtin("testpkg", "Positive", []),
+  ])
+  match @codec.export_json_value_with_budget(v_bad, budget, validator~) {
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    Ok(_) => fail("expected ValueConflict from builtin validator")
+  }
+}

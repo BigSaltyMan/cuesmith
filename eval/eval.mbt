@@ -57,6 +57,49 @@ pub fn EvalOptions::default() -> EvalOptions {
 }
 
 ///|
+/// Full evaluation configuration supporting resource limits, stdlib function
+/// resolver, stdlib constant/member value resolver, and builtin validator resolver.
+pub(all) struct EvalConfig {
+  limits : EvalLimits
+  pkg_resolver : ((String, String, Array[Value], EvalBudget) -> Value?)?
+  pkg_value_resolver : ((String, String, EvalBudget) -> Value?)?
+  validator_resolver : ((String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult)?
+}
+
+///|
+/// Returns default evaluation configuration with default limits and no resolvers.
+pub fn EvalConfig::default() -> EvalConfig {
+  {
+    limits: EvalLimits::default(),
+    pkg_resolver: None,
+    pkg_value_resolver: None,
+    validator_resolver: None,
+  }
+}
+
+///|
+/// Constructs an `EvalConfig` with optional limits and resolver callbacks.
+pub fn EvalConfig::new(
+  limits? : EvalLimits = EvalLimits::default(),
+  pkg_resolver? : (String, String, Array[Value], EvalBudget) -> Value?,
+  pkg_value_resolver? : (String, String, EvalBudget) -> Value?,
+  validator_resolver? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
+) -> EvalConfig {
+  { limits, pkg_resolver, pkg_value_resolver, validator_resolver, }
+}
+
+///|
+/// Converts legacy `EvalOptions` into an `EvalConfig`.
+pub fn EvalConfig::from_options(options : EvalOptions) -> EvalConfig {
+  {
+    limits: options.limits,
+    pkg_resolver: options.pkg_resolver,
+    pkg_value_resolver: None,
+    validator_resolver: None,
+  }
+}
+
+///|
 priv struct EmbedEntry {
   scope : Scope
   expr : @syntax.Expr
@@ -86,6 +129,8 @@ priv struct DeferredOptField {
 priv struct Evaluator {
   budget : EvalBudget
   pkg_resolver : ((String, String, Array[Value], EvalBudget) -> Value?)?
+  pkg_value_resolver : ((String, String, EvalBudget) -> Value?)?
+  validator_resolver : ((String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult)?
   mut next_scope_id : Int
   mut next_template_id : Int
   active_keys : Array[(Int, String)]
@@ -95,10 +140,12 @@ priv struct Evaluator {
 }
 
 ///|
-fn Evaluator::new_with_options(options : EvalOptions) -> Evaluator {
+fn Evaluator::new_with_config(config : EvalConfig) -> Evaluator {
   {
-    budget: EvalBudget::new(options.limits),
-    pkg_resolver: options.pkg_resolver,
+    budget: EvalBudget::new(config.limits),
+    pkg_resolver: config.pkg_resolver,
+    pkg_value_resolver: config.pkg_value_resolver,
+    validator_resolver: config.validator_resolver,
     next_scope_id: 1,
     next_template_id: 1,
     active_keys: [],
@@ -320,6 +367,10 @@ fn Evaluator::value_has_deferred(
                 stack.push(p)
               }
             }
+            Builtin(_, _, args) =>
+              for arg in args {
+                stack.push(arg)
+              }
           }
         }
       }
@@ -1057,8 +1108,10 @@ fn unwrap_constrained(v : Value) -> Value {
 }
 
 ///|
-fn resolve_for_op(v : Value, budget : EvalBudget) -> Value {
-  unwrap_constrained(resolve_default(v, budget))
+fn Evaluator::resolve_for_op(self : Evaluator, v : Value) -> Value {
+  unwrap_constrained(
+    resolve_default(v, self.budget, validator?=self.validator_resolver),
+  )
 }
 
 ///|
@@ -1104,16 +1157,13 @@ fn import_alias_name(spec : @syntax.ImportSpec) -> String {
 }
 
 ///|
-/// Evaluates a parsed `@syntax.File` AST into a CUE `Value` using `options`.
-pub fn eval_file_with_options(
-  file : @syntax.File,
-  options : EvalOptions,
-) -> Value {
-  match count_file_ast_nodes(file, options.limits.max_ast_nodes) {
+/// Evaluates a parsed `@syntax.File` AST into a CUE `Value` using `config`.
+pub fn eval_file_with_config(file : @syntax.File, config : EvalConfig) -> Value {
+  match count_file_ast_nodes(file, config.limits.max_ast_nodes) {
     Err(e) => return bottom_err(ResourceLimit, e.message())
     Ok(_) => ()
   }
-  let ev = Evaluator::new_with_options(options)
+  let ev = Evaluator::new_with_config(config)
   let scope = ev.new_scope(None)
   match ev.register_file_imports(scope, file) {
     Err(v) => return v
@@ -1123,19 +1173,28 @@ pub fn eval_file_with_options(
 }
 
 ///|
-/// Evaluates a parsed `@syntax.File` AST into a CUE `Value`.
-pub fn eval_file(file : @syntax.File, limits? : EvalLimits) -> Value {
-  let eff_limits = limits.unwrap_or(EvalLimits::default())
-  eval_file_with_options(file, { limits: eff_limits, pkg_resolver: None, })
+/// Evaluates a parsed `@syntax.File` AST into a CUE `Value` using `options`.
+pub fn eval_file_with_options(
+  file : @syntax.File,
+  options : EvalOptions,
+) -> Value {
+  eval_file_with_config(file, EvalConfig::from_options(options))
 }
 
 ///|
-/// Evaluates multiple parsed `@syntax.File` ASTs belonging to the same package using `options`.
-pub fn eval_files_with_options(
+/// Evaluates a parsed `@syntax.File` AST into a CUE `Value`.
+pub fn eval_file(file : @syntax.File, limits? : EvalLimits) -> Value {
+  let eff_limits = limits.unwrap_or(EvalLimits::default())
+  eval_file_with_config(file, { ..EvalConfig::default(), limits: eff_limits, })
+}
+
+///|
+/// Evaluates multiple parsed `@syntax.File` ASTs belonging to the same package using `config`.
+pub fn eval_files_with_config(
   files : Array[@syntax.File],
-  options : EvalOptions,
+  config : EvalConfig,
 ) -> Value {
-  let eff_limits = options.limits
+  let eff_limits = config.limits
   let mut total_nodes = 0
   for file in files {
     let remaining = eff_limits.max_ast_nodes - total_nodes
@@ -1155,7 +1214,7 @@ pub fn eval_files_with_options(
     return Struct(StructValue::normalized([], [], [], false))
   }
   if files.length() == 1 {
-    let ev = Evaluator::new_with_options(options)
+    let ev = Evaluator::new_with_config(config)
     let scope = ev.new_scope(None)
     match ev.register_file_imports(scope, files[0]) {
       Err(v) => return v
@@ -1163,8 +1222,17 @@ pub fn eval_files_with_options(
     }
     return ev.eval_struct_decls_in_scope(scope, files[0].decls, None)
   }
-  let ev = Evaluator::new_with_options(options)
+  let ev = Evaluator::new_with_config(config)
   ev.eval_files_impl(files)
+}
+
+///|
+/// Evaluates multiple parsed `@syntax.File` ASTs belonging to the same package using `options`.
+pub fn eval_files_with_options(
+  files : Array[@syntax.File],
+  options : EvalOptions,
+) -> Value {
+  eval_files_with_config(files, EvalConfig::from_options(options))
 }
 
 ///|
@@ -1175,7 +1243,19 @@ pub fn eval_files_with_options(
 /// via conjunction.
 pub fn eval_files(files : Array[@syntax.File], limits? : EvalLimits) -> Value {
   let eff_limits = limits.unwrap_or(EvalLimits::default())
-  eval_files_with_options(files, { limits: eff_limits, pkg_resolver: None, })
+  eval_files_with_config(files, { ..EvalConfig::default(), limits: eff_limits, })
+}
+
+///|
+/// Evaluates a standalone `@syntax.Expr` AST into a CUE `Value` using `config`.
+pub fn eval_expr_with_config(expr : @syntax.Expr, config : EvalConfig) -> Value {
+  match count_expr_ast_nodes(expr, config.limits.max_ast_nodes) {
+    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  let ev = Evaluator::new_with_config(config)
+  let scope = ev.new_scope(None)
+  ev.eval_expr_in_scope(scope, expr)
 }
 
 ///|
@@ -1184,20 +1264,28 @@ pub fn eval_expr_with_options(
   expr : @syntax.Expr,
   options : EvalOptions,
 ) -> Value {
-  match count_expr_ast_nodes(expr, options.limits.max_ast_nodes) {
-    Err(e) => return bottom_err(ResourceLimit, e.message())
-    Ok(_) => ()
-  }
-  let ev = Evaluator::new_with_options(options)
-  let scope = ev.new_scope(None)
-  ev.eval_expr_in_scope(scope, expr)
+  eval_expr_with_config(expr, EvalConfig::from_options(options))
 }
 
 ///|
 /// Evaluates a standalone `@syntax.Expr` AST into a CUE `Value`.
 pub fn eval_expr(expr : @syntax.Expr, limits? : EvalLimits) -> Value {
   let eff_limits = limits.unwrap_or(EvalLimits::default())
-  eval_expr_with_options(expr, { limits: eff_limits, pkg_resolver: None, })
+  eval_expr_with_config(expr, { ..EvalConfig::default(), limits: eff_limits, })
+}
+
+///|
+/// Parses and evaluates a single CUE source string into a CUE `Value` using `config`.
+pub fn eval_source_with_config(source : String, config : EvalConfig) -> Value {
+  let budget = EvalBudget::new(config.limits)
+  match budget.check_source_bytes(utf8_byte_len(source)) {
+    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  match @syntax.parse_file(source) {
+    Err(err) => syntax_error_to_bottom(err)
+    Ok(file) => eval_file_with_config(file, config)
+  }
 }
 
 ///|
@@ -1206,31 +1294,26 @@ pub fn eval_source_with_options(
   source : String,
   options : EvalOptions,
 ) -> Value {
-  let budget = EvalBudget::new(options.limits)
-  match budget.check_source_bytes(utf8_byte_len(source)) {
-    Err(e) => return bottom_err(ResourceLimit, e.message())
-    Ok(_) => ()
-  }
-  match @syntax.parse_file(source) {
-    Err(err) => syntax_error_to_bottom(err)
-    Ok(file) => eval_file_with_options(file, options)
-  }
+  eval_source_with_config(source, EvalConfig::from_options(options))
 }
 
 ///|
 /// Parses and evaluates a single CUE source string into a CUE `Value`.
 pub fn eval_source(source : String, limits? : EvalLimits) -> Value {
   let eff_limits = limits.unwrap_or(EvalLimits::default())
-  eval_source_with_options(source, { limits: eff_limits, pkg_resolver: None, })
+  eval_source_with_config(source, {
+    ..EvalConfig::default(),
+    limits: eff_limits,
+  })
 }
 
 ///|
-/// Parses and evaluates multiple CUE source strings in the same package using `options`.
-pub fn eval_sources_with_options(
+/// Parses and evaluates multiple CUE source strings in the same package using `config`.
+pub fn eval_sources_with_config(
   sources : Array[String],
-  options : EvalOptions,
+  config : EvalConfig,
 ) -> Value {
-  let budget = EvalBudget::new(options.limits)
+  let budget = EvalBudget::new(config.limits)
   let mut total_bytes = 0
   for src in sources {
     total_bytes += utf8_byte_len(src)
@@ -1246,14 +1329,26 @@ pub fn eval_sources_with_options(
       Ok(file) => files.push(file)
     }
   }
-  eval_files_with_options(files, options)
+  eval_files_with_config(files, config)
+}
+
+///|
+/// Parses and evaluates multiple CUE source strings in the same package using `options`.
+pub fn eval_sources_with_options(
+  sources : Array[String],
+  options : EvalOptions,
+) -> Value {
+  eval_sources_with_config(sources, EvalConfig::from_options(options))
 }
 
 ///|
 /// Parses and evaluates multiple CUE source strings in the same package.
 pub fn eval_sources(sources : Array[String], limits? : EvalLimits) -> Value {
   let eff_limits = limits.unwrap_or(EvalLimits::default())
-  eval_sources_with_options(sources, { limits: eff_limits, pkg_resolver: None, })
+  eval_sources_with_config(sources, {
+    ..EvalConfig::default(),
+    limits: eff_limits,
+  })
 }
 
 ///|
@@ -3021,9 +3116,8 @@ fn Evaluator::eval_struct_decls_raw(
         DynamicField(dscope, first, rhs) =>
           match first.label {
             DynamicExpr(label_expr, lspan) => {
-              let key_val = resolve_for_op(
+              let key_val = self.resolve_for_op(
                 self.eval_expr_in_scope(dscope, label_expr),
-                self.budget,
               )
               match key_val {
                 Bottom(kerrs) => {
@@ -3635,7 +3729,7 @@ fn Evaluator::eval_string_interp(
       }
       Expr(expr) => {
         let raw = self.eval_expr_in_scope(scope, expr)
-        let resolved = resolve_for_op(raw, self.budget)
+        let resolved = self.resolve_for_op(raw)
         match format_interp_scalar(resolved, expr.span()) {
           Err(err_val) => return err_val
           Ok(text) => {
@@ -3674,7 +3768,7 @@ fn Evaluator::eval_bytes_interp(
       }
       Expr(expr) => {
         let raw = self.eval_expr_in_scope(scope, expr)
-        let resolved = resolve_for_op(raw, self.budget)
+        let resolved = self.resolve_for_op(raw)
         match resolved {
           Bottom(errs) => return Bottom(errs)
           Bytes(bs) => {
@@ -3798,7 +3892,7 @@ fn Evaluator::eval_selector(
   span : @syntax.Span,
 ) -> Value {
   match target_expr {
-    Ident(aname, Regular, _) =>
+    Ident(aname, Regular, _) => {
       match find_self_struct_alias(scope, aname) {
         Some(target_scope) => {
           let (kind, name) = match label {
@@ -3827,10 +3921,38 @@ fn Evaluator::eval_selector(
         }
         None => ()
       }
+      match label {
+        Ident(member_name, Regular) =>
+          match self.resolve_import_for_call(scope, aname, span) {
+            Err(limit_v) => return limit_v
+            Ok(Some(full_path)) =>
+              match self.pkg_value_resolver {
+                Some(resolver) =>
+                  match resolver(full_path, member_name, self.budget) {
+                    Some(v) => return v
+                    None =>
+                      return bottom_err(
+                        InvalidOp,
+                        "unknown stdlib member `\{full_path}.\{member_name}`",
+                        span~,
+                      )
+                  }
+                None =>
+                  return bottom_err(
+                    InvalidOp,
+                    "stdlib member `\{full_path}.\{member_name}` requires a package value resolver",
+                    span~,
+                  )
+              }
+            Ok(None) => ()
+          }
+        _ => ()
+      }
+    }
     _ => ()
   }
   let raw_target = self.eval_expr_in_scope(scope, target_expr)
-  let target = resolve_for_op(raw_target, self.budget)
+  let target = self.resolve_for_op(raw_target)
   match target {
     Bottom(errs) => Bottom(errs)
     Struct(s) => {
@@ -3879,14 +4001,8 @@ fn Evaluator::eval_index(
   index_expr : @syntax.Expr,
   span : @syntax.Span,
 ) -> Value {
-  let target = resolve_for_op(
-    self.eval_expr_in_scope(scope, target_expr),
-    self.budget,
-  )
-  let index = resolve_for_op(
-    self.eval_expr_in_scope(scope, index_expr),
-    self.budget,
-  )
+  let target = self.resolve_for_op(self.eval_expr_in_scope(scope, target_expr))
+  let index = self.resolve_for_op(self.eval_expr_in_scope(scope, index_expr))
   match (target, index) {
     (Bottom(ea), Bottom(eb)) => Bottom(merge_errors(ea, eb))
     (Bottom(e), _) | (_, Bottom(e)) => Bottom(e)
@@ -3956,10 +4072,7 @@ fn Evaluator::eval_slice(
   high_expr : @syntax.Expr?,
   span : @syntax.Span,
 ) -> Value {
-  let target = resolve_for_op(
-    self.eval_expr_in_scope(scope, target_expr),
-    self.budget,
-  )
+  let target = self.resolve_for_op(self.eval_expr_in_scope(scope, target_expr))
   let elems = match target {
     Bottom(errs) => return Bottom(errs)
     List(l) =>
@@ -3987,7 +4100,7 @@ fn Evaluator::eval_slice(
   let lo = match low_expr {
     None => 0
     Some(le) => {
-      let lv = resolve_for_op(self.eval_expr_in_scope(scope, le), self.budget)
+      let lv = self.resolve_for_op(self.eval_expr_in_scope(scope, le))
       match lv {
         Bottom(errs) => return Bottom(errs)
         Int(n) =>
@@ -4016,7 +4129,7 @@ fn Evaluator::eval_slice(
   let hi = match high_expr {
     None => len
     Some(he) => {
-      let hv = resolve_for_op(self.eval_expr_in_scope(scope, he), self.budget)
+      let hv = self.resolve_for_op(self.eval_expr_in_scope(scope, he))
       match hv {
         Bottom(errs) => return Bottom(errs)
         Int(n) =>
@@ -4084,10 +4197,7 @@ fn Evaluator::eval_builtin_call(
           span~,
         )
       }
-      let v = resolve_for_op(
-        self.eval_expr_in_scope(scope, args[0]),
-        self.budget,
-      )
+      let v = self.resolve_for_op(self.eval_expr_in_scope(scope, args[0]))
       match v {
         Bottom(errs) => Bottom(errs)
         String(s) => Int(BigInt::from_int(utf8_byte_len(s)))
@@ -4127,10 +4237,7 @@ fn Evaluator::eval_builtin_call(
           span~,
         )
       }
-      let v = resolve_for_op(
-        self.eval_expr_in_scope(scope, args[0]),
-        self.budget,
-      )
+      let v = self.resolve_for_op(self.eval_expr_in_scope(scope, args[0]))
       match v {
         Bottom(errs) => Bottom(errs)
         List(l) =>
@@ -4170,10 +4277,7 @@ fn Evaluator::eval_builtin_call(
           span~,
         )
       }
-      let v = resolve_for_op(
-        self.eval_expr_in_scope(scope, args[0]),
-        self.budget,
-      )
+      let v = self.resolve_for_op(self.eval_expr_in_scope(scope, args[0]))
       match v {
         Bottom(errs) => Bottom(errs)
         List(l) =>
@@ -4231,9 +4335,8 @@ fn Evaluator::eval_builtin_call(
         }
         _ => ()
       }
-      let patterns_val = resolve_for_op(
+      let patterns_val = self.resolve_for_op(
         self.eval_expr_in_scope(scope, args[1]),
-        self.budget,
       )
       match patterns_val {
         Bottom(errs) => Bottom(errs)
@@ -4268,14 +4371,8 @@ fn Evaluator::eval_builtin_call(
           span~,
         )
       }
-      let lhs = resolve_for_op(
-        self.eval_expr_in_scope(scope, args[0]),
-        self.budget,
-      )
-      let rhs = resolve_for_op(
-        self.eval_expr_in_scope(scope, args[1]),
-        self.budget,
-      )
+      let lhs = self.resolve_for_op(self.eval_expr_in_scope(scope, args[0]))
+      let rhs = self.resolve_for_op(self.eval_expr_in_scope(scope, args[1]))
       eval_int_div_op(name, lhs, rhs, span)
     }
     _ =>
@@ -4485,7 +4582,7 @@ fn Evaluator::eval_unary(
     Default => return self.eval_expr_in_scope(scope, operand)
     _ => ()
   }
-  let v = resolve_for_op(self.eval_expr_in_scope(scope, operand), self.budget)
+  let v = self.resolve_for_op(self.eval_expr_in_scope(scope, operand))
   match v {
     Bottom(errs) => return Bottom(errs)
     _ => ()
@@ -4719,8 +4816,8 @@ fn Evaluator::eval_values_equal(
       } else {
         let mut eq = true
         for i in 0..<la.elems.length() {
-          let ea = resolve_for_op(la.elems[i], self.budget)
-          let eb = resolve_for_op(lb.elems[i], self.budget)
+          let ea = self.resolve_for_op(la.elems[i])
+          let eb = self.resolve_for_op(lb.elems[i])
           match self.eval_values_equal(ea, eb, span) {
             Err(err_val) => {
               self.budget.leave_depth()
@@ -4757,8 +4854,8 @@ fn Evaluator::eval_values_equal(
             eq = false
             break
           }
-          let va = resolve_for_op(fa[i].value, self.budget)
-          let vb = resolve_for_op(fb[i].value, self.budget)
+          let va = self.resolve_for_op(fa[i].value)
+          let vb = self.resolve_for_op(fb[i].value)
           match self.eval_values_equal(va, vb, span) {
             Err(err_val) => {
               self.budget.leave_depth()
@@ -4991,17 +5088,13 @@ fn Evaluator::eval_binary(
       return self.unify_with_deferred(l, r)
     }
     Lor => {
-      let l = resolve_for_op(
-        self.eval_expr_in_scope(scope, left_expr),
-        self.budget,
-      )
+      let l = self.resolve_for_op(self.eval_expr_in_scope(scope, left_expr))
       match l {
         Bottom(e) => return Bottom(e)
         Bool(true) => return Bool(true)
         Bool(false) => {
-          let r = resolve_for_op(
+          let r = self.resolve_for_op(
             self.eval_expr_in_scope(scope, right_expr),
-            self.budget,
           )
           return match r {
             Bottom(e) => Bottom(e)
@@ -5031,17 +5124,13 @@ fn Evaluator::eval_binary(
       }
     }
     Land => {
-      let l = resolve_for_op(
-        self.eval_expr_in_scope(scope, left_expr),
-        self.budget,
-      )
+      let l = self.resolve_for_op(self.eval_expr_in_scope(scope, left_expr))
       match l {
         Bottom(e) => return Bottom(e)
         Bool(false) => return Bool(false)
         Bool(true) => {
-          let r = resolve_for_op(
+          let r = self.resolve_for_op(
             self.eval_expr_in_scope(scope, right_expr),
-            self.budget,
           )
           return match r {
             Bottom(e) => Bottom(e)
@@ -5072,18 +5161,12 @@ fn Evaluator::eval_binary(
     }
     _ => ()
   }
-  let lhs = resolve_for_op(
-    self.eval_expr_in_scope(scope, left_expr),
-    self.budget,
-  )
+  let lhs = self.resolve_for_op(self.eval_expr_in_scope(scope, left_expr))
   match lhs {
     Bottom(errs) if has_resource_limit_error(errs) => return Bottom(errs)
     _ => ()
   }
-  let rhs = resolve_for_op(
-    self.eval_expr_in_scope(scope, right_expr),
-    self.budget,
-  )
+  let rhs = self.resolve_for_op(self.eval_expr_in_scope(scope, right_expr))
   match (lhs, rhs) {
     (Bottom(ea), Bottom(eb)) => return Bottom(merge_errors(ea, eb))
     (Bottom(e), _) | (_, Bottom(e)) => return Bottom(e)

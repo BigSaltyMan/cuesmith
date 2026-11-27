@@ -783,3 +783,184 @@ test "standalone and bracketed shorthands agree under (?i) while \\b/\\B stay AS
   assert_not_matches("(?i)\\b" + long_s + "\\b", long_s)
   assert_matches("(?i)^a\\b" + long_s + "$", "a" + long_s)
 }
+
+///|
+test "regex_find: greedy vs lazy quantifiers and leftmost-first alternation" {
+  // Greedy vs lazy +
+  assert_eq(regex_find("a+", "baaaac"), Ok(Some("aaaa")))
+  assert_eq(regex_find("a+?", "baaaac"), Ok(Some("a")))
+  assert_eq(regex_find("a+?b", "aaab"), Ok(Some("aaab")))
+  assert_eq(regex_find("<.+>", "<a><b>"), Ok(Some("<a><b>")))
+  assert_eq(regex_find("<.+?>", "<a><b>"), Ok(Some("<a>")))
+
+  // Greedy vs lazy *
+  assert_eq(regex_find("a*", "aaa"), Ok(Some("aaa")))
+  assert_eq(regex_find("a*?", "aaa"), Ok(Some("")))
+  assert_eq(regex_find("a*", "bbb"), Ok(Some("")))
+  assert_eq(regex_find("a*", "baaa"), Ok(Some("")))
+
+  // Greedy vs lazy ? and counted {m,n}
+  assert_eq(regex_find("a?", "aa"), Ok(Some("a")))
+  assert_eq(regex_find("a??", "aa"), Ok(Some("")))
+  assert_eq(regex_find("a{1,3}", "aaaa"), Ok(Some("aaa")))
+  assert_eq(regex_find("a{1,3}?", "aaaa"), Ok(Some("a")))
+  assert_eq(regex_find("a{1,3}?b", "aaab"), Ok(Some("aaab")))
+  assert_eq(regex_find("a{2,4}?", "aaaa"), Ok(Some("aa")))
+
+  // RE2 leftmost-first alternation
+  assert_eq(regex_find("a|ab", "ab"), Ok(Some("a")))
+  assert_eq(regex_find("ab|a", "ab"), Ok(Some("ab")))
+  assert_eq(regex_find("foo|foobar", "xxfoobar"), Ok(Some("foo")))
+  assert_eq(regex_find("foobar|foo", "xxfoobar"), Ok(Some("foobar")))
+  assert_eq(regex_find("(?:a|)b", "ab"), Ok(Some("ab")))
+}
+
+///|
+test "regex_find: empty match vs no match, anchors, Unicode, and ReDoS" {
+  // Distinguish None (no match) from Some("") (empty match)
+  assert_eq(regex_find("z+", "abc"), Ok(None))
+  assert_eq(regex_find("z*", "abc"), Ok(Some("")))
+  assert_eq(regex_find("^$", ""), Ok(Some("")))
+  assert_eq(regex_find("^$", "a"), Ok(None))
+
+  // Anchors ^, $, \b
+  assert_eq(regex_find("^abc", "abcdef"), Ok(Some("abc")))
+  assert_eq(regex_find("^abc", "xabc"), Ok(None))
+  assert_eq(regex_find("def$", "abcdef"), Ok(Some("def")))
+  assert_eq(regex_find("$", "abc"), Ok(Some("")))
+  assert_eq(regex_find("\\bcat\\b", "a catalog of cat naps"), Ok(Some("cat")))
+
+  // Unicode multi-byte scalar slicing
+  assert_eq(regex_find("世+", "你好世界世世!"), Ok(Some("世")))
+  assert_eq(regex_find("[α-ω]+", "123αβγ456"), Ok(Some("αβγ")))
+  assert_eq(regex_find("🚀+?", "hi 🚀🚀🚀!"), Ok(Some("🚀")))
+
+  // ReDoS linear-time resistance
+  let many_a = String::make(30, 'a')
+  assert_eq(regex_find("(a+)+b", many_a), Ok(None))
+  assert_eq(regex_find("(a+)+b", many_a + "b"), Ok(Some(many_a + "b")))
+
+  // Invalid syntax returns Err
+  match regex_find("[unterminated", "abc") {
+    Err(_) => ()
+    Ok(_) => fail("expected compile error")
+  }
+}
+
+///|
+test "regex_find: nullable repeat leftmost-first RE2 priority" {
+  assert_eq(regex_find("(a??)*", "a"), Ok(Some("")))
+  assert_eq(regex_find("(a?)*", "a"), Ok(Some("a")))
+  assert_eq(regex_find("(a?)*?", "a"), Ok(Some("")))
+  assert_eq(regex_find("(a??)+", "a"), Ok(Some("")))
+  assert_eq(regex_find("(a??){2,}", "a"), Ok(Some("")))
+  assert_eq(regex_find("(a??)*b", "ab"), Ok(Some("ab")))
+}
+
+///|
+test "regex_*_with_budget: enforces eval steps, output bytes, and syntax errors" {
+  let normal = EvalBudget::new(EvalLimits::default())
+  assert_eq(regex_match_with_budget("a+b", "aaab", normal), Ok(true))
+  assert_eq(regex_find_with_budget("a+b", "xxaaabyy", normal), Ok(Some("aaab")))
+  assert_eq(regex_find_with_budget("z+", "abc", normal), Ok(None))
+
+  // Invalid regex syntax returns RegexConflict
+  match compile_regex_with_budget("[unterminated", normal) {
+    Err(err) => assert_eq(err.kind, RegexConflict)
+    Ok(_) => fail("expected RegexConflict on invalid regex")
+  }
+
+  // Tiny step budget fails during compile / match / find with ResourceLimit
+  let tight_compile = EvalBudget::new({
+    ..EvalLimits::default(),
+    max_eval_steps: 2,
+  })
+  match regex_match_with_budget("(a|b)+c+d+", "aaabbbcccddd", tight_compile) {
+    Err(err) => assert_eq(err.kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit on tight step budget")
+  }
+  let re = compile_regex_with_budget("a+b", normal).unwrap()
+  let tight_exec = EvalBudget::new({
+    ..EvalLimits::default(),
+    max_eval_steps: 3,
+  })
+  match re.is_match_with_budget("aaaaaaaaaab", tight_exec) {
+    Err(err) => assert_eq(err.kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit on is_match_with_budget")
+  }
+  let tight_find = EvalBudget::new({
+    ..EvalLimits::default(),
+    max_eval_steps: 3,
+  })
+  match re.find_with_budget("aaaaaaaaaab", tight_find) {
+    Err(err) => assert_eq(err.kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit on find_with_budget")
+  }
+
+  // Output byte limit checks UTF-8 byte length (e.g. 'é' is 2 UTF-8 bytes)
+  let tiny_out = EvalBudget::new({
+    ..EvalLimits::default(),
+    max_output_bytes: 1,
+  })
+  match regex_find_with_budget("é", "é", tiny_out) {
+    Err(err) => assert_eq(err.kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit for 2-byte UTF-8 match under limit 1")
+  }
+  let ok_out = EvalBudget::new({ ..EvalLimits::default(), max_output_bytes: 2, })
+  assert_eq(regex_find_with_budget("é", "é", ok_out), Ok(Some("é")))
+}
+
+///|
+test "non-nullable star keeps single Split (4096 states exact) and incremental scan enforces budget" {
+  // Exact 4096-state boundary: 4000 'a' + 93 'b' + 1 Match('c') + 1 Split + 1 Accept = 4096
+  let pat_4096 = "a{1000}a{1000}a{1000}a{1000}b{93}c*"
+  match compile_regex(pat_4096) {
+    Ok(re) => {
+      assert_true(
+        re.is_match(repeat_str("a", 4000) + repeat_str("b", 93) + "ccc"),
+      )
+      assert_true(re.is_match(repeat_str("a", 4000) + repeat_str("b", 93)))
+      assert_false(re.is_match(repeat_str("a", 4000) + repeat_str("b", 92)))
+    }
+    Err(e) => fail("expected 4096-state pattern to compile, got: \{e}")
+  }
+  // Nullable star still uses (inner+)? construction for RE2 leftmost-first semantics
+  assert_eq(regex_find("(a??)*", "a"), Ok(Some("")))
+
+  // Huge pattern (>4096 chars) with tiny step budget fails immediately with ResourceLimit
+  let huge_pat = repeat_str("a", 20000)
+  let tiny_pat_budget = EvalBudget::new({
+    ..EvalLimits::default(),
+    max_eval_steps: 5,
+  })
+  match compile_regex_with_budget(huge_pat, tiny_pat_budget) {
+    Err(err) => assert_eq(err.kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit scanning huge pattern")
+  }
+  // Huge pattern (>4096 chars) with ample step budget fails with RegexConflict
+  let normal_budget = EvalBudget::new(EvalLimits::default())
+  match compile_regex_with_budget(huge_pat, normal_budget) {
+    Err(err) => assert_eq(err.kind, RegexConflict)
+    Ok(_) => fail("expected RegexConflict for pattern > 4096 chars")
+  }
+
+  // Huge input with tiny step budget fails immediately with ResourceLimit in is_match & find
+  let re = compile_regex_with_budget("z", normal_budget).unwrap()
+  let huge_input = repeat_str("a", 20000)
+  let tiny_match_budget = EvalBudget::new({
+    ..EvalLimits::default(),
+    max_eval_steps: 5,
+  })
+  match re.is_match_with_budget(huge_input, tiny_match_budget) {
+    Err(err) => assert_eq(err.kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit scanning huge input in is_match")
+  }
+  let tiny_find_budget = EvalBudget::new({
+    ..EvalLimits::default(),
+    max_eval_steps: 5,
+  })
+  match re.find_with_budget(huge_input, tiny_find_budget) {
+    Err(err) => assert_eq(err.kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit scanning huge input in find")
+  }
+}

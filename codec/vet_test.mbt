@@ -330,3 +330,150 @@ test "export_json unifies multi-layer sources deterministically and reports erro
     }
   }
 }
+
+///|
+test "vet_yaml validates same-scope refs, def_name, quoted keys, and YAML 1.2 comments" {
+  // Same-scope schema reference into YAML data
+  let schema =
+    #|count: int & >0
+    #|next: count + 1
+  let yaml_data =
+    #|count: 4
+  match @codec.vet_yaml(schema, yaml_data) {
+    Ok(val) =>
+      assert_eq(@codec.export_json_value(val), Ok("{\"count\":4,\"next\":5}"))
+    Err(errs) => fail("unexpected vet_yaml error: \{format_errs(errs)}")
+  }
+  // def_name validation against YAML document
+  let def_schema =
+    #|#Def: {
+    #|  host: string | *"localhost"
+    #|  port: int & >=1 & <=65535
+    #|}
+  match @codec.vet_yaml(def_schema, "port: 8080\n", def_name="#Def") {
+    Ok(val) =>
+      assert_eq(
+        @codec.export_json_value(val),
+        Ok("{\"host\":\"localhost\",\"port\":8080}"),
+      )
+    Err(errs) =>
+      fail("unexpected def_name vet_yaml error: \{format_errs(errs)}")
+  }
+  // Quoted/special data keys "#Def" and "_x" remain regular fields, not CUE defs/hidden
+  let key_schema =
+    #|#Def: { a: int }
+    #|_x: "hidden"
+    #|"#Def": int
+    #|"_x": string
+  let key_yaml =
+    #|"#Def": 7
+    #|"_x": "visible"
+  match @codec.vet_yaml(key_schema, key_yaml) {
+    Ok(val) =>
+      assert_eq(
+        @codec.export_json_value(val),
+        Ok("{\"#Def\":7,\"_x\":\"visible\"}"),
+      )
+    Err(errs) =>
+      fail("unexpected special-key vet_yaml error: \{format_errs(errs)}")
+  }
+  // YAML 1.2 comment nit: '#' after flow/quote requires preceding whitespace
+  match @codec.vet_yaml("[...int]", "[1, 2] #ok") {
+    Ok(val) => assert_eq(@codec.export_json_value(val), Ok("[1,2]"))
+    Err(errs) => fail("expected valid YAML comment: \{format_errs(errs)}")
+  }
+  match @codec.vet_yaml("[...int]", "[1, 2]#bad") {
+    Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+    Ok(_) => fail("expected SyntaxError for [1, 2]#bad")
+  }
+  match @codec.vet_yaml("string", "\"a\"#bad") {
+    Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+    Ok(_) => fail("expected SyntaxError for \"a\"#bad")
+  }
+  match @codec.vet_yaml("string", "\"a\" #ok") {
+    Ok(val) => assert_eq(@codec.export_json_value(val), Ok("\"a\""))
+    Err(errs) =>
+      fail("expected valid quoted YAML comment: \{format_errs(errs)}")
+  }
+}
+
+///|
+test "export_yaml and export_yaml_value serialize deterministically" {
+  let src =
+    #|#S: {
+    #|  b: int | *2
+    #|  a: string
+    #|}
+    #|#S
+    #|a: "hi"
+  assert_eq(@codec.export_yaml([src]), Ok("a: hi\nb: 2"))
+  // Shared budget enforcement in export_yaml_value_with_budget
+  let tight = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 5,
+  })
+  let val = @eval.eval_source("alpha: \"longvalue\"")
+  match @codec.export_yaml_value_with_budget(val, tight) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit from export_yaml_value_with_budget")
+  }
+}
+
+///|
+test "vet_with_config threads pkg_value_resolver and validator_resolver into comprehensions" {
+  let config = @eval.EvalConfig::new(
+    pkg_value_resolver=fn(pkg, name, _budget) {
+      if pkg == "testpkg" && name == "MustBeTrue" {
+        Some(
+          @eval.Value::Constrained(Top, [Builtin("testpkg", "MustBeTrue", [])]),
+        )
+      } else {
+        None
+      }
+    },
+    validator_resolver=fn(pkg, name, _args, cand, _budget) {
+      if pkg == "testpkg" && name == "MustBeTrue" {
+        match cand {
+          Bool(true) => Pass
+          _ => Fail([@eval.CueError::new(ValueConflict, "must be true")])
+        }
+      } else {
+        Unknown
+      }
+    },
+  )
+  let schema =
+    #|import "testpkg"
+    #|flag: (false | true) & testpkg.MustBeTrue
+    #|out: {
+    #|  if flag {
+    #|    passed: true
+    #|  }
+    #|}
+    #|list_out: [for x in [1, 2] if flag { x }]
+  match @codec.vet_with_config(schema, "{}", config) {
+    Ok(val) =>
+      assert_eq(
+        @codec.export_json_value(val),
+        Ok("{\"flag\":true,\"list_out\":[1,2],\"out\":{\"passed\":true}}"),
+      )
+    Err(errs) => fail("unexpected vet_with_config error: \{format_errs(errs)}")
+  }
+  // export_json_with_config and export_yaml_with_config also thread config
+  assert_eq(
+    @codec.export_json_with_config([schema], config),
+    Ok("{\"flag\":true,\"list_out\":[1,2],\"out\":{\"passed\":true}}"),
+  )
+  assert_eq(
+    @codec.export_yaml_with_config([schema], config),
+    Ok("flag: true\nlist_out:\n  - 1\n  - 2\nout:\n  passed: true"),
+  )
+  // Failing builtin validator rejected through vet_yaml_with_config
+  let fail_schema =
+    #|import "testpkg"
+    #|flag: testpkg.MustBeTrue
+  match @codec.vet_yaml_with_config(fail_schema, "flag: false\n", config) {
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    Ok(_) => fail("expected ValueConflict for failing builtin validator")
+  }
+}

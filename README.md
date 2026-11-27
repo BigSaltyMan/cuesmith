@@ -4,40 +4,67 @@ Pure MoonBit implementation of **CUE (Configure, Unify, Execute)**, a configurat
 
 See [`PLAN.md`](./PLAN.md) for the full project architecture and four-week roadmap.
 
-## Current Scope (Phase 2 Complete — Core Lattice Evaluator & JSON Export)
+## Current Scope (Phase 3 — Core Lattice, Standard Library & JSON/YAML Codecs)
 
-MoonCUE currently implements Phases 1 and 2 in pure MoonBit with zero external dependencies beyond `moonbitlang/core`:
+MoonCUE implements a pure-MoonBit CUE engine with zero external dependencies beyond `moonbitlang/core`:
 
 - **Frontend (`syntax`)**:
   - Full CUE lexer (`syntax/token.mbt`, `syntax/lexer.mbt`) with UTF-8 byte-offset spans, numeric bases & SI/IEC multipliers, normal/multiline/raw strings & bytes, nested interpolation `\(...)`, and structured `LexError` diagnostics.
-  - Complete recursive-descent CUE AST & parser (`syntax/ast.mbt`, `syntax/parser.mbt`) with JSON superset support, automatic comma insertion, definitions, hidden/optional/required/pattern/aliased fields, `let` bindings, embeddings, ellipsis, comprehensions (parsed), open lists, all 7 binary precedence levels, and bounded recursion depth.
+  - Complete recursive-descent CUE AST & parser (`syntax/ast.mbt`, `syntax/parser.mbt`) with JSON superset support, automatic comma insertion, definitions, hidden/optional/required/pattern/aliased fields, `let` bindings, embeddings, ellipsis, comprehensions, open lists, all 7 binary precedence levels, and bounded recursion depth.
   - Canonical `cue fmt`-style formatter (`syntax/format.mbt`) with idempotent output.
 - **Core Lattice Evaluator (`eval`)**:
-  - Full CUE value lattice (`eval/value.mbt`): `Top` (`_`), `Bottom` (`_|_`) with structured multi-error `CueError` diagnostics and exact field dot-paths, `null`, `bool`, `int`/`float`/`number` (`BigInt` + finite `Double`), `string`, `bytes`, open/closed structs, open/closed lists, disjunctions (`|`) with defaults (`*`), and deferred validator constraints (`Constrained` / `matchN`).
+  - Full CUE value lattice (`eval/value.mbt`): `Top` (`_`), `Bottom` (`_|_`) with structured multi-error `CueError` diagnostics and exact field dot-paths, `null`, `bool`, `int`/`float`/`number` (`BigInt` + finite `Double`), `string`, `bytes`, open/closed structs, open/closed lists, disjunctions (`|`) with defaults (`*`), and deferred validator constraints (`Constrained` / `matchN` / `ValidatorConstraint::Builtin`).
   - Exact numeric, string, and bytes bounds simplification & contradiction detection (`eval/bounds.mbt`), plus a pure-MoonBit NFA regex engine (`eval/regex.mbt`) for `=~` and `!~` constraints.
-  - Commutative, associative, idempotent unification (`&`) and AND-of-ORs struct closedness propagation (`eval/unify.mbt`), disjunction distribution & default resolution (`eval/disjunction.mbt`), struct & list comprehensions with chained `for`/`if`/`let` clauses and two-phase field discovery (`eval/comprehension.mbt`), cycle detection, expression evaluation (arithmetic, comparisons, interpolation, selectors, indexing, slicing, core builtins `len`, `close`, `and`, `or`, `div`, `mod`, `quo`, `rem`, `matchN`), extensible `EvalOptions` stdlib package resolver hooks (`eval_*_with_options`), and bounded `EvalLimits` resource guardrails (`eval/limits.mbt`).
-- **Validation & JSON Codec (`codec`)**:
-  - Concreteness checking (`check_concrete`), deterministic RFC 8259 JSON export (`export_json_value`, `export_json`) with compact or indented output and base64-encoded `bytes`, strict RFC 8259 JSON input validation (`validate_strict_json`), `vet` / `vet_json` (including `-d` definition targeting via `def_name`), and canonical evaluated-value formatting (`format_value`).
+  - Commutative, associative, idempotent unification (`&`) and AND-of-ORs struct closedness propagation (`eval/unify.mbt`), disjunction distribution & default resolution (`eval/disjunction.mbt`), struct & list comprehensions with chained `for`/`if`/`let` clauses and two-phase field discovery (`eval/comprehension.mbt`), cycle detection, core builtins (`len`, `close`, `and`, `or`, `div`, `mod`, `quo`, `rem`, `matchN`), `EvalConfig` stdlib package resolver & validator hooks, and bounded `EvalLimits` resource guardrails (`eval/limits.mbt`).
+- **Standard Library (`builtins`)**:
+  - Unified registry (`builtins/registry.mbt`: `resolve_call`, `resolve_value`, `validate_builtin`, `default_eval_config`) wired automatically into the root facade across all supported CUE standard library packages:
+    - `strings`: `HasPrefix`, `HasSuffix`, `Contains`, `Split`, `Join`, `ToLower`, `ToUpper`, `TrimSpace`, `Replace`, `MinRunes`, `MaxRunes`, `ByteSlice`
+    - `list`: `Contains`, `Concat`, `FlattenN`, `Sort` (`list.Ascending`, `list.Descending`), `SortStrings`, `UniqueItems`, `MinItems`, `MaxItems`, `Slice`, `Repeat`
+    - `math`: `Abs`, `Ceil`, `Floor`, `Round`, `Pow`, `Sqrt`, `MultipleOf`, constants (`Pi`, `E`, `Phi`, `Sqrt2`, `Ln2`, `Ln10`, `Log2E`, `Log10E`)
+    - `struct`: `MinFields`, `MaxFields`
+    - `regexp`: `Match`, `Find`, `Valid`
+    - `encoding/json`: `Marshal`, `Unmarshal`, `Validate`, `Indent`
+    - `encoding/yaml`: `Marshal`, `Unmarshal`, `Validate`
+    - `encoding/base64`: `Encode`, `Decode`
+    - `encoding/hex`: `Encode`, `Decode`
+    - `net`: `IP`, `IPv4`, `IPv6`, `IPCIDR`, `FQDN`
+    - `time`: `Time`, `Duration`, `Format`, plus standard Go/CUE layout constants (`RFC3339`, `RFC3339Nano`, `DateOnly`, `TimeOnly`, `DateTime`, `RFC822`, `RFC822Z`, `RFC850`, `RFC1123`, `RFC1123Z`, `ANSIC`, `UnixDate`, `RubyDate`, `Kitchen`, `Stamp`, `StampMilli`, `StampMicro`, `StampNano`)
+- **Validation & Codecs (`codec`)**:
+  - Concreteness checking (`check_concrete`), deterministic RFC 8259 JSON export (`export_json_value`, `export_json`) with compact or indented output and base64-encoded `bytes`, strict RFC 8259 JSON input validation (`validate_strict_json`), YAML 1.2 Core Schema parser & deterministic emitter (`vet_yaml`, `export_yaml`), `vet` / `vet_json` / `vet_yaml` (including `-d` definition targeting via `def_name`), and canonical evaluated-value formatting (`format_value`).
 - **Root Facade API (`mooncue.mbt`)**:
   - `@mooncue.tokenize(source)` — tokenize CUE source into `Array[@syntax.Token]`
   - `@mooncue.parse(source)` — parse a CUE file into `@syntax.File`
   - `@mooncue.parse_expr(source)` — parse a standalone CUE expression into `@syntax.Expr`
   - `@mooncue.format(source)` — format CUE source into canonical `cue fmt`-style text
-  - `@mooncue.eval(source, limits?)` — evaluate a CUE source string into `@eval.Value`
+  - `@mooncue.eval(source, limits?)` — evaluate a CUE source string into `@eval.Value` with stdlib support and determined builtin constraint checks
   - `@mooncue.eval_all(sources, limits?)` — evaluate and unify multiple CUE sources in one package scope
   - `@mooncue.vet(schema, data, def_name?, limits?)` — validate CUE data against a CUE schema and verify concreteness
   - `@mooncue.vet_json(schema, json_data, def_name?, limits?)` — validate strict JSON data against a CUE schema
+  - `@mooncue.vet_yaml(schema, yaml_data, def_name?, limits?)` — validate YAML 1.2 Core Schema data against a CUE schema
   - `@mooncue.export_json(sources, limits?, indent?)` — unify CUE sources and export deterministic JSON
+  - `@mooncue.export_yaml(sources, limits?)` — unify CUE sources and export deterministic YAML 1.2 Core Schema text
   - `@mooncue.format_value(val)` — format an evaluated `@eval.Value` as canonical CUE text
+
+### Implementation & Scope Notes
+
+- **YAML 1.2 Core Schema subset**: `vet_yaml`, `export_yaml`, and `encoding/yaml` support single-document YAML 1.2 Core Schema with string mapping keys; CUE `bytes` values export as base64-encoded strings and decode back as `string` (matching JSON round-trip behavior). Multi-document streams, anchors/aliases, and non-string mapping keys are out of scope.
+- **`list.Sort`**: Supports `list.Ascending`, `list.Descending`, and `list.SortStrings`; custom CUE comparator structs (`{x: _, y: _, less: ...}`) are not yet supported.
+- **`math.MultipleOf`**: Uses exact `BigInt` arithmetic for `int` inputs and IEEE-754 `Double` precision for `float` inputs.
+- **Pre-1.0 enum note**: `@eval.ValidatorConstraint::Builtin(String, String, Array[Value])` is an additive pre-1.0 variant supporting deferred stdlib builtin validators alongside `MatchN`.
 
 ## Usage
 
 ```moonbit
-// 1. Validate external JSON configuration against a CUE schema
+// 1. Validate external JSON or YAML configuration against a CUE schema with stdlib validators
 let schema =
+  #|import (
+  #|  "net"
+  #|  "time"
+  #|)
   #|#Server: {
-  #|  host: string | *"127.0.0.1"
+  #|  host: net.IPv4 | *"127.0.0.1"
   #|  port: int & >=1 & <=65535
+  #|  timeout: time.Duration | *"30s"
   #|  tls?: bool
   #|}
   #|server: #Server
@@ -52,7 +79,20 @@ match @mooncue.vet_json(schema, data) {
     }
 }
 
-// 2. Unify base configuration with an environment overlay and export JSON
+let yaml_data =
+  #|server:
+  #|  host: 10.0.0.1
+  #|  port: 8443
+  #|  timeout: 1m
+match @mooncue.vet_yaml(schema, yaml_data) {
+  Ok(val) => println(@mooncue.format_value(val))
+  Err(errs) =>
+    for err in errs {
+      println(err.format())
+    }
+}
+
+// 2. Unify base configuration with an environment overlay and export JSON or YAML
 let base_cue =
   #|#Service: {
   #|  name: string
@@ -73,14 +113,21 @@ match @mooncue.export_json([base_cue, prod_overlay_cue], indent=2) {
       println(err.format())
     }
 }
+
+match @mooncue.export_yaml([base_cue, prod_overlay_cue]) {
+  Ok(yaml_text) => println(yaml_text)
+  Err(errs) =>
+    for err in errs {
+      println(err.format())
+    }
+}
 ```
 
 ## Not Yet Implemented
 
-The following roadmap items are planned for Phases 3–4 and are **not** yet implemented:
+The following roadmap items are planned for upcoming milestones and are **not** yet implemented:
 
-- Standard library package implementations (`strings`, `list`, `math`, `struct`, `regexp`, `encoding/*`, `net`, `time` — evaluator `EvalOptions.pkg_resolver` slot is ready)
-- Additional codecs (`YAML` export/import and `JSON Schema` bidirectional conversion)
+- Bidirectional `JSON Schema` import/export codec
 - Official `cue` CLI differential oracle suite
 - Native CLI (`cmd/mooncue`) and zero-backend browser Lattice Playground (`cmd/playground`, `examples/web-playground`)
 

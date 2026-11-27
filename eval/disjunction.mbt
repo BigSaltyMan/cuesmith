@@ -251,11 +251,15 @@ fn check_resource_scan(
 /// lists, and constrained values.
 ///
 /// - Scans all branches for embedded `ResourceLimit` before discarding non-defaults.
-/// - Prunes branches failing concrete `matchN` validation BEFORE selecting defaults.
+/// - Prunes branches failing concrete validator constraints BEFORE selecting defaults.
 /// - Unique surviving marked default -> selects that branch (recursively resolved).
 /// - Multiple distinct surviving marked defaults -> `Bottom(AmbiguousDefault)`.
 /// - No surviving marked defaults -> keeps the disjunction with resolved branches.
-pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
+pub fn resolve_default(
+  val : Value,
+  budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
+) -> Value {
   match budget.enter_depth() {
     Err(e) => return bottom_err(ResourceLimit, e.message())
     Ok(_) => ()
@@ -281,7 +285,7 @@ pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
         }
       }
       if d.items.length() == 1 {
-        resolve_default(d.items[0].value, budget)
+        resolve_default(d.items[0].value, budget, validator?)
       } else {
         let surviving_defaults : Array[Value] = []
         let pruned_default_bottoms : Array[Value] = []
@@ -293,7 +297,7 @@ pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
               pruned_default_bottoms.push(item.value)
               continue
             }
-            let rv = resolve_default(item.value, budget)
+            let rv = resolve_default(item.value, budget, validator?)
             let rv_errs = collect_errors(rv)
             if !rv_errs.is_empty() {
               match first_resource_limit_error(rv_errs) {
@@ -344,7 +348,7 @@ pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
             if item.is_default {
               continue
             }
-            let rv = resolve_default(item.value, budget)
+            let rv = resolve_default(item.value, budget, validator?)
             let rv_errs = collect_errors(rv)
             if !rv_errs.is_empty() {
               match first_resource_limit_error(rv_errs) {
@@ -387,14 +391,14 @@ pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
         }
         None => ()
       }
-      let inner_res = resolve_default(inner, budget)
+      let inner_res = resolve_default(inner, budget, validator?)
       match inner_res {
         Bottom(errs) => Bottom(normalize_bottom_errors(errs))
         _ =>
           match is_resolved_deeply_concrete(inner_res, budget) {
             Err(limit_err) => Bottom([limit_err])
             Ok(true) =>
-              match validate_matchn_value(inner_res, cs, budget) {
+              match validate_matchn_value(inner_res, cs, budget, validator?) {
                 Ok(_) => make_constrained(inner_res, cs, budget)
                 Err(errs) => Bottom(errs)
               }
@@ -408,7 +412,7 @@ pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
         let resolved_v = match f.kind {
           Def | HiddenDef => f.value
           Regular | Hidden => {
-            let rv = resolve_default(f.value, budget)
+            let rv = resolve_default(f.value, budget, validator?)
             match rv {
               Bottom(errs) =>
                 match first_resource_limit_error(errs) {
@@ -429,7 +433,7 @@ pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
     List(l) => {
       let new_elems : Array[Value] = []
       for elem in l.elems {
-        let re = resolve_default(elem, budget)
+        let re = resolve_default(elem, budget, validator?)
         match re {
           Bottom(errs) =>
             match first_resource_limit_error(errs) {
@@ -445,7 +449,7 @@ pub fn resolve_default(val : Value, budget : EvalBudget) -> Value {
       }
       let new_tail = match l.tail {
         Some(t) => {
-          let rt = resolve_default(t, budget)
+          let rt = resolve_default(t, budget, validator?)
           match rt {
             Bottom(errs) =>
               match first_resource_limit_error(errs) {

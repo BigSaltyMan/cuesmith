@@ -1563,3 +1563,171 @@ test "commit 4: cross-dependent multi-disjunction embeds (single-file, multi-fil
   assert_true(br_boom.is_bottom())
   assert_eq(br_boom.errors()[0].kind, ResourceLimit)
 }
+
+///|
+test "commit 5: EvalConfig pkg_value_resolver, lexical shadowing, and validator_resolver pruning" {
+  let pkg_resolver = fn(
+    pkg : String,
+    name : String,
+    args : Array[Value],
+    budget : EvalBudget,
+  ) -> Value? {
+    match (pkg, name) {
+      ("strings", "MinRunes") =>
+        Some(
+          make_constrained(
+            StringKind(StringBounds::any(), RegexConstraints::empty()),
+            [ValidatorConstraint::Builtin("strings", "MinRunes", args)],
+            budget,
+          ),
+        )
+      _ => None
+    }
+  }
+  let pkg_value_resolver = fn(
+    pkg : String,
+    field_name : String,
+    _budget : EvalBudget,
+  ) -> Value? {
+    match (pkg, field_name) {
+      ("math", "Pi") => Some(Value::float(3.141592653589793))
+      ("time", "RFC3339") => Some(String("2006-01-02T15:04:05Z07:00"))
+      _ => None
+    }
+  }
+  let validator_resolver = fn(
+    pkg : String,
+    name : String,
+    args : Array[Value],
+    candidate : Value,
+    _budget : EvalBudget,
+  ) -> BuiltinValidationResult {
+    match (pkg, name) {
+      ("strings", "MinRunes") =>
+        match (args, candidate) {
+          ([Int(min_n)], String(s)) =>
+            if BigInt::from_int(s.to_array().length()) >= min_n {
+              Pass
+            } else {
+              Fail([
+                CueError::new(
+                  BoundsConflict,
+                  "string shorter than \{min_n.to_string()} runes",
+                ),
+              ])
+            }
+          ([Int(_)], StringKind(_, _)) | ([Int(_)], Top) => Pending
+          _ => Fail([CueError::new(TypeConflict, "expected string")])
+        }
+      _ => Unknown
+    }
+  }
+  let cfg = EvalConfig::new(
+    pkg_resolver~,
+    pkg_value_resolver~,
+    validator_resolver~,
+  )
+
+  // 1. pkg_value_resolver resolves constants; lexical field/let shadows import
+  let val_res = eval_source_with_config(
+    (
+      #|import (
+      #|  "math"
+      #|  "time"
+      #|)
+      #|pi: math.Pi
+      #|fmt: time.RFC3339
+      #|shadowed: {
+      #|  math: { Pi: 3 }
+      #|  v: math.Pi
+      #|}
+      #|let_shadow: {
+      #|  let time = { RFC3339: "custom" }
+      #|  v: time.RFC3339
+      #|}
+    ),
+    cfg,
+  )
+  assert_false(val_res.is_bottom())
+  assert_eq(
+    lookup_regular_field(val_res, "pi"),
+    Some(Value::float(3.141592653589793)),
+  )
+  assert_eq(
+    lookup_regular_field(val_res, "fmt"),
+    Some(String("2006-01-02T15:04:05Z07:00")),
+  )
+  assert_eq(
+    lookup_regular_field(
+      lookup_regular_field(val_res, "shadowed").unwrap(),
+      "v",
+    ),
+    Some(Int(BigInt::from_int(3))),
+  )
+  assert_eq(
+    lookup_regular_field(
+      lookup_regular_field(val_res, "let_shadow").unwrap(),
+      "v",
+    ),
+    Some(String("custom")),
+  )
+
+  // Unknown member -> InvalidOp
+  let unk_member = eval_source_with_config(
+    (
+      #|import "math"
+      #|x: math.NoSuchConst
+    ),
+    cfg,
+  )
+  assert_true(unk_member.is_bottom())
+  assert_eq(unk_member.errors()[0].kind, InvalidOp)
+
+  // Missing pkg_value_resolver -> InvalidOp
+  let no_resolver = eval_source_with_config(
+    (
+      #|import "math"
+      #|x: math.Pi
+    ),
+    EvalConfig::default(),
+  )
+  assert_true(no_resolver.is_bottom())
+  assert_eq(no_resolver.errors()[0].kind, InvalidOp)
+
+  // 2. validator_resolver prunes failing default branches inside expressions and resolve_default
+  let pruned = eval_source_with_config(
+    (
+      #|import "strings"
+      #|pick: (*"ab" | "hello") & strings.MinRunes(3)
+      #|greeting: pick + "!"
+      #|match_ok: matchN(1, [strings.MinRunes(3), int]) & "abcd"
+      #|match_bad: matchN(1, [strings.MinRunes(3), int]) & "ab"
+    ),
+    cfg,
+  )
+  assert_false(pruned.is_bottom())
+  assert_eq(lookup_regular_field(pruned, "greeting"), Some(String("hello!")))
+  let budget = EvalBudget::new(EvalLimits::default())
+  let pick_res = resolve_default(
+    lookup_regular_field(pruned, "pick").unwrap(),
+    budget,
+    validator=validator_resolver,
+  )
+  match pick_res {
+    Constrained(String("hello"), _) => ()
+    _ => fail("expected constrained \"hello\" after pruning default \"ab\"")
+  }
+  let match_ok_res = resolve_default(
+    lookup_regular_field(pruned, "match_ok").unwrap(),
+    budget,
+    validator=validator_resolver,
+  )
+  assert_false(match_ok_res.is_bottom())
+  let match_bad_res = resolve_default(
+    lookup_regular_field(pruned, "match_bad").unwrap(),
+    budget,
+    validator=validator_resolver,
+  )
+  assert_true(match_bad_res.is_bottom())
+  assert_eq(match_bad_res.errors()[0].kind, ValueConflict)
+}

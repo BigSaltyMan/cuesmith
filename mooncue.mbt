@@ -27,16 +27,25 @@ pub fn format(source : String) -> Result[String, @syntax.SyntaxError] {
 ///|
 /// Evaluates a single CUE source string into a lattice `@eval.Value`.
 ///
-/// Returns `Err(errs)` if any `Bottom` errors are present anywhere in the
-/// evaluated value tree; incomplete non-concrete schemas succeed as `Ok(val)`.
+/// Uses the unified standard library package registry (`@builtins.default_eval_config`).
+/// Returns `Err(errs)` if any `Bottom` errors or determined builtin constraint
+/// failures are present anywhere in the evaluated value tree; incomplete
+/// non-concrete schemas succeed as `Ok(val)`.
 pub fn eval(
   source : String,
   limits? : @eval.EvalLimits,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  let val = @eval.eval_source(source, limits?)
-  let errs = @eval.collect_errors(val)
+  let cfg = @builtins.default_eval_config(limits?)
+  let val = @eval.eval_source_with_config(source, cfg)
+  let budget = @eval.EvalBudget::new(cfg.limits)
+  let checked = @eval.validate_determined_constraints(
+    val,
+    budget,
+    validator?=cfg.validator_resolver,
+  )
+  let errs = @eval.collect_errors(checked)
   if errs.is_empty() {
-    Ok(val)
+    Ok(checked)
   } else {
     Err(errs)
   }
@@ -45,16 +54,24 @@ pub fn eval(
 ///|
 /// Evaluates and unifies multiple CUE source strings in the same package scope.
 ///
-/// Returns `Err(errs)` if any `Bottom` errors are present anywhere in the
-/// evaluated value tree.
+/// Uses the unified standard library package registry (`@builtins.default_eval_config`).
+/// Returns `Err(errs)` if any `Bottom` errors or determined builtin constraint
+/// failures are present anywhere in the evaluated value tree.
 pub fn eval_all(
   sources : Array[String],
   limits? : @eval.EvalLimits,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  let val = @eval.eval_sources(sources, limits?)
-  let errs = @eval.collect_errors(val)
+  let cfg = @builtins.default_eval_config(limits?)
+  let val = @eval.eval_sources_with_config(sources, cfg)
+  let budget = @eval.EvalBudget::new(cfg.limits)
+  let checked = @eval.validate_determined_constraints(
+    val,
+    budget,
+    validator?=cfg.validator_resolver,
+  )
+  let errs = @eval.collect_errors(checked)
   if errs.is_empty() {
-    Ok(val)
+    Ok(checked)
   } else {
     Err(errs)
   }
@@ -68,7 +85,8 @@ pub fn vet(
   def_name? : String,
   limits? : @eval.EvalLimits,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  @codec.vet(schema, data, def_name?, limits?)
+  let cfg = @builtins.default_eval_config(limits?)
+  @codec.vet_with_config(schema, data, cfg, def_name?)
 }
 
 ///|
@@ -79,7 +97,21 @@ pub fn vet_json(
   def_name? : String,
   limits? : @eval.EvalLimits,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  @codec.vet_json(schema, json_data, def_name?, limits?)
+  let cfg = @builtins.default_eval_config(limits?)
+  @codec.vet_json_with_config(schema, json_data, cfg, def_name?)
+}
+
+///|
+/// Validates YAML 1.2 Core Schema `yaml_data` against a CUE `schema` and
+/// verifies concreteness.
+pub fn vet_yaml(
+  schema : String,
+  yaml_data : String,
+  def_name? : String,
+  limits? : @eval.EvalLimits,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  let cfg = @builtins.default_eval_config(limits?)
+  @codec.vet_yaml_with_config(schema, yaml_data, cfg, def_name?)
 }
 
 ///|
@@ -89,7 +121,19 @@ pub fn export_json(
   limits? : @eval.EvalLimits,
   indent? : Int,
 ) -> Result[String, Array[@eval.CueError]] {
-  @codec.export_json(sources, limits?, indent?)
+  let cfg = @builtins.default_eval_config(limits?)
+  @codec.export_json_with_config(sources, cfg, indent?)
+}
+
+///|
+/// Evaluates and unifies one or more CUE source strings and exports deterministic
+/// YAML 1.2 Core Schema text.
+pub fn export_yaml(
+  sources : Array[String],
+  limits? : @eval.EvalLimits,
+) -> Result[String, Array[@eval.CueError]] {
+  let cfg = @builtins.default_eval_config(limits?)
+  @codec.export_yaml_with_config(sources, cfg)
 }
 
 ///|
