@@ -317,3 +317,187 @@ test "root facade vet, vet_json, vet_yaml, export_json, export_yaml with stdlib 
       fail("unexpected export_yaml error: \{format_cue_errors(errs)}")
   }
 }
+
+///|
+test "root facade import_json_schema + vet_json + export_json_schema round-trip with real stdlib" {
+  let schema_json =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "title": "Service Config",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "name": { "type": "string", "minLength": 2, "maxLength": 20, "pattern": "^[a-z][a-z0-9-]*$" },
+    #|    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    #|    "step": { "type": "number", "multipleOf": 0.1 },
+    #|    "tags": { "type": "array", "items": { "type": "string" }, "minItems": 1, "uniqueItems": true },
+    #|    "mode": { "enum": ["dev", "prod"] }
+    #|  },
+    #|  "required": ["name", "port"],
+    #|  "additionalProperties": false
+    #|}
+  let cue = match
+    @mooncue.import_json_schema(schema_json, def_name="#Service") {
+    Ok(s) => s
+    Err(errs) =>
+      fail("unexpected import_json_schema error: \{format_cue_errors(errs)}")
+  }
+  // Valid instance (including JSON float 8080.0 for JSON Schema integer and 0.3 for multipleOf 0.1!)
+  match
+    @mooncue.vet_json(
+      cue,
+      "{\"name\":\"api-1\",\"port\":8080.0,\"step\":0.3,\"tags\":[\"web\",\"v1\"],\"mode\":\"prod\"}",
+      def_name="#Service",
+    ) {
+    Ok(_) => ()
+    Err(errs) =>
+      fail("expected valid JSON instance to pass: \{format_cue_errors(errs)}")
+  }
+  // Invalid instances: fractional integer, bad multipleOf, duplicate tags, extra key, missing required
+  assert_true(
+    @mooncue.vet_json(
+      cue,
+      "{\"name\":\"api-1\",\"port\":80.5}",
+      def_name="#Service",
+    )
+    is Err(_),
+  )
+  assert_true(
+    @mooncue.vet_json(
+      cue,
+      "{\"name\":\"api-1\",\"port\":80,\"step\":0.25}",
+      def_name="#Service",
+    )
+    is Err(_),
+  )
+  assert_true(
+    @mooncue.vet_json(
+      cue,
+      "{\"name\":\"api-1\",\"port\":80,\"tags\":[\"a\",\"a\"]}",
+      def_name="#Service",
+    )
+    is Err(_),
+  )
+  assert_true(
+    @mooncue.vet_json(
+      cue,
+      "{\"name\":\"api-1\",\"port\":80,\"extra\":1}",
+      def_name="#Service",
+    )
+    is Err(_),
+  )
+  assert_true(
+    @mooncue.vet_json(cue, "{\"name\":\"api-1\"}", def_name="#Service")
+    is Err(_),
+  )
+  // Export imported CUE back to JSON Schema Draft 2020-12 and re-import!
+  let exported = match
+    @mooncue.export_json_schema(cue, def_name="#Service", indent=2) {
+    Ok(j) => j
+    Err(errs) =>
+      fail("unexpected export_json_schema error: \{format_cue_errors(errs)}")
+  }
+  assert_true(
+    exported.contains(
+      "\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"",
+    ),
+  )
+  assert_true(exported.contains("\"type\": \"integer\""))
+  assert_true(exported.contains("\"multipleOf\": 0.1"))
+  assert_true(exported.contains("\"uniqueItems\": true"))
+  assert_true(exported.contains("\"additionalProperties\": false"))
+  let reimported = match
+    @mooncue.import_json_schema(exported, def_name="#Service2") {
+    Ok(s) => s
+    Err(errs) => fail("unexpected re-import error: \{format_cue_errors(errs)}")
+  }
+  assert_true(
+    @mooncue.vet_json(
+      reimported,
+      "{\"name\":\"api-1\",\"port\":443,\"step\":0.3,\"tags\":[\"ok\"],\"mode\":\"dev\"}",
+      def_name="#Service2",
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @mooncue.vet_json(
+      reimported,
+      "{\"name\":\"api-1\",\"port\":443.5}",
+      def_name="#Service2",
+    )
+    is Err(_),
+  )
+}
+
+///|
+test "root facade export_json_schema recursive #Def and fail-closed diagnostics" {
+  let rec_cue =
+    #|#Node: {
+    #|  val:   int
+    #|  next?: #Node
+    #|}
+  let rec_json = match @mooncue.export_json_schema(rec_cue, def_name="#Node") {
+    Ok(j) => j
+    Err(errs) =>
+      fail("unexpected recursive export error: \{format_cue_errors(errs)}")
+  }
+  assert_true(rec_json.contains("\"$defs\":{\"Node\":"))
+  assert_true(rec_json.contains("\"$ref\":\"#/$defs/Node\""))
+  // Round-trip recursive schema back to CUE and validate finite linked list
+  let rec_reimported = match @mooncue.import_json_schema(rec_json) {
+    Ok(s) => s
+    Err(errs) =>
+      fail("unexpected recursive re-import error: \{format_cue_errors(errs)}")
+  }
+  let wrapped = "\{rec_reimported}\nnode: #Schema\n"
+  assert_true(
+    @mooncue.vet_json(wrapped, "{\"node\":{\"val\":1,\"next\":{\"val\":2}}}")
+    is Ok(_),
+  )
+  assert_true(
+    @mooncue.vet_json(wrapped, "{\"node\":{\"val\":1,\"next\":{\"val\":2.5}}}")
+    is Err(_),
+  )
+  // Real stdlib unmapped validator (net.IPv4 / time.Duration) fails closed with exact path
+  let unmapped =
+    #|import (
+    #|  "net"
+    #|  "time"
+    #|)
+    #|#NetCfg: {
+    #|  ip:      net.IPv4
+    #|  timeout: time.Duration
+    #|}
+  match @mooncue.export_json_schema(unmapped, def_name="#NetCfg") {
+    Ok(j) => fail("expected fail-closed InvalidArg, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["ip"])
+    }
+  }
+  // CUE `float` fails closed on root facade export_json_schema
+  match @mooncue.export_json_schema("#F: { v: float }", def_name="#F") {
+    Ok(j) => fail("expected InvalidArg for float, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["v"])
+    }
+  }
+  // Root facade bare stdlib validator exports required JSON type
+  let bare_str_json = @mooncue.export_json_schema(
+    "import \"strings\"\n#S: strings.MinRunes(2)",
+    def_name="#S",
+  ).unwrap()
+  assert_true(bare_str_json.contains("\"type\":\"string\""))
+  assert_true(bare_str_json.contains("\"minLength\":2"))
+  // Root facade regex `.` & `\s` parity round-trip
+  let dot_cue = @mooncue.import_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^.$\"}",
+  ).unwrap()
+  assert_true(@mooncue.vet_json(dot_cue, "\"a\"", def_name="#Schema") is Ok(_))
+  assert_true(
+    @mooncue.vet_json(dot_cue, "\"\\r\"", def_name="#Schema") is Err(_),
+  )
+  assert_true(
+    @mooncue.vet_json(dot_cue, "\"\\u2028\"", def_name="#Schema") is Err(_),
+  )
+}

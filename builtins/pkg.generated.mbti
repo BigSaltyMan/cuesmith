@@ -1,0 +1,53 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "BigSaltyMan/mooncue/builtins"
+
+import {
+  "BigSaltyMan/mooncue/eval",
+}
+
+// Values
+pub fn default_eval_config(limits? : @eval.EvalLimits) -> @eval.EvalConfig
+
+pub fn eval_encoding_call(String, String, Array[@eval.Value], @eval.EvalBudget, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> @eval.Value?
+
+pub fn eval_list_call(String, Array[@eval.Value], @eval.EvalBudget) -> @eval.Value?
+
+pub fn eval_list_value(String, @eval.EvalBudget) -> @eval.Value?
+
+pub fn eval_math_call(String, Array[@eval.Value], @eval.EvalBudget) -> @eval.Value?
+
+pub fn eval_math_value(String, @eval.EvalBudget) -> @eval.Value?
+
+pub fn eval_net_time_regexp_call(String, String, Array[@eval.Value], @eval.EvalBudget) -> @eval.Value?
+
+pub fn eval_net_time_regexp_value(String, String, @eval.EvalBudget) -> @eval.Value?
+
+pub fn eval_strings_call(String, Array[@eval.Value], @eval.EvalBudget) -> @eval.Value?
+
+pub fn eval_struct_call(String, Array[@eval.Value], @eval.EvalBudget) -> @eval.Value?
+
+pub fn resolve_call(String, String, Array[@eval.Value], @eval.EvalBudget) -> @eval.Value?
+
+pub fn resolve_value(String, String, @eval.EvalBudget) -> @eval.Value?
+
+pub fn validate_builtin(String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult
+
+pub fn validate_encoding_builtin(String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> @eval.BuiltinValidationResult
+
+pub fn validate_list_builtin(String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult
+
+pub fn validate_math_builtin(String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult
+
+pub fn validate_net_time_regexp_builtin(String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult
+
+pub fn validate_strings_builtin(String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult
+
+pub fn validate_struct_builtin(String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

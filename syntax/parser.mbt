@@ -13,6 +13,7 @@ priv struct Parser {
   tokens : Array[Token]
   mut pos : Int
   mut depth : Int
+  mut last_height : Int
 }
 
 ///|
@@ -23,7 +24,7 @@ priv enum LabelOrExpr {
 
 ///|
 fn Parser::new(tokens : Array[Token]) -> Parser {
-  { tokens, pos: 0, depth: 0, }
+  { tokens, pos: 0, depth: 0, last_height: 0, }
 }
 
 ///|
@@ -124,6 +125,24 @@ fn Parser::enter_depth(self : Parser, span : Span) -> Unit raise ParseFail {
     raise ParseFail({ kind: MaxDepthExceeded(MAX_PARSE_DEPTH), span, })
   }
   self.depth += 1
+}
+
+///|
+fn Parser::leave_depth(self : Parser) -> Unit {
+  if self.depth > 0 {
+    self.depth -= 1
+  }
+}
+
+///|
+fn Parser::check_height(
+  self : Parser,
+  height : Int,
+  span : Span,
+) -> Unit raise ParseFail {
+  if self.depth + height > MAX_PARSE_DEPTH {
+    raise ParseFail({ kind: MaxDepthExceeded(MAX_PARSE_DEPTH), span, })
+  }
 }
 
 ///|
@@ -481,18 +500,30 @@ fn Parser::parse_for_clause(self : Parser) -> Clause raise ParseFail {
 ///|
 fn Parser::parse_clauses(self : Parser) -> Array[Clause] raise ParseFail {
   let clauses : Array[Clause] = []
+  let mut max_h = 0
   while true {
     match self.current().kind {
-      For => clauses.push(self.parse_for_clause())
+      For => {
+        clauses.push(self.parse_for_clause())
+        if self.last_height > max_h {
+          max_h = self.last_height
+        }
+      }
       If => {
         let if_tok = self.advance()
         let cond = self.parse_binary_expr(1)
+        if self.last_height > max_h {
+          max_h = self.last_height
+        }
         clauses.push(
           Clause::If(cond, { start: if_tok.span.start, end: cond.span().end, }),
         )
       }
       Let => {
         let (name, value, span) = self.parse_let_binding()
+        if self.last_height > max_h {
+          max_h = self.last_height
+        }
         clauses.push(Clause::Let(name, value, span))
       }
       _ => break
@@ -509,6 +540,7 @@ fn Parser::parse_clauses(self : Parser) -> Array[Clause] raise ParseFail {
       _ => break
     }
   }
+  self.last_height = max_h
   clauses
 }
 
@@ -518,18 +550,26 @@ fn Parser::parse_struct_body(
 ) -> (Array[Decl], Span) raise ParseFail {
   let lbrace = self.expect(LBrace, "'{'")
   self.enter_depth(lbrace.span)
+  errdefer self.leave_depth()
   let decls : Array[Decl] = []
+  let mut max_h = 0
   while self.current().kind != RBrace {
     if self.current().kind == Eof {
       raise ParseFail({ kind: UnexpectedEof("'}'"), span: self.current().span, })
     }
     decls.push(self.parse_decl())
+    if self.last_height > max_h {
+      max_h = self.last_height
+    }
     if self.consume_separator_or_end(RBrace, "'}'") {
       break
     }
   }
   let rbrace = self.expect(RBrace, "'}'")
-  self.depth -= 1
+  self.leave_depth()
+  let h = max_h + 1
+  self.check_height(h, lbrace.span)
+  self.last_height = h
   (decls, { start: lbrace.span.start, end: rbrace.span.end, })
 }
 
@@ -542,11 +582,13 @@ fn Parser::finish_primary_as_expr(
   let post = self.parse_postfix(primary)
   let full = self.parse_binary_rhs(post, 1)
   match alias_opt {
-    Some((alias_name, alias_start)) =>
-      Expr::Alias(alias_name, full, {
-        start: alias_start,
-        end: full.span().end,
-      })
+    Some((alias_name, alias_start)) => {
+      let span : Span = { start: alias_start, end: full.span().end, }
+      let h = self.last_height + 1
+      self.check_height(h, span)
+      self.last_height = h
+      Expr::Alias(alias_name, full, span)
+    }
     None => full
   }
 }
@@ -678,6 +720,7 @@ fn Parser::try_parse_simple_field_label(
     self.is_label_suffix_at(self.pos + 1) {
     let tok = self.advance()
     let (constraint, constraint_end) = self.parse_label_constraint_and_colon()
+    self.last_height = 0
     return Some(
       make_field_label(
         alias_opt,
@@ -691,6 +734,7 @@ fn Parser::try_parse_simple_field_label(
     self.is_label_suffix_at(self.pos + 1) {
     let tok = self.advance()
     let (constraint, constraint_end) = self.parse_label_constraint_and_colon()
+    self.last_height = 0
     return Some(
       make_field_label(
         alias_opt,
@@ -725,10 +769,16 @@ fn Parser::parse_label_or_expr(self : Parser) -> LabelOrExpr raise ParseFail {
     StringInterpStart(_) => self.parse_interp_label_or_expr(alias_opt)
     LParen => self.parse_paren_label_or_expr(alias_opt)
     LBracket => self.parse_bracket_label_or_expr(alias_opt)
-    _ =>
-      LabelOrExpr::Expr(
-        wrap_optional_alias(alias_opt, self.parse_binary_expr(1)),
-      )
+    _ => {
+      let inner = self.parse_binary_expr(1)
+      let wrapped = wrap_optional_alias(alias_opt, inner)
+      if alias_opt is Some(_) {
+        let h = self.last_height + 1
+        self.check_height(h, wrapped.span())
+        self.last_height = h
+      }
+      LabelOrExpr::Expr(wrapped)
+    }
   }
 }
 
@@ -759,22 +809,49 @@ fn Parser::parse_field_rest(
   first_label : FieldLabel,
 ) -> Decl raise ParseFail {
   let labels : Array[FieldLabel] = [first_label]
+  let mut max_h = self.last_height
   while true {
     if self.current().kind == LBrace {
-      return self.finish_field_decl(labels, self.parse_binary_expr(1))
+      let val = self.parse_binary_expr(1)
+      if self.last_height > max_h {
+        max_h = self.last_height
+      }
+      self.last_height = max_h
+      return self.finish_field_decl(labels, val)
     }
     match self.parse_label_or_expr() {
-      LabelOrExpr::FieldLabel(next_label) => labels.push(next_label)
-      LabelOrExpr::Expr(expr) => return self.finish_field_decl(labels, expr)
+      LabelOrExpr::FieldLabel(next_label) => {
+        if self.last_height > max_h {
+          max_h = self.last_height
+        }
+        labels.push(next_label)
+      }
+      LabelOrExpr::Expr(expr) => {
+        if self.last_height > max_h {
+          max_h = self.last_height
+        }
+        self.last_height = max_h
+        return self.finish_field_decl(labels, expr)
+      }
     }
   }
+  self.last_height = max_h
   self.finish_field_decl(labels, Expr::Null(first_label.span))
 }
 
 ///|
 fn Parser::parse_comprehension_decl(self : Parser) -> Decl raise ParseFail {
+  let start_span = self.current().span
+  self.enter_depth(start_span)
+  errdefer self.leave_depth()
   let clauses = self.parse_clauses()
+  let clauses_h = self.last_height
   let (body_decls, body_span) = self.parse_struct_body()
+  let body_h = self.last_height
+  self.leave_depth()
+  let h = (if clauses_h > body_h { clauses_h } else { body_h }) + 1
+  self.check_height(h, start_span)
+  self.last_height = h
   Decl::Comprehension(clauses, body_decls, {
     start: clauses[0].span().start,
     end: body_span.end,
@@ -804,9 +881,13 @@ fn Parser::finish_embed_decl(
 ///|
 fn Parser::parse_decl(self : Parser) -> Decl raise ParseFail {
   match self.current().kind {
-    Ellipsis => return Decl::Ellipsis(self.advance().span)
+    Ellipsis => {
+      self.last_height = 0
+      return Decl::Ellipsis(self.advance().span)
+    }
     Attribute(name, body) => {
       let tok = self.advance()
+      self.last_height = 0
       return Decl::Attribute({ name, body, span: tok.span, })
     }
     _ => ()
@@ -833,7 +914,11 @@ fn Parser::parse_alias_expr(self : Parser) -> Expr raise ParseFail {
       let tok = self.advance()
       let _ = self.advance()
       let inner = self.parse_binary_expr(1)
-      Expr::Alias(name, inner, { start: tok.span.start, end: inner.span().end, })
+      let span : Span = { start: tok.span.start, end: inner.span().end, }
+      let h = self.last_height + 1
+      self.check_height(h, span)
+      self.last_height = h
+      Expr::Alias(name, inner, span)
     }
     _ => self.parse_binary_expr(1)
   }
@@ -895,11 +980,24 @@ fn Parser::parse_binary_rhs(
   min_prec : Int,
 ) -> Expr raise ParseFail {
   let mut lhs = initial_lhs
+  let mut chain_depth = self.last_height
   while true {
     match self.peek_binary_op() {
       Some((op, prec)) if prec >= min_prec => {
-        let _ = self.advance()
-        let rhs = self.parse_binary_expr(prec + 1)
+        let op_tok = self.advance()
+        self.check_height(chain_depth + 1, op_tok.span)
+        let (rhs, rhs_h) = {
+          self.enter_depth(op_tok.span)
+          errdefer self.leave_depth()
+          let inner = self.parse_binary_expr(prec + 1)
+          let inner_h = self.last_height
+          self.leave_depth()
+          (inner, inner_h)
+        }
+        let next_depth = (if chain_depth > rhs_h { chain_depth } else { rhs_h }) +
+          1
+        self.check_height(next_depth, op_tok.span)
+        chain_depth = next_depth
         lhs = Expr::Binary(op, lhs, rhs, {
           start: lhs.span().start,
           end: rhs.span().end,
@@ -908,6 +1006,7 @@ fn Parser::parse_binary_rhs(
       _ => break
     }
   }
+  self.last_height = chain_depth
   lhs
 }
 
@@ -935,8 +1034,13 @@ fn Parser::parse_unary(self : Parser) -> Expr raise ParseFail {
     Some(op) => {
       let op_tok = self.advance()
       self.enter_depth(op_tok.span)
+      errdefer self.leave_depth()
       let operand = self.parse_unary()
-      self.depth -= 1
+      let operand_h = self.last_height
+      self.leave_depth()
+      let h = operand_h + 1
+      self.check_height(h, op_tok.span)
+      self.last_height = h
       Expr::Unary(op, operand, {
         start: op_tok.span.start,
         end: operand.span().end,
@@ -982,12 +1086,14 @@ fn Parser::parse_index_or_slice_suffix(
 ) -> Expr raise ParseFail {
   let lbracket = self.advance()
   self.enter_depth(lbracket.span)
+  errdefer self.leave_depth()
   if self.current().kind == RBracket {
     raise ParseFail({
       kind: InvalidExpr("empty index expression"),
       span: lbracket.span,
     })
   }
+  let mut inner_h = 0
   let res = if self.current().kind == Colon {
     let _ = self.advance()
     if self.current().kind == RBracket {
@@ -1000,6 +1106,7 @@ fn Parser::parse_index_or_slice_suffix(
       raise ParseFail({ kind: InvalidSlice, span: self.current().span, })
     } else {
       let hi = self.parse_binary_expr(1)
+      inner_h = self.last_height
       if self.current().kind == Colon {
         raise ParseFail({ kind: InvalidSlice, span: self.current().span, })
       }
@@ -1011,9 +1118,11 @@ fn Parser::parse_index_or_slice_suffix(
     }
   } else {
     let first = self.parse_binary_expr(1)
+    let first_h = self.last_height
     if self.current().kind == Colon {
       let _ = self.advance()
       if self.current().kind == RBracket {
+        inner_h = first_h
         let rbracket = self.advance()
         Expr::Slice(target, Some(first), None, {
           start: target.span().start,
@@ -1023,6 +1132,8 @@ fn Parser::parse_index_or_slice_suffix(
         raise ParseFail({ kind: InvalidSlice, span: self.current().span, })
       } else {
         let hi = self.parse_binary_expr(1)
+        let hi_h = self.last_height
+        inner_h = if first_h > hi_h { first_h } else { hi_h }
         if self.current().kind == Colon {
           raise ParseFail({ kind: InvalidSlice, span: self.current().span, })
         }
@@ -1033,6 +1144,7 @@ fn Parser::parse_index_or_slice_suffix(
         })
       }
     } else {
+      inner_h = first_h
       let rbracket = self.expect(RBracket, "']'")
       Expr::Index(target, first, {
         start: target.span().start,
@@ -1040,7 +1152,8 @@ fn Parser::parse_index_or_slice_suffix(
       })
     }
   }
-  self.depth -= 1
+  self.leave_depth()
+  self.last_height = inner_h
   res
 }
 
@@ -1051,32 +1164,72 @@ fn Parser::parse_call_suffix(
 ) -> Expr raise ParseFail {
   let lparen = self.advance()
   self.enter_depth(lparen.span)
+  errdefer self.leave_depth()
   let args : Array[Expr] = []
+  let mut max_arg_h = 0
   while self.current().kind != RParen {
     if self.current().kind == Eof {
       raise ParseFail({ kind: UnexpectedEof("')'"), span: self.current().span, })
     }
     args.push(self.parse_binary_expr(1))
+    if self.last_height > max_arg_h {
+      max_arg_h = self.last_height
+    }
     if self.consume_separator_or_end(RParen, "')'") {
       break
     }
   }
   let rparen = self.expect(RParen, "')'")
-  self.depth -= 1
+  self.leave_depth()
+  self.last_height = max_arg_h
   Expr::Call(callee, args, { start: callee.span().start, end: rparen.span.end, })
 }
 
 ///|
 fn Parser::parse_postfix(self : Parser, initial : Expr) -> Expr raise ParseFail {
   let mut expr = initial
+  let mut chain_depth = self.last_height
   while !self.has_implicit_comma() {
     match self.current().kind {
-      Dot => expr = self.parse_selector_suffix(expr)
-      LBracket => expr = self.parse_index_or_slice_suffix(expr)
-      LParen => expr = self.parse_call_suffix(expr)
+      Dot => {
+        let dot_span = self.current().span
+        let next_depth = chain_depth + 1
+        self.check_height(next_depth, dot_span)
+        expr = self.parse_selector_suffix(expr)
+        chain_depth = next_depth
+      }
+      LBracket => {
+        let lbracket_span = self.current().span
+        self.check_height(chain_depth + 1, lbracket_span)
+        expr = self.parse_index_or_slice_suffix(expr)
+        let inner_h = self.last_height
+        let next_depth = (if chain_depth > inner_h {
+            chain_depth
+          } else {
+            inner_h
+          }) +
+          1
+        self.check_height(next_depth, lbracket_span)
+        chain_depth = next_depth
+      }
+      LParen => {
+        let lparen_span = self.current().span
+        self.check_height(chain_depth + 1, lparen_span)
+        expr = self.parse_call_suffix(expr)
+        let inner_h = self.last_height
+        let next_depth = (if chain_depth > inner_h {
+            chain_depth
+          } else {
+            inner_h
+          }) +
+          1
+        self.check_height(next_depth, lparen_span)
+        chain_depth = next_depth
+      }
       _ => break
     }
   }
+  self.last_height = chain_depth
   expr
 }
 
@@ -1093,12 +1246,18 @@ fn Parser::parse_string_interp_parts(
     }
   }
   self.enter_depth(start_tok.span)
+  errdefer self.leave_depth()
   let parts : Array[StringInterpPart] = []
   if !first_text.is_empty() {
     parts.push(StringInterpPart::Text(first_text))
   }
+  let mut end_pos = start_tok.span.end
+  let mut max_h = 0
   while true {
     parts.push(StringInterpPart::Expr(self.parse_binary_expr(1)))
+    if self.last_height > max_h {
+      max_h = self.last_height
+    }
     match self.current().kind {
       StringInterpMid(chunk) => {
         let _ = self.advance()
@@ -1111,14 +1270,17 @@ fn Parser::parse_string_interp_parts(
         if !chunk.is_empty() {
           parts.push(StringInterpPart::Text(chunk))
         }
-        self.depth -= 1
-        return (parts, { start: start_tok.span.start, end: end_tok.span.end, })
+        end_pos = end_tok.span.end
+        break
       }
       _ => self.fail_unexpected("')'")
     }
   }
-  self.fail_unexpected("')'")
-  (parts, start_tok.span)
+  self.leave_depth()
+  let h = max_h + 1
+  self.check_height(h, start_tok.span)
+  self.last_height = h
+  (parts, { start: start_tok.span.start, end: end_pos, })
 }
 
 ///|
@@ -1134,12 +1296,18 @@ fn Parser::parse_bytes_interp_parts(
     }
   }
   self.enter_depth(start_tok.span)
+  errdefer self.leave_depth()
   let parts : Array[BytesInterpPart] = []
   if !first_chunk.is_empty() {
     parts.push(BytesInterpPart::BytesChunk(first_chunk))
   }
+  let mut end_pos = start_tok.span.end
+  let mut max_h = 0
   while true {
     parts.push(BytesInterpPart::Expr(self.parse_binary_expr(1)))
+    if self.last_height > max_h {
+      max_h = self.last_height
+    }
     match self.current().kind {
       BytesInterpMid(chunk) => {
         let _ = self.advance()
@@ -1152,20 +1320,24 @@ fn Parser::parse_bytes_interp_parts(
         if !chunk.is_empty() {
           parts.push(BytesInterpPart::BytesChunk(chunk))
         }
-        self.depth -= 1
-        return (parts, { start: start_tok.span.start, end: end_tok.span.end, })
+        end_pos = end_tok.span.end
+        break
       }
       _ => self.fail_unexpected("')'")
     }
   }
-  self.fail_unexpected("')'")
-  (parts, start_tok.span)
+  self.leave_depth()
+  let h = max_h + 1
+  self.check_height(h, start_tok.span)
+  self.last_height = h
+  (parts, { start: start_tok.span.start, end: end_pos, })
 }
 
 ///|
 fn Parser::parse_paren_inner(self : Parser) -> (Expr, Span) raise ParseFail {
   let lparen = self.advance()
   self.enter_depth(lparen.span)
+  errdefer self.leave_depth()
   if self.current().kind == RParen {
     raise ParseFail({
       kind: InvalidExpr("empty parenthesized expression"),
@@ -1173,8 +1345,12 @@ fn Parser::parse_paren_inner(self : Parser) -> (Expr, Span) raise ParseFail {
     })
   }
   let inner = self.parse_alias_expr()
+  let inner_h = self.last_height
   let rparen = self.expect(RParen, "')'")
-  self.depth -= 1
+  self.leave_depth()
+  let h = inner_h + 1
+  self.check_height(h, lparen.span)
+  self.last_height = h
   (inner, { start: lparen.span.start, end: rparen.span.end, })
 }
 
@@ -1182,6 +1358,7 @@ fn Parser::parse_paren_inner(self : Parser) -> (Expr, Span) raise ParseFail {
 fn Parser::parse_list_ellipsis(self : Parser) -> Expr? raise ParseFail {
   let _ = self.advance() // consume '...'
   if self.current().kind == RBracket {
+    self.last_height = 0
     return None
   }
   if self.current().kind == Eof {
@@ -1190,6 +1367,7 @@ fn Parser::parse_list_ellipsis(self : Parser) -> Expr? raise ParseFail {
   if self.has_explicit_comma() {
     let _ = self.advance()
     if self.current().kind == RBracket {
+      self.last_height = 0
       return None
     }
     if self.current().kind == Eof {
@@ -1234,12 +1412,21 @@ fn Parser::parse_list_ellipsis(self : Parser) -> Expr? raise ParseFail {
 
 ///|
 fn Parser::parse_list_comprehension(self : Parser) -> ListElem raise ParseFail {
+  let start_span = self.current().span
+  self.enter_depth(start_span)
+  errdefer self.leave_depth()
   let clauses = self.parse_clauses()
+  let clauses_h = self.last_height
   let (body_decls, body_span) = self.parse_struct_body()
+  let body_h = self.last_height
   let body_expr = match body_decls {
     [Decl::Embed(inner, attrs, _)] if attrs.is_empty() => inner
     _ => Expr::Struct(body_decls, body_span)
   }
+  self.leave_depth()
+  let h = (if clauses_h > body_h { clauses_h } else { body_h }) + 1
+  self.check_height(h, start_span)
+  self.last_height = h
   ListElem::Comprehension(clauses, body_expr, {
     start: clauses[0].span().start,
     end: body_span.end,
@@ -1250,9 +1437,11 @@ fn Parser::parse_list_comprehension(self : Parser) -> ListElem raise ParseFail {
 fn Parser::parse_list_expr(self : Parser) -> Expr raise ParseFail {
   let lbracket = self.advance()
   self.enter_depth(lbracket.span)
+  errdefer self.leave_depth()
   let elems : Array[ListElem] = []
   let mut ellipsis_type : Expr? = None
   let mut has_ellipsis = false
+  let mut max_h = 0
   while self.current().kind != RBracket {
     if self.current().kind == Eof {
       raise ParseFail({ kind: UnexpectedEof("']'"), span: self.current().span, })
@@ -1260,18 +1449,30 @@ fn Parser::parse_list_expr(self : Parser) -> Expr raise ParseFail {
     if self.current().kind == Ellipsis {
       has_ellipsis = true
       ellipsis_type = self.parse_list_ellipsis()
+      if ellipsis_type is Some(_) && self.last_height > max_h {
+        max_h = self.last_height
+      }
       break
     } else if self.current().kind == For || self.current().kind == If {
       elems.push(self.parse_list_comprehension())
+      if self.last_height > max_h {
+        max_h = self.last_height
+      }
     } else {
       elems.push(ListElem::Expr(self.parse_alias_expr()))
+      if self.last_height > max_h {
+        max_h = self.last_height
+      }
     }
     if self.consume_separator_or_end(RBracket, "']'") {
       break
     }
   }
   let rbracket = self.expect(RBracket, "']'")
-  self.depth -= 1
+  self.leave_depth()
+  let h = max_h + 1
+  self.check_height(h, lbracket.span)
+  self.last_height = h
   Expr::List(elems, ellipsis_type, has_ellipsis, {
     start: lbracket.span.start,
     end: rbracket.span.end,
@@ -1304,6 +1505,7 @@ fn Parser::parse_primary(self : Parser) -> Expr raise ParseFail {
 
 ///|
 fn Parser::parse_atom_primary(self : Parser) -> Expr raise ParseFail {
+  self.last_height = 0
   match self.current().kind {
     Null => Expr::Null(self.advance().span)
     True => Expr::Bool(true, self.advance().span)

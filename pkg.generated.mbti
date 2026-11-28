@@ -1,0 +1,44 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "BigSaltyMan/mooncue"
+
+import {
+  "BigSaltyMan/mooncue/eval",
+  "BigSaltyMan/mooncue/syntax",
+}
+
+// Values
+pub fn eval(String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn eval_all(Array[String], limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn export_json(Array[String], limits? : @eval.EvalLimits, indent? : Int) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_json_schema(String, def_name? : String, limits? : @eval.EvalLimits, indent? : Int) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_yaml(Array[String], limits? : @eval.EvalLimits) -> Result[String, Array[@eval.CueError]]
+
+pub fn format(String) -> Result[String, @syntax.SyntaxError]
+
+pub fn format_value(@eval.Value) -> String
+
+pub fn import_json_schema(String, def_name? : String, limits? : @eval.EvalLimits) -> Result[String, Array[@eval.CueError]]
+
+pub fn parse(String) -> Result[@syntax.File, @syntax.SyntaxError]
+
+pub fn parse_expr(String) -> Result[@syntax.Expr, @syntax.SyntaxError]
+
+pub fn tokenize(String) -> Result[Array[@syntax.Token], @syntax.LexError]
+
+pub fn vet(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn vet_json(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn vet_yaml(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

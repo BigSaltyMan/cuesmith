@@ -749,3 +749,490 @@ test "cli vet: InvalidUtf8 deducts bytes read from cumulative read budget" {
   assert_false(out2.contains("\"file\":\"ok2.json\""))
   assert_eq(stderr2.to_string(), "")
 }
+
+///|
+test "cli import-schema: file, stdin, -d/--def, -o/--out atomic writes, and failure preservation" {
+  let schema_json =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "object",
+    #|  "additionalProperties": false,
+    #|  "required": ["name", "age"],
+    #|  "properties": {
+    #|    "name": { "type": "string", "minLength": 2 },
+    #|    "age": { "type": "integer", "minimum": 0 }
+    #|  }
+    #|}
+  // From file to stdout with default #Schema
+  let env1 = MockEnv::new(files=[("user.schema.json", schema_json)])
+  assert_eq(@cli.run_cli(["import-schema", "user.schema.json"], env1.io()), 0)
+  let out1 = env1.stdout.to_string()
+  assert_true(out1.contains("#Schema:"))
+  assert_true(out1.has_suffix("\n"))
+  assert_eq(env1.stderr.to_string(), "")
+  assert_eq(env1.writes.length(), 0)
+  // Verify imported CUE validates valid data and rejects invalid data via `vet`
+  let env_vet = MockEnv::new(files=[
+    ("imported.cue", out1),
+    ("ok.json", "{\"name\": \"alice\", \"age\": 30}"),
+    ("bad.json", "{\"name\": \"a\", \"age\": -1}"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "-d", "#Schema", "imported.cue", "ok.json"],
+      env_vet.io(),
+    ),
+    0,
+  )
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "-d", "#Schema", "imported.cue", "bad.json"],
+      env_vet.io(),
+    ),
+    1,
+  )
+  // From stdin (`-` and `json:-`) with custom `-d` / `--def=`
+  let env2 = MockEnv::new(stdin=schema_json)
+  assert_eq(@cli.run_cli(["import-schema", "-d", "#User", "-"], env2.io()), 0)
+  assert_true(env2.stdout.to_string().contains("#User:"))
+  let env3 = MockEnv::new(stdin=schema_json)
+  assert_eq(
+    @cli.run_cli(["import-schema", "--def=#Account", "json:-"], env3.io()),
+    0,
+  )
+  assert_true(env3.stdout.to_string().contains("#Account:"))
+  // Prefixed json:<path> and Windows path
+  let env4 = MockEnv::new(files=[("C:\\schemas\\spec.txt", schema_json)])
+  assert_eq(
+    @cli.run_cli(
+      ["import-schema", "-d=#WinUser", "json:C:\\schemas\\spec.txt"],
+      env4.io(),
+    ),
+    0,
+  )
+  assert_true(env4.stdout.to_string().contains("#WinUser:"))
+  // `-o` atomic write to new target
+  let env5 = MockEnv::new(files=[("user.schema.json", schema_json)])
+  assert_eq(
+    @cli.run_cli(
+      ["import-schema", "-d", "#User", "-o", "out.cue", "user.schema.json"],
+      env5.io(),
+    ),
+    0,
+  )
+  assert_eq(env5.stdout.to_string(), "")
+  assert_eq(env5.writes.length(), 1)
+  assert_eq(env5.writes[0].0, "out.cue")
+  assert_true(env5.writes[0].1.contains("#User:"))
+  assert_true(env5.writes[0].1.has_suffix("\n"))
+  // `--out=` atomic overwrite of existing target on success
+  let env6 = MockEnv::new(files=[
+    ("user.schema.json", schema_json),
+    ("existing.cue", "#Old: int\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "import-schema", "--def", "#Replaced", "--out=existing.cue", "user.schema.json",
+      ],
+      env6.io(),
+    ),
+    0,
+  )
+  assert_eq(env6.writes.length(), 1)
+  assert_eq(
+    env6.files.get("existing.cue").unwrap().contains("#Replaced:"),
+    true,
+  )
+  // Failure cases (malformed JSON, unsupported keyword, invalid def name) MUST NOT touch `-o`
+  let sentinel = "#KeepMe: { ok: true }\n"
+  let env_bad_json = MockEnv::new(files=[
+    ("broken.json", "{not valid json"),
+    ("target.cue", sentinel),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["import-schema", "-o", "target.cue", "broken.json"],
+      env_bad_json.io(),
+    ),
+    1,
+  )
+  assert_eq(env_bad_json.writes.length(), 0)
+  assert_eq(env_bad_json.files.get("target.cue"), Some(sentinel))
+  assert_true(env_bad_json.stderr.to_string().contains("broken.json"))
+  let env_unsup = MockEnv::new(files=[
+    (
+      "unsup.json", "{\"type\":\"object\",\"dependentSchemas\":{\"a\":{\"type\":\"object\"}}}",
+    ),
+    ("target.cue", sentinel),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["import-schema", "--out", "target.cue", "unsup.json"],
+      env_unsup.io(),
+    ),
+    1,
+  )
+  assert_eq(env_unsup.writes.length(), 0)
+  assert_eq(env_unsup.files.get("target.cue"), Some(sentinel))
+  assert_true(env_unsup.stderr.to_string().contains("dependentSchemas"))
+  let env_bad_def = MockEnv::new(files=[
+    ("user.schema.json", schema_json),
+    ("target.cue", sentinel),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["import-schema", "-d", "NotADef", "-o", "target.cue", "user.schema.json"],
+      env_bad_def.io(),
+    ),
+    1,
+  )
+  assert_eq(env_bad_def.writes.length(), 0)
+  assert_eq(env_bad_def.files.get("target.cue"), Some(sentinel))
+}
+
+///|
+test "cli import-schema: flag/arity/prefix errors, budget, and stderr/IO escalation" {
+  // 0 inputs -> exit 2
+  let env0 = MockEnv::new()
+  assert_eq(@cli.run_cli(["import-schema"], env0.io()), 2)
+  // >1 inputs -> exit 2
+  let env_many = MockEnv::new(files=[("a.json", "{}"), ("b.json", "{}")])
+  assert_eq(
+    @cli.run_cli(["import-schema", "a.json", "b.json"], env_many.io()),
+    2,
+  )
+  // Duplicate stdin -> exit 2
+  let env_dup = MockEnv::new(stdin="{}")
+  assert_eq(@cli.run_cli(["import-schema", "-", "json:-"], env_dup.io()), 2)
+  assert_true(env_dup.stderr.to_string().contains("stdin"))
+  // Reject cue: and yaml: prefixes and .cue/.yaml extensions -> exit 2
+  for bad in ["cue:a.cue", "cue:-", "yaml:a.yaml", "yaml:-", "a.cue", "a.yaml"] {
+    let e = MockEnv::new(files=[("a.cue", "x: int\n"), ("a.yaml", "x: 1\n")])
+    assert_eq(@cli.run_cli(["import-schema", bad], e.io()), 2)
+  }
+  // Missing flag value or `--` as value -> exit 2
+  let env_f1 = MockEnv::new(files=[("a.json", "{}")])
+  assert_eq(
+    @cli.run_cli(["import-schema", "-d", "--", "a.json"], env_f1.io()),
+    2,
+  )
+  assert_true(env_f1.stderr.to_string().contains("missing argument"))
+  let env_f2 = MockEnv::new(files=[("a.json", "{}")])
+  assert_eq(@cli.run_cli(["import-schema", "-d=--", "a.json"], env_f2.io()), 2)
+  let env_f3 = MockEnv::new(files=[("a.json", "{}")])
+  assert_eq(
+    @cli.run_cli(["import-schema", "-o", "--", "a.json"], env_f3.io()),
+    2,
+  )
+  let env_f4 = MockEnv::new(files=[("a.json", "{}")])
+  assert_eq(@cli.run_cli(["import-schema", "-o=", "a.json"], env_f4.io()), 2)
+  let env_f5 = MockEnv::new(files=[("a.json", "{}")])
+  assert_eq(
+    @cli.run_cli(["import-schema", "--unknown", "a.json"], env_f5.io()),
+    2,
+  )
+  // Option terminator `--` allows dash-prefixed filename
+  let env_dash = MockEnv::new(files=[("-schema.json", "{\"type\":\"string\"}")])
+  assert_eq(
+    @cli.run_cli(["import-schema", "--", "-schema.json"], env_dash.io()),
+    0,
+  )
+  assert_true(env_dash.stdout.to_string().contains("#Schema: string"))
+  // TooLarge and InvalidUtf8 budget enforcement -> exit 1 without touching `-o`
+  let tiny : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_source_bytes: 10,
+  }
+  let env_big = MockEnv::new(files=[
+    ("big.json", "{\"type\":\"string\",\"minLength\":1}"),
+    ("out.cue", "#Old: int\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["import-schema", "-o", "out.cue", "big.json"],
+      env_big.io(),
+      limits=tiny,
+    ),
+    1,
+  )
+  assert_eq(env_big.writes.length(), 0)
+  let env_utf8 = MockEnv::new(files=[("out.cue", "#Old: int\n")])
+  env_utf8.bad_utf8["bad.json"] = "invalid byte 0xFF"
+  assert_eq(
+    @cli.run_cli(["import-schema", "-o", "out.cue", "bad.json"], env_utf8.io()),
+    1,
+  )
+  assert_eq(env_utf8.writes.length(), 0)
+  // stderr_failed escalation -> exit 2 on schema error (normally exit 1)
+  let base_env = MockEnv::new(files=[("broken.json", "{bad")])
+  let base_io = base_env.io()
+  let fail_stderr_io : @cli.CliIo = {
+    ..base_io,
+    write_stderr: fn(_) { Err(IoFailure("broken stderr pipe")) },
+  }
+  assert_eq(@cli.run_cli(["import-schema", "broken.json"], fail_stderr_io), 2)
+  // write_file_atomic failure -> exit 2
+  let base_ok = MockEnv::new(files=[("ok.json", "{\"type\":\"string\"}")])
+  let base_ok_io = base_ok.io()
+  let fail_write_io : @cli.CliIo = {
+    ..base_ok_io,
+    write_file_atomic: fn(_, _) { Err(IoFailure("disk full")) },
+  }
+  assert_eq(
+    @cli.run_cli(["import-schema", "-o", "out.cue", "ok.json"], fail_write_io),
+    2,
+  )
+  assert_true(base_ok.stderr.to_string().contains("disk full"))
+}
+
+///|
+test "cli export-schema: single/multi-file scope preservation, -d, --indent, -o, and fail-closed" {
+  // Single-file export to stdout (default 2-space pretty) and stdin (`-`, `cue:-`)
+  let env1 = MockEnv::new(files=[("s.cue", "#User: {\n  name: string\n}\n")])
+  assert_eq(
+    @cli.run_cli(["export-schema", "-d", "#User", "s.cue"], env1.io()),
+    0,
+  )
+  let out1 = env1.stdout.to_string()
+  assert_true(
+    out1.contains(
+      "\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"",
+    ),
+  )
+  assert_true(out1.contains("\n  \"type\": \"object\""))
+  assert_true(out1.has_suffix("\n"))
+  // `--indent 0` emits compact single-line JSON Schema from stdin
+  let env_stdin = MockEnv::new(stdin="#Pin: int & >=1000 & <=9999\n")
+  assert_eq(
+    @cli.run_cli(
+      ["export-schema", "-d=#Pin", "--indent=0", "cue:-"],
+      env_stdin.io(),
+    ),
+    0,
+  )
+  let compact = env_stdin.stdout.to_string()
+  assert_true(compact.contains("\"type\":\"integer\""))
+  assert_true(compact.contains("\"minimum\":1000"))
+  assert_true(compact.contains("\"maximum\":9999"))
+  assert_false(compact.contains("\n  "))
+  // CRITICAL: Multi-file scope preservation — separate per-file imports (`import s`)
+  // and `let` bindings (`let limit`) MUST NOT collide across files!
+  let file_a =
+    #|import s "strings"
+    #|let limit = 10
+    #|#Service: {
+    #|  name: s.MinRunes(3) & s.MaxRunes(limit)
+    #|}
+  let file_b =
+    #|import s "list"
+    #|let limit = 5
+    #|#Service: {
+    #|  tags: s.MaxItems(limit) & [...string]
+    #|}
+  let env_multi = MockEnv::new(files=[("a.cue", file_a), ("b.cue", file_b)])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "export-schema", "--def", "#Service", "--indent", "2", "-o", "service.schema.json",
+        "a.cue", "b.cue",
+      ],
+      env_multi.io(),
+    ),
+    0,
+  )
+  assert_eq(env_multi.stdout.to_string(), "")
+  assert_eq(env_multi.stderr.to_string(), "")
+  assert_eq(env_multi.writes.length(), 1)
+  assert_eq(env_multi.writes[0].0, "service.schema.json")
+  let multi_json = env_multi.writes[0].1
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  assert_true(
+    @codec.validate_strict_json_with_budget(multi_json, budget) is Ok(_),
+  )
+  assert_true(
+    multi_json.contains(
+      "\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"",
+    ),
+  )
+  assert_true(multi_json.contains("\"minLength\": 3"))
+  assert_true(multi_json.contains("\"maxLength\": 10"))
+  assert_true(multi_json.contains("\"maxItems\": 5"))
+  assert_true(multi_json.has_suffix("\n"))
+  // Overwrite existing `-o` target on success
+  let env_ov = MockEnv::new(files=[
+    ("s.cue", "#Ok: string\n"),
+    ("out.schema.json", "{\"old\":true}\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["export-schema", "-d", "#Ok", "--out=out.schema.json", "s.cue"],
+      env_ov.io(),
+    ),
+    0,
+  )
+  assert_eq(env_ov.writes.length(), 1)
+  assert_true(
+    env_ov.files
+    .get("out.schema.json")
+    .unwrap()
+    .contains("\"type\": \"string\""),
+  )
+  // Fail-closed `bytes` and `net.IPv4` exit 1 and NEVER touch `-o`
+  let sentinel = "{\"sentinel\":true}\n"
+  let env_bytes = MockEnv::new(files=[
+    ("bin.cue", "#Bin: { payload: bytes }\n"),
+    ("out.schema.json", sentinel),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["export-schema", "-d", "#Bin", "-o", "out.schema.json", "bin.cue"],
+      env_bytes.io(),
+    ),
+    1,
+  )
+  assert_eq(env_bytes.writes.length(), 0)
+  assert_eq(env_bytes.files.get("out.schema.json"), Some(sentinel))
+  assert_true(env_bytes.stderr.to_string().contains("bytes"))
+  let env_net = MockEnv::new(files=[
+    ("net.cue", "import \"net\"\n#Net: { host: net.IPv4 }\n"),
+    ("out.schema.json", sentinel),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["export-schema", "-d", "#Net", "-o", "out.schema.json", "net.cue"],
+      env_net.io(),
+    ),
+    1,
+  )
+  assert_eq(env_net.writes.length(), 0)
+  assert_eq(env_net.files.get("out.schema.json"), Some(sentinel))
+  assert_true(env_net.stderr.to_string().contains("host"))
+  assert_true(
+    env_net.stderr
+    .to_string()
+    .contains("cannot be losslessly exported to JSON Schema"),
+  )
+  let env_net_str = MockEnv::new(files=[
+    ("net.cue", "import \"net\"\n#Net: { host: string & net.IPv4 }\n"),
+    ("out.schema.json", sentinel),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["export-schema", "-d", "#Net", "-o", "out.schema.json", "net.cue"],
+      env_net_str.io(),
+    ),
+    1,
+  )
+  assert_eq(env_net_str.writes.length(), 0)
+  assert_eq(env_net_str.files.get("out.schema.json"), Some(sentinel))
+  assert_true(env_net_str.stderr.to_string().contains("net.IPv4"))
+}
+
+///|
+test "cli export-schema & help: errors, cumulative budget, stderr escalation, and help topics" {
+  // 0 inputs -> exit 2
+  let env0 = MockEnv::new()
+  assert_eq(@cli.run_cli(["export-schema"], env0.io()), 2)
+  // Reject json:/yaml: prefixes and .json/.yaml files -> exit 2
+  for
+    bad in [
+      "json:a.json", "json:-", "yaml:a.yaml", "yaml:-", "a.json", "a.yaml",
+    ] {
+    let e = MockEnv::new(files=[("a.json", "{}"), ("a.yaml", "a: 1\n")])
+    assert_eq(@cli.run_cli(["export-schema", bad], e.io()), 2)
+  }
+  // Duplicate stdin -> exit 2
+  let env_dup = MockEnv::new(stdin="a: int\n")
+  assert_eq(@cli.run_cli(["export-schema", "-", "cue:-"], env_dup.io()), 2)
+  assert_true(env_dup.stderr.to_string().contains("stdin"))
+  // Invalid flags / --indent / missing values -> exit 2
+  let env_i1 = MockEnv::new(files=[("a.cue", "a: int\n")])
+  assert_eq(
+    @cli.run_cli(["export-schema", "--indent", "-1", "a.cue"], env_i1.io()),
+    2,
+  )
+  let env_i2 = MockEnv::new(files=[("a.cue", "a: int\n")])
+  assert_eq(
+    @cli.run_cli(["export-schema", "--indent=abc", "a.cue"], env_i2.io()),
+    2,
+  )
+  let env_d = MockEnv::new(files=[("a.cue", "a: int\n")])
+  assert_eq(@cli.run_cli(["export-schema", "-d", "--", "a.cue"], env_d.io()), 2)
+  let env_o = MockEnv::new(files=[("a.cue", "a: int\n")])
+  assert_eq(@cli.run_cli(["export-schema", "-o=", "a.cue"], env_o.io()), 2)
+  // Multi-file syntax error reports BOTH files and leaves `-o` untouched
+  let env_syn = MockEnv::new(files=[
+    ("bad1.cue", "a: [\n"),
+    ("bad2.cue", "b: (\n"),
+    ("out.schema.json", "{}\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["export-schema", "-o", "out.schema.json", "bad1.cue", "bad2.cue"],
+      env_syn.io(),
+    ),
+    1,
+  )
+  assert_eq(env_syn.writes.length(), 0)
+  assert_true(env_syn.stderr.to_string().contains("bad1.cue"))
+  assert_true(env_syn.stderr.to_string().contains("bad2.cue"))
+  // Cumulative byte budget across files -> exit 1 without touching `-o`
+  let tiny : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_source_bytes: 14,
+  }
+  let env_bud = MockEnv::new(files=[
+    ("a.cue", "a: string\n"),
+    ("b.cue", "b: string\n"),
+    ("out.schema.json", "{}\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["export-schema", "-o", "out.schema.json", "a.cue", "b.cue"],
+      env_bud.io(),
+      limits=tiny,
+    ),
+    1,
+  )
+  assert_eq(env_bud.writes.length(), 0)
+  // InvalidUtf8 on export-schema -> exit 1 without touching `-o`
+  let env_utf8 = MockEnv::new(files=[("out.schema.json", "{}\n")])
+  env_utf8.bad_utf8["bad.cue"] = "invalid byte 0xFF"
+  assert_eq(
+    @cli.run_cli(
+      ["export-schema", "-o", "out.schema.json", "bad.cue"],
+      env_utf8.io(),
+    ),
+    1,
+  )
+  assert_eq(env_utf8.writes.length(), 0)
+  // stderr_failed escalation on fail-closed error -> exit 2
+  let base_env = MockEnv::new(files=[("bin.cue", "#Bin: { b: bytes }\n")])
+  let base_io = base_env.io()
+  let fail_stderr_io : @cli.CliIo = {
+    ..base_io,
+    write_stderr: fn(_) { Err(IoFailure("broken stderr")) },
+  }
+  assert_eq(
+    @cli.run_cli(["export-schema", "-d", "#Bin", "bin.cue"], fail_stderr_io),
+    2,
+  )
+  // help topics & --help flags
+  let env_h1 = MockEnv::new()
+  assert_eq(@cli.run_cli(["help"], env_h1.io()), 0)
+  assert_true(env_h1.stdout.to_string().contains("import-schema"))
+  assert_true(env_h1.stdout.to_string().contains("export-schema"))
+  let env_h2 = MockEnv::new()
+  assert_eq(@cli.run_cli(["help", "import-schema"], env_h2.io()), 0)
+  assert_true(env_h2.stdout.to_string().contains("mooncue import-schema"))
+  let env_h3 = MockEnv::new()
+  assert_eq(@cli.run_cli(["help", "export-schema"], env_h3.io()), 0)
+  assert_true(env_h3.stdout.to_string().contains("mooncue export-schema"))
+  let env_h4 = MockEnv::new()
+  assert_eq(@cli.run_cli(["import-schema", "-h"], env_h4.io()), 0)
+  assert_true(env_h4.stdout.to_string().contains("mooncue import-schema"))
+  let env_h5 = MockEnv::new()
+  assert_eq(@cli.run_cli(["export-schema", "--help"], env_h5.io()), 0)
+  assert_true(env_h5.stdout.to_string().contains("mooncue export-schema"))
+}

@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to **MoonCUE (`BigSaltyMan/mooncue`)** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - Unreleased
+
+Initial pre-release of **MoonCUE**, a pure-MoonBit implementation of the CUE (Configure, Unify, Execute) configuration and constraint language engine targeting `wasm-gc`, `js`, and `native` with zero external library dependencies beyond `moonbitlang/core`.
+
+### Added
+
+- **Frontend (`syntax`)**:
+  - Complete CUE lexer (`syntax/token.mbt`, `syntax/lexer.mbt`) with UTF-8 byte-offset spans, CRLF-safe comment collection (`tokenize_with_comments`), numeric bases (`0x`/`0o`/`0b`), `_` digit separators, SI/IEC multipliers (`K`..`P`, `Ki`..`Pi`), single/multiline/raw strings and bytes, nested `\(...)` interpolation, and structured `LexError` diagnostics.
+  - Full recursive-descent CUE parser & AST (`syntax/ast.mbt`, `syntax/parser.mbt`) with strict JSON superset compatibility, automatic comma insertion, definitions (`#Def`), hidden/optional/required/dynamic/pattern/aliased fields, `let` bindings, embeddings, ellipsis, struct & list comprehensions, all 7 binary operator precedence levels, and bounded recursion depth (`MAX_PARSE_DEPTH = 128`).
+  - Comment-preserving canonical `cue fmt`-style formatter (`syntax/format.mbt`: `format`, `format_file`, `format_file_with_comments`, `format_expr`) with verified idempotence.
+- **Core Value Lattice Evaluator (`eval`)**:
+  - Full CUE value lattice (`eval/value.mbt`): `Top` (`_`), `Bottom` (`_|_`) with 14 structured `CueErrorKind` variants and iterative dot-path collection, `null`, `bool`, exact arbitrary-precision `int` (`BigInt`), normalized finite `float` (`Double`), `string`, `bytes`, open/closed structs, open/closed lists, disjunctions with defaults, and deferred `Constrained` validators (`MatchN` and `Builtin`).
+  - Exact numeric, string, and bytes bounds simplification, predeclared numeric types (`uint`, `int8`..`int128`, `uint8`..`uint128`, `rune`, `float32`, `float64`), and contradiction detection (`eval/bounds.mbt`).
+  - Pure-MoonBit RE2-compatible Thompson NFA regex engine (`eval/regex.mbt`, `eval/regex_unicode.mbt`, reproducible generator `scripts/gen_regex_unicode.py` from SHA-256-verified Unicode 16.0.0 UCD) with linear-time `O(states * chars)` execution, Simple Case Folding (`C+S`), all 39 General Categories, all 170 Unicode Scripts, and `\p{^...}` / `\P{^...}` negation.
+  - Commutative, associative, idempotent unification (`&`) and AND-of-ORs struct closedness propagation (`eval/unify.mbt`), distributive disjunctions with default resolution and `AmbiguousDefault` detection (`eval/disjunction.mbt`), two-phase struct & list comprehensions with chained `for`/`if`/`let` clauses (`eval/comprehension.mbt`), cycle detection with outer-cycle cache unpoisoning (`eval/eval.mbt`), all 9 global built-ins (`len`, `close`, `and`, `or`, `div`, `mod`, `quo`, `rem`, `matchN`), and bounded `EvalLimits` guardrails (`eval/limits.mbt`).
+- **Standard Library (`builtins`)**:
+  - Unified stdlib registry (`builtins/registry.mbt`: `resolve_call`, `resolve_value`, `validate_builtin`, `default_eval_config`) covering 11 packages: `strings`, `list`, `math`, `struct`, `regexp`, `encoding/json`, `encoding/yaml`, `encoding/base64`, `encoding/hex`, `net`, and `time`.
+- **Validation & Codecs (`codec`)**:
+  - Concreteness checking (`check_concrete`), deterministic RFC 8259 JSON serialization and strict RFC 8259 input validation (`codec/export.mbt`), single-document YAML 1.2 Core Schema parser & deterministic emitter (`codec/yaml.mbt`), `vet` / `vet_json` / `vet_yaml` with `-d` definition targeting (`codec/vet.mbt`), canonical evaluated-value formatting (`format_value`), and bidirectional JSON Schema Draft-07 / Draft 2020-12 import & export (`codec/json_schema.mbt`).
+- **Root Facade (`mooncue.mbt`)**:
+  - High-level API: `tokenize`, `parse`, `parse_expr`, `format`, `eval`, `eval_all`, `vet`, `vet_json`, `vet_yaml`, `export_json`, `export_yaml`, `import_json_schema`, `export_json_schema`, and `format_value`.
+- **Native CLI (`cli`, `cmd/mooncue`)**:
+  - Pure 3-target CLI dispatcher (`cli/cli.mbt`) + standalone native executable (`cmd/mooncue/main.mbt`, portable C11 I/O shim `cmd/mooncue/io_native.c`, builder `scripts/build_cli.py`, real-subprocess E2E suite `scripts/test_cli_native.py`) providing `eval`, `vet` (`-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving symlink-safe atomic `fmt` (`--check`), `import-schema`, `export-schema`, `version`, and `help`.
+- **Differential Oracle, Red-Team Testing & CI**:
+  - 236-vector differential oracle (`scripts/differential_oracle.py`, `testdata/oracle/`) verified against pinned official `cue v0.12.1` (`226 common`, `9 mooncue_ext`, `1 known_diff`).
+  - Multi-target (`wasm-gc`, `js`, `native`) and 3-OS (`ubuntu-latest`, `windows-latest`, `macos-latest`) GitHub Actions CI matrix.
+- **Examples & Documentation**:
+  - Runnable examples: `examples/basic-vet/` (CLI `vet` + standalone MoonBit consumer), `examples/k8s-template/` (multi-environment Kubernetes Deployment unification), and `examples/json-schema-import/` (Draft 2020-12 JSON Schema import + `vet` workflow).
+  - Reference documentation: `docs/language-support.md`, `docs/architecture.md`, `docs/builtins.md`, and `docs/cli.md`.

@@ -808,6 +808,250 @@ def test_unicode_and_error_edges(binary: Path, tmp: Path) -> None:
     assert b"directory" in p_dir.stderr.lower(), p_dir.stderr
 
 
+def test_schema_commands(binary: Path, tmp: Path) -> None:
+    schema_dir = tmp / "schema_cmds"
+    schema_dir.mkdir()
+    root = repo_root()
+
+    # help topics
+    p_h_imp = run_cli(binary, ["help", "import-schema"], cwd=schema_dir)
+    assert p_h_imp.returncode == 0, p_h_imp.stderr
+    assert b"mooncue import-schema" in p_h_imp.stdout
+    assert_lf_only(p_h_imp.stdout, "help import-schema")
+
+    p_h_exp = run_cli(binary, ["help", "export-schema"], cwd=schema_dir)
+    assert p_h_exp.returncode == 0, p_h_exp.stderr
+    assert b"mooncue export-schema" in p_h_exp.stdout
+    assert_lf_only(p_h_exp.stdout, "help export-schema")
+
+    # 1. import-schema examples/json-schema-import/service.schema.json -d #Service -o <tmp>/service.cue
+    #    then vet valid.json (exit 0) and invalid.json (exit 1)
+    example_dir = root / "examples" / "json-schema-import"
+    service_schema = example_dir / "service.schema.json"
+    valid_json = example_dir / "valid.json"
+    invalid_json = example_dir / "invalid.json"
+    out_cue = schema_dir / "service.cue"
+
+    p_imp = run_cli(
+        binary,
+        ["import-schema", str(service_schema), "-d", "#Service", "-o", str(out_cue)],
+        cwd=schema_dir,
+    )
+    assert p_imp.returncode == 0, p_imp.stderr
+    assert p_imp.stdout == b"", p_imp.stdout
+    assert p_imp.stderr == b"", p_imp.stderr
+    assert out_cue.is_file(), "import-schema -o did not create output file"
+    cue_bytes = out_cue.read_bytes()
+    assert_lf_only(cue_bytes, "import-schema -o file")
+    assert b"#Service:" in cue_bytes, cue_bytes
+    _assert_no_mooncue_temp_files(schema_dir, "import-schema -o")
+
+    p_vet_ok = run_cli(
+        binary,
+        ["vet", str(out_cue), "-d", "#Service", str(valid_json)],
+        cwd=schema_dir,
+    )
+    assert p_vet_ok.returncode == 0, (
+        f"expected vet on valid.json to exit 0, got {p_vet_ok.returncode}: {p_vet_ok.stderr}"
+    )
+    assert p_vet_ok.stdout == b"", p_vet_ok.stdout
+
+    p_vet_bad = run_cli(
+        binary,
+        ["vet", str(out_cue), "-d", "#Service", str(invalid_json)],
+        cwd=schema_dir,
+    )
+    assert p_vet_bad.returncode == 1, (
+        f"expected vet on invalid.json to exit 1, got {p_vet_bad.returncode}: {p_vet_bad.stderr}"
+    )
+    assert len(p_vet_bad.stderr) > 0
+
+    # 2. import-schema from stdin (`-`), plus failure leaving existing `-o` file untouched
+    stdin_schema = b'{"type":"object","required":["id"],"properties":{"id":{"type":"integer","minimum":1}}}\n'
+    p_imp_stdin = run_cli(
+        binary,
+        ["import-schema", "-"],
+        stdin_bytes=stdin_schema,
+        cwd=schema_dir,
+    )
+    assert p_imp_stdin.returncode == 0, p_imp_stdin.stderr
+    assert_lf_only(p_imp_stdin.stdout, "import-schema stdin")
+    assert b"#Schema:" in p_imp_stdin.stdout
+
+    keep_cue = schema_dir / "keep_import.cue"
+    sentinel_cue = b"#Original: {\n\tok: true\n}\n"
+    keep_cue.write_bytes(sentinel_cue)
+    p_imp_fail = run_cli(
+        binary,
+        ["import-schema", "-o", str(keep_cue), "-"],
+        stdin_bytes=b'{"type":"object","dependentSchemas":{"a":{"type":"object"}}}',
+        cwd=schema_dir,
+    )
+    assert p_imp_fail.returncode == 1, (
+        f"expected unsupported keyword exit 1, got {p_imp_fail.returncode}: {p_imp_fail.stderr}"
+    )
+    assert len(p_imp_fail.stderr) > 0
+    assert keep_cue.read_bytes() == sentinel_cue, (
+        "import-schema failure clobbered existing -o target!"
+    )
+    _assert_no_mooncue_temp_files(schema_dir, "import-schema fail")
+
+    # 3. export-schema on multi-file CUE with separate per-file imports & `let` bindings
+    #    using `-d #Def --indent 2 -o <tmp>/out.schema.json`
+    mf_a = schema_dir / "part_a.cue"
+    mf_b = schema_dir / "part_b.cue"
+    mf_a.write_bytes(
+        b'import s "strings"\n'
+        b"let limit = 12\n"
+        b"#Def: {\n"
+        b"\tname: s.MinRunes(3) & s.MaxRunes(limit)\n"
+        b"}\n"
+    )
+    mf_b.write_bytes(
+        b'import s "list"\n'
+        b"let limit = 4\n"
+        b"#Def: {\n"
+        b"\ttags: s.MaxItems(limit) & [...string]\n"
+        b"}\n"
+    )
+    out_schema = schema_dir / "out.schema.json"
+    p_exp = run_cli(
+        binary,
+        [
+            "export-schema",
+            "-d",
+            "#Def",
+            "--indent",
+            "2",
+            "-o",
+            str(out_schema),
+            str(mf_a),
+            str(mf_b),
+        ],
+        cwd=schema_dir,
+    )
+    assert p_exp.returncode == 0, p_exp.stderr
+    assert p_exp.stdout == b"", p_exp.stdout
+    assert p_exp.stderr == b"", p_exp.stderr
+    assert out_schema.is_file(), "export-schema -o did not create output file"
+    schema_bytes = out_schema.read_bytes()
+    assert_lf_only(schema_bytes, "export-schema -o file")
+    schema_text = schema_bytes.decode("utf-8")
+    assert "\n  " in schema_text, f"expected 2-space indented JSON:\n{schema_text}"
+    parsed_schema = json.loads(schema_text)
+    assert parsed_schema["$schema"] == "https://json-schema.org/draft/2020-12/schema", (
+        parsed_schema
+    )
+    assert parsed_schema["type"] == "object", parsed_schema
+    assert parsed_schema["properties"]["name"]["minLength"] == 3, parsed_schema
+    assert parsed_schema["properties"]["name"]["maxLength"] == 12, parsed_schema
+    assert parsed_schema["properties"]["tags"]["maxItems"] == 4, parsed_schema
+    _assert_no_mooncue_temp_files(schema_dir, "export-schema -o")
+
+    # 4. export-schema fail-closed on `bytes` returns exit 1 without clobbering `-o`
+    bytes_cue = schema_dir / "bytes_only.cue"
+    bytes_cue.write_bytes(b"#Bin: {\n\tpayload: bytes\n}\n")
+    sentinel_json = b'{"keep": true}\n'
+    keep_schema = schema_dir / "keep_export.schema.json"
+    keep_schema.write_bytes(sentinel_json)
+    p_exp_fail = run_cli(
+        binary,
+        ["export-schema", "-d", "#Bin", "-o", str(keep_schema), str(bytes_cue)],
+        cwd=schema_dir,
+    )
+    assert p_exp_fail.returncode == 1, (
+        f"expected export-schema fail-closed bytes exit 1, got {p_exp_fail.returncode}: {p_exp_fail.stderr}"
+    )
+    assert b"bytes" in p_exp_fail.stderr.lower(), p_exp_fail.stderr
+    assert keep_schema.read_bytes() == sentinel_json, (
+        "export-schema failure clobbered existing -o target!"
+    )
+    _assert_no_mooncue_temp_files(schema_dir, "export-schema fail")
+
+    # 5. Usage/prefix errors -> exit 2
+    p_u1 = run_cli(binary, ["import-schema"], cwd=schema_dir)
+    assert p_u1.returncode == 2, f"expected exit 2, got {p_u1.returncode}"
+    p_u2 = run_cli(binary, ["import-schema", f"cue:{mf_a}"], cwd=schema_dir)
+    assert p_u2.returncode == 2, f"expected exit 2, got {p_u2.returncode}"
+    p_u3 = run_cli(binary, ["export-schema"], cwd=schema_dir)
+    assert p_u3.returncode == 2, f"expected exit 2, got {p_u3.returncode}"
+    p_u4 = run_cli(binary, ["export-schema", f"json:{valid_json}"], cwd=schema_dir)
+    assert p_u4.returncode == 2, f"expected exit 2, got {p_u4.returncode}"
+
+    # 6. POSIX non-regular file (FIFO) atomic write rejection
+    if hasattr(os, "mkfifo"):
+        import stat
+        import threading
+
+        fifo_dir = schema_dir / "posix_fifo"
+        fifo_dir.mkdir()
+        fifo_path = fifo_dir / "pipe.cue"
+        os.mkfifo(fifo_path)
+        assert stat.S_ISFIFO(os.lstat(fifo_path).st_mode)
+
+        # export-schema -o <fifo> -> exit 2, FIFO remains a FIFO
+        p_fifo_exp = run_cli(
+            binary,
+            ["export-schema", "-d", "#Def", "-o", str(fifo_path), str(mf_a)],
+            cwd=fifo_dir,
+        )
+        assert p_fifo_exp.returncode == 2, (
+            f"expected export-schema -o <fifo> exit 2, got {p_fifo_exp.returncode}: {p_fifo_exp.stderr}"
+        )
+        assert b"non-regular" in p_fifo_exp.stderr.lower(), p_fifo_exp.stderr
+        assert stat.S_ISFIFO(os.lstat(fifo_path).st_mode), (
+            "export-schema replaced FIFO instead of preserving it"
+        )
+        _assert_no_mooncue_temp_files(fifo_dir, "posix_fifo export-schema")
+
+        # fmt <fifo>: feed unformatted CUE via a writer thread so fmt reads it
+        # and attempts atomic write-back -> exit 2, FIFO remains a FIFO
+        writer_errors: list[BaseException] = []
+
+        def _feed_fifo() -> None:
+            try:
+                fd = os.open(str(fifo_path), os.O_WRONLY)
+                try:
+                    os.write(fd, b"a:1\n")
+                finally:
+                    os.close(fd)
+            except BaseException as exc:  # pragma: no cover
+                writer_errors.append(exc)
+
+        writer = threading.Thread(target=_feed_fifo, daemon=True)
+        writer.start()
+        try:
+            p_fifo_fmt = subprocess.run(
+                [str(binary), "fmt", str(fifo_path)],
+                cwd=str(fifo_dir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+            )
+        finally:
+            if writer.is_alive():
+                try:
+                    rfd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
+                    os.close(rfd)
+                except OSError:
+                    pass
+            writer.join(timeout=5)
+        assert not writer.is_alive(), "FIFO writer thread did not exit"
+        assert not writer_errors, f"FIFO writer failed: {writer_errors}"
+        assert p_fifo_fmt.returncode == 2, (
+            f"expected fmt <fifo> exit 2, got {p_fifo_fmt.returncode}: {p_fifo_fmt.stderr}"
+        )
+        assert b"non-regular" in p_fifo_fmt.stderr.lower(), p_fifo_fmt.stderr
+        assert stat.S_ISFIFO(os.lstat(fifo_path).st_mode), (
+            "fmt replaced FIFO instead of preserving it"
+        )
+        _assert_no_mooncue_temp_files(fifo_dir, "posix_fifo fmt")
+    else:
+        print(
+            "NOTE: os.mkfifo unavailable on this platform; skipping POSIX FIFO atomic-write check"
+        )
+
+
 def main() -> int:
     binary = build_native_cli()
     tests = [
@@ -818,6 +1062,7 @@ def main() -> int:
         test_def_stdlib_validators,
         test_fmt,
         test_unicode_and_error_edges,
+        test_schema_commands,
     ]
     with tempfile.TemporaryDirectory(prefix="mooncue_cli_e2e_") as td:
         tmp = Path(td)

@@ -1,0 +1,27 @@
+import {
+  "BigSaltyMan/mooncue",
+  "BigSaltyMan/mooncue/eval",
+  "BigSaltyMan/mooncue/codec",
+  "BigSaltyMan/mooncue/builtins",
+  "BigSaltyMan/mooncue/syntax",
+}
+
+supported_targets = "js"
+
+options(
+  link: {
+    "js": {
+      "exports": [
+        "eval_cue",
+        "vet_data",
+        "export_cue",
+        "format_cue",
+        "inspect_lattice",
+        "import_json_schema_api",
+        "export_json_schema_api",
+        "stress_preset",
+      ],
+      "format": "esm",
+    },
+  },
+)

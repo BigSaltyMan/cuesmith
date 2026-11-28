@@ -1,0 +1,14 @@
+{
+  "service": {
+    "name": "billing-api",
+    "host": "10.0.1.25",
+    "port": 8443,
+    "replicas": 3,
+    "env": "prod",
+    "timeout": "15s",
+    "tls": {
+      "enabled": true,
+      "certPath": "/etc/certs/billing-api.crt"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "service": {
+    "name": "X",
+    "host": "999.0.0.1",
+    "port": 70000,
+    "replicas": 0,
+    "env": "qa",
+    "timeout": "not-a-duration",
+    "unknownFlag": true
+  }
+}

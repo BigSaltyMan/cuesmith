@@ -1,0 +1,1731 @@
+#!/usr/bin/env python3
+"""Automated static bundle & Node ESM acceptance tests for MoonCUE Web Playground."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest.mock
+from pathlib import Path
+
+REQUIRED_BUNDLE_FILES = (
+    "index.html",
+    "styles.css",
+    "app.js",
+    "worker.js",
+    "mooncue-playground.js",
+)
+
+EXPECTED_EXPORTS = (
+    "eval_cue",
+    "vet_data",
+    "export_cue",
+    "format_cue",
+    "inspect_lattice",
+    "import_json_schema_api",
+    "export_json_schema_api",
+    "stress_preset",
+)
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def build_default_bundle() -> Path:
+    build_script = repo_root() / "scripts" / "build_playground.py"
+    proc = subprocess.run(
+        [sys.executable, str(build_script), "--json"],
+        cwd=str(repo_root()),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"build_playground.py failed ({proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+        )
+    meta = json.loads(proc.stdout)
+    out_dir = Path(meta["out_dir"])
+    assert out_dir.is_dir(), f"assembled bundle dir does not exist: {out_dir}"
+    assert meta["mode"] == "release", f"unexpected mode: {meta}"
+    return out_dir
+
+
+def resolve_relative_ref(bundle_dir: Path, ref: str, source_name: str) -> None:
+    if ref.startswith(("http://", "https://", "//")):
+        raise AssertionError(
+            f"{source_name} references external URL {ref!r}; playground must be 100% offline/zero-CDN"
+        )
+    if not ref.startswith(("./", "../")):
+        return
+    resolved = (bundle_dir / ref).resolve()
+    try:
+        resolved.relative_to(bundle_dir.resolve())
+    except ValueError as exc:
+        raise AssertionError(
+            f"{source_name} reference {ref!r} escapes bundle directory {bundle_dir}"
+        ) from exc
+    assert resolved.is_file(), (
+        f"{source_name} references missing file {ref!r} (resolved: {resolved})"
+    )
+
+
+def verify_static_bundle(bundle_dir: Path) -> list[str]:
+    for fname in REQUIRED_BUNDLE_FILES:
+        fpath = bundle_dir / fname
+        assert fpath.is_file(), f"missing required bundle file: {fpath}"
+        assert fpath.stat().st_size > 0, f"bundle file is empty: {fpath}"
+
+    # Verify index.html references resolve locally and have zero CDN links.
+    html = (bundle_dir / "index.html").read_text(encoding="utf-8")
+    html_refs = re.findall(r"""(?:src|href)\s*=\s*["']([^"']+)["']""", html)
+    assert "./styles.css" in html_refs, f"index.html missing ./styles.css ref: {html_refs}"
+    assert "./app.js" in html_refs, f"index.html missing ./app.js ref: {html_refs}"
+    for ref in html_refs:
+        resolve_relative_ref(bundle_dir, ref, "index.html")
+
+    # Verify app.js relative Worker / module references resolve locally.
+    app_js = (bundle_dir / "app.js").read_text(encoding="utf-8")
+    worker_refs = re.findall(r"""new\s+Worker\(\s*["']([^"']+)["']""", app_js)
+    assert "./worker.js" in worker_refs, f"app.js missing ./worker.js Worker ref: {worker_refs}"
+    for ref in worker_refs:
+        resolve_relative_ref(bundle_dir, ref, "app.js")
+    for ref in re.findall(r"""\bfrom\s+["']([^"']+)["']""", app_js):
+        resolve_relative_ref(bundle_dir, ref, "app.js")
+
+    # Verify worker.js imports from ./mooncue-playground.js and extract exact import names.
+    worker_js = (bundle_dir / "worker.js").read_text(encoding="utf-8")
+    worker_import_refs = re.findall(r"""\bfrom\s+["']([^"']+)["']""", worker_js)
+    assert "./mooncue-playground.js" in worker_import_refs, (
+        f"worker.js missing ./mooncue-playground.js import: {worker_import_refs}"
+    )
+    for ref in worker_import_refs:
+        resolve_relative_ref(bundle_dir, ref, "worker.js")
+
+    m = re.search(
+        r"""import\s*\{([^}]+)\}\s*from\s*["']\./mooncue-playground\.js["']""",
+        worker_js,
+        re.DOTALL,
+    )
+    assert m is not None, "could not parse named import list from worker.js"
+    worker_imports = [
+        item.strip().split(" as ")[0].strip()
+        for item in m.group(1).split(",")
+        if item.strip()
+    ]
+    assert sorted(worker_imports) == sorted(EXPECTED_EXPORTS), (
+        f"worker.js imports {worker_imports} do not match expected {list(EXPECTED_EXPORTS)}"
+    )
+
+    # Syntax-check JS files using Node.
+    for js_name in ("app.js", "worker.js", "mooncue-playground.js"):
+        proc = subprocess.run(
+            ["node", "--check", str(bundle_dir / js_name)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.returncode == 0, (
+            f"node --check failed for {js_name}:\n{proc.stdout}\n{proc.stderr}"
+        )
+
+    return worker_imports
+
+
+NODE_ESM_TEST_SCRIPT = r"""
+import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
+import { pathToFileURL } from "node:url";
+
+const bundleJsPath = process.env.MOONCUE_BUNDLE_JS;
+const workerImports = JSON.parse(process.env.MOONCUE_WORKER_IMPORTS);
+assert.ok(bundleJsPath, "MOONCUE_BUNDLE_JS env var missing");
+
+const mod = await import(pathToFileURL(bundleJsPath).href);
+
+// 1. Export parity check against worker.js
+const exportedNames = Object.keys(mod).sort();
+const expectedNames = [...workerImports].sort();
+assert.deepEqual(
+  exportedNames,
+  expectedNames,
+  `ESM exports ${JSON.stringify(exportedNames)} != worker.js imports ${JSON.stringify(expectedNames)}`,
+);
+for (const name of expectedNames) {
+  assert.equal(typeof mod[name], "function", `export ${name} must be a function`);
+}
+
+function parse(raw, label) {
+  assert.equal(typeof raw, "string", `${label}: expected string JSON envelope`);
+  return JSON.parse(raw);
+}
+
+// 2. eval_cue
+{
+  const rBasic = parse(mod.eval_cue("a: 1\nb: a + 2\n", "", false), "eval_cue basic");
+  assert.equal(rBasic.ok, true);
+  assert.match(rBasic.output, /a:\s*1/);
+  assert.match(rBasic.output, /b:\s*3/);
+
+  const rExpr = parse(mod.eval_cue("a: 10\nb: 32\n", "a + b", true), "eval_cue -e");
+  assert.equal(rExpr.ok, true);
+  assert.equal(rExpr.output.trim(), "42");
+
+  const rInc = parse(mod.eval_cue("port: int\n", "", true), "eval_cue concrete fail");
+  assert.equal(rInc.ok, false);
+  assert.ok(rInc.errors.length >= 1);
+  assert.equal(rInc.errors[0].kind, "Incomplete");
+  assert.deepEqual(rInc.errors[0].path, ["port"]);
+
+  const rSyn = parse(mod.eval_cue("a: [1, 2\n", "", false), "eval_cue syntax error");
+  assert.equal(rSyn.ok, false);
+  assert.equal(rSyn.errors[0].kind, "SyntaxError");
+  assert.equal(typeof rSyn.errors[0].line, "number");
+  assert.equal(typeof rSyn.errors[0].column, "number");
+}
+
+// 3. vet_data (json, yaml, cue, -d #Def, dotted key, invalid format)
+{
+  const schema = `
+#Server: {
+  host: string
+  port: int & >=1 & <=65535
+}
+server: #Server
+`;
+  const rJsonOk = parse(
+    mod.vet_data(schema, '{"server":{"host":"127.0.0.1","port":8080}}', "json", ""),
+    "vet_data json ok",
+  );
+  assert.equal(rJsonOk.ok, true);
+  assert.deepEqual(JSON.parse(rJsonOk.json), { server: { host: "127.0.0.1", port: 8080 } });
+  assert.match(rJsonOk.cue, /8080/);
+
+  const rJsonFail = parse(
+    mod.vet_data(schema, '{"server":{"host":"127.0.0.1","port":70000}}', "JSON", ""),
+    "vet_data json fail",
+  );
+  assert.equal(rJsonFail.ok, false);
+  assert.deepEqual(rJsonFail.errors[0].path, ["server", "port"]);
+  assert.equal(rJsonFail.errors[0].kind, "BoundsConflict");
+
+  const rDottedFail = parse(
+    mod.vet_data('"a.b": int & >0\n', '{"a.b": "nope"}', "json", ""),
+    "vet_data dotted path",
+  );
+  assert.equal(rDottedFail.ok, false);
+  assert.deepEqual(rDottedFail.errors[0].path, ["a.b"]);
+
+  const rYamlOk = parse(
+    mod.vet_data(schema, "server:\n  host: api.local\n  port: 443\n", "yaml", ""),
+    "vet_data yaml ok",
+  );
+  assert.equal(rYamlOk.ok, true);
+
+  const rYamlFail = parse(
+    mod.vet_data(schema, "server:\n  host: api.local\n  port: -5\n", "yaml", ""),
+    "vet_data yaml fail",
+  );
+  assert.equal(rYamlFail.ok, false);
+  assert.deepEqual(rYamlFail.errors[0].path, ["server", "port"]);
+
+  const rCueOk = parse(
+    mod.vet_data(schema, 'server: { host: "cue.local", port: 9090 }\n', "cue", ""),
+    "vet_data cue ok",
+  );
+  assert.equal(rCueOk.ok, true);
+
+  const rCueFail = parse(
+    mod.vet_data(schema, 'server: { host: 123, port: 9090 }\n', "cue", ""),
+    "vet_data cue fail",
+  );
+  assert.equal(rCueFail.ok, false);
+  assert.deepEqual(rCueFail.errors[0].path, ["server", "host"]);
+  assert.equal(rCueFail.errors[0].kind, "TypeConflict");
+
+  const rDefOk = parse(
+    mod.vet_data(schema, '{"host":"edge","port":8443}', "json", "#Server"),
+    "vet_data -d #Server ok",
+  );
+  assert.equal(rDefOk.ok, true);
+  assert.deepEqual(JSON.parse(rDefOk.json), { host: "edge", port: 8443 });
+
+  const rDefFail = parse(
+    mod.vet_data(schema, '{"host":"edge","port":8443,"extra":1}', "json", "#Server"),
+    "vet_data -d #Server closed fail",
+  );
+  assert.equal(rDefFail.ok, false);
+  assert.equal(rDefFail.errors[0].kind, "FieldNotAllowed");
+
+  const rBadFmt = parse(mod.vet_data(schema, "{}", "toml", ""), "vet_data invalid format");
+  assert.equal(rBadFmt.ok, false);
+  assert.equal(rBadFmt.errors[0].kind, "InvalidArg");
+}
+
+// 4. export_cue
+{
+  const src = 'env: "prod"\nreplicas: int | *3\n';
+  const rJson = parse(mod.export_cue(src, "json", 2), "export_cue json");
+  assert.equal(rJson.ok, true);
+  assert.deepEqual(JSON.parse(rJson.output), { env: "prod", replicas: 3 });
+
+  const rCompact = parse(mod.export_cue(src, "json", 0), "export_cue json indent=0");
+  assert.equal(rCompact.ok, true);
+  assert.equal(rCompact.output.includes("\n"), false);
+  assert.deepEqual(JSON.parse(rCompact.output), { env: "prod", replicas: 3 });
+
+  const rYaml = parse(mod.export_cue(src, "yaml", 2), "export_cue yaml");
+  assert.equal(rYaml.ok, true);
+  assert.match(rYaml.output, /env:\s*prod/);
+  assert.match(rYaml.output, /replicas:\s*3/);
+
+  const rCue = parse(mod.export_cue(src, "cue", 2), "export_cue cue");
+  assert.equal(rCue.ok, true);
+  assert.match(rCue.output, /env:\s*"prod"/);
+  assert.match(rCue.output, /replicas:\s*3/);
+
+  const rNegIndent = parse(mod.export_cue(src, "json", -1), "export_cue neg indent");
+  assert.equal(rNegIndent.ok, false);
+  assert.equal(rNegIndent.errors[0].kind, "InvalidArg");
+
+  const rBadOut = parse(mod.export_cue(src, "xml", 2), "export_cue bad format");
+  assert.equal(rBadOut.ok, false);
+  assert.equal(rBadOut.errors[0].kind, "InvalidArg");
+}
+
+// 5. format_cue (comment preservation + idempotence + source limit)
+{
+  const raw = "// header comment\na:1 // inline comment\nb:   2\n// eof comment\n";
+  const f1 = parse(mod.format_cue(raw), "format_cue 1");
+  assert.equal(f1.ok, true);
+  assert.ok(f1.output.includes("// header comment"));
+  assert.ok(f1.output.includes("// inline comment"));
+  assert.ok(f1.output.includes("// eof comment"));
+  assert.ok(f1.output.includes("a: 1"));
+  assert.ok(f1.output.includes("b: 2"));
+
+  const f2 = parse(mod.format_cue(f1.output), "format_cue 2 (idempotence)");
+  assert.equal(f2.ok, true);
+  assert.equal(f2.output, f1.output);
+
+  // Deeply nested parens and long 300-term binary '+' chain must return clean JSON errors.
+  const deepParens = "a: " + "(".repeat(200) + "1" + ")".repeat(200) + "\n";
+  const fParens = parse(mod.format_cue(deepParens), "format_cue deep parens");
+  assert.equal(fParens.ok, false);
+  assert.ok(
+    ["SyntaxError", "ResourceLimit"].includes(fParens.errors[0].kind),
+    `unexpected error kind for deep parens: ${JSON.stringify(fParens.errors)}`,
+  );
+
+  const longChain = "a: 1" + " + 1".repeat(300) + "\n";
+  const fChain = parse(mod.format_cue(longChain), "format_cue 300-term + chain");
+  assert.equal(fChain.ok, false);
+  assert.ok(
+    ["SyntaxError", "ResourceLimit"].includes(fChain.errors[0].kind),
+    `unexpected error kind for 300-term + chain: ${JSON.stringify(fChain.errors)}`,
+  );
+}
+
+// 6. inspect_lattice (all 5 states, independent lets/imports, conflict raw path, cross-file ref)
+{
+  const left = `import "strings"
+let localTag = "left-tag"
+onlyLeft: localTag
+anyField: _
+"a.b": int
+server: {
+  host: string & strings.MinRunes(3)
+  port: 80
+  mode: "http" | "https"
+}
+`;
+  const right = `let localTag = "right-tag"
+onlyRight: localTag
+anyField: 42
+"a.b": 7
+server: {
+  host: "api.local"
+  port: 443
+}
+`;
+  const r = parse(mod.inspect_lattice(left, right), "inspect_lattice 5-state");
+  assert.equal(r.ok, true);
+  assert.equal(r.unified_ok, false);
+
+  const byPath = new Map(r.rows.map((row) => [JSON.stringify(row.path), row]));
+
+  const rowAny = byPath.get(JSON.stringify(["anyField"]));
+  assert.ok(rowAny, "missing anyField row");
+  assert.equal(rowAny.left_state, "top");
+  assert.equal(rowAny.right_state, "concrete");
+  assert.equal(rowAny.unified_state, "concrete");
+  assert.equal(rowAny.converged, true);
+
+  const rowOnlyLeft = byPath.get(JSON.stringify(["onlyLeft"]));
+  assert.ok(rowOnlyLeft);
+  assert.equal(rowOnlyLeft.left_state, "concrete");
+  assert.equal(rowOnlyLeft.right_state, "absent");
+  assert.equal(rowOnlyLeft.left, '"left-tag"');
+
+  const rowOnlyRight = byPath.get(JSON.stringify(["onlyRight"]));
+  assert.ok(rowOnlyRight);
+  assert.equal(rowOnlyRight.left_state, "absent");
+  assert.equal(rowOnlyRight.right_state, "concrete");
+  assert.equal(rowOnlyRight.right, '"right-tag"');
+
+  const rowDotted = byPath.get(JSON.stringify(["a.b"]));
+  assert.ok(rowDotted, "raw dotted path ['a.b'] must not be split");
+  assert.deepEqual(rowDotted.path, ["a.b"]);
+  assert.equal(rowDotted.left_state, "constraint");
+  assert.equal(rowDotted.unified_state, "concrete");
+
+  const rowPort = byPath.get(JSON.stringify(["server", "port"]));
+  assert.ok(rowPort, "missing ['server', 'port'] conflict row");
+  assert.deepEqual(rowPort.path, ["server", "port"]);
+  assert.equal(rowPort.unified_state, "conflict");
+  assert.equal(rowPort.converged, false);
+  assert.ok(rowPort.errors.length >= 1);
+  assert.deepEqual(rowPort.errors[0].path, ["server", "port"]);
+
+  const rowMode = byPath.get(JSON.stringify(["server", "mode"]));
+  assert.ok(rowMode);
+  assert.equal(rowMode.left_state, "constraint");
+  assert.equal(rowMode.right_state, "absent");
+  assert.equal(rowMode.unified_state, "constraint");
+  assert.equal(rowMode.converged, false);
+
+  // Cross-file reference: right fails alone (UndefinedRef), merged A & B succeeds!
+  const leftCross = `basePort: 8000
+server: port: int & >=1 & <=65535
+`;
+  const rightCross = `server: port: basePort + 80
+`;
+  const rCross = parse(mod.inspect_lattice(leftCross, rightCross), "inspect_lattice cross-file");
+  assert.equal(rCross.ok, true);
+  assert.equal(rCross.unified_ok, true);
+  assert.equal(rCross.unified_errors.length, 0);
+  assert.ok(
+    rCross.right_errors.some((e) => e.kind === "UndefinedRef"),
+    `expected right_errors to include UndefinedRef, got ${JSON.stringify(rCross.right_errors)}`,
+  );
+  const crossPort = rCross.rows.find(
+    (row) => JSON.stringify(row.path) === JSON.stringify(["server", "port"]),
+  );
+  assert.ok(crossPort, "missing ['server', 'port'] row in cross-file inspect");
+  assert.equal(crossPort.left_state, "constraint");
+  assert.equal(crossPort.right_state, "conflict");
+  assert.equal(crossPort.unified_state, "concrete");
+  assert.equal(crossPort.unified, "8080");
+  assert.equal(crossPort.converged, true);
+
+  // Collapsed unified struct must NOT inherit single-side UndefinedRef or duplicate ["x", "x"].
+  const rCollapsed = parse(
+    mod.inspect_lattice("x: y\nbad: 1\n", "y: 2\nbad: 3\n"),
+    "inspect_lattice collapsed cross-ref + conflict",
+  );
+  assert.equal(rCollapsed.ok, true);
+  assert.equal(rCollapsed.unified_ok, false);
+  assert.equal(rCollapsed.unified_errors.length, 1);
+  assert.deepEqual(rCollapsed.unified_errors[0].path, ["bad"]);
+  assert.equal(rCollapsed.unified_errors[0].kind, "ValueConflict");
+  const collapsedByPath = new Map(
+    rCollapsed.rows.map((row) => [JSON.stringify(row.path), row]),
+  );
+  const rowX = collapsedByPath.get(JSON.stringify(["x"]));
+  assert.ok(rowX, "missing ['x'] row");
+  assert.equal(rowX.left_state, "conflict");
+  assert.notEqual(rowX.unified_state, "conflict");
+  assert.equal(rowX.unified, "(unavailable due to conflict)");
+  assert.deepEqual(rowX.errors, []);
+  const rowBad = collapsedByPath.get(JSON.stringify(["bad"]));
+  assert.ok(rowBad, "missing ['bad'] row");
+  assert.equal(rowBad.unified_state, "conflict");
+  assert.deepEqual(rowBad.errors[0].path, ["bad"]);
+  assert.ok(
+    !JSON.stringify(rCollapsed).includes('["x","x"]'),
+    "duplicated path ['x','x'] must never appear",
+  );
+
+  // List element conflicts must show concrete/constraint left & right values (not absent).
+  const rListFixed = parse(
+    mod.inspect_lattice("x: [1, 2]\n", "x: [1, 3]\n"),
+    "inspect_lattice fixed list conflict",
+  );
+  assert.equal(rListFixed.ok, true);
+  const rowList1 = rListFixed.rows.find(
+    (row) => JSON.stringify(row.path) === JSON.stringify(["x", "1"]),
+  );
+  assert.ok(rowList1, "missing ['x', '1'] row");
+  assert.equal(rowList1.left, "2");
+  assert.equal(rowList1.left_state, "concrete");
+  assert.equal(rowList1.right, "3");
+  assert.equal(rowList1.right_state, "concrete");
+  assert.equal(rowList1.unified_state, "conflict");
+
+  const rListOpen = parse(
+    mod.inspect_lattice("x: [...int]\n", 'x: [1, "bad"]\n'),
+    "inspect_lattice open list tail conflict",
+  );
+  assert.equal(rListOpen.ok, true);
+  const rowOpen1 = rListOpen.rows.find(
+    (row) => JSON.stringify(row.path) === JSON.stringify(["x", "1"]),
+  );
+  assert.ok(rowOpen1, "missing ['x', '1'] open list row");
+  assert.equal(rowOpen1.left, "int");
+  assert.equal(rowOpen1.left_state, "constraint");
+  assert.equal(rowOpen1.right, '"bad"');
+  assert.equal(rowOpen1.right_state, "concrete");
+  assert.equal(rowOpen1.unified_state, "conflict");
+
+  // Open list tail with concrete scalar (`a: [...1]` vs `a: [2]`) MUST be "constraint", NEVER "concrete"!
+  const rListTailLit = parse(
+    mod.inspect_lattice("a: [...1]\n", "a: [2]\n"),
+    "inspect_lattice open list tail literal conflict",
+  );
+  assert.equal(rListTailLit.ok, true);
+  assert.equal(rListTailLit.unified_ok, false);
+  const rowTailLit = rListTailLit.rows.find(
+    (row) => JSON.stringify(row.path) === JSON.stringify(["a", "0"]),
+  );
+  assert.ok(rowTailLit, "missing ['a', '0'] open list tail literal row");
+  assert.equal(rowTailLit.left, "1");
+  assert.equal(rowTailLit.left_state, "constraint");
+  assert.equal(rowTailLit.right, "2");
+  assert.equal(rowTailLit.right_state, "concrete");
+  assert.equal(rowTailLit.unified_state, "conflict");
+
+  // Optional Bottom field (`a: { x?: _|_ }`) must NOT mark parent struct `a` as conflict.
+  const rOptBottom = parse(
+    mod.inspect_lattice("a: { x?: _|_ }\n", "a: 42\n"),
+    "inspect_lattice optional bottom field",
+  );
+  assert.equal(rOptBottom.ok, true);
+  const rowA = rOptBottom.rows.find(
+    (row) => JSON.stringify(row.path) === JSON.stringify(["a"]),
+  );
+  assert.ok(rowA, "missing ['a'] row");
+  assert.notEqual(rowA.left_state, "conflict");
+  assert.equal(rowA.left_state, "constraint");
+  assert.equal(rowA.right_state, "concrete");
+  assert.equal(rowA.unified_state, "conflict");
+}
+
+// 7. import_json_schema_api & export_json_schema_api (round-trip vet accept/reject + fail-closed bytes)
+{
+  const schema2020 = JSON.stringify({
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    required: ["name", "port"],
+    properties: {
+      name: { type: "string", minLength: 3, pattern: "^[a-z][a-z0-9-]*$" },
+      port: { type: "integer", minimum: 1, maximum: 65535 },
+    },
+  });
+  const imp = parse(
+    mod.import_json_schema_api(schema2020, "#Service"),
+    "import_json_schema_api",
+  );
+  assert.equal(imp.ok, true);
+  assert.ok(imp.cue.includes("#Service:"));
+
+  // Round-trip vet: accept valid & reject invalid
+  const vetOk = parse(
+    mod.vet_data(imp.cue, '{"name":"billing-api","port":8080}', "json", "#Service"),
+    "round-trip vet accept",
+  );
+  assert.equal(vetOk.ok, true);
+
+  const vetBad = parse(
+    mod.vet_data(imp.cue, '{"name":"X","port":70000}', "json", "#Service"),
+    "round-trip vet reject",
+  );
+  assert.equal(vetBad.ok, false);
+  assert.ok(vetBad.errors.length >= 2);
+
+  // Export CUE -> JSON Schema Draft 2020-12
+  const cueDef = `#App: {\n  name: string\n  port: int & >=1 & <=65535\n}\n`;
+  const exp = parse(
+    mod.export_json_schema_api(cueDef, "#App"),
+    "export_json_schema_api",
+  );
+  assert.equal(exp.ok, true);
+  const expObj = JSON.parse(exp.schema);
+  assert.ok(String(expObj.$schema || "").includes("2020-12"));
+  assert.ok(expObj.properties && expObj.properties.port);
+
+  // Fail-closed on unsupported bytes type
+  const expBytes = parse(
+    mod.export_json_schema_api("#Raw: { blob: bytes }\n", "#Raw"),
+    "export_json_schema_api fail-closed bytes",
+  );
+  assert.equal(expBytes.ok, false);
+  assert.ok(expBytes.errors.length >= 1);
+}
+
+// 8. stress_preset (all 4 presets < 2s + guardrail_triggered + immediate valid follow-up)
+{
+  const cases = [
+    ["disjunction_bomb", ["ResourceLimit"]],
+    ["cycle_loop", ["CycleError"]],
+    ["deep_nesting", ["SyntaxError", "ResourceLimit"]],
+    ["regex_redos", ["RegexConflict"]],
+  ];
+  for (const [preset, allowedKinds] of cases) {
+    const t0 = performance.now();
+    const r = parse(mod.stress_preset(preset), `stress_preset(${preset})`);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(
+      elapsedMs < 2000,
+      `stress_preset(${preset}) took ${elapsedMs.toFixed(1)}ms (>= 2000ms limit)`,
+    );
+    assert.equal(r.ok, false, `stress_preset(${preset}) must return ok: false`);
+    assert.equal(r.preset, preset);
+    assert.equal(r.guardrail_triggered, true);
+    assert.ok(r.source.length > 0);
+    assert.ok(r.errors.length >= 1);
+    assert.ok(
+      allowedKinds.includes(r.errors[0].kind),
+      `stress_preset(${preset}) returned kind ${r.errors[0].kind}, expected one of ${allowedKinds.join(", ")}`,
+    );
+
+    // Immediately verify valid follow-up eval succeeds cleanly
+    const follow = parse(
+      mod.eval_cue("recovered: true\nvalue: 40 + 2\n", "", true),
+      `follow-up after ${preset}`,
+    );
+    assert.equal(follow.ok, true);
+    assert.match(follow.output, /value:\s*42/);
+  }
+
+  const unknown = parse(mod.stress_preset("does_not_exist"), "stress_preset unknown");
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.guardrail_triggered, false);
+  assert.equal(unknown.errors[0].kind, "InvalidArg");
+}
+
+// 9. Upfront max_source_bytes guardrails on raw def_name / padded expr / format / preset_name
+{
+  const hugeDef = "#" + "a".repeat(1048586);
+  const hugeExpr = "a" + " ".repeat(1048586);
+
+  const rEval = parse(mod.eval_cue("a: 1", hugeExpr, true), "oversized padded expr");
+  assert.equal(rEval.ok, false);
+  assert.equal(rEval.errors[0].kind, "ResourceLimit");
+
+  const rImp = parse(
+    mod.import_json_schema_api('{"type":"integer"}', hugeDef),
+    "oversized import def_name",
+  );
+  assert.equal(rImp.ok, false);
+  assert.equal(rImp.errors[0].kind, "ResourceLimit");
+
+  const rExpSchema = parse(
+    mod.export_json_schema_api("#A: { a: int }", hugeDef),
+    "oversized export_json_schema def_name",
+  );
+  assert.equal(rExpSchema.ok, false);
+  assert.equal(rExpSchema.errors[0].kind, "ResourceLimit");
+
+  const rVetDef = parse(
+    mod.vet_data("a: 1", "{}", "json", hugeDef),
+    "oversized vet def_name",
+  );
+  assert.equal(rVetDef.ok, false);
+  assert.equal(rVetDef.errors[0].kind, "ResourceLimit");
+
+  const rVetFmt = parse(
+    mod.vet_data("a: 1", "{}", hugeDef, ""),
+    "oversized vet data_format",
+  );
+  assert.equal(rVetFmt.ok, false);
+  assert.equal(rVetFmt.errors[0].kind, "ResourceLimit");
+
+  const rExpFmt = parse(
+    mod.export_cue("a: 1", hugeDef, 2),
+    "oversized export out_format",
+  );
+  assert.equal(rExpFmt.ok, false);
+  assert.equal(rExpFmt.errors[0].kind, "ResourceLimit");
+
+  const rawStress = mod.stress_preset(hugeDef);
+  assert.ok(rawStress.length < 4096, "oversized preset_name must not be echoed verbatim");
+  const rStress = parse(rawStress, "oversized stress preset_name");
+  assert.equal(rStress.ok, false);
+  assert.equal(rStress.guardrail_triggered, false);
+  assert.equal(rStress.errors[0].kind, "ResourceLimit");
+
+  // 750,000 NUL bytes (< max_source_bytes) must NOT expand into a 9 MB JSON error response.
+  const nul750k = "\0".repeat(750000);
+  const rawNulStress = mod.stress_preset(nul750k);
+  assert.ok(
+    Buffer.byteLength(rawNulStress, "utf8") < 4096,
+    `750k NUL stress_preset response too large: ${Buffer.byteLength(rawNulStress, "utf8")} bytes`,
+  );
+  const rNulStress = parse(rawNulStress, "750k NUL stress_preset");
+  assert.equal(rNulStress.ok, false);
+  assert.ok(["InvalidArg", "ResourceLimit"].includes(rNulStress.errors[0].kind));
+}
+
+// 10. PlaygroundWorkerClient boot-error, crash-after-ready retry cap, timeout, and stale write-back behavioral tests
+{
+  const fs = await import("node:fs");
+  const appPath = process.env.MOONCUE_APP_JS;
+  assert.ok(appPath, "MOONCUE_APP_JS env var missing");
+  const appSrc = fs.readFileSync(appPath, "utf8").replace(/\r\n/g, "\n");
+  const startIdx = appSrc.indexOf("const MAX_AUTO_WORKER_RETRIES");
+  const endIdx = appSrc.indexOf("// ============================================================================\n// DOM Helpers");
+  assert.ok(startIdx >= 0 && endIdx > startIdx, "could not locate PlaygroundWorkerClient in app.js");
+  const clientCode = appSrc.slice(startIdx, endIdx);
+
+  function createFakeClock() {
+    let now = 0;
+    let nextTimerId = 1;
+    const timers = new Map();
+    return {
+      setTimeout(fn, delay = 0) {
+        const id = nextTimerId++;
+        timers.set(id, { id, fn, runAt: now + Math.max(0, Number(delay) || 0) });
+        return id;
+      },
+      clearTimeout(id) {
+        timers.delete(id);
+      },
+      advance(ms) {
+        const target = now + ms;
+        while (true) {
+          let earliest = null;
+          for (const t of timers.values()) {
+            if (t.runAt <= target && (!earliest || t.runAt < earliest.runAt)) {
+              earliest = t;
+            }
+          }
+          if (!earliest) {
+            break;
+          }
+          timers.delete(earliest.id);
+          now = earliest.runAt;
+          earliest.fn();
+        }
+        now = target;
+      },
+      pendingCount() {
+        return timers.size;
+      },
+    };
+  }
+
+  // 10a. PlaygroundWorkerClient pre-ready error + crash-right-after-ready retry cap + real-response reset
+  {
+    const clock = createFakeClock();
+    let spawnCount = 0;
+    let lastWorker = null;
+    class FakeWorker {
+      constructor() {
+        spawnCount += 1;
+        this.listeners = new Map();
+        this.terminated = false;
+        this.posted = [];
+        lastWorker = this;
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      emit(type, ev) {
+        for (const fn of this.listeners.get(type) || []) fn(ev);
+      }
+      postMessage(msg) {
+        this.posted.push(msg);
+      }
+      terminate() {
+        this.terminated = true;
+      }
+    }
+
+    const statuses = [];
+    const makeClient = new Function(
+      "Worker",
+      "WATCHDOG_TIMEOUT_MS",
+      "setTimeout",
+      "clearTimeout",
+      `${clientCode}\nreturn PlaygroundWorkerClient;`,
+    );
+    const ClientClass = makeClient(FakeWorker, 5000, clock.setTimeout, clock.clearTimeout);
+    const client = new ClientClass((kind, text) => statuses.push({ kind, text }));
+    assert.equal(spawnCount, 1);
+
+    // Trigger pre-ready load error -> must NOT auto-respawn, must remain in err state
+    lastWorker.emit("error", { message: "Module not found", preventDefault() {} });
+    assert.equal(spawnCount, 1, "pre-ready load error must not auto-respawn");
+    assert.equal(client.worker, null);
+    assert.equal(client.failed, true);
+    assert.equal(statuses[statuses.length - 1].kind, "err");
+
+    // Subsequent call while failed must NOT respawn or overwrite err status
+    const callRes = await client.call("vet", "eval_cue", { source: "a: 1" });
+    assert.equal(spawnCount, 1, "call() while failed must not respawn");
+    assert.equal(callRes.result.ok, false);
+    assert.equal(callRes.timedOut, false);
+    assert.equal(statuses[statuses.length - 1].kind, "err");
+
+    // Manual restart() resets failed state, then test crash-right-after-ready loop:
+    // "ready" alone must NOT reset consecutiveErrors, so crashes hit MAX_AUTO_WORKER_RETRIES (2).
+    client.restart();
+    assert.equal(spawnCount, 2);
+    assert.equal(client.failed, false);
+
+    // Crash #1 after ready -> retry #1 scheduled (consecutiveErrors = 1)
+    lastWorker.emit("message", { data: { type: "ready" } });
+    assert.equal(client.ready, true);
+    lastWorker.emit("error", { message: "crash 1", preventDefault() {} });
+    assert.equal(client.failed, false);
+    assert.equal(client.consecutiveErrors, 1);
+    clock.advance(600);
+    assert.equal(spawnCount, 3, "retry #1 should spawn");
+
+    // Crash #2 right after ready -> consecutiveErrors must NOT have been reset by "ready"!
+    lastWorker.emit("message", { data: { type: "ready" } });
+    assert.equal(client.consecutiveErrors, 1, "ready must not reset consecutiveErrors");
+    lastWorker.emit("error", { message: "crash 2", preventDefault() {} });
+    assert.equal(client.failed, false);
+    assert.equal(client.consecutiveErrors, 2);
+    clock.advance(1100);
+    assert.equal(spawnCount, 4, "retry #2 should spawn");
+
+    // Crash #3 right after ready -> exceeds MAX_AUTO_WORKER_RETRIES (2) -> fatal failed state!
+    lastWorker.emit("message", { data: { type: "ready" } });
+    assert.equal(client.consecutiveErrors, 2);
+    lastWorker.emit("error", { message: "crash 3", preventDefault() {} });
+    assert.equal(client.failed, true, "3rd consecutive crash-after-ready must stop retrying");
+    assert.equal(client.worker, null);
+    clock.advance(5000);
+    assert.equal(spawnCount, 4, "no further auto-respawns after retry cap");
+
+    // Verify a real request response DOES reset consecutiveErrors back to 0.
+    client.restart();
+    assert.equal(spawnCount, 5);
+    lastWorker.emit("message", { data: { type: "ready" } });
+    lastWorker.emit("error", { message: "transient crash", preventDefault() {} });
+    assert.equal(client.consecutiveErrors, 1);
+    clock.advance(600);
+    assert.equal(spawnCount, 6);
+    lastWorker.emit("message", { data: { type: "ready" } });
+    const okProm = client.call("vet", "eval_cue", { source: "a: 1" });
+    const reqId = lastWorker.posted[0].id;
+    lastWorker.emit("message", {
+      data: { id: reqId, action: "eval_cue", result: { ok: true, output: "a: 1\n" }, durationMs: 1 },
+    });
+    const okResp = await okProm;
+    assert.equal(okResp.result.ok, true);
+    assert.equal(okResp.timedOut, false);
+    assert.equal(okResp.interrupted, false);
+    assert.equal(client.consecutiveErrors, 0, "real request response must reset consecutiveErrors");
+
+    // Per-request watchdog timeout attribution: ONLY the timed-out request gets
+    // timedOut: true; sibling queued/in-flight requests get interrupted: true.
+    const slowReqProm = client.call("vet", "vet_data", { schema: "a: 1" }, 5000);
+    clock.advance(1000);
+    const peerReqProm = client.call("lattice", "inspect_lattice", { left: "a: 1", right: "b: 2" }, 5000);
+    clock.advance(4000);
+    const [slowResp, peerResp] = await Promise.all([slowReqProm, peerReqProm]);
+    assert.equal(slowResp.timedOut, true, "timed-out request must have timedOut: true");
+    assert.equal(slowResp.interrupted, false, "timed-out request must have interrupted: false");
+    assert.equal(slowResp.cancelled, false, "timed-out request must have cancelled: false");
+    assert.equal(peerResp.timedOut, false, "sibling queued request must NOT be blamed for timeout");
+    assert.equal(peerResp.interrupted, true, "sibling queued request must have interrupted: true");
+    assert.equal(peerResp.cancelled, false, "sibling queued request must have cancelled: false");
+    assert.equal(peerResp.message, "Request interrupted by worker restart");
+
+    client.terminate("done");
+  }
+
+  // 10b. Full app.js behavioral tests against mock DOM:
+  //      - Stale format_cue / import_json_schema / export_json_schema write-back rejection
+  //      - Watchdog timeout transitioning Schema / Vet / Lattice / Format / Stress panels out of "…"-states
+  {
+    const clock = createFakeClock();
+    const elements = new Map();
+
+    class FakeClassList {
+      constructor(el) {
+        this.el = el;
+        this.set = new Set();
+      }
+      add(...cls) {
+        for (const c of cls) this.set.add(c);
+        this.el._className = [...this.set].join(" ");
+      }
+      remove(...cls) {
+        for (const c of cls) this.set.delete(c);
+        this.el._className = [...this.set].join(" ");
+      }
+      toggle(c, force) {
+        const shouldHave = force === undefined ? !this.set.has(c) : Boolean(force);
+        if (shouldHave) this.set.add(c);
+        else this.set.delete(c);
+        this.el._className = [...this.set].join(" ");
+      }
+      contains(c) {
+        return this.set.has(c);
+      }
+    }
+
+    class FakeElement {
+      constructor(tag, id = "") {
+        this.tagName = tag.toUpperCase();
+        this.id = id;
+        this.value = "";
+        this.disabled = false;
+        this._textContent = "";
+        this._className = "";
+        this.classList = new FakeClassList(this);
+        this.dataset = {};
+        this.style = {};
+        this.attributes = new Map();
+        this.children = [];
+        this.listeners = new Map();
+      }
+      get className() {
+        return this._className;
+      }
+      set className(val) {
+        this._className = String(val || "");
+        this.classList.set = new Set(this._className.split(/\s+/).filter(Boolean));
+      }
+      get textContent() {
+        if (this.children.length > 0) {
+          return this.children.map((c) => c.textContent).join(" ");
+        }
+        return this._textContent;
+      }
+      set textContent(val) {
+        this._textContent = String(val ?? "");
+        this.children = [];
+      }
+      get childElementCount() {
+        return this.children.length;
+      }
+      append(...nodes) {
+        for (const n of nodes) this.children.push(n);
+      }
+      appendChild(node) {
+        this.children.push(node);
+        return node;
+      }
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      dispatch(type, ev = {}) {
+        for (const fn of this.listeners.get(type) || []) fn(ev);
+      }
+    }
+
+    const tabBtns = ["vet", "lattice", "schema"].map((view) => {
+      const btn = new FakeElement("button", `tab-${view}`);
+      btn.dataset.view = view;
+      elements.set(btn.id, btn);
+      return btn;
+    });
+    const stressBtns = ["disjunction_bomb", "cycle_loop", "deep_nesting", "regex_redos"].map(
+      (preset) => {
+        const btn = new FakeElement("button", `btn-stress-${preset}`);
+        btn.dataset.stress = preset;
+        elements.set(btn.id, btn);
+        return btn;
+      },
+    );
+
+    const fakeDocument = {
+      getElementById(id) {
+        if (!elements.has(id)) {
+          elements.set(id, new FakeElement("div", id));
+        }
+        return elements.get(id);
+      },
+      querySelectorAll(sel) {
+        if (sel === ".tab-btn") return tabBtns;
+        if (sel === "[data-stress]") return stressBtns;
+        return [];
+      },
+      createElement(tag) {
+        return new FakeElement(tag);
+      },
+    };
+
+    // Pre-seed default select/input values matching index.html
+    fakeDocument.getElementById("vet-preset").value = "k8s";
+    fakeDocument.getElementById("vet-data-format").value = "json";
+    fakeDocument.getElementById("vet-export-format").value = "json";
+    fakeDocument.getElementById("vet-indent").value = "2";
+    fakeDocument.getElementById("lattice-preset").value = "overlay";
+    fakeDocument.getElementById("schema-def-name").value = "#ServiceManifest";
+
+    let activeWorker = null;
+    const postedRequests = [];
+    class ControllerFakeWorker {
+      constructor() {
+        this.listeners = new Map();
+        this.terminated = false;
+        activeWorker = this;
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      emit(type, ev) {
+        for (const fn of this.listeners.get(type) || []) fn(ev);
+      }
+      postMessage(msg) {
+        postedRequests.push({ worker: this, msg });
+      }
+      terminate() {
+        this.terminated = true;
+      }
+    }
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve();
+      }
+    };
+
+    const copiedTexts = [];
+    const fakeNavigator = {
+      clipboard: {
+        writeText(text) {
+          copiedTexts.push(text);
+          return Promise.resolve();
+        },
+      },
+    };
+
+    const runApp = new Function(
+      "document",
+      "navigator",
+      "Worker",
+      "requestAnimationFrame",
+      "setTimeout",
+      "clearTimeout",
+      appSrc,
+    );
+    runApp(
+      fakeDocument,
+      fakeNavigator,
+      ControllerFakeWorker,
+      () => {},
+      clock.setTimeout,
+      clock.clearTimeout,
+    );
+
+    activeWorker.emit("message", { data: { type: "ready" } });
+
+    // Drain initial boot requests cleanly
+    const respondLast = (action, result) => {
+      for (let i = postedRequests.length - 1; i >= 0; i--) {
+        const entry = postedRequests[i];
+        if (entry.msg.action === action && !entry.replied && !entry.worker.terminated) {
+          entry.replied = true;
+          entry.worker.emit("message", {
+            data: { id: entry.msg.id, action, result, durationMs: 2 },
+          });
+          return entry.msg.id;
+        }
+      }
+      throw new Error(`No pending request found for action ${action}`);
+    };
+
+    respondLast("vet_data", { ok: true, cue: "ok: true\n", json: '{"ok":true}' });
+    respondLast("inspect_lattice", {
+      ok: true,
+      unified_ok: true,
+      unified_output: "ok: true\n",
+      left_errors: [],
+      right_errors: [],
+      unified_errors: [],
+      rows: [],
+    });
+    respondLast("import_json_schema", { ok: true, cue: "#ServiceManifest: {}\n" });
+    await flushMicrotasks();
+
+    // (1) Stale format_cue write-back in Live vet must be dropped when user edits before reply.
+    const vetSchemaEl = fakeDocument.getElementById("vet-schema-editor");
+    vetSchemaEl.value = "a:1";
+    vetSchemaEl.dispatch("input");
+    fakeDocument.getElementById("btn-vet-format").dispatch("click");
+    // User types newer input before format_cue finishes!
+    vetSchemaEl.value = "a: 999 // user newest edit";
+    vetSchemaEl.dispatch("input");
+    respondLast("format_cue", { ok: true, output: "a: 1\n" });
+    await flushMicrotasks();
+    assert.equal(
+      vetSchemaEl.value,
+      "a: 999 // user newest edit",
+      "stale format_cue write-back must not overwrite newer vet schema input",
+    );
+
+    // (2) Stale import_json_schema write-back must be dropped when source OR target changes!
+    const schemaJsonEl = fakeDocument.getElementById("schema-json-editor");
+    const schemaCueEl = fakeDocument.getElementById("schema-cue-editor");
+    const schemaStatusEl = fakeDocument.getElementById("schema-status-pill");
+    const schemaErrorsWrapEl = fakeDocument.getElementById("schema-errors-wrap");
+    const schemaErrorsBodyEl = fakeDocument.getElementById("schema-errors-body");
+
+    // 2a. Source edited while importing
+    schemaCueEl.value = "#KeepCue: { keep: 1 }\n";
+    schemaCueEl.dispatch("input");
+    fakeDocument.getElementById("btn-import-schema").dispatch("click");
+    assert.equal(schemaStatusEl.textContent, "Importing…");
+    schemaJsonEl.value = '{"type":"number"}';
+    schemaJsonEl.dispatch("input");
+    respondLast("import_json_schema", { ok: true, cue: "#StaleImport: {}\n" });
+    await flushMicrotasks();
+    assert.equal(
+      schemaCueEl.value,
+      "#KeepCue: { keep: 1 }\n",
+      "stale import_json_schema must not overwrite target when source changed",
+    );
+    assert.notEqual(
+      schemaStatusEl.textContent,
+      "Importing…",
+      "stale discarded import must not leave status stuck on Importing…",
+    );
+
+    // 2b. Target edited while importing
+    fakeDocument.getElementById("btn-import-schema").dispatch("click");
+    schemaCueEl.value = "#UserTypedCue: { v: 2 }\n";
+    schemaCueEl.dispatch("input");
+    respondLast("import_json_schema", { ok: true, cue: "#StaleImport2: {}\n" });
+    await flushMicrotasks();
+    assert.equal(
+      schemaCueEl.value,
+      "#UserTypedCue: { v: 2 }\n",
+      "stale import_json_schema must not overwrite newer target editor edits",
+    );
+
+    // 2c. Stale export_json_schema write-back must be dropped when target changed
+    fakeDocument.getElementById("btn-export-schema").dispatch("click");
+    schemaJsonEl.value = '{"userNewest": true}';
+    schemaJsonEl.dispatch("input");
+    respondLast("export_json_schema", { ok: true, schema: '{"staleExport": true}' });
+    await flushMicrotasks();
+    assert.equal(
+      schemaJsonEl.value,
+      '{"userNewest": true}',
+      "stale export_json_schema must not overwrite newer JSON schema edits",
+    );
+
+    // 2d. Stale import_json_schema & export_json_schema write-backs must be dropped
+    //     when schema-def-name changes from #Old -> #New mid-flight!
+    const schemaDefNameEl = fakeDocument.getElementById("schema-def-name");
+    schemaDefNameEl.value = "#Old";
+    schemaDefNameEl.dispatch("input");
+    schemaCueEl.value = "#OriginalCue: { keep: 1 }\n";
+    schemaCueEl.dispatch("input");
+    fakeDocument.getElementById("btn-import-schema").dispatch("click");
+    assert.equal(schemaStatusEl.textContent, "Importing…");
+    // User changes defName from #Old -> #New while import is in flight
+    schemaDefNameEl.value = "#New";
+    schemaDefNameEl.dispatch("input");
+    respondLast("import_json_schema", { ok: true, cue: "#Old: { stale: true }\n" });
+    await flushMicrotasks();
+    assert.equal(
+      schemaCueEl.value,
+      "#OriginalCue: { keep: 1 }\n",
+      "stale import_json_schema must not write back #Old CUE after defName changed to #New",
+    );
+    assert.equal(schemaStatusEl.textContent, "Stale (discarded)");
+
+    // Same for export_json_schema when defName changes #Old -> #New mid-flight
+    schemaDefNameEl.value = "#Old";
+    schemaDefNameEl.dispatch("input");
+    schemaJsonEl.value = '{"keepJson": true}';
+    schemaJsonEl.dispatch("input");
+    fakeDocument.getElementById("btn-export-schema").dispatch("click");
+    assert.equal(schemaStatusEl.textContent, "Exporting…");
+    schemaDefNameEl.value = "#New";
+    schemaDefNameEl.dispatch("input");
+    respondLast("export_json_schema", { ok: true, schema: '{"title":"StaleOld"}' });
+    await flushMicrotasks();
+    assert.equal(
+      schemaJsonEl.value,
+      '{"keepJson": true}',
+      "stale export_json_schema must not write back #Old schema after defName changed to #New",
+    );
+    assert.equal(schemaStatusEl.textContent, "Stale (discarded)");
+
+    // 2e. Non-stale import_json_schema still writes back cleanly
+    fakeDocument.getElementById("btn-import-schema").dispatch("click");
+    respondLast("import_json_schema", { ok: true, cue: "#FreshImport: { ok: true }\n" });
+    await flushMicrotasks();
+    assert.equal(schemaCueEl.value, "#FreshImport: { ok: true }\n");
+    assert.equal(schemaStatusEl.textContent, "Imported → CUE");
+
+    // (3) Watchdog timeout must transition Schema panel OUT of "Importing…" into timeout error!
+    fakeDocument.getElementById("btn-import-schema").dispatch("click");
+    assert.equal(schemaStatusEl.textContent, "Importing…");
+    clock.advance(8500);
+    await flushMicrotasks();
+    assert.notEqual(
+      schemaStatusEl.textContent,
+      "Importing…",
+      "watchdog timeout must never leave schema panel stuck on Importing…",
+    );
+    assert.match(schemaStatusEl.textContent, /Timed Out/i);
+    assert.ok(schemaStatusEl.classList.contains("status-err"));
+    assert.equal(schemaErrorsWrapEl.classList.contains("hidden"), false);
+    assert.match(schemaErrorsBodyEl.textContent, /timed out/i);
+
+    // Also verify Export JSON Schema, Live vet, Lattice, Format, and Stress Lab on watchdog timeout!
+    activeWorker.emit("message", { data: { type: "ready" } });
+    fakeDocument.getElementById("btn-export-schema").dispatch("click");
+    assert.equal(schemaStatusEl.textContent, "Exporting…");
+    clock.advance(8500);
+    await flushMicrotasks();
+    assert.match(schemaStatusEl.textContent, /Timed Out/i);
+
+    const vetStatusEl = fakeDocument.getElementById("vet-status-pill");
+    fakeDocument.getElementById("btn-vet-run").dispatch("click");
+    assert.equal(vetStatusEl.textContent, "Validating…");
+    clock.advance(8500);
+    await flushMicrotasks();
+    assert.match(vetStatusEl.textContent, /Timed Out/i);
+
+    const latticeSummaryEl = fakeDocument.getElementById("lattice-summary-pill");
+    fakeDocument.getElementById("btn-lattice-run").dispatch("click");
+    assert.equal(latticeSummaryEl.textContent, "Inspecting…");
+    clock.advance(8500);
+    await flushMicrotasks();
+    assert.match(latticeSummaryEl.textContent, /Timed Out/i);
+
+    const stressStatusEl = fakeDocument.getElementById("stress-status-pill");
+    stressBtns[0].dispatch("click");
+    assert.match(stressStatusEl.textContent, /Running/);
+    clock.advance(8500);
+    await flushMicrotasks();
+    assert.match(stressStatusEl.textContent, /Timed Out/i);
+    assert.match(fakeDocument.getElementById("stress-guardrail").textContent, /Timeout/i);
+
+    // (4) Concurrent panel requests when one request hits watchdog:
+    //     ONLY the timed-out panel reports Timed Out; sibling panels transition cleanly
+    //     to "Interrupted" AND clear stale previous-run output so it cannot be copied!
+    activeWorker.emit("message", { data: { type: "ready" } });
+
+    // Seed both Vet and Lattice panels with valid prior outputs and verify Copy works before interrupt.
+    const vetOutputPreEl = fakeDocument.getElementById("vet-output-pre");
+    const vetCopyBtnEl = fakeDocument.getElementById("btn-vet-copy");
+    const vetErrorsWrapEl = fakeDocument.getElementById("vet-errors-wrap");
+    const vetErrorsBodyEl = fakeDocument.getElementById("vet-errors-body");
+    const latticeUnifiedPreEl = fakeDocument.getElementById("lattice-unified-pre");
+    const latticeRowsBodyEl = fakeDocument.getElementById("lattice-rows-body");
+    const latticeCopyBtnEl = fakeDocument.getElementById("btn-lattice-copy");
+    const latticeErrorsWrapEl = fakeDocument.getElementById("lattice-errors-wrap");
+    const latticeErrorsBodyEl = fakeDocument.getElementById("lattice-errors-body");
+
+    fakeDocument.getElementById("btn-vet-run").dispatch("click");
+    respondLast("vet_data", { ok: true, cue: "stale_vet: 1\n", json: '{"stale_vet":1}' });
+    fakeDocument.getElementById("btn-lattice-run").dispatch("click");
+    respondLast("inspect_lattice", {
+      ok: true,
+      unified_ok: true,
+      unified_output: "stale_lattice: 1\n",
+      left_errors: [],
+      right_errors: [],
+      unified_errors: [],
+      rows: [
+        {
+          path: ["a"],
+          left: "1",
+          right: "1",
+          unified: "1",
+          left_state: "concrete",
+          right_state: "concrete",
+          unified_state: "concrete",
+          converged: true,
+          errors: [],
+        },
+      ],
+    });
+    await flushMicrotasks();
+
+    assert.equal(vetOutputPreEl.textContent, '{"stale_vet":1}');
+    assert.equal(vetCopyBtnEl.disabled, false);
+    assert.equal(latticeUnifiedPreEl.textContent, "stale_lattice: 1\n");
+    assert.equal(latticeRowsBodyEl.childElementCount, 1);
+    assert.equal(latticeCopyBtnEl.disabled, false);
+
+    // 4a. Vet times out while Lattice + Schema are in flight -> Lattice interrupted clears stale output & blocks Copy.
+    fakeDocument.getElementById("btn-vet-run").dispatch("click");
+    assert.equal(vetStatusEl.textContent, "Validating…");
+    clock.advance(2000);
+    fakeDocument.getElementById("btn-lattice-run").dispatch("click");
+    fakeDocument.getElementById("btn-import-schema").dispatch("click");
+    assert.equal(latticeSummaryEl.textContent, "Inspecting…");
+    assert.equal(schemaStatusEl.textContent, "Importing…");
+    clock.advance(6500);
+    await flushMicrotasks();
+    assert.match(vetStatusEl.textContent, /Timed Out/i);
+    assert.ok(vetStatusEl.classList.contains("status-err"));
+    assert.equal(latticeSummaryEl.textContent, "Interrupted");
+    assert.ok(latticeSummaryEl.classList.contains("status-warn"));
+    assert.equal(
+      latticeUnifiedPreEl.textContent,
+      "",
+      "interrupted Lattice panel must clear stale unified output",
+    );
+    assert.equal(
+      latticeRowsBodyEl.childElementCount,
+      0,
+      "interrupted Lattice panel must clear stale rows",
+    );
+    assert.equal(latticeCopyBtnEl.disabled, true, "interrupted Lattice copy button must be disabled");
+    assert.equal(latticeErrorsWrapEl.classList.contains("hidden"), false);
+    assert.match(latticeErrorsBodyEl.textContent, /interrupted/i);
+    const copiedBeforeLatticeClick = copiedTexts.length;
+    latticeCopyBtnEl.dispatch("click");
+    assert.equal(
+      copiedTexts.length,
+      copiedBeforeLatticeClick,
+      "clicking Copy after interrupted Lattice must not copy stale output",
+    );
+    assert.equal(schemaStatusEl.textContent, "Interrupted");
+    assert.ok(schemaStatusEl.classList.contains("status-warn"));
+
+    // 4b. Re-seed Vet with output, then Lattice times out while Vet is in flight -> Vet interrupted clears stale output & blocks Copy.
+    activeWorker.emit("message", { data: { type: "ready" } });
+    fakeDocument.getElementById("btn-vet-run").dispatch("click");
+    respondLast("vet_data", { ok: true, cue: "prior_vet: 42\n", json: '{"prior_vet":42}' });
+    await flushMicrotasks();
+    assert.equal(vetOutputPreEl.textContent, '{"prior_vet":42}');
+    assert.equal(vetCopyBtnEl.disabled, false);
+
+    fakeDocument.getElementById("btn-lattice-run").dispatch("click");
+    assert.equal(latticeSummaryEl.textContent, "Inspecting…");
+    clock.advance(2000);
+    fakeDocument.getElementById("btn-vet-run").dispatch("click");
+    assert.equal(vetStatusEl.textContent, "Validating…");
+    clock.advance(6500);
+    await flushMicrotasks();
+    assert.match(latticeSummaryEl.textContent, /Timed Out/i);
+    assert.equal(vetStatusEl.textContent, "Interrupted");
+    assert.ok(vetStatusEl.classList.contains("status-warn"));
+    assert.equal(
+      vetOutputPreEl.textContent,
+      "",
+      "interrupted Live vet panel must clear stale export output",
+    );
+    assert.equal(vetCopyBtnEl.disabled, true, "interrupted Live vet copy button must be disabled");
+    assert.equal(vetErrorsWrapEl.classList.contains("hidden"), false);
+    assert.match(vetErrorsBodyEl.textContent, /interrupted/i);
+    const copiedBeforeVetClick = copiedTexts.length;
+    vetCopyBtnEl.dispatch("click");
+    assert.equal(
+      copiedTexts.length,
+      copiedBeforeVetClick,
+      "clicking Copy after interrupted Live vet must not copy stale output",
+    );
+
+    // 4c. Fresh subsequent run restores output and re-enables Copy cleanly.
+    activeWorker.emit("message", { data: { type: "ready" } });
+    fakeDocument.getElementById("btn-vet-run").dispatch("click");
+    respondLast("vet_data", { ok: true, cue: "fresh: 99\n", json: '{"fresh":99}' });
+    await flushMicrotasks();
+    assert.equal(vetOutputPreEl.textContent, '{"fresh":99}');
+    assert.equal(vetCopyBtnEl.disabled, false);
+    vetCopyBtnEl.dispatch("click");
+    assert.equal(copiedTexts[copiedTexts.length - 1], '{"fresh":99}');
+  }
+}
+
+console.log(
+  `PASS: All ${expectedNames.length} ESM exports, lattice inspector, schema round-trips, input/output byte limits, format depth guards, stale write-back rejection, timeout recovery, worker retry cap, and 4 guardrail stress presets verified.`,
+);
+"""
+
+
+def verify_build_script_guardrails() -> None:
+    build_script = repo_root() / "scripts" / "build_playground.py"
+    with tempfile.TemporaryDirectory(prefix="mooncue-pg-guard-") as tmp:
+        tmp_path = Path(tmp)
+
+        # 1. Pre-existing directory at <out_dir>/mooncue-playground.js must fail closed
+        #    without copying into a subdirectory or populating sibling assets.
+        out_dir_js = tmp_path / "out-dir-js"
+        (out_dir_js / "mooncue-playground.js").mkdir(parents=True)
+        proc = subprocess.run(
+            [sys.executable, str(build_script), "--out-dir", str(out_dir_js)],
+            cwd=str(repo_root()),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.returncode != 0, (
+            "build_playground.py must fail when <out_dir>/mooncue-playground.js is a directory"
+        )
+        assert "directory" in (proc.stderr + proc.stdout).lower(), (
+            f"expected clear directory error, got: {proc.stdout}\n{proc.stderr}"
+        )
+        assert not (out_dir_js / "mooncue-playground.js" / "playground.js").exists(), (
+            "build_playground.py must never copy playground.js inside pre-existing directory"
+        )
+        assert not (out_dir_js / "index.html").exists(), (
+            "pre-check must fail closed before copying any sibling web assets"
+        )
+
+        # 2. Pre-existing regular file at --out-dir must fail closed.
+        out_as_file = tmp_path / "not-a-dir"
+        out_as_file.write_text("file", encoding="utf-8")
+        proc_file = subprocess.run(
+            [sys.executable, str(build_script), "--out-dir", str(out_as_file)],
+            cwd=str(repo_root()),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_file.returncode != 0, (
+            "build_playground.py must fail when --out-dir is an existing regular file"
+        )
+
+        # 3. Symlink destination inside out_dir (when OS permits creating symlinks).
+        out_dir_sym = tmp_path / "out-dir-sym"
+        out_dir_sym.mkdir()
+        outside_target = tmp_path / "outside.txt"
+        outside_target.write_text("keep-me", encoding="utf-8")
+        sym_dst = out_dir_sym / "mooncue-playground.js"
+        try:
+            os.symlink(outside_target, sym_dst)
+        except OSError:
+            sym_dst = None
+        if sym_dst is not None:
+            proc_sym = subprocess.run(
+                [sys.executable, str(build_script), "--out-dir", str(out_dir_sym)],
+                cwd=str(repo_root()),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert proc_sym.returncode != 0, (
+                "build_playground.py must fail when destination is a symlink"
+            )
+            assert outside_target.read_text(encoding="utf-8") == "keep-me", (
+                "symlink target outside out_dir must never be overwritten"
+            )
+
+        # 4. Pre-existing hardlink inside out_dir must be replaced atomically via a
+        #    brand-new inode so the external hardlinked file keeps its exact original bytes.
+        out_dir_hl = tmp_path / "out-dir-hardlink"
+        out_dir_hl.mkdir()
+        external_file = tmp_path / "external-hardlink-target.txt"
+        original_bytes = b"EXTERNAL-HARDLINK-ORIGINAL-BYTES-DO-NOT-MUTATE\n"
+        external_file.write_bytes(original_bytes)
+        hl_dst = out_dir_hl / "mooncue-playground.js"
+        os.link(external_file, hl_dst)
+        proc_hl = subprocess.run(
+            [sys.executable, str(build_script), "--out-dir", str(out_dir_hl)],
+            cwd=str(repo_root()),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_hl.returncode == 0, (
+            f"build_playground.py failed on hardlink destination ({proc_hl.returncode}):\n"
+            f"{proc_hl.stdout}\n{proc_hl.stderr}"
+        )
+        assert external_file.read_bytes() == original_bytes, (
+            "hardlinked external file was mutated in-place instead of atomic os.replace!"
+        )
+        assert hl_dst.is_file() and not hl_dst.is_symlink(), (
+            "replaced destination must be a regular non-symlink file"
+        )
+        assert hl_dst.read_bytes() != original_bytes, (
+            "destination mooncue-playground.js was not updated with built bundle"
+        )
+        assert not os.path.samefile(external_file, hl_dst), (
+            "destination must point to a fresh inode detached from external_file"
+        )
+        stray_tmps = list(out_dir_hl.glob(".mooncue_pg_*"))
+        assert not stray_tmps, f"stray temp files left behind: {stray_tmps}"
+
+        # 5. Private staging dir (mkdtemp 0700) + fd-based fchmod (never shutil.copymode)
+        #    + tamper/external-temp resilience in build_playground._atomic_copy_file.
+        build_src = build_script.read_text(encoding="utf-8")
+        assert "copymode" not in build_src, (
+            "build_playground.py must never use path-based shutil.copymode"
+        )
+        assert "os.chmod(" not in build_src, (
+            "build_playground.py must never use path-based os.chmod"
+        )
+        spec = importlib.util.spec_from_file_location("mooncue_build_playground_test", build_script)
+        assert spec is not None and spec.loader is not None
+        bp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bp)
+
+        stage_out = tmp_path / "stage-out"
+        stage_out.mkdir()
+        src_asset = tmp_path / "source_asset.js"
+        src_bytes = b"export const ok = 42;\n"
+        src_asset.write_bytes(src_bytes)
+        if os.name == "posix":
+            os.chmod(src_asset, 0o640)
+        expected_mode = stat.S_IMODE(src_asset.stat().st_mode)
+
+        outside_secret = tmp_path / "outside_secret.txt"
+        outside_secret_bytes = b"OUTSIDE-SECRET-MUST-NEVER-CHANGE\n"
+        outside_secret.write_bytes(outside_secret_bytes)
+        if os.name == "posix":
+            os.chmod(outside_secret, 0o600)
+        outside_mode_before = stat.S_IMODE(outside_secret.stat().st_mode)
+
+        # Pre-plant decoy temp entries in stage_out pointing outside stage_out.
+        (stage_out / ".mooncue_pg_decoy").write_bytes(b"decoy")
+        try:
+            os.symlink(outside_secret, stage_out / ".mooncue_pg_stage_decoy")
+        except OSError:
+            pass
+
+        observed_stage_dirs: list[tuple[Path, int]] = []
+        observed_replace_calls: list[tuple[Path, dict[str, object]]] = []
+        observed_fchmod_calls: list[tuple[int, int]] = []
+        real_mkdtemp = tempfile.mkdtemp
+        real_replace = os.replace
+        real_fchmod = getattr(os, "fchmod", None)
+
+        def tracking_mkdtemp(*args, **kwargs):
+            d = Path(real_mkdtemp(*args, **kwargs))
+            observed_stage_dirs.append((d, stat.S_IMODE(d.stat().st_mode)))
+            return str(d)
+
+        def tracking_replace(s, d, **kwargs):
+            observed_replace_calls.append((Path(s), dict(kwargs)))
+            return real_replace(s, d, **kwargs)
+
+        def tracking_fchmod(fd, mode):
+            observed_fchmod_calls.append((fd, mode))
+            if real_fchmod is not None:
+                real_fchmod(fd, mode)
+
+        def forbid_copymode(*_args, **_kwargs):
+            raise AssertionError("path-based shutil.copymode must never be called")
+
+        dst_asset = stage_out / "app.js"
+        with (
+            unittest.mock.patch.object(bp.tempfile, "mkdtemp", side_effect=tracking_mkdtemp),
+            unittest.mock.patch.object(bp.os, "replace", side_effect=tracking_replace),
+            unittest.mock.patch.object(bp.os, "fchmod", side_effect=tracking_fchmod, create=True),
+            unittest.mock.patch.object(bp.shutil, "copymode", side_effect=forbid_copymode),
+        ):
+            bp.safe_copy_file(src_asset, dst_asset)
+
+        assert dst_asset.read_bytes() == src_bytes
+        assert len(observed_stage_dirs) == 1, f"expected 1 private staging dir, got {observed_stage_dirs}"
+        stage_dir_path, stage_dir_mode = observed_stage_dirs[0]
+        assert stage_dir_path.parent.resolve() == stage_out.resolve()
+        assert stage_dir_path.name.startswith(".mooncue_pg_stage_")
+        assert len(observed_replace_calls) == 1
+        replace_src, replace_kwargs = observed_replace_calls[0]
+        if os.name == "posix":
+            assert stage_dir_mode == 0o700, f"staging dir mode must be 0o700, got {oct(stage_dir_mode)}"
+            assert stat.S_IMODE(dst_asset.stat().st_mode) == 0o640, (
+                f"copied file mode was not preserved: {oct(stat.S_IMODE(dst_asset.stat().st_mode))}"
+            )
+            expected_dir_fd = (
+                os.open in os.supports_dir_fd
+                and os.rename in os.supports_dir_fd
+                and os.stat in os.supports_dir_fd
+                and os.stat in os.supports_follow_symlinks
+                and os.unlink in os.supports_dir_fd
+                and os.rmdir in os.supports_dir_fd
+            )
+            assert bp._supports_dir_fd_atomic_copy() == expected_dir_fd, (
+                "POSIX _supports_dir_fd_atomic_copy() must match CPython supports_dir_fd (rename/stat)"
+            )
+            assert bp._supports_dir_fd_atomic_copy(), (
+                "POSIX builds must enable the dir_fd-pinned atomic copy path"
+            )
+            assert replace_src == Path("app.js.tmp"), (
+                f"dir_fd os.replace must use bare filename inside stage_dir_fd, got {replace_src}"
+            )
+            assert isinstance(replace_kwargs.get("src_dir_fd"), int)
+            assert isinstance(replace_kwargs.get("dst_dir_fd"), int)
+        else:
+            assert replace_src.parent.resolve() == stage_dir_path.resolve(), (
+                f"staged file must live inside private staging dir, got {replace_src}"
+            )
+            # Cross-platform regression: verify CPython POSIX `os.supports_dir_fd` capability
+            # detection succeeds when only `rename`/`stat` (NOT `replace`/`lstat`) are listed.
+            cpython_posix_dir_fd = {os.open, os.rename, os.stat, os.unlink, os.rmdir}
+            cpython_posix_follow = {os.stat}
+            with (
+                unittest.mock.patch.object(bp.os, "name", "posix"),
+                unittest.mock.patch.object(bp.os, "supports_dir_fd", cpython_posix_dir_fd),
+                unittest.mock.patch.object(
+                    bp.os, "supports_follow_symlinks", cpython_posix_follow
+                ),
+            ):
+                assert bp._supports_dir_fd_atomic_copy() is True, (
+                    "_supports_dir_fd_atomic_copy() must return True when CPython supports_dir_fd "
+                    "lists os.rename/os.stat without os.replace/os.lstat"
+                )
+        assert len(observed_fchmod_calls) == 1, f"expected 1 fd-based fchmod call, got {observed_fchmod_calls}"
+        assert isinstance(observed_fchmod_calls[0][0], int) and observed_fchmod_calls[0][0] >= 0
+        assert observed_fchmod_calls[0][1] == expected_mode
+        assert not stage_dir_path.exists(), "private staging dir must be cleaned up after os.replace"
+        assert outside_secret.read_bytes() == outside_secret_bytes
+        assert stat.S_IMODE(outside_secret.stat().st_mode) == outside_mode_before
+
+        # 5b. Simulated mid-flight destination tampering (destination swapped into a dir/symlink
+        #     during fsync) must fail closed, leave outside_secret untouched, and clean up stage_dir.
+        dst_race = stage_out / "race_target.js"
+        real_fsync = os.fsync
+
+        def tamper_dst_during_fsync(fd):
+            real_fsync(fd)
+            try:
+                os.symlink(outside_secret, dst_race)
+            except OSError:
+                dst_race.mkdir()
+
+        race_failed = False
+        with unittest.mock.patch.object(bp.os, "fsync", side_effect=tamper_dst_during_fsync):
+            try:
+                bp.safe_copy_file(src_asset, dst_race)
+            except SystemExit:
+                race_failed = True
+        assert race_failed, "mid-flight destination swap to symlink/dir must fail closed"
+        assert outside_secret.read_bytes() == outside_secret_bytes, (
+            "mid-flight destination tampering must never corrupt files outside out_dir"
+        )
+        leftover_stages = [
+            p for p in stage_out.glob(".mooncue_pg_stage_*") if p.name != ".mooncue_pg_stage_decoy"
+        ]
+        assert not leftover_stages, f"staging dir leaked after failed copy: {leftover_stages}"
+
+        # 5c. Mid-flight staging directory rename/replacement defense:
+        #     - On Windows, the pinned directory handle (no FILE_SHARE_DELETE) must block
+        #       concurrent rename/rmdir of stage_dir while staging & os.replace are in flight.
+        #     - On POSIX (dir_fd), even if stage_dir is renamed aside and replaced by a decoy
+        #       directory mid-flight, dir_fd-pinned os.replace must still commit authentic bytes.
+        dst_pinned = stage_out / "pinned_target.js"
+        pinned_stage_dirs: list[Path] = []
+        rename_blocked = False
+        rmdir_blocked = False
+        swapped_aside: Path | None = None
+        decoy_dir_planted: Path | None = None
+
+        def track_pinned_mkdtemp(*args, **kwargs):
+            d = Path(real_mkdtemp(*args, **kwargs))
+            pinned_stage_dirs.append(d)
+            return str(d)
+
+        def tamper_stage_dir_during_fsync(fd):
+            nonlocal rename_blocked, rmdir_blocked, swapped_aside, decoy_dir_planted
+            real_fsync(fd)
+            assert len(pinned_stage_dirs) == 1
+            sdir = pinned_stage_dirs[0]
+            if os.name == "nt":
+                try:
+                    os.rename(sdir, stage_out / ".mooncue_pg_hijacked")
+                except OSError:
+                    rename_blocked = True
+                try:
+                    sdir.rmdir()
+                except OSError:
+                    rmdir_blocked = True
+            elif bp._supports_dir_fd_atomic_copy():
+                swapped_aside = stage_out / ".mooncue_pg_swapped_aside"
+                os.rename(sdir, swapped_aside)
+                sdir.mkdir(mode=0o700)
+                decoy_dir_planted = sdir
+                (sdir / f"{dst_pinned.name}.tmp").write_bytes(b"DECOY-ATTACKER-PAYLOAD\n")
+
+        with (
+            unittest.mock.patch.object(bp.tempfile, "mkdtemp", side_effect=track_pinned_mkdtemp),
+            unittest.mock.patch.object(bp.os, "fsync", side_effect=tamper_stage_dir_during_fsync),
+        ):
+            bp.safe_copy_file(src_asset, dst_pinned)
+
+        assert dst_pinned.read_bytes() == src_bytes, (
+            "pinned staging directory copy must commit exact authentic source bytes"
+        )
+        if os.name == "nt":
+            assert rename_blocked, (
+                "Windows pinned staging directory handle must block mid-flight os.rename(stage_dir)"
+            )
+            assert rmdir_blocked, (
+                "Windows pinned staging directory handle must block mid-flight stage_dir.rmdir()"
+            )
+            assert not pinned_stage_dirs[0].exists(), (
+                "Windows staging directory must be removed after handle close"
+            )
+        elif bp._supports_dir_fd_atomic_copy():
+            if swapped_aside is not None and swapped_aside.exists():
+                shutil.rmtree(swapped_aside, ignore_errors=True)
+            if decoy_dir_planted is not None and decoy_dir_planted.exists():
+                shutil.rmtree(decoy_dir_planted, ignore_errors=True)
+    print("PASS: build_playground.py destination directory/file/symlink/hardlink/private-staging guardrails verified.")
+
+
+def run_node_esm_tests(bundle_dir: Path, worker_imports: list[str]) -> None:
+    env_bundle_js = str((bundle_dir / "mooncue-playground.js").resolve())
+    proc = subprocess.run(
+        ["node", "--input-type=module"],
+        input=NODE_ESM_TEST_SCRIPT,
+        cwd=str(repo_root()),
+        env={
+            **os.environ,
+            "MOONCUE_BUNDLE_JS": env_bundle_js,
+            "MOONCUE_APP_JS": str((bundle_dir / "app.js").resolve()),
+            "MOONCUE_WORKER_IMPORTS": json.dumps(worker_imports),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"Node ESM test suite failed ({proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    if proc.stdout.strip():
+        print(proc.stdout.strip())
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify the assembled MoonCUE Web Playground static bundle and JS ESM exports."
+    )
+    parser.add_argument(
+        "--bundle-dir",
+        type=str,
+        default=None,
+        help="Path to an existing assembled bundle directory (default: builds into _build/web-playground).",
+    )
+    args = parser.parse_args(argv)
+
+    verify_build_script_guardrails()
+    bundle_dir = (
+        Path(args.bundle_dir).resolve()
+        if args.bundle_dir is not None
+        else build_default_bundle()
+    )
+    worker_imports = verify_static_bundle(bundle_dir)
+    run_node_esm_tests(bundle_dir, worker_imports)
+    print(f"ALL PLAYGROUND CHECKS PASSED ({bundle_dir})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

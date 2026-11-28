@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MoonCUE — Zero-Backend Browser Lattice Playground</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">&amp;</div>
+        <div>
+          <h1>MoonCUE Lattice Playground</h1>
+          <p class="brand-sub">
+            Pure MoonBit CUE Engine · Zero-Backend ES Module · Web Worker Isolated
+          </p>
+        </div>
+      </div>
+
+      <nav class="view-tabs" role="tablist" aria-label="Playground views">
+        <button
+          type="button"
+          class="tab-btn active"
+          role="tab"
+          id="tab-vet"
+          aria-selected="true"
+          aria-controls="panel-vet"
+          data-view="vet"
+        >
+          1. Live vet &amp; Export
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          role="tab"
+          id="tab-lattice"
+          aria-selected="false"
+          aria-controls="panel-lattice"
+          data-view="lattice"
+        >
+          2. Lattice Inspector
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          role="tab"
+          id="tab-schema"
+          aria-selected="false"
+          aria-controls="panel-schema"
+          data-view="schema"
+        >
+          3. JSON Schema &amp; Stress Lab
+        </button>
+      </nav>
+
+      <div class="worker-controls">
+        <span id="worker-status" class="status-pill status-idle" aria-live="polite">
+          Worker: Booting…
+        </span>
+        <button
+          type="button"
+          id="btn-restart-worker"
+          class="btn btn-secondary"
+          title="Cancel any in-flight evaluation and restart the MoonCUE Web Worker"
+        >
+          Cancel / Restart Worker
+        </button>
+      </div>
+    </header>
+
+    <main class="app-main">
+      <!-- ================================================================ -->
+      <!-- VIEW 1: LIVE VET & EXPORT WORKBENCH                              -->
+      <!-- ================================================================ -->
+      <section
+        id="panel-vet"
+        class="view-panel active"
+        role="tabpanel"
+        aria-labelledby="tab-vet"
+      >
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <label for="vet-preset" class="field-label">Template</label>
+            <select id="vet-preset" class="select-input">
+              <option value="k8s">Kubernetes Deployment</option>
+              <option value="microservice">Microservice Config</option>
+              <option value="api">API Validation</option>
+            </select>
+            <button type="button" id="btn-vet-break" class="btn btn-warning">
+              Inject Invalid Data
+            </button>
+            <button type="button" id="btn-vet-reset" class="btn btn-ghost">
+              Reset Preset
+            </button>
+          </div>
+
+          <div class="toolbar-group">
+            <label for="vet-data-format" class="field-label">Data</label>
+            <select id="vet-data-format" class="select-input">
+              <option value="json">JSON</option>
+              <option value="yaml">YAML</option>
+              <option value="cue">CUE</option>
+            </select>
+
+            <label for="vet-def-name" class="field-label">-d Def</label>
+            <input
+              id="vet-def-name"
+              type="text"
+              class="text-input input-sm"
+              placeholder="#Def (optional)"
+              spellcheck="false"
+            />
+
+            <label for="vet-export-format" class="field-label">Export</label>
+            <select id="vet-export-format" class="select-input">
+              <option value="json">JSON</option>
+              <option value="yaml">YAML</option>
+              <option value="cue">CUE</option>
+            </select>
+
+            <label for="vet-indent" class="field-label">Indent</label>
+            <select id="vet-indent" class="select-input input-xs">
+              <option value="2" selected>2</option>
+              <option value="4">4</option>
+              <option value="0">0</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="card editor-card">
+            <div class="card-header">
+              <span class="card-title">CUE Schema</span>
+              <div class="card-actions">
+                <button type="button" id="btn-vet-format" class="btn btn-sm btn-secondary">
+                  Format CUE
+                </button>
+              </div>
+            </div>
+            <textarea
+              id="vet-schema-editor"
+              class="code-editor"
+              spellcheck="false"
+              aria-label="CUE Schema editor"
+            ></textarea>
+          </div>
+
+          <div class="card editor-card">
+            <div class="card-header">
+              <span class="card-title" id="vet-data-heading">Data Input (JSON)</span>
+              <div class="card-actions">
+                <button type="button" id="btn-vet-run" class="btn btn-sm btn-primary">
+                  Run vet
+                </button>
+              </div>
+            </div>
+            <textarea
+              id="vet-data-editor"
+              class="code-editor"
+              spellcheck="false"
+              aria-label="Data editor"
+            ></textarea>
+          </div>
+
+          <div class="card output-card">
+            <div class="card-header">
+              <span class="card-title">Result &amp; Diagnostics</span>
+              <div class="card-actions">
+                <span id="vet-status-pill" class="status-pill status-idle" aria-live="polite">
+                  Ready
+                </span>
+                <span id="vet-timing" class="timing-meta"></span>
+              </div>
+            </div>
+
+            <div class="subbar">
+              <label for="vet-expr-input" class="field-label">-e Expr</label>
+              <input
+                id="vet-expr-input"
+                type="text"
+                class="text-input flex-1"
+                placeholder="Optional expression on vetted result (e.g. spec.replicas)"
+                spellcheck="false"
+              />
+              <button type="button" id="btn-vet-copy" class="btn btn-sm btn-ghost">
+                Copy
+              </button>
+            </div>
+
+            <div id="vet-errors-wrap" class="errors-panel hidden">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Path</th>
+                    <th>Kind</th>
+                    <th>Loc</th>
+                    <th>Message</th>
+                  </tr>
+                </thead>
+                <tbody id="vet-errors-body"></tbody>
+              </table>
+            </div>
+
+            <pre id="vet-output-pre" class="code-output"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 2: LATTICE CONVERGENCE INSPECTOR                            -->
+      <!-- ================================================================ -->
+      <section
+        id="panel-lattice"
+        class="view-panel"
+        role="tabpanel"
+        aria-labelledby="tab-lattice"
+      >
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <label for="lattice-preset" class="field-label">Scenario</label>
+            <select id="lattice-preset" class="select-input">
+              <option value="overlay">Base + Prod Overlay</option>
+              <option value="conflict">Conflict Demo</option>
+              <option value="crossfile">Cross-File Reference</option>
+            </select>
+            <button type="button" id="btn-lattice-run" class="btn btn-primary">
+              Inspect A &amp; B
+            </button>
+          </div>
+          <div class="toolbar-group legend-group">
+            <span class="state-pill state-absent">absent</span>
+            <span class="state-pill state-top">top (_)</span>
+            <span class="state-pill state-constraint">constraint</span>
+            <span class="state-pill state-concrete">concrete</span>
+            <span class="state-pill state-conflict">conflict (_|_)</span>
+          </div>
+        </div>
+
+        <div class="grid-2 lattice-editors">
+          <div class="card editor-card">
+            <div class="card-header">
+              <span class="card-title">Config A (Left File)</span>
+              <div class="card-actions">
+                <span id="lattice-left-badge" class="status-pill status-idle">OK</span>
+                <button type="button" id="btn-lattice-fmt-left" class="btn btn-sm btn-secondary">
+                  Format
+                </button>
+              </div>
+            </div>
+            <textarea
+              id="lattice-left-editor"
+              class="code-editor"
+              spellcheck="false"
+              aria-label="Config A editor"
+            ></textarea>
+          </div>
+
+          <div class="card editor-card">
+            <div class="card-header">
+              <span class="card-title">Config B (Right File)</span>
+              <div class="card-actions">
+                <span id="lattice-right-badge" class="status-pill status-idle">OK</span>
+                <button type="button" id="btn-lattice-fmt-right" class="btn btn-sm btn-secondary">
+                  Format
+                </button>
+              </div>
+            </div>
+            <textarea
+              id="lattice-right-editor"
+              class="code-editor"
+              spellcheck="false"
+              aria-label="Config B editor"
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="grid-lattice-results">
+          <div class="card table-card">
+            <div class="card-header">
+              <span class="card-title">Field-by-Field Lattice Convergence</span>
+              <div class="card-actions">
+                <span id="lattice-summary-pill" class="status-pill status-idle" aria-live="polite">
+                  Ready
+                </span>
+                <span id="lattice-timing" class="timing-meta"></span>
+              </div>
+            </div>
+            <div id="lattice-side-notes" class="side-notes hidden"></div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Path</th>
+                    <th>Config A</th>
+                    <th>Config B</th>
+                    <th>Unified (A &amp; B)</th>
+                  </tr>
+                </thead>
+                <tbody id="lattice-rows-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card output-card">
+            <div class="card-header">
+              <span class="card-title">Unified Output (A &amp; B)</span>
+              <div class="card-actions">
+                <button type="button" id="btn-lattice-copy" class="btn btn-sm btn-ghost">
+                  Copy
+                </button>
+              </div>
+            </div>
+            <div id="lattice-errors-wrap" class="errors-panel hidden">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Path</th>
+                    <th>Kind</th>
+                    <th>Message</th>
+                  </tr>
+                </thead>
+                <tbody id="lattice-errors-body"></tbody>
+              </table>
+            </div>
+            <pre id="lattice-unified-pre" class="code-output"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 3: JSON SCHEMA <-> CUE & GUARDRAIL STRESS LAB               -->
+      <!-- ================================================================ -->
+      <section
+        id="panel-schema"
+        class="view-panel"
+        role="tabpanel"
+        aria-labelledby="tab-schema"
+      >
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <label for="schema-def-name" class="field-label">-d Definition</label>
+            <input
+              id="schema-def-name"
+              type="text"
+              class="text-input input-sm"
+              value="#ServiceManifest"
+              spellcheck="false"
+            />
+            <button type="button" id="btn-import-schema" class="btn btn-primary">
+              Import JSON Schema → CUE
+            </button>
+            <button type="button" id="btn-export-schema" class="btn btn-secondary">
+              ← Export CUE → JSON Schema
+            </button>
+          </div>
+
+          <div class="toolbar-group">
+            <button type="button" id="btn-load-into-vet" class="btn btn-success">
+              Load CUE into Live vet ↗
+            </button>
+            <span id="schema-status-pill" class="status-pill status-idle" aria-live="polite">
+              Ready
+            </span>
+            <span id="schema-timing" class="timing-meta"></span>
+          </div>
+        </div>
+
+        <div id="schema-errors-wrap" class="errors-panel card hidden">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Path</th>
+                <th>Kind</th>
+                <th>Loc</th>
+                <th>Message</th>
+              </tr>
+            </thead>
+            <tbody id="schema-errors-body"></tbody>
+          </table>
+        </div>
+
+        <div class="grid-2 schema-editors">
+          <div class="card editor-card">
+            <div class="card-header">
+              <span class="card-title">JSON Schema (Draft-07 / Draft 2020-12)</span>
+              <div class="card-actions">
+                <button type="button" id="btn-schema-sample" class="btn btn-sm btn-ghost">
+                  Load Sample
+                </button>
+              </div>
+            </div>
+            <textarea
+              id="schema-json-editor"
+              class="code-editor"
+              spellcheck="false"
+              aria-label="JSON Schema editor"
+            ></textarea>
+          </div>
+
+          <div class="card editor-card">
+            <div class="card-header">
+              <span class="card-title">CUE Definition</span>
+              <div class="card-actions">
+                <button type="button" id="btn-schema-fmt-cue" class="btn btn-sm btn-secondary">
+                  Format CUE
+                </button>
+              </div>
+            </div>
+            <textarea
+              id="schema-cue-editor"
+              class="code-editor"
+              spellcheck="false"
+              aria-label="Generated or editable CUE Definition"
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="card stress-card">
+          <div class="card-header">
+            <div>
+              <span class="card-title">Bounded Resource Guardrail Stress Lab</span>
+              <span class="card-subtitle">
+                Runs adversarial inputs inside the Web Worker under EvalLimits::default()
+              </span>
+            </div>
+            <div class="card-actions">
+              <span id="ui-heartbeat" class="timing-meta" title="Main UI thread animation frame counter">
+                UI Thread Live
+              </span>
+              <span id="stress-status-pill" class="status-pill status-idle" aria-live="polite">
+                Idle
+              </span>
+            </div>
+          </div>
+
+          <div class="stress-buttons">
+            <button type="button" class="btn btn-danger-outline" data-stress="disjunction_bomb">
+              Disjunction Bomb (2¹² branches)
+            </button>
+            <button type="button" class="btn btn-danger-outline" data-stress="cycle_loop">
+              Cycle Loop (a ↔ b)
+            </button>
+            <button type="button" class="btn btn-danger-outline" data-stress="deep_nesting">
+              Deep Nesting (256 levels)
+            </button>
+            <button type="button" class="btn btn-danger-outline" data-stress="regex_redos">
+              ReDoS NFA ((a+)+b × 80)
+            </button>
+          </div>
+
+          <div class="stress-result-grid">
+            <div class="stress-meta">
+              <div class="meta-row">
+                <span class="meta-label">Preset</span>
+                <code id="stress-preset-name">—</code>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Guardrail</span>
+                <span id="stress-guardrail">—</span>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Error Kind</span>
+                <code id="stress-error-kind">—</code>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Elapsed</span>
+                <code id="stress-elapsed">—</code>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Diagnostic</span>
+                <span id="stress-message">Click any stress button above to verify fail-closed guardrails.</span>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Recovery Check</span>
+                <span id="stress-recovery">—</span>
+              </div>
+            </div>
+            <div>
+              <div class="meta-label mb-xs">Adversarial CUE Input</div>
+              <pre id="stress-source-pre" class="code-output code-output-sm"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

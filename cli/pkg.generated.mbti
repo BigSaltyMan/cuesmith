@@ -1,0 +1,34 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "BigSaltyMan/mooncue/cli"
+
+import {
+  "BigSaltyMan/mooncue/eval",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub const MAX_CLI_FILES : Int = 256
+
+pub fn run_cli(Array[String], CliIo, limits? : @eval.EvalLimits) -> Int
+
+// Errors
+
+// Types and methods
+pub(all) struct CliIo {
+  read_file : (String, Int) -> Result[String, CliIoError]
+  write_file_atomic : (String, String) -> Result[Unit, CliIoError]
+  read_stdin : (Int) -> Result[String, CliIoError]
+  write_stdout : (String) -> Result[Unit, CliIoError]
+  write_stderr : (String) -> Result[Unit, CliIoError]
+}
+
+pub(all) enum CliIoError {
+  NotFound(String)
+  TooLarge(Int, Int)
+  InvalidUtf8(String, Int)
+  IoFailure(String)
+} derive(Eq, @debug.Debug)
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,173 @@
+# MoonCUE Language Support Matrix
+
+This document compares **MoonCUE (`BigSaltyMan/mooncue` v0.1.0)** feature-by-feature against the official [CUE Language Specification](https://cuelang.org/docs/reference/spec/), records all exact runtime/parser/regex guardrails, details bidirectional JSON Schema Draft-07 / Draft 2020-12 coverage, and documents every known behavioral difference observed against the pinned official `cue v0.12.1` differential oracle.
+
+**Status Legend**
+
+- **Supported** — Implemented and tested across `wasm-gc`, `js`, and `native` (verified by unit tests and/or differential oracle vectors).
+- **Partial** — Core subset implemented with explicit, documented boundaries.
+- **Out of Scope** — Intentionally excluded from v0.1.0 (fails closed or ignored as pure syntax metadata where noted).
+
+---
+
+## 1. CUE Language Specification Coverage
+
+### 1.1 Lexical Elements & Literals (`syntax/lexer.mbt`, `syntax/token.mbt`)
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Line comments (`//`) | Supported | CRLF-safe comment collection (`tokenize_with_comments`) preserved idempotently by `syntax/format.mbt`. |
+| Identifiers (`foo`, `#Def`, `_hidden`, `_#HiddenDef`) | Supported | Unicode identifiers and quoted field labels (`"a.b"`, `"key with space"`). |
+| JSON superset | Supported | Every RFC 8259 JSON document is valid CUE. |
+| Automatic comma insertion | Supported | Spec-compliant newline-triggered comma insertion (`syntax/parser.mbt`). |
+| `null`, `bool` (`true`, `false`) | Supported | Full lattice support (`Null`, `BoolKind`, `Bool(Bool)`). |
+| Integer literals | Supported | Arbitrary-precision `BigInt`; decimal, `_` separators, hex (`0x`), octal (`0o`), binary (`0b`), and SI/IEC multipliers (`K`/`M`/`G`/`T`/`P`, `Ki`/`Mi`/`Gi`/`Ti`/`Pi`) including decimal multiplier forms (`1.5K`, `1.5Ki`, `.5K`, `256Mi`). |
+| Floating-point literals | Partial | Parsed and evaluated as finite IEEE-754 `Double` (`NaN` and `±Inf` rejected; `-0.0` normalized to `0.0`). Official CUE uses arbitrary-precision decimal floats (`apd.Decimal`). |
+| String literals | Supported | Single-line `"..."`, multiline `"""..."""`, raw `#"..."#` / `##"..."##` (arbitrary `#` depth), full CUE escape sequences (`\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\/`, `\\`, `\'`, `\"`, `\xNN`, `\NNN`, `\uNNNN`, `\UNNNNNNNN`). |
+| Bytes literals | Supported | Single-line `'...'`, multiline `'''...'''`, raw `#'...'#` (arbitrary `#` depth), raw byte escapes (`\xNN`, `\NNN`). |
+| String & bytes interpolation | Supported | `"\(expr)"` and `'\(expr)'` including arbitrarily nested interpolations and dynamic interpolated labels (`"\(k)": v`). |
+
+### 1.2 Predeclared Types & Value Lattice (`eval/value.mbt`, `eval/bounds.mbt`)
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Top (`_`) and Bottom (`_|_`) | Supported | Explicit `_|_` literals and structured multi-error `Bottom(Array[CueError])` with exact field paths. |
+| Predeclared scalar types | Supported | `null`, `bool`, `number`, `int`, `float`, `string`, `bytes`. |
+| Predeclared numeric bound aliases | Supported | `uint`, `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `rune`, `int64`, `uint64`, `int128`, `uint128`, `float32`, `float64` (`eval/bounds.mbt`). |
+| Unification (`&`) | Supported | Commutative, associative, idempotent deep recursive lattice meet across scalars, bounds, regexes, structs, lists, disjunctions, and constrained values. |
+| Numeric bounds (`<`, `<=`, `>`, `>=`, `!=`) | Supported | Exact `BigInt` / finite `Double` comparison (`compare_num`), interval tightening, integer bound rounding (e.g. `int & >1.2 & <1.8 -> _|_`), and excluded-value tracking (`!=`). |
+| String & bytes bounds (`<`, `<=`, `>`, `>=`, `!=`) | Supported | Lexicographic UTF-8 / byte-order interval simplification and contradiction detection. |
+| Regex constraints (`=~`, `!~`) | Supported | Pure-MoonBit RE2-compatible Thompson NFA (`eval/regex.mbt`) with Unicode 16.0.0 tables (`eval/regex_unicode.mbt`): Simple Case Folding (`C+S`), all 39 General Categories (`\p{L}`, `\p{Lu}`, etc.), all 170 Unicode Scripts (`\p{Greek}`, etc.), `\p{^...}` / `\P{^...}` negation, inline flags `(?i)`, `(?m)`, `(?s)`, POSIX classes `[:...:]`, `\b`/`\B`, `\A`/`\z`. Backreferences and lookarounds are rejected to guarantee linear-time ReDoS safety. |
+| Disjunctions (`\|`) & defaults (`*v`) | Supported | Distributive meet `(A \| B) & C`, dead-branch elimination, CUE default rule `default(D1 & D2) = default(D1) & default(D2)`, `default_eliminated` tracking, validator-aware branch pruning, and `AmbiguousDefault` diagnostics. |
+
+### 1.3 Structs, Closedness, Lists & Comprehensions (`eval/unify.mbt`, `eval/comprehension.mbt`)
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Regular, optional (`?:`), required (`!:`) fields | Supported | Optional fields do not trigger concreteness errors when absent; required fields must be filled with a concrete value for `vet` / `export`. |
+| Definitions (`#Def`) & hidden definitions (`_#Def`) | Supported | Recursively close regular structs inside definitions; omitted from concrete JSON/YAML export. |
+| Hidden fields (`_x`) | Supported | Accessible lexically; excluded from closedness checks and JSON/YAML export. |
+| Explicit `close(...)` and open ellipsis `...` | Supported | Full AND-of-ORs closedness propagation (`StructValue.closed_rules`) across embeddings, definitions, and `&`. |
+| Chained field labels (`a: b: c: 1`) | Supported | Desugared cleanly during scope registration. |
+| Dynamic field labels (`(expr): v`, `"\(k)": v`) | Supported | Evaluated in lexical scope (including inside comprehensions). |
+| Pattern constraints (`[key]: val`) & key aliases (`[K=string]: ...`) | Supported | Applies constraints to matching regular fields; aliased patterns instantiate per matched field key. |
+| Embeddings | Supported | Struct, definition, disjunction, and scalar embeddings with full sibling interaction. |
+| `let` bindings & aliases (`X=expr`, `X={...}`, `X=f: v`) | Supported | Lexical scoping with lazy memoized evaluation and cycle tracking. |
+| Lists & open lists (`[a, b]`, `[a, ...T]`, `[...T]`) | Supported | Element-wise unification, length compatibility checks, and tail constraint propagation. |
+| Indexing (`xs[i]`, `s["k"]`), selectors (`a.b`, `a."b-c"`), slicing (`xs[lo:hi]`) | Supported | Slicing requires closed lists; open-list indexing beyond fixed prefix returns the tail constraint. |
+| Struct & list comprehensions (`for`, `if`, `let`) | Supported | Arbitrary chained `for`/`if`/`let` clauses over structs and lists; two-phase struct field discovery with retry passes for comprehension dependencies. |
+| Cycle detection | Supported | Active evaluation stack with `min_cycle_depth` outer-cycle unpoisoning; distinguishes valid structural references from illegal `CycleError` value loops. |
+| Attributes (`@attr(body)`) | Partial | Parsed into `@syntax.Attribute` and preserved by `syntax/format.mbt`, but not executed during evaluation (`@if`, `@tag`, `@embed`, `@ignore` are not evaluated). |
+
+### 1.4 Operators, Built-ins, Packages & Tooling
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| All 7 binary precedence levels | Supported | `\|`, `&`, `\|\|`, `&&`, `== != < <= > >= =~ !~`, `+ -`, `* / div mod quo rem`. `+` supports arithmetic and string/bytes/closed-list concatenation; `*` supports arithmetic and string/bytes/list repetition. |
+| Global built-ins (9) | Supported | `len`, `close`, `and`, `or`, `div`, `mod`, `quo`, `rem`, `matchN` — see [`docs/builtins.md`](./builtins.md). |
+| Standard library packages (11) | Partial | Curated high-frequency functions/validators in `strings`, `list`, `math`, `struct`, `regexp`, `encoding/json`, `encoding/yaml`, `encoding/base64`, `encoding/hex`, `net`, `time` — see [`docs/builtins.md`](./builtins.md). Custom `list.Sort` comparator structs and non-`null` `encoding/base64` encodings return `InvalidArg`. Other CUE packages (`crypto/*`, `encoding/protobuf`, `encoding/csv`, `encoding/toml`, `html`, `path`, `strconv`, `uuid`, `tool/*`) are out of scope. |
+| `package` & multi-file evaluation | Partial | `package` clauses are parsed and formatted; multi-file evaluation (`eval_all` / CLI multi-file commands) unifies passed files in one package scope with per-file isolated `import` and `let` scopes. Automatic directory/workspace package discovery is out of scope. |
+| Remote modules (`cue mod`, OCI registries) | Out of Scope | No network or module cache resolution. |
+| Tooling / Workflow layer (`cue cmd`, `tool/*`) | Out of Scope | Pure deterministic evaluation only; zero ambient filesystem/network/exec side effects in the evaluator. |
+| YAML 1.2 codec (`vet_yaml`, `export_yaml`, `encoding/yaml`) | Partial | Single-document YAML 1.2 Core Schema with string mapping keys (`codec/yaml.mbt`). Multi-document streams (`---`/`...`), anchors/aliases (`&`/`*`), merge keys (`<<`), and non-string mapping keys are out of scope and fail closed. |
+| Native CLI (`mooncue`) | Supported | `eval`, `vet` (with `-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving atomic `fmt` (with `--check`), `import-schema`, `export-schema`, `version`, `help` — see [`docs/cli.md`](./cli.md). |
+
+---
+
+## 2. Resource Guardrails & `EvalLimits` Defaults
+
+MoonCUE enforces deterministic resource budgets everywhere to prevent DoS attacks (disjunction blowup, ReDoS, stack overflow on Windows 1 MiB debug stacks, oversized allocations).
+
+### 2.1 `EvalLimits::default()` (`eval/limits.mbt`)
+
+| Field | Default Value | Enforces |
+| --- | --- | --- |
+| `max_source_bytes` | `1_048_576` (1 MiB) | Cumulative UTF-8 input bytes across source files, data files, stdin, and CLI expressions. |
+| `max_ast_nodes` | `100_000` | Total AST node count checked iteratively via an explicit worklist (`count_file_ast_nodes`, `count_expr_ast_nodes`) and YAML parser node counter. |
+| `max_eval_steps` | `200_000` | Evaluation, unification, comprehension, builtin, and string/list operation step counter. |
+| `max_depth` | `128` | Maximum nesting depth for evaluation, unification, default resolution, concreteness checking, JSON/YAML serialization, and recursive builtins. |
+| `max_disjunction_branches` | `256` | Maximum branches produced by disjunction flattening, Cartesian distribution (`(A \| B) & (C \| D)`), and OR-combining closedness rules. |
+| `max_output_bytes` | `4_194_304` (4 MiB) | Cap on serialized JSON/YAML/CUE output, string/list/bytes concatenation/repetition, `BigInt` arithmetic bit growth, and base64/hex expansion. |
+
+### 2.2 Additional Hard Guardrails
+
+| Subsystem | Constant | Default | Location |
+| --- | --- | --- | --- |
+| Recursive-descent parser | `MAX_PARSE_DEPTH` | `128` | `syntax/parser.mbt` |
+| Regex pattern length | `MAX_PATTERN_CHARS` | `4096` | `eval/regex.mbt` |
+| Regex NFA state count | `MAX_NFA_STATES` | `4096` | `eval/regex.mbt` |
+| Regex explicit repeat `{m,n}` | `MAX_REPEAT_COUNT` | `1000` | `eval/regex.mbt` |
+| Regex group nesting depth | `MAX_GROUP_DEPTH` | `64` | `eval/regex.mbt` |
+| Regex compile work units | `MAX_COMPILE_OPS` | `16384` | `eval/regex.mbt` |
+| CLI max inputs per invocation | `MAX_CLI_FILES` | `256` | `cli/cli.mbt` |
+| Native C11 read chunk size | `MOONCUE_CHUNK_SIZE` | `8192` bytes | `cmd/mooncue/io_native.c` |
+
+---
+
+## 3. JSON Schema (Draft-07 / Draft 2020-12) Support & Fail-Closed Boundaries
+
+MoonCUE provides bidirectional JSON Schema translation (`codec/json_schema.mbt`, root facade `@mooncue.import_json_schema` / `@mooncue.export_json_schema`). Rather than silently dropping unsupported validation keywords (which would weaken validation), translation is strictly **fail-closed** with exact JSON Pointer or CUE field-path `InvalidArg` diagnostics.
+
+### 3.1 JSON Schema Import (`import_json_schema`)
+
+#### Supported Dialects & Parser Contract
+
+- **Dialects**:
+  - Draft 2020-12 (`https://json-schema.org/draft/2020-12/schema`, with or without trailing `#`) — also the default when `$schema` is omitted.
+  - Draft-07 (`http://json-schema.org/draft-07/schema` or `https://json-schema.org/draft-07/schema`, with or without trailing `#`).
+  - Unknown or non-string `$schema` fails closed (`InvalidArg` at `["$schema"]`).
+- **Strict RFC 8259 JSON input**: Enforces `EvalBudget` (`max_source_bytes`, `max_depth`, `max_eval_steps`), preserves exact decimal number lexemes (rejecting excessive exponents `|exp| > 1000`), and **rejects duplicate object keys** with path-annotated errors.
+- **Definition name validation**: `def_name` (default `"#Schema"`) must be a valid CUE definition identifier (`#Ident` or `_#Ident`).
+
+#### Supported Keywords
+
+| Category | Keywords | CUE Lowering Semantics |
+| --- | --- | --- |
+| Boolean schemas | `true`, `false` | `_`, `_|_` |
+| Type selection | `type` (string or unique array of valid type names) | Single type emits direct CUE; omitted or multi-type schemas apply type-specific keywords **only** to matching type branches while preserving unconstrained sibling branches. `integer` lowers to `number & math.MultipleOf(1)` so JSON `1`, `1.0`, and `1e0` all pass while `1.5` and `"1"` fail. |
+| Constants & enums | `const`, `enum` | Object literals inside `const`/`enum` are wrapped recursively in `close({...})` so extra keys are rejected even inside open parents. Empty `enum: []` lowers to `_|_`. |
+| Numeric | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` | Exact lexical bounds (`>=`, `<=`, `>`, `<`) and `math.MultipleOf(...)`. Rejects `multipleOf <= 0` and fails closed on non-integer decimals whose IEEE-754 `Double` representation would drift. |
+| String | `minLength`, `maxLength`, `pattern` | `strings.MinRunes(n)`, `strings.MaxRunes(n)`, `=~"..."`. Regexes are validated against the verified ECMAScript/RE2 common subset. |
+| Object | `properties`, `required`, `additionalProperties` (`true`/`false`/schema), `patternProperties`, `minProperties`, `maxProperties` | Required keys emit `"k"!: T`, optional keys `"k"?: T`. Omitted/`true` `additionalProperties` emits `...`; `false` emits closed struct (and detects unsatisfiable orphan `required` keys); schema `additionalProperties` excludes explicit `properties` and sibling `patternProperties` via negative regex key constraints. `minProperties`/`maxProperties` lower to `struct.MinFields`/`struct.MaxFields`. |
+| Array & tuples | `items`, `prefixItems` (2020-12), array `items` + `additionalItems` (Draft-07), `minItems`, `maxItems`, `uniqueItems` | Tuples lower to exact bounded length disjunctions (`[] \| [A] \| [A, B, ...tail]`) charged against `max_disjunction_branches`. `minItems`/`maxItems`/`uniqueItems` lower to `list.MinItems`/`list.MaxItems`/`list.UniqueItems`. |
+| Combinators | `allOf`, `anyOf`, `oneOf`, `not` | `A & B`, `A \| B`, `matchN(1, [A, B, ...])` (preserving duplicate branches), `matchN(0, [A])`. |
+| References | `$defs`, `definitions`, local `#/...` `$ref` | Decodes URI `%XX` and RFC 6901 (`~1` -> `/`, `~0` -> `~`). Draft-07 ignores sibling keywords alongside `$ref`; Draft 2020-12 unifies `$ref` with siblings. Supports guarded recursive object/array definitions (`#Node`); emits collision-free `#Def` names. |
+| Annotations | `title`, `description`, `default`, `examples`, `$comment`, `readOnly`, `writeOnly`, `deprecated`, `format` | Accepted cleanly without altering validation semantics (`title`/`description` emitted as sanitized `//` comments; `default` is never turned into `*default`). |
+
+#### Fail-Closed Import Boundaries
+
+Import rejects the following with structured `InvalidArg` (or `CycleError`) diagnostics and exact JSON Pointer paths:
+
+- Remote, file, or non-fragment `$ref` (anything not starting with `#`) and dangling `$ref` targets.
+- Unguarded direct self-cycles (`#A -> #A`, reported as `CycleError`).
+- Base-changing `$id` declarations.
+- Unsupported validation-affecting keywords: `if`, `then`, `else`, `dependentRequired`, `dependentSchemas`, `dependencies`, `unevaluatedProperties`, `unevaluatedItems`, `contains`, `minContains`, `maxContains`, `propertyNames`, `contentSchema`, `$dynamicRef`, `$dynamicAnchor`, `$recursiveRef`, `$recursiveAnchor`, and Draft-04 boolean `exclusiveMinimum`/`exclusiveMaximum`.
+- Regex patterns using constructs outside the verified ECMAScript/RE2 common subset (backreferences `\1..\9`, lookarounds `(?=...)` / `(?!...)` / `(?<=...)` / `(?<!...)`, inline flags `(?...)`, `\A`/`\z`, JS-only `\u{...}` escapes, or invalid syntax).
+
+### 3.2 Reverse JSON Schema Export (`export_json_schema`)
+
+Exports evaluated CUE values/definitions to deterministic **JSON Schema Draft 2020-12** (`"$schema": "https://json-schema.org/draft/2020-12/schema"`):
+
+- **Supported mappings**: `Top` (`{}`), `Null`, `BoolKind`/`Bool`, `Int`/`Float`/`String`, `NumKind` bounds & `not: {enum: [...]}`, `StringKind` positive/negative regexes & exclusions, `Struct` (`properties`, `required`, `additionalProperties`, `patternProperties`), `List` (uniform `[...T]`, closed tuple `[A, B]`, open tuple `[A, ...T]`), `Disjunction` (`enum` for scalar constants / `anyOf` + `default`), `Constrained` (`strings.MinRunes`/`MaxRunes`, `list.MinItems`/`MaxItems`/`UniqueItems`, `math.MultipleOf`, `struct.MinFields`/`MaxFields`, `matchN(0|1, [...])`), AST-assisted `$defs`/`$ref` export (including recursive `#Def`), and explicit conflict `_|_` -> `false`.
+- **Fail-closed export boundaries**:
+  - Evaluation/runtime errors (`SyntaxError`, `UndefinedRef`, `CycleError`, `ResourceLimit`, `InvalidArg`, `InvalidOp`) always return `Err(errs)`, never `false`.
+  - Non-lossless CUE constructs fail closed with `InvalidArg` and exact CUE field path: `Bytes`/`BytesKind`, lexicographic string inequality bounds (`<`/`<=`/`>`/`>=`), unmapped stdlib validators (such as `net.IPv4` or `time.Duration`), `matchN` with count other than `0` or `1`, and non-translatable pattern key constraints or multi-clause closedness rules.
+
+---
+
+## 4. Differential Oracle & Known Version Diffs (`testdata/oracle/`)
+
+MoonCUE's differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/01_scalars_bounds.json` through `08_fmt_idempotence.json`) contains **236** structured test vectors verified against pinned official **`cue v0.12.1`**:
+
+| Scope | Count | Purpose |
+| --- | ---: | --- |
+| `common` | 226 | Direct semantic equivalence against `cue v0.12.1` (`export` JSON equality, `vet` error path parity, `fmt` idempotence & comment/semantic preservation). |
+| `mooncue_ext` | 9 | MoonCUE-specific CLI contracts (`vet --json` raw segment path arrays, `fmt --check`, strict exit code `2` flag/stdin/missing-file checks). |
+| `known_diff` | 1 | Explicitly tracked, intentional behavioral difference vs `cue v0.12.1`. |
+| **Total** | **236** | All 236 vectors pass in CI (`--mode self` across Linux/macOS/Windows and `--mode oracle` vs `cue v0.12.1` on Linux). |
+
+### Documented Known Version Diffs
+
+| Vector ID | File | MoonCUE Behavior | Official `cue v0.12.1` Behavior | Rationale & Mitigation |
+| --- | --- | --- | --- | --- |
+| `s06_yaml_marshal_trailing_newline_diff` | `testdata/oracle/06_builtins_stdlib.json` | `yaml.Marshal({a: 1})` returns `"a: 1"` (no trailing `\n`). | `yaml.Marshal({a: 1})` returns `"a: 1\n"` (Go `gopkg.in/yaml.v3` appends a trailing newline). | MoonCUE's YAML emitter (`codec/yaml.mbt`) produces canonical document text without a forced trailing newline (CLI `export --out yaml` appends `\n` at the stream boundary). Round-tripping via `yaml.Unmarshal(yaml.Marshal(v))` or normalizing with `strings.TrimSpace(yaml.Marshal(v))` matches `cue v0.12.1` identically (verified by `s06_yaml_marshal_unmarshal_ok`). |

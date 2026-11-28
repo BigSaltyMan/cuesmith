@@ -1,0 +1,3108 @@
+///|
+fn js_test_eval_config(limits? : @eval.EvalLimits) -> @eval.EvalConfig {
+  let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
+  @eval.EvalConfig::new(
+    limits=eff_limits,
+    pkg_resolver=fn(pkg, name, args, budget) {
+      match (pkg, name) {
+        ("strings", "MinRunes") | ("strings", "MaxRunes") =>
+          if args.length() == 1 {
+            Some(
+              @eval.make_constrained(
+                @eval.Value::StringKind(
+                  @eval.StringBounds::any(),
+                  @eval.RegexConstraints::empty(),
+                ),
+                [@eval.ValidatorConstraint::Builtin("strings", name, args)],
+                budget,
+              ),
+            )
+          } else {
+            None
+          }
+        ("list", "MinItems") | ("list", "MaxItems") =>
+          if args.length() == 1 {
+            Some(
+              @eval.make_constrained(
+                @eval.Value::List({ elems: [], tail: Some(@eval.Value::Top), }),
+                [@eval.ValidatorConstraint::Builtin("list", name, args)],
+                budget,
+              ),
+            )
+          } else {
+            None
+          }
+        ("list", "UniqueItems") =>
+          if args.is_empty() {
+            Some(
+              @eval.make_constrained(
+                @eval.Value::List({ elems: [], tail: Some(@eval.Value::Top), }),
+                [@eval.ValidatorConstraint::Builtin("list", "UniqueItems", [])],
+                budget,
+              ),
+            )
+          } else {
+            None
+          }
+        ("math", "MultipleOf") =>
+          if args.length() == 1 {
+            Some(
+              @eval.make_constrained(
+                @eval.Value::NumKind(
+                  @eval.NumBounds::of_kind(@eval.NumKind::Number),
+                ),
+                [@eval.ValidatorConstraint::Builtin("math", "MultipleOf", args)],
+                budget,
+              ),
+            )
+          } else {
+            None
+          }
+        ("struct", "MinFields") | ("struct", "MaxFields") =>
+          if args.length() == 1 {
+            Some(
+              @eval.make_constrained(
+                @eval.Value::Struct(
+                  @eval.StructValue::normalized([], [], [], true),
+                ),
+                [@eval.ValidatorConstraint::Builtin("struct", name, args)],
+                budget,
+              ),
+            )
+          } else {
+            None
+          }
+        _ => None
+      }
+    },
+    pkg_value_resolver=fn(pkg, name, budget) {
+      if pkg == "net" && name == "IPv4" {
+        Some(
+          @eval.make_constrained(
+            @eval.Value::StringKind(
+              @eval.StringBounds::any(),
+              @eval.RegexConstraints::empty(),
+            ),
+            [@eval.ValidatorConstraint::Builtin("net", "IPv4", [])],
+            budget,
+          ),
+        )
+      } else if pkg == "list" && name == "UniqueItems" {
+        Some(
+          @eval.make_constrained(
+            @eval.Value::List({ elems: [], tail: Some(@eval.Value::Top), }),
+            [@eval.ValidatorConstraint::Builtin("list", "UniqueItems", [])],
+            budget,
+          ),
+        )
+      } else {
+        None
+      }
+    },
+    validator_resolver=fn(pkg, name, args, cand, _budget) {
+      let inner = match cand {
+        Constrained(v, _) => v
+        _ => cand
+      }
+      match (pkg, name) {
+        ("strings", "MinRunes") | ("strings", "MaxRunes") =>
+          match (args, inner) {
+            ([Int(lim)], String(s)) => {
+              let mut runes = 0
+              for _ in s {
+                runes += 1
+              }
+              let ok = if name == "MinRunes" {
+                BigInt::from_int(runes) >= lim
+              } else {
+                BigInt::from_int(runes) <= lim
+              }
+              if ok {
+                Pass
+              } else {
+                Fail([
+                  @eval.CueError::new(
+                    ValueConflict,
+                    "string rune length mismatch",
+                  ),
+                ])
+              }
+            }
+            (_, Top | StringKind(_, _) | Disjunction(_)) => Pending
+            _ => Fail([@eval.CueError::new(TypeConflict, "expected string")])
+          }
+        ("list", "MinItems") | ("list", "MaxItems") =>
+          match (args, inner) {
+            ([Int(lim)], List(l)) => {
+              let cnt = BigInt::from_int(l.elems.length())
+              if name == "MinItems" {
+                if cnt >= lim {
+                  Pass
+                } else if l.tail is Some(_) {
+                  Pending
+                } else {
+                  Fail([
+                    @eval.CueError::new(ValueConflict, "too few list items"),
+                  ])
+                }
+              } else if cnt > lim {
+                Fail([@eval.CueError::new(ValueConflict, "too many list items")])
+              } else if l.tail is None {
+                Pass
+              } else {
+                Pending
+              }
+            }
+            (_, Top | Disjunction(_)) => Pending
+            _ => Fail([@eval.CueError::new(TypeConflict, "expected list")])
+          }
+        ("list", "UniqueItems") =>
+          match inner {
+            List(l) => {
+              for i in 0..<l.elems.length() {
+                for j in (i + 1)..<l.elems.length() {
+                  if l.elems[i] == l.elems[j] {
+                    return Fail([
+                      @eval.CueError::new(ValueConflict, "duplicate list items"),
+                    ])
+                  }
+                }
+              }
+              if l.tail is Some(_) {
+                Pending
+              } else {
+                Pass
+              }
+            }
+            Top | Disjunction(_) => Pending
+            _ => Fail([@eval.CueError::new(TypeConflict, "expected list")])
+          }
+        ("math", "MultipleOf") =>
+          match (args, inner) {
+            ([Int(m)], Int(x)) =>
+              if (x % m).is_zero() {
+                Pass
+              } else {
+                Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
+              }
+            ([Int(m)], Float(d)) => {
+              let fl = @eval.floor_to_bigint(d)
+              let ce = @eval.ceil_to_bigint(d)
+              if fl == ce && (fl % m).is_zero() {
+                Pass
+              } else {
+                Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
+              }
+            }
+            ([Float(m)], Int(x)) => {
+              let xd = x.to_int64().to_double()
+              let q = xd / m
+              let fl = @eval.floor_to_bigint(q)
+              let ce = @eval.ceil_to_bigint(q)
+              if fl == ce {
+                Pass
+              } else {
+                Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
+              }
+            }
+            ([Float(m)], Float(d)) => {
+              let q = d / m
+              let fl = @eval.floor_to_bigint(q)
+              let ce = @eval.ceil_to_bigint(q)
+              if fl == ce {
+                Pass
+              } else {
+                Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
+              }
+            }
+            (_, Top | NumKind(_) | Disjunction(_)) => Pending
+            _ => Fail([@eval.CueError::new(TypeConflict, "expected number")])
+          }
+        ("struct", "MinFields") | ("struct", "MaxFields") =>
+          match (args, inner) {
+            ([Int(lim)], Struct(s)) => {
+              let mut cnt = 0
+              for f in s.fields {
+                if f.kind == Regular && f.constraint == Normal {
+                  cnt += 1
+                }
+              }
+              let cbi = BigInt::from_int(cnt)
+              if name == "MinFields" {
+                if cbi >= lim {
+                  Pass
+                } else {
+                  Pending
+                }
+              } else if cbi > lim {
+                Fail([@eval.CueError::new(ValueConflict, "too many fields")])
+              } else {
+                Pass
+              }
+            }
+            (_, Top | Disjunction(_)) => Pending
+            _ => Fail([@eval.CueError::new(TypeConflict, "expected struct")])
+          }
+        ("net", "IPv4") => Pending
+        _ => Unknown
+      }
+    },
+  )
+}
+
+///|
+fn assert_imported_accepts(
+  schema_json : String,
+  json_instance : String,
+  def_name? : String = "#Schema",
+) -> Unit raise {
+  let cue = match @codec.import_json_schema(schema_json, def_name~) {
+    Ok(s) => s
+    Err(errs) =>
+      fail(
+        "import_json_schema unexpectedly failed: \{format_errs(errs)} for schema \{schema_json}",
+      )
+  }
+  let cfg = js_test_eval_config()
+  match @codec.vet_json_with_config(cue, json_instance, cfg, def_name~) {
+    Ok(_) => ()
+    Err(errs) =>
+      fail(
+        "expected instance \{json_instance} to pass schema \{schema_json}, got errors: \{format_errs(errs)}\nCUE:\n\{cue}",
+      )
+  }
+}
+
+///|
+fn assert_imported_rejects(
+  schema_json : String,
+  json_instance : String,
+  def_name? : String = "#Schema",
+) -> Unit raise {
+  let cue = match @codec.import_json_schema(schema_json, def_name~) {
+    Ok(s) => s
+    Err(errs) =>
+      fail(
+        "import_json_schema unexpectedly failed: \{format_errs(errs)} for schema \{schema_json}",
+      )
+  }
+  let cfg = js_test_eval_config()
+  match @codec.vet_json_with_config(cue, json_instance, cfg, def_name~) {
+    Ok(v) =>
+      fail(
+        "expected instance \{json_instance} to FAIL schema \{schema_json}, but got Ok(\{@codec.format_value(v)})\nCUE:\n\{cue}",
+      )
+    Err(_) => ()
+  }
+}
+
+///|
+test "import_json_schema strict parser rejects duplicate keys, huge exponents, invalid def_name, unknown $schema, and base-changing $id" {
+  // Duplicate object key with path
+  match
+    @codec.import_json_schema(
+      "{\"properties\":{\"a\":{\"type\":\"string\",\"type\":\"number\"}}}",
+    ) {
+    Ok(_) => fail("expected duplicate key error")
+    Err(errs) => {
+      assert_eq(errs[0].kind, SyntaxError)
+      assert_eq(errs[0].path, ["properties", "a", "type"])
+    }
+  }
+  // Excessive exponent
+  match @codec.import_json_schema("{\"minimum\": 1e2000}") {
+    Ok(_) => fail("expected excessive exponent error")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["minimum"])
+    }
+  }
+  // Invalid def_name (injection & syntax safety)
+  for bad_def in ["Schema", "#", "_#", "#123", "#A: 1\nB: 2", "#foo-bar", ""] {
+    match @codec.import_json_schema("{}", def_name=bad_def) {
+      Ok(_) => fail("expected invalid def_name error for `\{bad_def}`")
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    }
+  }
+  // Valid hidden definition name
+  match
+    @codec.import_json_schema("{\"type\":\"string\"}", def_name="_#Secret") {
+    Ok(cue) => assert_true(cue.contains("_#Secret: string"))
+    Err(errs) => fail("unexpected error: \{format_errs(errs)}")
+  }
+  // Unknown $schema dialect
+  match
+    @codec.import_json_schema(
+      "{\"$schema\":\"http://json-schema.org/draft-04/schema#\",\"type\":\"string\"}",
+    ) {
+    Ok(_) => fail("expected unknown $schema error")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["$schema"])
+    }
+  }
+  // Non-string $schema
+  match @codec.import_json_schema("{\"$schema\": 123}") {
+    Ok(_) => fail("expected non-string $schema error")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["$schema"])
+    }
+  }
+  // Base-changing $id at root and in subschema
+  match
+    @codec.import_json_schema(
+      "{\"$id\":\"https://example.com/user.json\",\"type\":\"object\"}",
+    ) {
+    Ok(_) => fail("expected base-changing $id error")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["$id"])
+    }
+  }
+  match
+    @codec.import_json_schema(
+      "{\"type\":\"object\",\"properties\":{\"sub\":{\"$id\":\"#local\",\"type\":\"string\"}}}",
+    ) {
+    Ok(_) => fail("expected subschema $id error")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["properties", "sub", "$id"])
+    }
+  }
+}
+
+///|
+test "import_json_schema fails closed on unsupported keywords, invalid ranges, and non-portable regexes" {
+  let bad_keywords : Array[(String, Array[String])] = [
+    ("{\"if\":{\"type\":\"string\"},\"then\":{\"minLength\":1}}", ["if"]),
+    ("{\"dependentRequired\":{\"a\":[\"b\"]}}", ["dependentRequired"]),
+    (
+      "{\"dependentSchemas\":{\"a\":{\"type\":\"object\"}}}",
+      ["dependentSchemas"],
+    ),
+    ("{\"dependencies\":{\"a\":[\"b\"]}}", ["dependencies"]),
+    ("{\"unevaluatedProperties\":false}", ["unevaluatedProperties"]),
+    ("{\"unevaluatedItems\":false}", ["unevaluatedItems"]),
+    ("{\"contains\":{\"type\":\"integer\"}}", ["contains"]),
+    ("{\"propertyNames\":{\"minLength\":1}}", ["propertyNames"]),
+    ("{\"contentSchema\":{\"type\":\"object\"}}", ["contentSchema"]),
+    ("{\"$dynamicRef\":\"#meta\"}", ["$dynamicRef"]),
+    ("{\"$dynamicAnchor\":\"meta\"}", ["$dynamicAnchor"]),
+    ("{\"$recursiveRef\":\"#\"}", ["$recursiveRef"]),
+    ("{\"$recursiveAnchor\":true}", ["$recursiveAnchor"]),
+    ("{\"exclusiveMinimum\":true,\"minimum\":5}", ["exclusiveMinimum"]),
+    ("{\"exclusiveMaximum\":false,\"maximum\":5}", ["exclusiveMaximum"]),
+    (
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"prefixItems\":[{\"type\":\"string\"}]}",
+      ["prefixItems"],
+    ),
+    (
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalItems\":false}",
+      ["additionalItems"],
+    ),
+    (
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":[{\"type\":\"string\"}]}",
+      ["items"],
+    ),
+    ("{\"minLength\":-1}", ["minLength"]),
+    ("{\"maxItems\":1.5}", ["maxItems"]),
+    ("{\"multipleOf\":0}", ["multipleOf"]),
+    ("{\"multipleOf\":-2}", ["multipleOf"]),
+    ("{\"multipleOf\":0.12345678901234567890123}", ["multipleOf"]),
+    ("{\"required\":[\"a\",\"a\"]}", ["required", "1"]),
+    ("{\"type\":[]}", ["type"]),
+    ("{\"type\":[\"string\",\"string\"]}", ["type", "1"]),
+    ("{\"pattern\":\"(a)\\\\1\"}", ["pattern"]),
+    ("{\"pattern\":\"(?=abc)\"}", ["pattern"]),
+    ("{\"pattern\":\"(?<=a)b\"}", ["pattern"]),
+    ("{\"pattern\":\"(?i)abc\"}", ["pattern"]),
+    ("{\"pattern\":\"\\\\Aabc\\\\z\"}", ["pattern"]),
+    ("{\"pattern\":\"\\\\u{1F600}\"}", ["pattern"]),
+    ("{\"pattern\":\"\\\\p{L}\"}", ["pattern"]),
+    ("{\"pattern\":\"[[:alpha:]]\"}", ["pattern"]),
+  ]
+  for tc in bad_keywords {
+    let (schema, expected_path) = tc
+    match @codec.import_json_schema(schema) {
+      Ok(cue) =>
+        fail("expected InvalidArg for \{schema}, unexpectedly got:\n\{cue}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path, expected_path)
+      }
+    }
+  }
+}
+
+///|
+test "import_json_schema type-scoped keywords and boolean schemas" {
+  // Type-less minLength applies ONLY to strings
+  let s_minlen = "{\"minLength\": 2}"
+  assert_imported_accepts(s_minlen, "1")
+  assert_imported_accepts(s_minlen, "true")
+  assert_imported_accepts(s_minlen, "null")
+  assert_imported_accepts(s_minlen, "[]")
+  assert_imported_accepts(s_minlen, "{}")
+  assert_imported_accepts(s_minlen, "\"ab\"")
+  assert_imported_rejects(s_minlen, "\"a\"")
+
+  // Type-less properties applies ONLY to objects
+  let s_props = "{\"properties\": {\"a\": {\"type\": \"integer\"}}}"
+  assert_imported_accepts(s_props, "42")
+  assert_imported_accepts(s_props, "\"hello\"")
+  assert_imported_accepts(s_props, "null")
+  assert_imported_accepts(s_props, "[1, 2]")
+  assert_imported_accepts(s_props, "{}")
+  assert_imported_accepts(s_props, "{\"a\": 5}")
+  assert_imported_rejects(s_props, "{\"a\": \"bad\"}")
+
+  // Type array narrows to listed types and scopes keywords per branch
+  let s_multi = "{\"type\": [\"string\", \"integer\"], \"minLength\": 3, \"minimum\": 10}"
+  assert_imported_accepts(s_multi, "\"abc\"")
+  assert_imported_accepts(s_multi, "10")
+  assert_imported_accepts(s_multi, "10.0")
+  assert_imported_rejects(s_multi, "\"ab\"")
+  assert_imported_rejects(s_multi, "9")
+  assert_imported_rejects(s_multi, "10.5")
+  assert_imported_rejects(s_multi, "true")
+  assert_imported_rejects(s_multi, "null")
+
+  // Boolean schemas true / false
+  assert_imported_accepts("true", "null")
+  assert_imported_accepts("true", "{\"a\": [1, true]}")
+  assert_imported_rejects("false", "null")
+  assert_imported_rejects("false", "1")
+  assert_imported_rejects("false", "{}")
+}
+
+///|
+test "import_json_schema required, default annotation, const, and enum semantics" {
+  // Required property with default or const MUST fail when missing
+  let s_req_def =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "host": { "type": "string", "default": "127.0.0.1" },
+    #|    "ver": { "const": 1 }
+    #|  },
+    #|  "required": ["host", "ver"]
+    #|}
+  assert_imported_accepts(s_req_def, "{\"host\": \"localhost\", \"ver\": 1}")
+  assert_imported_accepts(s_req_def, "{\"host\": \"localhost\", \"ver\": 1.0}")
+  assert_imported_rejects(s_req_def, "{\"ver\": 1}")
+  assert_imported_rejects(s_req_def, "{\"host\": \"localhost\"}")
+  assert_imported_rejects(s_req_def, "{}")
+
+  // const object inside open parent MUST still be recursively closed & require all keys
+  let s_const_obj =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "cfg": { "const": { "a": 1, "nested": { "k": "v" } } }
+    #|  },
+    #|  "required": ["cfg"]
+    #|}
+  assert_imported_accepts(
+    s_const_obj, "{\"cfg\": {\"a\": 1, \"nested\": {\"k\": \"v\"}}, \"extra_parent\": true}",
+  )
+  assert_imported_accepts(
+    s_const_obj, "{\"cfg\": {\"a\": 1.0, \"nested\": {\"k\": \"v\"}}}",
+  )
+  assert_imported_rejects(
+    s_const_obj, "{\"cfg\": {\"a\": 1, \"b\": 2, \"nested\": {\"k\": \"v\"}}}",
+  )
+  assert_imported_rejects(
+    s_const_obj, "{\"cfg\": {\"a\": 1, \"nested\": {\"k\": \"v\", \"z\": 0}}}",
+  )
+  assert_imported_rejects(s_const_obj, "{\"cfg\": {\"a\": 1}}")
+
+  // enum with object & numbers + empty enum
+  let s_enum = "{\"enum\": [{\"a\": 1}, \"ok\", 2]}"
+  assert_imported_accepts(s_enum, "{\"a\": 1}")
+  assert_imported_accepts(s_enum, "{\"a\": 1.0}")
+  assert_imported_accepts(s_enum, "\"ok\"")
+  assert_imported_accepts(s_enum, "2.0")
+  assert_imported_rejects(s_enum, "{\"a\": 1, \"b\": 2}")
+  assert_imported_rejects(s_enum, "{}")
+  assert_imported_rejects("{\"enum\": []}", "null")
+  assert_imported_rejects("{\"enum\": []}", "1")
+}
+
+///|
+test "import_json_schema additionalProperties and patternProperties exact semantics" {
+  // additionalProperties: false + orphan required without patternProperties -> unsatisfiable
+  let s_impossible =
+    #|{
+    #|  "type": "object",
+    #|  "properties": { "a": { "type": "integer" } },
+    #|  "required": ["x"],
+    #|  "additionalProperties": false
+    #|}
+  assert_imported_rejects(s_impossible, "{\"x\": 1}")
+  assert_imported_rejects(s_impossible, "{}")
+
+  // additionalProperties: false + patternProperties + matching orphan required
+  let s_pat_req =
+    #|{
+    #|  "type": "object",
+    #|  "properties": { "a": { "type": "integer" } },
+    #|  "patternProperties": { "^x_": { "type": "string" } },
+    #|  "required": ["x_id"],
+    #|  "additionalProperties": false
+    #|}
+  assert_imported_accepts(s_pat_req, "{\"x_id\": \"ok\"}")
+  assert_imported_accepts(
+    s_pat_req, "{\"a\": 1, \"x_id\": \"ok\", \"x_tag\": \"v\"}",
+  )
+  assert_imported_rejects(s_pat_req, "{\"a\": 1}")
+  assert_imported_rejects(s_pat_req, "{\"x_id\": 123}")
+  assert_imported_rejects(s_pat_req, "{\"x_id\": \"ok\", \"other\": \"no\"}")
+
+  // additionalProperties schema excludes properties & patternProperties, NOT orphan required
+  let s_addl_schema =
+    #|{
+    #|  "type": "object",
+    #|  "properties": { "a": { "type": "integer" }, "x_num": { "type": "integer" } },
+    #|  "patternProperties": { "^x_": { "minimum": 10 } },
+    #|  "additionalProperties": { "type": "boolean" },
+    #|  "required": ["a", "extra_flag"]
+    #|}
+  assert_imported_accepts(
+    s_addl_schema, "{\"a\": 1, \"x_num\": 15, \"x_str\": \"ok\", \"extra_flag\": true, \"z\": false}",
+  )
+  assert_imported_rejects(
+    s_addl_schema, "{\"a\": 1, \"x_num\": 5, \"extra_flag\": true}",
+  )
+  assert_imported_rejects(
+    s_addl_schema, "{\"a\": 1, \"extra_flag\": \"not-bool\"}",
+  )
+  assert_imported_rejects(
+    s_addl_schema, "{\"a\": 1, \"extra_flag\": true, \"z\": 42}",
+  )
+}
+
+///|
+test "import_json_schema Draft-07 and Draft 2020-12 tuples, combinators, and integer semantics" {
+  // Draft 2020-12 prefixItems + items: false / schema / omitted
+  let s_tup_closed =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "array",
+    #|  "prefixItems": [{ "type": "integer" }, { "type": "string" }],
+    #|  "items": false
+    #|}
+  assert_imported_accepts(s_tup_closed, "[]")
+  assert_imported_accepts(s_tup_closed, "[1]")
+  assert_imported_accepts(s_tup_closed, "[1.0, \"ok\"]")
+  assert_imported_rejects(s_tup_closed, "[1, \"ok\", true]")
+  assert_imported_rejects(s_tup_closed, "[\"bad\"]")
+
+  let s_tup_tail =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "array",
+    #|  "prefixItems": [{ "type": "integer" }, { "type": "string" }],
+    #|  "items": { "type": "boolean" }
+    #|}
+  assert_imported_accepts(s_tup_tail, "[]")
+  assert_imported_accepts(s_tup_tail, "[1, \"a\", true, false]")
+  assert_imported_rejects(s_tup_tail, "[1, \"a\", 99]")
+
+  // Draft-07 tuple items + additionalItems
+  let s_d7_tup =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "type": "array",
+    #|  "items": [{ "type": "integer" }, { "type": "string" }],
+    #|  "additionalItems": false
+    #|}
+  assert_imported_accepts(s_d7_tup, "[]")
+  assert_imported_accepts(s_d7_tup, "[1]")
+  assert_imported_accepts(s_d7_tup, "[1, \"x\"]")
+  assert_imported_rejects(s_d7_tup, "[1, \"x\", 3]")
+
+  // oneOf with duplicate branches MUST always fail (count == 2)
+  let s_dup_oneof = "{\"oneOf\": [{\"type\": \"string\"}, {\"type\": \"string\"}]}"
+  assert_imported_rejects(s_dup_oneof, "\"hello\"")
+  assert_imported_rejects(s_dup_oneof, "42")
+
+  // not, allOf, anyOf
+  let s_not = "{\"not\": {\"type\": \"string\"}}"
+  assert_imported_accepts(s_not, "42")
+  assert_imported_accepts(s_not, "null")
+  assert_imported_rejects(s_not, "\"no\"")
+
+  // JSON Schema integer accepts 1, 1.0, 1e0 and rejects 1.5 and "1"
+  let s_int = "{\"type\": \"integer\"}"
+  assert_imported_accepts(s_int, "1")
+  assert_imported_accepts(s_int, "1.0")
+  assert_imported_accepts(s_int, "1e0")
+  assert_imported_rejects(s_int, "1.5")
+  assert_imported_rejects(s_int, "\"1\"")
+
+  // Exact large integer minimum (> 2^53)
+  let s_big = "{\"type\": \"integer\", \"minimum\": 9007199254740993}"
+  assert_imported_accepts(s_big, "9007199254740993")
+  assert_imported_rejects(s_big, "9007199254740992")
+}
+
+///|
+test "import_json_schema $defs/$ref Draft-07 vs 2020-12, RFC 6901 escapes, recursion, and cycle/dangling errors" {
+  // Draft-07 ignores sibling keywords alongside $ref
+  let s_d7_ref =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "definitions": { "Str": { "type": "string" } },
+    #|  "$ref": "#/definitions/Str",
+    #|  "minLength": 10
+    #|}
+  assert_imported_accepts(s_d7_ref, "\"hi\"")
+
+  // Draft 2020-12 unifies sibling keywords alongside $ref
+  let s_2020_ref =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$defs": { "Str": { "type": "string" } },
+    #|  "$ref": "#/$defs/Str",
+    #|  "minLength": 5
+    #|}
+  assert_imported_accepts(s_2020_ref, "\"hello\"")
+  assert_imported_rejects(s_2020_ref, "\"hi\"")
+
+  // RFC 6901 ~0 / ~1 and URI percent-decoding in $ref
+  let s_esc_ref =
+    #|{
+    #|  "$defs": {
+    #|    "a/b~c d": { "type": "integer", "minimum": 1 }
+    #|  },
+    #|  "$ref": "#/$defs/a~1b~0c%20d"
+    #|}
+  assert_imported_accepts(s_esc_ref, "5")
+  assert_imported_rejects(s_esc_ref, "0")
+
+  // Collision-free def naming when $defs has "Schema"
+  let s_collide =
+    #|{
+    #|  "$defs": { "Schema": { "type": "string", "minLength": 2 } },
+    #|  "type": "object",
+    #|  "properties": { "name": { "$ref": "#/$defs/Schema" } },
+    #|  "required": ["name"]
+    #|}
+  assert_imported_accepts(s_collide, "{\"name\": \"ok\"}")
+  assert_imported_rejects(s_collide, "{\"name\": \"x\"}")
+
+  // Guarded recursive linked list (#Node)
+  let s_rec =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$defs": {
+    #|    "Node": {
+    #|      "type": "object",
+    #|      "properties": {
+    #|        "val": { "type": "integer" },
+    #|        "next": { "$ref": "#/$defs/Node" }
+    #|      },
+    #|      "required": ["val"],
+    #|      "additionalProperties": false
+    #|    }
+    #|  },
+    #|  "$ref": "#/$defs/Node"
+    #|}
+  let rec_cue = match @codec.import_json_schema(s_rec) {
+    Ok(s) => s
+    Err(errs) => fail("unexpected recursive import error: \{format_errs(errs)}")
+  }
+  let cfg = js_test_eval_config()
+  let wrapped = "\{rec_cue}\nroot: #Schema\n"
+  match
+    @codec.vet_json_with_config(
+      wrapped, "{\"root\":{\"val\":1,\"next\":{\"val\":2,\"next\":{\"val\":3}}}}",
+      cfg,
+    ) {
+    Ok(_) => ()
+    Err(errs) =>
+      fail("expected valid recursive list to pass: \{format_errs(errs)}")
+  }
+  match
+    @codec.vet_json_with_config(
+      wrapped, "{\"root\":{\"val\":1,\"next\":{\"val\":\"bad\"}}}", cfg,
+    ) {
+    Ok(_) => fail("expected deep invalid node to fail")
+    Err(errs) => assert_eq(errs[0].format_path(), "root.next.val")
+  }
+
+  // External $ref, anchor $ref, dangling $ref, unguarded self & mutual cycles
+  match @codec.import_json_schema("{\"$ref\":\"https://example.com/a.json\"}") {
+    Ok(_) => fail("expected external $ref error")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["$ref"])
+    }
+  }
+  match @codec.import_json_schema("{\"$ref\":\"#myAnchor\"}") {
+    Ok(_) => fail("expected anchor $ref error")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["$ref"])
+    }
+  }
+  match @codec.import_json_schema("{\"$ref\":\"#/$defs/Missing\"}") {
+    Ok(_) => fail("expected dangling $ref error")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["$ref"])
+    }
+  }
+  match @codec.import_json_schema("{\"$ref\":\"#\"}") {
+    Ok(_) => fail("expected CycleError on direct self $ref")
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+  }
+  match
+    @codec.import_json_schema(
+      "{\"$defs\":{\"A\":{\"$ref\":\"#/$defs/B\"},\"B\":{\"$ref\":\"#/$defs/A\"}},\"$ref\":\"#/$defs/A\"}",
+    ) {
+    Ok(_) => fail("expected CycleError on mutual unguarded $ref cycle")
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+  }
+}
+
+///|
+test "import_json_schema handles comment sanitization and CUE identifier shadowing" {
+  let s_meta =
+    #|{
+    #|  "title": "User\nInjected: 1",
+    #|  "description": "Line1\r\nLine2",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "string": { "type": "string", "minLength": 2 },
+    #|    "strings": { "type": "string", "maxLength": 4 },
+    #|    "close": { "type": "object", "properties": { "k": { "type": "integer" } }, "additionalProperties": false }
+    #|  },
+    #|  "required": ["string", "strings"]
+    #|}
+  assert_imported_accepts(
+    s_meta, "{\"string\": \"abc\", \"strings\": \"ok\", \"close\": {\"k\": 1}}",
+  )
+  assert_imported_rejects(s_meta, "{\"string\": \"a\", \"strings\": \"ok\"}")
+  assert_imported_rejects(
+    s_meta, "{\"string\": \"abc\", \"strings\": \"ok\", \"close\": {\"k\": 1, \"extra\": 2}}",
+  )
+}
+
+///|
+test "export_json_schema exports scalars, bounds, structs, tuples, enums, validators, matchN, and recursive $defs/$ref" {
+  let cfg = js_test_eval_config()
+  let src =
+    #|import (
+    #|  "strings"
+    #|  "list"
+    #|  "math"
+    #|  "struct"
+    #|)
+    #|#Address: {
+    #|  city: string & strings.MinRunes(2) & strings.MaxRunes(50)
+    #|  zip:  =~"^[0-9]{5}$" & !~"^00000$"
+    #|}
+    #|#Node: {
+    #|  val:   int
+    #|  next?: #Node
+    #|}
+    #|#User: {
+    #|  name:    string | *"anon"
+    #|  age:     int & >=0 & <=150 & !=13
+    #|  score:   number & >0 & <100 & math.MultipleOf(5)
+    #|  role:    "admin" | "user" | *"user"
+    #|  tags:    [...string] & list.MinItems(1) & list.MaxItems(5) & list.UniqueItems()
+    #|  pair:    [int, string]
+    #|  openTup: [int, ...bool]
+    #|  addr:    #Address
+    #|  meta:    { [string]: string } & struct.MinFields(1) & struct.MaxFields(10)
+    #|  choice:  matchN(1, [int, string])
+    #|  nonNull: matchN(0, [null])
+    #|  neither: matchN(0, [int, bool])
+    #|}
+  match @codec.export_json_schema_with_config(src, cfg, def_name="#User") {
+    Ok(json) => {
+      assert_true(
+        json.contains(
+          "\"$schema\":\"https://json-schema.org/draft/2020-12/schema\"",
+        ),
+      )
+      assert_true(json.contains("\"$defs\":{\"Address\":"))
+      assert_true(json.contains("\"addr\":{\"$ref\":\"#/$defs/Address\"}"))
+      assert_true(json.contains("\"minLength\":2"))
+      assert_true(json.contains("\"maxLength\":50"))
+      assert_true(json.contains("\"pattern\":\"^[0-9]{5}$\""))
+      assert_true(json.contains("\"not\":{\"pattern\":\"^00000$\"}"))
+      assert_true(json.contains("\"default\":\"anon\""))
+      assert_true(json.contains("\"enum\":[\"admin\",\"user\"]"))
+      assert_true(json.contains("\"minimum\":0"))
+      assert_true(json.contains("\"maximum\":150"))
+      assert_true(json.contains("\"not\":{\"enum\":[13]}"))
+      assert_true(json.contains("\"exclusiveMinimum\":0"))
+      assert_true(json.contains("\"exclusiveMaximum\":100"))
+      assert_true(json.contains("\"multipleOf\":5"))
+      assert_true(json.contains("\"minItems\":1"))
+      assert_true(json.contains("\"maxItems\":5"))
+      assert_true(json.contains("\"uniqueItems\":true"))
+      assert_true(
+        json.contains(
+          "\"pair\":{\"items\":false,\"maxItems\":2,\"minItems\":2,\"prefixItems\":[{\"type\":\"integer\"},{\"type\":\"string\"}],\"type\":\"array\"}",
+        ),
+      )
+      assert_true(
+        json.contains(
+          "\"openTup\":{\"items\":{\"type\":\"boolean\"},\"minItems\":1,\"prefixItems\":[{\"type\":\"integer\"}],\"type\":\"array\"}",
+        ),
+      )
+      assert_true(json.contains("\"minProperties\":1"))
+      assert_true(json.contains("\"maxProperties\":10"))
+      assert_true(
+        json.contains(
+          "\"choice\":{\"oneOf\":[{\"type\":\"integer\"},{\"type\":\"string\"}]}",
+        ),
+      )
+      assert_true(json.contains("\"nonNull\":{\"not\":{\"type\":\"null\"}}"))
+      assert_true(
+        json.contains(
+          "\"neither\":{\"not\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"boolean\"}]}}",
+        ),
+      )
+    }
+    Err(errs) => fail("unexpected export error: \{format_errs(errs)}")
+  }
+  // Recursive #Node -> $defs + $ref
+  match @codec.export_json_schema_with_config(src, cfg, def_name="#Node") {
+    Ok(json) => {
+      assert_true(json.contains("\"$defs\":{\"Node\":"))
+      assert_true(json.contains("\"$ref\":\"#/$defs/Node\""))
+      assert_true(json.contains("\"next\":{\"$ref\":\"#/$defs/Node\"}"))
+    }
+    Err(errs) => fail("unexpected recursive export error: \{format_errs(errs)}")
+  }
+}
+
+///|
+test "export_json_schema distinguishes unsatisfiable bottom (false) vs runtime errors and fails closed with paths" {
+  let cfg = js_test_eval_config()
+  // Explicit _|_ and conflict -> JSON Schema false
+  assert_eq(
+    @codec.export_json_schema_with_config("#Never: _|_", cfg, def_name="#Never"),
+    Ok("false"),
+  )
+  assert_eq(
+    @codec.export_json_schema_with_config("#Bad: 1 & 2", cfg, def_name="#Bad"),
+    Ok("false"),
+  )
+  match
+    @codec.export_json_schema_with_config(
+      "#Obj: { ok: int, impossible?: _|_ }",
+      cfg,
+      def_name="#Obj",
+    ) {
+    Ok(json) => assert_true(json.contains("\"impossible\":false"))
+    Err(errs) => fail("unexpected error: \{format_errs(errs)}")
+  }
+  // Runtime errors (UndefinedRef, CycleError, SyntaxError) MUST return Err, never `false`
+  match
+    @codec.export_json_schema_with_config(
+      "#Bad: unknown_ref",
+      cfg,
+      def_name="#Bad",
+    ) {
+    Ok(j) => fail("expected UndefinedRef Err, got \{j}")
+    Err(errs) => assert_eq(errs[0].kind, UndefinedRef)
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#Cyc: { next: #Cyc }",
+      cfg,
+      def_name="#Cyc",
+    ) {
+    Ok(j) => fail("expected CycleError Err, got \{j}")
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+  }
+  match @codec.export_json_schema_with_config("a: (", cfg) {
+    Ok(j) => fail("expected SyntaxError Err, got \{j}")
+    Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+  }
+  // Fail-closed InvalidArg with exact CUE field paths
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { payload: bytes }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg for bytes, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["payload"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { s: >\"a\" }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg for string inequality, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["s"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "import \"net\"\n#S: { host: net.IPv4 }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg for net.IPv4, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["host"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { x: matchN(2, [int, >0]) }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg for matchN(2, ...), got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["x"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { m: { [>\"a\"]: int } }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg for complex pattern key, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["m"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { m: close({ a?: int }) & close({ b?: int }) }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg for multi-clause closedness, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["m"])
+    }
+  }
+}
+
+///|
+test "export_json_schema_files_with_config supports multi-file packages and enforces output limits" {
+  let f1 = @syntax.parse_file(
+    (
+      #|let minPort = 1024
+      #|#Base: {
+      #|  port: int & >=minPort & <=65535
+      #|}
+    ),
+  ).unwrap()
+  let f2 = @syntax.parse_file(
+    (
+      #|let minPort = 99999
+      #|#Service: {
+      #|  #Base
+      #|  host: string
+      #|}
+      #|_unused: minPort
+    ),
+  ).unwrap()
+  let cfg = js_test_eval_config()
+  match
+    @codec.export_json_schema_files_with_config(
+      [f1, f2],
+      cfg,
+      def_name="#Service",
+      indent=2,
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"minimum\": 1024"))
+      assert_true(json.contains("\"maximum\": 65535"))
+      assert_true(
+        json.contains("\"host\": {\n      \"type\": \"string\"\n    }"),
+      )
+    }
+    Err(errs) =>
+      fail("unexpected multi-file export error: \{format_errs(errs)}")
+  }
+  // Tight output byte limit
+  let tight_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 16,
+  })
+  match @codec.export_json_schema_with_config("a: string", tight_cfg) {
+    Ok(j) => fail("expected ResourceLimit, got \{j}")
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+  // Tight output byte limit on import_json_schema
+  match
+    @codec.import_json_schema(
+      "{\"type\":\"object\",\"properties\":{\"longFieldName\":{\"type\":\"string\"}}}",
+      limits={ ..@eval.EvalLimits::default(), max_output_bytes: 12, },
+    ) {
+    Ok(c) => fail("expected ResourceLimit, got \{c}")
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+}
+
+///|
+test "verifier regression: closedness with patterns, non-ECMA regex export, recursive deferred closing, and hidden helper def_name collision" {
+  let cfg = js_test_eval_config()
+  // 1. Closed struct unified with extra patterns MUST fail closed (never widen allowed keys)
+  match
+    @codec.export_json_schema_with_config(
+      "#Closed: { a: int }\n#S: #Closed & { [string]: int }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg for #Closed & {[string]: int}, got \{j}")
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#Closed: { a: int }\n#S: { sub: #Closed & { [=~\"^x_\"]: string } }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail("expected InvalidArg for #Closed & {[=~\"^x_\"]: string}, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["sub"])
+    }
+  }
+  // 2. Non-ECMA-262 regexes in string constraints and patternProperties MUST fail closed on export
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { a: =~\"(?i)abc\" }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg for (?i) regex export, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["a"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { a: =~\"\\\\p{Greek}\" }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg for \\p{Greek} regex export, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["a"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { m: { [=~\"(?i)^x_\"]: int } }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected InvalidArg for non-ECMA patternProperties export, got \{j}",
+      )
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["m"])
+    }
+  }
+  // 3. Deferred recursive optional fields preserve closedness & reject recursive conjunctions
+  match
+    @codec.export_json_schema_with_config(
+      "#Node: { val: int, next?: { child: #Node } }",
+      cfg,
+      def_name="#Node",
+    ) {
+    Ok(json) =>
+      assert_true(
+        json.contains(
+          "\"next\":{\"additionalProperties\":false,\"properties\":{\"child\":{\"$ref\":\"#/$defs/Node\"}},\"required\":[\"child\"],\"type\":\"object\"}",
+        ),
+      )
+    Err(errs) =>
+      fail("unexpected error on nested recursive struct: \{format_errs(errs)}")
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#Node: { val: int, next?: #Node | { empty: true } }",
+      cfg,
+      def_name="#Node",
+    ) {
+    Ok(json) =>
+      assert_true(
+        json.contains(
+          "{\"additionalProperties\":false,\"properties\":{\"empty\":{\"const\":true}},\"required\":[\"empty\"],\"type\":\"object\"}",
+        ),
+      )
+    Err(errs) =>
+      fail(
+        "unexpected error on recursive disjunction struct: \{format_errs(errs)}",
+      )
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#Node: { val: int, next?: #Node & { extra: string } }",
+      cfg,
+      def_name="#Node",
+    ) {
+    Ok(j) => fail("expected InvalidArg for recursive conjunction, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["#Node", "next"])
+    }
+  }
+  // 4. def_name colliding with hidden type helper (_#js_string / _#js_number / _#js_bool)
+  for
+    pair in [
+      (
+        "_#js_string", "{\"type\":\"object\",\"properties\":{\"string\":{\"type\":\"string\"}},\"required\":[\"string\"]}",
+        "{\"string\":\"ok\"}",
+      ),
+      (
+        "_#js_number", "{\"type\":\"object\",\"properties\":{\"number\":{\"type\":\"number\"}},\"required\":[\"number\"]}",
+        "{\"number\":42}",
+      ),
+      (
+        "_#js_bool", "{\"type\":\"object\",\"properties\":{\"bool\":{\"type\":\"boolean\"}},\"required\":[\"bool\"]}",
+        "{\"bool\":true}",
+      ),
+    ] {
+    let (dname, schema, inst) = pair
+    assert_imported_accepts(schema, inst, def_name=dname)
+  }
+}
+
+///|
+test "Batch 1B-1 fixes: RFC 6901 §6 fragment $ref, regex [^^] bypass & ECMAScript/RE2 parity, scanner step budgets, $ref O(1) cache, and prescan" {
+  let cfg = js_test_eval_config()
+
+  // 1. RFC 6901 §6: percent-decode ENTIRE fragment BEFORE splitting on `/`
+  let s_rfc6901 =
+    #|{
+    #|  "$defs": {
+    #|    "a": {
+    #|      "type": "object",
+    #|      "properties": {
+    #|        "b": { "type": "integer", "minimum": 10 }
+    #|      }
+    #|    },
+    #|    "a/properties/b": { "type": "string" }
+    #|  },
+    #|  "$ref": "#/$defs/a%2Fproperties%2Fb"
+    #|}
+  assert_imported_accepts(s_rfc6901, "15")
+  assert_imported_rejects(s_rfc6901, "5")
+  assert_imported_rejects(s_rfc6901, "\"hello\"")
+
+  // Meanwhile `~1` resolves to the literal key `"a/properties/b"`
+  let s_tilde1 =
+    #|{
+    #|  "$defs": {
+    #|    "a": {
+    #|      "type": "object",
+    #|      "properties": {
+    #|        "b": { "type": "integer", "minimum": 10 }
+    #|      }
+    #|    },
+    #|    "a/properties/b": { "type": "string" }
+    #|  },
+    #|  "$ref": "#/$defs/a~1properties~1b"
+    #|}
+  assert_imported_accepts(s_tilde1, "\"hello\"")
+  assert_imported_rejects(s_tilde1, "15")
+
+  // Percent-encoded leading `/` (`#%2F...`) and `%7E1` (`~1` after percent-decode)
+  let s_leading_pct =
+    #|{
+    #|  "$defs": {
+    #|    "a": { "properties": { "b": { "type": "integer", "minimum": 10 } } },
+    #|    "a/properties/b": { "type": "string" }
+    #|  },
+    #|  "$ref": "#%2F$defs%2Fa%2Fproperties%2Fb"
+    #|}
+  assert_imported_accepts(s_leading_pct, "12")
+  assert_imported_rejects(s_leading_pct, "\"hello\"")
+
+  let s_pct_tilde =
+    #|{
+    #|  "$defs": {
+    #|    "a/properties/b": { "type": "string" }
+    #|  },
+    #|  "$ref": "#/$defs/a%7E1properties%7E1b"
+    #|}
+  assert_imported_accepts(s_pct_tilde, "\"ok\"")
+  assert_imported_rejects(s_pct_tilde, "12")
+
+  // 2. Regex char-class `[^^](?i)a` bypass MUST be rejected on both import and export
+  match
+    @codec.import_json_schema("{\"type\":\"string\",\"pattern\":\"[^^](?i)a\"}") {
+    Ok(cue) => fail("expected InvalidArg for [^^](?i)a, got:\n\{cue}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["pattern"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { p: =~\"[^^](?i)a\" }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg on export for [^^](?i)a, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["p"])
+    }
+  }
+  // Valid `[^^]` still works (rejects "^", accepts "a")
+  let s_caret = "{\"type\":\"string\",\"pattern\":\"^[^^]$\"}"
+  assert_imported_accepts(s_caret, "\"a\"")
+  assert_imported_rejects(s_caret, "\"^\"")
+
+  // 3. ECMAScript vs RE2 regex parity for `.` and `\s` / `\S`
+  let s_dot = "{\"type\":\"string\",\"pattern\":\"^.$\"}"
+  assert_imported_accepts(s_dot, "\"a\"")
+  assert_imported_rejects(s_dot, "\"\\n\"")
+  assert_imported_rejects(s_dot, "\"\\r\"")
+  assert_imported_rejects(s_dot, "\"\\u2028\"")
+  assert_imported_rejects(s_dot, "\"\\u2029\"")
+
+  // Round-trip imported `^.$` back through export_json_schema cleanly!
+  let dot_cue = @codec.import_json_schema(s_dot).unwrap()
+  match
+    @codec.export_json_schema_with_config(dot_cue, cfg, def_name="#Schema") {
+    Ok(exported) =>
+      assert_true(exported.contains("[^\\\\n\\\\r\\\\u2028\\\\u2029]"))
+    Err(errs) =>
+      fail(
+        "expected imported dot regex to export cleanly: \{format_errs(errs)}",
+      )
+  }
+
+  // `\s` / `\S` parity including NBSP `\u00a0` and Unicode line separators
+  let s_ws = "{\"type\":\"string\",\"pattern\":\"^\\\\s$\"}"
+  assert_imported_accepts(s_ws, "\" \"")
+  assert_imported_accepts(s_ws, "\"\\t\"")
+  assert_imported_accepts(s_ws, "\"\\u000b\"")
+  assert_imported_accepts(s_ws, "\"\\u00a0\"")
+  assert_imported_accepts(s_ws, "\"\\u2028\"")
+  assert_imported_accepts(s_ws, "\"\\u2029\"")
+  assert_imported_accepts(s_ws, "\"\\u3000\"")
+  assert_imported_accepts(s_ws, "\"\\ufeff\"")
+  assert_imported_rejects(s_ws, "\"a\"")
+  assert_imported_rejects(s_ws, "\"\\u0085\"")
+
+  let s_not_ws = "{\"type\":\"string\",\"pattern\":\"^\\\\S$\"}"
+  assert_imported_rejects(s_not_ws, "\" \"")
+  assert_imported_rejects(s_not_ws, "\"\\u00a0\"")
+  assert_imported_rejects(s_not_ws, "\"\\u2028\"")
+  assert_imported_accepts(s_not_ws, "\"a\"")
+  assert_imported_accepts(s_not_ws, "\"\\u0085\"")
+
+  // Export fails closed on raw RE2 `.`, `\s`, `\S`, `[\s]`
+  for
+    pair in [
+      ("#S: { a: =~\"^.$\" }", ["a"]),
+      ("#S: { a: =~\"^\\\\s$\" }", ["a"]),
+      ("#S: { a: =~\"^\\\\S$\" }", ["a"]),
+      ("#S: { a: =~\"^[\\\\s]$\" }", ["a"]),
+      ("#S: { m: { [=~\"^a.b$\"]: int } }", ["m"]),
+    ] {
+    let (src, exp_path) = pair
+    match @codec.export_json_schema_with_config(src, cfg, def_name="#S") {
+      Ok(j) => fail("expected InvalidArg for `\{src}`, got \{j}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path, exp_path)
+      }
+    }
+  }
+  // Escaped `\.` and `.` inside `[...]` remain portable and export cleanly
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { a: =~\"^a\\\\.b$\", b: =~\"^[a.b]$\" }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"pattern\":\"^a\\\\.b$\""))
+      assert_true(json.contains("\"pattern\":\"^[a.b]$\""))
+    }
+    Err(errs) =>
+      fail("unexpected export failure for literal dot: \{format_errs(errs)}")
+  }
+
+  // 4. JSON scanner step budget under low `max_eval_steps`
+  let low_steps : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 5,
+  }
+  let long_ws = String::make(2000, ' ') + "{}"
+  match @codec.import_json_schema(long_ws, limits=low_steps) {
+    Ok(_) => fail("expected ResourceLimit on long whitespace")
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+  let long_str = "{\"const\":\"" + String::make(2000, 'a') + "\"}"
+  match @codec.import_json_schema(long_str, limits=low_steps) {
+    Ok(_) => fail("expected ResourceLimit on long string")
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+  let long_num = "{\"minimum\":1" + String::make(2000, '0') + "}"
+  match @codec.import_json_schema(long_num, limits=low_steps) {
+    Ok(_) => fail("expected ResourceLimit on long number")
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+
+  // 5. Repeated `$ref` O(1) cache & object key index
+  let defs_sb = StringBuilder()
+  defs_sb.write_string("{\"$defs\":{")
+  for i in 0..<80 {
+    if i > 0 {
+      defs_sb.write_char(',')
+    }
+    defs_sb.write_string("\"d\{i}\":{\"type\":\"integer\"}")
+  }
+  defs_sb.write_string("},\"type\":\"object\",\"properties\":{")
+  for i in 0..<80 {
+    if i > 0 {
+      defs_sb.write_char(',')
+    }
+    defs_sb.write_string("\"p\{i}\":{\"$ref\":\"#/$defs/d79\"}")
+  }
+  defs_sb.write_string("}}")
+  match @codec.import_json_schema(defs_sb.to_string()) {
+    Ok(cue) => assert_true(cue.contains("#d79"))
+    Err(errs) =>
+      fail("unexpected error on repeated $ref schema: \{format_errs(errs)}")
+  }
+
+  // 6. Name pre-scan does NOT skip `$defs.required` as the `required` keyword
+  let s_prescan =
+    #|{
+    #|  "$defs": {
+    #|    "required": {
+    #|      "type": "object",
+    #|      "properties": {
+    #|        "math": { "type": "integer", "multipleOf": 2 }
+    #|      },
+    #|      "required": ["math"]
+    #|    }
+    #|  },
+    #|  "$ref": "#/$defs/required"
+    #|}
+  assert_imported_accepts(s_prescan, "{\"math\": 4}")
+  assert_imported_rejects(s_prescan, "{\"math\": 3}")
+  assert_imported_rejects(s_prescan, "{}")
+}
+
+///|
+test "Batch 1B-2 fixes: tuple pre-allocation check, exact output budget without double-counting, unreferenced $defs validation, and Draft-07 checks" {
+  // 7. 200-item `prefixItems` with 400 KB item 0 under default 4 MiB `max_output_bytes`
+  let big_const = String::make(400_000, 'x')
+  let tup_sb = StringBuilder()
+  tup_sb.write_string("{\"type\":\"array\",\"prefixItems\":[{\"const\":\"")
+  tup_sb.write_string(big_const)
+  tup_sb.write_string("\"}")
+  for _ in 1..<200 {
+    tup_sb.write_string(",{\"type\":\"integer\"}")
+  }
+  tup_sb.write_string("]}")
+  match @codec.import_json_schema(tup_sb.to_string()) {
+    Ok(_) => fail("expected ResourceLimit on 200-item 400KB tuple expansion")
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+
+  // 8. Output budget exact-limit without double-counting
+  let s_const_arr = "{\"const\":[\"" + String::make(200, 'a') + "\"]}"
+  let full_cue = @codec.import_json_schema(s_const_arr).unwrap()
+  let mut exact_bytes = 0
+  for ch in full_cue {
+    let code = ch.to_int()
+    exact_bytes += if code <= 0x7F {
+      1
+    } else if code <= 0x7FF {
+      2
+    } else if code <= 0xFFFF {
+      3
+    } else {
+      4
+    }
+  }
+  // Succeeds when `max_output_bytes` fits actual CUE output (300 and exact_bytes)
+  match
+    @codec.import_json_schema(s_const_arr, limits={
+      ..@eval.EvalLimits::default(),
+      max_output_bytes: 300,
+    }) {
+    Ok(c) => assert_eq(c, full_cue)
+    Err(errs) =>
+      fail("expected 300-byte limit to succeed: \{format_errs(errs)}")
+  }
+  match
+    @codec.import_json_schema(s_const_arr, limits={
+      ..@eval.EvalLimits::default(),
+      max_output_bytes: exact_bytes,
+    }) {
+    Ok(c) => assert_eq(c, full_cue)
+    Err(errs) =>
+      fail(
+        "expected exact \{exact_bytes}-byte limit to succeed: \{format_errs(errs)}",
+      )
+  }
+  // Fails when `max_output_bytes` is 1 byte smaller than actual formatted CUE
+  match
+    @codec.import_json_schema(s_const_arr, limits={
+      ..@eval.EvalLimits::default(),
+      max_output_bytes: exact_bytes - 1,
+    }) {
+    Ok(_) => fail("expected ResourceLimit at exact_bytes - 1")
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+
+  // 9. Validate ALL `$defs` / `definitions` entries even when unreferenced
+  match
+    @codec.import_json_schema("{\"$defs\":{\"bad\":42},\"type\":\"string\"}") {
+    Ok(_) => fail("expected InvalidArg for unreferenced non-schema $defs entry")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["$defs", "bad"])
+    }
+  }
+  match
+    @codec.import_json_schema(
+      "{\"$defs\":{\"bad\":{\"if\":{\"type\":\"string\"}}},\"type\":\"string\"}",
+    ) {
+    Ok(_) =>
+      fail("expected InvalidArg for unreferenced unsupported keyword in $defs")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["$defs", "bad", "if"])
+    }
+  }
+  // Draft-07 unreferenced invalid entry inside `definitions` alongside `$ref`
+  match
+    @codec.import_json_schema(
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"definitions\":{\"bad\":42,\"Ok\":{\"type\":\"string\"}},\"$ref\":\"#/definitions/Ok\"}",
+    ) {
+    Ok(_) =>
+      fail("expected InvalidArg for Draft-07 unreferenced definitions.bad")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["definitions", "bad"])
+    }
+  }
+  // Valid unreferenced `$defs` succeeds WITHOUT emitting unreferenced definitions or unused imports
+  match
+    @codec.import_json_schema(
+      "{\"$defs\":{\"Unused\":{\"type\":\"string\",\"minLength\":2}},\"type\":\"integer\"}",
+    ) {
+    Ok(cue) => {
+      assert_true(!cue.contains("#Unused"))
+      assert_true(!cue.contains("strings"))
+    }
+    Err(errs) =>
+      fail("unexpected error on valid unreferenced $defs: \{format_errs(errs)}")
+  }
+
+  // 10. Draft-07 meta-schema checks: empty array `items: []`, empty `enum: []`, duplicate `enum`
+  for
+    pair in [
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"array\",\"items\":[]}",
+        ["items"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"enum\":[]}",
+        ["enum"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"enum\":[1,1]}",
+        ["enum", "1"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"enum\":[1,1.0]}",
+        ["enum", "1"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"enum\":[{\"a\":1,\"b\":2},{\"b\":2.0,\"a\":1.0}]}",
+        ["enum", "1"],
+      ),
+    ] {
+    let (schema, exp_path) = pair
+    match @codec.import_json_schema(schema) {
+      Ok(c) => fail("expected Draft-07 InvalidArg for \{schema}, got:\n\{c}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path, exp_path)
+      }
+    }
+  }
+}
+
+///|
+test "Batch 1C fixes: bare stdlib validators, float fail-closed, deferred AST lexical scope, root Bottom masking, iterative AST depth, and early JsVal output limit" {
+  let cfg = js_test_eval_config()
+
+  // 11. Bare stdlib validators (producing `Constrained(Top, ...)`) MUST enforce required JSON type
+  let bare_cfg = @eval.EvalConfig::new(pkg_resolver=fn(
+    pkg,
+    name,
+    args,
+    budget,
+  ) {
+    match (pkg, name) {
+      ("strings", "MinRunes")
+      | ("strings", "MaxRunes")
+      | ("list", "MinItems")
+      | ("list", "MaxItems")
+      | ("struct", "MinFields")
+      | ("struct", "MaxFields")
+      | ("math", "MultipleOf") if args.length() == 1 =>
+        Some(
+          @eval.make_constrained(
+            @eval.Value::Top,
+            [@eval.ValidatorConstraint::Builtin(pkg, name, args)],
+            budget,
+          ),
+        )
+      ("list", "UniqueItems") if args.is_empty() =>
+        Some(
+          @eval.make_constrained(
+            @eval.Value::Top,
+            [@eval.ValidatorConstraint::Builtin("list", "UniqueItems", [])],
+            budget,
+          ),
+        )
+      _ => None
+    }
+  })
+  match
+    @codec.export_json_schema_with_config(
+      "import \"strings\"\n#S: strings.MinRunes(2)",
+      bare_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"type\":\"string\""))
+      assert_true(json.contains("\"minLength\":2"))
+      assert_imported_accepts(json, "\"ab\"")
+      assert_imported_rejects(json, "\"a\"")
+      assert_imported_rejects(json, "42")
+    }
+    Err(errs) =>
+      fail("unexpected error on bare strings.MinRunes: \{format_errs(errs)}")
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "import \"list\"\n#S: list.MinItems(1) & list.UniqueItems()",
+      bare_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"type\":\"array\""))
+      assert_true(json.contains("\"minItems\":1"))
+      assert_true(json.contains("\"uniqueItems\":true"))
+      assert_imported_rejects(json, "42")
+    }
+    Err(errs) =>
+      fail("unexpected error on bare list validator: \{format_errs(errs)}")
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "import \"struct\"\n#S: struct.MinFields(1)",
+      bare_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"type\":\"object\""))
+      assert_true(json.contains("\"minProperties\":1"))
+      assert_imported_rejects(json, "42")
+    }
+    Err(errs) =>
+      fail("unexpected error on bare struct validator: \{format_errs(errs)}")
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "import \"math\"\n#S: math.MultipleOf(5)",
+      bare_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"type\":\"number\""))
+      assert_true(json.contains("\"multipleOf\":5"))
+      assert_imported_rejects(json, "\"hello\"")
+    }
+    Err(errs) =>
+      fail("unexpected error on bare math.MultipleOf: \{format_errs(errs)}")
+  }
+  // Mixed-type branches with bare validators: each branch carries its required type
+  match
+    @codec.export_json_schema_with_config(
+      "import \"strings\"\n#S: strings.MinRunes(2) | int",
+      bare_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"type\":\"string\""))
+      assert_true(json.contains("\"minLength\":2"))
+      assert_imported_accepts(json, "\"ab\"")
+      assert_imported_accepts(json, "42")
+      assert_imported_rejects(json, "\"a\"")
+      assert_imported_rejects(json, "true")
+      assert_imported_rejects(json, "null")
+      assert_imported_rejects(json, "{}")
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error on mixed-type disjunction with bare validator: \{format_errs(errs)}",
+      )
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "import \"strings\"\n#S: matchN(1, [string, int]) & strings.MinRunes(2)",
+      bare_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"type\":\"string\""))
+      assert_true(json.contains("\"minLength\":2"))
+      assert_imported_accepts(json, "\"ab\"")
+      assert_imported_rejects(json, "\"a\"")
+      assert_imported_rejects(json, "42")
+    }
+    Err(errs) =>
+      fail("unexpected error on matchN + bare validator: \{format_errs(errs)}")
+  }
+  // Mixed-type branch unified with typed stdlib validator narrows cleanly to `"string"`
+  match
+    @codec.export_json_schema_with_config(
+      "import \"strings\"\n#S: (string | int) & strings.MinRunes(2)",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"type\":\"string\""))
+      assert_true(json.contains("\"minLength\":2"))
+      assert_imported_accepts(json, "\"ab\"")
+      assert_imported_rejects(json, "42")
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error on mixed-type branch + stdlib validator: \{format_errs(errs)}",
+      )
+  }
+  // Incompatible base type with bare validator fails closed
+  match
+    @codec.export_json_schema_with_config(
+      "import \"strings\"\n#S: int & strings.MinRunes(2)",
+      bare_cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected InvalidArg for incompatible int & strings.MinRunes, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "import \"strings\"\n#S: (string | int) & strings.MinRunes(2)",
+      bare_cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected InvalidArg for bare (string|int) & strings.MinRunes with incompatible int branch, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "import \"strings\"\n#S: (bool | int) & strings.MinRunes(2)",
+      bare_cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected InvalidArg for incompatible (bool|int) & strings.MinRunes, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+
+  // 12. CUE `float` (`NumKind(Float)`) fails closed with exact path
+  match @codec.export_json_schema_with_config("#S: float", cfg, def_name="#S") {
+    Ok(j) => fail("expected InvalidArg for float, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, [])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { ratio: float & >0 }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg for float & >0, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["ratio"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { score: float & >=0 & <=100 }",
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => fail("expected InvalidArg for bounded float, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["score"])
+    }
+  }
+  // CUE `float64` is a `number` range bound (accepts `1`), so it exports `"type":"number"`
+  assert_true(
+    @codec.export_json_schema_with_config(
+      "#S: { score: float64 }",
+      cfg,
+      def_name="#S",
+    )
+    .unwrap()
+    .contains("\"type\":\"number\""),
+  )
+  // `number`, `int`, and `number & math.MultipleOf(1)` still export cleanly
+  assert_true(
+    @codec.export_json_schema_with_config("#S: number", cfg, def_name="#S")
+    .unwrap()
+    .contains("\"type\":\"number\""),
+  )
+  assert_true(
+    @codec.export_json_schema_with_config(
+      "import \"math\"\n#S: number & math.MultipleOf(1)",
+      cfg,
+      def_name="#S",
+    )
+    .unwrap()
+    .contains("\"type\":\"integer\""),
+  )
+
+  // 13. Deferred recursive optional field referencing local `let` or shadowed field fails closed
+  match
+    @codec.export_json_schema_with_config(
+      "#Node: {\n  let tag = \"inner\"\n  next?: { kind: tag, child: #Node }\n}",
+      cfg,
+      def_name="#Node",
+    ) {
+    Ok(j) => fail("expected InvalidArg for local let in deferred AST, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["#Node", "next"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "tag: \"outer\"\n#Node: {\n  let tag = \"inner\"\n  next?: { kind: tag, child: #Node }\n}",
+      cfg,
+      def_name="#Node",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected InvalidArg for shadowed let in deferred AST (must NOT resolve outer), got \{j}",
+      )
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["#Node", "next"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "tag: \"outer\"\n#Node: {\n  tag: \"inner\"\n  next?: { kind: tag, child: #Node }\n}",
+      cfg,
+      def_name="#Node",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected InvalidArg for shadowed struct field in deferred AST, got \{j}",
+      )
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["#Node", "next"])
+    }
+  }
+  // Unshadowed top-level package field reference still succeeds cleanly
+  match
+    @codec.export_json_schema_with_config(
+      "tag: \"outer\"\n#Node: {\n  val: int\n  next?: { kind: tag, child: #Node }\n}",
+      cfg,
+      def_name="#Node",
+    ) {
+    Ok(json) => assert_true(json.contains("\"kind\":{\"const\":\"outer\"}"))
+    Err(errs) =>
+      fail("unexpected error on unshadowed top-level ref: \{format_errs(errs)}")
+  }
+
+  // 14. Package-root `Bottom` MUST NOT mask `-d #S` as `false` or hide `-d #Missing` `UndefinedRef`
+  let bad_root_src = "bad: 1 & 2\n#S: int\n"
+  match
+    @codec.export_json_schema_with_config(bad_root_src, cfg, def_name="#S") {
+    Ok(j) =>
+      fail("expected Err (not `false`) for bad root with -d #S, got \{j}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, ValueConflict)
+      assert_eq(errs[0].path, ["bad"])
+    }
+  }
+  match
+    @codec.export_json_schema_with_config(
+      bad_root_src,
+      cfg,
+      def_name="#Missing",
+    ) {
+    Ok(j) =>
+      fail("expected UndefinedRef for bad root with -d #Missing, got \{j}")
+    Err(errs) => assert_eq(errs[0].kind, UndefinedRef)
+  }
+
+  // 15. Iterative budgeted AST `#Def` alias-chain traversal rejects under low `max_depth`
+  let chain_sb = StringBuilder()
+  chain_sb.write_string("#D30: { x: int, ... }\n")
+  let mut idx = 29
+  while idx >= 1 {
+    chain_sb.write_string("#D\{idx}: #D\{idx + 1}\n")
+    idx -= 1
+  }
+  chain_sb.write_string("#D0: #D1 & { y: string }\n")
+  let low_depth_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_depth: 10,
+  })
+  match
+    @codec.export_json_schema_with_config(
+      chain_sb.to_string(),
+      low_depth_cfg,
+      def_name="#D0",
+    ) {
+    Ok(j) => fail("expected ResourceLimit on long #Def alias chain, got \{j}")
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+  // Direct pure alias chain `#A0: #A1 -> ... -> #A30: { x: int }` also fails cleanly under low `max_depth`
+  let pure_chain_sb = StringBuilder()
+  pure_chain_sb.write_string("#A30: { x: int }\n")
+  let mut aidx = 29
+  while aidx >= 0 {
+    pure_chain_sb.write_string("#A\{aidx}: #A\{aidx + 1}\n")
+    aidx -= 1
+  }
+  match
+    @codec.export_json_schema_with_config(
+      pure_chain_sb.to_string(),
+      low_depth_cfg,
+      def_name="#A0",
+    ) {
+    Ok(j) => fail("expected ResourceLimit on pure #Def alias chain, got \{j}")
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+
+  // 16. Early lower-bound output byte tracking rejects wide struct under tiny `max_output_bytes`
+  let wide_sb = StringBuilder()
+  wide_sb.write_string("#Wide: {\n")
+  for i in 0..<200 {
+    wide_sb.write_string("  f\{i}: int\n")
+  }
+  wide_sb.write_string("}\n")
+  let tiny_out_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 64,
+  })
+  match
+    @codec.export_json_schema_with_config(
+      wide_sb.to_string(),
+      tiny_out_cfg,
+      def_name="#Wide",
+    ) {
+    Ok(j) =>
+      fail("expected ResourceLimit on wide struct under 64B limit, got \{j}")
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+}
+
+///|
+test "Codex Round 2B import fixes (findings 1-5)" {
+  // 1. patternProperties preserves raw key separately from rewritten RE2 regex
+  let pat_collide_1 =
+    #|{
+    #|  "type": "object",
+    #|  "patternProperties": {
+    #|    ".": { "$defs": { "x": true } },
+    #|    "[^\\n\\r\\u2028\\u2029]": { "$defs": { "x": 42 } }
+    #|  }
+    #|}
+  match @codec.import_json_schema(pat_collide_1) {
+    Ok(c) =>
+      fail(
+        "expected InvalidArg when patternProperties has both `.` and `[^\\n\\r\\u2028\\u2029]` with invalid $defs, got:\n\{c}",
+      )
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, [
+        "patternProperties", "[^\\n\\r\\u2028\\u2029]", "$defs", "x",
+      ])
+    }
+  }
+  let pat_collide_2 =
+    #|{
+    #|  "type": "object",
+    #|  "patternProperties": {
+    #|    ".": { "$defs": { "x": 42 } },
+    #|    "[^\\n\\r\\u2028\\u2029]": { "$defs": { "x": true } }
+    #|  }
+    #|}
+  match @codec.import_json_schema(pat_collide_2) {
+    Ok(c) =>
+      fail(
+        "expected InvalidArg for `.` invalid $defs in patternProperties, got:\n\{c}",
+      )
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["patternProperties", ".", "$defs", "x"])
+    }
+  }
+  match
+    @codec.import_json_schema(
+      "{\"patternProperties\":{\".\":{\"type\":\"bogus\"}}}",
+    ) {
+    Ok(c) => fail("expected InvalidArg for invalid type under `.`, got:\n\{c}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["patternProperties", ".", "type"])
+    }
+  }
+
+  // 2. Draft-07 `$ref` recursively scans sibling subtrees for nested `definitions`/`$defs`
+  let d7_sibling_bad =
+    #|{"$schema":"http://json-schema.org/draft-07/schema#","$ref":"#/definitions/ok","definitions":{"ok":true},"allOf":[{"definitions":{"bad":42}}]}
+  match @codec.import_json_schema(d7_sibling_bad) {
+    Ok(c) =>
+      fail(
+        "expected InvalidArg for nested definitions.bad inside Draft-07 $ref allOf sibling, got:\n\{c}",
+      )
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["allOf", "0", "definitions", "bad"])
+    }
+  }
+  for
+    pair in [
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"properties\":{\"p\":{\"$defs\":{\"bad\":42}}}}",
+        ["properties", "p", "$defs", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"not\":{\"definitions\":{\"bad\":42}}}",
+        ["not", "definitions", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"items\":[{\"definitions\":{\"bad\":42}}]}",
+        ["items", "0", "definitions", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"additionalItems\":{\"definitions\":{\"bad\":42}}}",
+        ["additionalItems", "definitions", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"patternProperties\":{\".\":{\"definitions\":{\"bad\":42}}}}",
+        ["patternProperties", ".", "definitions", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"anyOf\":[{\"oneOf\":[{\"additionalProperties\":{\"definitions\":{\"bad\":42}}}]}]}",
+        [
+          "anyOf", "0", "oneOf", "0", "additionalProperties", "definitions", "bad",
+        ],
+      ),
+    ] {
+    let (schema, exp_path) = pair
+    match @codec.import_json_schema(schema) {
+      Ok(c) =>
+        fail(
+          "expected InvalidArg for Draft-07 sibling defs \{schema}, got:\n\{c}",
+        )
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path, exp_path)
+      }
+    }
+  }
+  // Valid nested sibling definitions succeed while sibling validation constraints remain ignored
+  let d7_sibling_ok =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "$ref": "#/definitions/ok",
+    #|  "definitions": { "ok": { "type": "string" } },
+    #|  "allOf": [
+    #|    {
+    #|      "type": "integer",
+    #|      "definitions": { "nested_ok": { "type": "boolean" } }
+    #|    }
+    #|  ]
+    #|}
+  match @codec.import_json_schema(d7_sibling_ok) {
+    Ok(cue) => {
+      assert_false(cue.contains("nested_ok"))
+      assert_imported_accepts(d7_sibling_ok, "\"hello\"")
+      assert_imported_rejects(d7_sibling_ok, "123")
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error for valid Draft-07 $ref with valid nested sibling defs: \{format_errs(errs)}",
+      )
+  }
+
+  // 3. Excluded type branches validate in `validate_only = true` mode (no pre-refund ResourceLimit)
+  let s128 = String::make(128, 'a')
+  let tiny_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 64,
+  }
+  let excl_arr_schema = "{\"type\":\"null\",\"items\":{\"const\":\"\{s128}\"}}"
+  match @codec.import_json_schema(excl_arr_schema, limits=tiny_limits) {
+    Ok(cue) => assert_true(cue.contains("#Schema: null"))
+    Err(errs) =>
+      fail(
+        "expected excluded array branch with 128B const to succeed under 64B limit, got: \{format_errs(errs)}",
+      )
+  }
+  let excl_obj_schema = "{\"type\":\"null\",\"properties\":{\"x\":{\"const\":\"\{s128}\"}},\"patternProperties\":{\".\":{\"const\":\"\{s128}\"}},\"additionalProperties\":{\"const\":\"\{s128}\"}}"
+  match @codec.import_json_schema(excl_obj_schema, limits=tiny_limits) {
+    Ok(cue) => assert_true(cue.contains("#Schema: null"))
+    Err(errs) =>
+      fail(
+        "expected excluded object branch with 128B consts to succeed under 64B limit, got: \{format_errs(errs)}",
+      )
+  }
+  // Excluded branch must NOT pollute imports or emitted `$defs`
+  let excl_ref_schema = "{\"$defs\":{\"Big\":{\"const\":\"\{s128}\"}},\"type\":\"null\",\"items\":{\"$ref\":\"#/$defs/Big\"}}"
+  match @codec.import_json_schema(excl_ref_schema, limits=tiny_limits) {
+    Ok(cue) => {
+      assert_true(cue.contains("#Schema: null"))
+      assert_false(cue.contains("#Big"))
+    }
+    Err(errs) =>
+      fail(
+        "expected excluded $ref branch not to charge/emit #Big under 64B limit, got: \{format_errs(errs)}",
+      )
+  }
+  let excl_import_schema = "{\"type\":\"null\",\"items\":{\"type\":\"string\",\"minLength\":2}}"
+  match @codec.import_json_schema(excl_import_schema, limits=tiny_limits) {
+    Ok(cue) => {
+      assert_true(cue.contains("#Schema: null"))
+      assert_false(cue.contains("import"))
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error on excluded string import branch: \{format_errs(errs)}",
+      )
+  }
+  // Excluded branch STILL catches invalid subschemas
+  match
+    @codec.import_json_schema(
+      "{\"type\":\"null\",\"items\":{\"type\":\"bogus\"}}",
+      limits=tiny_limits,
+    ) {
+    Ok(c) =>
+      fail("expected InvalidArg for invalid excluded items schema, got:\n\{c}")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["items", "type"])
+    }
+  }
+
+  // 4. O(1) amortized def-name suffix allocation & no name allocation in `validate_only`
+  let ref_coll_sb = StringBuilder()
+  ref_coll_sb.write_string("{\"type\":\"object\",\"properties\":{")
+  for i in 0..<120 {
+    if i > 0 {
+      ref_coll_sb.write_char(',')
+    }
+    ref_coll_sb.write_string(
+      "\"p\{i}\":{\"$defs\":{\"common\":{\"const\":\{i}}},\"$ref\":\"#/properties/p\{i}/$defs/common\"}",
+    )
+  }
+  ref_coll_sb.write_string("}}")
+  match @codec.import_json_schema(ref_coll_sb.to_string()) {
+    Ok(cue) => {
+      assert_true(cue.contains("#common:"))
+      assert_true(cue.contains("#common_120:"))
+      assert_true(@syntax.parse_file(cue) is Ok(_))
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error on 120 colliding referenced $defs.common: \{format_errs(errs)}",
+      )
+  }
+  // Unreferenced colliding $defs.common validated by canonical pointer only
+  let unref_coll_sb = StringBuilder()
+  unref_coll_sb.write_string("{\"type\":\"object\",\"properties\":{")
+  for i in 0..<120 {
+    if i > 0 {
+      unref_coll_sb.write_char(',')
+    }
+    unref_coll_sb.write_string(
+      "\"p\{i}\":{\"$defs\":{\"common\":{\"const\":\{i}}},\"type\":\"integer\"}",
+    )
+  }
+  unref_coll_sb.write_string("}}")
+  match @codec.import_json_schema(unref_coll_sb.to_string()) {
+    Ok(cue) => assert_false(cue.contains("#common"))
+    Err(errs) =>
+      fail(
+        "unexpected error on 120 colliding unreferenced $defs.common: \{format_errs(errs)}",
+      )
+  }
+
+  // 5. JSON string scanner charges steps proportional to actual consumed source chars
+  let plain_1200 = String::make(1200, 'a')
+  let esc_buf = StringBuilder()
+  for _ in 0..<100 {
+    esc_buf.write_string("\\uD83D\\uDE00")
+  }
+  let esc_1200 = esc_buf.to_string() // 1200 source chars (100 surrogate pairs)
+  let plain_schema = "{\"const\":\"\{plain_1200}\"}"
+  let esc_schema = "{\"const\":\"\{esc_1200}\"}"
+  let low_step_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 15,
+  }
+  match @codec.import_json_schema(plain_schema, limits=low_step_limits) {
+    Ok(_) =>
+      fail("expected ResourceLimit on 1200-char plain string with 15 steps")
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+  match @codec.import_json_schema(esc_schema, limits=low_step_limits) {
+    Ok(_) =>
+      fail(
+        "expected ResourceLimit on 1200-char \\uD83D\\uDE00 escape string with 15 steps",
+      )
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+  let ok_step_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 200,
+  }
+  assert_true(
+    @codec.import_json_schema(plain_schema, limits=ok_step_limits) is Ok(_),
+  )
+  assert_true(
+    @codec.import_json_schema(esc_schema, limits=ok_step_limits) is Ok(_),
+  )
+}
+
+///|
+test "Codex Round 2C export fixes (findings 6-10)" {
+  let cfg = js_test_eval_config()
+
+  // 6. Package-root conflict kind-disambiguation for `-d '#S'`
+  let same_name_conflict = "\"#S\": 1 & 2\n#S: int\n"
+  match
+    @codec.export_json_schema_with_config(
+      same_name_conflict,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected Err (NOT `false`) when regular field \"#S\": 1 & 2 conflicts alongside #S: int, got \{j}",
+      )
+    Err(errs) => {
+      assert_eq(errs[0].kind, ValueConflict)
+      assert_eq(errs[0].path, ["#S"])
+    }
+  }
+  let dyn_same_name = "let k = \"#S\"\n(k): 1 & 2\n#S: int\n"
+  match
+    @codec.export_json_schema_with_config(dyn_same_name, cfg, def_name="#S") {
+    Ok(j) =>
+      fail(
+        "expected Err (NOT `false`) when dynamic field (k): 1 & 2 conflicts alongside #S: int, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+  }
+  // Genuine unsatisfiable `#S: 1 & 2` alone still exports `false`
+  assert_eq(
+    @codec.export_json_schema_with_config("#S: 1 & 2\n", cfg, def_name="#S"),
+    Ok("false"),
+  )
+
+  // 7. Shadowed `close` in deferred recursive AST fails closed (NEVER unwrapped as predeclared `close`)
+  // Direct shadowed `close` calls fail closed (eval `InvalidOp` or exporter `InvalidArg`)
+  for
+    src in [
+      "#Node: {\n  let close = 0\n  next?: close(#Node)\n}", "close: #Node\n#Node: {\n  next?: close(#Node)\n}",
+    ] {
+    match @codec.export_json_schema_with_config(src, cfg, def_name="#Node") {
+      Ok(j) => fail("expected Err for shadowed close in \{src}, got \{j}")
+      Err(errs) => {
+        assert_true(errs[0].kind == InvalidArg || errs[0].kind == InvalidOp)
+        assert_eq(errs[0].path, ["#Node", "next"])
+      }
+    }
+  }
+  // Deferred recursive AST expressions with shadowed `close` in ALL 5 lexical
+  // scopes MUST fail closed with `InvalidArg` at exact field path:
+  for
+    src in [
+      "#Node: {\n  let close = #Node\n  next?: close(#Node)\n}", "let close = #Node\n#Node: {\n  next?: close(#Node)\n}",
+      "#Node: {\n  let close = 0\n  next?: #Node | close(#Node)\n}", "#Node: {\n  close?: int\n  next?: #Node | close(#Node)\n}",
+      "let close = 0\n#Node: {\n  next?: #Node | close(#Node)\n}", "import close \"strings\"\n#Node: {\n  next?: #Node | close(#Node)\n}",
+      "close: 0\n#Node: {\n  next?: #Node | close(#Node)\n}",
+    ] {
+    match @codec.export_json_schema_with_config(src, cfg, def_name="#Node") {
+      Ok(j) =>
+        fail("expected InvalidArg for shadowed close in \{src}, got \{j}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path, ["#Node", "next"])
+      }
+    }
+  }
+  // Unshadowed predeclared `close(#Node)` still succeeds
+  match
+    @codec.export_json_schema_with_config(
+      "#Node: {\n  val: int\n  next?: close(#Node)\n}",
+      cfg,
+      def_name="#Node",
+    ) {
+    Ok(json) => assert_true(json.contains("\"$ref\":\"#/$defs/Node\""))
+    Err(errs) =>
+      fail("unexpected error on unshadowed close(#Node): \{format_errs(errs)}")
+  }
+
+  // 8. Per-file lexical scope tracking for multi-file export
+  let fa1 = @syntax.parse_file("#Node: {\n  val: string\n  next?: #Node\n}\n").unwrap()
+  let fb1 = @syntax.parse_file("let string = 1\n").unwrap()
+  match
+    @codec.export_json_schema_files_with_config(
+      [fa1, fb1],
+      cfg,
+      def_name="#Node",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"val\":{\"type\":\"string\"}"))
+      assert_true(json.contains("\"next\":{\"$ref\":\"#/$defs/Node\"}"))
+    }
+    Err(errs) =>
+      fail(
+        "expected multi-file #Node to ignore File B's private `let string = 1`, got: \{format_errs(errs)}",
+      )
+  }
+  // Deferred AST body in File A referencing predeclared `string` succeeds despite File B's `let string = 1`
+  let fa2 = @syntax.parse_file(
+    "#Node: {\n  val: string\n  next?: { label: string, child: #Node }\n}\n",
+  ).unwrap()
+  let fb2 = @syntax.parse_file("let string = 1\nlet close = 0\n").unwrap()
+  match
+    @codec.export_json_schema_files_with_config(
+      [fa2, fb2],
+      cfg,
+      def_name="#Node",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"label\":{\"type\":\"string\"}"))
+      assert_true(json.contains("\"child\":{\"$ref\":\"#/$defs/Node\"}"))
+    }
+    Err(errs) =>
+      fail(
+        "expected File A deferred AST body not to see File B's private lets, got: \{format_errs(errs)}",
+      )
+  }
+  // File A `close(#Node)` succeeds despite File B's `let close = 0` / `import close "strings"`
+  let fa3 = @syntax.parse_file(
+    "#Node: {\n  val: int\n  next?: close(#Node)\n}\n",
+  ).unwrap()
+  let fb3 = @syntax.parse_file("import close \"strings\"\n").unwrap()
+  match
+    @codec.export_json_schema_files_with_config(
+      [fa3, fb3],
+      cfg,
+      def_name="#Node",
+    ) {
+    Ok(json) =>
+      assert_true(json.contains("\"next\":{\"$ref\":\"#/$defs/Node\"}"))
+    Err(errs) =>
+      fail(
+        "expected File A close(#Node) not to be shadowed by File B's import alias, got: \{format_errs(errs)}",
+      )
+  }
+  // Negative control: File A ITSELF having `let string = 1` still fails closed
+  let fa_bad = @syntax.parse_file(
+    "let string = 1\n#Node: {\n  val: int\n  next?: { label: string, child: #Node }\n}\n",
+  ).unwrap()
+  match
+    @codec.export_json_schema_files_with_config([fa_bad], cfg, def_name="#Node") {
+    Ok(j) =>
+      fail(
+        "expected InvalidArg when File A itself shadows `string` in deferred AST, got \{j}",
+      )
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].path, ["#Node", "next"])
+    }
+  }
+
+  // 9. Explicit-stack cumulative depth tracking on deferred disjunction flattening
+  let low_depth_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_depth: 10,
+  })
+  let flat_or_sb = StringBuilder()
+  flat_or_sb.write_string("#S: { next?: #S | (null")
+  for _ in 0..<25 {
+    flat_or_sb.write_string(" | null")
+  }
+  flat_or_sb.write_string(") }\n")
+  match
+    @codec.export_json_schema_with_config(
+      flat_or_sb.to_string(),
+      low_depth_cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected ResourceLimit (MaxDepthExceeded) on deep deferred disjunction, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+  let nested_or_sb = StringBuilder()
+  nested_or_sb.write_string("#S: { next?: #S | ")
+  for _ in 0..<15 {
+    nested_or_sb.write_string("(null | ")
+  }
+  nested_or_sb.write_string("null")
+  for _ in 0..<15 {
+    nested_or_sb.write_char(')')
+  }
+  nested_or_sb.write_string(" }\n")
+  match
+    @codec.export_json_schema_with_config(
+      nested_or_sb.to_string(),
+      low_depth_cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected ResourceLimit (MaxDepthExceeded) on nested-paren deferred disjunction, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+  // Small deferred disjunction still succeeds under low max_depth and preserves BOTH branches
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { next?: #S | null }\n",
+      low_depth_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) =>
+      assert_true(
+        json.contains(
+          "\"next\":{\"anyOf\":[{\"$ref\":\"#/$defs/S\"},{\"type\":\"null\"}]}",
+        ),
+      )
+    Err(errs) =>
+      fail(
+        "unexpected error on small deferred disjunction: \{format_errs(errs)}",
+      )
+  }
+
+  // 10. Incremental lower-bound output tracking during default value construction
+  let tiny_out_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 64,
+  })
+  let big_list_def = StringBuilder()
+  big_list_def.write_string("#S: *[")
+  for i in 0..<200 {
+    if i > 0 {
+      big_list_def.write_string(", ")
+    }
+    big_list_def.write_string("0")
+  }
+  big_list_def.write_string("] | [...]\n")
+  match
+    @codec.export_json_schema_with_config(
+      big_list_def.to_string(),
+      tiny_out_cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected ResourceLimit on huge list default under 64B limit, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+  let big_struct_def = StringBuilder()
+  big_struct_def.write_string("#S: *{ ")
+  for i in 0..<100 {
+    if i > 0 {
+      big_struct_def.write_string(", ")
+    }
+    big_struct_def.write_string("f\{i}: \{i}")
+  }
+  big_struct_def.write_string(" } | {...}\n")
+  match
+    @codec.export_json_schema_with_config(
+      big_struct_def.to_string(),
+      tiny_out_cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected ResourceLimit on huge struct default under 64B limit, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+  // Small default and non-concrete default succeed under tight budgets
+  let tight_ok_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 256,
+  })
+  match
+    @codec.export_json_schema_with_config(
+      "#S: string | *\"hi\"\n",
+      tight_ok_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => assert_true(json.contains("\"default\":\"hi\""))
+    Err(errs) =>
+      fail(
+        "unexpected error on small default under 256B limit: \{format_errs(errs)}",
+      )
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#S: *[1, 2, int] | string\n",
+      tight_ok_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => assert_false(json.contains("\"default\""))
+    Err(errs) =>
+      fail(
+        "unexpected error on non-concrete default under 256B limit: \{format_errs(errs)}",
+      )
+  }
+}
+
+///|
+test "Codex Round 3B import/export fixes (findings 1-4)" {
+  let cfg = js_test_eval_config()
+
+  // 1. Draft-07 `$ref` sibling subtree scanner covers ALL Draft-07 subschema positions
+  for
+    pair in [
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"if\":{\"definitions\":{\"bad\":42}}}",
+        ["if", "definitions", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"then\":{\"$defs\":{\"bad\":42}}}",
+        ["then", "$defs", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"else\":{\"definitions\":{\"bad\":42}}}",
+        ["else", "definitions", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"contains\":{\"definitions\":{\"bad\":42}}}",
+        ["contains", "definitions", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"propertyNames\":{\"definitions\":{\"bad\":42}}}",
+        ["propertyNames", "definitions", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"items\":{\"definitions\":{\"bad\":42}}}",
+        ["items", "definitions", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"dependencies\":{\"dep_obj\":{\"definitions\":{\"bad\":42}}}}",
+        ["dependencies", "dep_obj", "definitions", "bad"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#/definitions/ok\",\"definitions\":{\"ok\":true},\"if\":{\"then\":{\"dependencies\":{\"k\":{\"contains\":{\"definitions\":{\"bad\":42}}}}}}}",
+        ["if", "then", "dependencies", "k", "contains", "definitions", "bad"],
+      ),
+    ] {
+    let (schema, exp_path) = pair
+    match @codec.import_json_schema(schema) {
+      Ok(c) =>
+        fail(
+          "expected InvalidArg for Draft-07 sibling defs in \{schema}, got:\n\{c}",
+        )
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path, exp_path)
+      }
+    }
+  }
+  // Valid Draft-07 `$ref` with string-array & schema-valued `dependencies`, plus
+  // `if`/`then`/`else`/`contains`/`propertyNames` with valid definitions succeeds
+  // while keeping sibling validation keywords ignored in emitted CUE.
+  let d7_all_siblings_ok =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "$ref": "#/definitions/ok",
+    #|  "definitions": { "ok": { "type": "string" } },
+    #|  "if": { "type": "integer", "definitions": { "ok_if": { "type": "boolean" } } },
+    #|  "then": { "type": "number", "definitions": { "ok_then": { "type": "null" } } },
+    #|  "else": { "type": "object", "definitions": { "ok_else": { "type": "string" } } },
+    #|  "contains": { "type": "boolean", "definitions": { "ok_contains": { "type": "integer" } } },
+    #|  "propertyNames": { "pattern": "^[a-z]+$", "definitions": { "ok_pn": { "type": "string" } } },
+    #|  "dependencies": {
+    #|    "prop_dep": ["a", "b"],
+    #|    "bool_dep": true,
+    #|    "schema_dep": {
+    #|      "type": "integer",
+    #|      "definitions": { "ok_dep": { "type": "boolean" } }
+    #|    }
+    #|  }
+    #|}
+  match @codec.import_json_schema(d7_all_siblings_ok) {
+    Ok(cue) => {
+      assert_false(cue.contains("ok_if"))
+      assert_false(cue.contains("ok_dep"))
+      assert_imported_accepts(d7_all_siblings_ok, "\"hello\"")
+      assert_imported_rejects(d7_all_siblings_ok, "123")
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error for valid Draft-07 $ref with sibling keywords and string-array dependencies: \{format_errs(errs)}",
+      )
+  }
+
+  // 2. Struct AST hint lexical binding check (shadowed local `#Def` must never resolve to top-level `#Def`)
+  let shadowed_part_src = "#Part: { next?: #S | \"wrong\" }\n#S: {\n  #Part: { next?: #S | 1 }\n  part: #Part\n}\n"
+  match
+    @codec.export_json_schema_with_config(shadowed_part_src, cfg, def_name="#S") {
+    Ok(json) => {
+      assert_false(json.contains("\"wrong\""))
+      assert_true(
+        json.contains(
+          "\"next\":{\"anyOf\":[{\"$ref\":\"#/$defs/S\"},{\"const\":1}]}",
+        ),
+      )
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error on lexically shadowed local #Part: \{format_errs(errs)}",
+      )
+  }
+  // Enclosing struct lexical shadowing propagates into nested child structs
+  let nested_shadowed_src = "#Part: { next?: #S | \"wrong\" }\n#S: {\n  #Part: { next?: #S | 1 }\n  wrapper: {\n    part: #Part\n  }\n}\n"
+  match
+    @codec.export_json_schema_with_config(
+      nested_shadowed_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_false(json.contains("\"wrong\""))
+      assert_true(
+        json.contains(
+          "\"next\":{\"anyOf\":[{\"$ref\":\"#/$defs/S\"},{\"const\":1}]}",
+        ),
+      )
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error on enclosing local #Part inside wrapper: \{format_errs(errs)}",
+      )
+  }
+  // Inner struct re-shadowing overrides outer local `#Part`
+  let re_shadowed_src = "#Part: { next?: #S | \"wrong\" }\n#S: {\n  #Part: { next?: #S | 1 }\n  wrapper: {\n    #Part: { next?: #S | 2 }\n    part: #Part\n  }\n}\n"
+  match
+    @codec.export_json_schema_with_config(re_shadowed_src, cfg, def_name="#S") {
+    Ok(json) => {
+      assert_false(json.contains("\"wrong\""))
+      assert_false(json.contains("\"const\":1"))
+      assert_true(
+        json.contains(
+          "\"next\":{\"anyOf\":[{\"$ref\":\"#/$defs/S\"},{\"const\":2}]}",
+        ),
+      )
+    }
+    Err(errs) =>
+      fail("unexpected error on re-shadowed local #Part: \{format_errs(errs)}")
+  }
+  // Shadowing via embedded mixin cannot resolve locally -> fails closed rather than emitting `"wrong"`
+  let embed_shadowed_rec_src = "#Part: { next?: #S | \"wrong\" }\n#Mixin: { #Part: { next?: #S } }\n#S: {\n  self?: #S\n  #Mixin\n  part: #Part\n}\n"
+  match
+    @codec.export_json_schema_with_config(
+      embed_shadowed_rec_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_false(json.contains("\"wrong\""))
+      fail(
+        "expected fail-closed InvalidArg for embed-shadowed local #Part, got \{json}",
+      )
+    }
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+  // Shadowing via embedded mixin with disjunction also never falls back to top-level `#Part` (`"wrong"`)
+  let embed_shadowed_disj_src = "#Part: { next?: #S | \"wrong\" }\n#Mixin: { #Part: { next?: #S | 1 } }\n#S: {\n  #Mixin\n  part: #Part\n}\n"
+  match
+    @codec.export_json_schema_with_config(
+      embed_shadowed_disj_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => assert_false(json.contains("\"wrong\""))
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+  // Caller local `#A` MUST NOT leak into root `#Wrap` expanded via `&` conjunction
+  let root_wrap_no_leak_src = "#A: { next?: #S | \"real\" }\n#Wrap: {\n  part: #A\n  tag?: int\n}\n#S: {\n  #A: { next?: #S | \"wrong_local\" }\n  w: #Wrap & { tag: 1 }\n}\n"
+  match
+    @codec.export_json_schema_with_config(
+      root_wrap_no_leak_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_false(json.contains("\"wrong_local\""))
+      assert_true(json.contains("\"const\":\"real\""))
+      assert_true(json.contains("\"$ref\":\"#/$defs/S\""))
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error on root #Wrap & { tag: 1 } with caller local #A: \{format_errs(errs)}",
+      )
+  }
+  // Root `#Wrap` with its own local `#A` alongside `#S`'s differently-defined local `#A`
+  let root_wrap_own_local_src = "#A: { next?: #S | \"top\" }\n#Wrap: {\n  #A: { next?: #S | \"wrap_local\" }\n  part: #A\n  tag?: int\n}\n#S: {\n  #A: { next?: #S | \"s_local\" }\n  w: #Wrap & { tag: 1 }\n}\n"
+  match
+    @codec.export_json_schema_with_config(
+      root_wrap_own_local_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_false(json.contains("\"top\""))
+      assert_false(json.contains("\"s_local\""))
+      assert_true(
+        json.contains(
+          "\"next\":{\"anyOf\":[{\"$ref\":\"#/$defs/S\"},{\"const\":\"wrap_local\"}]}",
+        ),
+      )
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error on root #Wrap with its own local #A: \{format_errs(errs)}",
+      )
+  }
+  // Outer local `#Wrap` inside `#S` referencing top-level `#A` must not be captured by nested `sub`'s local `#A`
+  let outer_local_wrap_src = "#A: { next?: #S | \"real\" }\n#S: {\n  #Wrap: {\n    part: #A\n    tag?: int\n  }\n  sub: {\n    #A: { next?: #S | \"sub_local_wrong\" }\n    w: #Wrap & { tag: 1 }\n  }\n}\n"
+  match
+    @codec.export_json_schema_with_config(
+      outer_local_wrap_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_false(json.contains("\"sub_local_wrong\""))
+      assert_true(json.contains("\"const\":\"real\""))
+      assert_true(json.contains("\"$ref\":\"#/$defs/S\""))
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error on outer local #Wrap referencing top-level #A: \{format_errs(errs)}",
+      )
+  }
+  // Caller `let close = 0` must not leak into root `#Wrap` calling predeclared `close(#S)`
+  let root_wrap_close_src = "#Wrap: {\n  next?: #S | close(#S)\n  tag?: int\n}\n#S: {\n  self?: #S\n  let close = 0\n  w: #Wrap & { tag: 1 }\n}\n"
+  match
+    @codec.export_json_schema_with_config(
+      root_wrap_close_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => assert_true(json.contains("\"$ref\":\"#/$defs/S\""))
+    Err(errs) =>
+      fail(
+        "unexpected error when caller `let close = 0` should not shadow root #Wrap's `close(#S)`: \{format_errs(errs)}",
+      )
+  }
+  // Multi-block `&` declaring the same local `#A` in both blocks fails closed rather than picking one block or top-level `#A`
+  let split_and_local_src = "#A: { next?: #S | \"top\" }\n#S: {\n  #A: { a?: int }\n} & {\n  #A: { next?: #S }\n  part: #A\n}\n"
+  match
+    @codec.export_json_schema_with_config(
+      split_and_local_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_false(json.contains("\"top\""))
+      fail(
+        "expected fail-closed InvalidArg on split `&` local #A declarations, got \{json}",
+      )
+    }
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+
+  // 3. Cumulative depth propagation across disjunction leaf branches and open list tail traversal
+  let low_depth_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_depth: 14,
+  })
+  // Baseline controls: disjunction-only and open-list-only each stay under `max_depth = 14`
+  // (and resulting JSON object depth is <= 11, so failure below proves cumulative AST depth enforcement).
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { next?: #S | (null | null | null | null | null | null | null | null | null | null) }\n",
+      low_depth_cfg,
+      def_name="#S",
+    ) {
+    Ok(_) => ()
+    Err(errs) =>
+      fail(
+        "expected disjunction-only baseline under max_depth=14 to succeed, got: \{format_errs(errs)}",
+      )
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "#S: { next?: #S | [...[...[...[...int]]]] }\n",
+      low_depth_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) =>
+      assert_true(
+        json.contains(
+          "\"items\":{\"items\":{\"items\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"}",
+        ),
+      )
+    Err(errs) =>
+      fail(
+        "expected open-list-only baseline under max_depth=14 to succeed, got: \{format_errs(errs)}",
+      )
+  }
+  // Mixed nesting: disjunction depth + open-list depth individually < 14, combined > 14 -> ResourceLimit (MaxDepthExceeded)
+  for
+    mixed_src in [
+      "#S: { next?: #S | ([...[...[...[...int]]]] | null | null | null | null | null | null | null | null | null) }\n",
+      "#S: { next?: #S | ([...[...[...[...]]]] | null | null | null | null | null | null | null | null | null) }\n",
+      "#S: { next?: #S | (null | (null | (null | (null | (null | [...[...[...[...int]]]]))))) }\n",
+      "#S: { next?: #S | ((((((((([...[...[...[...int]]]]))))))))) }\n",
+    ] {
+    match
+      @codec.export_json_schema_with_config(
+        mixed_src,
+        low_depth_cfg,
+        def_name="#S",
+      ) {
+      Ok(j) =>
+        fail(
+          "expected ResourceLimit (MaxDepthExceeded) on mixed disjunction/list depth in \{mixed_src}, got \{j}",
+        )
+      Err(errs) => {
+        assert_eq(errs[0].kind, ResourceLimit)
+        assert_true(errs[0].message.contains("depth"))
+      }
+    }
+  }
+
+  // 4. Pre-check concreteness before charging output bytes on default values
+  let big_s500 = String::make(500, 'a')
+  let non_concrete_ref_list_src = "#Big: [\"\{big_s500}\", _]\n#Holder: { x: *#Big | [...] }\n#S: { a: #Big, b: #Holder }\n"
+  let mid_out_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 1000,
+  })
+  match
+    @codec.export_json_schema_with_config(
+      non_concrete_ref_list_src,
+      mid_out_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => assert_false(json.contains("\"default\""))
+    Err(errs) =>
+      fail(
+        "expected non-concrete list default with large string + _ to succeed under 1000B limit, got: \{format_errs(errs)}",
+      )
+  }
+  let non_concrete_ref_struct_src = "#BigObj: { s: \"\{big_s500}\", rest: _ }\n#HolderObj: { x: *#BigObj | {...} }\n#S: { a: #BigObj, b: #HolderObj }\n"
+  let mid_obj_out_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 1100,
+  })
+  match
+    @codec.export_json_schema_with_config(
+      non_concrete_ref_struct_src,
+      mid_obj_out_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => assert_false(json.contains("\"default\""))
+    Err(errs) =>
+      fail(
+        "expected non-concrete struct default with large string + _ to succeed under 1100B limit, got: \{format_errs(errs)}",
+      )
+  }
+  // Direct field with large-string + `_` list default succeeds under tight budget (omitting `"default"`)
+  let direct_non_concrete_src = "#S: { x: *[\"\{String::make(160, 'a')}\", _] | [...] }\n"
+  let tight_direct_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 512,
+  })
+  match
+    @codec.export_json_schema_with_config(
+      direct_non_concrete_src,
+      tight_direct_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => assert_false(json.contains("\"default\""))
+    Err(errs) =>
+      fail(
+        "expected direct non-concrete list default to succeed under 512B limit, got: \{format_errs(errs)}",
+      )
+  }
+  // Control: genuinely concrete large list default STILL hits ResourceLimit under 1000B
+  let concrete_ref_list_src = "#Big: [\"\{big_s500}\", \"ok\"]\n#Holder: { x: *#Big | [...] }\n#S: { a: #Big, b: #Holder }\n"
+  match
+    @codec.export_json_schema_with_config(
+      concrete_ref_list_src,
+      mid_out_cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected ResourceLimit when concrete large default pushes output over 1000B, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+}
+
+///|
+test "round4 regression: unresolvable conjunction branch invalidates field hints and local def scope has no RC cycle" {
+  let cfg = js_test_eval_config()
+
+  // 1a. Exact Codex Round 4 case: Embed causes `#F` to be Shadowed in `#S`, so
+  //     `child: #F & {item?: #S | string, ...}` MUST NOT drop `#F`'s `int` constraint
+  //     and emit `anyOf: [$ref S, string]`. Must fail closed (`InvalidArg`).
+  let embed_shadowed_and_src =
+    #|#S: {
+    #|  {}
+    #|  #F: {item?: int, ...}
+    #|  child: #F & {item?: #S | string, ...}
+    #|}
+  match
+    @codec.export_json_schema_with_config(
+      embed_shadowed_and_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected fail-closed InvalidArg when Shadowed #F is conjoined with recursive optional field, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+
+  // 1a-ii. Same pattern where `#F` allows structs (`{...}`) or `_`: MUST also fail closed
+  //        rather than dropping `#S` and emitting `false` or `{"type":"string"}`.
+  for
+    alt_src in [
+      "#S: {\n  {}\n  #F: {item?: {...}, ...}\n  child: #F & {item?: #S | string, ...}\n}\n",
+      "#S: {\n  {}\n  #F: {item?: _, ...}\n  child: #F & {item?: #S | string, ...}\n}\n",
+    ] {
+    match @codec.export_json_schema_with_config(alt_src, cfg, def_name="#S") {
+      Ok(j) =>
+        fail(
+          "expected fail-closed InvalidArg on shadowed #F with {...}/_ & recursive disjunction, got \{j}",
+        )
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    }
+  }
+
+  // 1b. Split-`&` shadowed `#F` without any Embed in `#S`
+  let split_shadowed_and_src =
+    #|#S: {
+    #|  #F: {item?: int, ...}
+    #|} & {
+    #|  #F: {extra?: bool, ...}
+    #|  child: #F & {item?: #S | string, ...}
+    #|}
+  match
+    @codec.export_json_schema_with_config(
+      split_shadowed_and_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected fail-closed InvalidArg on split-shadowed #F & recursive optional field, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+
+  // 1c. `let` binding conjoined with recursive optional field (non-def branch)
+  let let_and_rec_src =
+    #|#S: {
+    #|  let base = {item?: int, ...}
+    #|  child: base & {item?: #S | string, ...}
+    #|}
+  match
+    @codec.export_json_schema_with_config(let_and_rec_src, cfg, def_name="#S") {
+    Ok(j) =>
+      fail(
+        "expected fail-closed InvalidArg when let-bound struct is conjoined with recursive optional field, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+
+  // 1d. Direct two-branch conjunction unifying `item?: int` with deferred `item?: #S | string`
+  let direct_and_rec_src =
+    #|#S: {
+    #|  child: {item?: int, ...} & {item?: #S | string, ...}
+    #|}
+  match
+    @codec.export_json_schema_with_config(
+      direct_and_rec_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected fail-closed InvalidArg when item?: int is conjoined with deferred item?: #S | string, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+
+  // 1e. Multi-label optional field `item?: a: int` alongside recursive `item?: #S | string`
+  let multi_label_rec_src =
+    #|#S: {
+    #|  item?: a: int
+    #|  item?: #S | string
+    #|}
+  match
+    @codec.export_json_schema_with_config(
+      multi_label_rec_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) =>
+      fail(
+        "expected fail-closed InvalidArg when multi-label item?: a: int collides with item?: #S | string, got \{j}",
+      )
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+
+  // 1f. Control: legitimate recursive struct with non-recursive multi-decl optional field
+  let ok_multi_opt_rec_src =
+    #|#S: {
+    #|  a?: int
+    #|  a?: >0
+    #|  next?: #S
+    #|}
+  match
+    @codec.export_json_schema_with_config(
+      ok_multi_opt_rec_src,
+      cfg,
+      def_name="#S",
+    ) {
+    Ok(j) => {
+      assert_true(j.contains("\"$ref\":\"#/$defs/S\""))
+      assert_true(j.contains("\"type\":\"integer\""))
+      assert_true(
+        j.contains("\"minimum\":1") || j.contains("\"exclusiveMinimum\":0"),
+      )
+    }
+    Err(errs) =>
+      fail(
+        "expected non-recursive multi-decl optional field alongside next?: #S to succeed, got \{format_errs(errs)}",
+      )
+  }
+
+  // 2. Repeated export of local definitions (verifies scope arena has no native RC cycle)
+  let local_def_src = "#R: { #N: int, #M: { #K: string, k: #K }, v: #N, m: #M }\n"
+  for _ in 0..<200 {
+    match
+      @codec.export_json_schema_with_config(local_def_src, cfg, def_name="#R") {
+      Ok(j) => {
+        assert_true(j.contains("\"v\":{\"type\":\"integer\"}"))
+        assert_true(j.contains("\"k\":{\"type\":\"string\"}"))
+      }
+      Err(errs) =>
+        fail(
+          "unexpected error in repeated local-def export: \{format_errs(errs)}",
+        )
+    }
+  }
+
+  // 3. Wide struct regression: N=500 empty child structs and N=300 local-def child structs
+  //    must export in linear O(N) scope memory without quadratic parent-map cloning.
+  let wide_empty_buf = StringBuilder()
+  wide_empty_buf.write_string("#WideEmpty: {\n")
+  for i in 0..<500 {
+    wide_empty_buf.write_string("  f\{i}: {}\n")
+  }
+  wide_empty_buf.write_string("}\n")
+  let wide_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 256 * 1024,
+  })
+  match
+    @codec.export_json_schema_with_config(
+      wide_empty_buf.to_string(),
+      wide_cfg,
+      def_name="#WideEmpty",
+    ) {
+    Ok(j) => {
+      assert_true(j.contains("\"f0\":{\"additionalProperties\":false"))
+      assert_true(j.contains("\"f499\":{\"additionalProperties\":false"))
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error exporting 500-field wide struct: \{format_errs(errs)}",
+      )
+  }
+
+  let wide_local_buf = StringBuilder()
+  wide_local_buf.write_string("#WideLocal: {\n")
+  for i in 0..<300 {
+    wide_local_buf.write_string("  f\{i}: { #L: int, v: #L }\n")
+  }
+  wide_local_buf.write_string("}\n")
+  match
+    @codec.export_json_schema_with_config(
+      wide_local_buf.to_string(),
+      wide_cfg,
+      def_name="#WideLocal",
+    ) {
+    Ok(j) => {
+      assert_true(j.contains("\"f0\":"))
+      assert_true(j.contains("\"f299\":"))
+    }
+    Err(errs) =>
+      fail(
+        "unexpected error exporting 300-field wide local-def struct: \{format_errs(errs)}",
+      )
+  }
+}

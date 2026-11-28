@@ -544,13 +544,15 @@ fn main_help_text() -> String {
     #|Usage: mooncue <command> [flags] [files...]
     #|
     #|Commands:
-    #|  eval     Evaluate CUE files or stdin
-    #|  vet      Validate CUE, JSON, or YAML inputs against schemas
-    #|  export   Export unified CUE/JSON/YAML data as JSON, YAML, or CUE
-    #|  def      Print evaluated CUE definitions and constraints
-    #|  fmt      Format CUE source files or stdin
-    #|  version  Print version information
-    #|  help     Show help information
+    #|  eval           Evaluate CUE files or stdin
+    #|  vet            Validate CUE, JSON, or YAML inputs against schemas
+    #|  export         Export unified CUE/JSON/YAML data as JSON, YAML, or CUE
+    #|  def            Print evaluated CUE definitions and constraints
+    #|  fmt            Format CUE source files or stdin
+    #|  import-schema  Import a JSON Schema document into a CUE definition
+    #|  export-schema  Export CUE definitions or packages as JSON Schema Draft 2020-12
+    #|  version        Print version information
+    #|  help           Show help information
     #|
   help
 }
@@ -590,6 +592,20 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
       Some(
         (
           #|Usage: mooncue fmt [--check] [-w|--write] [files...]
+          #|
+        ),
+      )
+    "import-schema" =>
+      Some(
+        (
+          #|Usage: mooncue import-schema [-d|--def NAME] [-o|--out FILE] <SCHEMA.json | ->
+          #|
+        ),
+      )
+    "export-schema" =>
+      Some(
+        (
+          #|Usage: mooncue export-schema [-d|--def NAME] [--indent N] [-o|--out FILE] <FILES...>
           #|
         ),
       )
@@ -1621,13 +1637,351 @@ fn run_fmt(args : Array[String], io : CliIo, limits : @eval.EvalLimits) -> Int {
 }
 
 ///|
+fn write_output_file_or_stdout(
+  io : CliIo,
+  out_path_opt : String?,
+  content : String,
+) -> Int {
+  match out_path_opt {
+    Some(out_path) =>
+      match (io.write_file_atomic)(out_path, content) {
+        Ok(_) => 0
+        Err(io_err) => {
+          let _ = write_stderr_line(io, format_io_error(out_path, io_err))
+          2
+        }
+      }
+    None => write_stdout_checked(io, content)
+  }
+}
+
+///|
+fn run_import_schema(
+  args : Array[String],
+  io : CliIo,
+  limits : @eval.EvalLimits,
+) -> Int {
+  let mut def_name : String = "#Schema"
+  let mut out_path_opt : String? = None
+  let raw_files : Array[String] = []
+  let mut end_flags = false
+  let idx : Ref[Int] = { val: 0, }
+  while idx.val < args.length() {
+    let arg = args[idx.val]
+    if !end_flags && arg == "--" {
+      end_flags = true
+      idx.val += 1
+      continue
+    }
+    if !end_flags && arg.length() > 1 && arg.has_prefix("-") {
+      let (flag, inline_val) = split_flag_eq(arg)
+      match flag {
+        "-h" | "--help" =>
+          return write_stdout_checked(io, subcommand_help_text("import-schema"))
+        "-d" | "--def" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              if v == "--" {
+                let _ = write_stderr_line(
+                  io,
+                  "missing argument for flag '\{flag}'",
+                )
+                return 2
+              } else {
+                def_name = v
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "-o" | "--out" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              if v.is_empty() {
+                let _ = write_stderr_line(
+                  io,
+                  "empty output path for flag '\{flag}'",
+                )
+                return 2
+              } else if has_nul_byte(v) {
+                let _ = write_stderr_line(
+                  io, "invalid output path containing NUL byte",
+                )
+                return 2
+              } else {
+                out_path_opt = Some(v)
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        _ => {
+          let _ = write_stderr_line(
+            io,
+            "unknown flag '\{flag}' for import-schema",
+          )
+          return 2
+        }
+      }
+    } else {
+      raw_files.push(arg)
+    }
+    idx.val += 1
+  }
+  if raw_files.is_empty() {
+    let _ = write_stderr_line(
+      io, "import-schema requires a JSON Schema input file or '-'",
+    )
+    return 2
+  }
+  let mut stdin_count = 0
+  for raw in raw_files {
+    let (_, path) = strip_known_prefix(raw)
+    if path == "-" {
+      stdin_count += 1
+    }
+  }
+  if stdin_count > 1 {
+    let _ = write_stderr_line(io, "stdin cannot be specified more than once")
+    return 2
+  }
+  if raw_files.length() > 1 {
+    let _ = write_stderr_line(
+      io,
+      "import-schema accepts exactly one input, got \{raw_files.length()}",
+    )
+    return 2
+  }
+  let raw = raw_files[0]
+  if has_nul_byte(raw) {
+    let _ = write_stderr_line(io, "invalid path containing NUL byte")
+    return 2
+  }
+  let (prefix_kind, path) = strip_known_prefix(raw)
+  if path.is_empty() {
+    let _ = write_stderr_line(io, "empty file path in argument '\{raw}'")
+    return 2
+  }
+  let spec : InputSpec = match prefix_kind {
+    Some(Json) => {
+      let is_stdin = path == "-"
+      let display = if is_stdin { raw } else { path }
+      { kind: Json, path, is_stdin, display, }
+    }
+    Some(Cue) | Some(Yaml) => {
+      let _ = write_stderr_line(
+        io,
+        "import-schema only accepts JSON Schema inputs, got '\{raw}'",
+      )
+      return 2
+    }
+    None =>
+      if path == "-" {
+        { kind: Json, path: "-", is_stdin: true, display: "<stdin>", }
+      } else {
+        let lower = ascii_lower(path)
+        if lower.has_suffix(".cue") ||
+          lower.has_suffix(".yaml") ||
+          lower.has_suffix(".yml") {
+          let _ = write_stderr_line(
+            io,
+            "import-schema only accepts JSON Schema inputs, got '\{raw}'",
+          )
+          return 2
+        }
+        { kind: Json, path, is_stdin: false, display: path, }
+      }
+  }
+  let byte_budget = ByteBudget::new(limits.max_source_bytes)
+  let loaded = match read_input_with_budget(spec, io, byte_budget) {
+    Ok(item) => item
+    Err((code, io_err)) =>
+      return exit_with_stderr(io, format_io_error(spec.display, io_err), code)
+  }
+  match @codec.import_json_schema(loaded.content, def_name~, limits~) {
+    Ok(cue_text) => {
+      let output = if cue_text.has_suffix("\n") {
+        cue_text
+      } else {
+        cue_text + "\n"
+      }
+      write_output_file_or_stdout(io, out_path_opt, output)
+    }
+    Err(errs) => {
+      let tagged : Array[TaggedError] = []
+      for e in errs {
+        tagged.push({ file: spec.display, err: e, })
+      }
+      if write_cue_errors_stderr(io, tagged) {
+        1
+      } else {
+        2
+      }
+    }
+  }
+}
+
+///|
+fn run_export_schema(
+  args : Array[String],
+  io : CliIo,
+  limits : @eval.EvalLimits,
+) -> Int {
+  let mut def_name_opt : String? = None
+  let mut indent : Int = 2
+  let mut out_path_opt : String? = None
+  let raw_files : Array[String] = []
+  let mut end_flags = false
+  let idx : Ref[Int] = { val: 0, }
+  while idx.val < args.length() {
+    let arg = args[idx.val]
+    if !end_flags && arg == "--" {
+      end_flags = true
+      idx.val += 1
+      continue
+    }
+    if !end_flags && arg.length() > 1 && arg.has_prefix("-") {
+      let (flag, inline_val) = split_flag_eq(arg)
+      match flag {
+        "-h" | "--help" =>
+          return write_stdout_checked(io, subcommand_help_text("export-schema"))
+        "-d" | "--def" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              if v == "--" {
+                let _ = write_stderr_line(
+                  io,
+                  "missing argument for flag '\{flag}'",
+                )
+                return 2
+              } else {
+                def_name_opt = Some(v)
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--indent" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_nonneg_int(v) {
+                Some(n) => indent = n
+                None => {
+                  let _ = write_stderr_line(
+                    io,
+                    "invalid --indent value '\{v}' (expected non-negative integer)",
+                  )
+                  return 2
+                }
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "-o" | "--out" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              if v.is_empty() {
+                let _ = write_stderr_line(
+                  io,
+                  "empty output path for flag '\{flag}'",
+                )
+                return 2
+              } else if has_nul_byte(v) {
+                let _ = write_stderr_line(
+                  io, "invalid output path containing NUL byte",
+                )
+                return 2
+              } else {
+                out_path_opt = Some(v)
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        _ => {
+          let _ = write_stderr_line(
+            io,
+            "unknown flag '\{flag}' for export-schema",
+          )
+          return 2
+        }
+      }
+    } else {
+      raw_files.push(arg)
+    }
+    idx.val += 1
+  }
+  if raw_files.is_empty() {
+    let _ = write_stderr_line(
+      io, "export-schema requires at least one CUE input file or '-'",
+    )
+    return 2
+  }
+  let specs = match
+    validate_and_classify_inputs(raw_files, false, "export-schema") {
+    Ok(s) => s
+    Err((code, msg)) => return exit_with_stderr(io, msg, code)
+  }
+  let byte_budget = ByteBudget::new(limits.max_source_bytes)
+  let loaded = match load_all_inputs(specs, io, byte_budget) {
+    Ok(items) => items
+    Err((code, disp, io_err)) =>
+      return exit_with_stderr(io, format_io_error(disp, io_err), code)
+  }
+  let cue_files : Array[@syntax.File] = []
+  let parse_errs : Array[TaggedError] = []
+  for item in loaded {
+    match parse_cue_loaded(item) {
+      Ok(f) => cue_files.push(f)
+      Err(te) => parse_errs.push(te)
+    }
+  }
+  if !parse_errs.is_empty() {
+    return if write_cue_errors_stderr(io, parse_errs) { 1 } else { 2 }
+  }
+  let cfg = @builtins.default_eval_config(limits~)
+  let default_file = if loaded.length() == 1 {
+    loaded[0].spec.display
+  } else {
+    ""
+  }
+  match
+    @codec.export_json_schema_files_with_config(
+      cue_files,
+      cfg,
+      def_name?=def_name_opt,
+      indent~,
+    ) {
+    Ok(json_text) =>
+      write_output_file_or_stdout(io, out_path_opt, json_text + "\n")
+    Err(errs) => {
+      let tagged : Array[TaggedError] = []
+      for e in errs {
+        tagged.push({ file: default_file, err: e, })
+      }
+      if write_cue_errors_stderr(io, tagged) {
+        1
+      } else {
+        2
+      }
+    }
+  }
+}
+
+///|
 /// Runs the pure MoonCUE CLI command dispatcher on `args` (subcommand + flags
 /// + paths, with `argv[0]` stripped by the caller) using `io` callbacks.
 ///
 /// Exit codes:
 /// - `0`: success
-/// - `1`: CUE syntax/evaluation/validation/resource-limit/UTF-8 error, or
-///   `fmt --check` found unformatted input(s)
+/// - `1`: CUE syntax/evaluation/validation/schema-translation/resource-limit/
+///   UTF-8 error, or `fmt --check` found unformatted input(s)
 /// - `2`: CLI usage error or host IO failure (`NotFound`, `IoFailure`, write
 ///   failure)
 pub fn run_cli(
@@ -1651,6 +2005,8 @@ pub fn run_cli(
     "export" => run_export(rest, io, eff_limits)
     "vet" => run_vet(rest, io, eff_limits)
     "fmt" => run_fmt(rest, io, eff_limits)
+    "import-schema" => run_import_schema(rest, io, eff_limits)
+    "export-schema" => run_export_schema(rest, io, eff_limits)
     "version" | "--version" | "-V" =>
       if !rest.is_empty() {
         let _ = write_stderr_line(

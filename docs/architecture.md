@@ -1,0 +1,278 @@
+# MoonCUE Architecture Guide
+
+This guide describes the internal architecture of **MoonCUE (`BigSaltyMan/mooncue`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, and bidirectional JSON Schema translation.
+
+---
+
+## 1. Repository Package Layering
+
+MoonCUE is structured as a strict, acyclic dependency DAG with **zero external library dependencies** beyond `moonbitlang/core`. All core packages compile and pass identical test suites across `wasm-gc`, `js`, and `native`.
+
+```mermaid
+flowchart TD
+    syntax["syntax\n(lexer, AST, parser, comment-preserving fmt)"]
+    eval["eval\n(lattice Value, bounds, unify, disjunction,\ncomprehensions, RE2 NFA + UCD 16.0.0, limits)"]
+    codec["codec\n(concreteness, strict JSON, YAML 1.2,\nJSON Schema Draft-07/2020-12, format_value)"]
+    builtins["builtins\n(unified registry + 11 stdlib packages)"]
+    root["BigSaltyMan/mooncue\n(root facade: mooncue.mbt)"]
+    cli["cli\n(pure 3-target CLI dispatcher + CliIo interface)"]
+    cmd_cli["cmd/mooncue\n(native executable + io_native.c C11 shim)"]
+    cmd_play["cmd/playground\n(browser JS/ESM playground bridge)"]
+
+    eval --> syntax
+    codec --> eval
+    codec --> syntax
+    builtins --> eval
+    builtins --> codec
+    builtins --> syntax
+    root --> syntax
+    root --> eval
+    root --> codec
+    root --> builtins
+    cli --> root
+    cli --> builtins
+    cli --> codec
+    cli --> eval
+    cli --> syntax
+    cmd_cli --> cli
+    cmd_play --> root
+```
+
+```text
+                       ┌────────────────────┐     ┌────────────────────────┐
+                       │    cmd/mooncue     │     │     cmd/playground     │
+                       │ (native + C11 I/O) │     │  (browser JS / WASM)   │
+                       └─────────┬──────────┘     └───────────┬────────────┘
+                                 │                            │
+                       ┌─────────▼──────────┐                 │
+                       │        cli         │                 │
+                       │ (pure 3-target CLI)│                 │
+                       └─────────┬──────────┘                 │
+                                 │                            │
+                       ┌─────────▼────────────────────────────▼────────────┐
+                       │         BigSaltyMan/mooncue (mooncue.mbt)         │
+                       │    Root facade wiring @builtins.default_eval_cfg  │
+                       └─────┬──────────┬──────────┬──────────────┬────────┘
+                             │          │          │              │
+                             │   ┌──────▼──────┐   │              │
+                             │   │  builtins   │   │              │
+                             │   │ (11 stdlib) │   │              │
+                             │   └──┬───┬───┬──┘   │              │
+                             │      │   │   │      │              │
+                             │      │ ┌─▼───▼──────▼──┐           │
+                             │      │ │     codec     │           │
+                             │      │ │ JSON/YAML/JSch│           │
+                             │      │ └─┬──────────┬──┘           │
+                             │      │   │          │              │
+                             │   ┌──▼───▼──┐       │              │
+                             │   │  eval   │       │              │
+                             │   │ lattice │       │              │
+                             │   └────┬────┘       │              │
+                             │        │            │              │
+                       ┌─────▼────────▼────────────▼──────────────▼────────┐
+                       │                      syntax                       │
+                       │     lexer · token · ast · parser · formatter      │
+                       └───────────────────────────────────────────────────┘
+```
+
+**Why `eval` does not import `builtins`**: `eval` exposes callback hooks on `@eval.EvalConfig` (`pkg_resolver`, `pkg_value_resolver`, `validator_resolver`). This breaks any dependency cycle while allowing `builtins` (specifically `encoding/json` and `encoding/yaml`) to reuse `@codec` parsers/serializers directly, and lets embedders supply custom or sandboxed standard library subsets.
+
+---
+
+## 2. Value Lattice Representation (`eval/value.mbt`, `eval/bounds.mbt`)
+
+Every CUE expression evaluates to a canonical `@eval.Value` forming a bounded meet-semilattice with Top (`_`) as identity and Bottom (`_|_`) as annihilator:
+
+```moonbit
+pub(all) enum Value {
+  Top
+  Bottom(Array[CueError])
+  Null
+  BoolKind
+  Bool(Bool)
+  NumKind(NumBounds)
+  Int(BigInt)
+  Float(Double)
+  StringKind(StringBounds, RegexConstraints)
+  String(String)
+  BytesKind(BytesBounds)
+  Bytes(Bytes)
+  Struct(StructValue)
+  List(ListValue)
+  Disjunction(DisjunctionValue)
+  Constrained(Value, Array[ValidatorConstraint])
+}
+```
+
+### Key Design Properties
+
+1. **Exact vs. Floating Numeric Representation**:
+   - Concrete integers use arbitrary-precision `BigInt`; floats use validated finite IEEE-754 `Double` (`Value::float` rejects `NaN`/`±Inf` and normalizes `-0.0` to `0.0`).
+   - `NumBounds` tracks `(kind: Number | Int | Float, lower, upper, excluded)` and performs exact cross-type comparison (`compare_num(Int, Float)`) plus integer tightening (`ceil_to_bigint` / `floor_to_bigint`), so `int & >1.2 & <1.8` immediately simplifies to `Bottom(BoundsConflict)`.
+2. **Canonical Structural Ordering (`write_value_key`)**:
+   - Struct fields are normalized in deterministic `(IdentKind, name)` order; patterns, closedness rules, disjunction branches, and errors are sorted and deduplicated via canonical keys (`StructValue::normalized`, `dedup_sorted_errors`).
+   - This makes unification (`&`) structurally commutative, associative, and idempotent without depending on declaration order.
+3. **Structured Multi-Error Diagnostics (`CueError`)**:
+   - `Bottom(Array[CueError])` carries 14 typed `CueErrorKind` variants (`SyntaxError`, `TypeConflict`, `ValueConflict`, `BoundsConflict`, `RegexConflict`, `FieldNotAllowed`, `MissingRequired`, `Incomplete`, `AmbiguousDefault`, `CycleError`, `UndefinedRef`, `InvalidOp`, `ResourceLimit`, `InvalidArg`), raw path segment arrays (`Array[String]`), and optional `@syntax.Span`.
+   - `collect_errors` walks the value tree **iteratively** with an explicit `CollectFrame` stack (`Visit`, `PushSeg`, `PopSeg`) so deep error trees cannot overflow the call stack.
+   - `ResourceLimit` errors always take priority and short-circuit immediately across unification, disjunctions, comprehensions, and builtins.
+4. **Deferred Validator Constraints (`Constrained`)**:
+   - `ValidatorConstraint::MatchN(count_constraint, patterns)` and `ValidatorConstraint::Builtin(pkg, name, args)` attach to a base lattice value (`Top`, `StringKind`, `NumKind`, open `List`, open `Struct`, etc.).
+   - Unifying two `Constrained` values meets their base values and unions their constraint arrays; determined checks run in `validate_determined_constraints`, while full concrete checks run in `resolve_default` and `codec/check_concrete`.
+
+---
+
+## 3. AND-of-ORs Closedness Propagation (`eval/value.mbt`, `eval/unify.mbt`, `eval/eval.mbt`)
+
+CUE's struct closedness semantics distinguish between **conjoining** two closed structs (`#A & #B`, where a field must be permitted by **both** `#A` **and** `#B`) and **embedding** structs inside a closed definition (`#C: { #A, #B, c: int }`, where a field is permitted if allowed by `#A` **or** `#B` **or** `#C`'s own literal fields).
+
+MoonCUE models this directly as a conjunction (AND) of disjunctions (OR) on every `StructValue`:
+
+```moonbit
+pub(all) struct AllowedSet {
+  fields : Array[String]    // sorted, deduplicated literal regular field names
+  patterns : Array[Value]   // key constraints from pattern fields [pat]: T
+  allow_all : Bool          // true when struct has explicit `...`
+}
+
+pub(all) struct StructValue {
+  fields : Array[StructField]
+  patterns : Array[PatternConstraint]
+  closed_rules : Array[AllowedSet]  // AND across every AllowedSet; OR within each AllowedSet
+  allow_ellipsis : Bool
+  deferred_ids : Array[Int]
+}
+```
+
+- **Closing (`#Def` / `close(...)`)**: `close_value` recursively walks regular fields, lists, disjunctions, pattern values, and constrained values. On every `Struct` without `allow_ellipsis`, it appends `s.allowed_set_from_literal()` to `closed_rules`. Definitions (`#Def`) and hidden fields (`_x`) are exempt.
+- **Unification (`&`, `unify_structs`)**: Concatenates `a.closed_rules` and `b.closed_rules` (AND of rules) and sets `allow_ellipsis = a.allow_ellipsis && b.allow_ellipsis`.
+- **Embedding (`combine_closed_rules_or`)**: When combining an embedded closed struct with sibling declarations/embeddings inside a struct literal, MoonCUE distributes OR across the AND-of-ORs clauses (`(R1 ∧ R2) ∨ S = (R1 ∨ S) ∧ (R2 ∨ S)`), checking the product against `budget.limits().max_disjunction_branches` before allocating.
+- **Enforcement (`check_struct_closedness`)**: Every regular non-optional field `f.name` must satisfy **every** `AllowedSet` in `closed_rules` — checked in `O(log N)` via binary search (`sorted_strings_contain`) over `rule.fields`, falling back to `key_matches(pat_key, f.name)` for pattern constraints. Rejected fields emit `FieldNotAllowed` prefixed with `f.name`.
+
+---
+
+## 4. Disjunction Distribution & Default Resolution (`eval/disjunction.mbt`)
+
+Disjunctions track both their surviving branches and whether any marked default (`*`) was present and subsequently eliminated by conflict:
+
+```moonbit
+pub(all) struct Disjunct {
+  value : Value
+  is_default : Bool
+}
+
+pub(all) struct DisjunctionValue {
+  items : Array[Disjunct]
+  default_eliminated : Bool
+}
+```
+
+1. **Normalization (`make_disjunction_with_flag`)**:
+   - Flattens nested disjunctions (propagating outer `*` down only when an inner disjunction has no defaults of its own).
+   - Discards `Bottom` branches (immediately propagating any `ResourceLimit`, and merging all branch errors if zero branches survive).
+   - Deduplicates structurally identical branches by `value_sort_key_checked`, OR-ing their `is_default` flags, and sorts branches canonically.
+   - Tracks `default_eliminated = had_default && !has_any_default(surviving)` so a single surviving non-default branch does **not** silently behave as if it had never lost a default during further distribution.
+2. **Distributive Unification (`unify_disjunction`)**:
+   - Computes `(A | B) & C = (A & C) | (B & C)` with an upfront `left.length() * right.length() <= max_disjunction_branches` overflow-safe check (`right > limit / left`).
+   - Preserves CUE's exact default algebra `default(D1 & D2) = default(D1) & default(D2)`: a Cartesian product branch `(l, r)` is marked default iff `any_def && (!left_has_def || l.is_default) && (!right_has_def || r.is_default)`.
+3. **Default Resolution (`resolve_default`)**:
+   - Before discarding any non-default branch, runs iterative `scan_resource_limit` over **all** branches so a `ResourceLimit` hidden inside a non-default branch can never be silently dropped.
+   - Evaluates concrete validator constraints (`validate_matchn_value`) on candidate branches so validator-failing default branches are pruned cleanly.
+   - Resolves to the unique surviving marked default; if two or more distinct marked defaults survive, returns `Bottom(AmbiguousDefault)`; if no marked defaults survive, retains the resolved disjunction.
+
+---
+
+## 5. Comprehension Two-Phase Evaluation (`eval/comprehension.mbt`, `eval/eval.mbt`)
+
+Because CUE struct fields can reference fields emitted by sibling comprehensions — and comprehensions can iterate over sibling fields or fields emitted by *other* comprehensions — `Evaluator::eval_struct_decls_raw` evaluates struct bodies in two phases:
+
+1. **Phase 1 — Discovery & Fixpoint Comprehension Expansion**:
+   - `register_decls_scoped` registers all static fields, `let` bindings, aliases, and embeddings into the struct's `Scope` (desugaring chained labels `a: b: v`).
+   - If sibling declarations coexist with AST disjunction embeddings, `collect_ast_disj_embeds` distributes pinned embed branches first (`build_embed_pin_combinations`) so comprehension guards and sibling lookups see the exact per-branch environment.
+   - `expand_struct_comprehensions_multi` runs a bounded fixpoint worklist (`PendingCompWork`):
+     - Evaluates `for` (iterating regular normal struct fields or list elements), `if` (requiring concrete `Bool`), and `let` clauses in chained child scopes.
+     - Emits discovered fields, dynamic labels, patterns, and embeddings directly into `field_scope` and `scoped_decls`.
+     - Whenever a clause encounters a retryable `UndefinedRef` or `Incomplete` error, it is pushed onto `next_deferred`.
+     - Whenever any pass emits new declarations or extends an existing `FieldGroup`, `reset_evaluated_scope_states` invalidates cached `Evaluated(_)` states on affected scopes and re-runs deferred comprehensions until either all resolve or a pass makes zero progress (at which point remaining errors are reported).
+2. **Phase 2 — Field Unification, Pattern Instantiation & Closedness**:
+   - Evaluates embeddings, static/dynamic fields, and pattern constraints in the complete discovered scope.
+   - Registers deferred optional field templates (`deferred_opt_templates`) and aliased raw patterns (`aliased_raw_patterns`) by integer `deferred_ids` on `StructValue` so subsequent `&` unifications (`unify_with_deferred`) lazily instantiate optional defaults and `[K=pat]: expr` templates when concrete fields arrive.
+   - Applies pattern constraints to matching regular fields and runs `check_struct_closedness`.
+
+List comprehensions (`eval_list_comp_clauses`) follow the same chained `for`/`if`/`let` scope machinery directly into a concrete `ListValue`, charging every emitted element against `max_eval_steps` and `max_output_bytes`.
+
+---
+
+## 6. Cycle Detection (`eval/eval.mbt`)
+
+Every lazy binding in a `Scope` (`FieldGroup`, `LetBinding`, `AliasBinding`, `EmbedEntry`) carries a 3-state memoization machine:
+
+```moonbit
+priv enum EvalState {
+  Unstarted
+  Evaluating
+  Evaluated(Value)
+}
+```
+
+In addition, `Evaluator` maintains:
+- `active_keys : Array[(Int, String)]` — stack of currently evaluating `(scope_id, key)` pairs tagged by namespace (`R:` regular field, `D:` definition, `H:` hidden field, `HD:` hidden def, `E:` embed, `C:` comprehension).
+- `min_cycle_depth : Int` — lowest stack index targeted by a detected cycle during the current evaluation subtree.
+
+When evaluation re-enters an active `(scope_id, key)`:
+1. `enter_active` / `record_cycle_target` updates `min_cycle_depth` and immediately returns `Bottom(CycleError)`.
+2. As the call stack unwinds, any intermediate node at depth `my_depth` where `min_cycle_depth >= 0 && min_cycle_depth < my_depth` (`hit_outer_cycle`) resets its `EvalState` back to `Unstarted` instead of memoizing a poisoned `CycleError`. This ensures that sibling evaluations referencing that intermediate node from outside the cycle still succeed cleanly.
+3. All recursive evaluation paths also consume `EvalBudget` steps and `enter_depth` / `leave_depth`, guaranteeing bounded termination on pathological inputs.
+
+---
+
+## 7. RE2 NFA & Unicode 16.0.0 Regex Engine (`eval/regex.mbt`, `eval/regex_unicode.mbt`)
+
+Regular expressions (`=~`, `!~`, `regexp.Match`, `regexp.Find`, `regexp.Valid`) are compiled and executed in pure MoonBit with **zero backtracking**:
+
+- **Thompson NFA Architecture**:
+  - Patterns parse into a compact regex AST supporting literals, `.`, character classes `[...]` / `[^...]`, POSIX classes `[:alnum:]`..`[:xdigit:]`, Unicode properties `\p{...}` / `\P{...}` (including `\p{^...}` / `\P{^...}`), inline flags `(?i)`, `(?m)`, `(?s)`, anchors `^`, `$`, `\A`, `\z`, `\b`, `\B`, alternation `|`, non-capturing/capturing groups, and greedy/lazy quantifiers `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`.
+  - Compiled into a flat array of `NfaState` (`Match(Matcher, next)`, `Assert(AnchorKind, next)`, `Split(a, b)`, `Accept`).
+  - Simulation advances the active state set one Unicode scalar value at a time in strict `O(states * chars)` time, completely eliminating exponential ReDoS backtracking on patterns like `(a+)+b`.
+  - Bounded at compile time by `MAX_PATTERN_CHARS = 4096`, `MAX_NFA_STATES = 4096`, `MAX_REPEAT_COUNT = 1000`, `MAX_GROUP_DEPTH = 64`, `MAX_COMPILE_OPS = 16384`, and charged against `EvalBudget` at runtime (`*_with_budget`).
+- **Reproducible Unicode 16.0.0 Table Generation (`scripts/gen_regex_unicode.py`)**:
+  - Fetches (or reads from a local UCD directory) and SHA-256-verifies three official Unicode 16.0.0 files: `CaseFolding.txt`, `UnicodeData.txt`, and `Scripts.txt` (under Unicode License v3).
+  - Generates `eval/regex_unicode.mbt` containing:
+    - Compact step-encoded Simple Case Folding (`C+S` status only) ranges (`unicode_fold_ranges`, `O(log N)` binary search with ASCII fast path).
+    - All **39** Unicode General Category tables (30 subcategories `Cc..Zs`, 7 major categories `C, L, M, N, P, S, Z`, plus `Any` and `ASCII`).
+    - All **170** Unicode Script tables (`Latin`, `Greek`, `Han`, `Hiragana`, `Katakana`, `Arabic`, etc.).
+
+---
+
+## 8. Layered Pure `cli` + Thin Native C11 I/O Shim (`cli/`, `cmd/mooncue/`)
+
+To keep 100% of CLI argument parsing, command orchestration, formatting, and error rendering testable across `wasm-gc`, `js`, and `native` without touching the OS filesystem:
+
+1. **Pure Dispatcher (`cli/cli.mbt`)**:
+   - Exposes `run_cli(args : Array[String], io : CliIo) -> Int`, taking a pure callback struct `CliIo { read_file, write_file_atomic, read_stdin, write_stdout, write_stderr }`.
+   - Tracks a shared `ByteBudget` across all files, stdin, and `-e`/`-d` expressions (`EvalLimits::default().max_source_bytes`, `MAX_CLI_FILES = 256`), passing `remaining_int()` down to each `read_file`/`read_stdin` call.
+   - Implements input format inference (`.cue`, `.json`, `.yaml`/`.yml`) and explicit prefixes (`cue:`, `json:`, `yaml:`) while preserving Windows drive letters (`C:\...`).
+   - Enforces independent per-file validation in multi-data `vet`, raw path-segment arrays in `vet --json`, and deterministic `def` self-contained import synthesis.
+2. **Native Entrypoint & Strict UTF-8 Bridge (`cmd/mooncue/main.mbt`)**:
+   - Implements `CliIo` over 7 minimal `extern "C"` FFI functions using a 1-byte tagged `Bytes` response protocol (`0 = OK`, `1 = NotFound`, `2 = TooLarge`, `3 = IoFailure`).
+   - Decodes raw OS bytes with a strict UTF-8 validator rejecting invalid leading/continuation bytes, overlong sequences, UTF-16 surrogates, and out-of-range code points.
+3. **Portable C11 OS Shim (`cmd/mooncue/io_native.c`)**:
+   - **Windows binary stdio**: `mooncue_init_stdio` sets `_O_BINARY` on stdin/stdout/stderr so output LF (`\n`) endings match Linux and macOS byte-for-byte.
+   - **Streaming bounded reads**: Reads in `8192`-byte chunks (`MOONCUE_CHUNK_SIZE`) and aborts with `MOONCUE_TAG_TOO_LARGE` at `max_bytes + 1` before allocating oversized buffers; rejects directories and symlinks/reparse points cleanly.
+   - **Symlink-safe atomic `fmt` writes**:
+     - *POSIX*: opens parent directory fd, creates unique temp file via `openat(..., O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`, copies permissions via `fchmod`, and replaces target with `renameat`.
+     - *Windows*: creates temp file via `CreateFileW(..., CREATE_NEW)` preserving target DACL, flushes via `FlushFileBuffers`, and swaps via `ReplaceFileW` with a same-directory backup and structured rollback/recovery diagnostics (new targets use `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`).
+
+---
+
+## 9. Bidirectional JSON Schema Translation (`codec/json_schema.mbt`)
+
+1. **JSON Schema -> CUE (`import_json_schema`)**:
+   - Runs a dedicated strict RFC 8259 parser inside `codec/json_schema.mbt` enforcing `EvalBudget`, preserving exact decimal lexemes, and rejecting duplicate object keys with JSON Pointer paths.
+   - Detects dialect (`Draft07` vs `Draft2020_12`), validates keyword types/ranges, and fails closed on any unsupported validation keyword, remote/dangling `$ref`, base-changing `$id`, or unguarded direct cycle.
+   - Resolves local `$defs`/`definitions` references via percent-decoding + RFC 6901 JSON Pointer unescaping (`~1`/`~0`), building a collision-free `#Def` symbol table and supporting guarded recursive object/array definitions.
+   - Partitions keywords by JSON type branch so typeless schemas preserve exact JSON Schema semantics, wraps `const`/`enum` object literals recursively in `close({...})`, emits exact bounded tuple disjunctions for `prefixItems` / Draft-07 tuple `items`, tracks output bytes against `max_output_bytes`, and formats the final CUE file via `@syntax.format`.
+2. **CUE -> JSON Schema Draft 2020-12 (`export_json_schema*`)**:
+   - Evaluates single or multi-file `@syntax.File` inputs via `@eval.eval_files_with_config`, preserving per-file imports and `let` scopes.
+   - Combines evaluated `@eval.Value` inspection with AST-assisted `#Def` tracking so definitions (including recursive definitions) emit clean `"$defs"` + `"$ref": "#/$defs/..."` structures.
+   - Distinguishes explicit conflict `_|_` (exported as `false`) from runtime/syntax/cycle/limit errors (returned as `Err`), and fails closed with exact CUE field-path `InvalidArg` on any non-lossless CUE construct (`Bytes`, string inequality bounds, unmapped validators, or `matchN` with count not `0`/`1`).

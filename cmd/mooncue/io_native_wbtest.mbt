@@ -14,6 +14,22 @@ test "io_native: windows ReplaceFileW rollback and backup preservation" {
   }
   if msg != "skipped on non-Windows" {
     assert_true(msg.contains("original file preserved at "))
+    assert_true(msg.contains("original file may be located at "))
     assert_true(msg.contains(".mooncue_bak_test_"))
+    assert_true(
+      msg.contains(
+        "foreign_wbak_untouched: failed to replace target file atomically",
+      ),
+    )
+    assert_true(
+      msg.contains(
+        "swapped_wbak_unknown: failed to replace target file atomically; original file may be located at ",
+      ),
+    )
+    assert_true(
+      msg.contains(
+        "handle_ops_verified: rollback_rename toctou_rename toctou_delete verified_delete replace_cleanup rollback_fail_swapped_wbak_unknown",
+      ),
+    )
   }
 }

@@ -937,11 +937,18 @@ test "eval codex review fixes #19-#25 regressions" {
   )
   // #24: iterative collect_or_branches & combine_struct_with_embeds depth/branch guards
   let long_or_buf = StringBuilder()
-  for i in 0..<300 {
-    if i > 0 {
+  for g in 0..<15 {
+    if g > 0 {
       long_or_buf.write_string(" | ")
     }
-    long_or_buf.write_string(i.to_string())
+    long_or_buf.write_char('(')
+    for j in 0..<20 {
+      if j > 0 {
+        long_or_buf.write_string(" | ")
+      }
+      long_or_buf.write_string((g * 20 + j).to_string())
+    }
+    long_or_buf.write_char(')')
   }
   let long_or = eval_expr_src(long_or_buf.to_string())
   assert_true(long_or.is_bottom())

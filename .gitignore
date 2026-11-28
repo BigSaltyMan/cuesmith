@@ -3,3 +3,7 @@ _build/
 target/
 .mooncakes/
 .moonagent/
+__pycache__/
+*.pyc
+examples/web-playground/mooncue-playground.js
+dist/

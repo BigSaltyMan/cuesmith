@@ -14,6 +14,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install MoonBit
         run: |
           curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
@@ -24,9 +29,22 @@ jobs:
           moon version --all
           node --version
           cc --version
+          python3 --version
 
       - name: Check formatting
         run: moon fmt --check
+
+      - name: Check public interface (.mbti) baseline
+        run: |
+          moon info
+          git diff --exit-code -- '*.mbti'
+          test -z "$(git ls-files --others --exclude-standard -- '*.mbti')"
+
+      - name: Verify Unicode 16.0.0 regex tables
+        run: python3 scripts/gen_regex_unicode.py --check
+
+      - name: Run differential oracle harness self-tests
+        run: python3 scripts/differential_oracle.py --self-test
 
       - name: Check packages (wasm-gc)
         run: moon check --deny-warn --target wasm-gc
@@ -45,6 +63,12 @@ jobs:
 
       - name: Run tests (native)
         run: moon test --target native
+
+      - name: Smoke check examples/basic-vet
+        run: |
+          cd examples/basic-vet
+          moon check --deny-warn --target wasm-gc .
+          moon run --target wasm-gc .
 
   cli-matrix:
     strategy:
@@ -166,3 +190,64 @@ jobs:
 
       - name: Run differential oracle against official CUE v0.12.1
         run: python3 scripts/differential_oracle.py --mode oracle --mooncue-bin "$MOONCUE_BIN"
+
+  playground:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain versions
+        run: |
+          moon version --all
+          node --version
+          python3 --version
+
+      - name: Build Web Playground static bundle
+        run: python3 scripts/build_playground.py --out-dir _build/web-playground
+
+      - name: Verify Web Playground bundle & Node ESM tests
+        run: python3 scripts/test_playground.py --bundle-dir _build/web-playground
+
+      - name: Upload Web Playground artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-playground
+          path: _build/web-playground
+          if-no-files-found: error
+
+  release-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain versions
+        run: |
+          moon version --all
+          node --version
+          cc --version
+          python3 --version
+
+      - name: Run full dual-artifact release audit
+        run: python3 scripts/release_audit.py

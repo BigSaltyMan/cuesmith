@@ -1,0 +1,393 @@
+# Built-in Functions and Standard Library Reference
+
+This document is the source-verified reference for every global built-in function (`eval/eval.mbt`) and standard library package (`builtins/`) implemented in MoonCUE (`BigSaltyMan/mooncue` v0.1.0).
+
+All standard library packages are wired automatically when using the root facade (`@mooncue.eval`, `@mooncue.eval_all`, `@mooncue.vet*`, `@mooncue.export*`), the CLI (`mooncue`), or `@builtins.default_eval_config(limits?)`.
+
+---
+
+## Table of Contents
+
+- [Global Built-in Functions (9)](#global-built-in-functions-9)
+- [Standard Library Packages (11)](#standard-library-packages-11)
+  - [`strings`](#strings)
+  - [`list`](#list)
+  - [`math`](#math)
+  - [`struct`](#struct)
+  - [`regexp`](#regexp)
+  - [`encoding/json`](#encodingjson)
+  - [`encoding/yaml`](#encodingyaml)
+  - [`encoding/base64`](#encodingbase64)
+  - [`encoding/hex`](#encodinghex)
+  - [`net`](#net)
+  - [`time`](#time)
+- [Deferred Validator Semantics](#deferred-validator-semantics)
+
+---
+
+## Global Built-in Functions (9)
+
+Global built-ins are available in every CUE file without an `import` statement. Per the CUE specification, any global built-in identifier can be shadowed by a local field, `let` binding, or alias in an enclosing lexical scope.
+
+| Function | Signature | Description & Edge Cases |
+| --- | --- | --- |
+| `len(x)` | `(string \| bytes \| [..._] \| {...}) -> int` | Returns the UTF-8 **byte length** for `string`, byte count for `bytes`, element count for a closed `list` (open lists yield `Incomplete`), or the count of regular non-optional fields (normal + required `!`; excludes optional `?`, hidden `_`, definitions `#`, and hidden definitions `_#`) for a `struct`. |
+| `close(x)` | `(_) -> _` | Recursively closes all regular structs inside `x` (including nested structs inside lists, disjunctions, pattern value constraints, and constrained values). Structs containing an explicit `...` remain open; definitions (`#Def`) and hidden fields (`_x`) are left untouched. |
+| `and(list)` | `([..._]) -> _` | Unifies every element of a closed list left-to-right starting from `_` (`Top`). `and([])` evaluates to `_`. Open lists return `Incomplete`. |
+| `or(list)` | `([..._]) -> _` | Builds an unmarked disjunction `e1 \| e2 \| ...` from a closed list. `or([])` evaluates to `_|_` (`ValueConflict`: empty disjunction). Open lists return `Incomplete`. |
+| `div(a, b)` | `(int, int) -> int` | Euclidean integer division (`b != 0`) paired with `mod(a, b)` such that `a == b * div(a, b) + mod(a, b)` and `0 <= mod(a, b) < \|b\|`. Also available as infix `a div b`. |
+| `mod(a, b)` | `(int, int) -> int` | Non-negative Euclidean integer remainder (`0 <= r < \|b\|`). Also available as infix `a mod b`. |
+| `quo(a, b)` | `(int, int) -> int` | Truncated integer division toward zero (`b != 0`) paired with `rem(a, b)` such that `a == b * quo(a, b) + rem(a, b)`. Also available as infix `a quo b`. |
+| `rem(a, b)` | `(int, int) -> int` | Truncated integer remainder carrying the sign of dividend `a`. Also available as infix `a rem b`. |
+| `matchN(count, patterns)` | `(int_constraint, [..._]) -> validator` | Deferred validator constraint: validates that a deeply concrete candidate unifies cleanly with `k` schemas from the closed list `patterns`, where `k` satisfies `count` (a concrete `int`, numeric bound such as `>=1`, or disjunction such as `1 \| 2`). |
+
+### Examples
+
+```cue
+// len, close, and, or
+strBytes: len("héllo")        // 6 (UTF-8 byte length)
+listLen:  len([1, 2, 3])      // 3
+structN:  len({a: 1, b?: 2, _h: 3, #D: {}}) // 1
+
+merged:  and([{a: int}, {a: 42, b: "ok"}]) // {a: 42, b: "ok"}
+choices: or(["dev", "staging", "prod"])    // "dev" | "staging" | "prod"
+closed:  close({host: string})
+
+// Euclidean vs truncated integer division
+qDiv: div(-7, 3) // -3
+rMod: mod(-7, 3) //  2   (-7 == 3*(-3) + 2)
+qQuo: quo(-7, 3) // -2
+rRem: rem(-7, 3) // -1   (-7 == 3*(-2) + (-1))
+
+// matchN: XOR (oneOf) and negation (not)
+#Exclusive: matchN(1, [{a: int}, {b: string}])
+#NonZero:   number & matchN(0, [0])
+```
+
+---
+
+## Standard Library Packages (11)
+
+Import packages by their standard CUE path (for example `import "strings"` or `import j "encoding/json"`). When no explicit alias is written, the default local identifier is the final path segment (e.g. `json` for `"encoding/json"`).
+
+---
+
+### `strings`
+
+`import "strings"` (`builtins/strings.mbt`)
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `strings.HasPrefix` | `(s: string, prefix: string) -> bool` | Function | Returns `true` if `s` starts with `prefix`. |
+| `strings.HasSuffix` | `(s: string, suffix: string) -> bool` | Function | Returns `true` if `s` ends with `suffix`. |
+| `strings.Contains` | `(s: string, substr: string) -> bool` | Function | Linear-time KMP substring check (`substr == ""` always returns `true`). |
+| `strings.Split` | `(s: string, sep: string) -> [...string]` | Function | Splits `s` on all occurrences of `sep`. Empty `sep` splits into individual Unicode scalar values. Output size is bounded by `max_output_bytes`. |
+| `strings.Join` | `(list: [...string], sep: string) -> string` | Function | Joins a closed list of concrete strings with `sep`. Output size is bounded by `max_output_bytes`. |
+| `strings.ToLower` | `(s: string) -> string` | Function | Unicode 16.0.0 simple 1-to-1 lowercase conversion (matching Go `unicode.ToLower`). |
+| `strings.ToUpper` | `(s: string) -> string` | Function | Unicode 16.0.0 simple 1-to-1 uppercase conversion (matching Go `unicode.ToUpper`). |
+| `strings.TrimSpace` | `(s: string) -> string` | Function | Trims leading and trailing ASCII and Unicode whitespace (`U+0009..U+000D`, `U+0020`, `U+0085`, `U+00A0`, `U+1680`, `U+2000..U+200A`, `U+2028`, `U+2029`, `U+202F`, `U+205F`, `U+3000`). |
+| `strings.Replace` | `(s: string, old: string, new: string, n: int) -> string` | Function | Replaces up to `n` non-overlapping occurrences of `old` with `new`. `n < 0` replaces all; `n == 0` returns `s`; `old == ""` inserts `new` before each rune and at the end. |
+| `strings.MinRunes` | `(n: int) -> validator(string)` | Validator | Requires `n >= 0`. Passes when the candidate string contains at least `n` Unicode scalar values (runes). |
+| `strings.MaxRunes` | `(n: int) -> validator(string)` | Validator | Requires `n >= 0`. Passes when the candidate string contains at most `n` Unicode scalar values (runes). |
+| `strings.ByteSlice` | `(s: string \| bytes, start: int, end: int) -> bytes` | Function | Encodes `string` as UTF-8 bytes if needed and returns the slice `[start:end]` (`0 <= start <= end <= len`). |
+
+```cue
+import "strings"
+
+#Username: string & strings.MinRunes(3) & strings.MaxRunes(32)
+norm:      strings.ToLower(strings.TrimSpace("  Alice  ")) // "alice"
+parts:     strings.Split("a,b,c", ",")                     // ["a", "b", "c"]
+joined:    strings.Join(["v1", "users"], "/")              // "v1/users"
+replaced:  strings.Replace("foo-bar-foo", "foo", "baz", 1) // "baz-bar-foo"
+raw:       strings.ByteSlice("hello", 1, 4)                // 'ell'
+```
+
+---
+
+### `list`
+
+`import "list"` (`builtins/list.mbt`)
+
+#### Comparator Constants
+
+- `list.Ascending` — ascending order comparator for `list.Sort`
+- `list.Descending` — descending order comparator for `list.Sort`
+
+#### Functions & Validators
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `list.Contains` | `(xs: [..._], v: _) -> bool` | Function | Deep structural equality check across elements of closed list `xs`. Numerically equal `int`/`float` values (such as `1` and `1.0`) compare equal. |
+| `list.Concat` | `(lists: [...[..._]]) -> [..._]` | Function | Concatenates a closed list of closed lists into a single closed list. |
+| `list.FlattenN` | `(xs: [..._], depth: int) -> [..._]` | Function | Flattens nested closed lists up to `depth` levels (`depth == 0` copies shallowly; `depth < 0` flattens fully within `max_depth`). |
+| `list.Sort` | `(xs: [...T], cmp: list.Ascending \| list.Descending) -> [...T]` | Function | Stable merge sort over homogeneous concrete scalars (`number`, `string`, or `bytes`). Custom CUE comparator structs (`{x: _, y: _, less: ...}`) are not supported and return `InvalidArg`. |
+| `list.SortStrings` | `(xs: [...string]) -> [...string]` | Function | Stable merge sort over a closed list of concrete strings in ascending lexicographic order. |
+| `list.UniqueItems` | `validator([..._])` / `() -> validator([..._])` / `(xs: [..._]) -> bool` | Validator & Function | Usable as a bare validator (`list.UniqueItems`), 0-arg call (`list.UniqueItems()`), or 1-arg predicate (`list.UniqueItems(xs)`). Rejects duplicate concrete elements using deep structural equality. |
+| `list.MinItems` | `(n: int) -> validator([..._])` | Validator | Requires `n >= 0`. Passes once fixed prefix length `>= n`; fails on a closed list shorter than `n`. |
+| `list.MaxItems` | `(n: int) -> validator([..._])` | Validator | Requires `n >= 0`. Fails immediately if fixed prefix length `> n`; passes on a closed list with `<= n` elements. |
+| `list.Slice` | `(xs: [..._], start: int, end: int) -> [..._]` | Function | Returns sublist `xs[start:end]` (`0 <= start <= end <= len(xs)`). |
+| `list.Repeat` | `(xs: [..._], count: int) -> [..._]` | Function | Repeats closed list `xs` `count` times (`count >= 0`; bounded by `max_output_bytes`). |
+
+```cue
+import "list"
+
+#Tags: [...string] & list.MinItems(1) & list.MaxItems(8) & list.UniqueItems
+sorted: list.Sort([3, 1, 2], list.Ascending)       // [1, 2, 3]
+flat:   list.FlattenN([[1, [2]], [3]], -1)         // [1, 2, 3]
+hasApi: list.Contains(["web", "api"], "api")       // true
+sub:    list.Slice(["a", "b", "c", "d"], 1, 3)     // ["b", "c"]
+```
+
+---
+
+### `math`
+
+`import "math"` (`builtins/math_struct.mbt`)
+
+#### Constants (`float`)
+
+| Constant | Value |
+| --- | --- |
+| `math.Pi` | `3.141592653589793` |
+| `math.E` | `2.718281828459045` |
+| `math.Phi` | `1.618033988749895` |
+| `math.Sqrt2` | `1.4142135623730951` |
+| `math.Ln2` | `0.6931471805599453` |
+| `math.Ln10` | `2.302585092994046` |
+| `math.Log2E` | `1.4426950408889634` |
+| `math.Log10E` | `0.4342944819032518` |
+
+#### Functions & Validators
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `math.Abs` | `(x: number) -> int \| float` | Function | Preserves exact arbitrary-precision `int` for `int` inputs and finite `float` for `float` inputs. |
+| `math.Ceil` | `(x: number) -> int` | Function | Ceiling rounded toward `+Inf`, returned as exact `BigInt`. |
+| `math.Floor` | `(x: number) -> int` | Function | Floor rounded toward `-Inf`, returned as exact `BigInt`. |
+| `math.Round` | `(x: number) -> int` | Function | Rounds to nearest integer with ties away from zero (matching Go `math.Round`), returned as exact `BigInt`. |
+| `math.Pow` | `(x: number, y: number) -> float` | Function | Exponentiation `x^y` as finite IEEE-754 `Double`. Overflow, `NaN`, or negative base with non-integer exponent yields `InvalidOp`. |
+| `math.Sqrt` | `(x: number) -> float` | Function | Square root as finite IEEE-754 `Double`. Negative `x` yields `InvalidOp`. |
+| `math.MultipleOf` | `(m: number) -> validator(number)` | Validator | Requires non-zero `m`. Uses exact `BigInt` modulo for `(Int, Int)` and exact `BigInt` decimal scaling (parsed from finite `Double::to_string()`, scale diff bounded by `min(max_output_bytes, 4096)`) when either operand is `Float`. |
+
+```cue
+import "math"
+
+#Step100: int & math.MultipleOf(100)
+#Whole:   number & math.MultipleOf(1) // accepts 1, 1.0, 2.0; rejects 1.5
+area:     math.Pi * math.Pow(3, 2)
+rounded:  math.Round(2.5)             // 3
+```
+
+---
+
+### `struct`
+
+`import "struct"` (`builtins/math_struct.mbt`)
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `struct.MinFields` | `(n: int) -> validator({...})` | Validator | Requires `n >= 0`. Counts regular normal fields (`f.kind == Regular && f.constraint == Normal`). Fails early if closedness rules prove the struct can never reach `n` fields. |
+| `struct.MaxFields` | `(n: int) -> validator({...})` | Validator | Requires `n >= 0`. Fails when regular normal field count exceeds `n`. |
+
+```cue
+import "struct"
+
+#Labels: {
+	[string]: string
+} & struct.MinFields(1) & struct.MaxFields(16)
+```
+
+---
+
+### `regexp`
+
+`import "regexp"` (`builtins/net_time_regexp.mbt`)
+
+Uses MoonCUE's pure-MoonBit RE2-compatible Thompson NFA engine (`eval/regex.mbt`, `eval/regex_unicode.mbt`, Unicode 16.0.0) with linear `O(states * chars)` execution and zero backtracking.
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `regexp.Match` | `(pattern: string, s: string) -> bool` | Function | Unanchored substring match of `pattern` against `s` (use `^...$` for full-string match). |
+| `regexp.Find` | `(pattern: string, s: string) -> string` | Function | Returns the leftmost-first match substring, or `_|_` (`ValueConflict: "no match"`) if unmatched. |
+| `regexp.Valid` | `validator(string)` / `(pattern: string) -> true \| _\|_` | Validator & Function | Bare validator (`regexp.Valid`) or 1-arg call validating that `pattern` compiles under MoonCUE's RE2 NFA compiler. |
+
+```cue
+import "regexp"
+
+#Pattern: regexp.Valid
+matched:  regexp.Match("^[a-z]+-[0-9]+$", "app-42") // true
+token:    regexp.Find("[0-9]+", "release-2026-rc1") // "2026"
+```
+
+---
+
+### `encoding/json`
+
+`import "encoding/json"` (`builtins/encoding.mbt`)
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `encoding/json.Marshal` | `(v: _) -> string` | Function | Concretizes `v` and serializes compact deterministic RFC 8259 JSON (sorted object keys; `bytes` encoded as standard base64 strings). |
+| `encoding/json.Unmarshal` | `(data: string \| bytes) -> _` | Function | Parses strict RFC 8259 JSON (`bytes` decoded as strict UTF-8). Rejects comments, trailing commas, unquoted keys, and non-finite numbers. Duplicate object keys unify under CUE lattice rules. |
+| `encoding/json.Validate` | `(schema: _) -> validator(string \| bytes)` / `(data: string \| bytes, schema: _) -> true \| _\|_` | Validator & Function | 1-arg form returns a `string \| bytes` validator; 2-arg form parses strict JSON `data`, unifies with `schema`, checks concreteness, and returns `true` or `_|_`. |
+| `encoding/json.Indent` | `(src: string \| bytes, prefix: string, indent: string) -> string` | Function | Validates and pretty-prints RFC 8259 JSON `src` using `prefix` and `indent` strings (bounded by `max_output_bytes`). |
+
+```cue
+import "encoding/json"
+
+#Payload: {id: int, ok: bool}
+encoded:  json.Marshal({ok: true, id: 7})               // "{\"id\":7,\"ok\":true}"
+decoded:  json.Unmarshal(encoded)                        // {id: 7, ok: true}
+rawField: json.Validate(#Payload) & "{\"id\":1,\"ok\":true}"
+pretty:   json.Indent(encoded, "", "  ")
+```
+
+---
+
+### `encoding/yaml`
+
+`import "encoding/yaml"` (`builtins/encoding.mbt`)
+
+Operates on MoonCUE's single-document YAML 1.2 Core Schema subset with string mapping keys (`codec/yaml.mbt`).
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `encoding/yaml.Marshal` | `(v: _) -> string` | Function | Concretizes `v` and serializes deterministic YAML 1.2 Core Schema text (sorted mapping keys; `bytes` exported as base64 strings). Note: output does not append a trailing `\n` (see Known Version Diffs in [`docs/language-support.md`](./language-support.md)). |
+| `encoding/yaml.Unmarshal` | `(data: string \| bytes) -> _` | Function | Parses single-document YAML 1.2 Core Schema (`bytes` decoded as strict UTF-8). Multi-document streams, anchors/aliases, and non-string mapping keys are rejected. |
+| `encoding/yaml.Validate` | `(schema: _) -> validator(string \| bytes)` / `(data: string \| bytes, schema: _) -> true \| _\|_` | Validator & Function | 1-arg form returns a `string \| bytes` validator; 2-arg form parses YAML `data`, unifies with `schema`, checks concreteness, and returns `true` or `_|_`. |
+
+```cue
+import "encoding/yaml"
+
+#Cfg: {host: string, port: int}
+doc:  yaml.Marshal({host: "localhost", port: 8080})
+obj:  yaml.Unmarshal("host: localhost\nport: 8080\n")
+raw:  yaml.Validate(#Cfg) & "host: localhost\nport: 8080\n"
+```
+
+---
+
+### `encoding/base64`
+
+`import "encoding/base64"` (`builtins/encoding.mbt`)
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `encoding/base64.Encode` | `(encoding: null, data: string \| bytes) -> string` | Function | Standard RFC 4648 base64 encoding (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=` padding). `encoding` **must** be `null`; non-null custom encoding structs return `InvalidArg`. |
+| `encoding/base64.Decode` | `(encoding: null, s: string) -> bytes` | Function | Strict RFC 4648 base64 decoding returning `bytes`. Rejects lengths not divisible by 4, illegal characters, and non-zero unused padding bits. `encoding` **must** be `null`. |
+
+```cue
+import "encoding/base64"
+
+enc: base64.Encode(null, "hello")      // "aGVsbG8="
+dec: base64.Decode(null, "aGVsbG8=")   // 'hello'
+```
+
+---
+
+### `encoding/hex`
+
+`import "encoding/hex"` (`builtins/encoding.mbt`)
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `encoding/hex.Encode` | `(data: string \| bytes) -> string` | Function | Encodes UTF-8 bytes of `string` or raw `bytes` as lowercase hexadecimal. |
+| `encoding/hex.Decode` | `(s: string) -> bytes` | Function | Decodes an even-length hexadecimal string (case-insensitive) into `bytes`. |
+
+```cue
+import "encoding/hex"
+
+enc: hex.Encode("hi")     // "6869"
+dec: hex.Decode("6869")   // 'hi'
+```
+
+---
+
+### `net`
+
+`import "net"` (`builtins/net_time_regexp.mbt`)
+
+Every member in `net` works both as a bare validator (`host: net.IPv4`) and as a 1-argument function call (`ok: net.IPv4("10.0.0.1")`).
+
+| Symbol | Accepted Input Types | Call Return on Invalid | Semantics & Notes |
+| --- | --- | --- | --- |
+| `net.IP` | `string \| bytes \| [...int]` | `false` | Accepts valid IPv4 or IPv6 strings/UTF-8 bytes, or closed lists of 4 (IPv4) or 16 (IPv6) integer octets (`0..=255`). |
+| `net.IPv4` | `string \| bytes \| [...int]` | `false` | Strict dotted-quad IPv4 (`0..=255`, no leading zeros) or closed 4-element octet list (`0..=255`). |
+| `net.IPv6` | `string \| bytes \| [...int]` | `false` | RFC 4291/5952 IPv6 (including `::` compression, embedded IPv4 tail, and optional `%zone`), or closed 16-element octet list (`0..=255`). |
+| `net.IPCIDR` | `string \| bytes` | `_|_` (`InvalidArg`) | IPv4 `/0..32` or IPv6 `/0..128` CIDR notation (no zone ID, no leading zeros in prefix length). Returns `true` when valid or `_|_` when invalid. |
+| `net.FQDN` | `string` | `false` | ASCII hostname: total length `1..=253` (excluding optional trailing `.`), at least 2 labels unless terminated by `.`, labels `1..=63` chars `[A-Za-z0-9-]` with no leading/trailing `-`, TLD contains at least one ASCII letter. |
+
+```cue
+import "net"
+
+#Network: {
+	bind:   net.IPv4 | *"127.0.0.1"
+	ipv6?:  net.IPv6
+	subnet: net.IPCIDR | *"10.0.0.0/16"
+	domain: net.FQDN
+}
+
+isV4: net.IPv4([127, 0, 0, 1]) // true
+```
+
+---
+
+### `time`
+
+`import "time"` (`builtins/net_time_regexp.mbt`)
+
+#### Standard Layout Constants (`string`)
+
+All 18 Go/CUE reference-time (`Mon Jan 2 15:04:05 MST 2006`) layout constants are provided:
+
+| Constant | Value |
+| --- | --- |
+| `time.RFC3339` | `"2006-01-02T15:04:05Z07:00"` |
+| `time.RFC3339Nano` | `"2006-01-02T15:04:05.999999999Z07:00"` |
+| `time.DateOnly` | `"2006-01-02"` |
+| `time.TimeOnly` | `"15:04:05"` |
+| `time.DateTime` | `"2006-01-02 15:04:05"` |
+| `time.RFC822` | `"02 Jan 06 15:04 MST"` |
+| `time.RFC822Z` | `"02 Jan 06 15:04 -0700"` |
+| `time.RFC850` | `"Monday, 02-Jan-06 15:04:05 MST"` |
+| `time.RFC1123` | `"Mon, 02 Jan 2006 15:04:05 MST"` |
+| `time.RFC1123Z` | `"Mon, 02 Jan 2006 15:04:05 -0700"` |
+| `time.ANSIC` | `"Mon Jan _2 15:04:05 2006"` |
+| `time.UnixDate` | `"Mon Jan _2 15:04:05 MST 2006"` |
+| `time.RubyDate` | `"Mon Jan 02 15:04:05 -0700 2006"` |
+| `time.Kitchen` | `"3:04PM"` |
+| `time.Stamp` | `"Jan _2 15:04:05"` |
+| `time.StampMilli` | `"Jan _2 15:04:05.000"` |
+| `time.StampMicro` | `"Jan _2 15:04:05.000000"` |
+| `time.StampNano` | `"Jan _2 15:04:05.000000000"` |
+
+#### Functions & Validators
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `time.Time` | `validator(string)` / `(s: string) -> true \| _\|_` | Validator & Function | Validates strict RFC 3339 timestamps (`YYYY-MM-DD[T\|t]HH:MM:SS[.frac](Z\|z\|±HH:MM)`) with Gregorian leap-year calendar validation. |
+| `time.Duration` | `validator(string)` / `(s: string) -> true \| _\|_` | Validator & Function | Validates Go-style signed durations (`0` or concatenated `<num><unit>` terms with units `ns`, `us`/`µs`/`μs`, `ms`, `s`, `m`, `h`). Total nanoseconds are accumulated exactly and checked against signed 64-bit bounds `[-2^63, 2^63 - 1]`. |
+| `time.Format` | `(layout: string) -> validator(string)` / `(value: string, layout: string) -> true \| _\|_` | Validator & Function | 1-arg form returns a string validator checking against Go `layout`; 2-arg form validates `value` against `layout` directly (note parameter order `(value, layout)`). Checks leap-year calendar dates, day-of-year (`002`/`__2`) consistency, 12h/24h AM/PM agreement, and `.`/`,` fractional seconds. |
+
+```cue
+import "time"
+
+#Schedule: {
+	startsAt:  time.Time
+	window:    time.Duration | *"15m"
+	runDate:   time.Format(time.DateOnly)
+}
+
+okDate: time.Format("2026-11-27", time.DateOnly) // true
+```
+
+---
+
+## Deferred Validator Semantics
+
+Validators (`matchN`, `strings.MinRunes`/`MaxRunes`, `list.MinItems`/`MaxItems`/`UniqueItems`, `math.MultipleOf`, `struct.MinFields`/`MaxFields`, `regexp.Valid`, `encoding/json.Validate`, `encoding/yaml.Validate`, `net.*`, `time.Time`/`Duration`/`Format`) produce `@eval.Value::Constrained(base, constraints)` values during unification:
+
+1. **Non-concrete schemas stay valid**: Unifying a validator with an abstract type (e.g., `name: string & strings.MinRunes(3)`) keeps the constraint pending so incomplete schemas remain inspectable with `mooncue eval` / `mooncue def`.
+2. **Determined checks run automatically**: `@mooncue.eval` and `@mooncue.eval_all` run `@eval.validate_determined_constraints`, surfacing failures as soon as the constrained value is determined (for example, `"ab" & strings.MinRunes(3)` immediately reports `ValueConflict` at its exact field path).
+3. **Disjunction pruning before default selection**: During `@eval.resolve_default` and `@codec.check_concrete`, disjunction branches whose concrete candidates violate attached validators are pruned *before* defaults are selected.
+4. **Full concreteness validation**: `@mooncue.vet*` and `@mooncue.export*` validate every constraint against deeply concrete values, reporting structured errors with exact field paths.

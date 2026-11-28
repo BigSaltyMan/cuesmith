@@ -1,0 +1,76 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "BigSaltyMan/mooncue/codec"
+
+import {
+  "BigSaltyMan/mooncue/eval",
+  "BigSaltyMan/mooncue/syntax",
+}
+
+// Values
+pub fn check_concrete(@eval.Value, limits? : @eval.EvalLimits, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn check_concrete_with_budget(@eval.Value, @eval.EvalBudget, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn export_json(Array[String], limits? : @eval.EvalLimits, indent? : Int) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_json_schema(String, def_name? : String, limits? : @eval.EvalLimits, indent? : Int) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_json_schema_files_with_config(Array[@syntax.File], @eval.EvalConfig, def_name? : String, indent? : Int) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_json_schema_with_config(String, @eval.EvalConfig, def_name? : String, indent? : Int) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_json_value(@eval.Value, limits? : @eval.EvalLimits, indent? : Int, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_json_value_with_budget(@eval.Value, @eval.EvalBudget, indent? : Int, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_json_with_config(Array[String], @eval.EvalConfig, indent? : Int) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_yaml(Array[String], limits? : @eval.EvalLimits) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_yaml_value(@eval.Value, limits? : @eval.EvalLimits, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_yaml_value_with_budget(@eval.Value, @eval.EvalBudget, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_yaml_with_config(Array[String], @eval.EvalConfig) -> Result[String, Array[@eval.CueError]]
+
+pub fn format_value(@eval.Value) -> String
+
+pub fn format_value_with_budget(@eval.Value, @eval.EvalBudget, include_imports? : Bool) -> Result[String, Array[@eval.CueError]]
+
+pub fn import_json_schema(String, def_name? : String, limits? : @eval.EvalLimits) -> Result[String, Array[@eval.CueError]]
+
+pub fn indent_json_with_budget(String, String, String, @eval.EvalBudget) -> Result[String, Array[@eval.CueError]]
+
+pub fn parse_yaml_expr(String, limits? : @eval.EvalLimits) -> Result[@syntax.Expr, Array[@eval.CueError]]
+
+pub fn parse_yaml_expr_with_budget(String, @eval.EvalBudget) -> Result[@syntax.Expr, Array[@eval.CueError]]
+
+pub fn parse_yaml_value(String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn parse_yaml_value_with_budget(String, @eval.EvalBudget) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn validate_strict_json(String, limits? : @eval.EvalLimits) -> Result[@syntax.Expr, Array[@eval.CueError]]
+
+pub fn validate_strict_json_with_budget(String, @eval.EvalBudget) -> Result[@syntax.Expr, Array[@eval.CueError]]
+
+pub fn vet(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn vet_json(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn vet_json_with_config(String, String, @eval.EvalConfig, def_name? : String) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn vet_with_config(String, String, @eval.EvalConfig, def_name? : String) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn vet_yaml(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn vet_yaml_with_config(String, String, @eval.EvalConfig, def_name? : String) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn write_concrete_yaml_with_budget(@eval.Value, @eval.EvalBudget) -> Result[String, Array[@eval.CueError]]
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

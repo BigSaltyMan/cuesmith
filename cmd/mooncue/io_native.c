@@ -125,33 +125,210 @@ static char *wide_to_utf8(const wchar_t *wsrc) {
   return buf;
 }
 
-static int mooncue_win_recover_replace_failure(const wchar_t *wfull,
-                                               const wchar_t *wbak,
-                                               DWORD replace_err,
-                                               int *backup_preserved) {
-  if (backup_preserved != NULL) {
-    *backup_preserved = 0;
+#define MOONCUE_BACKUP_NONE 0
+#define MOONCUE_BACKUP_CONFIRMED 1
+#define MOONCUE_BACKUP_UNKNOWN 2
+
+static int mooncue_win_get_file_id(const wchar_t *path, DWORD *vol,
+                                   DWORD *idx_hi, DWORD *idx_lo,
+                                   DWORD *err_out) {
+  HANDLE h = CreateFileW(
+      path, FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    if (err_out != NULL) {
+      *err_out = GetLastError();
+    }
+    return 0;
   }
+  BY_HANDLE_FILE_INFORMATION fi;
+  BOOL ok = GetFileInformationByHandle(h, &fi);
+  DWORD info_err = ok ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(h);
+  if (!ok) {
+    if (err_out != NULL) {
+      *err_out = info_err;
+    }
+    return 0;
+  }
+  if (vol != NULL) {
+    *vol = fi.dwVolumeSerialNumber;
+  }
+  if (idx_hi != NULL) {
+    *idx_hi = fi.nFileIndexHigh;
+  }
+  if (idx_lo != NULL) {
+    *idx_lo = fi.nFileIndexLow;
+  }
+  if (err_out != NULL) {
+    *err_out = ERROR_SUCCESS;
+  }
+  return 1;
+}
+
+#define MOONCUE_BAK_OPEN_NOT_FOUND 0
+#define MOONCUE_BAK_OPEN_VERIFIED 1
+#define MOONCUE_BAK_OPEN_FOREIGN 2
+#define MOONCUE_BAK_OPEN_UNKNOWN 3
+
+static int mooncue_win_open_verified_backup(const wchar_t *wbak,
+                                            int has_orig_id, DWORD orig_vol,
+                                            DWORD orig_idx_hi,
+                                            DWORD orig_idx_lo,
+                                            HANDLE *out_handle) {
+  if (out_handle != NULL) {
+    *out_handle = INVALID_HANDLE_VALUE;
+  }
+  if (wbak == NULL) {
+    return MOONCUE_BAK_OPEN_NOT_FOUND;
+  }
+  if (!has_orig_id) {
+    DWORD attr = GetFileAttributesW(wbak);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+      DWORD err = GetLastError();
+      if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+        return MOONCUE_BAK_OPEN_NOT_FOUND;
+      }
+    }
+    return MOONCUE_BAK_OPEN_UNKNOWN;
+  }
+
+  HANDLE h = CreateFileW(
+      wbak, DELETE | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      return MOONCUE_BAK_OPEN_NOT_FOUND;
+    }
+    return MOONCUE_BAK_OPEN_UNKNOWN;
+  }
+
+  BY_HANDLE_FILE_INFORMATION fi;
+  if (!GetFileInformationByHandle(h, &fi)) {
+    CloseHandle(h);
+    return MOONCUE_BAK_OPEN_UNKNOWN;
+  }
+
+  if ((fi.dwFileAttributes &
+       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+      fi.dwVolumeSerialNumber != orig_vol ||
+      fi.nFileIndexHigh != orig_idx_hi || fi.nFileIndexLow != orig_idx_lo) {
+    CloseHandle(h);
+    return MOONCUE_BAK_OPEN_FOREIGN;
+  }
+
+  if (out_handle != NULL) {
+    *out_handle = h;
+  } else {
+    CloseHandle(h);
+  }
+  return MOONCUE_BAK_OPEN_VERIFIED;
+}
+
+static int mooncue_win_rename_handle(HANDLE h, const wchar_t *wtarget) {
+  if (h == INVALID_HANDLE_VALUE || wtarget == NULL) {
+    return 0;
+  }
+  size_t name_len = wcslen(wtarget);
+  if (name_len == 0 || name_len > 32767) {
+    return 0;
+  }
+  size_t name_bytes = name_len * sizeof(wchar_t);
+  size_t ri_size = sizeof(FILE_RENAME_INFO) + (name_len + 1) * sizeof(wchar_t);
+  FILE_RENAME_INFO *ri = (FILE_RENAME_INFO *)calloc(1, ri_size);
+  if (ri == NULL) {
+    return 0;
+  }
+  ri->ReplaceIfExists = FALSE;
+  ri->RootDirectory = NULL;
+  ri->FileNameLength = (DWORD)name_bytes;
+  memcpy(ri->FileName, wtarget, (name_len + 1) * sizeof(wchar_t));
+  BOOL ok = SetFileInformationByHandle(h, FileRenameInfo, ri, (DWORD)ri_size);
+  free(ri);
+  return ok ? 1 : 0;
+}
+
+static int mooncue_win_rename_handle_for_test(HANDLE h,
+                                              const wchar_t *wtarget) {
+  return mooncue_win_rename_handle(h, wtarget);
+}
+
+static int mooncue_win_delete_handle(HANDLE h) {
+  if (h == INVALID_HANDLE_VALUE) {
+    return 0;
+  }
+  FILE_DISPOSITION_INFO disp;
+  memset(&disp, 0, sizeof(disp));
+  disp.DeleteFile = TRUE;
+  BOOL ok = SetFileInformationByHandle(h, FileDispositionInfo, &disp,
+                                       (DWORD)sizeof(disp));
+  return ok ? 1 : 0;
+}
+
+static int mooncue_win_delete_verified_backup(const wchar_t *wbak,
+                                              int has_orig_id, DWORD orig_vol,
+                                              DWORD orig_idx_hi,
+                                              DWORD orig_idx_lo) {
+  HANDLE h_bak = INVALID_HANDLE_VALUE;
+  int st = mooncue_win_open_verified_backup(wbak, has_orig_id, orig_vol,
+                                            orig_idx_hi, orig_idx_lo, &h_bak);
+  if (st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+    return 0;
+  }
+  int ok = mooncue_win_delete_handle(h_bak);
+  CloseHandle(h_bak);
+  return ok;
+}
+
+static int mooncue_win_path_matches_verified_file(const wchar_t *wbak,
+                                                  DWORD orig_vol,
+                                                  DWORD orig_idx_hi,
+                                                  DWORD orig_idx_lo) {
   if (wbak == NULL) {
     return 0;
   }
-  DWORD bak_attr = GetFileAttributesW(wbak);
-  if (bak_attr == INVALID_FILE_ATTRIBUTES) {
-    DWORD bak_err = GetLastError();
-    if (bak_err == ERROR_FILE_NOT_FOUND || bak_err == ERROR_PATH_NOT_FOUND) {
-      return 0;
-    }
-    /* Backup status is unknown (e.g. ERROR_ACCESS_DENIED): do not treat as
-     * absent — preserve it and report the possible recovery path.
-     */
-    if (backup_preserved != NULL) {
-      *backup_preserved = 1;
-    }
-    return -1;
+  HANDLE h = CreateFileW(
+      wbak, FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    return 0;
   }
+  BY_HANDLE_FILE_INFORMATION fi;
+  BOOL ok = GetFileInformationByHandle(h, &fi);
+  CloseHandle(h);
+  if (!ok) {
+    return 0;
+  }
+  if ((fi.dwFileAttributes &
+       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+    return 0;
+  }
+  return (fi.dwVolumeSerialNumber == orig_vol &&
+          fi.nFileIndexHigh == orig_idx_hi &&
+          fi.nFileIndexLow == orig_idx_lo)
+             ? 1
+             : 0;
+}
+
+static int mooncue_win_recover_with_verified_handle(
+    HANDLE h_bak, const wchar_t *wfull, const wchar_t *wbak, DWORD replace_err,
+    DWORD orig_vol, DWORD orig_idx_hi, DWORD orig_idx_lo, int *backup_status) {
+  /* h_bak is an OPEN, File-ID-VERIFIED handle to the original target file.
+   * Ownership of h_bak is transferred here (always closed before returning).
+   * Keep h_bak open while re-verifying wbak so the original File ID cannot be
+   * recycled by the filesystem during the re-check.
+   */
   if (wfull == NULL) {
-    if (backup_preserved != NULL) {
-      *backup_preserved = 1;
+    int still_at_wbak = mooncue_win_path_matches_verified_file(
+        wbak, orig_vol, orig_idx_hi, orig_idx_lo);
+    CloseHandle(h_bak);
+    if (backup_status != NULL) {
+      *backup_status =
+          still_at_wbak ? MOONCUE_BACKUP_CONFIRMED : MOONCUE_BACKUP_UNKNOWN;
     }
     return -1;
   }
@@ -166,61 +343,130 @@ static int mooncue_win_recover_replace_failure(const wchar_t *wfull,
         full_err == ERROR_FILE_NOT_FOUND));
 
   if (need_rollback) {
-    if (MoveFileExW(wbak, wfull, MOVEFILE_WRITE_THROUGH)) {
-      if (backup_preserved != NULL) {
-        *backup_preserved = 0;
+    int renamed = mooncue_win_rename_handle(h_bak, wfull);
+    if (renamed) {
+      CloseHandle(h_bak);
+      if (backup_status != NULL) {
+        *backup_status = MOONCUE_BACKUP_NONE;
       }
       return 0;
     }
-    /* Rollback failed (e.g. concurrent recreate of wfull or access denied):
-     * NEVER unlink wbak so the original content remains recoverable.
+    /* Handle-based rollback failed (e.g. concurrent recreate of wfull or
+     * access denied): NEVER delete wbak so the original content remains
+     * recoverable, and re-verify that wbak STILL resolves to our verified
+     * File ID (non-reparse, non-directory) before reporting CONFIRMED.
+     * Another process could have moved the verified backup away and/or
+     * occupied wbak with a foreign file while h_bak was open.
      */
-    if (backup_preserved != NULL) {
-      *backup_preserved = 1;
+    int still_at_wbak = mooncue_win_path_matches_verified_file(
+        wbak, orig_vol, orig_idx_hi, orig_idx_lo);
+    CloseHandle(h_bak);
+    if (backup_status != NULL) {
+      *backup_status =
+          still_at_wbak ? MOONCUE_BACKUP_CONFIRMED : MOONCUE_BACKUP_UNKNOWN;
     }
     return -1;
   }
 
   if (full_attr != INVALID_FILE_ATTRIBUTES) {
-    /* ReplaceFileW failed while wfull remained in place (e.g.
-     * ERROR_SHARING_VIOLATION). Do NOT unlink wbak because it was not
-     * confirmed to be owned by this replacement and may belong to another
-     * process.
-     */
-    if (backup_preserved != NULL) {
-      *backup_preserved = 0;
+    DWORD cur_vol = 0;
+    DWORD cur_idx_hi = 0;
+    DWORD cur_idx_lo = 0;
+    if (mooncue_win_get_file_id(wfull, &cur_vol, &cur_idx_hi, &cur_idx_lo,
+                                NULL) &&
+        cur_vol == orig_vol && cur_idx_hi == orig_idx_hi &&
+        cur_idx_lo == orig_idx_lo) {
+      CloseHandle(h_bak);
+      if (backup_status != NULL) {
+        *backup_status = MOONCUE_BACKUP_NONE;
+      }
+      return 0;
     }
-    return 0;
   }
-
-  if (backup_preserved != NULL) {
-    *backup_preserved = 1;
+  int still_at_wbak = mooncue_win_path_matches_verified_file(
+      wbak, orig_vol, orig_idx_hi, orig_idx_lo);
+  CloseHandle(h_bak);
+  if (backup_status != NULL) {
+    *backup_status =
+        still_at_wbak ? MOONCUE_BACKUP_CONFIRMED : MOONCUE_BACKUP_UNKNOWN;
   }
   return -1;
 }
 
-static char *format_win_replace_error_utf8(const wchar_t *wbak,
-                                           int backup_preserved) {
-  const char *base = "failed to replace target file atomically";
-  if (backup_preserved && wbak != NULL) {
-    char *bak_utf8 = wide_to_utf8(wbak);
-    if (bak_utf8 != NULL) {
-      const char *prefix =
-          "failed to replace target file atomically; original file preserved at ";
-      size_t plen = strlen(prefix);
-      size_t blen = strlen(bak_utf8);
-      char *msg = (char *)malloc(plen + blen + 1);
-      if (msg != NULL) {
-        memcpy(msg, prefix, plen);
-        memcpy(msg + plen, bak_utf8, blen);
-        msg[plen + blen] = '\0';
-        free(bak_utf8);
-        return msg;
-      }
-      free(bak_utf8);
+static int mooncue_win_recover_replace_failure(
+    const wchar_t *wfull, const wchar_t *wbak, DWORD replace_err,
+    int has_orig_id, DWORD orig_vol, DWORD orig_idx_hi, DWORD orig_idx_lo,
+    int *backup_status) {
+  if (backup_status != NULL) {
+    *backup_status = MOONCUE_BACKUP_NONE;
+  }
+  if (wbak == NULL) {
+    return 0;
+  }
+
+  HANDLE h_bak = INVALID_HANDLE_VALUE;
+  int open_st = mooncue_win_open_verified_backup(
+      wbak, has_orig_id, orig_vol, orig_idx_hi, orig_idx_lo, &h_bak);
+  if (open_st == MOONCUE_BAK_OPEN_NOT_FOUND) {
+    return 0;
+  }
+  if (open_st == MOONCUE_BAK_OPEN_FOREIGN) {
+    /* wbak is a foreign file created by another process! NEVER move it to
+     * wfull, NEVER delete it, and NEVER mark CONFIRMED.
+     */
+    if (backup_status != NULL) {
+      *backup_status = MOONCUE_BACKUP_NONE;
     }
-    const char *fallback =
+    return -1;
+  }
+  if (open_st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+    /* Backup status/ownership is unknown (has_orig_id == 0, access denied, or
+     * query failure): NEVER move or delete wbak, and report UNKNOWN.
+     */
+    if (backup_status != NULL) {
+      *backup_status = MOONCUE_BACKUP_UNKNOWN;
+    }
+    return -1;
+  }
+
+  return mooncue_win_recover_with_verified_handle(
+      h_bak, wfull, wbak, replace_err, orig_vol, orig_idx_hi, orig_idx_lo,
+      backup_status);
+}
+
+static char *format_win_replace_error_utf8(const wchar_t *wbak,
+                                           int backup_status) {
+  const char *base = "failed to replace target file atomically";
+  const char *prefix = NULL;
+  const char *fallback = NULL;
+  if (backup_status == MOONCUE_BACKUP_CONFIRMED) {
+    prefix =
+        "failed to replace target file atomically; original file preserved at ";
+    fallback =
         "failed to replace target file atomically; original file preserved in backup";
+  } else if (backup_status == MOONCUE_BACKUP_UNKNOWN) {
+    prefix =
+        "failed to replace target file atomically; original file may be located at ";
+    fallback =
+        "failed to replace target file atomically; original file may be located in backup";
+  }
+  if (prefix != NULL) {
+    if (wbak != NULL) {
+      char *bak_utf8 = wide_to_utf8(wbak);
+      if (bak_utf8 != NULL) {
+        size_t plen = strlen(prefix);
+        size_t blen = strlen(bak_utf8);
+        char *msg = (char *)malloc(plen + blen + 1);
+        if (msg != NULL) {
+          memcpy(msg, prefix, plen);
+          memcpy(msg + plen, bak_utf8, blen);
+          msg[plen + blen] = '\0';
+          free(bak_utf8);
+          return msg;
+        }
+        free(bak_utf8);
+      }
+    }
     size_t flen = strlen(fallback);
     char *msg = (char *)malloc(flen + 1);
     if (msg != NULL) {
@@ -237,8 +483,8 @@ static char *format_win_replace_error_utf8(const wchar_t *wbak,
 }
 
 static moonbit_bytes_t make_win_replace_error(const wchar_t *wbak,
-                                              int backup_preserved) {
-  char *msg = format_win_replace_error_utf8(wbak, backup_preserved);
+                                              int backup_status) {
+  char *msg = format_win_replace_error_utf8(wbak, backup_status);
   if (msg == NULL) {
     return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
                            "failed to replace target file atomically");
@@ -627,6 +873,15 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
     }
   }
 
+  int has_orig_id = 0;
+  DWORD orig_vol = 0;
+  DWORD orig_idx_hi = 0;
+  DWORD orig_idx_lo = 0;
+  if (target_exists) {
+    has_orig_id = mooncue_win_get_file_id(wfull, &orig_vol, &orig_idx_hi,
+                                          &orig_idx_lo, NULL);
+  }
+
   BOOL replaced = FALSE;
   if (target_exists) {
     replaced = ReplaceFileW(wfull, wtmp, wbak, 0, NULL, NULL);
@@ -635,13 +890,14 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
   }
   if (!replaced) {
     DWORD err = GetLastError();
-    int backup_preserved = 0;
-    (void)mooncue_win_recover_replace_failure(wfull, wbak, err,
-                                              &backup_preserved);
+    int backup_status = MOONCUE_BACKUP_NONE;
+    (void)mooncue_win_recover_replace_failure(wfull, wbak, err, has_orig_id,
+                                              orig_vol, orig_idx_hi,
+                                              orig_idx_lo, &backup_status);
     if (GetFileAttributesW(wtmp) != INVALID_FILE_ATTRIBUTES) {
       (void)_wunlink(wtmp);
     }
-    moonbit_bytes_t res = make_win_replace_error(wbak, backup_preserved);
+    moonbit_bytes_t res = make_win_replace_error(wbak, backup_status);
     free(wbak);
     free(wtmp);
     free(wfull);
@@ -649,7 +905,8 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
   }
 
   if (wbak != NULL) {
-    (void)_wunlink(wbak);
+    (void)mooncue_win_delete_verified_backup(wbak, has_orig_id, orig_vol,
+                                             orig_idx_hi, orig_idx_lo);
     free(wbak);
   }
   free(wtmp);
@@ -717,6 +974,13 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
       free(dir_alloc);
       free(cpath);
       return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "path is a directory");
+    }
+    if (!S_ISREG(st.st_mode)) {
+      close(dirfd);
+      free(dir_alloc);
+      free(cpath);
+      return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+                             "refusing to overwrite non-regular file");
     }
     had_orig = 1;
     orig_mode = st.st_mode & 07777;
@@ -918,29 +1182,58 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
 
   wchar_t wfull[MAX_PATH + 256];
   wchar_t wbak[MAX_PATH + 256];
+  wchar_t wbak_bad[MAX_PATH + 256];
+  wchar_t wfull_bad[MAX_PATH + 256];
+  wchar_t wbak_moved[MAX_PATH + 256];
+  wchar_t wtmp_test[MAX_PATH + 256];
   swprintf(wfull, sizeof(wfull) / sizeof(wfull[0]), L"%ls\\target.cue",
            test_dir);
   swprintf(wbak, sizeof(wbak) / sizeof(wbak[0]), L"%ls\\.mooncue_bak_test_%lu",
            test_dir, (unsigned long)pid);
+  swprintf(wbak_bad, sizeof(wbak_bad) / sizeof(wbak_bad[0]),
+           L"%ls\\.mooncue_bak_test_%lu_*", test_dir, (unsigned long)pid);
+  swprintf(wfull_bad, sizeof(wfull_bad) / sizeof(wfull_bad[0]),
+           L"%ls\\target_bad_*", test_dir);
+  swprintf(wbak_moved, sizeof(wbak_moved) / sizeof(wbak_moved[0]),
+           L"%ls\\.mooncue_bak_moved_%lu", test_dir, (unsigned long)pid);
+  swprintf(wtmp_test, sizeof(wtmp_test) / sizeof(wtmp_test[0]),
+           L"%ls\\.mooncue_tmp_test_%lu", test_dir, (unsigned long)pid);
 
   const char *fail_msg = NULL;
   char *err_b_utf8 = NULL;
+  char *err_d_utf8 = NULL;
+  char *err_e_utf8 = NULL;
+  char *err_g_utf8 = NULL;
+  char *err_m_utf8 = NULL;
   char *bak_utf8 = NULL;
+  char *bak_bad_utf8 = NULL;
 
-  /* Case (a): ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 with wfull absent and wbak
-   * holding "original-v1" -> restores wfull, removes wbak, backup_preserved==0.
+  /* Case (a): ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 with wfull moved to wbak
+   * (same NTFS File ID) and wfull absent -> verifies File ID match, restores
+   * wfull, removes wbak, backup_status==MOONCUE_BACKUP_NONE (0).
    */
   (void)_wunlink(wfull);
-  if (!win_test_write_file(wbak, "original-v1")) {
-    fail_msg = "case (a): failed to create wbak";
+  (void)_wunlink(wbak);
+  if (!win_test_write_file(wfull, "original-v1")) {
+    fail_msg = "case (a): failed to create wfull";
     goto cleanup;
   }
   {
-    int backup_preserved = -1;
+    DWORD vol = 0, hi = 0, lo = 0;
+    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+      fail_msg = "case (a): failed to capture original file ID";
+      goto cleanup;
+    }
+    if (!MoveFileExW(wfull, wbak, 0)) {
+      fail_msg = "case (a): failed to move wfull to wbak";
+      goto cleanup;
+    }
+    int backup_status = -1;
     int rc = mooncue_win_recover_replace_failure(
-        wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, &backup_preserved);
-    if (rc != 0 || backup_preserved != 0) {
-      fail_msg = "case (a): expected rc==0 and backup_preserved==0";
+        wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, 1, vol, hi, lo,
+        &backup_status);
+    if (rc != 0 || backup_status != MOONCUE_BACKUP_NONE) {
+      fail_msg = "case (a): expected rc==0 and backup_status==MOONCUE_BACKUP_NONE";
       goto cleanup;
     }
     if (GetFileAttributesW(wbak) != INVALID_FILE_ATTRIBUTES ||
@@ -952,11 +1245,11 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       fail_msg = "case (a): expected wfull to be restored with original-v1";
       goto cleanup;
     }
-    char *err_a = format_win_replace_error_utf8(wbak, backup_preserved);
+    char *err_a = format_win_replace_error_utf8(wbak, backup_status);
     if (err_a == NULL ||
         strcmp(err_a, "failed to replace target file atomically") != 0) {
       free(err_a);
-      fail_msg = "case (a): unexpected error message when backup_preserved==0";
+      fail_msg = "case (a): unexpected error message when backup_status==0";
       goto cleanup;
     }
     free(err_a);
@@ -964,26 +1257,38 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   (void)_wunlink(wfull);
   (void)_wunlink(wbak);
 
-  /* Case (b): ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 when another process
-   * concurrently recreated wfull with "concurrent-v2" while wbak has
-   * "original-v1" -> rollback fails, wbak is PRESERVED with "original-v1",
-   * wfull stays "concurrent-v2", backup_preserved==1, and error message
-   * contains wbak path.
+  /* Case (b): ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 when original wfull was moved
+   * to wbak (same NTFS File ID) and another process concurrently recreated
+   * wfull with "concurrent-v2" -> rollback fails, wbak is PRESERVED with
+   * "original-v1", wfull stays "concurrent-v2",
+   * backup_status==MOONCUE_BACKUP_CONFIRMED (1), and error message reports
+   * "original file preserved at <wbak_utf8>".
    */
-  if (!win_test_write_file(wfull, "concurrent-v2")) {
-    fail_msg = "case (b): failed to create concurrent wfull";
-    goto cleanup;
-  }
-  if (!win_test_write_file(wbak, "original-v1")) {
-    fail_msg = "case (b): failed to create wbak";
+  if (!win_test_write_file(wfull, "original-v1")) {
+    fail_msg = "case (b): failed to create original wfull";
     goto cleanup;
   }
   {
-    int backup_preserved = -1;
+    DWORD vol = 0, hi = 0, lo = 0;
+    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+      fail_msg = "case (b): failed to capture original file ID";
+      goto cleanup;
+    }
+    if (!MoveFileExW(wfull, wbak, 0)) {
+      fail_msg = "case (b): failed to move wfull to wbak";
+      goto cleanup;
+    }
+    if (!win_test_write_file(wfull, "concurrent-v2")) {
+      fail_msg = "case (b): failed to create concurrent wfull";
+      goto cleanup;
+    }
+    int backup_status = -1;
     int rc = mooncue_win_recover_replace_failure(
-        wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, &backup_preserved);
-    if (rc == 0 || backup_preserved != 1) {
-      fail_msg = "case (b): expected rollback failure and backup_preserved==1";
+        wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, 1, vol, hi, lo,
+        &backup_status);
+    if (rc == 0 || backup_status != MOONCUE_BACKUP_CONFIRMED) {
+      fail_msg =
+          "case (b): expected rollback failure and backup_status==MOONCUE_BACKUP_CONFIRMED";
       goto cleanup;
     }
     if (GetFileAttributesW(wbak) == INVALID_FILE_ATTRIBUTES) {
@@ -999,7 +1304,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
           "case (b): wfull was overwritten instead of keeping concurrent-v2";
       goto cleanup;
     }
-    err_b_utf8 = format_win_replace_error_utf8(wbak, backup_preserved);
+    err_b_utf8 = format_win_replace_error_utf8(wbak, backup_status);
     bak_utf8 = wide_to_utf8(wbak);
     if (err_b_utf8 == NULL || bak_utf8 == NULL ||
         strstr(err_b_utf8, "original file preserved at ") == NULL ||
@@ -1012,8 +1317,9 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   (void)_wunlink(wbak);
 
   /* Case (c): Non-rollback error (ERROR_SHARING_VIOLATION) when wfull exists
-   * and another process concurrently created a file at wbak -> MUST NOT delete
-   * wbak; both wfull and foreign wbak stay untouched, backup_preserved==0.
+   * and another process concurrently created a foreign file at wbak
+   * (different File ID) -> MUST NOT move or delete wbak; both wfull and
+   * foreign wbak stay untouched, backup_status==MOONCUE_BACKUP_NONE (0).
    */
   if (!win_test_write_file(wfull, "original-v3") ||
       !win_test_write_file(wbak, "foreign-process-data")) {
@@ -1021,11 +1327,17 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
     goto cleanup;
   }
   {
-    int backup_preserved = -1;
+    DWORD vol = 0, hi = 0, lo = 0;
+    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+      fail_msg = "case (c): failed to capture original file ID";
+      goto cleanup;
+    }
+    int backup_status = -1;
     int rc = mooncue_win_recover_replace_failure(
-        wfull, wbak, ERROR_SHARING_VIOLATION, &backup_preserved);
-    if (rc != 0 || backup_preserved != 0) {
-      fail_msg = "case (c): expected rc==0 and backup_preserved==0";
+        wfull, wbak, ERROR_SHARING_VIOLATION, 1, vol, hi, lo, &backup_status);
+    if (rc == 0 || backup_status != MOONCUE_BACKUP_NONE) {
+      fail_msg =
+          "case (c): expected rc==-1 and backup_status==MOONCUE_BACKUP_NONE for foreign wbak";
       goto cleanup;
     }
     if (GetFileAttributesW(wbak) == INVALID_FILE_ATTRIBUTES) {
@@ -1041,19 +1353,601 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
   }
+  (void)_wunlink(wfull);
+  (void)_wunlink(wbak);
+
+  /* Case (d): GetFileAttributesW(wbak) fails with a non-not-found error
+   * (ERROR_INVALID_NAME on wildcard path) -> backup_status==MOONCUE_BACKUP_UNKNOWN (2)
+   * and error message reports "original file may be located at <wbak_utf8>".
+   */
+  {
+    DWORD probe_attr = GetFileAttributesW(wbak_bad);
+    DWORD probe_err =
+        (probe_attr == INVALID_FILE_ATTRIBUTES) ? GetLastError() : ERROR_SUCCESS;
+    if (probe_attr != INVALID_FILE_ATTRIBUTES ||
+        probe_err == ERROR_FILE_NOT_FOUND ||
+        probe_err == ERROR_PATH_NOT_FOUND) {
+      fail_msg = "case (d): expected non-not-found GetFileAttributesW failure on wbak_bad";
+      goto cleanup;
+    }
+    int backup_status = -1;
+    int rc = mooncue_win_recover_replace_failure(
+        wfull, wbak_bad, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, 0, 0, 0, 0,
+        &backup_status);
+    if (rc == 0 || backup_status != MOONCUE_BACKUP_UNKNOWN) {
+      fail_msg =
+          "case (d): expected failure and backup_status==MOONCUE_BACKUP_UNKNOWN";
+      goto cleanup;
+    }
+    err_d_utf8 = format_win_replace_error_utf8(wbak_bad, backup_status);
+    bak_bad_utf8 = wide_to_utf8(wbak_bad);
+    if (err_d_utf8 == NULL || bak_bad_utf8 == NULL ||
+        strstr(err_d_utf8, "original file may be located at ") == NULL ||
+        strstr(err_d_utf8, bak_bad_utf8) == NULL) {
+      fail_msg = "case (d): error message missing uncertain wbak_bad path";
+      goto cleanup;
+    }
+  }
+
+  /* Case (e): wbak exists on disk, original File ID was unavailable
+   * (has_orig_id==0), and wfull status is inaccessible (wfull_bad or NULL)
+   * with a non-rollback error -> backup_status==MOONCUE_BACKUP_UNKNOWN (2),
+   * wbak stays untouched on disk, and error message reports
+   * "original file may be located at <wbak_utf8>".
+   */
+  if (!win_test_write_file(wbak, "original-v4")) {
+    fail_msg = "case (e): failed to create wbak";
+    goto cleanup;
+  }
+  {
+    int backup_status = -1;
+    int rc = mooncue_win_recover_replace_failure(
+        wfull_bad, wbak, ERROR_ACCESS_DENIED, 0, 0, 0, 0, &backup_status);
+    if (rc == 0 || backup_status != MOONCUE_BACKUP_UNKNOWN) {
+      fail_msg =
+          "case (e): expected failure and backup_status==MOONCUE_BACKUP_UNKNOWN for inaccessible wfull";
+      goto cleanup;
+    }
+    if (!win_test_file_equals(wbak, "original-v4")) {
+      fail_msg = "case (e): wbak content was modified or deleted";
+      goto cleanup;
+    }
+    int null_status = -1;
+    int null_rc = mooncue_win_recover_replace_failure(
+        NULL, wbak, ERROR_ACCESS_DENIED, 0, 0, 0, 0, &null_status);
+    if (null_rc == 0 || null_status != MOONCUE_BACKUP_UNKNOWN) {
+      fail_msg =
+          "case (e): expected failure and backup_status==MOONCUE_BACKUP_UNKNOWN for NULL wfull";
+      goto cleanup;
+    }
+    err_e_utf8 = format_win_replace_error_utf8(wbak, backup_status);
+    if (err_e_utf8 == NULL || bak_utf8 == NULL ||
+        strstr(err_e_utf8, "original file may be located at ") == NULL ||
+        strstr(err_e_utf8, bak_utf8) == NULL) {
+      fail_msg = "case (e): error message missing uncertain wbak path";
+      goto cleanup;
+    }
+  }
+  (void)_wunlink(wbak);
+
+  /* Case (f): wbak absent (ERROR_FILE_NOT_FOUND) -> MOONCUE_BACKUP_NONE (0);
+   * plus NULL-wbak fallback formatting for states 1 and 2.
+   */
+  {
+    int backup_status = -1;
+    int rc = mooncue_win_recover_replace_failure(
+        wfull, wbak, ERROR_ACCESS_DENIED, 0, 0, 0, 0, &backup_status);
+    if (rc != 0 || backup_status != MOONCUE_BACKUP_NONE) {
+      fail_msg =
+          "case (f): expected rc==0 and backup_status==MOONCUE_BACKUP_NONE when wbak absent";
+      goto cleanup;
+    }
+    char *fb1 = format_win_replace_error_utf8(NULL, MOONCUE_BACKUP_CONFIRMED);
+    char *fb2 = format_win_replace_error_utf8(NULL, MOONCUE_BACKUP_UNKNOWN);
+    if (fb1 == NULL ||
+        strcmp(fb1,
+               "failed to replace target file atomically; original file preserved in backup") !=
+            0 ||
+        fb2 == NULL ||
+        strcmp(fb2,
+               "failed to replace target file atomically; original file may be located in backup") !=
+            0) {
+      free(fb1);
+      free(fb2);
+      fail_msg = "case (f): unexpected NULL-wbak fallback messages";
+      goto cleanup;
+    }
+    free(fb1);
+    free(fb2);
+  }
+
+  /* Case (g): Fault injection — target wfull disappeared while a foreign
+   * process created a DIFFERENT file at wbak (different NTFS File ID).
+   * Even on ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 with wfull absent, recovery
+   * MUST detect the File ID mismatch, NEVER move foreign wbak to wfull,
+   * leave wfull absent, leave foreign wbak untouched, and report
+   * backup_status==MOONCUE_BACKUP_NONE (NOT CONFIRMED).
+   */
+  if (!win_test_write_file(wfull, "original-v5") ||
+      !win_test_write_file(wbak, "foreign-unrelated-data")) {
+    fail_msg = "case (g): failed to create wfull and foreign wbak";
+    goto cleanup;
+  }
+  {
+    DWORD orig_vol = 0, orig_hi = 0, orig_lo = 0;
+    DWORD bak_vol = 0, bak_hi = 0, bak_lo = 0;
+    if (!mooncue_win_get_file_id(wfull, &orig_vol, &orig_hi, &orig_lo, NULL) ||
+        !mooncue_win_get_file_id(wbak, &bak_vol, &bak_hi, &bak_lo, NULL)) {
+      fail_msg = "case (g): failed to capture file IDs";
+      goto cleanup;
+    }
+    if (orig_vol == bak_vol && orig_hi == bak_hi && orig_lo == bak_lo) {
+      fail_msg = "case (g): expected distinct file IDs for wfull and foreign wbak";
+      goto cleanup;
+    }
+    if (_wunlink(wfull) != 0) {
+      fail_msg = "case (g): failed to remove wfull";
+      goto cleanup;
+    }
+    int backup_status = -1;
+    int rc = mooncue_win_recover_replace_failure(
+        wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, 1, orig_vol, orig_hi,
+        orig_lo, &backup_status);
+    if (rc == 0 || backup_status != MOONCUE_BACKUP_NONE) {
+      fail_msg =
+          "case (g): expected rc==-1 and backup_status==MOONCUE_BACKUP_NONE for foreign wbak";
+      goto cleanup;
+    }
+    if (GetFileAttributesW(wfull) != INVALID_FILE_ATTRIBUTES ||
+        GetLastError() != ERROR_FILE_NOT_FOUND) {
+      fail_msg = "case (g): foreign wbak was moved to wfull instead of leaving wfull absent";
+      goto cleanup;
+    }
+    if (GetFileAttributesW(wbak) == INVALID_FILE_ATTRIBUTES ||
+        !win_test_file_equals(wbak, "foreign-unrelated-data")) {
+      fail_msg = "case (g): foreign wbak was modified or removed";
+      goto cleanup;
+    }
+    err_g_utf8 = format_win_replace_error_utf8(wbak, backup_status);
+    if (err_g_utf8 == NULL ||
+        strcmp(err_g_utf8, "failed to replace target file atomically") != 0) {
+      fail_msg = "case (g): unexpected error message for foreign wbak";
+      goto cleanup;
+    }
+  }
+  (void)_wunlink(wbak);
+
+  /* Case (h): has_orig_id==0 when wfull is absent and wbak exists during a
+   * rollback error -> cannot verify ownership, so MUST NOT move or delete
+   * wbak, wfull stays absent, and backup_status==MOONCUE_BACKUP_UNKNOWN (2).
+   */
+  if (!win_test_write_file(wbak, "unverified-backup")) {
+    fail_msg = "case (h): failed to create wbak";
+    goto cleanup;
+  }
+  {
+    int backup_status = -1;
+    int rc = mooncue_win_recover_replace_failure(
+        wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, 0, 0, 0, 0,
+        &backup_status);
+    if (rc == 0 || backup_status != MOONCUE_BACKUP_UNKNOWN) {
+      fail_msg =
+          "case (h): expected failure and backup_status==MOONCUE_BACKUP_UNKNOWN when has_orig_id==0";
+      goto cleanup;
+    }
+    if (GetFileAttributesW(wfull) != INVALID_FILE_ATTRIBUTES ||
+        GetLastError() != ERROR_FILE_NOT_FOUND) {
+      fail_msg = "case (h): unverified wbak was moved to wfull";
+      goto cleanup;
+    }
+    if (!win_test_file_equals(wbak, "unverified-backup")) {
+      fail_msg = "case (h): unverified wbak was modified or deleted";
+      goto cleanup;
+    }
+  }
+  (void)_wunlink(wbak);
+
+  /* Case (i): Handle-based success deletion (`mooncue_win_delete_verified_backup`)
+   * deletes ONLY a verified handle matching the original File ID, and refuses
+   * to delete a foreign file at wbak (different File ID) or when has_orig_id==0.
+   */
+  (void)_wunlink(wfull);
+  (void)_wunlink(wbak);
+  if (!win_test_write_file(wfull, "original-delete-v1")) {
+    fail_msg = "case (i): failed to create wfull";
+    goto cleanup;
+  }
+  {
+    DWORD vol = 0, hi = 0, lo = 0;
+    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+      fail_msg = "case (i): failed to capture original file ID";
+      goto cleanup;
+    }
+    if (!MoveFileExW(wfull, wbak, 0)) {
+      fail_msg = "case (i): failed to move wfull to wbak";
+      goto cleanup;
+    }
+    if (!mooncue_win_delete_verified_backup(wbak, 1, vol, hi, lo)) {
+      fail_msg = "case (i): expected verified backup deletion to succeed";
+      goto cleanup;
+    }
+    if (GetFileAttributesW(wbak) != INVALID_FILE_ATTRIBUTES ||
+        GetLastError() != ERROR_FILE_NOT_FOUND) {
+      fail_msg = "case (i): verified backup still exists after handle deletion";
+      goto cleanup;
+    }
+
+    if (!win_test_write_file(wfull, "original-delete-v2") ||
+        !win_test_write_file(wbak, "foreign-must-not-delete")) {
+      fail_msg = "case (i): failed to create wfull and foreign wbak";
+      goto cleanup;
+    }
+    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+      fail_msg = "case (i): failed to capture second original file ID";
+      goto cleanup;
+    }
+    if (mooncue_win_delete_verified_backup(wbak, 1, vol, hi, lo)) {
+      fail_msg = "case (i): foreign wbak was unexpectedly deleted";
+      goto cleanup;
+    }
+    if (mooncue_win_delete_verified_backup(wbak, 0, 0, 0, 0)) {
+      fail_msg = "case (i): unverified wbak (has_orig_id==0) was unexpectedly deleted";
+      goto cleanup;
+    }
+    if (!win_test_file_equals(wbak, "foreign-must-not-delete")) {
+      fail_msg = "case (i): foreign wbak was modified or removed";
+      goto cleanup;
+    }
+  }
+  (void)_wunlink(wfull);
+  (void)_wunlink(wbak);
+
+  /* Case (j): TOCTOU path-swap fault injection on handle-based ROLLBACK RENAME.
+   * Open & verify h_bak, then swap the path wbak out from under it (moving the
+   * verified file to wbak_moved and placing a foreign file at wbak). Calling
+   * handle-based rename on h_bak MUST move ONLY the verified file object to
+   * wfull and NEVER move or touch the foreign file now sitting at wbak!
+   */
+  (void)_wunlink(wfull);
+  (void)_wunlink(wbak);
+  (void)_wunlink(wbak_moved);
+  if (!win_test_write_file(wfull, "original-toctou-rename")) {
+    fail_msg = "case (j): failed to create wfull";
+    goto cleanup;
+  }
+  {
+    DWORD vol = 0, hi = 0, lo = 0;
+    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+      fail_msg = "case (j): failed to capture original file ID";
+      goto cleanup;
+    }
+    if (!MoveFileExW(wfull, wbak, 0)) {
+      fail_msg = "case (j): failed to move wfull to wbak";
+      goto cleanup;
+    }
+    HANDLE h_bak = INVALID_HANDLE_VALUE;
+    int open_st = mooncue_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
+    if (open_st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+      fail_msg = "case (j): failed to open verified backup handle";
+      goto cleanup;
+    }
+    if (!MoveFileExW(wbak, wbak_moved, 0) ||
+        !win_test_write_file(wbak, "foreign-swapped-at-wbak")) {
+      CloseHandle(h_bak);
+      fail_msg = "case (j): failed to simulate concurrent path swap at wbak";
+      goto cleanup;
+    }
+    int renamed = mooncue_win_rename_handle_for_test(h_bak, wfull);
+    CloseHandle(h_bak);
+    if (!renamed) {
+      fail_msg = "case (j): handle-based rename failed after path swap";
+      goto cleanup;
+    }
+    if (!win_test_file_equals(wfull, "original-toctou-rename")) {
+      fail_msg = "case (j): wfull did not receive the verified original file object";
+      goto cleanup;
+    }
+    DWORD restored_vol = 0, restored_hi = 0, restored_lo = 0;
+    if (!mooncue_win_get_file_id(wfull, &restored_vol, &restored_hi,
+                                 &restored_lo, NULL) ||
+        restored_vol != vol || restored_hi != hi || restored_lo != lo) {
+      fail_msg = "case (j): restored wfull File ID does not match original";
+      goto cleanup;
+    }
+    if (GetFileAttributesW(wbak_moved) != INVALID_FILE_ATTRIBUTES ||
+        GetLastError() != ERROR_FILE_NOT_FOUND) {
+      fail_msg = "case (j): wbak_moved should have been renamed to wfull";
+      goto cleanup;
+    }
+    if (!win_test_file_equals(wbak, "foreign-swapped-at-wbak")) {
+      fail_msg = "case (j): foreign file swapped into wbak was moved or altered";
+      goto cleanup;
+    }
+  }
+  (void)_wunlink(wfull);
+  (void)_wunlink(wbak);
+  (void)_wunlink(wbak_moved);
+
+  /* Case (k): TOCTOU path-swap fault injection on handle-based SUCCESS DELETE.
+   * Open & verify h_bak, swap wbak to wbak_moved and place a foreign file at
+   * wbak, then execute handle-based deletion on h_bak. ONLY the verified file
+   * object (at wbak_moved) may be deleted; the foreign file at wbak MUST stay
+   * untouched!
+   */
+  if (!win_test_write_file(wfull, "original-toctou-delete")) {
+    fail_msg = "case (k): failed to create wfull";
+    goto cleanup;
+  }
+  {
+    DWORD vol = 0, hi = 0, lo = 0;
+    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+      fail_msg = "case (k): failed to capture original file ID";
+      goto cleanup;
+    }
+    if (!MoveFileExW(wfull, wbak, 0)) {
+      fail_msg = "case (k): failed to move wfull to wbak";
+      goto cleanup;
+    }
+    HANDLE h_bak = INVALID_HANDLE_VALUE;
+    int open_st = mooncue_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
+    if (open_st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+      fail_msg = "case (k): failed to open verified backup handle";
+      goto cleanup;
+    }
+    if (!MoveFileExW(wbak, wbak_moved, 0) ||
+        !win_test_write_file(wbak, "foreign-must-survive-delete")) {
+      CloseHandle(h_bak);
+      fail_msg = "case (k): failed to simulate concurrent path swap at wbak";
+      goto cleanup;
+    }
+    int deleted = mooncue_win_delete_handle(h_bak);
+    CloseHandle(h_bak);
+    if (!deleted) {
+      fail_msg = "case (k): handle-based delete failed after path swap";
+      goto cleanup;
+    }
+    if (GetFileAttributesW(wbak_moved) != INVALID_FILE_ATTRIBUTES ||
+        GetLastError() != ERROR_FILE_NOT_FOUND) {
+      fail_msg = "case (k): verified object at wbak_moved was not deleted";
+      goto cleanup;
+    }
+    if (!win_test_file_equals(wbak, "foreign-must-survive-delete")) {
+      fail_msg = "case (k): foreign file swapped into wbak was deleted or altered";
+      goto cleanup;
+    }
+  }
+  (void)_wunlink(wfull);
+  (void)_wunlink(wbak);
+  (void)_wunlink(wbak_moved);
+
+  /* Case (l): Real ReplaceFileW end-to-end backup cleanup via
+   * mooncue_win_delete_verified_backup verifies File ID preservation through
+   * ReplaceFileW and clean handle-based removal of wbak on success.
+   */
+  if (!win_test_write_file(wfull, "replace-orig-v1") ||
+      !win_test_write_file(wtmp_test, "replace-new-v2")) {
+    fail_msg = "case (l): failed to create wfull and wtmp_test";
+    goto cleanup;
+  }
+  {
+    DWORD vol = 0, hi = 0, lo = 0;
+    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+      fail_msg = "case (l): failed to capture wfull file ID";
+      goto cleanup;
+    }
+    if (!ReplaceFileW(wfull, wtmp_test, wbak, 0, NULL, NULL)) {
+      fail_msg = "case (l): ReplaceFileW failed";
+      goto cleanup;
+    }
+    if (!win_test_file_equals(wfull, "replace-new-v2") ||
+        !win_test_file_equals(wbak, "replace-orig-v1")) {
+      fail_msg = "case (l): unexpected ReplaceFileW output files";
+      goto cleanup;
+    }
+    if (!mooncue_win_delete_verified_backup(wbak, 1, vol, hi, lo)) {
+      fail_msg = "case (l): failed to delete verified ReplaceFileW backup";
+      goto cleanup;
+    }
+    if (GetFileAttributesW(wbak) != INVALID_FILE_ATTRIBUTES ||
+        GetLastError() != ERROR_FILE_NOT_FOUND) {
+      fail_msg = "case (l): wbak still exists after ReplaceFileW success cleanup";
+      goto cleanup;
+    }
+  }
+  (void)_wunlink(wfull);
+  (void)_wunlink(wbak);
+  (void)_wunlink(wtmp_test);
+
+  /* Case (m): Deterministic fault injection covering BOTH simultaneous events
+   * after opening & verifying h_bak:
+   *   1) Another process moves the verified backup from wbak -> wbak_moved and
+   *      places a foreign file at wbak, AND
+   *   2) Another process recreates wfull concurrently.
+   * When mooncue_win_recover_with_verified_handle attempts handle rollback,
+   * rename(h_bak, wfull) FAILS and re-verifying wbak detects the File ID
+   * mismatch, so backup_status MUST be MOONCUE_BACKUP_UNKNOWN (NEVER
+   * CONFIRMED!), foreign wbak stays untouched, recreated wfull stays
+   * untouched, and wbak_moved preserves the original content.
+   * Also verify the moved-away-and-absent variant reports UNKNOWN.
+   */
+  (void)_wunlink(wbak_moved);
+  if (!win_test_write_file(wfull, "original-rollback-fail-swap")) {
+    fail_msg = "case (m): failed to create wfull";
+    goto cleanup;
+  }
+  {
+    DWORD vol = 0, hi = 0, lo = 0;
+    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+      fail_msg = "case (m): failed to capture original file ID";
+      goto cleanup;
+    }
+    if (!MoveFileExW(wfull, wbak, 0)) {
+      fail_msg = "case (m): failed to move wfull to wbak";
+      goto cleanup;
+    }
+    HANDLE h_bak = INVALID_HANDLE_VALUE;
+    int open_st = mooncue_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
+    if (open_st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+      fail_msg = "case (m): failed to open verified backup handle";
+      goto cleanup;
+    }
+    if (!MoveFileExW(wbak, wbak_moved, 0) ||
+        !win_test_write_file(wbak, "foreign-occupied-wbak") ||
+        !win_test_write_file(wfull, "recreated-concurrent-wfull")) {
+      CloseHandle(h_bak);
+      fail_msg = "case (m): failed to simulate concurrent wbak swap + wfull recreate";
+      goto cleanup;
+    }
+    int backup_status = -1;
+    int rc = mooncue_win_recover_with_verified_handle(
+        h_bak, wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, vol, hi, lo,
+        &backup_status);
+    if (rc == 0 || backup_status != MOONCUE_BACKUP_UNKNOWN) {
+      fail_msg =
+          "case (m): expected rollback failure and backup_status==MOONCUE_BACKUP_UNKNOWN (NEVER CONFIRMED)";
+      goto cleanup;
+    }
+    if (!win_test_file_equals(wbak, "foreign-occupied-wbak")) {
+      fail_msg = "case (m): foreign file at wbak was modified or deleted";
+      goto cleanup;
+    }
+    if (!win_test_file_equals(wfull, "recreated-concurrent-wfull")) {
+      fail_msg = "case (m): concurrently recreated wfull was modified or overwritten";
+      goto cleanup;
+    }
+    if (!win_test_file_equals(wbak_moved, "original-rollback-fail-swap")) {
+      fail_msg = "case (m): moved original backup at wbak_moved was modified or lost";
+      goto cleanup;
+    }
+    err_m_utf8 = format_win_replace_error_utf8(wbak, backup_status);
+    if (err_m_utf8 == NULL || bak_utf8 == NULL ||
+        strstr(err_m_utf8, "original file may be located at ") == NULL ||
+        strstr(err_m_utf8, "original file preserved at ") != NULL ||
+        strstr(err_m_utf8, bak_utf8) == NULL) {
+      fail_msg = "case (m): error message must report uncertain location, never confirmed";
+      goto cleanup;
+    }
+  }
+  (void)_wunlink(wfull);
+  (void)_wunlink(wbak);
+  (void)_wunlink(wbak_moved);
+
+  /* Case (m2): Same rollback-failure race, except wbak is left absent after
+   * being moved to wbak_moved -> re-verification also yields UNKNOWN.
+   */
+  if (!win_test_write_file(wfull, "original-rollback-fail-absent")) {
+    fail_msg = "case (m2): failed to create wfull";
+    goto cleanup;
+  }
+  {
+    DWORD vol = 0, hi = 0, lo = 0;
+    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+      fail_msg = "case (m2): failed to capture original file ID";
+      goto cleanup;
+    }
+    if (!MoveFileExW(wfull, wbak, 0)) {
+      fail_msg = "case (m2): failed to move wfull to wbak";
+      goto cleanup;
+    }
+    HANDLE h_bak = INVALID_HANDLE_VALUE;
+    int open_st = mooncue_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
+    if (open_st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+      fail_msg = "case (m2): failed to open verified backup handle";
+      goto cleanup;
+    }
+    if (!MoveFileExW(wbak, wbak_moved, 0) ||
+        !win_test_write_file(wfull, "recreated-concurrent-wfull-2")) {
+      CloseHandle(h_bak);
+      fail_msg = "case (m2): failed to simulate concurrent wbak move + wfull recreate";
+      goto cleanup;
+    }
+    int backup_status = -1;
+    int rc = mooncue_win_recover_with_verified_handle(
+        h_bak, wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, vol, hi, lo,
+        &backup_status);
+    if (rc == 0 || backup_status != MOONCUE_BACKUP_UNKNOWN) {
+      fail_msg =
+          "case (m2): expected rollback failure and backup_status==MOONCUE_BACKUP_UNKNOWN when wbak absent";
+      goto cleanup;
+    }
+    if (GetFileAttributesW(wbak) != INVALID_FILE_ATTRIBUTES ||
+        GetLastError() != ERROR_FILE_NOT_FOUND) {
+      fail_msg = "case (m2): expected wbak to remain absent";
+      goto cleanup;
+    }
+    if (!win_test_file_equals(wfull, "recreated-concurrent-wfull-2") ||
+        !win_test_file_equals(wbak_moved, "original-rollback-fail-absent")) {
+      fail_msg = "case (m2): wfull or wbak_moved content mismatch";
+      goto cleanup;
+    }
+  }
+  (void)_wunlink(wfull);
+  (void)_wunlink(wbak);
+  (void)_wunlink(wbak_moved);
 
 cleanup:
   (void)_wunlink(wfull);
   (void)_wunlink(wbak);
+  (void)_wunlink(wbak_moved);
+  (void)_wunlink(wtmp_test);
   (void)RemoveDirectoryW(test_dir);
   free(bak_utf8);
+  free(bak_bad_utf8);
+  free(err_d_utf8);
   if (fail_msg != NULL) {
     free(err_b_utf8);
+    free(err_e_utf8);
+    free(err_g_utf8);
+    free(err_m_utf8);
     return make_tagged_str(MOONCUE_TAG_IO_FAILURE, fail_msg);
+  }
+  if (err_b_utf8 != NULL && err_e_utf8 != NULL && err_g_utf8 != NULL &&
+      err_m_utf8 != NULL) {
+    const char *tag_g = "foreign_wbak_untouched: ";
+    const char *tag_m = "\nswapped_wbak_unknown: ";
+    const char *tag_extra =
+        "\nhandle_ops_verified: rollback_rename toctou_rename toctou_delete verified_delete replace_cleanup rollback_fail_swapped_wbak_unknown";
+    size_t lb = strlen(err_b_utf8);
+    size_t le = strlen(err_e_utf8);
+    size_t lt = strlen(tag_g);
+    size_t lg = strlen(err_g_utf8);
+    size_t ltm = strlen(tag_m);
+    size_t lm = strlen(err_m_utf8);
+    size_t lx = strlen(tag_extra);
+    char *combined =
+        (char *)malloc(lb + 1 + le + 1 + lt + lg + ltm + lm + lx + 1);
+    if (combined != NULL) {
+      size_t off = 0;
+      memcpy(combined + off, err_b_utf8, lb);
+      off += lb;
+      combined[off++] = '\n';
+      memcpy(combined + off, err_e_utf8, le);
+      off += le;
+      combined[off++] = '\n';
+      memcpy(combined + off, tag_g, lt);
+      off += lt;
+      memcpy(combined + off, err_g_utf8, lg);
+      off += lg;
+      memcpy(combined + off, tag_m, ltm);
+      off += ltm;
+      memcpy(combined + off, err_m_utf8, lm);
+      off += lm;
+      memcpy(combined + off, tag_extra, lx + 1);
+      moonbit_bytes_t ok_res = make_tagged_str(MOONCUE_TAG_OK, combined);
+      free(combined);
+      free(err_b_utf8);
+      free(err_e_utf8);
+      free(err_g_utf8);
+      free(err_m_utf8);
+      return ok_res;
+    }
   }
   moonbit_bytes_t ok_res =
       make_tagged_str(MOONCUE_TAG_OK, err_b_utf8 != NULL ? err_b_utf8 : "ok");
   free(err_b_utf8);
+  free(err_e_utf8);
+  free(err_g_utf8);
+  free(err_m_utf8);
   return ok_res;
 #endif
 }

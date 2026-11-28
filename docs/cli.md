@@ -103,6 +103,52 @@ mooncue fmt [--check] [-w|--write] [FILES...]
 - `-w`, `--write`: write formatted changes in-place (default behavior for file arguments; accepted for flag compatibility).
 - `FILES...`: CUE inputs only (`cue:<path>` and `cue:-` prefixes are accepted; `json:` and `yaml:` prefixes are rejected with exit code `2`). Defaults to `-` (stdin), which writes formatted CUE to stdout. File arguments are formatted in-place atomically; already-canonical files are skipped without rewriting or changing mtime.
 
+### `mooncue import-schema`
+
+Import a JSON Schema (Draft-07 or Draft 2020-12) document into a canonical, self-contained CUE definition. Fails closed with exit code `1` on unknown dialects, unsupported validation keywords, external/dangling `$ref`s, or malformed JSON.
+
+```text
+mooncue import-schema [-d|--def NAME] [-o|--out FILE] <SCHEMA.json | ->
+```
+
+- `-d`, `--def NAME`: target CUE definition name (default: `#Schema`; must be a valid `#Ident` or `_#Ident`).
+- `-o`, `--out FILE`: write the generated CUE schema atomically to `FILE` only after translation succeeds (leaving any existing file at `FILE` completely untouched on error). When omitted, writes to stdout.
+- `<SCHEMA.json | ->`: accepts exactly one JSON Schema input (`<path>`, `json:<path>`, `-`, or `json:-`). Passing 0 inputs, >1 inputs, duplicate stdin, or `cue:`/`yaml:` inputs exits `2`.
+
+Examples:
+
+```sh
+# Import a JSON Schema into a #Service definition and validate payloads
+mooncue import-schema examples/json-schema-import/service.schema.json -d "#Service" -o service.cue
+mooncue vet -d "#Service" service.cue examples/json-schema-import/valid.json
+
+# Read JSON Schema from stdin and print generated CUE to stdout
+cat schema.json | mooncue import-schema -
+```
+
+### `mooncue export-schema`
+
+Evaluate one or more CUE files (or stdin) in a unified package scope and export a deterministic **JSON Schema Draft 2020-12** document. Each CUE input file is parsed individually so per-file `import` aliases and `let` bindings remain strictly scoped to their own file. Fails closed with exit code `1` on CUE constructs without a sound JSON Schema equivalent (such as `bytes`, `net.IPv4`, or non-JSON-Schema string bounds).
+
+```text
+mooncue export-schema [-d|--def NAME] [--indent N] [-o|--out FILE] <FILES...>
+```
+
+- `-d`, `--def NAME`: optional CUE definition name (e.g. `-d "#Server"`) to export from the unified package. When omitted, exports the package root value.
+- `--indent N`: non-negative integer JSON indentation width (default: `2`; `0` emits compact single-line JSON; negative or non-integer values exit `2`).
+- `-o`, `--out FILE`: write the generated JSON Schema atomically to `FILE` only after conversion succeeds (leaving any existing file at `FILE` completely untouched on error). When omitted, writes to stdout.
+- `<FILES...>`: requires `1..MAX_CLI_FILES` CUE inputs (`<path>.cue`, `cue:<path>`, `-`, or `cue:-`; `json:` and `yaml:` inputs exit `2`).
+
+Examples:
+
+```sh
+# Export a #Server definition across multiple CUE files to a formatted JSON Schema file
+mooncue export-schema -d "#Server" --indent 2 -o server.schema.json base.cue limits.cue
+
+# Export compact single-line JSON Schema from stdin
+mooncue export-schema --indent 0 - < schema.cue
+```
+
 ### `mooncue version` and `mooncue help`
 
 - `mooncue version` (aliases: `--version`, `-V`): prints `mooncue 0.1.0` to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
@@ -114,9 +160,9 @@ mooncue fmt [--check] [-w|--write] [FILES...]
 
 | Exit Code | Meaning |
 | --- | --- |
-| `0` | Success (`vet` passed, `eval`/`export`/`def` produced output, `fmt` formatted or `--check` found no drift, `version`/`help`). |
-| `1` | Language, data, or limit error: CUE/JSON/YAML syntax error, evaluation/unification/bounds/regex/closedness conflict, incomplete concrete check, `ResourceLimit` (source bytes, AST nodes, eval steps, depth, disjunction branches, output bytes, or `> MAX_CLI_FILES`), `InvalidUtf8` input bytes, or `fmt --check` detecting unformatted input(s). |
-| `2` | CLI usage or host I/O error: missing subcommand, unknown command/flag, missing or invalid flag value, unsupported file extension, non-CUE input to `eval`/`def`, missing inputs to `vet`, duplicate stdin (`-`), embedded NUL byte in path, missing file (`NotFound`), directory passed as file, symlink overwrite refusal, or OS read/write/atomic-rename `IoFailure`. |
+| `0` | Success (`vet` passed, `eval`/`export`/`def`/`import-schema`/`export-schema` produced output, `fmt` formatted or `--check` found no drift, `version`/`help`). |
+| `1` | Language, data, schema-translation, or limit error: CUE/JSON/YAML syntax error, evaluation/unification/bounds/regex/closedness conflict, incomplete concrete check, fail-closed `import-schema`/`export-schema` diagnostic (unsupported keyword/construct, unknown dialect, missing `-d` definition, invalid definition name), `ResourceLimit` (source bytes, AST nodes, eval steps, depth, disjunction branches, output bytes, or `> MAX_CLI_FILES`), `InvalidUtf8` input bytes, or `fmt --check` detecting unformatted input(s). |
+| `2` | CLI usage or host I/O error: missing subcommand, unknown command/flag, missing or invalid flag value, unsupported file extension, non-CUE input to `eval`/`def`/`fmt`/`export-schema`, non-JSON input or wrong input count to `import-schema`, missing inputs to `vet`/`export-schema`, duplicate stdin (`-`), embedded NUL byte in path, missing file (`NotFound`), directory passed as file, symlink overwrite refusal, or OS read/write/atomic-rename `IoFailure`. |
 
 ---
 
@@ -200,7 +246,7 @@ When multiple JSON or YAML data files are passed to `mooncue vet`, each data fil
 
 ### Native CLI End-to-End Tests
 
-Builds a fresh release binary and executes all 7 real-subprocess E2E suites (meta/usage, `eval`, `vet`, `export`, `def` validator round-trip, `fmt` comments/idempotence/symlink safety, and Unicode/UTF-8/oversized/error edges):
+Builds a fresh release binary and executes all 8 real-subprocess E2E suites (meta/usage, `eval`, `vet`, `export`, `def` validator round-trip, `fmt` comments/idempotence/symlink safety, Unicode/UTF-8/oversized/error edges, and `import-schema`/`export-schema` round-trip & atomic write safety):
 
 ```sh
 python3 scripts/test_cli_native.py

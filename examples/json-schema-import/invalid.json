@@ -1,0 +1,19 @@
+{
+  "name": "BAD_NAME",
+  "env": "qa",
+  "replicas": 0,
+  "endpoint": {
+    "host": "",
+    "port": 70000,
+    "extra": true
+  },
+  "retry": {
+    "maxAttempts": 15,
+    "backoffMs": 250
+  },
+  "tags": [
+    "dup",
+    "dup"
+  ],
+  "unexpectedRootField": 123
+}

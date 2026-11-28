@@ -1997,6 +1997,325 @@ test "negative: recursion depth guard rejects deeply nested string interpolation
 }
 
 ///|
+test "negative: recursion depth guard rejects 300-deep nesting across all recursive constructs" {
+  // 300 nested `!` unary operators
+  let sb_bang = StringBuilder()
+  for _ in 0..<300 {
+    sb_bang.write_char('!')
+  }
+  sb_bang.write_string("true")
+  let e_bang = expect_expr_parse_error(@syntax.parse_expr(sb_bang.to_string()))
+  assert_eq(e_bang.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  // 300 nested `(` parentheses
+  let sb_paren = StringBuilder()
+  for _ in 0..<300 {
+    sb_paren.write_char('(')
+  }
+  sb_paren.write_char('1')
+  for _ in 0..<300 {
+    sb_paren.write_char(')')
+  }
+  let e_paren = expect_expr_parse_error(
+    @syntax.parse_expr(sb_paren.to_string()),
+  )
+  assert_eq(e_paren.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  // 300 nested `{` structs
+  let sb_struct = StringBuilder()
+  for _ in 0..<300 {
+    sb_struct.write_string("{a:")
+  }
+  sb_struct.write_char('1')
+  for _ in 0..<300 {
+    sb_struct.write_char('}')
+  }
+  let e_struct = expect_parse_error(@syntax.parse_file(sb_struct.to_string()))
+  assert_eq(e_struct.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  // 300 nested `[` lists
+  let sb_list = StringBuilder()
+  for _ in 0..<300 {
+    sb_list.write_char('[')
+  }
+  sb_list.write_char('1')
+  for _ in 0..<300 {
+    sb_list.write_char(']')
+  }
+  let e_list = expect_expr_parse_error(@syntax.parse_expr(sb_list.to_string()))
+  assert_eq(e_list.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  // 300 nested string interpolations
+  let sb_sinterp = StringBuilder()
+  for _ in 0..<300 {
+    sb_sinterp.write_string("\"\\(")
+  }
+  sb_sinterp.write_char('1')
+  for _ in 0..<300 {
+    sb_sinterp.write_string(")\"")
+  }
+  let e_sinterp = expect_expr_parse_error(
+    @syntax.parse_expr(sb_sinterp.to_string()),
+  )
+  assert_eq(e_sinterp.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  // 300 nested bytes interpolations
+  let sb_binterp = StringBuilder()
+  for _ in 0..<300 {
+    sb_binterp.write_string("'\\(")
+  }
+  sb_binterp.write_char('1')
+  for _ in 0..<300 {
+    sb_binterp.write_string(")'")
+  }
+  let e_binterp = expect_expr_parse_error(
+    @syntax.parse_expr(sb_binterp.to_string()),
+  )
+  assert_eq(e_binterp.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  // 300 nested index & slice expressions
+  let sb_idx = StringBuilder()
+  for _ in 0..<300 {
+    sb_idx.write_string("a[")
+  }
+  sb_idx.write_char('0')
+  for _ in 0..<300 {
+    sb_idx.write_char(']')
+  }
+  let e_idx = expect_expr_parse_error(@syntax.parse_expr(sb_idx.to_string()))
+  assert_eq(e_idx.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  let sb_slice = StringBuilder()
+  for _ in 0..<300 {
+    sb_slice.write_string("a[0:")
+  }
+  sb_slice.write_char('1')
+  for _ in 0..<300 {
+    sb_slice.write_char(']')
+  }
+  let e_slice = expect_expr_parse_error(
+    @syntax.parse_expr(sb_slice.to_string()),
+  )
+  assert_eq(e_slice.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  // 300 nested list comprehensions & struct comprehensions
+  let sb_lcomp = StringBuilder()
+  for _ in 0..<300 {
+    sb_lcomp.write_string("[for x in ")
+  }
+  sb_lcomp.write_string("[1]")
+  for _ in 0..<300 {
+    sb_lcomp.write_string(" { x }]")
+  }
+  let e_lcomp = expect_expr_parse_error(
+    @syntax.parse_expr(sb_lcomp.to_string()),
+  )
+  assert_eq(e_lcomp.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  let sb_scomp = StringBuilder()
+  for _ in 0..<300 {
+    sb_scomp.write_string("for x in xs { ")
+  }
+  sb_scomp.write_string("a: 1")
+  for _ in 0..<300 {
+    sb_scomp.write_string(" }")
+  }
+  let e_scomp = expect_parse_error(@syntax.parse_file(sb_scomp.to_string()))
+  assert_eq(e_scomp.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  // Mixed binary-precedence amplification: 7 precedence levels * nesting
+  let sb_bin = StringBuilder()
+  for _ in 0..<300 {
+    sb_bin.write_string("1 | 2 & 3 || 4 && 5 == 6 + 7 * (")
+  }
+  sb_bin.write_char('8')
+  for _ in 0..<300 {
+    sb_bin.write_char(')')
+  }
+  let e_bin = expect_expr_parse_error(@syntax.parse_expr(sb_bin.to_string()))
+  assert_eq(e_bin.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  // Deep dynamic field labels (paren, interp, pattern)
+  let sb_dyn_p = StringBuilder()
+  for _ in 0..<300 {
+    sb_dyn_p.write_char('(')
+  }
+  sb_dyn_p.write_char('k')
+  for _ in 0..<300 {
+    sb_dyn_p.write_char(')')
+  }
+  sb_dyn_p.write_string(": 1")
+  let e_dyn_p = expect_parse_error(@syntax.parse_file(sb_dyn_p.to_string()))
+  assert_eq(e_dyn_p.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+}
+
+///|
+test "depth guard leaves depth balanced across flat chains within limit" {
+  // 64 chained binary additions parse and format cleanly, and parser depth
+  // returns to 0 afterward so subsequent deep sibling blocks still succeed.
+  let sb_add = StringBuilder()
+  sb_add.write_string("a: 1")
+  for _ in 0..<64 {
+    sb_add.write_string(" + 1")
+  }
+  sb_add.write_string("\nb: ")
+  for _ in 0..<80 {
+    sb_add.write_string("{x:")
+  }
+  sb_add.write_char('1')
+  for _ in 0..<80 {
+    sb_add.write_char('}')
+  }
+  let file_add = must_parse_file(sb_add.to_string())
+  assert_eq(file_add.decls.length(), 2)
+  let _ = must_format(sb_add.to_string())
+
+  // 200 sequential sibling blocks verify depth decrements cleanly after each block
+  let sb_sib = StringBuilder()
+  for i in 0..<200 {
+    sb_sib.write_string("f\{i}: { x: (1 + 2), y: [3, 4], z: \"\\(5)\" }\n")
+  }
+  let file_sib = must_parse_file(sb_sib.to_string())
+  assert_eq(file_sib.decls.length(), 200)
+
+  // 20 chained `.b[0](1)` groups (60 postfix AST nodes <= 128) parse & format cleanly
+  let sb_post = StringBuilder()
+  sb_post.write_char('a')
+  for _ in 0..<20 {
+    sb_post.write_string(".b[0](1)")
+  }
+  let expr_post = must_parse_expr(sb_post.to_string())
+  let _ = @syntax.format_expr(expr_post)
+
+  // Exact boundary: 128 chained `+` and 128 chained selectors succeed cleanly,
+  // while 129 fail with MaxDepthExceeded(128).
+  let sb_add_128 = StringBuilder()
+  sb_add_128.write_char('1')
+  for _ in 0..<128 {
+    sb_add_128.write_string("+1")
+  }
+  let _ = must_parse_expr(sb_add_128.to_string())
+  let _ = must_format("a: \{sb_add_128.to_string()}")
+  sb_add_128.write_string("+1")
+  let e_add_129 = expect_expr_parse_error(
+    @syntax.parse_expr(sb_add_128.to_string()),
+  )
+  assert_eq(e_add_129.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  let sb_sel_128 = StringBuilder()
+  sb_sel_128.write_char('x')
+  for _ in 0..<128 {
+    sb_sel_128.write_string(".f")
+  }
+  let _ = must_parse_expr(sb_sel_128.to_string())
+  let _ = must_format("a: \{sb_sel_128.to_string()}")
+  sb_sel_128.write_string(".f")
+  let e_sel_129 = expect_expr_parse_error(
+    @syntax.parse_expr(sb_sel_128.to_string()),
+  )
+  assert_eq(e_sel_129.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+}
+
+///|
+test "negative: depth guard caps long left-leaning binary and postfix chains" {
+  // 300 chained `+` operators (`a: 1+1+...+1`) fail cleanly in both parse_file and format
+  let sb_add = StringBuilder()
+  sb_add.write_string("a: 1")
+  for _ in 0..<300 {
+    sb_add.write_string("+1")
+  }
+  let add_src = sb_add.to_string()
+  let e_add = expect_parse_error(@syntax.parse_file(add_src))
+  assert_eq(e_add.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+  match @syntax.format(add_src) {
+    Err(@syntax.SyntaxError::Parse(err)) =>
+      assert_eq(err.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+    _ =>
+      fail(
+        "expected SyntaxError::Parse(MaxDepthExceeded) from format on 300 '+' chain",
+      )
+  }
+
+  // 300 chained selectors (`a: x.f.f...`) fail cleanly in both parse_file and format
+  let sb_sel = StringBuilder()
+  sb_sel.write_string("a: x")
+  for _ in 0..<300 {
+    sb_sel.write_string(".f")
+  }
+  let sel_src = sb_sel.to_string()
+  let e_sel = expect_parse_error(@syntax.parse_file(sel_src))
+  assert_eq(e_sel.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+  match @syntax.format(sel_src) {
+    Err(@syntax.SyntaxError::Parse(err)) =>
+      assert_eq(err.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+    _ =>
+      fail(
+        "expected SyntaxError::Parse(MaxDepthExceeded) from format on 300 selector chain",
+      )
+  }
+
+  // 300 chained index, slice, and call postfix operations also fail cleanly
+  let sb_idx = StringBuilder()
+  sb_idx.write_char('a')
+  for _ in 0..<300 {
+    sb_idx.write_string("[0]")
+  }
+  let e_idx = expect_expr_parse_error(@syntax.parse_expr(sb_idx.to_string()))
+  assert_eq(e_idx.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  let sb_slice = StringBuilder()
+  sb_slice.write_char('a')
+  for _ in 0..<300 {
+    sb_slice.write_string("[:]")
+  }
+  let e_slice = expect_expr_parse_error(
+    @syntax.parse_expr(sb_slice.to_string()),
+  )
+  assert_eq(e_slice.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  let sb_call = StringBuilder()
+  sb_call.write_char('f')
+  for _ in 0..<300 {
+    sb_call.write_string("()")
+  }
+  let e_call = expect_expr_parse_error(@syntax.parse_expr(sb_call.to_string()))
+  assert_eq(e_call.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+
+  // Quadratic paren + binary amplification (`((((1)+1...)+1...)...)`) is bounded by AST height
+  let sb_quad = StringBuilder()
+  for _ in 0..<32 {
+    sb_quad.write_char('(')
+  }
+  sb_quad.write_char('1')
+  for _ in 0..<32 {
+    sb_quad.write_string(")+1+1+1+1+1")
+  }
+  let quad_src = "a: \{sb_quad.to_string()}"
+  let e_quad = expect_parse_error(@syntax.parse_file(quad_src))
+  assert_eq(e_quad.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+  match @syntax.format(quad_src) {
+    Err(@syntax.SyntaxError::Parse(err)) =>
+      assert_eq(err.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+    _ =>
+      fail(
+        "expected SyntaxError::Parse(MaxDepthExceeded) from format on paren+binary amplification",
+      )
+  }
+
+  // Mixed precedence amplification (`1 + (2 * ... * 2) + 1 + ...`) is bounded by AST height
+  let sb_mix = StringBuilder()
+  sb_mix.write_string("1 + 2")
+  for _ in 0..<80 {
+    sb_mix.write_string(" * 2")
+  }
+  for _ in 0..<80 {
+    sb_mix.write_string(" + 1")
+  }
+  let e_mix = expect_expr_parse_error(@syntax.parse_expr(sb_mix.to_string()))
+  assert_eq(e_mix.kind, @syntax.ParseErrorKind::MaxDepthExceeded(128))
+}
+
+///|
 test "negative: parse_expr rejects empty input with UnexpectedEof" {
   let err = expect_expr_parse_error(@syntax.parse_expr("   // nothing\n"))
   assert_eq(err.kind, @syntax.ParseErrorKind::UnexpectedEof("expression"))

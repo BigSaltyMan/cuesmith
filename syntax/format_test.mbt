@@ -1535,3 +1535,110 @@ test "formats comments inside parentheses without drifting ownership and stays i
   // Comment-free parens still unwrap cleanly, and outside comment stays outside
   assert_format_comments("a: ((1)) // outside\nb: 2", "a: 1 // outside\nb: 2\n")
 }
+
+///|
+fn utf8_byte_len(s : String) -> Int {
+  let mut total = 0
+  for ch in s {
+    let code = ch.to_int()
+    if code <= 0x7F {
+      total += 1
+    } else if code <= 0x7FF {
+      total += 2
+    } else if code <= 0xFFFF {
+      total += 3
+    } else {
+      total += 4
+    }
+  }
+  total
+}
+
+///|
+test "format_file_with_comments_bounded aborts immediately on nested comment indentation blowup and enforces exact UTF-8 byte limits" {
+  // 20 nested structs containing 30 unindented short `//\n` comments:
+  // raw source is tiny (~170 bytes), while indented output expands to ~850 bytes.
+  let sb = StringBuilder()
+  for _ in 0..<20 {
+    sb.write_string("a:{\n")
+  }
+  for _ in 0..<30 {
+    sb.write_string("//\n")
+  }
+  for _ in 0..<20 {
+    sb.write_string("}\n")
+  }
+  let src = sb.to_string()
+  let (_, comments) = match @syntax.tokenize_with_comments(src) {
+    Ok(res) => res
+    Err(err) => fail("lex error: \{@syntax.SyntaxError::Lex(err).message()}")
+  }
+  let file = match @syntax.parse_file(src) {
+    Ok(f) => f
+    Err(err) => fail("parse error: \{err.message()}")
+  }
+  let full = @syntax.format_file_with_comments(file, comments)
+  let full_bytes = utf8_byte_len(full)
+  assert_true(full_bytes > 600)
+
+  // Small max_output_bytes aborts immediately before constructing the full output
+  match @syntax.format_file_with_comments_bounded(file, comments, 128) {
+    Ok(_) =>
+      fail("expected bounded formatter to reject output exceeding 128 bytes")
+    Err(msg) => {
+      assert_true(msg.contains("output size"))
+      assert_true(msg.contains("128 bytes"))
+    }
+  }
+
+  // Exact byte boundary succeeds at full_bytes and fails at full_bytes - 1
+  assert_eq(
+    @syntax.format_file_with_comments_bounded(file, comments, full_bytes),
+    Ok(full),
+  )
+  match
+    @syntax.format_file_with_comments_bounded(file, comments, full_bytes - 1) {
+    Ok(_) => fail("expected bounded formatter to fail at full_bytes - 1")
+    Err(msg) => assert_true(msg.contains("exceeds limit"))
+  }
+
+  // Multi-byte UTF-8 comment: `// 中文\na: 1\n` is 15 UTF-8 bytes (11 chars)
+  let utf8_src = "// 中文\na: 1\n"
+  let (_, utf8_comments) = match @syntax.tokenize_with_comments(utf8_src) {
+    Ok(res) => res
+    Err(err) => fail("lex error: \{@syntax.SyntaxError::Lex(err).message()}")
+  }
+  let utf8_file = match @syntax.parse_file(utf8_src) {
+    Ok(f) => f
+    Err(err) => fail("parse error: \{err.message()}")
+  }
+  assert_eq(utf8_byte_len(utf8_src), 15)
+  assert_eq(
+    @syntax.format_file_with_comments_bounded(utf8_file, utf8_comments, 15),
+    Ok(utf8_src),
+  )
+  assert_true(
+    @syntax.format_file_with_comments_bounded(utf8_file, utf8_comments, 14)
+    is Err(_),
+  )
+
+  // Edge cases: zero and negative limits
+  let empty_file : @syntax.File = {
+    pre_package_attrs: [],
+    package_clause: None,
+    imports: [],
+    decls: [],
+    span: dummy_span(),
+  }
+  assert_eq(
+    @syntax.format_file_with_comments_bounded(empty_file, [], 0),
+    Ok(""),
+  )
+  assert_true(
+    @syntax.format_file_with_comments_bounded(utf8_file, utf8_comments, 0)
+    is Err(_),
+  )
+  assert_true(
+    @syntax.format_file_with_comments_bounded(empty_file, [], -1) is Err(_),
+  )
+}

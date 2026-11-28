@@ -141,3 +141,28 @@ pub fn export_yaml(
 pub fn format_value(val : @eval.Value) -> String {
   @codec.format_value(val)
 }
+
+///|
+/// Imports a JSON Schema (Draft-07 or Draft 2020-12) document into formatted,
+/// self-contained CUE source defining `def_name` (default `"#Schema"`).
+pub fn import_json_schema(
+  schema_json : String,
+  def_name? : String = "#Schema",
+  limits? : @eval.EvalLimits,
+) -> Result[String, Array[@eval.CueError]] {
+  @codec.import_json_schema(schema_json, def_name~, limits?)
+}
+
+///|
+/// Evaluates `cue_source` using the unified standard library package registry
+/// (`@builtins.default_eval_config`) and exports a deterministic JSON Schema
+/// Draft 2020-12 document.
+pub fn export_json_schema(
+  cue_source : String,
+  def_name? : String,
+  limits? : @eval.EvalLimits,
+  indent? : Int,
+) -> Result[String, Array[@eval.CueError]] {
+  let cfg = @builtins.default_eval_config(limits?)
+  @codec.export_json_schema_with_config(cue_source, cfg, def_name?, indent?)
+}

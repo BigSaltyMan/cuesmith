@@ -1,5 +1,15 @@
 .git/
 .github/
+.gitattributes
+.agents/
 _build/
 target/
 PLAN.md
+scripts/
+testdata/
+examples/
+docs/
+cmd/
+__pycache__/
+*.pyc
+dist/
