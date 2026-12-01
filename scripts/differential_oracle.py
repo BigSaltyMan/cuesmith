@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential oracle and self-check harness for MoonCUE vs official CUE CLI.
+"""Differential oracle and self-check harness for CueSmith vs official CUE CLI.
 
 Zero external dependencies (Python 3 standard library only).
 """
@@ -514,7 +514,7 @@ def extract_diagnostic_paths(
     text: str,
     known_sources: Iterable[str] | None = None,
     *,
-    is_mooncue: bool | None = None,
+    is_cuesmith: bool | None = None,
 ) -> list[list[str]]:
     """Extract structured field paths from diagnostic header prefixes only (never message bodies)."""
     paths: list[list[str]] = []
@@ -536,7 +536,7 @@ def extract_diagnostic_paths(
             and lines[idx + 1][0].isspace()
         )
         is_cue_field_header = (
-            is_mooncue is False or (is_mooncue is None and line.endswith(":") and has_indented_loc)
+            is_cuesmith is False or (is_cuesmith is None and line.endswith(":") and has_indented_loc)
         )
         is_loc_prefix = bool(re.match(r"^.+:\d+(?::\d+)?$", head))
         strip_prefix = (
@@ -594,18 +594,18 @@ def matches_error_path(
     text: str,
     known_sources: Iterable[str] | None = None,
     *,
-    is_mooncue: bool | None = None,
+    is_cuesmith: bool | None = None,
 ) -> bool:
     """Match an expected error path ONLY against extracted diagnostic header path prefixes
     (exact or segment-aligned parent prefix), never against diagnostic message bodies or filenames."""
     return any(
         _path_segments_match(path_str, segs)
-        for segs in extract_diagnostic_paths(text, known_sources, is_mooncue=is_mooncue)
+        for segs in extract_diagnostic_paths(text, known_sources, is_cuesmith=is_cuesmith)
     )
 
 
 def _validate_vet_json_error_item(item: Any, idx: int) -> str | None:
-    """Strictly validate one error object from mooncue vet --json output."""
+    """Strictly validate one error object from cuesmith vet --json output."""
     if not isinstance(item, dict):
         return f"errors[{idx}] is not a JSON object: {item!r}"
     if "file" not in item or not isinstance(item["file"], str):
@@ -666,7 +666,7 @@ def validate_semantic_error(
     res: CmdResult,
     *,
     label: str,
-    is_mooncue: bool,
+    is_cuesmith: bool,
     expected_exit_code: int | None,
     expected_error_paths: list[str],
     expected_json_paths: list[list[str]],
@@ -721,7 +721,7 @@ def validate_semantic_error(
             )
 
     is_vet_json = require_vet_json or (
-        is_mooncue and is_vet_json_command(res.cmd, includes_bin=True)
+        is_cuesmith and is_vet_json_command(res.cmd, includes_bin=True)
     )
     enforce_vet_json = is_vet_json and expected_exit_code != 2
     need_json = enforce_vet_json or bool(expected_json_paths) or has_expected_json
@@ -784,10 +784,10 @@ def validate_semantic_error(
     else:
         for path_str in expected_error_paths:
             if not matches_error_path(
-                path_str, res.stderr, known_sources=known_sources, is_mooncue=is_mooncue
+                path_str, res.stderr, known_sources=known_sources, is_cuesmith=is_cuesmith
             ):
                 extracted = extract_diagnostic_paths(
-                    res.stderr, known_sources=known_sources, is_mooncue=is_mooncue
+                    res.stderr, known_sources=known_sources, is_cuesmith=is_cuesmith
                 )
                 return (
                     f"{label}: expected error path {path_str!r} not found in diagnostic path prefixes "
@@ -867,7 +867,7 @@ EXPORT_OUT_FORMATS = frozenset({"json", "yaml", "cue"})
 
 
 def validate_fmt_args(args: list[str]) -> None:
-    """Validate fmt mooncue_args/cue_args: allow ONLY known zero-arg fmt options.
+    """Validate fmt cuesmith_args/cue_args: allow ONLY known zero-arg fmt options.
 
     Positional file arguments and '--' are rejected here; all target files must
     come strictly from 'input_order' / 'files' so formatting and verification
@@ -882,7 +882,7 @@ def validate_fmt_args(args: list[str]) -> None:
             raise ValueError(f"NUL byte in fmt arg: {tok!r}")
         if tok == "--":
             raise ValueError(
-                "fmt flag separator '--' is not allowed in mooncue_args/cue_args; "
+                "fmt flag separator '--' is not allowed in cuesmith_args/cue_args; "
                 "specify target files via 'input_order' / 'files'"
             )
         if len(tok) > 1 and tok.startswith("-"):
@@ -895,7 +895,7 @@ def validate_fmt_args(args: list[str]) -> None:
                 raise ValueError(f"disallowed or unknown fmt flag in vector: {tok!r}")
             continue
         raise ValueError(
-            f"positional argument {tok!r} is not allowed in fmt mooncue_args/cue_args; "
+            f"positional argument {tok!r} is not allowed in fmt cuesmith_args/cue_args; "
             f"specify target files via 'input_order' / 'files'"
         )
 
@@ -1644,11 +1644,11 @@ def get_out_format(args: list[str]) -> str | None:
     return None
 
 
-def resolve_mooncue_binary(explicit: Path | None) -> Path:
+def resolve_cuesmith_binary(explicit: Path | None) -> Path:
     if explicit is not None:
         resolved = explicit.resolve()
         if not resolved.is_file():
-            raise SystemExit(f"--mooncue-bin not found: {resolved}")
+            raise SystemExit(f"--cuesmith-bin not found: {resolved}")
         return resolved
 
     build_script = repo_root() / "scripts" / "build_cli.py"
@@ -1670,7 +1670,7 @@ def resolve_mooncue_binary(explicit: Path | None) -> Path:
     meta = json.loads(proc.stdout)
     binary = Path(meta["binary"]).resolve()
     if not binary.is_file():
-        raise SystemExit(f"built mooncue binary missing: {binary}")
+        raise SystemExit(f"built cuesmith binary missing: {binary}")
     return binary
 
 
@@ -1728,7 +1728,7 @@ def load_vectors(suite_dir: Path) -> list[dict[str, Any]]:
             seen_ids.add(vid)
 
             scope = item.get("scope")
-            if scope not in ("common", "mooncue_ext", "known_diff"):
+            if scope not in ("common", "cuesmith_ext", "known_diff"):
                 raise SystemExit(f"{vid}: invalid scope {scope!r}")
             kind = item.get("kind")
             if kind not in ("export", "vet", "fmt"):
@@ -1741,19 +1741,19 @@ def load_vectors(suite_dir: Path) -> list[dict[str, Any]]:
                 raise SystemExit(f"{vid}: 'files' must be an object")
 
             exp_exit = _parse_optional_exit_code(item.get("expected_exit_code"), vid)
-            if exp_exit == 2 and scope != "mooncue_ext":
+            if exp_exit == 2 and scope != "cuesmith_ext":
                 raise SystemExit(
-                    f"{vid}: expected_exit_code=2 (usage/IO error) is only allowed under scope 'mooncue_ext'"
+                    f"{vid}: expected_exit_code=2 (usage/IO error) is only allowed under scope 'cuesmith_ext'"
                 )
-            mc_args = list(item.get("mooncue_args") or [])
+            mc_args = list(item.get("cuesmith_args") or [])
             raw_inputs = list(item.get("input_order") or [])
             if (
                 kind == "fmt"
                 and _args_have_flag([*mc_args, *raw_inputs], "--check")
-                and scope != "mooncue_ext"
+                and scope != "cuesmith_ext"
             ):
                 raise SystemExit(
-                    f"{vid}: 'fmt --check' cannot run under scope {scope!r}; must use 'mooncue_ext'"
+                    f"{vid}: 'fmt --check' cannot run under scope {scope!r}; must use 'cuesmith_ext'"
                 )
 
             item = dict(item)
@@ -1767,7 +1767,7 @@ def load_vectors(suite_dir: Path) -> list[dict[str, Any]]:
 def run_export_case(
     vec: dict[str, Any],
     *,
-    mooncue_bin: Path,
+    cuesmith_bin: Path,
     cue_bin: str | None,
     run_oracle: bool,
     timeout: float,
@@ -1777,7 +1777,7 @@ def run_export_case(
     inputs: list[str] = list(vec.get("input_order", list(files.keys())))
     stdin_text: str | None = vec.get("stdin")
 
-    raw_mc_args = vec.get("mooncue_args")
+    raw_mc_args = vec.get("cuesmith_args")
     raw_cue_args = vec.get("cue_args")
     if raw_mc_args is None:
         mc_args = ["--out", "json"]
@@ -1803,14 +1803,14 @@ def run_export_case(
         validate_input_args(tmp, inputs)
 
         mc_res = run_tool(
-            [str(mooncue_bin), "export", *mc_args, *inputs],
+            [str(cuesmith_bin), "export", *mc_args, *inputs],
             cwd=tmp,
             timeout=timeout,
             stdin_text=stdin_text,
         )
 
         if expect == "ok":
-            mc_err, mc_fault = classify_ok_failure(mc_res, "mooncue export")
+            mc_err, mc_fault = classify_ok_failure(mc_res, "cuesmith export")
             if mc_err:
                 return VectorOutcome(False, mc_err, runtime_fault=mc_fault)
 
@@ -1821,13 +1821,13 @@ def run_export_case(
                 except Exception as exc:
                     return VectorOutcome(
                         False,
-                        f"mooncue export produced invalid JSON: {exc}\nstdout={mc_res.stdout!r}",
+                        f"cuesmith export produced invalid JSON: {exc}\nstdout={mc_res.stdout!r}",
                         runtime_fault=True,
                     )
                 if has_exp_json and not json_equal_strict(mc_parsed, exp_json):
                     return VectorOutcome(
                         False,
-                        f"mooncue export JSON != expected_json: "
+                        f"cuesmith export JSON != expected_json: "
                         f"{explain_json_diff(mc_parsed, exp_json)}",
                     )
             else:
@@ -1835,21 +1835,21 @@ def run_export_case(
                     if sub not in mc_res.stdout:
                         return VectorOutcome(
                             False,
-                            f"mooncue export ({out_fmt}) missing substring {sub!r} "
+                            f"cuesmith export ({out_fmt}) missing substring {sub!r} "
                             f"in stdout={mc_res.stdout!r}",
                         )
                 if out_fmt == "yaml" and has_exp_json:
-                    with tempfile.TemporaryDirectory(prefix="mooncue_yaml_rt_") as rt_td:
+                    with tempfile.TemporaryDirectory(prefix="cuesmith_yaml_rt_") as rt_td:
                         rt_dir = Path(rt_td)
                         roundtrip = rt_dir / "roundtrip.yaml"
                         roundtrip.write_bytes(mc_res.stdout.encode("utf-8"))
                         rt_res = run_tool(
-                            [str(mooncue_bin), "export", "--out", "json", roundtrip.name],
+                            [str(cuesmith_bin), "export", "--out", "json", roundtrip.name],
                             cwd=rt_dir,
                             timeout=timeout,
                         )
                     rt_err, rt_fault = classify_ok_failure(
-                        rt_res, "mooncue YAML roundtrip"
+                        rt_res, "cuesmith YAML roundtrip"
                     )
                     if rt_err:
                         return VectorOutcome(False, rt_err, runtime_fault=rt_fault)
@@ -1858,13 +1858,13 @@ def run_export_case(
                     except Exception as exc:
                         return VectorOutcome(
                             False,
-                            f"mooncue YAML roundtrip invalid JSON: {exc}",
+                            f"cuesmith YAML roundtrip invalid JSON: {exc}",
                             runtime_fault=True,
                         )
                     if not json_equal_strict(mc_parsed, exp_json):
                         return VectorOutcome(
                             False,
-                            f"mooncue YAML roundtrip JSON != expected_json: "
+                            f"cuesmith YAML roundtrip JSON != expected_json: "
                             f"{explain_json_diff(mc_parsed, exp_json)}",
                         )
 
@@ -1898,14 +1898,14 @@ def run_export_case(
                     if not json_equal_strict(mc_parsed, cue_parsed):
                         return VectorOutcome(
                             False,
-                            f"oracle mismatch (mooncue vs cue): "
+                            f"oracle mismatch (cuesmith vs cue): "
                             f"{explain_json_diff(mc_parsed, cue_parsed)}",
                             semantic_diff=True,
                             runtime_fault=False,
                             did_official_compare=True,
                         )
                 elif out_fmt == "yaml":
-                    with tempfile.TemporaryDirectory(prefix="mooncue_oracle_cmp_") as cmp_td:
+                    with tempfile.TemporaryDirectory(prefix="cuesmith_oracle_cmp_") as cmp_td:
                         cmp_dir = Path(cmp_td)
                         mc_y = cmp_dir / "mc.yaml"
                         cue_y = cmp_dir / "cue.yaml"
@@ -1922,7 +1922,7 @@ def run_export_case(
                             timeout=timeout,
                         )
                     r1_err, r1_fault = classify_ok_failure(
-                        r1, "official cue YAML->JSON (mooncue output)"
+                        r1, "official cue YAML->JSON (cuesmith output)"
                     )
                     r2_err, r2_fault = classify_ok_failure(
                         r2, "official cue YAML->JSON (cue output)"
@@ -1956,7 +1956,7 @@ def run_export_case(
                             did_official_compare=True,
                         )
                 elif out_fmt == "cue":
-                    with tempfile.TemporaryDirectory(prefix="mooncue_oracle_cmp_") as cmp_td:
+                    with tempfile.TemporaryDirectory(prefix="cuesmith_oracle_cmp_") as cmp_td:
                         cmp_dir = Path(cmp_td)
                         mc_c = cmp_dir / "mc.cue"
                         cue_c = cmp_dir / "cue.cue"
@@ -1973,7 +1973,7 @@ def run_export_case(
                             timeout=timeout,
                         )
                     r1_err, r1_fault = classify_ok_failure(
-                        r1, "official cue CUE->JSON (mooncue output)"
+                        r1, "official cue CUE->JSON (cuesmith output)"
                     )
                     r2_err, r2_fault = classify_ok_failure(
                         r2, "official cue CUE->JSON (cue output)"
@@ -2020,8 +2020,8 @@ def run_export_case(
         known_sources = build_known_sources(files.keys(), inputs)
         err, is_fault = validate_semantic_error(
             mc_res,
-            label="mooncue export",
-            is_mooncue=True,
+            label="cuesmith export",
+            is_cuesmith=True,
             expected_exit_code=exp_exit,
             expected_error_paths=exp_err_paths,
             expected_json_paths=exp_json_paths,
@@ -2043,7 +2043,7 @@ def run_export_case(
             cue_err, cue_fault = validate_semantic_error(
                 cue_res,
                 label="cue export",
-                is_mooncue=False,
+                is_cuesmith=False,
                 expected_exit_code=None,
                 expected_error_paths=exp_err_paths,
                 expected_json_paths=[],
@@ -2067,7 +2067,7 @@ def run_export_case(
 def run_vet_case(
     vec: dict[str, Any],
     *,
-    mooncue_bin: Path,
+    cuesmith_bin: Path,
     cue_bin: str | None,
     run_oracle: bool,
     timeout: float,
@@ -2077,11 +2077,11 @@ def run_vet_case(
     inputs: list[str] = list(vec.get("input_order", list(files.keys())))
     stdin_text: str | None = vec.get("stdin")
 
-    mc_args = list(vec.get("mooncue_args") or [])
+    mc_args = list(vec.get("cuesmith_args") or [])
     cue_args = list(
         vec["cue_args"] if vec.get("cue_args") is not None else mc_args
     )
-    mc_cmd = [str(mooncue_bin), "vet", *mc_args, *inputs]
+    mc_cmd = [str(cuesmith_bin), "vet", *mc_args, *inputs]
     vet_json = is_vet_json_command(mc_cmd, includes_bin=True)
     known_sources = build_known_sources(files.keys(), inputs)
 
@@ -2105,7 +2105,7 @@ def run_vet_case(
         )
 
         if expect == "ok":
-            mc_err, mc_fault = classify_ok_failure(mc_res, "mooncue vet")
+            mc_err, mc_fault = classify_ok_failure(mc_res, "cuesmith vet")
             if mc_err:
                 return VectorOutcome(False, mc_err, runtime_fault=mc_fault)
             if vet_json or has_exp_json:
@@ -2114,7 +2114,7 @@ def run_vet_case(
                 except Exception as exc:
                     return VectorOutcome(
                         False,
-                        f"mooncue vet produced invalid JSON: {exc} (stdout={mc_res.stdout!r})",
+                        f"cuesmith vet produced invalid JSON: {exc} (stdout={mc_res.stdout!r})",
                         runtime_fault=True,
                     )
                 if vet_json:
@@ -2126,13 +2126,13 @@ def run_vet_case(
                     ):
                         return VectorOutcome(
                             False,
-                            f"mooncue vet --json ok contract violated: expected ok=true and empty errors, got {mc_parsed!r}",
+                            f"cuesmith vet --json ok contract violated: expected ok=true and empty errors, got {mc_parsed!r}",
                             runtime_fault=True,
                         )
                 if has_exp_json and not json_equal_strict(mc_parsed, exp_json):
                     return VectorOutcome(
                         False,
-                        f"mooncue vet JSON mismatch: {explain_json_diff(mc_parsed, exp_json)}",
+                        f"cuesmith vet JSON mismatch: {explain_json_diff(mc_parsed, exp_json)}",
                     )
 
             if run_oracle and cue_bin is not None:
@@ -2157,8 +2157,8 @@ def run_vet_case(
         # expect == "error"
         err, is_fault = validate_semantic_error(
             mc_res,
-            label="mooncue vet",
-            is_mooncue=True,
+            label="cuesmith vet",
+            is_cuesmith=True,
             expected_exit_code=exp_exit,
             expected_error_paths=exp_err_paths,
             expected_json_paths=exp_json_paths,
@@ -2181,7 +2181,7 @@ def run_vet_case(
             cue_err, cue_fault = validate_semantic_error(
                 cue_res,
                 label="cue vet",
-                is_mooncue=False,
+                is_cuesmith=False,
                 expected_exit_code=None,
                 expected_error_paths=exp_err_paths,
                 expected_json_paths=[],
@@ -2264,7 +2264,7 @@ def _eval_sample_overlay(
     schema_files: list[str],
     sample_files: dict[str, str],
     export_args: list[str],
-    mooncue_bin: Path,
+    cuesmith_bin: Path,
     cue_bin: str | None,
     run_oracle: bool,
     timeout: float,
@@ -2285,12 +2285,12 @@ def _eval_sample_overlay(
         overlay_sources = build_known_sources(all_inputs, all_inputs)
 
         mc_res = run_tool(
-            [str(mooncue_bin), "export", "--out", "json", *export_args, *all_inputs],
+            [str(cuesmith_bin), "export", "--out", "json", *export_args, *all_inputs],
             cwd=tmp,
             timeout=timeout,
         )
         if expect_ok:
-            mc_err, mc_fault = classify_ok_failure(mc_res, f"mooncue ({stage_label})")
+            mc_err, mc_fault = classify_ok_failure(mc_res, f"cuesmith ({stage_label})")
             if mc_err:
                 return VectorOutcome(False, mc_err, runtime_fault=mc_fault), None
             try:
@@ -2299,7 +2299,7 @@ def _eval_sample_overlay(
                 return (
                     VectorOutcome(
                         False,
-                        f"mooncue ({stage_label}) invalid JSON: {exc}",
+                        f"cuesmith ({stage_label}) invalid JSON: {exc}",
                         runtime_fault=True,
                     ),
                     None,
@@ -2354,8 +2354,8 @@ def _eval_sample_overlay(
         # expect_ok == False (invalid_sample must fail with semantic error)
         err, is_fault = validate_semantic_error(
             mc_res,
-            label=f"mooncue ({stage_label})",
-            is_mooncue=True,
+            label=f"cuesmith ({stage_label})",
+            is_cuesmith=True,
             expected_exit_code=None,
             expected_error_paths=expected_error_paths,
             expected_json_paths=[],
@@ -2376,7 +2376,7 @@ def _eval_sample_overlay(
             cue_err, cue_fault = validate_semantic_error(
                 cue_res,
                 label=f"cue ({stage_label})",
-                is_mooncue=False,
+                is_cuesmith=False,
                 expected_exit_code=None,
                 expected_error_paths=expected_error_paths,
                 expected_json_paths=[],
@@ -2403,7 +2403,7 @@ def _eval_sample_overlay(
 def run_fmt_case(
     vec: dict[str, Any],
     *,
-    mooncue_bin: Path,
+    cuesmith_bin: Path,
     cue_bin: str | None,
     run_oracle: bool,
     timeout: float,
@@ -2413,7 +2413,7 @@ def run_fmt_case(
     files: dict[str, str] = vec["files"]
     inputs: list[str] = list(vec.get("input_order", list(files.keys())))
     stdin_text: str | None = vec.get("stdin")
-    mc_args: list[str] = list(vec.get("mooncue_args") or [])
+    mc_args: list[str] = list(vec.get("cuesmith_args") or [])
     cue_args: list[str] = list(vec.get("cue_args") or [])
     has_check_flag = _args_have_flag([*mc_args, *inputs], "--check")
     exp_comments: list[str] = list(vec.get("expected_comments", []))
@@ -2428,10 +2428,10 @@ def run_fmt_case(
     exp_json = vec.get("expected_json")
     export_args: list[str] = list(vec.get("export_args") or [])
 
-    if has_check_flag and scope != "mooncue_ext":
+    if has_check_flag and scope != "cuesmith_ext":
         return VectorOutcome(
             False,
-            f"fmt --check cannot run under scope {scope!r}; must use 'mooncue_ext'",
+            f"fmt --check cannot run under scope {scope!r}; must use 'cuesmith_ext'",
             runtime_fault=True,
             did_official_compare=False,
         )
@@ -2449,13 +2449,13 @@ def run_fmt_case(
         # Special mode: fmt --check or expected error (never counted as official comparison)
         if has_check_flag or expect == "error":
             mc_res = run_tool(
-                [str(mooncue_bin), "fmt", *mc_args, *inputs],
+                [str(cuesmith_bin), "fmt", *mc_args, *inputs],
                 cwd=tmp,
                 timeout=timeout,
                 stdin_text=stdin_text,
             )
             if expect == "ok":
-                mc_err, mc_fault = classify_ok_failure(mc_res, "mooncue fmt")
+                mc_err, mc_fault = classify_ok_failure(mc_res, "cuesmith fmt")
                 if mc_err:
                     return VectorOutcome(
                         False, mc_err, runtime_fault=mc_fault, did_official_compare=False
@@ -2463,8 +2463,8 @@ def run_fmt_case(
                 return VectorOutcome(True, "", did_official_compare=False)
             err, is_fault = validate_semantic_error(
                 mc_res,
-                label="mooncue fmt",
-                is_mooncue=True,
+                label="cuesmith fmt",
+                is_cuesmith=True,
                 expected_exit_code=exp_exit,
                 expected_error_paths=exp_err_paths,
                 expected_json_paths=[],
@@ -2528,7 +2528,7 @@ def run_fmt_case(
                 schema_files=schema_files,
                 sample_files={},
                 export_args=export_args,
-                mooncue_bin=mooncue_bin,
+                cuesmith_bin=cuesmith_bin,
                 cue_bin=cue_bin,
                 run_oracle=run_oracle,
                 timeout=timeout,
@@ -2553,7 +2553,7 @@ def run_fmt_case(
                 schema_files=schema_files,
                 sample_files=valid_sample,
                 export_args=export_args,
-                mooncue_bin=mooncue_bin,
+                cuesmith_bin=cuesmith_bin,
                 cue_bin=cue_bin,
                 run_oracle=run_oracle,
                 timeout=timeout,
@@ -2569,7 +2569,7 @@ def run_fmt_case(
                 schema_files=schema_files,
                 sample_files=invalid_sample,
                 export_args=export_args,
-                mooncue_bin=mooncue_bin,
+                cuesmith_bin=cuesmith_bin,
                 cue_bin=cue_bin,
                 run_oracle=run_oracle,
                 timeout=timeout,
@@ -2583,11 +2583,11 @@ def run_fmt_case(
 
         # Pass 1: format in-place
         fmt1 = run_tool(
-            [str(mooncue_bin), "fmt", *mc_args, *schema_files],
+            [str(cuesmith_bin), "fmt", *mc_args, *schema_files],
             cwd=tmp,
             timeout=timeout,
         )
-        fmt1_err, fmt1_fault = classify_ok_failure(fmt1, "mooncue fmt pass 1")
+        fmt1_err, fmt1_fault = classify_ok_failure(fmt1, "cuesmith fmt pass 1")
         if fmt1_err:
             return VectorOutcome(
                 False, fmt1_err, runtime_fault=fmt1_fault, did_official_compare=did_compare
@@ -2627,26 +2627,26 @@ def run_fmt_case(
 
         # Verify fmt --check exits 0
         chk = run_tool(
-            [str(mooncue_bin), "fmt", "--check", *schema_files],
+            [str(cuesmith_bin), "fmt", "--check", *schema_files],
             cwd=tmp,
             timeout=timeout,
         )
-        chk_err, chk_fault = classify_ok_failure(chk, "mooncue fmt --check")
+        chk_err, chk_fault = classify_ok_failure(chk, "cuesmith fmt --check")
         if chk_err:
             return VectorOutcome(
                 False,
-                f"mooncue fmt --check failed after fmt: {chk_err}",
+                f"cuesmith fmt --check failed after fmt: {chk_err}",
                 runtime_fault=chk_fault,
                 did_official_compare=did_compare,
             )
 
         # Pass 2: strict byte-for-byte idempotence
         fmt2 = run_tool(
-            [str(mooncue_bin), "fmt", *mc_args, *schema_files],
+            [str(cuesmith_bin), "fmt", *mc_args, *schema_files],
             cwd=tmp,
             timeout=timeout,
         )
-        fmt2_err, fmt2_fault = classify_ok_failure(fmt2, "mooncue fmt pass 2")
+        fmt2_err, fmt2_fault = classify_ok_failure(fmt2, "cuesmith fmt pass 2")
         if fmt2_err:
             return VectorOutcome(
                 False, fmt2_err, runtime_fault=fmt2_fault, did_official_compare=did_compare
@@ -2669,7 +2669,7 @@ def run_fmt_case(
                 schema_files=schema_files,
                 sample_files={},
                 export_args=export_args,
-                mooncue_bin=mooncue_bin,
+                cuesmith_bin=cuesmith_bin,
                 cue_bin=cue_bin,
                 run_oracle=run_oracle,
                 timeout=timeout,
@@ -2702,7 +2702,7 @@ def run_fmt_case(
                 schema_files=schema_files,
                 sample_files=valid_sample,
                 export_args=export_args,
-                mooncue_bin=mooncue_bin,
+                cuesmith_bin=cuesmith_bin,
                 cue_bin=cue_bin,
                 run_oracle=run_oracle,
                 timeout=timeout,
@@ -2732,7 +2732,7 @@ def run_fmt_case(
                 schema_files=schema_files,
                 sample_files=invalid_sample,
                 export_args=export_args,
-                mooncue_bin=mooncue_bin,
+                cuesmith_bin=cuesmith_bin,
                 cue_bin=cue_bin,
                 run_oracle=run_oracle,
                 timeout=timeout,
@@ -2778,7 +2778,7 @@ def run_vector(
     vec: dict[str, Any],
     *,
     mode: str,
-    mooncue_bin: Path,
+    cuesmith_bin: Path,
     cue_bin: str | None,
     timeout: float,
 ) -> VectorOutcome:
@@ -2790,7 +2790,7 @@ def run_vector(
         if kind == "export":
             outcome = run_export_case(
                 vec,
-                mooncue_bin=mooncue_bin,
+                cuesmith_bin=cuesmith_bin,
                 cue_bin=cue_bin,
                 run_oracle=run_oracle,
                 timeout=timeout,
@@ -2798,7 +2798,7 @@ def run_vector(
         elif kind == "vet":
             outcome = run_vet_case(
                 vec,
-                mooncue_bin=mooncue_bin,
+                cuesmith_bin=cuesmith_bin,
                 cue_bin=cue_bin,
                 run_oracle=run_oracle,
                 timeout=timeout,
@@ -2806,7 +2806,7 @@ def run_vector(
         elif kind == "fmt":
             outcome = run_fmt_case(
                 vec,
-                mooncue_bin=mooncue_bin,
+                cuesmith_bin=cuesmith_bin,
                 cue_bin=cue_bin,
                 run_oracle=run_oracle,
                 timeout=timeout,
@@ -2900,7 +2900,7 @@ def run_self_test() -> int:
     check("strict_utf8_accepts_valid", ok_err is None and ok_txt == "hello 世界")
 
     bad_utf8_err_res = CmdResult(
-        ["mooncue", "export", "main.cue"],
+        ["cuesmith", "export", "main.cue"],
         1,
         "\ufffd",
         "main.cue: x: conflict",
@@ -2908,8 +2908,8 @@ def run_self_test() -> int:
     )
     err_msg, is_fault = validate_semantic_error(
         bad_utf8_err_res,
-        label="mooncue export",
-        is_mooncue=True,
+        label="cuesmith export",
+        is_cuesmith=True,
         expected_exit_code=None,
         expected_error_paths=[],
         expected_json_paths=[],
@@ -2924,7 +2924,7 @@ def run_self_test() -> int:
     )
 
     bad_utf8_stderr_res = CmdResult(
-        ["mooncue", "export", "main.cue"],
+        ["cuesmith", "export", "main.cue"],
         1,
         "",
         "main.cue: x: \ufffd",
@@ -2932,8 +2932,8 @@ def run_self_test() -> int:
     )
     err_msg, is_fault = validate_semantic_error(
         bad_utf8_stderr_res,
-        label="mooncue export",
-        is_mooncue=True,
+        label="cuesmith export",
+        is_cuesmith=True,
         expected_exit_code=None,
         expected_error_paths=[],
         expected_json_paths=[],
@@ -2962,15 +2962,15 @@ def run_self_test() -> int:
     )
 
     non_json_vet_res = CmdResult(
-        ["mooncue", "vet", "--json", "schema.cue", "data.json"],
+        ["cuesmith", "vet", "--json", "schema.cue", "data.json"],
         1,
         "NOT VALID JSON",
         "",
     )
     err_msg, is_fault = validate_semantic_error(
         non_json_vet_res,
-        label="mooncue vet",
-        is_mooncue=True,
+        label="cuesmith vet",
+        is_cuesmith=True,
         expected_exit_code=1,
         expected_error_paths=[],
         expected_json_paths=[],
@@ -2985,15 +2985,15 @@ def run_self_test() -> int:
     )
 
     bad_env_vet_res = CmdResult(
-        ["mooncue", "vet", "--json", "schema.cue", "data.json"],
+        ["cuesmith", "vet", "--json", "schema.cue", "data.json"],
         1,
         '{"ok":true,"errors":[]}',
         "",
     )
     err_msg, is_fault = validate_semantic_error(
         bad_env_vet_res,
-        label="mooncue vet",
-        is_mooncue=True,
+        label="cuesmith vet",
+        is_cuesmith=True,
         expected_exit_code=1,
         expected_error_paths=[],
         expected_json_paths=[],
@@ -3008,15 +3008,15 @@ def run_self_test() -> int:
     )
 
     empty_errs_vet_res = CmdResult(
-        ["mooncue", "vet", "--json", "schema.cue", "data.json"],
+        ["cuesmith", "vet", "--json", "schema.cue", "data.json"],
         1,
         '{"ok":false,"errors":[]}',
         "",
     )
     err_msg, is_fault = validate_semantic_error(
         empty_errs_vet_res,
-        label="mooncue vet",
-        is_mooncue=True,
+        label="cuesmith vet",
+        is_cuesmith=True,
         expected_exit_code=1,
         expected_error_paths=[],
         expected_json_paths=[],
@@ -3043,15 +3043,15 @@ def run_self_test() -> int:
         ("bool_line", '{"ok":false,"errors":[{"file":"a.cue","path":["a"],"kind":"TypeConflict","message":"bad","line":true,"column":2}]}'),
     ):
         bad_item_res = CmdResult(
-            ["mooncue", "vet", "--json", "schema.cue", "data.json"],
+            ["cuesmith", "vet", "--json", "schema.cue", "data.json"],
             1,
             bad_payload,
             "",
         )
         err_msg, is_fault = validate_semantic_error(
             bad_item_res,
-            label="mooncue vet",
-            is_mooncue=True,
+            label="cuesmith vet",
+            is_cuesmith=True,
             expected_exit_code=1,
             expected_error_paths=[],
             expected_json_paths=[],
@@ -3066,15 +3066,15 @@ def run_self_test() -> int:
         )
 
     valid_span_vet_res = CmdResult(
-        ["mooncue", "vet", "--json", "a.cue", "b.cue"],
+        ["cuesmith", "vet", "--json", "a.cue", "b.cue"],
         1,
         '{"ok":false,"errors":[{"file":"","path":["a","b"],"kind":"ValueConflict","message":"conflict","line":3,"column":5}]}',
         "",
     )
     err_msg, is_fault = validate_semantic_error(
         valid_span_vet_res,
-        label="mooncue vet",
-        is_mooncue=True,
+        label="cuesmith vet",
+        is_cuesmith=True,
         expected_exit_code=1,
         expected_error_paths=["a.b"],
         expected_json_paths=[],
@@ -3091,25 +3091,25 @@ def run_self_test() -> int:
     # is_vet_json_command checks actual argv before '--' and respects '-d'/'--schema' arity
     check(
         "is_vet_json_flag_before_files",
-        is_vet_json_command(["mooncue", "vet", "--json", "main.cue"], includes_bin=True),
+        is_vet_json_command(["cuesmith", "vet", "--json", "main.cue"], includes_bin=True),
     )
     check(
         "is_vet_json_flag_after_files",
-        is_vet_json_command(["mooncue", "vet", "main.cue", "--json"], includes_bin=True),
+        is_vet_json_command(["cuesmith", "vet", "main.cue", "--json"], includes_bin=True),
     )
     check(
         "is_vet_json_ignores_after_double_dash",
         not is_vet_json_command(
-            ["mooncue", "vet", "--", "--json", "main.cue"], includes_bin=True
+            ["cuesmith", "vet", "--", "--json", "main.cue"], includes_bin=True
         ),
     )
     check(
         "is_vet_json_ignores_schema_flag_value",
         not is_vet_json_command(
-            ["mooncue", "vet", "-d", "--json", "main.cue"], includes_bin=True
+            ["cuesmith", "vet", "-d", "--json", "main.cue"], includes_bin=True
         )
         and not is_vet_json_command(
-            ["mooncue", "vet", "--schema", "--json", "main.cue"], includes_bin=True
+            ["cuesmith", "vet", "--schema", "--json", "main.cue"], includes_bin=True
         ),
     )
 
@@ -3305,15 +3305,15 @@ def run_self_test() -> int:
     )
 
     vet_json_body_res = CmdResult(
-        ["mooncue", "vet", "--json", "main.cue"],
+        ["cuesmith", "vet", "--json", "main.cue"],
         1,
         '{"ok":false,"errors":[{"file":"main.cue","path":["other"],"kind":"ValueConflict","message":"conflicting values \\"x\\" and 1"}]}',
         "",
     )
     err_msg, _ = validate_semantic_error(
         vet_json_body_res,
-        label="mooncue vet",
-        is_mooncue=True,
+        label="cuesmith vet",
+        is_cuesmith=True,
         expected_exit_code=1,
         expected_error_paths=["x"],
         expected_json_paths=[],
@@ -3324,8 +3324,8 @@ def run_self_test() -> int:
     check("vet_json_error_path_ignores_message_body", err_msg is not None)
     err_msg, _ = validate_semantic_error(
         vet_json_body_res,
-        label="mooncue vet",
-        is_mooncue=True,
+        label="cuesmith vet",
+        is_cuesmith=True,
         expected_exit_code=1,
         expected_error_paths=["other"],
         expected_json_paths=[],
@@ -3337,15 +3337,15 @@ def run_self_test() -> int:
 
     # vet --json structured path must distinguish ["a.b"] vs ["a", "b"]
     vet_json_dotted_res = CmdResult(
-        ["mooncue", "vet", "--json", "main.cue"],
+        ["cuesmith", "vet", "--json", "main.cue"],
         1,
         '{"ok":false,"errors":[{"file":"main.cue","path":["a.b"],"kind":"TypeConflict","message":"bad"}]}',
         "",
     )
     err_msg, _ = validate_semantic_error(
         vet_json_dotted_res,
-        label="mooncue vet",
-        is_mooncue=True,
+        label="cuesmith vet",
+        is_cuesmith=True,
         expected_exit_code=1,
         expected_error_paths=["a.b"],
         expected_json_paths=[],
@@ -3356,8 +3356,8 @@ def run_self_test() -> int:
     check("vet_json_dotted_key_rejects_unquoted_nested_expected", err_msg is not None)
     err_msg, _ = validate_semantic_error(
         vet_json_dotted_res,
-        label="mooncue vet",
-        is_mooncue=True,
+        label="cuesmith vet",
+        is_cuesmith=True,
         expected_exit_code=1,
         expected_error_paths=['"a.b"'],
         expected_json_paths=[],
@@ -3375,7 +3375,7 @@ def run_self_test() -> int:
     err_msg, is_fault = validate_semantic_error(
         cue_exit2,
         label="cue export",
-        is_mooncue=False,
+        is_cuesmith=False,
         expected_exit_code=None,
         expected_error_paths=[],
         expected_json_paths=[],
@@ -3764,13 +3764,13 @@ def run_self_test() -> int:
         out_vet_bad = run_vet_case(
             {
                 "id": "st_vet_bad_ok",
-                "scope": "mooncue_ext",
+                "scope": "cuesmith_ext",
                 "kind": "vet",
                 "expect": "ok",
-                "mooncue_args": ["--json"],
+                "cuesmith_args": ["--json"],
                 "files": {"a.cue": "a: 1\n"},
             },
-            mooncue_bin=fake_vet_bad_ok,
+            cuesmith_bin=fake_vet_bad_ok,
             cue_bin=None,
             run_oracle=False,
             timeout=10.0,
@@ -3789,13 +3789,13 @@ def run_self_test() -> int:
         out_vet_false = run_vet_case(
             {
                 "id": "st_vet_false_ok",
-                "scope": "mooncue_ext",
+                "scope": "cuesmith_ext",
                 "kind": "vet",
                 "expect": "ok",
-                "mooncue_args": ["--json"],
+                "cuesmith_args": ["--json"],
                 "files": {"a.cue": "a: 1\n"},
             },
-            mooncue_bin=fake_vet_false_ok,
+            cuesmith_bin=fake_vet_false_ok,
             cue_bin=None,
             run_oracle=False,
             timeout=10.0,
@@ -3810,13 +3810,13 @@ def run_self_test() -> int:
         out_vet_input_order_ok = run_vet_case(
             {
                 "id": "st_vet_input_order_json_ok",
-                "scope": "mooncue_ext",
+                "scope": "cuesmith_ext",
                 "kind": "vet",
                 "expect": "ok",
                 "input_order": ["--json", "a.cue"],
                 "files": {"a.cue": "a: 1\n"},
             },
-            mooncue_bin=fake_vet_bad_ok,
+            cuesmith_bin=fake_vet_bad_ok,
             cue_bin=None,
             run_oracle=False,
             timeout=10.0,
@@ -3835,13 +3835,13 @@ def run_self_test() -> int:
         out_vet_input_order_err = run_vet_case(
             {
                 "id": "st_vet_input_order_json_err",
-                "scope": "mooncue_ext",
+                "scope": "cuesmith_ext",
                 "kind": "vet",
                 "expect": "error",
                 "input_order": ["--json", "a.cue"],
                 "files": {"a.cue": "a: 1 & 2\n"},
             },
-            mooncue_bin=fake_vet_malformed_err,
+            cuesmith_bin=fake_vet_malformed_err,
             cue_bin=None,
             run_oracle=False,
             timeout=10.0,
@@ -3852,7 +3852,7 @@ def run_self_test() -> int:
             f"got={out_vet_input_order_err!r}",
         )
 
-        # 5b. fmt rejects positional args in mooncue_args/cue_args and unsafe export_args via run_vector
+        # 5b. fmt rejects positional args in cuesmith_args/cue_args and unsafe export_args via run_vector
         fake_noop_mc = _make_fake_cli(
             bins_dir,
             "mc_noop",
@@ -3864,16 +3864,16 @@ def run_self_test() -> int:
                 "scope": "common",
                 "kind": "fmt",
                 "expect": "ok",
-                "mooncue_args": ["--", "../outside.cue"],
+                "cuesmith_args": ["--", "../outside.cue"],
                 "files": {"main.cue": "a: 1\n"},
             },
             mode="self",
-            mooncue_bin=fake_noop_mc,
+            cuesmith_bin=fake_noop_mc,
             cue_bin=None,
             timeout=10.0,
         )
         check(
-            "fmt_rejects_traversal_in_mooncue_args",
+            "fmt_rejects_traversal_in_cuesmith_args",
             not out_unsafe_fmt.passed and out_unsafe_fmt.runtime_fault,
             f"got={out_unsafe_fmt!r}",
         )
@@ -3884,16 +3884,16 @@ def run_self_test() -> int:
                 "scope": "common",
                 "kind": "fmt",
                 "expect": "ok",
-                "mooncue_args": ["extra.cue"],
+                "cuesmith_args": ["extra.cue"],
                 "files": {"main.cue": "a: 1\n", "extra.cue": "b: 2\n"},
             },
             mode="self",
-            mooncue_bin=fake_noop_mc,
+            cuesmith_bin=fake_noop_mc,
             cue_bin=None,
             timeout=10.0,
         )
         check(
-            "fmt_rejects_positional_file_in_mooncue_args",
+            "fmt_rejects_positional_file_in_cuesmith_args",
             not out_extra_fmt.passed and out_extra_fmt.runtime_fault,
             f"got={out_extra_fmt!r}",
         )
@@ -3908,7 +3908,7 @@ def run_self_test() -> int:
                 "files": {"main.cue": "a: 1\n"},
             },
             mode="self",
-            mooncue_bin=fake_noop_mc,
+            cuesmith_bin=fake_noop_mc,
             cue_bin=None,
             timeout=10.0,
         )
@@ -3931,7 +3931,7 @@ def run_self_test() -> int:
                     "files": {"main.cue": "a: 1\n"},
                 },
                 mode="self",
-                mooncue_bin=fake_noop_mc,
+                cuesmith_bin=fake_noop_mc,
                 cue_bin=None,
                 timeout=10.0,
             )
@@ -3983,7 +3983,7 @@ sys.exit(2)
                 "expected_json": {"m": "a: 1"},
             },
             mode="oracle",
-            mooncue_bin=fake_mc_drop_comment,
+            cuesmith_bin=fake_mc_drop_comment,
             cue_bin=str(fake_cue_diff),
             timeout=10.0,
         )
@@ -4027,7 +4027,7 @@ sys.exit(2)
                 "expected_json": {"m": "a: 1"},
             },
             mode="oracle",
-            mooncue_bin=fake_mc_good_fmt,
+            cuesmith_bin=fake_mc_good_fmt,
             cue_bin=str(fake_cue_diff),
             timeout=10.0,
         )
@@ -4039,7 +4039,7 @@ sys.exit(2)
             f"got={out_kd_clean_fmt!r}",
         )
 
-        # 5d. did_official_compare preserved when post-fmt mooncue export fails locally
+        # 5d. did_official_compare preserved when post-fmt cuesmith export fails locally
         fake_mc_post_fail = _make_fake_cli(
             bins_dir,
             "mc_post_fail",
@@ -4082,7 +4082,7 @@ sys.exit(2)
                 "expect": "ok",
                 "files": {"main.cue": "a:1\n"},
             },
-            mooncue_bin=fake_mc_post_fail,
+            cuesmith_bin=fake_mc_post_fail,
             cue_bin=str(fake_cue_ok),
             run_oracle=True,
             timeout=10.0,
@@ -4147,11 +4147,11 @@ sys.exit(2)
                 "scope": "common",
                 "kind": "export",
                 "expect": "ok",
-                "mooncue_args": ["--out", "yaml", "-e", "x"],
+                "cuesmith_args": ["--out", "yaml", "-e", "x"],
                 "files": {"_mc_yaml_rt.yaml": "x:\n  y: 1\n"},
                 "expected_json": {"y": 1},
             },
-            mooncue_bin=fake_mc_yaml,
+            cuesmith_bin=fake_mc_yaml,
             cue_bin=str(fake_cue_yaml),
             run_oracle=True,
             timeout=10.0,
@@ -4189,7 +4189,7 @@ sys.exit(2)
                     "input_order": ["main.cue", "-"],
                     "stdin": "invalid {{{",
                 },
-                mooncue_bin=fake_mc_yaml,
+                cuesmith_bin=fake_mc_yaml,
                 cue_bin=None,
                 run_oracle=False,
                 timeout=10.0,
@@ -4243,7 +4243,7 @@ sys.exit(2)
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="MoonCUE differential oracle and self-check test runner."
+        description="CueSmith differential oracle and self-check test runner."
     )
     parser.add_argument(
         "--self-test",
@@ -4257,10 +4257,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Execution mode: auto (oracle if cue found else self), self, or oracle (fail if cue missing).",
     )
     parser.add_argument(
-        "--mooncue-bin",
+        "--cuesmith-bin",
         type=Path,
         default=None,
-        help="Path to mooncue binary (default: build via scripts/build_cli.py).",
+        help="Path to cuesmith binary (default: build via scripts/build_cli.py).",
     )
     parser.add_argument(
         "--cue-bin",
@@ -4310,16 +4310,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         effective_mode = "oracle" if cue_bin is not None else "self"
 
-    mooncue_bin = resolve_mooncue_binary(args.mooncue_bin)
-    mooncue_ver = query_version([str(mooncue_bin), "--version"], timeout=args.timeout)
+    cuesmith_bin = resolve_cuesmith_binary(args.cuesmith_bin)
+    cuesmith_ver = query_version([str(cuesmith_bin), "--version"], timeout=args.timeout)
     cue_ver: str | None = None
     if effective_mode == "oracle":
         assert cue_bin is not None
         cue_ver = query_version([cue_bin, "version"], timeout=args.timeout)
 
-    print(f"=== MoonCUE Differential Oracle Runner (mode={effective_mode}) ===")
-    print(f"mooncue binary : {mooncue_bin}")
-    print(f"mooncue version: {mooncue_ver}")
+    print(f"=== CueSmith Differential Oracle Runner (mode={effective_mode}) ===")
+    print(f"cuesmith binary : {cuesmith_bin}")
+    print(f"cuesmith version: {cuesmith_ver}")
     if effective_mode == "oracle":
         print(f"cue binary     : {cue_bin}")
         print("cue version    :")
@@ -4355,7 +4355,7 @@ def main(argv: list[str] | None = None) -> int:
         outcome = run_vector(
             vec,
             mode=effective_mode,
-            mooncue_bin=mooncue_bin,
+            cuesmith_bin=cuesmith_bin,
             cue_bin=cue_bin,
             timeout=args.timeout,
         )
@@ -4369,7 +4369,7 @@ def main(argv: list[str] | None = None) -> int:
                 counts["self_common_total"] += 1
                 if outcome.passed:
                     counts["self_common_pass"] += 1
-        elif scope == "mooncue_ext":
+        elif scope == "cuesmith_ext":
             counts["ext_total"] += 1
             if outcome.passed:
                 counts["ext_pass"] += 1
@@ -4403,7 +4403,7 @@ def main(argv: list[str] | None = None) -> int:
     print("")
     if effective_mode == "oracle":
         print(
-            f"Official common subset (mooncue vs cue): "
+            f"Official common subset (cuesmith vs cue): "
             f"{counts['official_common_pass']}/{counts['official_common_total']} PASS"
         )
         if counts["self_common_total"] > 0:
@@ -4413,17 +4413,17 @@ def main(argv: list[str] | None = None) -> int:
             )
     else:
         print(
-            f"Self-check common subset (mooncue only; official cue not run): "
+            f"Self-check common subset (cuesmith only; official cue not run): "
             f"{counts['self_common_pass']}/{counts['self_common_total']} PASS"
         )
     print(
-        f"MoonCUE extensions (self): "
+        f"CueSmith extensions (self): "
         f"{counts['ext_pass']}/{counts['ext_total']} PASS"
     )
     print(
         f"Known version diffs (tracked): "
         f"{counts['known_diff_total']} "
-        f"(mooncue self-pass: {counts['known_diff_pass']}/{counts['known_diff_total']}, "
+        f"(cuesmith self-pass: {counts['known_diff_pass']}/{counts['known_diff_total']}, "
         f"oracle diverged: {counts['known_diff_oracle_diverged']})"
     )
     print(f"Total vectors executed: {len(vectors)} in {elapsed:.2f}s")
@@ -4431,7 +4431,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.report_json is not None:
         report_payload = {
             "mode": effective_mode,
-            "mooncue_version": mooncue_ver,
+            "cuesmith_version": cuesmith_ver,
             "cue_version": cue_ver,
             "suite_dir": str(args.suite_dir),
             "elapsed_seconds": round(elapsed, 3),
@@ -4440,8 +4440,8 @@ def main(argv: list[str] | None = None) -> int:
                 "official_common_total": counts["official_common_total"],
                 "self_common_pass": counts["self_common_pass"],
                 "self_common_total": counts["self_common_total"],
-                "mooncue_ext_pass": counts["ext_pass"],
-                "mooncue_ext_total": counts["ext_total"],
+                "cuesmith_ext_pass": counts["ext_pass"],
+                "cuesmith_ext_total": counts["ext_total"],
                 "known_diff_total": counts["known_diff_total"],
                 "known_diff_pass": counts["known_diff_pass"],
                 "known_diff_oracle_diverged": counts["known_diff_oracle_diverged"],

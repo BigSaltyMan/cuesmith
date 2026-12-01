@@ -1,11 +1,11 @@
 ///|
 /// Maximum absolute base-10 exponent permitted in JSON Schema numeric literals.
-const JSON_SCHEMA_MAX_ABS_EXP : Int = 1000
+const JSON_SCHEMA_MAX_ABS_EXP : Int32 = 1000
 
 ///|
 /// Maximum total decimal digits permitted when materializing an exact integer
 /// from scientific notation (e.g. `1e1000`).
-const JSON_SCHEMA_MAX_INT_DIGITS : Int = 1024
+const JSON_SCHEMA_MAX_INT_DIGITS : Int32 = 1024
 
 ///|
 /// Canonical Draft 2020-12 meta-schema URI emitted at the root of exported
@@ -15,7 +15,7 @@ const JSON_SCHEMA_2020_12_URI : String = "https://json-schema.org/draft/2020-12/
 ///|
 /// Number of scanned characters per step deducted from `EvalBudget` inside
 /// JSON whitespace, string, and number loops.
-const JSON_SCAN_STEP_STRIDE : Int = 64
+const JSON_SCAN_STEP_STRIDE : Int32 = 64
 
 ///|
 /// RE2-compatible character class equivalent to ECMAScript `.` (excludes all
@@ -28,17 +28,18 @@ const ECMA_DOT_REWRITE : String = "[^\\n\\r\\u2028\\u2029]"
 const ECMA_WS_CLASS_BODY : String = "\\t\\n\\v\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff"
 
 ///|
+#derive(Eq)
 priv enum JsonSchemaDialect {
   Draft07
   Draft2020_12
-} derive(Eq)
+}
 
 ///|
 priv struct JsonNumber {
   raw : String
   negative : Bool
   sig_digits : String
-  exp10 : Int
+  exp10 : Int32
 }
 
 ///|
@@ -128,12 +129,16 @@ fn JsonNumber::to_exact_bigint(self : JsonNumber) -> Result[BigInt, String] {
   for _ in 0..<self.exp10 {
     buf.write_char('0')
   }
-  let mag = BigInt::from_string(buf.to_string(), radix=10)
+  let mag = @string.parse_bigint(buf.to_string(), radix=10) catch {
+    _ => return Err("invalid integer literal `\{self.raw}`")
+  }
   Ok(if self.negative { -mag } else { mag })
 }
 
 ///|
-fn parse_decimal_string_norm(s : String) -> Result[(Bool, String, Int), String] {
+fn parse_decimal_string_norm(
+  s : String,
+) -> Result[(Bool, String, Int32), String] {
   let chars = s.to_array()
   let len = chars.length()
   if len == 0 {
@@ -278,13 +283,13 @@ fn JsonNumber::to_cue_lexeme(
 ///|
 priv struct JsonSchemaParser {
   chars : Array[Char]
-  mut idx : Int
-  mut offset : Int
-  mut line : Int
-  mut col : Int
+  mut idx : Int32
+  mut offset : Int32
+  mut line : Int32
+  mut col : Int32
   budget : @eval.EvalBudget
-  mut nodes : Int
-  mut scan_ticks : Int
+  mut nodes : Int32
+  mut scan_ticks : Int32
 }
 
 ///|
@@ -360,7 +365,7 @@ fn JsonSchemaParser::consume_step(
 ///|
 fn JsonSchemaParser::tick_scan_chars(
   self : JsonSchemaParser,
-  count : Int,
+  count : Int32,
 ) -> Unit raise SchemaError {
   if count <= 0 {
     return
@@ -410,7 +415,7 @@ fn JsonSchemaParser::parse_u4(
   self : JsonSchemaParser,
   path : Array[String],
   esc_start : @syntax.Position,
-) -> Int raise SchemaError {
+) -> Int32 raise SchemaError {
   let mut val = 0
   for _ in 0..<4 {
     match self.advance() {
@@ -979,7 +984,7 @@ fn detect_dialect_uri(
 
 ///|
 /// Validates a regex pattern against the verified ECMAScript / RE2 common
-/// subset and compiles it with MoonCUE's linear-time regex engine.
+/// subset and compiles it with CueSmith's linear-time regex engine.
 ///
 /// When `for_import` is `true` (ECMAScript -> RE2), unescaped `.` outside
 /// `[...]` is rewritten to `[^\n\r\u2028\u2029]` and `\s`/`\S` are rewritten
@@ -1404,7 +1409,7 @@ fn escape_re2_literal(s : String) -> String {
 }
 
 ///|
-fn decode_utf8_bytes(bytes : Array[Int]) -> Result[String, String] {
+fn decode_utf8_bytes(bytes : Array[Int32]) -> Result[String, String] {
   let buf = StringBuilder()
   let len = bytes.length()
   let mut i = 0
@@ -1498,7 +1503,7 @@ fn percent_decode_fragment(
       }
     }
     if chars[i] == '%' {
-      let bytes : Array[Int] = []
+      let bytes : Array[Int32] = []
       while i < len && chars[i] == '%' {
         ticks += 1
         if ticks >= JSON_SCAN_STEP_STRIDE {
@@ -1671,7 +1676,7 @@ fn parse_ref_pointer(
 }
 
 ///|
-fn parse_rfc6901_array_index(seg : String) -> Int? {
+fn parse_rfc6901_array_index(seg : String) -> Int32? {
   let chars = seg.to_array()
   if chars.is_empty() {
     return None
@@ -1769,7 +1774,7 @@ priv enum CuePrec {
 priv struct CueChunk {
   text : String
   prec : CuePrec
-  bytes : Int
+  bytes : Int32
 }
 
 ///|
@@ -1837,11 +1842,12 @@ fn emit_cue_field_label(name : String) -> String {
 }
 
 ///|
+#derive(Eq)
 priv enum NumTypeMode {
   NumNone
   NumInteger
   NumAny
-} derive(Eq)
+}
 
 ///|
 priv struct RefDefEntry {
@@ -1870,10 +1876,10 @@ priv struct SchemaImporter {
   raw_ref_cache : Map[String, (String, String)]
   validated_raw_refs : Map[String, String]
   used_def_names : Map[String, Bool]
-  next_def_suffix : Map[String, Int]
+  next_def_suffix : Map[String, Int32]
   def_queue : Array[RefDefEntry]
   hoisted_defs : Array[(String, String)]
-  mut next_hoist_id : Int
+  mut next_hoist_id : Int32
   unguarded_graph : Map[String, Array[(String, Array[String], @syntax.Span)]]
   unguarded_edge_set : Map[String, Map[String, Bool]]
   pending_def_validations : Array[(String, Array[String], JsonNode)]
@@ -1969,7 +1975,7 @@ fn SchemaImporter::new(
   dialect : JsonSchemaDialect,
   root_def_name : String,
   budget : @eval.EvalBudget,
-  validate_only? : Bool = false,
+  validate_only~ : Bool = false,
 ) -> SchemaImporter raise SchemaError {
   let pkg_aliases : Map[String, String] = Map([])
   if !validate_only {
@@ -2048,7 +2054,7 @@ fn SchemaImporter::charge_output_i64(
 ///|
 fn SchemaImporter::charge_output(
   self : SchemaImporter,
-  add_bytes : Int,
+  add_bytes : Int32,
 ) -> Unit raise SchemaError {
   if add_bytes > 0 {
     self.charge_output_i64(add_bytes.to_int64())
@@ -2058,7 +2064,7 @@ fn SchemaImporter::charge_output(
 ///|
 fn SchemaImporter::refund_output(
   self : SchemaImporter,
-  sub_bytes : Int,
+  sub_bytes : Int32,
 ) -> Unit {
   if self.validate_only || sub_bytes <= 0 {
     return
@@ -2482,7 +2488,7 @@ fn SchemaImporter::check_unguarded_cycles(
   self : SchemaImporter,
 ) -> Unit raise SchemaError {
   // 0 = unvisited, 1 = visiting (on stack), 2 = done
-  let state : Map[String, Int] = Map([])
+  let state : Map[String, Int32] = Map([])
   let keys : Array[String] = []
   for entry in self.unguarded_graph {
     keys.push(entry.0)
@@ -2491,7 +2497,7 @@ fn SchemaImporter::check_unguarded_cycles(
   fn dfs(
     u : String,
     graph : Map[String, Array[(String, Array[String], @syntax.Span)]],
-    st : Map[String, Int],
+    st : Map[String, Int32],
     budget : @eval.EvalBudget,
   ) -> Unit raise SchemaError {
     match budget.consume_step() {
@@ -2597,7 +2603,7 @@ fn extract_schema_doc_comments(node : JsonNode) -> Array[String] {
 fn json_node_hash(
   node : JsonNode,
   budget : @eval.EvalBudget,
-) -> Int raise SchemaError {
+) -> Int32 raise SchemaError {
   match budget.consume_step() {
     Err(e) => raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
     Ok(_) => ()
@@ -2945,7 +2951,7 @@ fn SchemaImporter::scan_draft07_ref_siblings(
   self : SchemaImporter,
   node : JsonNode,
   path : Array[String],
-  skip_self_defs? : Bool = false,
+  skip_self_defs~ : Bool = false,
 ) -> Unit raise SchemaError {
   match self.budget.consume_step() {
     Err(e) => raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
@@ -3981,7 +3987,7 @@ fn SchemaImporter::compile_schema(
           Ok(_) => ()
         }
         if self.dialect == Draft07 {
-          let buckets : Map[Int, Array[JsonNode]] = Map([])
+          let buckets : Map[Int32, Array[JsonNode]] = Map([])
           for i, item in items {
             let h = json_node_hash(item, self.budget)
             match buckets.get(h) {
@@ -4245,7 +4251,7 @@ fn SchemaImporter::build_array_branch(
           raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
         Ok(_) => ()
       }
-      let active_lens : Array[Int] = []
+      let active_lens : Array[Int32] = []
       let mut prefix_dead = false
       for len in 0..<=k {
         if len > 0 && prefix_chunks[len - 1].text == "_|_" {
@@ -4286,11 +4292,11 @@ fn SchemaImporter::build_array_branch(
         // Compute exact usage count of each prefix item across active branches
         // in O(k) via suffix counts, and verify remaining `Int64` output budget
         // BEFORE allocating any length branch `StringBuilder`!
-        let len_freq : Array[Int] = Array::make(k + 1, 0)
+        let len_freq : Array[Int32] = Array::make(k + 1, 0)
         for len in active_lens {
           len_freq[len] += 1
         }
-        let uses : Array[Int] = Array::make(k, 0)
+        let uses : Array[Int32] = Array::make(k, 0)
         let mut suffix_cnt = len_freq[k]
         let mut idx = k - 1
         while idx >= 0 {
@@ -4664,7 +4670,7 @@ fn SchemaImporter::build_object_branch(
 /// unguarded `$ref` cycles while enforcing `limits`.
 pub fn import_json_schema(
   schema_json : String,
-  def_name? : String = "#Schema",
+  def_name~ : String = "#Schema",
   limits? : @eval.EvalLimits,
 ) -> Result[String, Array[@eval.CueError]] {
   if !is_valid_cue_def_name(def_name) {
@@ -5036,9 +5042,9 @@ fn check_runtime_errors_in_value(
 fn unwrap_ast_with_close_depth(
   expr : @syntax.Expr,
   budget : @eval.EvalBudget,
-  start_depth : Int,
+  start_depth : Int32,
   allow_close : Bool,
-) -> (@syntax.Expr, Bool, Int) raise SchemaError {
+) -> (@syntax.Expr, Bool, Int32) raise SchemaError {
   let mut cur = expr
   let mut saw_close = false
   let max_depth = budget.limits().max_depth
@@ -5099,7 +5105,7 @@ fn unwrap_ast_with_close_depth(
 fn unwrap_ast_expr(
   expr : @syntax.Expr,
   budget : @eval.EvalBudget,
-  allow_close? : Bool = true,
+  allow_close~ : Bool = true,
 ) -> @syntax.Expr raise SchemaError {
   unwrap_ast_with_close_depth(expr, budget, budget.current_depth(), allow_close).0
 }
@@ -5142,20 +5148,20 @@ fn import_spec_alias(spec : @syntax.ImportSpec) -> String {
 
 ///|
 priv struct FileExpr {
-  file_idx : Int
+  file_idx : Int32
   expr : @syntax.Expr
 }
 
 ///|
 priv struct ScopedFileExpr {
-  file_idx : Int
+  file_idx : Int32
   expr : @syntax.Expr
   scope : LocalDefScope
 }
 
 ///|
 priv struct FileDecl {
-  file_idx : Int
+  file_idx : Int32
   decl : @syntax.Decl
   scope : LocalDefScope
 }
@@ -5319,14 +5325,14 @@ fn collect_local_struct_bindings(
 
 ///|
 priv enum LocalDefBinding {
-  Resolved(Array[FileExpr], Int)
+  Resolved(Array[FileExpr], Int32)
   Shadowed
 }
 
 ///|
 priv struct LocalDefScope {
-  id : Int
-  parent_id : Int
+  id : Int32
+  parent_id : Int32
   shadowed_defs : Map[String, Bool]
   enclosing_locals : Map[String, Bool]
   defs : Map[String, LocalDefBinding]
@@ -5344,7 +5350,7 @@ fn empty_local_def_scope() -> LocalDefScope {
 }
 
 ///|
-fn leave_depth_n(budget : @eval.EvalBudget, count : Int) -> Unit {
+fn leave_depth_n(budget : @eval.EvalBudget, count : Int32) -> Unit {
   for _ in 0..<count {
     budget.leave_depth()
   }
@@ -5353,8 +5359,8 @@ fn leave_depth_n(budget : @eval.EvalBudget, count : Int) -> Unit {
 ///|
 fn enter_depth_to(
   budget : @eval.EvalBudget,
-  target_depth : Int,
-) -> Int raise SchemaError {
+  target_depth : Int32,
+) -> Int32 raise SchemaError {
   let mut entered = 0
   while budget.current_depth() < target_depth {
     match budget.enter_depth() {
@@ -5387,13 +5393,13 @@ fn SchemaExporter::extract_struct_decls_from_ast(
   visited : Map[String, Bool],
 ) -> (Array[FileDecl], Array[String], Bool) raise SchemaError {
   let raw_blocks : Array[
-    (Int, Array[@syntax.Decl], LocalDefScope, Array[String]),
+    (Int32, Array[@syntax.Decl], LocalDefScope, Array[String]),
   ] = []
   let aliases : Array[String] = []
   let mut incomplete = false
   let max_depth = self.budget.limits().max_depth
   let base_depth = self.budget.current_depth()
-  let stack : Array[(Int, @syntax.Expr, LocalDefScope, Int)] = [
+  let stack : Array[(Int32, @syntax.Expr, LocalDefScope, Int32)] = [
     (fe.file_idx, fe.expr, local_scope, 0),
   ]
   while !stack.is_empty() {
@@ -5556,7 +5562,7 @@ fn SchemaExporter::extract_struct_decls_from_ast(
   // Pass 1: count across blocks which local `#Def`/`_#Def` names are declared
   // in multiple unified struct blocks and whether any block contains an Embed,
   // Comprehension, or dynamic field label.
-  let def_decl_block_count : Map[String, Int] = Map([])
+  let def_decl_block_count : Map[String, Int32] = Map([])
   let mut any_block_complex = false
   for block in raw_blocks {
     let (_, decls, _, _) = block
@@ -5694,7 +5700,7 @@ fn ast_expr_references_def(
 ) -> Bool raise SchemaError {
   let max_depth = budget.limits().max_depth
   let base_depth = budget.current_depth()
-  let stack : Array[(@syntax.Expr, Map[String, Bool], Int)] = [
+  let stack : Array[(@syntax.Expr, Map[String, Bool], Int32)] = [
     (expr, shadowed, 0),
   ]
   while !stack.is_empty() {
@@ -5787,7 +5793,7 @@ fn ast_expr_references_any_def(
 ) -> Bool raise SchemaError {
   let max_depth = budget.limits().max_depth
   let base_depth = budget.current_depth()
-  let stack : Array[(@syntax.Expr, Int)] = [(expr, 0)]
+  let stack : Array[(@syntax.Expr, Int32)] = [(expr, 0)]
   while !stack.is_empty() {
     let (cur, depth) = stack.pop().unwrap()
     match budget.consume_step() {
@@ -5908,7 +5914,7 @@ fn collect_free_idents_in_expr(
   bound : Map[String, Bool],
   out : Array[(String, @syntax.IdentKind, Bool)],
   budget : @eval.EvalBudget,
-  is_selector_target? : Bool = false,
+  is_selector_target~ : Bool = false,
 ) -> Unit raise SchemaError {
   match budget.consume_step() {
     Err(e) => raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
@@ -6123,7 +6129,7 @@ priv struct SchemaExporter {
   file_imports : Array[Map[String, Bool]]
   def_to_key : Map[String, String]
   used_def_keys : Map[String, Bool]
-  next_def_key_suffix : Map[String, Int]
+  next_def_key_suffix : Map[String, Int32]
   needed_defs : Array[String]
   needed_set : Map[String, Bool]
   mut active_def : String?
@@ -6180,7 +6186,7 @@ fn SchemaExporter::new(
 ///|
 fn SchemaExporter::register_scope_unchecked(
   self : SchemaExporter,
-  parent_id : Int,
+  parent_id : Int32,
   shadowed_defs : Map[String, Bool],
   enclosing_locals : Map[String, Bool],
   defs : Map[String, LocalDefBinding],
@@ -6277,7 +6283,7 @@ fn SchemaExporter::scope_has_enclosing_local(
 ///|
 fn SchemaExporter::is_close_shadowed_in_scope(
   self : SchemaExporter,
-  file_idx : Int,
+  file_idx : Int32,
   scope : LocalDefScope,
 ) -> Bool {
   if self.scope_has_enclosing_local(scope, "close") ||
@@ -6582,7 +6588,7 @@ fn SchemaExporter::extract_concrete_json_default(
 fn SchemaExporter::validate_deferred_ast_scope(
   self : SchemaExporter,
   expr : @syntax.Expr,
-  file_idx : Int,
+  file_idx : Int32,
   path : Array[String],
   local_scope : LocalDefScope,
 ) -> Unit raise SchemaError {
@@ -6663,7 +6669,7 @@ fn SchemaExporter::export_deferred_ast_expr_at_depth(
   path : Array[String],
   local_scope : LocalDefScope,
   close_structs : Bool,
-  target_depth : Int,
+  target_depth : Int32,
 ) -> JsVal raise SchemaError {
   let extra = enter_depth_to(self.budget, target_depth - 1)
   defer leave_depth_n(self.budget, extra)
@@ -6729,8 +6735,8 @@ fn SchemaExporter::export_deferred_ast_expr(
           ),
         )
       }
-      let branches : Array[(@syntax.Expr, Bool, Int)] = []
-      let work : Array[(@syntax.Expr, Bool, Int)] = [
+      let branches : Array[(@syntax.Expr, Bool, Int32)] = []
+      let work : Array[(@syntax.Expr, Bool, Int32)] = [
         (r, eff_close, next_d),
         (l, eff_close, next_d),
       ]
@@ -7039,7 +7045,7 @@ fn SchemaExporter::export_struct(
   ast_hint : FileExpr?,
   path : Array[String],
   local_scope : LocalDefScope,
-  is_root_struct? : Bool = false,
+  is_root_struct~ : Bool = false,
   root_decls? : Array[FileDecl],
 ) -> JsVal raise SchemaError {
   // Check aliased patterns (key-dependent values cannot be represented in JSON Schema)
@@ -8074,7 +8080,7 @@ fn SchemaExporter::export_constrained(
 }
 
 ///|
-fn js_scalar_kind_rank(v : JsVal) -> Int {
+fn js_scalar_kind_rank(v : JsVal) -> Int32 {
   match v {
     JsNull => 0
     JsBool(false) => 1
@@ -8087,7 +8093,7 @@ fn js_scalar_kind_rank(v : JsVal) -> Int {
 }
 
 ///|
-fn compare_js_scalar(a : JsVal, b : JsVal) -> Int {
+fn compare_js_scalar(a : JsVal, b : JsVal) -> Int32 {
   let ra = js_scalar_kind_rank(a)
   let rb = js_scalar_kind_rank(b)
   if ra != rb {
@@ -8202,7 +8208,7 @@ fn SchemaExporter::export_disjunction(
         local_scope,
       )
       let max_depth = self.budget.limits().max_depth
-      let work : Array[(@syntax.Expr, Int)] = [
+      let work : Array[(@syntax.Expr, Int32)] = [
         (h_fe.expr, self.budget.current_depth()),
       ]
       while !work.is_empty() {
@@ -8391,7 +8397,7 @@ fn SchemaExporter::export_value(
 }
 
 ///|
-fn js_schema_key_rank(k : String) -> Int {
+fn js_schema_key_rank(k : String) -> Int32 {
   match k {
     "$schema" => 0
     "$defs" => 1
@@ -8401,7 +8407,7 @@ fn js_schema_key_rank(k : String) -> Int {
 }
 
 ///|
-fn compare_schema_obj_keys(a : String, b : String) -> Int {
+fn compare_schema_obj_keys(a : String, b : String) -> Int32 {
   let ra = js_schema_key_rank(a)
   let rb = js_schema_key_rank(b)
   if ra != rb {
@@ -8415,7 +8421,7 @@ fn compare_schema_obj_keys(a : String, b : String) -> Int {
 fn JsonWriter::write_js_val(
   self : JsonWriter,
   val : JsVal,
-  level : Int,
+  level : Int32,
   sort_schema_keys : Bool,
 ) -> Unit raise ExportFail {
   match self.budget.consume_step() {
@@ -8529,7 +8535,7 @@ pub fn export_json_schema_files_with_config(
   files : Array[@syntax.File],
   config : @eval.EvalConfig,
   def_name? : String,
-  indent? : Int,
+  indent? : Int32,
 ) -> Result[String, Array[@eval.CueError]] {
   let budget = @eval.EvalBudget::new(config.limits)
   let top_info = collect_top_level_ast_info(files)
@@ -8829,7 +8835,7 @@ pub fn export_json_schema_with_config(
   cue_source : String,
   config : @eval.EvalConfig,
   def_name? : String,
-  indent? : Int,
+  indent? : Int32,
 ) -> Result[String, Array[@eval.CueError]] {
   match check_total_source_bytes([cue_source], config.limits) {
     Err(errs) => return Err(errs)
@@ -8852,7 +8858,7 @@ pub fn export_json_schema(
   cue_source : String,
   def_name? : String,
   limits? : @eval.EvalLimits,
-  indent? : Int,
+  indent? : Int32,
 ) -> Result[String, Array[@eval.CueError]] {
   let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
   export_json_schema_with_config(

@@ -1,8 +1,8 @@
 # Built-in Functions and Standard Library Reference
 
-This document is the source-verified reference for every global built-in function (`eval/eval.mbt`) and standard library package (`builtins/`) implemented in MoonCUE (`BigSaltyMan/mooncue` v0.1.0).
+This document is the source-verified reference for every global built-in function (`eval/eval.mbt`) and standard library package (`builtins/`) implemented in CueSmith (`BigSaltyMan/cuesmith` v0.1.0).
 
-All standard library packages are wired automatically when using the root facade (`@mooncue.eval`, `@mooncue.eval_all`, `@mooncue.vet*`, `@mooncue.export*`), the CLI (`mooncue`), or `@builtins.default_eval_config(limits?)`.
+All standard library packages are wired automatically when using the root facade (`@cuesmith.eval`, `@cuesmith.eval_all`, `@cuesmith.vet*`, `@cuesmith.export*`), the CLI (`cuesmith`), or `@builtins.default_eval_config(limits?)`.
 
 ---
 
@@ -203,13 +203,13 @@ import "struct"
 
 `import "regexp"` (`builtins/net_time_regexp.mbt`)
 
-Uses MoonCUE's pure-MoonBit RE2-compatible Thompson NFA engine (`eval/regex.mbt`, `eval/regex_unicode.mbt`, Unicode 16.0.0) with linear `O(states * chars)` execution and zero backtracking.
+Uses CueSmith's pure-MoonBit RE2-compatible Thompson NFA engine (`eval/regex.mbt`, `eval/regex_unicode.mbt`, Unicode 16.0.0) with linear `O(states * chars)` execution and zero backtracking.
 
 | Symbol | Signature | Kind | Semantics & Notes |
 | --- | --- | --- | --- |
 | `regexp.Match` | `(pattern: string, s: string) -> bool` | Function | Unanchored substring match of `pattern` against `s` (use `^...$` for full-string match). |
 | `regexp.Find` | `(pattern: string, s: string) -> string` | Function | Returns the leftmost-first match substring, or `_|_` (`ValueConflict: "no match"`) if unmatched. |
-| `regexp.Valid` | `validator(string)` / `(pattern: string) -> true \| _\|_` | Validator & Function | Bare validator (`regexp.Valid`) or 1-arg call validating that `pattern` compiles under MoonCUE's RE2 NFA compiler. |
+| `regexp.Valid` | `validator(string)` / `(pattern: string) -> true \| _\|_` | Validator & Function | Bare validator (`regexp.Valid`) or 1-arg call validating that `pattern` compiles under CueSmith's RE2 NFA compiler. |
 
 ```cue
 import "regexp"
@@ -248,7 +248,7 @@ pretty:   json.Indent(encoded, "", "  ")
 
 `import "encoding/yaml"` (`builtins/encoding.mbt`)
 
-Operates on MoonCUE's single-document YAML 1.2 Core Schema subset with string mapping keys (`codec/yaml.mbt`).
+Operates on CueSmith's single-document YAML 1.2 Core Schema subset with string mapping keys (`codec/yaml.mbt`).
 
 | Symbol | Signature | Kind | Semantics & Notes |
 | --- | --- | --- | --- |
@@ -387,7 +387,7 @@ okDate: time.Format("2026-11-27", time.DateOnly) // true
 
 Validators (`matchN`, `strings.MinRunes`/`MaxRunes`, `list.MinItems`/`MaxItems`/`UniqueItems`, `math.MultipleOf`, `struct.MinFields`/`MaxFields`, `regexp.Valid`, `encoding/json.Validate`, `encoding/yaml.Validate`, `net.*`, `time.Time`/`Duration`/`Format`) produce `@eval.Value::Constrained(base, constraints)` values during unification:
 
-1. **Non-concrete schemas stay valid**: Unifying a validator with an abstract type (e.g., `name: string & strings.MinRunes(3)`) keeps the constraint pending so incomplete schemas remain inspectable with `mooncue eval` / `mooncue def`.
-2. **Determined checks run automatically**: `@mooncue.eval` and `@mooncue.eval_all` run `@eval.validate_determined_constraints`, surfacing failures as soon as the constrained value is determined (for example, `"ab" & strings.MinRunes(3)` immediately reports `ValueConflict` at its exact field path).
+1. **Non-concrete schemas stay valid**: Unifying a validator with an abstract type (e.g., `name: string & strings.MinRunes(3)`) keeps the constraint pending so incomplete schemas remain inspectable with `cuesmith eval` / `cuesmith def`.
+2. **Determined checks run automatically**: `@cuesmith.eval` and `@cuesmith.eval_all` run `@eval.validate_determined_constraints`, surfacing failures as soon as the constrained value is determined (for example, `"ab" & strings.MinRunes(3)` immediately reports `ValueConflict` at its exact field path).
 3. **Disjunction pruning before default selection**: During `@eval.resolve_default` and `@codec.check_concrete`, disjunction branches whose concrete candidates violate attached validators are pruned *before* defaults are selected.
-4. **Full concreteness validation**: `@mooncue.vet*` and `@mooncue.export*` validate every constraint against deeply concrete values, reporting structured errors with exact field paths.
+4. **Full concreteness validation**: `@cuesmith.vet*` and `@cuesmith.export*` validate every constraint against deeply concrete values, reporting structured errors with exact field paths.

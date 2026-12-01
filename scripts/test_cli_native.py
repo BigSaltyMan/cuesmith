@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-subprocess end-to-end tests for the MoonCUE native CLI binary."""
+"""Real-subprocess end-to-end tests for the CueSmith native CLI binary."""
 
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ def build_native_cli() -> Path:
     meta = json.loads(proc.stdout)
     binary = Path(meta["binary"])
     assert binary.is_file(), f"built binary does not exist: {binary}"
+    expected_name = "cuesmith.exe" if os.name == "nt" else "cuesmith"
+    assert binary.name == expected_name, f"unexpected binary name: {binary.name}"
     assert meta["mode"] == "release", f"unexpected mode: {meta}"
     return binary
 
@@ -60,14 +62,14 @@ def test_meta_and_usage(binary: Path, tmp: Path) -> None:
     # version
     p = run_cli(binary, ["version"], cwd=tmp)
     assert p.returncode == 0, p.stderr
-    assert p.stdout == b"mooncue 0.1.0\n", p.stdout
+    assert p.stdout == b"cuesmith 0.1.0\n", p.stdout
     assert p.stderr == b""
     assert_lf_only(p.stdout, "version")
 
     # --help
     p = run_cli(binary, ["--help"], cwd=tmp)
     assert p.returncode == 0, p.stderr
-    assert b"Usage:" in p.stdout or b"mooncue" in p.stdout
+    assert b"Usage:" in p.stdout and b"cuesmith" in p.stdout
     assert_lf_only(p.stdout, "--help")
 
     # no args -> exit 2
@@ -96,7 +98,7 @@ def test_meta_and_usage(binary: Path, tmp: Path) -> None:
     assert p.returncode == 2, f"expected exit 2 for help unknown, got {p.returncode}"
     p = run_cli(binary, ["help", "vet"], cwd=tmp)
     assert p.returncode == 0, p.stderr
-    assert b"mooncue vet" in p.stdout
+    assert b"cuesmith vet" in p.stdout
 
 
 def test_eval(binary: Path, tmp: Path) -> None:
@@ -330,7 +332,7 @@ def test_def_stdlib_validators(binary: Path, tmp: Path) -> None:
     def_out = p_def.stdout
     assert b"strings" in def_out, def_out
 
-    # Re-evaluate `def` stdout via `mooncue eval -c` with invalid vs valid data
+    # Re-evaluate `def` stdout via `cuesmith eval -c` with invalid vs valid data
     re_eval_file = tmp / "re_eval_def.cue"
     re_eval_file.write_bytes(def_out)
 
@@ -604,11 +606,13 @@ def _win_set_dacl_sddl(path: Path, sddl: str) -> None:
         kernel32.LocalFree(sd)
 
 
-def _assert_no_mooncue_temp_files(directory: Path, label: str) -> None:
+def _assert_no_cuesmith_temp_files(directory: Path, label: str) -> None:
     leftovers = [
         p.name
         for p in directory.iterdir()
-        if p.name.startswith(".mooncue_tmp_") or p.name.startswith(".mooncue_bak_")
+        if p.name.startswith(".cuesmith_tmp_")
+        or p.name.startswith(".cuesmith_bak_")
+        or p.name.startswith("cuesmith_")
     ]
     assert not leftovers, f"{label}: leftover temp/backup files found: {leftovers}"
 
@@ -665,7 +669,7 @@ def _test_fmt_windows_acl_and_rollback(binary: Path, tmp: Path) -> None:
         f"  before: {sddl_before}\n"
         f"  after:  {sddl_after}"
     )
-    _assert_no_mooncue_temp_files(acl_dir, "win_acl_dir")
+    _assert_no_cuesmith_temp_files(acl_dir, "win_acl_dir")
 
     # (b) Locked target (open with FILE_SHARE_READ only, no write/delete sharing):
     #     `fmt` can read target, ReplaceFileW fails -> exit 2, target intact, no leftovers
@@ -693,7 +697,7 @@ def _test_fmt_windows_acl_and_rollback(binary: Path, tmp: Path) -> None:
         )
         assert len(p_lock.stderr) > 0
         assert locked_file.read_bytes() == orig_bytes, "locked target was corrupted!"
-        _assert_no_mooncue_temp_files(lock_dir, "win_lock_dir")
+        _assert_no_cuesmith_temp_files(lock_dir, "win_lock_dir")
     finally:
         kernel32.CloseHandle(h)
 
@@ -710,7 +714,7 @@ def _test_fmt_windows_acl_and_rollback(binary: Path, tmp: Path) -> None:
         )
         assert len(p_ro.stderr) > 0
         assert ro_file.read_bytes() == orig_bytes, "read-only target was corrupted!"
-        _assert_no_mooncue_temp_files(ro_dir, "win_ro_dir")
+        _assert_no_cuesmith_temp_files(ro_dir, "win_ro_dir")
     finally:
         kernel32.SetFileAttributesW(str(ro_file), FILE_ATTRIBUTE_NORMAL)
 
@@ -816,12 +820,12 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
     # help topics
     p_h_imp = run_cli(binary, ["help", "import-schema"], cwd=schema_dir)
     assert p_h_imp.returncode == 0, p_h_imp.stderr
-    assert b"mooncue import-schema" in p_h_imp.stdout
+    assert b"cuesmith import-schema" in p_h_imp.stdout
     assert_lf_only(p_h_imp.stdout, "help import-schema")
 
     p_h_exp = run_cli(binary, ["help", "export-schema"], cwd=schema_dir)
     assert p_h_exp.returncode == 0, p_h_exp.stderr
-    assert b"mooncue export-schema" in p_h_exp.stdout
+    assert b"cuesmith export-schema" in p_h_exp.stdout
     assert_lf_only(p_h_exp.stdout, "help export-schema")
 
     # 1. import-schema examples/json-schema-import/service.schema.json -d #Service -o <tmp>/service.cue
@@ -844,7 +848,7 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
     cue_bytes = out_cue.read_bytes()
     assert_lf_only(cue_bytes, "import-schema -o file")
     assert b"#Service:" in cue_bytes, cue_bytes
-    _assert_no_mooncue_temp_files(schema_dir, "import-schema -o")
+    _assert_no_cuesmith_temp_files(schema_dir, "import-schema -o")
 
     p_vet_ok = run_cli(
         binary,
@@ -894,7 +898,7 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
     assert keep_cue.read_bytes() == sentinel_cue, (
         "import-schema failure clobbered existing -o target!"
     )
-    _assert_no_mooncue_temp_files(schema_dir, "import-schema fail")
+    _assert_no_cuesmith_temp_files(schema_dir, "import-schema fail")
 
     # 3. export-schema on multi-file CUE with separate per-file imports & `let` bindings
     #    using `-d #Def --indent 2 -o <tmp>/out.schema.json`
@@ -946,7 +950,7 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
     assert parsed_schema["properties"]["name"]["minLength"] == 3, parsed_schema
     assert parsed_schema["properties"]["name"]["maxLength"] == 12, parsed_schema
     assert parsed_schema["properties"]["tags"]["maxItems"] == 4, parsed_schema
-    _assert_no_mooncue_temp_files(schema_dir, "export-schema -o")
+    _assert_no_cuesmith_temp_files(schema_dir, "export-schema -o")
 
     # 4. export-schema fail-closed on `bytes` returns exit 1 without clobbering `-o`
     bytes_cue = schema_dir / "bytes_only.cue"
@@ -966,7 +970,7 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
     assert keep_schema.read_bytes() == sentinel_json, (
         "export-schema failure clobbered existing -o target!"
     )
-    _assert_no_mooncue_temp_files(schema_dir, "export-schema fail")
+    _assert_no_cuesmith_temp_files(schema_dir, "export-schema fail")
 
     # 5. Usage/prefix errors -> exit 2
     p_u1 = run_cli(binary, ["import-schema"], cwd=schema_dir)
@@ -1002,7 +1006,7 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
         assert stat.S_ISFIFO(os.lstat(fifo_path).st_mode), (
             "export-schema replaced FIFO instead of preserving it"
         )
-        _assert_no_mooncue_temp_files(fifo_dir, "posix_fifo export-schema")
+        _assert_no_cuesmith_temp_files(fifo_dir, "posix_fifo export-schema")
 
         # fmt <fifo>: feed unformatted CUE via a writer thread so fmt reads it
         # and attempts atomic write-back -> exit 2, FIFO remains a FIFO
@@ -1045,7 +1049,7 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
         assert stat.S_ISFIFO(os.lstat(fifo_path).st_mode), (
             "fmt replaced FIFO instead of preserving it"
         )
-        _assert_no_mooncue_temp_files(fifo_dir, "posix_fifo fmt")
+        _assert_no_cuesmith_temp_files(fifo_dir, "posix_fifo fmt")
     else:
         print(
             "NOTE: os.mkfifo unavailable on this platform; skipping POSIX FIFO atomic-write check"
@@ -1064,7 +1068,7 @@ def main() -> int:
         test_unicode_and_error_edges,
         test_schema_commands,
     ]
-    with tempfile.TemporaryDirectory(prefix="mooncue_cli_e2e_") as td:
+    with tempfile.TemporaryDirectory(prefix="cuesmith_cli_e2e_") as td:
         tmp = Path(td)
         for fn in tests:
             fn(binary, tmp)

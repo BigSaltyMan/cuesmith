@@ -1,4 +1,5 @@
 import {
-  "BigSaltyMan/mooncue/eval",
-  "BigSaltyMan/mooncue/syntax",
+  "BigSaltyMan/cuesmith/eval",
+  "BigSaltyMan/cuesmith/syntax",
+  "moonbitlang/core/string",
 }

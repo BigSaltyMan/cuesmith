@@ -1,7 +1,7 @@
 import {
-  "BigSaltyMan/mooncue",
-  "BigSaltyMan/mooncue/builtins",
-  "BigSaltyMan/mooncue/codec",
-  "BigSaltyMan/mooncue/eval",
-  "BigSaltyMan/mooncue/syntax",
+  "BigSaltyMan/cuesmith",
+  "BigSaltyMan/cuesmith/builtins",
+  "BigSaltyMan/cuesmith/codec",
+  "BigSaltyMan/cuesmith/eval",
+  "BigSaltyMan/cuesmith/syntax",
 }

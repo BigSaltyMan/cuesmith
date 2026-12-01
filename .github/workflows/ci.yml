@@ -36,30 +36,33 @@ jobs:
 
       - name: Check public interface (.mbti) baseline
         run: |
-          moon info
+          moon info --frozen
           git diff --exit-code -- '*.mbti'
           test -z "$(git ls-files --others --exclude-standard -- '*.mbti')"
 
       - name: Verify Unicode 16.0.0 regex tables
         run: python3 scripts/gen_regex_unicode.py --check
 
+      - name: Run CLI build atomic-copy self-tests
+        run: python3 scripts/build_cli.py --self-test
+
       - name: Run differential oracle harness self-tests
         run: python3 scripts/differential_oracle.py --self-test
 
       - name: Check packages (wasm-gc)
-        run: moon check --deny-warn --target wasm-gc
+        run: moon check --frozen --deny-warn --target wasm-gc
 
       - name: Run tests (wasm-gc)
         run: moon test --target wasm-gc
 
       - name: Check packages (js)
-        run: moon check --deny-warn --target js
+        run: moon check --frozen --deny-warn --target js
 
       - name: Run tests (js)
         run: moon test --target js
 
       - name: Check packages (native)
-        run: moon check --deny-warn --target native
+        run: moon check --frozen --deny-warn --target native
 
       - name: Run tests (native)
         run: moon test --target native
@@ -113,19 +116,29 @@ jobs:
           moon version --all
           python --version
 
+      - name: Run CLI build atomic-copy self-tests (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 scripts/build_cli.py --self-test
+
+      - name: Run CLI build atomic-copy self-tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/build_cli.py --self-test
+
       - name: Build native CLI (Linux / macOS)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           BIN="$(python3 scripts/build_cli.py)"
-          echo "MOONCUE_BIN=$BIN" >> "$GITHUB_ENV"
+          echo "CUESMITH_BIN=$BIN" >> "$GITHUB_ENV"
 
       - name: Build native CLI (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $bin = (python scripts/build_cli.py).Trim()
-          Add-Content -Path $env:GITHUB_ENV -Value "MOONCUE_BIN=$bin"
+          Add-Content -Path $env:GITHUB_ENV -Value "CUESMITH_BIN=$bin"
 
       - name: Run native CLI E2E tests (Linux / macOS)
         if: runner.os != 'Windows'
@@ -140,12 +153,12 @@ jobs:
       - name: Run differential oracle self-check (Linux / macOS)
         if: runner.os != 'Windows'
         shell: bash
-        run: python3 scripts/differential_oracle.py --mode self --mooncue-bin "$MOONCUE_BIN"
+        run: python3 scripts/differential_oracle.py --mode self --cuesmith-bin "$CUESMITH_BIN"
 
       - name: Run differential oracle self-check (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: python scripts/differential_oracle.py --mode self --mooncue-bin "$env:MOONCUE_BIN"
+        run: python scripts/differential_oracle.py --mode self --cuesmith-bin "$env:CUESMITH_BIN"
 
   differential-oracle:
     runs-on: ubuntu-latest
@@ -166,7 +179,7 @@ jobs:
       - name: Build native CLI
         run: |
           BIN="$(python3 scripts/build_cli.py)"
-          echo "MOONCUE_BIN=$BIN" >> "$GITHUB_ENV"
+          echo "CUESMITH_BIN=$BIN" >> "$GITHUB_ENV"
 
       - name: Install pinned official CUE v0.12.1
         run: |
@@ -186,12 +199,12 @@ jobs:
         run: |
           moon version --all
           cue version
-          "$MOONCUE_BIN" --version
+          "$CUESMITH_BIN" --version
 
       - name: Run differential oracle against official CUE v0.12.1
-        run: python3 scripts/differential_oracle.py --mode oracle --mooncue-bin "$MOONCUE_BIN"
+        run: python3 scripts/differential_oracle.py --mode oracle --cuesmith-bin "$CUESMITH_BIN"
 
-  playground:
+  web-ide:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -213,17 +226,17 @@ jobs:
           node --version
           python3 --version
 
-      - name: Build Web Playground static bundle
-        run: python3 scripts/build_playground.py --out-dir _build/web-playground
+      - name: Build Web IDE static bundle
+        run: python3 scripts/build_studio.py --out-dir _build/web-ide
 
-      - name: Verify Web Playground bundle & Node ESM tests
-        run: python3 scripts/test_playground.py --bundle-dir _build/web-playground
+      - name: Verify Web IDE bundle & Node ESM tests
+        run: python3 scripts/test_studio.py --bundle-dir _build/web-ide
 
-      - name: Upload Web Playground artifact
+      - name: Upload Web IDE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: web-playground
-          path: _build/web-playground
+          name: web-ide
+          path: _build/web-ide
           if-no-files-found: error
 
   release-audit:
@@ -248,6 +261,9 @@ jobs:
           node --version
           cc --version
           python3 --version
+
+      - name: Run release audit self-tests
+        run: python3 scripts/release_audit.py --self-test
 
       - name: Run full dual-artifact release audit
         run: python3 scripts/release_audit.py

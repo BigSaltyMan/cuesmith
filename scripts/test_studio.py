@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated static bundle & Node ESM acceptance tests for MoonCUE Web Playground."""
+"""Automated static bundle & Node ESM acceptance tests for CueSmith Web IDE."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ REQUIRED_BUNDLE_FILES = (
     "styles.css",
     "app.js",
     "worker.js",
-    "mooncue-playground.js",
+    "cuesmith-studio.js",
 )
 
 EXPECTED_EXPORTS = (
@@ -41,7 +41,7 @@ def repo_root() -> Path:
 
 
 def build_default_bundle() -> Path:
-    build_script = repo_root() / "scripts" / "build_playground.py"
+    build_script = repo_root() / "scripts" / "build_studio.py"
     proc = subprocess.run(
         [sys.executable, str(build_script), "--json"],
         cwd=str(repo_root()),
@@ -51,7 +51,7 @@ def build_default_bundle() -> Path:
     )
     if proc.returncode != 0:
         raise AssertionError(
-            f"build_playground.py failed ({proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+            f"build_studio.py failed ({proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
         )
     meta = json.loads(proc.stdout)
     out_dir = Path(meta["out_dir"])
@@ -63,7 +63,7 @@ def build_default_bundle() -> Path:
 def resolve_relative_ref(bundle_dir: Path, ref: str, source_name: str) -> None:
     if ref.startswith(("http://", "https://", "//")):
         raise AssertionError(
-            f"{source_name} references external URL {ref!r}; playground must be 100% offline/zero-CDN"
+            f"{source_name} references external URL {ref!r}; Web IDE must be 100% offline/zero-CDN"
         )
     if not ref.startswith(("./", "../")):
         return
@@ -102,17 +102,17 @@ def verify_static_bundle(bundle_dir: Path) -> list[str]:
     for ref in re.findall(r"""\bfrom\s+["']([^"']+)["']""", app_js):
         resolve_relative_ref(bundle_dir, ref, "app.js")
 
-    # Verify worker.js imports from ./mooncue-playground.js and extract exact import names.
+    # Verify worker.js imports from ./cuesmith-studio.js and extract exact import names.
     worker_js = (bundle_dir / "worker.js").read_text(encoding="utf-8")
     worker_import_refs = re.findall(r"""\bfrom\s+["']([^"']+)["']""", worker_js)
-    assert "./mooncue-playground.js" in worker_import_refs, (
-        f"worker.js missing ./mooncue-playground.js import: {worker_import_refs}"
+    assert "./cuesmith-studio.js" in worker_import_refs, (
+        f"worker.js missing ./cuesmith-studio.js import: {worker_import_refs}"
     )
     for ref in worker_import_refs:
         resolve_relative_ref(bundle_dir, ref, "worker.js")
 
     m = re.search(
-        r"""import\s*\{([^}]+)\}\s*from\s*["']\./mooncue-playground\.js["']""",
+        r"""import\s*\{([^}]+)\}\s*from\s*["']\./cuesmith-studio\.js["']""",
         worker_js,
         re.DOTALL,
     )
@@ -127,7 +127,7 @@ def verify_static_bundle(bundle_dir: Path) -> list[str]:
     )
 
     # Syntax-check JS files using Node.
-    for js_name in ("app.js", "worker.js", "mooncue-playground.js"):
+    for js_name in ("app.js", "worker.js", "cuesmith-studio.js"):
         proc = subprocess.run(
             ["node", "--check", str(bundle_dir / js_name)],
             stdout=subprocess.PIPE,
@@ -146,9 +146,9 @@ import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 
-const bundleJsPath = process.env.MOONCUE_BUNDLE_JS;
-const workerImports = JSON.parse(process.env.MOONCUE_WORKER_IMPORTS);
-assert.ok(bundleJsPath, "MOONCUE_BUNDLE_JS env var missing");
+const bundleJsPath = process.env.CUESMITH_BUNDLE_JS;
+const workerImports = JSON.parse(process.env.CUESMITH_WORKER_IMPORTS);
+assert.ok(bundleJsPath, "CUESMITH_BUNDLE_JS env var missing");
 
 const mod = await import(pathToFileURL(bundleJsPath).href);
 
@@ -676,15 +676,15 @@ server: port: int & >=1 & <=65535
   assert.ok(["InvalidArg", "ResourceLimit"].includes(rNulStress.errors[0].kind));
 }
 
-// 10. PlaygroundWorkerClient boot-error, crash-after-ready retry cap, timeout, and stale write-back behavioral tests
+// 10. Worker client boot-error, crash-after-ready retry cap, timeout, and stale write-back behavioral tests
 {
   const fs = await import("node:fs");
-  const appPath = process.env.MOONCUE_APP_JS;
-  assert.ok(appPath, "MOONCUE_APP_JS env var missing");
+  const appPath = process.env.CUESMITH_APP_JS;
+  assert.ok(appPath, "CUESMITH_APP_JS env var missing");
   const appSrc = fs.readFileSync(appPath, "utf8").replace(/\r\n/g, "\n");
   const startIdx = appSrc.indexOf("const MAX_AUTO_WORKER_RETRIES");
   const endIdx = appSrc.indexOf("// ============================================================================\n// DOM Helpers");
-  assert.ok(startIdx >= 0 && endIdx > startIdx, "could not locate PlaygroundWorkerClient in app.js");
+  assert.ok(startIdx >= 0 && endIdx > startIdx, "could not locate WorkerClient in app.js");
   const clientCode = appSrc.slice(startIdx, endIdx);
 
   function createFakeClock() {
@@ -724,7 +724,7 @@ server: port: int & >=1 & <=65535
     };
   }
 
-  // 10a. PlaygroundWorkerClient pre-ready error + crash-right-after-ready retry cap + real-response reset
+  // 10a. Worker client pre-ready error + crash-right-after-ready retry cap + real-response reset
   {
     const clock = createFakeClock();
     let spawnCount = 0;
@@ -758,7 +758,7 @@ server: port: int & >=1 & <=65535
       "WATCHDOG_TIMEOUT_MS",
       "setTimeout",
       "clearTimeout",
-      `${clientCode}\nreturn PlaygroundWorkerClient;`,
+      `${clientCode}\nreturn typeof StudioWorkerClient === "function" ? StudioWorkerClient : PlaygroundWorkerClient;`,
     );
     const ClientClass = makeClient(FakeWorker, 5000, clock.setTimeout, clock.clearTimeout);
     const client = new ClientClass((kind, text) => statuses.push({ kind, text }));
@@ -1357,14 +1357,14 @@ console.log(
 
 
 def verify_build_script_guardrails() -> None:
-    build_script = repo_root() / "scripts" / "build_playground.py"
-    with tempfile.TemporaryDirectory(prefix="mooncue-pg-guard-") as tmp:
+    build_script = repo_root() / "scripts" / "build_studio.py"
+    with tempfile.TemporaryDirectory(prefix="cuesmith-studio-guard-") as tmp:
         tmp_path = Path(tmp)
 
-        # 1. Pre-existing directory at <out_dir>/mooncue-playground.js must fail closed
+        # 1. Pre-existing directory at <out_dir>/cuesmith-studio.js must fail closed
         #    without copying into a subdirectory or populating sibling assets.
         out_dir_js = tmp_path / "out-dir-js"
-        (out_dir_js / "mooncue-playground.js").mkdir(parents=True)
+        (out_dir_js / "cuesmith-studio.js").mkdir(parents=True)
         proc = subprocess.run(
             [sys.executable, str(build_script), "--out-dir", str(out_dir_js)],
             cwd=str(repo_root()),
@@ -1373,13 +1373,13 @@ def verify_build_script_guardrails() -> None:
             text=True,
         )
         assert proc.returncode != 0, (
-            "build_playground.py must fail when <out_dir>/mooncue-playground.js is a directory"
+            "build_studio.py must fail when <out_dir>/cuesmith-studio.js is a directory"
         )
         assert "directory" in (proc.stderr + proc.stdout).lower(), (
             f"expected clear directory error, got: {proc.stdout}\n{proc.stderr}"
         )
-        assert not (out_dir_js / "mooncue-playground.js" / "playground.js").exists(), (
-            "build_playground.py must never copy playground.js inside pre-existing directory"
+        assert not (out_dir_js / "cuesmith-studio.js" / "studio.js").exists(), (
+            "build_studio.py must never copy studio.js inside pre-existing directory"
         )
         assert not (out_dir_js / "index.html").exists(), (
             "pre-check must fail closed before copying any sibling web assets"
@@ -1396,7 +1396,7 @@ def verify_build_script_guardrails() -> None:
             text=True,
         )
         assert proc_file.returncode != 0, (
-            "build_playground.py must fail when --out-dir is an existing regular file"
+            "build_studio.py must fail when --out-dir is an existing regular file"
         )
 
         # 3. Symlink destination inside out_dir (when OS permits creating symlinks).
@@ -1404,7 +1404,7 @@ def verify_build_script_guardrails() -> None:
         out_dir_sym.mkdir()
         outside_target = tmp_path / "outside.txt"
         outside_target.write_text("keep-me", encoding="utf-8")
-        sym_dst = out_dir_sym / "mooncue-playground.js"
+        sym_dst = out_dir_sym / "cuesmith-studio.js"
         try:
             os.symlink(outside_target, sym_dst)
         except OSError:
@@ -1418,7 +1418,7 @@ def verify_build_script_guardrails() -> None:
                 text=True,
             )
             assert proc_sym.returncode != 0, (
-                "build_playground.py must fail when destination is a symlink"
+                "build_studio.py must fail when destination is a symlink"
             )
             assert outside_target.read_text(encoding="utf-8") == "keep-me", (
                 "symlink target outside out_dir must never be overwritten"
@@ -1431,7 +1431,7 @@ def verify_build_script_guardrails() -> None:
         external_file = tmp_path / "external-hardlink-target.txt"
         original_bytes = b"EXTERNAL-HARDLINK-ORIGINAL-BYTES-DO-NOT-MUTATE\n"
         external_file.write_bytes(original_bytes)
-        hl_dst = out_dir_hl / "mooncue-playground.js"
+        hl_dst = out_dir_hl / "cuesmith-studio.js"
         os.link(external_file, hl_dst)
         proc_hl = subprocess.run(
             [sys.executable, str(build_script), "--out-dir", str(out_dir_hl)],
@@ -1441,7 +1441,7 @@ def verify_build_script_guardrails() -> None:
             text=True,
         )
         assert proc_hl.returncode == 0, (
-            f"build_playground.py failed on hardlink destination ({proc_hl.returncode}):\n"
+            f"build_studio.py failed on hardlink destination ({proc_hl.returncode}):\n"
             f"{proc_hl.stdout}\n{proc_hl.stderr}"
         )
         assert external_file.read_bytes() == original_bytes, (
@@ -1451,24 +1451,24 @@ def verify_build_script_guardrails() -> None:
             "replaced destination must be a regular non-symlink file"
         )
         assert hl_dst.read_bytes() != original_bytes, (
-            "destination mooncue-playground.js was not updated with built bundle"
+            "destination cuesmith-studio.js was not updated with built bundle"
         )
         assert not os.path.samefile(external_file, hl_dst), (
             "destination must point to a fresh inode detached from external_file"
         )
-        stray_tmps = list(out_dir_hl.glob(".mooncue_pg_*"))
+        stray_tmps = list(out_dir_hl.glob(".cuesmith_studio_*"))
         assert not stray_tmps, f"stray temp files left behind: {stray_tmps}"
 
         # 5. Private staging dir (mkdtemp 0700) + fd-based fchmod (never shutil.copymode)
-        #    + tamper/external-temp resilience in build_playground._atomic_copy_file.
+        #    + tamper/external-temp resilience in build_studio._atomic_copy_file.
         build_src = build_script.read_text(encoding="utf-8")
         assert "copymode" not in build_src, (
-            "build_playground.py must never use path-based shutil.copymode"
+            "build_studio.py must never use path-based shutil.copymode"
         )
         assert "os.chmod(" not in build_src, (
-            "build_playground.py must never use path-based os.chmod"
+            "build_studio.py must never use path-based os.chmod"
         )
-        spec = importlib.util.spec_from_file_location("mooncue_build_playground_test", build_script)
+        spec = importlib.util.spec_from_file_location("cuesmith_build_studio_test", build_script)
         assert spec is not None and spec.loader is not None
         bp = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(bp)
@@ -1490,9 +1490,9 @@ def verify_build_script_guardrails() -> None:
         outside_mode_before = stat.S_IMODE(outside_secret.stat().st_mode)
 
         # Pre-plant decoy temp entries in stage_out pointing outside stage_out.
-        (stage_out / ".mooncue_pg_decoy").write_bytes(b"decoy")
+        (stage_out / ".cuesmith_studio_decoy").write_bytes(b"decoy")
         try:
-            os.symlink(outside_secret, stage_out / ".mooncue_pg_stage_decoy")
+            os.symlink(outside_secret, stage_out / ".cuesmith_studio_stage_decoy")
         except OSError:
             pass
 
@@ -1533,7 +1533,7 @@ def verify_build_script_guardrails() -> None:
         assert len(observed_stage_dirs) == 1, f"expected 1 private staging dir, got {observed_stage_dirs}"
         stage_dir_path, stage_dir_mode = observed_stage_dirs[0]
         assert stage_dir_path.parent.resolve() == stage_out.resolve()
-        assert stage_dir_path.name.startswith(".mooncue_pg_stage_")
+        assert stage_dir_path.name.startswith(".cuesmith_studio_stage_")
         assert len(observed_replace_calls) == 1
         replace_src, replace_kwargs = observed_replace_calls[0]
         if os.name == "posix":
@@ -1609,7 +1609,7 @@ def verify_build_script_guardrails() -> None:
             "mid-flight destination tampering must never corrupt files outside out_dir"
         )
         leftover_stages = [
-            p for p in stage_out.glob(".mooncue_pg_stage_*") if p.name != ".mooncue_pg_stage_decoy"
+            p for p in stage_out.glob(".cuesmith_studio_stage_*") if p.name != ".cuesmith_studio_stage_decoy"
         ]
         assert not leftover_stages, f"staging dir leaked after failed copy: {leftover_stages}"
 
@@ -1637,7 +1637,7 @@ def verify_build_script_guardrails() -> None:
             sdir = pinned_stage_dirs[0]
             if os.name == "nt":
                 try:
-                    os.rename(sdir, stage_out / ".mooncue_pg_hijacked")
+                    os.rename(sdir, stage_out / ".cuesmith_studio_hijacked")
                 except OSError:
                     rename_blocked = True
                 try:
@@ -1645,7 +1645,7 @@ def verify_build_script_guardrails() -> None:
                 except OSError:
                     rmdir_blocked = True
             elif bp._supports_dir_fd_atomic_copy():
-                swapped_aside = stage_out / ".mooncue_pg_swapped_aside"
+                swapped_aside = stage_out / ".cuesmith_studio_swapped_aside"
                 os.rename(sdir, swapped_aside)
                 sdir.mkdir(mode=0o700)
                 decoy_dir_planted = sdir
@@ -1675,20 +1675,20 @@ def verify_build_script_guardrails() -> None:
                 shutil.rmtree(swapped_aside, ignore_errors=True)
             if decoy_dir_planted is not None and decoy_dir_planted.exists():
                 shutil.rmtree(decoy_dir_planted, ignore_errors=True)
-    print("PASS: build_playground.py destination directory/file/symlink/hardlink/private-staging guardrails verified.")
+    print("PASS: build_studio.py destination directory/file/symlink/hardlink/private-staging guardrails verified.")
 
 
 def run_node_esm_tests(bundle_dir: Path, worker_imports: list[str]) -> None:
-    env_bundle_js = str((bundle_dir / "mooncue-playground.js").resolve())
+    env_bundle_js = str((bundle_dir / "cuesmith-studio.js").resolve())
     proc = subprocess.run(
         ["node", "--input-type=module"],
         input=NODE_ESM_TEST_SCRIPT,
         cwd=str(repo_root()),
         env={
             **os.environ,
-            "MOONCUE_BUNDLE_JS": env_bundle_js,
-            "MOONCUE_APP_JS": str((bundle_dir / "app.js").resolve()),
-            "MOONCUE_WORKER_IMPORTS": json.dumps(worker_imports),
+            "CUESMITH_BUNDLE_JS": env_bundle_js,
+            "CUESMITH_APP_JS": str((bundle_dir / "app.js").resolve()),
+            "CUESMITH_WORKER_IMPORTS": json.dumps(worker_imports),
         },
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1705,13 +1705,13 @@ def run_node_esm_tests(bundle_dir: Path, worker_imports: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify the assembled MoonCUE Web Playground static bundle and JS ESM exports."
+        description="Verify the assembled CueSmith Web IDE static bundle and JS ESM exports."
     )
     parser.add_argument(
         "--bundle-dir",
         type=str,
         default=None,
-        help="Path to an existing assembled bundle directory (default: builds into _build/web-playground).",
+        help="Path to an existing assembled bundle directory (default: builds into _build/web-ide).",
     )
     args = parser.parse_args(argv)
 
@@ -1723,7 +1723,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     worker_imports = verify_static_bundle(bundle_dir)
     run_node_esm_tests(bundle_dir, worker_imports)
-    print(f"ALL PLAYGROUND CHECKS PASSED ({bundle_dir})")
+    print(f"ALL STUDIO CHECKS PASSED ({bundle_dir})")
     return 0
 
 

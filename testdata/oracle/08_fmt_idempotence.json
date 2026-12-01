@@ -5,10 +5,10 @@
     "kind": "fmt",
     "expect": "ok",
     "files": {
-      "main.cue": "// Copyright 2026 MoonCUE Authors.\n// SPDX-License-Identifier: Apache-2.0\n\nname:\"svc\"\nport:  8080\n"
+      "main.cue": "// Copyright 2026 CueSmith Authors.\n// SPDX-License-Identifier: Apache-2.0\n\nname:\"svc\"\nport:  8080\n"
     },
     "expected_comments": [
-      "// Copyright 2026 MoonCUE Authors.",
+      "// Copyright 2026 CueSmith Authors.",
       "// SPDX-License-Identifier: Apache-2.0"
     ],
     "expected_json": {"name": "svc", "port": 8080}
@@ -261,12 +261,12 @@
       "// 3..10 runes"
     ],
     "valid_sample": {
-      "inst.cue": "app: #App & {name: \"mooncue\"}\n"
+      "inst.cue": "app: #App & {name: \"cuesmith\"}\n"
     },
     "invalid_sample": {
       "inst.cue": "app: #App & {name: \"no\"}\n"
     },
-    "expected_json": {"app": {"name": "mooncue"}},
+    "expected_json": {"app": {"name": "cuesmith"}},
     "expected_error_paths": ["app.name"]
   },
   {

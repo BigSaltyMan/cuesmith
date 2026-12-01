@@ -335,11 +335,11 @@ def fmt_hex(n: int) -> str:
 def fmt_range_array(ident: str, ranges: list[tuple[int, int]]) -> list[str]:
     lines = ["///|"]
     single_line_items = ", ".join(f"({fmt_hex(lo)}, {fmt_hex(hi)})" for lo, hi in ranges)
-    single_line = f"let {ident} : Array[(Int, Int)] = [{single_line_items}]"
+    single_line = f"let {ident} : Array[(Int32, Int32)] = [{single_line_items}]"
     if len(single_line) <= 80:
         lines.append(single_line)
     else:
-        lines.append(f"let {ident} : Array[(Int, Int)] = [")
+        lines.append(f"let {ident} : Array[(Int32, Int32)] = [")
         for lo, hi in ranges:
             lines.append(f"  ({fmt_hex(lo)}, {fmt_hex(hi)}),")
         lines.append("]")
@@ -378,7 +378,7 @@ def generate_moonbit(
         "///",
         "/// For a codepoint `c` in `start..=end`: if `step == 1` or `(c - start) % step == 0`,",
         "/// `c` folds to `c + delta`; otherwise `c` maps to itself.",
-        "let unicode_fold_ranges : Array[(Int, Int, Int, Int)] = [",
+        "let unicode_fold_ranges : Array[(Int32, Int32, Int32, Int32)] = [",
     ]
     for start, end, step, delta in fold_runs:
         lines.append(f"  ({fmt_hex(start)}, {fmt_hex(end)}, {step}, {delta}),")
@@ -391,7 +391,7 @@ def generate_moonbit(
         "///",
         "/// Maps every codepoint in a C/S case-folding equivalence class to a single",
         "/// canonical representative in `O(log N)` time with an ASCII fast path.",
-        "fn unicode_fold_code(code : Int) -> Int {",
+        "fn unicode_fold_code(code : Int32) -> Int32 {",
         "  if code < 0x80 {",
         "    return if code >= 0x41 && code <= 0x5A { code + 32 } else { code }",
         "  }",
@@ -438,7 +438,7 @@ def generate_moonbit(
             lines.append(
                 "/// valid UTF-8/Unicode scalar `Char` inputs never contain surrogates."
             )
-            single = f"let {ident} : Array[(Int, Int)] = [(0xD800, 0xDFFF)]"
+            single = f"let {ident} : Array[(Int32, Int32)] = [(0xD800, 0xDFFF)]"
             lines.append(single)
         else:
             lines.extend(fmt_range_array(ident, categories[name]))
@@ -461,7 +461,7 @@ def generate_moonbit(
         "/// Note: `Cs` (`0xD800..0xDFFF`) is present in the UCD 16.0.0 table for",
         "/// completeness (matching Go RE2 `\\p{Cs}` syntax acceptance), while valid",
         "/// UTF-8/Unicode scalar `Char` inputs never contain surrogates.",
-        "fn unicode_property_ranges(name : String) -> Array[(Int, Int)]? {",
+        "fn unicode_property_ranges(name : String) -> Array[(Int32, Int32)]? {",
         "  match name {",
     ])
     for name in ordered_cat_names:

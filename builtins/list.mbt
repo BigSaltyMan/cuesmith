@@ -27,7 +27,7 @@ fn lst_resolve_arg(arg : @eval.Value, budget : @eval.EvalBudget) -> @eval.Value 
 fn lst_expect_arity(
   fn_name : String,
   args : Array[@eval.Value],
-  expected : Int,
+  expected : Int32,
 ) -> @eval.Value? {
   if args.length() != expected {
     Some(
@@ -132,7 +132,7 @@ fn lst_order_struct(field_name : String) -> @eval.Value {
 }
 
 ///|
-fn lst_parse_order(val : @eval.Value) -> Int? {
+fn lst_parse_order(val : @eval.Value) -> Int32? {
   match val {
     Struct(s) =>
       if s.fields.length() == 1 && s.patterns.is_empty() && !s.allow_ellipsis {
@@ -582,7 +582,7 @@ fn lst_concat(
 ///|
 fn lst_flatten_rec(
   elems : Array[@eval.Value],
-  depth_rem : Int?,
+  depth_rem : Int32?,
   out : Array[@eval.Value],
   budget : @eval.EvalBudget,
 ) -> @eval.Value? {
@@ -683,7 +683,7 @@ fn lst_flatten_n(
       Ok(_) => return @eval.Value::List({ elems: elems.copy(), tail: None, })
     }
   }
-  let depth_rem : Int? = if depth < zero {
+  let depth_rem : Int32? = if depth < zero {
     None
   } else {
     let max_i32 = 2147483647L
@@ -710,18 +710,19 @@ fn lst_flatten_n(
 }
 
 ///|
+#derive(Eq)
 priv enum LstSortFamily {
   SortNum
   SortStr
   SortBytes
-} derive(Eq)
+}
 
 ///|
 fn lst_compare_scalar(
   a : @eval.Value,
   b : @eval.Value,
   family : LstSortFamily,
-) -> Int {
+) -> Int32 {
   match family {
     SortNum => {
       let na = match a {
@@ -752,10 +753,10 @@ fn lst_compare_scalar(
 ///|
 fn lst_merge_sort_rec(
   items : Array[@eval.Value],
-  lo : Int,
-  hi : Int,
+  lo : Int32,
+  hi : Int32,
   family : LstSortFamily,
-  dir : Int,
+  dir : Int32,
   buf : Array[@eval.Value],
   budget : @eval.EvalBudget,
 ) -> @eval.Value? {
@@ -1002,7 +1003,7 @@ fn lst_repeat(
 ///|
 priv enum LstUniqueResult {
   UniqueYes
-  UniqueNo(Int, Int)
+  UniqueNo(Int32, Int32)
   UniqueIncomplete
   UniqueBottom(Array[@eval.CueError])
 }
@@ -1012,7 +1013,7 @@ fn lst_check_unique(
   elems : Array[@eval.Value],
   budget : @eval.EvalBudget,
 ) -> LstUniqueResult {
-  let concrete_items : Array[(Int, @eval.Value)] = []
+  let concrete_items : Array[(Int32, @eval.Value)] = []
   let mut saw_incomplete = false
   for idx, raw in elems {
     match budget.consume_step() {

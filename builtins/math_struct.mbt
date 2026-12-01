@@ -28,7 +28,7 @@ fn mth_expect_arity(
   pkg : String,
   fn_name : String,
   args : Array[@eval.Value],
-  expected : Int,
+  expected : Int32,
 ) -> @eval.Value? {
   if args.length() != expected {
     Some(
@@ -218,7 +218,7 @@ fn mth_int_rounding(
 }
 
 ///|
-fn mth_pow10(exp : Int) -> BigInt {
+fn mth_pow10(exp : Int32) -> BigInt {
   let mut result = BigInt::from_int(1)
   let mut base = BigInt::from_int(10)
   let mut e = exp
@@ -238,7 +238,7 @@ fn mth_pow10(exp : Int) -> BigInt {
 /// Parses a finite `Double`'s decimal representation (`Double::to_string()`) into
 /// exact `(mantissa, exp10)` such that `value = mantissa * 10^exp10`.
 /// Note: `Float(Double)` inputs have IEEE-754 `Double` precision.
-fn mth_double_to_decimal(d : Double) -> Result[(BigInt, Int), String] {
+fn mth_double_to_decimal(d : Double) -> Result[(BigInt, Int32), String] {
   if d.is_nan() || d.is_inf() {
     return Err("non-finite float")
   }
@@ -267,7 +267,7 @@ fn mth_double_to_decimal(d : Double) -> Result[(BigInt, Int), String] {
       saw_dot = true
       idx += 1
     } else if cu >= '0' && cu <= '9' {
-      digits.write_char(Int::unsafe_to_char(cu.to_int()))
+      digits.write_char(Int32::unsafe_to_char(cu.to_int()))
       if saw_dot {
         frac_digits += 1
       }
@@ -304,7 +304,9 @@ fn mth_double_to_decimal(d : Double) -> Result[(BigInt, Int), String] {
   if raw_digits.is_empty() {
     return Ok((BigInt::from_int(0), 0))
   }
-  let mag = BigInt::from_string(raw_digits, radix=10)
+  let mag = @string.parse_bigint(raw_digits, radix=10) catch {
+    _ => return Err("invalid decimal digits in float string: \{s}")
+  }
   let signed = if neg { -mag } else { mag }
   Ok((signed, exp_val - frac_digits))
 }
@@ -386,7 +388,7 @@ fn mth_is_multiple_of(
 }
 
 ///|
-fn mth_ldexp(x : Double, exp2 : Int) -> Double {
+fn mth_ldexp(x : Double, exp2 : Int32) -> Double {
   if x == 0.0 || x.is_nan() || x.is_inf() {
     return x
   }
@@ -440,7 +442,7 @@ fn mth_ln(x : Double) -> Double {
     sum = sum + term / denom
     denom = denom + 2.0
   }
-  let kd = Double::from_int(k)
+  let kd = k.to_double()
   kd * ln2_hi + (kd * ln2_lo + 2.0 * sum)
 }
 
@@ -457,19 +459,19 @@ fn mth_exp(z : Double) -> Double {
   let ln2_lo = 1.9082149292705877e-10
   let n_bi = mth_round_to_bigint(z * inv_ln2)
   let n = n_bi.to_int()
-  let nd = Double::from_int(n)
+  let nd = n.to_double()
   let r = z - nd * ln2_hi - nd * ln2_lo
   let mut term = 1.0
   let mut sum = 1.0
   for i in 1..<=16 {
-    term = term * r / Double::from_int(i)
+    term = term * r / i.to_double()
     sum = sum + term
   }
   mth_ldexp(sum, n)
 }
 
 ///|
-fn mth_pow_uint(base : Double, exp : Int) -> Double {
+fn mth_pow_uint(base : Double, exp : Int32) -> Double {
   let mut res = 1.0
   let mut b = base
   let mut e = exp
@@ -890,7 +892,7 @@ fn st_expect_int(
 }
 
 ///|
-fn st_count_regular_normal_fields(s : @eval.StructValue) -> Int {
+fn st_count_regular_normal_fields(s : @eval.StructValue) -> Int32 {
   let mut count = 0
   for f in s.fields {
     if f.kind == @syntax.IdentKind::Regular &&
@@ -902,7 +904,7 @@ fn st_count_regular_normal_fields(s : @eval.StructValue) -> Int {
 }
 
 ///|
-fn st_max_possible_regular_fields(s : @eval.StructValue) -> Int? {
+fn st_max_possible_regular_fields(s : @eval.StructValue) -> Int32? {
   if s.closed_rules.is_empty() || s.allow_ellipsis {
     return None
   }

@@ -1,24 +1,25 @@
 ///|
 /// Maximum allowed regex pattern length in Unicode scalar values.
-const MAX_PATTERN_CHARS : Int = 4096
+const MAX_PATTERN_CHARS : Int32 = 4096
 
 ///|
 /// Maximum number of NFA states permitted for a compiled regex.
-const MAX_NFA_STATES : Int = 4096
+const MAX_NFA_STATES : Int32 = 4096
 
 ///|
 /// Maximum explicit repetition count allowed in `{m}`, `{m,}`, or `{m,n}`.
-const MAX_REPEAT_COUNT : Int = 1000
+const MAX_REPEAT_COUNT : Int32 = 1000
 
 ///|
 /// Maximum group nesting depth permitted during regex parsing.
-const MAX_GROUP_DEPTH : Int = 64
+const MAX_GROUP_DEPTH : Int32 = 64
 
 ///|
 /// Maximum compilation work units (guards against nested zero-width repeats).
-const MAX_COMPILE_OPS : Int = 16384
+const MAX_COMPILE_OPS : Int32 = 16384
 
 ///|
+#derive(Eq, Debug)
 priv enum ShorthandKind {
   Digit
   NotDigit
@@ -26,32 +27,35 @@ priv enum ShorthandKind {
   NotWord
   Space
   NotSpace
-} derive(Eq, Debug)
+}
 
 ///|
+#derive(Eq, Debug)
 priv struct CompiledClass {
   negated : Bool
   case_insensitive : Bool
-  ranges : Array[(Int, Int)]
-} derive(Eq, Debug)
+  ranges : Array[(Int32, Int32)]
+}
 
 ///|
 priv enum ClassItem {
   Single(Char)
   Range(Char, Char)
   Shorthand(ShorthandKind)
-  RangeSet(Array[(Int, Int)], Bool)
+  RangeSet(Array[(Int32, Int32)], Bool)
 }
 
 ///|
+#derive(Eq, Debug)
 priv enum Matcher {
   Literal(Char, Bool)
   AnyChar(Bool)
   Shorthand(ShorthandKind)
-  CharClass(Int)
-} derive(Eq, Debug)
+  CharClass(Int32)
+}
 
 ///|
+#derive(Eq, Debug)
 priv enum AnchorKind {
   BeginText
   EndText
@@ -59,15 +63,16 @@ priv enum AnchorKind {
   EndLine
   WordBoundary
   NotWordBoundary
-} derive(Eq, Debug)
+}
 
 ///|
+#derive(Eq, Debug)
 priv enum NfaState {
-  Match(Matcher, Int)
-  Assert(AnchorKind, Int)
-  Split(Int, Int)
+  Match(Matcher, Int32)
+  Assert(AnchorKind, Int32)
+  Split(Int32, Int32)
   Accept
-} derive(Eq, Debug)
+}
 
 ///|
 priv struct Flags {
@@ -98,7 +103,7 @@ priv enum Ast {
   AtomAssert(AnchorKind)
   Concat(Array[Ast])
   Alt(Array[Ast])
-  Repeat(Ast, Int, Int?, Bool)
+  Repeat(Ast, Int32, Int32?, Bool)
 }
 
 ///|
@@ -111,19 +116,20 @@ priv enum PieceResult {
 priv enum ClassAtom {
   Char(Char)
   Shorthand(ShorthandKind)
-  RangeSet(Array[(Int, Int)], Bool)
+  RangeSet(Array[(Int32, Int32)], Bool)
 }
 
 ///|
 /// A compiled ReDoS-safe Thompson NFA regular expression.
 ///
 /// Matching executes in linear `O(states * chars)` time with zero backtracking.
+#derive(Eq, Debug)
 pub struct CompiledRegex {
   priv pattern : String
-  priv start : Int
+  priv start : Int32
   priv states : Array[NfaState]
   priv classes : Array[CompiledClass]
-} derive(Eq, Debug)
+}
 
 ///|
 /// Returns the original pattern string used to compile this regex.
@@ -159,7 +165,7 @@ fn is_ascii_punct(ch : Char) -> Bool {
 }
 
 ///|
-fn posix_class_ranges(name : String) -> Array[(Int, Int)]? {
+fn posix_class_ranges(name : String) -> Array[(Int32, Int32)]? {
   match name {
     "alnum" => Some([(0x30, 0x39), (0x41, 0x5A), (0x61, 0x7A)])
     "alpha" => Some([(0x41, 0x5A), (0x61, 0x7A)])
@@ -180,7 +186,7 @@ fn posix_class_ranges(name : String) -> Array[(Int, Int)]? {
 }
 
 ///|
-fn hex_value(ch : Char) -> Int? {
+fn hex_value(ch : Char) -> Int32? {
   if ch >= '0' && ch <= '9' {
     Some(ch.to_int() - '0'.to_int())
   } else if ch >= 'a' && ch <= 'f' {
@@ -205,13 +211,13 @@ fn shorthand_matches(kind : ShorthandKind, ch : Char) -> Bool {
 }
 
 ///|
-fn normalize_ranges(raw : Array[(Int, Int)]) -> Array[(Int, Int)] {
+fn normalize_ranges(raw : Array[(Int32, Int32)]) -> Array[(Int32, Int32)] {
   if raw.is_empty() {
     return []
   }
   let sorted = raw.copy()
   sorted.sort_by(fn(a, b) { if a.0 != b.0 { a.0 - b.0 } else { a.1 - b.1 } })
-  let merged : Array[(Int, Int)] = []
+  let merged : Array[(Int32, Int32)] = []
   let mut cur_lo = sorted[0].0
   let mut cur_hi = sorted[0].1
   for i in 1..<sorted.length() {
@@ -231,9 +237,9 @@ fn normalize_ranges(raw : Array[(Int, Int)]) -> Array[(Int, Int)] {
 }
 
 ///|
-fn complement_ranges(ranges : Array[(Int, Int)]) -> Array[(Int, Int)] {
+fn complement_ranges(ranges : Array[(Int32, Int32)]) -> Array[(Int32, Int32)] {
   let norm = normalize_ranges(ranges)
-  let out : Array[(Int, Int)] = []
+  let out : Array[(Int32, Int32)] = []
   let mut cur = 0
   for pair in norm {
     let (lo, hi) = pair
@@ -254,7 +260,7 @@ fn complement_ranges(ranges : Array[(Int, Int)]) -> Array[(Int, Int)] {
 ///|
 /// Binary searches `unicode_fold_ranges` for the smallest index whose `end`
 /// is `>= target` (or `unicode_fold_ranges.length()` if none).
-fn find_first_fold_entry(target : Int) -> Int {
+fn find_first_fold_entry(target : Int32) -> Int32 {
   let mut lo = 0
   let mut hi = unicode_fold_ranges.length()
   while lo < hi {
@@ -269,7 +275,9 @@ fn find_first_fold_entry(target : Int) -> Int {
 }
 
 ///|
-fn shorthand_positive_ranges(kind : ShorthandKind) -> (Array[(Int, Int)], Bool) {
+fn shorthand_positive_ranges(
+  kind : ShorthandKind,
+) -> (Array[(Int32, Int32)], Bool) {
   match kind {
     Digit => ([(0x30, 0x39)], false)
     NotDigit => ([(0x30, 0x39)], true)
@@ -281,7 +289,7 @@ fn shorthand_positive_ranges(kind : ShorthandKind) -> (Array[(Int, Int)], Bool) 
 }
 
 ///|
-fn ranges_contain(ranges : Array[(Int, Int)], code : Int) -> Bool {
+fn ranges_contain(ranges : Array[(Int32, Int32)], code : Int32) -> Bool {
   let mut lo = 0
   let mut hi = ranges.length()
   while lo < hi {
@@ -318,9 +326,9 @@ fn Matcher::matches(
   self : Matcher,
   ch : Char,
   classes : Array[CompiledClass],
-  class_cache_gen : Array[Int],
+  class_cache_gen : Array[Int32],
   class_cache_val : Array[Bool],
-  gen : Int,
+  gen : Int32,
 ) -> Bool {
   match self {
     Literal(target, case_insensitive) =>
@@ -342,7 +350,7 @@ fn Matcher::matches(
 }
 
 ///|
-fn is_word_at(chars : Array[Char], idx : Int) -> Bool {
+fn is_word_at(chars : Array[Char], idx : Int32) -> Bool {
   if idx < 0 || idx >= chars.length() {
     false
   } else {
@@ -354,7 +362,7 @@ fn is_word_at(chars : Array[Char], idx : Int) -> Bool {
 fn AnchorKind::matches(
   self : AnchorKind,
   chars : Array[Char],
-  pos : Int,
+  pos : Int32,
 ) -> Bool {
   let len = chars.length()
   match self {
@@ -370,10 +378,10 @@ fn AnchorKind::matches(
 ///|
 priv struct Parser {
   chars : Array[Char]
-  mut index : Int
+  mut index : Int32
   mut flags : Flags
-  mut depth : Int
-  mut compile_ops : Int
+  mut depth : Int32
+  mut compile_ops : Int32
   budget : EvalBudget?
   mut limit_err : LimitError?
 }
@@ -394,7 +402,7 @@ fn Parser::new(chars : Array[Char], budget? : EvalBudget) -> Parser {
 ///|
 fn Parser::consume_compile_ops(
   self : Parser,
-  count : Int,
+  count : Int32,
 ) -> Result[Unit, String] {
   if count <= 0 {
     return Ok(())
@@ -429,10 +437,10 @@ fn Parser::consume_compile_ops(
 /// time while charging emitted ranges against compile limits and `EvalBudget`.
 fn Parser::fold_range_with_cursor(
   self : Parser,
-  lo : Int,
-  hi : Int,
-  cursor : Ref[Int],
-  out : Array[(Int, Int)],
+  lo : Int32,
+  hi : Int32,
+  cursor : Ref[Int32],
+  out : Array[(Int32, Int32)],
 ) -> Result[Unit, String] {
   let n_fold = unicode_fold_ranges.length()
   let mut idx = cursor.val
@@ -492,11 +500,11 @@ fn Parser::fold_range_with_cursor(
 /// into `out` via binary search into `unicode_fold_ranges`.
 fn Parser::fold_range_into(
   self : Parser,
-  lo : Int,
-  hi : Int,
-  out : Array[(Int, Int)],
+  lo : Int32,
+  hi : Int32,
+  out : Array[(Int32, Int32)],
 ) -> Result[Unit, String] {
-  let cursor : Ref[Int] = { val: find_first_fold_entry(lo), }
+  let cursor : Ref[Int32] = { val: find_first_fold_entry(lo), }
   self.fold_range_with_cursor(lo, hi, cursor, out)
 }
 
@@ -505,8 +513,8 @@ fn Parser::fold_range_into(
 /// `unicode_fold_ranges`.
 fn Parser::fold_ranges(
   self : Parser,
-  ranges : Array[(Int, Int)],
-) -> Result[Array[(Int, Int)], String] {
+  ranges : Array[(Int32, Int32)],
+) -> Result[Array[(Int32, Int32)], String] {
   if ranges.is_empty() {
     return Ok([])
   }
@@ -515,8 +523,8 @@ fn Parser::fold_ranges(
     Err(e) => return Err(e)
   }
   let norm = normalize_ranges(ranges)
-  let folded : Array[(Int, Int)] = []
-  let cursor : Ref[Int] = { val: find_first_fold_entry(norm[0].0), }
+  let folded : Array[(Int32, Int32)] = []
+  let cursor : Ref[Int32] = { val: find_first_fold_entry(norm[0].0), }
   for r in norm {
     match self.fold_range_with_cursor(r.0, r.1, cursor, folded) {
       Ok(_) => ()
@@ -531,10 +539,10 @@ fn Parser::fold_ranges(
 /// semantics (`complement(fold(pos))`).
 fn Parser::compile_range_set_item(
   self : Parser,
-  pos : Array[(Int, Int)],
+  pos : Array[(Int32, Int32)],
   is_neg : Bool,
   case_insensitive : Bool,
-) -> Result[Array[(Int, Int)], String] {
+) -> Result[Array[(Int32, Int32)], String] {
   if case_insensitive {
     let folded = match self.fold_ranges(pos) {
       Ok(rs) => rs
@@ -567,7 +575,7 @@ fn Parser::compile_char_class(
   items : Array[ClassItem],
   case_insensitive : Bool,
 ) -> Result[CompiledClass, String] {
-  let compiled : Array[(Int, Int)] = []
+  let compiled : Array[(Int32, Int32)] = []
   for item in items {
     match item {
       Single(c) => {
@@ -643,7 +651,7 @@ fn Parser::peek(self : Parser) -> Char? {
 }
 
 ///|
-fn Parser::peek_at(self : Parser, delta : Int) -> Char? {
+fn Parser::peek_at(self : Parser, delta : Int32) -> Char? {
   if self.limit_err is Some(_) {
     return None
   }
@@ -681,7 +689,10 @@ fn Parser::advance(self : Parser) -> Char? {
 }
 
 ///|
-fn Parser::parse_hex_fixed(self : Parser, count : Int) -> Result[Char, String] {
+fn Parser::parse_hex_fixed(
+  self : Parser,
+  count : Int32,
+) -> Result[Char, String] {
   let mut code = 0
   for _ in 0..<count {
     match self.advance() {
@@ -743,7 +754,7 @@ fn Parser::parse_hex_braced(self : Parser) -> Result[Char, String] {
 fn Parser::parse_unicode_property(
   self : Parser,
   is_upper_p : Bool,
-) -> Result[(Array[(Int, Int)], Bool), String] {
+) -> Result[(Array[(Int32, Int32)], Bool), String] {
   let prefix = if is_upper_p { "P" } else { "p" }
   let (raw_name, prop_name, inner_neg) = match self.peek() {
     None => return Err("truncated Unicode property escape in regex")
@@ -808,7 +819,7 @@ fn Parser::parse_unicode_property(
 ///|
 fn Parser::parse_posix_class(
   self : Parser,
-) -> Result[(Array[(Int, Int)], Bool), String] {
+) -> Result[(Array[(Int32, Int32)], Bool), String] {
   // Opening "[: " has been peeked: consume '[' and ':'.
   ignore(self.advance())
   ignore(self.advance())
@@ -1070,7 +1081,7 @@ fn Parser::parse_char_class(self : Parser) -> Result[Ast, String] {
 }
 
 ///|
-fn Parser::parse_uint_bounded(self : Parser) -> (Int, Bool) {
+fn Parser::parse_uint_bounded(self : Parser) -> (Int32, Bool) {
   let mut val = 0
   let mut overflow = false
   while true {
@@ -1101,7 +1112,7 @@ fn Parser::parse_uint_bounded(self : Parser) -> (Int, Bool) {
 /// - `Err(msg)` if `{m,n}` syntax was recognized but violates bounds or `min > max`.
 fn Parser::try_parse_counted_quantifier(
   self : Parser,
-) -> Result[(Int, Int?)?, String] {
+) -> Result[(Int32, Int32?)?, String] {
   if self.peek() != Some('{') {
     return Ok(None)
   }
@@ -1466,13 +1477,13 @@ fn Parser::parse_alt(self : Parser) -> Result[Ast, String] {
 priv struct Compiler {
   states : Array[NfaState]
   class_pool : Array[CompiledClass]
-  mut ops : Int
+  mut ops : Int32
   budget : EvalBudget?
   mut limit_err : LimitError?
 }
 
 ///|
-fn Compiler::new(budget? : EvalBudget, initial_ops? : Int = 0) -> Compiler {
+fn Compiler::new(budget? : EvalBudget, initial_ops~ : Int32 = 0) -> Compiler {
   {
     states: [Accept],
     class_pool: [],
@@ -1483,7 +1494,7 @@ fn Compiler::new(budget? : EvalBudget, initial_ops? : Int = 0) -> Compiler {
 }
 
 ///|
-fn Compiler::intern_class(self : Compiler, cls : CompiledClass) -> Int {
+fn Compiler::intern_class(self : Compiler, cls : CompiledClass) -> Int32 {
   for i in 0..<self.class_pool.length() {
     if self.class_pool[i] == cls {
       return i
@@ -1516,7 +1527,7 @@ fn Compiler::consume_op(self : Compiler) -> Result[Unit, String] {
 }
 
 ///|
-fn Compiler::emit(self : Compiler, state : NfaState) -> Result[Int, String] {
+fn Compiler::emit(self : Compiler, state : NfaState) -> Result[Int32, String] {
   if self.states.length() >= MAX_NFA_STATES {
     return Err(
       "regex too complex: exceeds state limit (" +
@@ -1533,9 +1544,9 @@ fn Compiler::emit(self : Compiler, state : NfaState) -> Result[Int, String] {
 fn Compiler::compile_plus(
   self : Compiler,
   inner : Ast,
-  next : Int,
+  next : Int32,
   greedy : Bool,
-) -> Result[Int, String] {
+) -> Result[Int32, String] {
   let split_id = match self.emit(Accept) {
     Ok(id) => id
     Err(e) => return Err(e)
@@ -1581,8 +1592,8 @@ fn ast_can_match_empty(node : Ast) -> Bool {
 fn Compiler::compile(
   self : Compiler,
   node : Ast,
-  next : Int,
-) -> Result[Int, String] {
+  next : Int32,
+) -> Result[Int32, String] {
   match self.consume_op() {
     Ok(_) => ()
     Err(e) => return Err(e)
@@ -1751,12 +1762,12 @@ pub fn compile_regex(pattern : String) -> Result[CompiledRegex, String] {
 fn add_epsilon_closure(
   states : Array[NfaState],
   chars : Array[Char],
-  pos : Int,
-  initial : Int,
-  out : Array[Int],
-  visited : Array[Int],
-  gen : Int,
-  stack : Array[Int],
+  pos : Int32,
+  initial : Int32,
+  out : Array[Int32],
+  visited : Array[Int32],
+  gen : Int32,
+  stack : Array[Int32],
 ) -> Bool {
   stack.clear()
   stack.push(initial)
@@ -1796,9 +1807,9 @@ pub fn CompiledRegex::is_match(self : CompiledRegex, input : String) -> Bool {
   let visited = Array::make(n_states, 0)
   let class_cache_gen = Array::make(n_classes, 0)
   let class_cache_val = Array::make(n_classes, false)
-  let stack : Array[Int] = []
-  let mut curr : Array[Int] = []
-  let mut next : Array[Int] = []
+  let stack : Array[Int32] = []
+  let mut curr : Array[Int32] = []
+  let mut next : Array[Int32] = []
   let mut gen = 1
   if add_epsilon_closure(
       self.states,
@@ -1874,14 +1885,14 @@ pub fn CompiledRegex::is_match(self : CompiledRegex, input : String) -> Bool {
 fn add_find_epsilon_closure(
   states : Array[NfaState],
   chars : Array[Char],
-  pos : Int,
-  initial : Int,
-  start_pos : Int,
-  out_states : Array[Int],
-  out_starts : Array[Int],
-  visited : Array[Int],
-  gen : Int,
-  stack : Array[Int],
+  pos : Int32,
+  initial : Int32,
+  start_pos : Int32,
+  out_states : Array[Int32],
+  out_starts : Array[Int32],
+  visited : Array[Int32],
+  gen : Int32,
+  stack : Array[Int32],
 ) -> Bool {
   stack.clear()
   stack.push(initial)
@@ -1926,12 +1937,12 @@ pub fn CompiledRegex::find(self : CompiledRegex, input : String) -> String? {
   let visited = Array::make(n_states, 0)
   let class_cache_gen = Array::make(n_classes, 0)
   let class_cache_val = Array::make(n_classes, false)
-  let stack : Array[Int] = []
-  let mut curr_states : Array[Int] = []
-  let mut curr_starts : Array[Int] = []
-  let mut next_states : Array[Int] = []
-  let mut next_starts : Array[Int] = []
-  let mut best_match : (Int, Int)? = None
+  let stack : Array[Int32] = []
+  let mut curr_states : Array[Int32] = []
+  let mut curr_starts : Array[Int32] = []
+  let mut next_states : Array[Int32] = []
+  let mut next_starts : Array[Int32] = []
+  let mut best_match : (Int32, Int32)? = None
   let mut gen = 1
   if add_find_epsilon_closure(
       self.states,
@@ -2051,7 +2062,7 @@ pub fn regex_find(pattern : String, input : String) -> Result[String?, String] {
 ///|
 fn scan_chars_with_budget(
   s : String,
-  max_chars : Int?,
+  max_chars : Int32?,
   budget : EvalBudget,
 ) -> Result[Array[Char], CueError] {
   let out : Array[Char] = []
@@ -2123,12 +2134,12 @@ pub fn compile_regex_with_budget(
 fn add_epsilon_closure_with_budget(
   states : Array[NfaState],
   chars : Array[Char],
-  pos : Int,
-  initial : Int,
-  out : Array[Int],
-  visited : Array[Int],
-  gen : Int,
-  stack : Array[Int],
+  pos : Int32,
+  initial : Int32,
+  out : Array[Int32],
+  visited : Array[Int32],
+  gen : Int32,
+  stack : Array[Int32],
   budget : EvalBudget,
 ) -> Result[Bool, CueError] {
   stack.clear()
@@ -2184,9 +2195,9 @@ pub fn CompiledRegex::is_match_with_budget(
   let visited = Array::make(n_states, 0)
   let class_cache_gen = Array::make(n_classes, 0)
   let class_cache_val = Array::make(n_classes, false)
-  let stack : Array[Int] = []
-  let mut curr : Array[Int] = []
-  let mut next : Array[Int] = []
+  let stack : Array[Int32] = []
+  let mut curr : Array[Int32] = []
+  let mut next : Array[Int32] = []
   let mut gen = 1
   match
     add_epsilon_closure_with_budget(
@@ -2282,14 +2293,14 @@ pub fn CompiledRegex::is_match_with_budget(
 fn add_find_epsilon_closure_with_budget(
   states : Array[NfaState],
   chars : Array[Char],
-  pos : Int,
-  initial : Int,
-  start_pos : Int,
-  out_states : Array[Int],
-  out_starts : Array[Int],
-  visited : Array[Int],
-  gen : Int,
-  stack : Array[Int],
+  pos : Int32,
+  initial : Int32,
+  start_pos : Int32,
+  out_states : Array[Int32],
+  out_starts : Array[Int32],
+  visited : Array[Int32],
+  gen : Int32,
+  stack : Array[Int32],
   budget : EvalBudget,
 ) -> Result[Bool, CueError] {
   stack.clear()
@@ -2348,12 +2359,12 @@ pub fn CompiledRegex::find_with_budget(
   let visited = Array::make(n_states, 0)
   let class_cache_gen = Array::make(n_classes, 0)
   let class_cache_val = Array::make(n_classes, false)
-  let stack : Array[Int] = []
-  let mut curr_states : Array[Int] = []
-  let mut curr_starts : Array[Int] = []
-  let mut next_states : Array[Int] = []
-  let mut next_starts : Array[Int] = []
-  let mut best_match : (Int, Int)? = None
+  let stack : Array[Int32] = []
+  let mut curr_states : Array[Int32] = []
+  let mut curr_starts : Array[Int32] = []
+  let mut next_states : Array[Int32] = []
+  let mut next_starts : Array[Int32] = []
+  let mut best_match : (Int32, Int32)? = None
   let mut gen = 1
   match
     add_find_epsilon_closure_with_budget(
@@ -2526,10 +2537,11 @@ pub fn regex_find_with_budget(
 /// Both `positive` and `negative` are stored in sorted, deduplicated order so
 /// structural equality satisfies lattice commutativity, associativity, and
 /// idempotence.
+#derive(Eq, Debug)
 pub(all) struct RegexConstraints {
   positive : Array[String]
   negative : Array[String]
-} derive(Eq, Debug)
+}
 
 ///|
 /// Returns an empty `RegexConstraints` with no match or non-match restrictions.

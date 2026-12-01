@@ -2,8 +2,8 @@
 fn mk_field(
   name : String,
   value : @eval.Value,
-  kind? : @syntax.IdentKind = Regular,
-  constraint? : @syntax.FieldConstraint = Normal,
+  kind~ : @syntax.IdentKind = Regular,
+  constraint~ : @syntax.FieldConstraint = Normal,
 ) -> @eval.StructField {
   { name, kind, constraint, value, }
 }
@@ -14,7 +14,7 @@ fn mk_struct(fields : Array[@eval.StructField]) -> @eval.Value {
 }
 
 ///|
-fn int_val(n : Int) -> @eval.Value {
+fn int_val(n : Int32) -> @eval.Value {
   @eval.Value::Int(BigInt::from_int(n))
 }
 
@@ -183,7 +183,9 @@ test "check_concrete: multi-error collection with exact dot-paths" {
 
 ///|
 test "export_json_value: compact, indented, deterministic keys, big ints" {
-  let big = BigInt::from_string("1234567890123456789012345678901234567890")
+  let big = try! @string.parse_bigint(
+    "1234567890123456789012345678901234567890",
+  )
   let val = mk_struct([
     mk_field("z", @eval.Value::Bool(false)),
     mk_field("a", @eval.Value::Int(big)),
@@ -283,7 +285,7 @@ test "validate_strict_json: accepts valid RFC 8259 JSON" {
           _,
           @syntax.Expr::Unary(Minus, @syntax.Expr::Int("42", _), _),
           _,
-          _
+          _,
         ) => ()
         _ => fail("expected Unary(Minus, Int(\"42\"))")
       }
@@ -717,8 +719,8 @@ test "export_json_value: BigInt exact critical-boundary pre-check (#9b)" {
   }
   // Larger exact power-of-10 boundary (20 digits)
   let lim20 = { ..@eval.EvalLimits::default(), max_output_bytes: 20, }
-  let max20 = BigInt::from_string("99999999999999999999")
-  let over20 = BigInt::from_string("100000000000000000000")
+  let max20 = try! @string.parse_bigint("99999999999999999999")
+  let over20 = try! @string.parse_bigint("100000000000000000000")
   assert_eq(
     @codec.export_json_value(@eval.Value::Int(max20), limits=lim20),
     Ok("99999999999999999999"),

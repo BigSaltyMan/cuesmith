@@ -1,20 +1,23 @@
 ///|
 /// A 0-based UTF-8 byte offset paired with 1-based line and column coordinates.
+#derive(Eq, Debug)
 pub(all) struct Position {
-  offset : Int
-  line : Int
-  column : Int
-} derive(Eq, Debug)
+  offset : Int32
+  line : Int32
+  column : Int32
+}
 
 ///|
 /// Half-open source span `[start, end)`.
+#derive(Eq, Debug)
 pub(all) struct Span {
   start : Position
   end : Position
-} derive(Eq, Debug)
+}
 
 ///|
 /// Token kinds supported by the CUE lexer.
+#derive(Eq, Debug)
 pub(all) enum TokenKind {
   // Identifiers & CUE-specific names
   Ident(String)
@@ -78,25 +81,28 @@ pub(all) enum TokenKind {
   Slash
   // End of input
   Eof
-} derive(Eq, Debug)
+}
 
 ///|
 /// A lexed token carrying its kind, raw source lexeme, and source span.
+#derive(Eq, Debug)
 pub(all) struct Token {
   kind : TokenKind
   lexeme : String
   span : Span
-} derive(Eq, Debug)
+}
 
 ///|
 /// A lexed line comment (`//...`) without trailing CR/LF and its exact source span.
+#derive(Eq, Debug)
 pub(all) struct Comment {
   text : String
   span : Span
-} derive(Eq, Debug)
+}
 
 ///|
 /// Lexical diagnostic categories produced by `tokenize`.
+#derive(Eq, Debug)
 pub(all) enum LexErrorKind {
   UnexpectedChar(Char)
   UnterminatedString
@@ -106,11 +112,12 @@ pub(all) enum LexErrorKind {
   InvalidEscapeSequence(String)
   InvalidMultilineString(String)
   InvalidNumber(String)
-} derive(Eq, Debug)
+}
 
 ///|
 /// A lexical error with its exact source span.
+#derive(Eq, Debug)
 pub(all) struct LexError {
   kind : LexErrorKind
   span : Span
-} derive(Eq, Debug)
+}

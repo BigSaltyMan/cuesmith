@@ -1,7 +1,7 @@
 ///|
 /// Maximum nesting depth permitted by the parser (chosen to guarantee safe
 /// headroom even on Windows native debug builds with a 1 MB thread stack).
-const MAX_PARSE_DEPTH : Int = 128
+const MAX_PARSE_DEPTH : Int32 = 128
 
 ///|
 priv suberror ParseFail {
@@ -11,9 +11,9 @@ priv suberror ParseFail {
 ///|
 priv struct Parser {
   tokens : Array[Token]
-  mut pos : Int
-  mut depth : Int
-  mut last_height : Int
+  mut pos : Int32
+  mut depth : Int32
+  mut last_height : Int32
 }
 
 ///|
@@ -37,7 +37,7 @@ fn Parser::current(self : Parser) -> Token {
 }
 
 ///|
-fn Parser::peek_at(self : Parser, delta : Int) -> Token {
+fn Parser::peek_at(self : Parser, delta : Int32) -> Token {
   let idx = self.pos + delta
   if idx >= 0 && idx < self.tokens.length() {
     self.tokens[idx]
@@ -92,7 +92,7 @@ fn is_contextual_keyword(kind : TokenKind) -> Bool {
 }
 
 ///|
-fn Parser::has_implicit_comma_at(self : Parser, idx : Int) -> Bool {
+fn Parser::has_implicit_comma_at(self : Parser, idx : Int32) -> Bool {
   if idx <= 0 || idx >= self.tokens.length() {
     return false
   }
@@ -137,7 +137,7 @@ fn Parser::leave_depth(self : Parser) -> Unit {
 ///|
 fn Parser::check_height(
   self : Parser,
-  height : Int,
+  height : Int32,
   span : Span,
 ) -> Unit raise ParseFail {
   if self.depth + height > MAX_PARSE_DEPTH {
@@ -241,7 +241,7 @@ fn ident_label_from_token(tok : Token) -> (String, IdentKind)? {
 ///|
 /// Checks whether token index `idx` starts a label constraint/colon sequence
 /// (`:` or `?:` or `!:`) without an intervening implicit comma.
-fn Parser::is_label_suffix_at(self : Parser, idx : Int) -> Bool {
+fn Parser::is_label_suffix_at(self : Parser, idx : Int32) -> Bool {
   if idx >= self.tokens.length() || self.has_implicit_comma_at(idx) {
     return false
   }
@@ -925,7 +925,7 @@ fn Parser::parse_alias_expr(self : Parser) -> Expr raise ParseFail {
 }
 
 ///|
-fn Parser::peek_binary_op(self : Parser) -> (BinaryOp, Int)? {
+fn Parser::peek_binary_op(self : Parser) -> (BinaryOp, Int32)? {
   if self.has_implicit_comma() {
     return None
   }
@@ -967,7 +967,7 @@ fn Parser::peek_binary_op(self : Parser) -> (BinaryOp, Int)? {
 ///|
 fn Parser::parse_binary_expr(
   self : Parser,
-  min_prec : Int,
+  min_prec : Int32,
 ) -> Expr raise ParseFail {
   let lhs = self.parse_unary()
   self.parse_binary_rhs(lhs, min_prec)
@@ -977,7 +977,7 @@ fn Parser::parse_binary_expr(
 fn Parser::parse_binary_rhs(
   self : Parser,
   initial_lhs : Expr,
-  min_prec : Int,
+  min_prec : Int32,
 ) -> Expr raise ParseFail {
   let mut lhs = initial_lhs
   let mut chain_depth = self.last_height

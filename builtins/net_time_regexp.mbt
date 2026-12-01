@@ -201,7 +201,7 @@ fn net_split_char(s : String, sep : Char) -> Array[String] {
 }
 
 ///|
-fn net_parse_uint_no_leading_zero(s : String, max_val : Int) -> Int? {
+fn net_parse_uint_no_leading_zero(s : String, max_val : Int32) -> Int32? {
   let chars = s.to_array()
   let len = chars.length()
   if len == 0 || (len > 1 && chars[0] == '0') {
@@ -235,7 +235,7 @@ fn net_is_ipv4(s : String) -> Bool {
 }
 
 ///|
-fn net_parse_ipv6_groups(part : String, allow_ipv4_tail : Bool) -> Int? {
+fn net_parse_ipv6_groups(part : String, allow_ipv4_tail : Bool) -> Int32? {
   if part.is_empty() {
     return Some(0)
   }
@@ -657,12 +657,12 @@ fn net_validate(
 }
 
 ///|
-fn tm_is_leap_year(year : Int) -> Bool {
+fn tm_is_leap_year(year : Int32) -> Bool {
   (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
 ///|
-fn tm_days_in_month(year : Int, month : Int) -> Int {
+fn tm_days_in_month(year : Int32, month : Int32) -> Int32 {
   match month {
     1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
     4 | 6 | 9 | 11 => 30
@@ -672,7 +672,11 @@ fn tm_days_in_month(year : Int, month : Int) -> Int {
 }
 
 ///|
-fn tm_parse_fixed_digits(chars : Array[Char], start : Int, count : Int) -> Int? {
+fn tm_parse_fixed_digits(
+  chars : Array[Char],
+  start : Int32,
+  count : Int32,
+) -> Int32? {
   if start + count > chars.length() {
     return None
   }
@@ -803,8 +807,8 @@ fn tm_is_valid_rfc3339(
 ///|
 fn tm_exact_frac_ns(
   s : String,
-  frac_start : Int,
-  frac_end : Int,
+  frac_start : Int32,
+  frac_end : Int32,
   unit_ns_i64 : Int64,
 ) -> Int64 {
   if frac_start >= frac_end || unit_ns_i64 <= 1L {
@@ -990,7 +994,7 @@ fn tm_is_valid_duration(
 }
 
 ///|
-fn tm_starts_with_at(chars : Array[Char], pos : Int, lit : String) -> Bool {
+fn tm_starts_with_at(chars : Array[Char], pos : Int32, lit : String) -> Bool {
   let lchars = lit.to_array()
   if pos + lchars.length() > chars.length() {
     return false
@@ -1006,14 +1010,14 @@ fn tm_starts_with_at(chars : Array[Char], pos : Int, lit : String) -> Bool {
 ///|
 fn tm_ascii_lower_char(ch : Char) -> Char {
   if ch >= 'A' && ch <= 'Z' {
-    Int::unsafe_to_char(ch.to_int() + 32)
+    Int32::unsafe_to_char(ch.to_int() + 32)
   } else {
     ch
   }
 }
 
 ///|
-fn tm_starts_with_ci(chars : Array[Char], pos : Int, lit : String) -> Bool {
+fn tm_starts_with_ci(chars : Array[Char], pos : Int32, lit : String) -> Bool {
   let lchars = lit.to_array()
   if pos + lchars.length() > chars.length() {
     return false
@@ -1029,9 +1033,9 @@ fn tm_starts_with_ci(chars : Array[Char], pos : Int, lit : String) -> Bool {
 ///|
 fn tm_match_one_of_ci(
   chars : Array[Char],
-  pos : Int,
+  pos : Int32,
   words : Array[String],
-) -> (Int, Int)? {
+) -> (Int32, Int32)? {
   for idx, w in words {
     if tm_starts_with_ci(chars, pos, w) {
       return Some((idx + 1, pos + w.to_array().length()))
@@ -1043,10 +1047,10 @@ fn tm_match_one_of_ci(
 ///|
 fn tm_parse_1_or_2_digits(
   chars : Array[Char],
-  pos : Int,
-  min_v : Int,
-  max_v : Int,
-) -> (Int, Int)? {
+  pos : Int32,
+  min_v : Int32,
+  max_v : Int32,
+) -> (Int32, Int32)? {
   if pos >= chars.length() || !net_is_ascii_digit(chars[pos]) {
     return None
   }
@@ -1067,12 +1071,12 @@ fn tm_parse_1_or_2_digits(
 ///|
 fn tm_match_offset(
   chars : Array[Char],
-  pos : Int,
+  pos : Int32,
   allow_z : Bool,
   has_min : Bool,
   has_sec : Bool,
   colon : Bool,
-) -> Int? {
+) -> Int32? {
   let len = chars.length()
   if pos >= len {
     return None
@@ -1128,7 +1132,7 @@ fn tm_is_lower_ascii(ch : Char) -> Bool {
 }
 
 ///|
-fn tm_match_mst(chars : Array[Char], pos : Int) -> Int? {
+fn tm_match_mst(chars : Array[Char], pos : Int32) -> Int32? {
   let len = chars.length()
   if tm_starts_with_at(chars, pos, "ChST") {
     return Some(pos + 4)
@@ -1150,7 +1154,11 @@ fn tm_match_mst(chars : Array[Char], pos : Int) -> Int? {
 }
 
 ///|
-fn tm_count_layout_frac(lchars : Array[Char], li : Int, digit : Char) -> Int {
+fn tm_count_layout_frac(
+  lchars : Array[Char],
+  li : Int32,
+  digit : Char,
+) -> Int32 {
   let len = lchars.length()
   if li >= len || (lchars[li] != '.' && lchars[li] != ',') {
     return 0
@@ -1171,17 +1179,17 @@ fn tm_count_layout_frac(lchars : Array[Char], li : Int, digit : Char) -> Int {
 ///|
 priv struct TmParsed {
   mut has_year : Bool
-  mut year : Int
+  mut year : Int32
   mut has_month : Bool
-  mut month : Int
+  mut month : Int32
   mut has_day : Bool
-  mut day : Int
+  mut day : Int32
   mut has_yday : Bool
-  mut yday : Int
+  mut yday : Int32
   mut has_hour24 : Bool
-  mut hour24 : Int
+  mut hour24 : Int32
   mut has_hour12 : Bool
-  mut hour12 : Int
+  mut hour12 : Int32
   mut has_am_pm : Bool
   mut is_pm : Bool
 }
@@ -1207,7 +1215,7 @@ fn tm_parsed_new() -> TmParsed {
 }
 
 ///|
-fn tm_month_day_from_yday(year : Int, yday : Int) -> (Int, Int) {
+fn tm_month_day_from_yday(year : Int32, yday : Int32) -> (Int32, Int32) {
   let mut rem = yday
   for m in 1..<=12 {
     let dim = tm_days_in_month(year, m)
@@ -1247,7 +1255,7 @@ fn tm_short_weekdays() -> Array[String] {
 
 ///|
 priv enum TmTokenStep {
-  TmMatched(Int, Int)
+  TmMatched(Int32, Int32)
   TmFailed
   TmLiteral
   TmError(Array[@eval.CueError])
@@ -1256,9 +1264,9 @@ priv enum TmTokenStep {
 ///|
 fn tm_match_layout_token(
   lchars : Array[Char],
-  li : Int,
+  li : Int32,
   vchars : Array[Char],
-  vi : Int,
+  vi : Int32,
   parsed : TmParsed,
   budget : @eval.EvalBudget,
 ) -> TmTokenStep {
@@ -1430,11 +1438,11 @@ fn tm_match_layout_token(
 ///|
 fn tm_consume_opt_frac(
   lchars : Array[Char],
-  next_li : Int,
+  next_li : Int32,
   vchars : Array[Char],
-  vi : Int,
+  vi : Int32,
   budget : @eval.EvalBudget,
-) -> Result[Int, Array[@eval.CueError]] {
+) -> Result[Int32, Array[@eval.CueError]] {
   if tm_count_layout_frac(lchars, next_li, '0') > 0 ||
     tm_count_layout_frac(lchars, next_li, '9') > 0 {
     return Ok(vi)
@@ -1459,9 +1467,9 @@ fn tm_consume_opt_frac(
 ///|
 fn tm_match_layout_num_token(
   lchars : Array[Char],
-  li : Int,
+  li : Int32,
   vchars : Array[Char],
-  vi : Int,
+  vi : Int32,
   parsed : TmParsed,
   budget : @eval.EvalBudget,
 ) -> TmTokenStep {

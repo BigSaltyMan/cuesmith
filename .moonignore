@@ -5,6 +5,7 @@
 _build/
 target/
 PLAN.md
+PLAN_DEC2026.md
 scripts/
 testdata/
 examples/

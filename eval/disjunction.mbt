@@ -71,7 +71,7 @@ pub fn make_disjunction_with_flag(
     Ok(_) => ()
   }
   let live : Array[(String, Disjunct)] = []
-  let key_to_idx : Map[String, Int] = Map([])
+  let key_to_idx : Map[String, Int32] = Map([])
   let raw_errs : Array[CueError] = []
   let mut saw_bottom = false
   for item in flat {
@@ -219,13 +219,13 @@ pub fn unify_disjunction(a : Value, b : Value, budget : EvalBudget) -> Value {
 }
 
 ///|
-const RESOURCE_SCAN_MAX_VISITS : Int = 10_000
+const RESOURCE_SCAN_MAX_VISITS : Int32 = 10_000
 
 ///|
-const RESOURCE_SCAN_MIN_DEPTH : Int = 128
+const RESOURCE_SCAN_MIN_DEPTH : Int32 = 128
 
 ///|
-fn resource_scan_depth(budget : EvalBudget) -> Int {
+fn resource_scan_depth(budget : EvalBudget) -> Int32 {
   let d = budget.limits().max_depth
   if d > RESOURCE_SCAN_MIN_DEPTH {
     d

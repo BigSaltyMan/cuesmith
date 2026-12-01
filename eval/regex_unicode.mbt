@@ -20,7 +20,7 @@
 ///
 /// For a codepoint `c` in `start..=end`: if `step == 1` or `(c - start) % step == 0`,
 /// `c` folds to `c + delta`; otherwise `c` maps to itself.
-let unicode_fold_ranges : Array[(Int, Int, Int, Int)] = [
+let unicode_fold_ranges : Array[(Int32, Int32, Int32, Int32)] = [
   (0x0041, 0x005A, 1, 32),
   (0x00B5, 0x00B5, 1, 775),
   (0x00C0, 0x00D6, 1, 32),
@@ -238,7 +238,7 @@ let unicode_fold_ranges : Array[(Int, Int, Int, Int)] = [
 ///
 /// Maps every codepoint in a C/S case-folding equivalence class to a single
 /// canonical representative in `O(log N)` time with an ASCII fast path.
-fn unicode_fold_code(code : Int) -> Int {
+fn unicode_fold_code(code : Int32) -> Int32 {
   if code < 0x80 {
     return if code >= 0x41 && code <= 0x5A { code + 32 } else { code }
   }
@@ -263,13 +263,13 @@ fn unicode_fold_code(code : Int) -> Int {
 }
 
 ///|
-let unicode_cat_ascii : Array[(Int, Int)] = [(0x0000, 0x007F)]
+let unicode_cat_ascii : Array[(Int32, Int32)] = [(0x0000, 0x007F)]
 
 ///|
-let unicode_cat_any : Array[(Int, Int)] = [(0x0000, 0x10FFFF)]
+let unicode_cat_any : Array[(Int32, Int32)] = [(0x0000, 0x10FFFF)]
 
 ///|
-let unicode_cat_c : Array[(Int, Int)] = [
+let unicode_cat_c : Array[(Int32, Int32)] = [
   (0x0000, 0x001F),
   (0x007F, 0x009F),
   (0x00AD, 0x00AD),
@@ -1009,7 +1009,7 @@ let unicode_cat_c : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_l : Array[(Int, Int)] = [
+let unicode_cat_l : Array[(Int32, Int32)] = [
   (0x0041, 0x005A),
   (0x0061, 0x007A),
   (0x00AA, 0x00AA),
@@ -1690,7 +1690,7 @@ let unicode_cat_l : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_m : Array[(Int, Int)] = [
+let unicode_cat_m : Array[(Int32, Int32)] = [
   (0x0300, 0x036F),
   (0x0483, 0x0489),
   (0x0591, 0x05BD),
@@ -2015,7 +2015,7 @@ let unicode_cat_m : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_n : Array[(Int, Int)] = [
+let unicode_cat_n : Array[(Int32, Int32)] = [
   (0x0030, 0x0039),
   (0x00B2, 0x00B3),
   (0x00B9, 0x00B9),
@@ -2163,7 +2163,7 @@ let unicode_cat_n : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_p : Array[(Int, Int)] = [
+let unicode_cat_p : Array[(Int32, Int32)] = [
   (0x0021, 0x0023),
   (0x0025, 0x002A),
   (0x002C, 0x002F),
@@ -2365,7 +2365,7 @@ let unicode_cat_p : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_s : Array[(Int, Int)] = [
+let unicode_cat_s : Array[(Int32, Int32)] = [
   (0x0024, 0x0024),
   (0x002B, 0x002B),
   (0x003C, 0x003E),
@@ -2605,7 +2605,7 @@ let unicode_cat_s : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_z : Array[(Int, Int)] = [
+let unicode_cat_z : Array[(Int32, Int32)] = [
   (0x0020, 0x0020),
   (0x00A0, 0x00A0),
   (0x1680, 0x1680),
@@ -2617,10 +2617,13 @@ let unicode_cat_z : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_cc : Array[(Int, Int)] = [(0x0000, 0x001F), (0x007F, 0x009F)]
+let unicode_cat_cc : Array[(Int32, Int32)] = [
+  (0x0000, 0x001F),
+  (0x007F, 0x009F),
+]
 
 ///|
-let unicode_cat_cf : Array[(Int, Int)] = [
+let unicode_cat_cf : Array[(Int32, Int32)] = [
   (0x00AD, 0x00AD),
   (0x0600, 0x0605),
   (0x061C, 0x061C),
@@ -2645,7 +2648,7 @@ let unicode_cat_cf : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_cn : Array[(Int, Int)] = [
+let unicode_cat_cn : Array[(Int32, Int32)] = [
   (0x0378, 0x0379),
   (0x0380, 0x0383),
   (0x038B, 0x038B),
@@ -3380,7 +3383,7 @@ let unicode_cat_cn : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_co : Array[(Int, Int)] = [
+let unicode_cat_co : Array[(Int32, Int32)] = [
   (0xE000, 0xF8FF),
   (0xF0000, 0xFFFFD),
   (0x100000, 0x10FFFD),
@@ -3390,10 +3393,10 @@ let unicode_cat_co : Array[(Int, Int)] = [
 /// Surrogate codepoints (`0xD800..0xDFFF`) are included in the UCD 16.0.0
 /// table for completeness (matching Go RE2 `\p{Cs}` syntax acceptance), while
 /// valid UTF-8/Unicode scalar `Char` inputs never contain surrogates.
-let unicode_cat_cs : Array[(Int, Int)] = [(0xD800, 0xDFFF)]
+let unicode_cat_cs : Array[(Int32, Int32)] = [(0xD800, 0xDFFF)]
 
 ///|
-let unicode_cat_ll : Array[(Int, Int)] = [
+let unicode_cat_ll : Array[(Int32, Int32)] = [
   (0x0061, 0x007A),
   (0x00B5, 0x00B5),
   (0x00DF, 0x00F6),
@@ -4059,7 +4062,7 @@ let unicode_cat_ll : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_lm : Array[(Int, Int)] = [
+let unicode_cat_lm : Array[(Int32, Int32)] = [
   (0x02B0, 0x02C1),
   (0x02C6, 0x02D1),
   (0x02E0, 0x02E4),
@@ -4138,7 +4141,7 @@ let unicode_cat_lm : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_lo : Array[(Int, Int)] = [
+let unicode_cat_lo : Array[(Int32, Int32)] = [
   (0x00AA, 0x00AA),
   (0x00BA, 0x00BA),
   (0x01BB, 0x01BB),
@@ -4670,7 +4673,7 @@ let unicode_cat_lo : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_lt : Array[(Int, Int)] = [
+let unicode_cat_lt : Array[(Int32, Int32)] = [
   (0x01C5, 0x01C5),
   (0x01C8, 0x01C8),
   (0x01CB, 0x01CB),
@@ -4684,7 +4687,7 @@ let unicode_cat_lt : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_lu : Array[(Int, Int)] = [
+let unicode_cat_lu : Array[(Int32, Int32)] = [
   (0x0041, 0x005A),
   (0x00C0, 0x00D6),
   (0x00D8, 0x00DE),
@@ -5339,7 +5342,7 @@ let unicode_cat_lu : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_mc : Array[(Int, Int)] = [
+let unicode_cat_mc : Array[(Int32, Int32)] = [
   (0x0903, 0x0903),
   (0x093B, 0x093B),
   (0x093E, 0x0940),
@@ -5533,7 +5536,7 @@ let unicode_cat_mc : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_me : Array[(Int, Int)] = [
+let unicode_cat_me : Array[(Int32, Int32)] = [
   (0x0488, 0x0489),
   (0x1ABE, 0x1ABE),
   (0x20DD, 0x20E0),
@@ -5542,7 +5545,7 @@ let unicode_cat_me : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_mn : Array[(Int, Int)] = [
+let unicode_cat_mn : Array[(Int32, Int32)] = [
   (0x0300, 0x036F),
   (0x0483, 0x0487),
   (0x0591, 0x05BD),
@@ -5903,7 +5906,7 @@ let unicode_cat_mn : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_nd : Array[(Int, Int)] = [
+let unicode_cat_nd : Array[(Int32, Int32)] = [
   (0x0030, 0x0039),
   (0x0660, 0x0669),
   (0x06F0, 0x06F9),
@@ -5978,7 +5981,7 @@ let unicode_cat_nd : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_nl : Array[(Int, Int)] = [
+let unicode_cat_nl : Array[(Int32, Int32)] = [
   (0x16EE, 0x16F0),
   (0x2160, 0x2182),
   (0x2185, 0x2188),
@@ -5994,7 +5997,7 @@ let unicode_cat_nl : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_no : Array[(Int, Int)] = [
+let unicode_cat_no : Array[(Int32, Int32)] = [
   (0x00B2, 0x00B3),
   (0x00B9, 0x00B9),
   (0x00BC, 0x00BE),
@@ -6070,7 +6073,7 @@ let unicode_cat_no : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_pc : Array[(Int, Int)] = [
+let unicode_cat_pc : Array[(Int32, Int32)] = [
   (0x005F, 0x005F),
   (0x203F, 0x2040),
   (0x2054, 0x2054),
@@ -6080,7 +6083,7 @@ let unicode_cat_pc : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_pd : Array[(Int, Int)] = [
+let unicode_cat_pd : Array[(Int32, Int32)] = [
   (0x002D, 0x002D),
   (0x058A, 0x058A),
   (0x05BE, 0x05BE),
@@ -6104,7 +6107,7 @@ let unicode_cat_pd : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_pe : Array[(Int, Int)] = [
+let unicode_cat_pe : Array[(Int32, Int32)] = [
   (0x0029, 0x0029),
   (0x005D, 0x005D),
   (0x007D, 0x007D),
@@ -6184,7 +6187,7 @@ let unicode_cat_pe : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_pf : Array[(Int, Int)] = [
+let unicode_cat_pf : Array[(Int32, Int32)] = [
   (0x00BB, 0x00BB),
   (0x2019, 0x2019),
   (0x201D, 0x201D),
@@ -6198,7 +6201,7 @@ let unicode_cat_pf : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_pi : Array[(Int, Int)] = [
+let unicode_cat_pi : Array[(Int32, Int32)] = [
   (0x00AB, 0x00AB),
   (0x2018, 0x2018),
   (0x201B, 0x201C),
@@ -6213,7 +6216,7 @@ let unicode_cat_pi : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_po : Array[(Int, Int)] = [
+let unicode_cat_po : Array[(Int32, Int32)] = [
   (0x0021, 0x0023),
   (0x0025, 0x0027),
   (0x002A, 0x002A),
@@ -6410,7 +6413,7 @@ let unicode_cat_po : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_ps : Array[(Int, Int)] = [
+let unicode_cat_ps : Array[(Int32, Int32)] = [
   (0x0028, 0x0028),
   (0x005B, 0x005B),
   (0x007B, 0x007B),
@@ -6493,7 +6496,7 @@ let unicode_cat_ps : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_sc : Array[(Int, Int)] = [
+let unicode_cat_sc : Array[(Int32, Int32)] = [
   (0x0024, 0x0024),
   (0x00A2, 0x00A5),
   (0x058F, 0x058F),
@@ -6518,7 +6521,7 @@ let unicode_cat_sc : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_sk : Array[(Int, Int)] = [
+let unicode_cat_sk : Array[(Int32, Int32)] = [
   (0x005E, 0x005E),
   (0x0060, 0x0060),
   (0x00A8, 0x00A8),
@@ -6553,7 +6556,7 @@ let unicode_cat_sk : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_sm : Array[(Int, Int)] = [
+let unicode_cat_sm : Array[(Int32, Int32)] = [
   (0x002B, 0x002B),
   (0x003C, 0x003E),
   (0x007C, 0x007C),
@@ -6622,7 +6625,7 @@ let unicode_cat_sm : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_so : Array[(Int, Int)] = [
+let unicode_cat_so : Array[(Int32, Int32)] = [
   (0x00A6, 0x00A6),
   (0x00A9, 0x00A9),
   (0x00AE, 0x00AE),
@@ -6813,13 +6816,13 @@ let unicode_cat_so : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_cat_zl : Array[(Int, Int)] = [(0x2028, 0x2028)]
+let unicode_cat_zl : Array[(Int32, Int32)] = [(0x2028, 0x2028)]
 
 ///|
-let unicode_cat_zp : Array[(Int, Int)] = [(0x2029, 0x2029)]
+let unicode_cat_zp : Array[(Int32, Int32)] = [(0x2029, 0x2029)]
 
 ///|
-let unicode_cat_zs : Array[(Int, Int)] = [
+let unicode_cat_zs : Array[(Int32, Int32)] = [
   (0x0020, 0x0020),
   (0x00A0, 0x00A0),
   (0x1680, 0x1680),
@@ -6830,26 +6833,26 @@ let unicode_cat_zs : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_adlam : Array[(Int, Int)] = [
+let unicode_script_adlam : Array[(Int32, Int32)] = [
   (0x1E900, 0x1E94B),
   (0x1E950, 0x1E959),
   (0x1E95E, 0x1E95F),
 ]
 
 ///|
-let unicode_script_ahom : Array[(Int, Int)] = [
+let unicode_script_ahom : Array[(Int32, Int32)] = [
   (0x11700, 0x1171A),
   (0x1171D, 0x1172B),
   (0x11730, 0x11746),
 ]
 
 ///|
-let unicode_script_anatolian_hieroglyphs : Array[(Int, Int)] = [
+let unicode_script_anatolian_hieroglyphs : Array[(Int32, Int32)] = [
   (0x14400, 0x14646),
 ]
 
 ///|
-let unicode_script_arabic : Array[(Int, Int)] = [
+let unicode_script_arabic : Array[(Int32, Int32)] = [
   (0x0600, 0x0604),
   (0x0606, 0x060B),
   (0x060D, 0x061A),
@@ -6912,7 +6915,7 @@ let unicode_script_arabic : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_armenian : Array[(Int, Int)] = [
+let unicode_script_armenian : Array[(Int32, Int32)] = [
   (0x0531, 0x0556),
   (0x0559, 0x058A),
   (0x058D, 0x058F),
@@ -6920,37 +6923,37 @@ let unicode_script_armenian : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_avestan : Array[(Int, Int)] = [
+let unicode_script_avestan : Array[(Int32, Int32)] = [
   (0x10B00, 0x10B35),
   (0x10B39, 0x10B3F),
 ]
 
 ///|
-let unicode_script_balinese : Array[(Int, Int)] = [
+let unicode_script_balinese : Array[(Int32, Int32)] = [
   (0x1B00, 0x1B4C),
   (0x1B4E, 0x1B7F),
 ]
 
 ///|
-let unicode_script_bamum : Array[(Int, Int)] = [
+let unicode_script_bamum : Array[(Int32, Int32)] = [
   (0xA6A0, 0xA6F7),
   (0x16800, 0x16A38),
 ]
 
 ///|
-let unicode_script_bassa_vah : Array[(Int, Int)] = [
+let unicode_script_bassa_vah : Array[(Int32, Int32)] = [
   (0x16AD0, 0x16AED),
   (0x16AF0, 0x16AF5),
 ]
 
 ///|
-let unicode_script_batak : Array[(Int, Int)] = [
+let unicode_script_batak : Array[(Int32, Int32)] = [
   (0x1BC0, 0x1BF3),
   (0x1BFC, 0x1BFF),
 ]
 
 ///|
-let unicode_script_bengali : Array[(Int, Int)] = [
+let unicode_script_bengali : Array[(Int32, Int32)] = [
   (0x0980, 0x0983),
   (0x0985, 0x098C),
   (0x098F, 0x0990),
@@ -6968,7 +6971,7 @@ let unicode_script_bengali : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_bhaiksuki : Array[(Int, Int)] = [
+let unicode_script_bhaiksuki : Array[(Int32, Int32)] = [
   (0x11C00, 0x11C08),
   (0x11C0A, 0x11C36),
   (0x11C38, 0x11C45),
@@ -6976,55 +6979,55 @@ let unicode_script_bhaiksuki : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_bopomofo : Array[(Int, Int)] = [
+let unicode_script_bopomofo : Array[(Int32, Int32)] = [
   (0x02EA, 0x02EB),
   (0x3105, 0x312F),
   (0x31A0, 0x31BF),
 ]
 
 ///|
-let unicode_script_brahmi : Array[(Int, Int)] = [
+let unicode_script_brahmi : Array[(Int32, Int32)] = [
   (0x11000, 0x1104D),
   (0x11052, 0x11075),
   (0x1107F, 0x1107F),
 ]
 
 ///|
-let unicode_script_braille : Array[(Int, Int)] = [(0x2800, 0x28FF)]
+let unicode_script_braille : Array[(Int32, Int32)] = [(0x2800, 0x28FF)]
 
 ///|
-let unicode_script_buginese : Array[(Int, Int)] = [
+let unicode_script_buginese : Array[(Int32, Int32)] = [
   (0x1A00, 0x1A1B),
   (0x1A1E, 0x1A1F),
 ]
 
 ///|
-let unicode_script_buhid : Array[(Int, Int)] = [(0x1740, 0x1753)]
+let unicode_script_buhid : Array[(Int32, Int32)] = [(0x1740, 0x1753)]
 
 ///|
-let unicode_script_canadian_aboriginal : Array[(Int, Int)] = [
+let unicode_script_canadian_aboriginal : Array[(Int32, Int32)] = [
   (0x1400, 0x167F),
   (0x18B0, 0x18F5),
   (0x11AB0, 0x11ABF),
 ]
 
 ///|
-let unicode_script_carian : Array[(Int, Int)] = [(0x102A0, 0x102D0)]
+let unicode_script_carian : Array[(Int32, Int32)] = [(0x102A0, 0x102D0)]
 
 ///|
-let unicode_script_caucasian_albanian : Array[(Int, Int)] = [
+let unicode_script_caucasian_albanian : Array[(Int32, Int32)] = [
   (0x10530, 0x10563),
   (0x1056F, 0x1056F),
 ]
 
 ///|
-let unicode_script_chakma : Array[(Int, Int)] = [
+let unicode_script_chakma : Array[(Int32, Int32)] = [
   (0x11100, 0x11134),
   (0x11136, 0x11147),
 ]
 
 ///|
-let unicode_script_cham : Array[(Int, Int)] = [
+let unicode_script_cham : Array[(Int32, Int32)] = [
   (0xAA00, 0xAA36),
   (0xAA40, 0xAA4D),
   (0xAA50, 0xAA59),
@@ -7032,17 +7035,17 @@ let unicode_script_cham : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_cherokee : Array[(Int, Int)] = [
+let unicode_script_cherokee : Array[(Int32, Int32)] = [
   (0x13A0, 0x13F5),
   (0x13F8, 0x13FD),
   (0xAB70, 0xABBF),
 ]
 
 ///|
-let unicode_script_chorasmian : Array[(Int, Int)] = [(0x10FB0, 0x10FCB)]
+let unicode_script_chorasmian : Array[(Int32, Int32)] = [(0x10FB0, 0x10FCB)]
 
 ///|
-let unicode_script_common : Array[(Int, Int)] = [
+let unicode_script_common : Array[(Int32, Int32)] = [
   (0x0000, 0x0040),
   (0x005B, 0x0060),
   (0x007B, 0x00A9),
@@ -7220,14 +7223,14 @@ let unicode_script_common : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_coptic : Array[(Int, Int)] = [
+let unicode_script_coptic : Array[(Int32, Int32)] = [
   (0x03E2, 0x03EF),
   (0x2C80, 0x2CF3),
   (0x2CF9, 0x2CFF),
 ]
 
 ///|
-let unicode_script_cuneiform : Array[(Int, Int)] = [
+let unicode_script_cuneiform : Array[(Int32, Int32)] = [
   (0x12000, 0x12399),
   (0x12400, 0x1246E),
   (0x12470, 0x12474),
@@ -7235,7 +7238,7 @@ let unicode_script_cuneiform : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_cypriot : Array[(Int, Int)] = [
+let unicode_script_cypriot : Array[(Int32, Int32)] = [
   (0x10800, 0x10805),
   (0x10808, 0x10808),
   (0x1080A, 0x10835),
@@ -7245,10 +7248,10 @@ let unicode_script_cypriot : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_cypro_minoan : Array[(Int, Int)] = [(0x12F90, 0x12FF2)]
+let unicode_script_cypro_minoan : Array[(Int32, Int32)] = [(0x12F90, 0x12FF2)]
 
 ///|
-let unicode_script_cyrillic : Array[(Int, Int)] = [
+let unicode_script_cyrillic : Array[(Int32, Int32)] = [
   (0x0400, 0x0484),
   (0x0487, 0x052F),
   (0x1C80, 0x1C8A),
@@ -7262,10 +7265,10 @@ let unicode_script_cyrillic : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_deseret : Array[(Int, Int)] = [(0x10400, 0x1044F)]
+let unicode_script_deseret : Array[(Int32, Int32)] = [(0x10400, 0x1044F)]
 
 ///|
-let unicode_script_devanagari : Array[(Int, Int)] = [
+let unicode_script_devanagari : Array[(Int32, Int32)] = [
   (0x0900, 0x0950),
   (0x0955, 0x0963),
   (0x0966, 0x097F),
@@ -7274,7 +7277,7 @@ let unicode_script_devanagari : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_dives_akuru : Array[(Int, Int)] = [
+let unicode_script_dives_akuru : Array[(Int32, Int32)] = [
   (0x11900, 0x11906),
   (0x11909, 0x11909),
   (0x1190C, 0x11913),
@@ -7286,10 +7289,10 @@ let unicode_script_dives_akuru : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_dogra : Array[(Int, Int)] = [(0x11800, 0x1183B)]
+let unicode_script_dogra : Array[(Int32, Int32)] = [(0x11800, 0x1183B)]
 
 ///|
-let unicode_script_duployan : Array[(Int, Int)] = [
+let unicode_script_duployan : Array[(Int32, Int32)] = [
   (0x1BC00, 0x1BC6A),
   (0x1BC70, 0x1BC7C),
   (0x1BC80, 0x1BC88),
@@ -7298,19 +7301,19 @@ let unicode_script_duployan : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_egyptian_hieroglyphs : Array[(Int, Int)] = [
+let unicode_script_egyptian_hieroglyphs : Array[(Int32, Int32)] = [
   (0x13000, 0x13455),
   (0x13460, 0x143FA),
 ]
 
 ///|
-let unicode_script_elbasan : Array[(Int, Int)] = [(0x10500, 0x10527)]
+let unicode_script_elbasan : Array[(Int32, Int32)] = [(0x10500, 0x10527)]
 
 ///|
-let unicode_script_elymaic : Array[(Int, Int)] = [(0x10FE0, 0x10FF6)]
+let unicode_script_elymaic : Array[(Int32, Int32)] = [(0x10FE0, 0x10FF6)]
 
 ///|
-let unicode_script_ethiopic : Array[(Int, Int)] = [
+let unicode_script_ethiopic : Array[(Int32, Int32)] = [
   (0x1200, 0x1248),
   (0x124A, 0x124D),
   (0x1250, 0x1256),
@@ -7350,14 +7353,14 @@ let unicode_script_ethiopic : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_garay : Array[(Int, Int)] = [
+let unicode_script_garay : Array[(Int32, Int32)] = [
   (0x10D40, 0x10D65),
   (0x10D69, 0x10D85),
   (0x10D8E, 0x10D8F),
 ]
 
 ///|
-let unicode_script_georgian : Array[(Int, Int)] = [
+let unicode_script_georgian : Array[(Int32, Int32)] = [
   (0x10A0, 0x10C5),
   (0x10C7, 0x10C7),
   (0x10CD, 0x10CD),
@@ -7371,7 +7374,7 @@ let unicode_script_georgian : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_glagolitic : Array[(Int, Int)] = [
+let unicode_script_glagolitic : Array[(Int32, Int32)] = [
   (0x2C00, 0x2C5F),
   (0x1E000, 0x1E006),
   (0x1E008, 0x1E018),
@@ -7381,10 +7384,10 @@ let unicode_script_glagolitic : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_gothic : Array[(Int, Int)] = [(0x10330, 0x1034A)]
+let unicode_script_gothic : Array[(Int32, Int32)] = [(0x10330, 0x1034A)]
 
 ///|
-let unicode_script_grantha : Array[(Int, Int)] = [
+let unicode_script_grantha : Array[(Int32, Int32)] = [
   (0x11300, 0x11303),
   (0x11305, 0x1130C),
   (0x1130F, 0x11310),
@@ -7403,7 +7406,7 @@ let unicode_script_grantha : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_greek : Array[(Int, Int)] = [
+let unicode_script_greek : Array[(Int32, Int32)] = [
   (0x0370, 0x0373),
   (0x0375, 0x0377),
   (0x037A, 0x037D),
@@ -7443,7 +7446,7 @@ let unicode_script_greek : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_gujarati : Array[(Int, Int)] = [
+let unicode_script_gujarati : Array[(Int32, Int32)] = [
   (0x0A81, 0x0A83),
   (0x0A85, 0x0A8D),
   (0x0A8F, 0x0A91),
@@ -7461,7 +7464,7 @@ let unicode_script_gujarati : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_gunjala_gondi : Array[(Int, Int)] = [
+let unicode_script_gunjala_gondi : Array[(Int32, Int32)] = [
   (0x11D60, 0x11D65),
   (0x11D67, 0x11D68),
   (0x11D6A, 0x11D8E),
@@ -7471,7 +7474,7 @@ let unicode_script_gunjala_gondi : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_gurmukhi : Array[(Int, Int)] = [
+let unicode_script_gurmukhi : Array[(Int32, Int32)] = [
   (0x0A01, 0x0A03),
   (0x0A05, 0x0A0A),
   (0x0A0F, 0x0A10),
@@ -7491,10 +7494,10 @@ let unicode_script_gurmukhi : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_gurung_khema : Array[(Int, Int)] = [(0x16100, 0x16139)]
+let unicode_script_gurung_khema : Array[(Int32, Int32)] = [(0x16100, 0x16139)]
 
 ///|
-let unicode_script_han : Array[(Int, Int)] = [
+let unicode_script_han : Array[(Int32, Int32)] = [
   (0x2E80, 0x2E99),
   (0x2E9B, 0x2EF3),
   (0x2F00, 0x2FD5),
@@ -7520,7 +7523,7 @@ let unicode_script_han : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_hangul : Array[(Int, Int)] = [
+let unicode_script_hangul : Array[(Int32, Int32)] = [
   (0x1100, 0x11FF),
   (0x302E, 0x302F),
   (0x3131, 0x318E),
@@ -7538,23 +7541,23 @@ let unicode_script_hangul : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_hanifi_rohingya : Array[(Int, Int)] = [
+let unicode_script_hanifi_rohingya : Array[(Int32, Int32)] = [
   (0x10D00, 0x10D27),
   (0x10D30, 0x10D39),
 ]
 
 ///|
-let unicode_script_hanunoo : Array[(Int, Int)] = [(0x1720, 0x1734)]
+let unicode_script_hanunoo : Array[(Int32, Int32)] = [(0x1720, 0x1734)]
 
 ///|
-let unicode_script_hatran : Array[(Int, Int)] = [
+let unicode_script_hatran : Array[(Int32, Int32)] = [
   (0x108E0, 0x108F2),
   (0x108F4, 0x108F5),
   (0x108FB, 0x108FF),
 ]
 
 ///|
-let unicode_script_hebrew : Array[(Int, Int)] = [
+let unicode_script_hebrew : Array[(Int32, Int32)] = [
   (0x0591, 0x05C7),
   (0x05D0, 0x05EA),
   (0x05EF, 0x05F4),
@@ -7567,7 +7570,7 @@ let unicode_script_hebrew : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_hiragana : Array[(Int, Int)] = [
+let unicode_script_hiragana : Array[(Int32, Int32)] = [
   (0x3041, 0x3096),
   (0x309D, 0x309F),
   (0x1B001, 0x1B11F),
@@ -7577,13 +7580,13 @@ let unicode_script_hiragana : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_imperial_aramaic : Array[(Int, Int)] = [
+let unicode_script_imperial_aramaic : Array[(Int32, Int32)] = [
   (0x10840, 0x10855),
   (0x10857, 0x1085F),
 ]
 
 ///|
-let unicode_script_inherited : Array[(Int, Int)] = [
+let unicode_script_inherited : Array[(Int32, Int32)] = [
   (0x0300, 0x036F),
   (0x0485, 0x0486),
   (0x064B, 0x0655),
@@ -7616,32 +7619,32 @@ let unicode_script_inherited : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_inscriptional_pahlavi : Array[(Int, Int)] = [
+let unicode_script_inscriptional_pahlavi : Array[(Int32, Int32)] = [
   (0x10B60, 0x10B72),
   (0x10B78, 0x10B7F),
 ]
 
 ///|
-let unicode_script_inscriptional_parthian : Array[(Int, Int)] = [
+let unicode_script_inscriptional_parthian : Array[(Int32, Int32)] = [
   (0x10B40, 0x10B55),
   (0x10B58, 0x10B5F),
 ]
 
 ///|
-let unicode_script_javanese : Array[(Int, Int)] = [
+let unicode_script_javanese : Array[(Int32, Int32)] = [
   (0xA980, 0xA9CD),
   (0xA9D0, 0xA9D9),
   (0xA9DE, 0xA9DF),
 ]
 
 ///|
-let unicode_script_kaithi : Array[(Int, Int)] = [
+let unicode_script_kaithi : Array[(Int32, Int32)] = [
   (0x11080, 0x110C2),
   (0x110CD, 0x110CD),
 ]
 
 ///|
-let unicode_script_kannada : Array[(Int, Int)] = [
+let unicode_script_kannada : Array[(Int32, Int32)] = [
   (0x0C80, 0x0C8C),
   (0x0C8E, 0x0C90),
   (0x0C92, 0x0CA8),
@@ -7658,7 +7661,7 @@ let unicode_script_kannada : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_katakana : Array[(Int, Int)] = [
+let unicode_script_katakana : Array[(Int32, Int32)] = [
   (0x30A1, 0x30FA),
   (0x30FD, 0x30FF),
   (0x31F0, 0x31FF),
@@ -7676,20 +7679,20 @@ let unicode_script_katakana : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_kawi : Array[(Int, Int)] = [
+let unicode_script_kawi : Array[(Int32, Int32)] = [
   (0x11F00, 0x11F10),
   (0x11F12, 0x11F3A),
   (0x11F3E, 0x11F5A),
 ]
 
 ///|
-let unicode_script_kayah_li : Array[(Int, Int)] = [
+let unicode_script_kayah_li : Array[(Int32, Int32)] = [
   (0xA900, 0xA92D),
   (0xA92F, 0xA92F),
 ]
 
 ///|
-let unicode_script_kharoshthi : Array[(Int, Int)] = [
+let unicode_script_kharoshthi : Array[(Int32, Int32)] = [
   (0x10A00, 0x10A03),
   (0x10A05, 0x10A06),
   (0x10A0C, 0x10A13),
@@ -7701,14 +7704,14 @@ let unicode_script_kharoshthi : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_khitan_small_script : Array[(Int, Int)] = [
+let unicode_script_khitan_small_script : Array[(Int32, Int32)] = [
   (0x16FE4, 0x16FE4),
   (0x18B00, 0x18CD5),
   (0x18CFF, 0x18CFF),
 ]
 
 ///|
-let unicode_script_khmer : Array[(Int, Int)] = [
+let unicode_script_khmer : Array[(Int32, Int32)] = [
   (0x1780, 0x17DD),
   (0x17E0, 0x17E9),
   (0x17F0, 0x17F9),
@@ -7716,22 +7719,22 @@ let unicode_script_khmer : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_khojki : Array[(Int, Int)] = [
+let unicode_script_khojki : Array[(Int32, Int32)] = [
   (0x11200, 0x11211),
   (0x11213, 0x11241),
 ]
 
 ///|
-let unicode_script_khudawadi : Array[(Int, Int)] = [
+let unicode_script_khudawadi : Array[(Int32, Int32)] = [
   (0x112B0, 0x112EA),
   (0x112F0, 0x112F9),
 ]
 
 ///|
-let unicode_script_kirat_rai : Array[(Int, Int)] = [(0x16D40, 0x16D79)]
+let unicode_script_kirat_rai : Array[(Int32, Int32)] = [(0x16D40, 0x16D79)]
 
 ///|
-let unicode_script_lao : Array[(Int, Int)] = [
+let unicode_script_lao : Array[(Int32, Int32)] = [
   (0x0E81, 0x0E82),
   (0x0E84, 0x0E84),
   (0x0E86, 0x0E8A),
@@ -7746,7 +7749,7 @@ let unicode_script_lao : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_latin : Array[(Int, Int)] = [
+let unicode_script_latin : Array[(Int32, Int32)] = [
   (0x0041, 0x005A),
   (0x0061, 0x007A),
   (0x00AA, 0x00AA),
@@ -7789,14 +7792,14 @@ let unicode_script_latin : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_lepcha : Array[(Int, Int)] = [
+let unicode_script_lepcha : Array[(Int32, Int32)] = [
   (0x1C00, 0x1C37),
   (0x1C3B, 0x1C49),
   (0x1C4D, 0x1C4F),
 ]
 
 ///|
-let unicode_script_limbu : Array[(Int, Int)] = [
+let unicode_script_limbu : Array[(Int32, Int32)] = [
   (0x1900, 0x191E),
   (0x1920, 0x192B),
   (0x1930, 0x193B),
@@ -7805,14 +7808,14 @@ let unicode_script_limbu : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_linear_a : Array[(Int, Int)] = [
+let unicode_script_linear_a : Array[(Int32, Int32)] = [
   (0x10600, 0x10736),
   (0x10740, 0x10755),
   (0x10760, 0x10767),
 ]
 
 ///|
-let unicode_script_linear_b : Array[(Int, Int)] = [
+let unicode_script_linear_b : Array[(Int32, Int32)] = [
   (0x10000, 0x1000B),
   (0x1000D, 0x10026),
   (0x10028, 0x1003A),
@@ -7823,28 +7826,28 @@ let unicode_script_linear_b : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_lisu : Array[(Int, Int)] = [
+let unicode_script_lisu : Array[(Int32, Int32)] = [
   (0xA4D0, 0xA4FF),
   (0x11FB0, 0x11FB0),
 ]
 
 ///|
-let unicode_script_lycian : Array[(Int, Int)] = [(0x10280, 0x1029C)]
+let unicode_script_lycian : Array[(Int32, Int32)] = [(0x10280, 0x1029C)]
 
 ///|
-let unicode_script_lydian : Array[(Int, Int)] = [
+let unicode_script_lydian : Array[(Int32, Int32)] = [
   (0x10920, 0x10939),
   (0x1093F, 0x1093F),
 ]
 
 ///|
-let unicode_script_mahajani : Array[(Int, Int)] = [(0x11150, 0x11176)]
+let unicode_script_mahajani : Array[(Int32, Int32)] = [(0x11150, 0x11176)]
 
 ///|
-let unicode_script_makasar : Array[(Int, Int)] = [(0x11EE0, 0x11EF8)]
+let unicode_script_makasar : Array[(Int32, Int32)] = [(0x11EE0, 0x11EF8)]
 
 ///|
-let unicode_script_malayalam : Array[(Int, Int)] = [
+let unicode_script_malayalam : Array[(Int32, Int32)] = [
   (0x0D00, 0x0D0C),
   (0x0D0E, 0x0D10),
   (0x0D12, 0x0D44),
@@ -7855,26 +7858,26 @@ let unicode_script_malayalam : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_mandaic : Array[(Int, Int)] = [
+let unicode_script_mandaic : Array[(Int32, Int32)] = [
   (0x0840, 0x085B),
   (0x085E, 0x085E),
 ]
 
 ///|
-let unicode_script_manichaean : Array[(Int, Int)] = [
+let unicode_script_manichaean : Array[(Int32, Int32)] = [
   (0x10AC0, 0x10AE6),
   (0x10AEB, 0x10AF6),
 ]
 
 ///|
-let unicode_script_marchen : Array[(Int, Int)] = [
+let unicode_script_marchen : Array[(Int32, Int32)] = [
   (0x11C70, 0x11C8F),
   (0x11C92, 0x11CA7),
   (0x11CA9, 0x11CB6),
 ]
 
 ///|
-let unicode_script_masaram_gondi : Array[(Int, Int)] = [
+let unicode_script_masaram_gondi : Array[(Int32, Int32)] = [
   (0x11D00, 0x11D06),
   (0x11D08, 0x11D09),
   (0x11D0B, 0x11D36),
@@ -7885,48 +7888,48 @@ let unicode_script_masaram_gondi : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_medefaidrin : Array[(Int, Int)] = [(0x16E40, 0x16E9A)]
+let unicode_script_medefaidrin : Array[(Int32, Int32)] = [(0x16E40, 0x16E9A)]
 
 ///|
-let unicode_script_meetei_mayek : Array[(Int, Int)] = [
+let unicode_script_meetei_mayek : Array[(Int32, Int32)] = [
   (0xAAE0, 0xAAF6),
   (0xABC0, 0xABED),
   (0xABF0, 0xABF9),
 ]
 
 ///|
-let unicode_script_mende_kikakui : Array[(Int, Int)] = [
+let unicode_script_mende_kikakui : Array[(Int32, Int32)] = [
   (0x1E800, 0x1E8C4),
   (0x1E8C7, 0x1E8D6),
 ]
 
 ///|
-let unicode_script_meroitic_cursive : Array[(Int, Int)] = [
+let unicode_script_meroitic_cursive : Array[(Int32, Int32)] = [
   (0x109A0, 0x109B7),
   (0x109BC, 0x109CF),
   (0x109D2, 0x109FF),
 ]
 
 ///|
-let unicode_script_meroitic_hieroglyphs : Array[(Int, Int)] = [
+let unicode_script_meroitic_hieroglyphs : Array[(Int32, Int32)] = [
   (0x10980, 0x1099F),
 ]
 
 ///|
-let unicode_script_miao : Array[(Int, Int)] = [
+let unicode_script_miao : Array[(Int32, Int32)] = [
   (0x16F00, 0x16F4A),
   (0x16F4F, 0x16F87),
   (0x16F8F, 0x16F9F),
 ]
 
 ///|
-let unicode_script_modi : Array[(Int, Int)] = [
+let unicode_script_modi : Array[(Int32, Int32)] = [
   (0x11600, 0x11644),
   (0x11650, 0x11659),
 ]
 
 ///|
-let unicode_script_mongolian : Array[(Int, Int)] = [
+let unicode_script_mongolian : Array[(Int32, Int32)] = [
   (0x1800, 0x1801),
   (0x1804, 0x1804),
   (0x1806, 0x1819),
@@ -7936,14 +7939,14 @@ let unicode_script_mongolian : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_mro : Array[(Int, Int)] = [
+let unicode_script_mro : Array[(Int32, Int32)] = [
   (0x16A40, 0x16A5E),
   (0x16A60, 0x16A69),
   (0x16A6E, 0x16A6F),
 ]
 
 ///|
-let unicode_script_multani : Array[(Int, Int)] = [
+let unicode_script_multani : Array[(Int32, Int32)] = [
   (0x11280, 0x11286),
   (0x11288, 0x11288),
   (0x1128A, 0x1128D),
@@ -7952,7 +7955,7 @@ let unicode_script_multani : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_myanmar : Array[(Int, Int)] = [
+let unicode_script_myanmar : Array[(Int32, Int32)] = [
   (0x1000, 0x109F),
   (0xA9E0, 0xA9FE),
   (0xAA60, 0xAA7F),
@@ -7960,23 +7963,23 @@ let unicode_script_myanmar : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_nabataean : Array[(Int, Int)] = [
+let unicode_script_nabataean : Array[(Int32, Int32)] = [
   (0x10880, 0x1089E),
   (0x108A7, 0x108AF),
 ]
 
 ///|
-let unicode_script_nag_mundari : Array[(Int, Int)] = [(0x1E4D0, 0x1E4F9)]
+let unicode_script_nag_mundari : Array[(Int32, Int32)] = [(0x1E4D0, 0x1E4F9)]
 
 ///|
-let unicode_script_nandinagari : Array[(Int, Int)] = [
+let unicode_script_nandinagari : Array[(Int32, Int32)] = [
   (0x119A0, 0x119A7),
   (0x119AA, 0x119D7),
   (0x119DA, 0x119E4),
 ]
 
 ///|
-let unicode_script_new_tai_lue : Array[(Int, Int)] = [
+let unicode_script_new_tai_lue : Array[(Int32, Int32)] = [
   (0x1980, 0x19AB),
   (0x19B0, 0x19C9),
   (0x19D0, 0x19DA),
@@ -7984,25 +7987,25 @@ let unicode_script_new_tai_lue : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_newa : Array[(Int, Int)] = [
+let unicode_script_newa : Array[(Int32, Int32)] = [
   (0x11400, 0x1145B),
   (0x1145D, 0x11461),
 ]
 
 ///|
-let unicode_script_nko : Array[(Int, Int)] = [
+let unicode_script_nko : Array[(Int32, Int32)] = [
   (0x07C0, 0x07FA),
   (0x07FD, 0x07FF),
 ]
 
 ///|
-let unicode_script_nushu : Array[(Int, Int)] = [
+let unicode_script_nushu : Array[(Int32, Int32)] = [
   (0x16FE1, 0x16FE1),
   (0x1B170, 0x1B2FB),
 ]
 
 ///|
-let unicode_script_nyiakeng_puachue_hmong : Array[(Int, Int)] = [
+let unicode_script_nyiakeng_puachue_hmong : Array[(Int32, Int32)] = [
   (0x1E100, 0x1E12C),
   (0x1E130, 0x1E13D),
   (0x1E140, 0x1E149),
@@ -8010,56 +8013,60 @@ let unicode_script_nyiakeng_puachue_hmong : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_ogham : Array[(Int, Int)] = [(0x1680, 0x169C)]
+let unicode_script_ogham : Array[(Int32, Int32)] = [(0x1680, 0x169C)]
 
 ///|
-let unicode_script_ol_chiki : Array[(Int, Int)] = [(0x1C50, 0x1C7F)]
+let unicode_script_ol_chiki : Array[(Int32, Int32)] = [(0x1C50, 0x1C7F)]
 
 ///|
-let unicode_script_ol_onal : Array[(Int, Int)] = [
+let unicode_script_ol_onal : Array[(Int32, Int32)] = [
   (0x1E5D0, 0x1E5FA),
   (0x1E5FF, 0x1E5FF),
 ]
 
 ///|
-let unicode_script_old_hungarian : Array[(Int, Int)] = [
+let unicode_script_old_hungarian : Array[(Int32, Int32)] = [
   (0x10C80, 0x10CB2),
   (0x10CC0, 0x10CF2),
   (0x10CFA, 0x10CFF),
 ]
 
 ///|
-let unicode_script_old_italic : Array[(Int, Int)] = [
+let unicode_script_old_italic : Array[(Int32, Int32)] = [
   (0x10300, 0x10323),
   (0x1032D, 0x1032F),
 ]
 
 ///|
-let unicode_script_old_north_arabian : Array[(Int, Int)] = [(0x10A80, 0x10A9F)]
+let unicode_script_old_north_arabian : Array[(Int32, Int32)] = [
+  (0x10A80, 0x10A9F),
+]
 
 ///|
-let unicode_script_old_permic : Array[(Int, Int)] = [(0x10350, 0x1037A)]
+let unicode_script_old_permic : Array[(Int32, Int32)] = [(0x10350, 0x1037A)]
 
 ///|
-let unicode_script_old_persian : Array[(Int, Int)] = [
+let unicode_script_old_persian : Array[(Int32, Int32)] = [
   (0x103A0, 0x103C3),
   (0x103C8, 0x103D5),
 ]
 
 ///|
-let unicode_script_old_sogdian : Array[(Int, Int)] = [(0x10F00, 0x10F27)]
+let unicode_script_old_sogdian : Array[(Int32, Int32)] = [(0x10F00, 0x10F27)]
 
 ///|
-let unicode_script_old_south_arabian : Array[(Int, Int)] = [(0x10A60, 0x10A7F)]
+let unicode_script_old_south_arabian : Array[(Int32, Int32)] = [
+  (0x10A60, 0x10A7F),
+]
 
 ///|
-let unicode_script_old_turkic : Array[(Int, Int)] = [(0x10C00, 0x10C48)]
+let unicode_script_old_turkic : Array[(Int32, Int32)] = [(0x10C00, 0x10C48)]
 
 ///|
-let unicode_script_old_uyghur : Array[(Int, Int)] = [(0x10F70, 0x10F89)]
+let unicode_script_old_uyghur : Array[(Int32, Int32)] = [(0x10F70, 0x10F89)]
 
 ///|
-let unicode_script_oriya : Array[(Int, Int)] = [
+let unicode_script_oriya : Array[(Int32, Int32)] = [
   (0x0B01, 0x0B03),
   (0x0B05, 0x0B0C),
   (0x0B0F, 0x0B10),
@@ -8077,19 +8084,19 @@ let unicode_script_oriya : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_osage : Array[(Int, Int)] = [
+let unicode_script_osage : Array[(Int32, Int32)] = [
   (0x104B0, 0x104D3),
   (0x104D8, 0x104FB),
 ]
 
 ///|
-let unicode_script_osmanya : Array[(Int, Int)] = [
+let unicode_script_osmanya : Array[(Int32, Int32)] = [
   (0x10480, 0x1049D),
   (0x104A0, 0x104A9),
 ]
 
 ///|
-let unicode_script_pahawh_hmong : Array[(Int, Int)] = [
+let unicode_script_pahawh_hmong : Array[(Int32, Int32)] = [
   (0x16B00, 0x16B45),
   (0x16B50, 0x16B59),
   (0x16B5B, 0x16B61),
@@ -8098,72 +8105,72 @@ let unicode_script_pahawh_hmong : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_palmyrene : Array[(Int, Int)] = [(0x10860, 0x1087F)]
+let unicode_script_palmyrene : Array[(Int32, Int32)] = [(0x10860, 0x1087F)]
 
 ///|
-let unicode_script_pau_cin_hau : Array[(Int, Int)] = [(0x11AC0, 0x11AF8)]
+let unicode_script_pau_cin_hau : Array[(Int32, Int32)] = [(0x11AC0, 0x11AF8)]
 
 ///|
-let unicode_script_phags_pa : Array[(Int, Int)] = [(0xA840, 0xA877)]
+let unicode_script_phags_pa : Array[(Int32, Int32)] = [(0xA840, 0xA877)]
 
 ///|
-let unicode_script_phoenician : Array[(Int, Int)] = [
+let unicode_script_phoenician : Array[(Int32, Int32)] = [
   (0x10900, 0x1091B),
   (0x1091F, 0x1091F),
 ]
 
 ///|
-let unicode_script_psalter_pahlavi : Array[(Int, Int)] = [
+let unicode_script_psalter_pahlavi : Array[(Int32, Int32)] = [
   (0x10B80, 0x10B91),
   (0x10B99, 0x10B9C),
   (0x10BA9, 0x10BAF),
 ]
 
 ///|
-let unicode_script_rejang : Array[(Int, Int)] = [
+let unicode_script_rejang : Array[(Int32, Int32)] = [
   (0xA930, 0xA953),
   (0xA95F, 0xA95F),
 ]
 
 ///|
-let unicode_script_runic : Array[(Int, Int)] = [
+let unicode_script_runic : Array[(Int32, Int32)] = [
   (0x16A0, 0x16EA),
   (0x16EE, 0x16F8),
 ]
 
 ///|
-let unicode_script_samaritan : Array[(Int, Int)] = [
+let unicode_script_samaritan : Array[(Int32, Int32)] = [
   (0x0800, 0x082D),
   (0x0830, 0x083E),
 ]
 
 ///|
-let unicode_script_saurashtra : Array[(Int, Int)] = [
+let unicode_script_saurashtra : Array[(Int32, Int32)] = [
   (0xA880, 0xA8C5),
   (0xA8CE, 0xA8D9),
 ]
 
 ///|
-let unicode_script_sharada : Array[(Int, Int)] = [(0x11180, 0x111DF)]
+let unicode_script_sharada : Array[(Int32, Int32)] = [(0x11180, 0x111DF)]
 
 ///|
-let unicode_script_shavian : Array[(Int, Int)] = [(0x10450, 0x1047F)]
+let unicode_script_shavian : Array[(Int32, Int32)] = [(0x10450, 0x1047F)]
 
 ///|
-let unicode_script_siddham : Array[(Int, Int)] = [
+let unicode_script_siddham : Array[(Int32, Int32)] = [
   (0x11580, 0x115B5),
   (0x115B8, 0x115DD),
 ]
 
 ///|
-let unicode_script_signwriting : Array[(Int, Int)] = [
+let unicode_script_signwriting : Array[(Int32, Int32)] = [
   (0x1D800, 0x1DA8B),
   (0x1DA9B, 0x1DA9F),
   (0x1DAA1, 0x1DAAF),
 ]
 
 ///|
-let unicode_script_sinhala : Array[(Int, Int)] = [
+let unicode_script_sinhala : Array[(Int32, Int32)] = [
   (0x0D81, 0x0D83),
   (0x0D85, 0x0D96),
   (0x0D9A, 0x0DB1),
@@ -8180,34 +8187,34 @@ let unicode_script_sinhala : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_sogdian : Array[(Int, Int)] = [(0x10F30, 0x10F59)]
+let unicode_script_sogdian : Array[(Int32, Int32)] = [(0x10F30, 0x10F59)]
 
 ///|
-let unicode_script_sora_sompeng : Array[(Int, Int)] = [
+let unicode_script_sora_sompeng : Array[(Int32, Int32)] = [
   (0x110D0, 0x110E8),
   (0x110F0, 0x110F9),
 ]
 
 ///|
-let unicode_script_soyombo : Array[(Int, Int)] = [(0x11A50, 0x11AA2)]
+let unicode_script_soyombo : Array[(Int32, Int32)] = [(0x11A50, 0x11AA2)]
 
 ///|
-let unicode_script_sundanese : Array[(Int, Int)] = [
+let unicode_script_sundanese : Array[(Int32, Int32)] = [
   (0x1B80, 0x1BBF),
   (0x1CC0, 0x1CC7),
 ]
 
 ///|
-let unicode_script_sunuwar : Array[(Int, Int)] = [
+let unicode_script_sunuwar : Array[(Int32, Int32)] = [
   (0x11BC0, 0x11BE1),
   (0x11BF0, 0x11BF9),
 ]
 
 ///|
-let unicode_script_syloti_nagri : Array[(Int, Int)] = [(0xA800, 0xA82C)]
+let unicode_script_syloti_nagri : Array[(Int32, Int32)] = [(0xA800, 0xA82C)]
 
 ///|
-let unicode_script_syriac : Array[(Int, Int)] = [
+let unicode_script_syriac : Array[(Int32, Int32)] = [
   (0x0700, 0x070D),
   (0x070F, 0x074A),
   (0x074D, 0x074F),
@@ -8215,26 +8222,26 @@ let unicode_script_syriac : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_tagalog : Array[(Int, Int)] = [
+let unicode_script_tagalog : Array[(Int32, Int32)] = [
   (0x1700, 0x1715),
   (0x171F, 0x171F),
 ]
 
 ///|
-let unicode_script_tagbanwa : Array[(Int, Int)] = [
+let unicode_script_tagbanwa : Array[(Int32, Int32)] = [
   (0x1760, 0x176C),
   (0x176E, 0x1770),
   (0x1772, 0x1773),
 ]
 
 ///|
-let unicode_script_tai_le : Array[(Int, Int)] = [
+let unicode_script_tai_le : Array[(Int32, Int32)] = [
   (0x1950, 0x196D),
   (0x1970, 0x1974),
 ]
 
 ///|
-let unicode_script_tai_tham : Array[(Int, Int)] = [
+let unicode_script_tai_tham : Array[(Int32, Int32)] = [
   (0x1A20, 0x1A5E),
   (0x1A60, 0x1A7C),
   (0x1A7F, 0x1A89),
@@ -8243,19 +8250,19 @@ let unicode_script_tai_tham : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_tai_viet : Array[(Int, Int)] = [
+let unicode_script_tai_viet : Array[(Int32, Int32)] = [
   (0xAA80, 0xAAC2),
   (0xAADB, 0xAADF),
 ]
 
 ///|
-let unicode_script_takri : Array[(Int, Int)] = [
+let unicode_script_takri : Array[(Int32, Int32)] = [
   (0x11680, 0x116B9),
   (0x116C0, 0x116C9),
 ]
 
 ///|
-let unicode_script_tamil : Array[(Int, Int)] = [
+let unicode_script_tamil : Array[(Int32, Int32)] = [
   (0x0B82, 0x0B83),
   (0x0B85, 0x0B8A),
   (0x0B8E, 0x0B90),
@@ -8277,13 +8284,13 @@ let unicode_script_tamil : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_tangsa : Array[(Int, Int)] = [
+let unicode_script_tangsa : Array[(Int32, Int32)] = [
   (0x16A70, 0x16ABE),
   (0x16AC0, 0x16AC9),
 ]
 
 ///|
-let unicode_script_tangut : Array[(Int, Int)] = [
+let unicode_script_tangut : Array[(Int32, Int32)] = [
   (0x16FE0, 0x16FE0),
   (0x17000, 0x187F7),
   (0x18800, 0x18AFF),
@@ -8291,7 +8298,7 @@ let unicode_script_tangut : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_telugu : Array[(Int, Int)] = [
+let unicode_script_telugu : Array[(Int32, Int32)] = [
   (0x0C00, 0x0C0C),
   (0x0C0E, 0x0C10),
   (0x0C12, 0x0C28),
@@ -8308,16 +8315,16 @@ let unicode_script_telugu : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_thaana : Array[(Int, Int)] = [(0x0780, 0x07B1)]
+let unicode_script_thaana : Array[(Int32, Int32)] = [(0x0780, 0x07B1)]
 
 ///|
-let unicode_script_thai : Array[(Int, Int)] = [
+let unicode_script_thai : Array[(Int32, Int32)] = [
   (0x0E01, 0x0E3A),
   (0x0E40, 0x0E5B),
 ]
 
 ///|
-let unicode_script_tibetan : Array[(Int, Int)] = [
+let unicode_script_tibetan : Array[(Int32, Int32)] = [
   (0x0F00, 0x0F47),
   (0x0F49, 0x0F6C),
   (0x0F71, 0x0F97),
@@ -8328,26 +8335,26 @@ let unicode_script_tibetan : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_tifinagh : Array[(Int, Int)] = [
+let unicode_script_tifinagh : Array[(Int32, Int32)] = [
   (0x2D30, 0x2D67),
   (0x2D6F, 0x2D70),
   (0x2D7F, 0x2D7F),
 ]
 
 ///|
-let unicode_script_tirhuta : Array[(Int, Int)] = [
+let unicode_script_tirhuta : Array[(Int32, Int32)] = [
   (0x11480, 0x114C7),
   (0x114D0, 0x114D9),
 ]
 
 ///|
-let unicode_script_todhri : Array[(Int, Int)] = [(0x105C0, 0x105F3)]
+let unicode_script_todhri : Array[(Int32, Int32)] = [(0x105C0, 0x105F3)]
 
 ///|
-let unicode_script_toto : Array[(Int, Int)] = [(0x1E290, 0x1E2AE)]
+let unicode_script_toto : Array[(Int32, Int32)] = [(0x1E290, 0x1E2AE)]
 
 ///|
-let unicode_script_tulu_tigalari : Array[(Int, Int)] = [
+let unicode_script_tulu_tigalari : Array[(Int32, Int32)] = [
   (0x11380, 0x11389),
   (0x1138B, 0x1138B),
   (0x1138E, 0x1138E),
@@ -8362,13 +8369,13 @@ let unicode_script_tulu_tigalari : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_ugaritic : Array[(Int, Int)] = [
+let unicode_script_ugaritic : Array[(Int32, Int32)] = [
   (0x10380, 0x1039D),
   (0x1039F, 0x1039F),
 ]
 
 ///|
-let unicode_script_unknown : Array[(Int, Int)] = [
+let unicode_script_unknown : Array[(Int32, Int32)] = [
   (0x0378, 0x0379),
   (0x0380, 0x0383),
   (0x038B, 0x038B),
@@ -9101,10 +9108,10 @@ let unicode_script_unknown : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_vai : Array[(Int, Int)] = [(0xA500, 0xA62B)]
+let unicode_script_vai : Array[(Int32, Int32)] = [(0xA500, 0xA62B)]
 
 ///|
-let unicode_script_vithkuqi : Array[(Int, Int)] = [
+let unicode_script_vithkuqi : Array[(Int32, Int32)] = [
   (0x10570, 0x1057A),
   (0x1057C, 0x1058A),
   (0x1058C, 0x10592),
@@ -9116,29 +9123,34 @@ let unicode_script_vithkuqi : Array[(Int, Int)] = [
 ]
 
 ///|
-let unicode_script_wancho : Array[(Int, Int)] = [
+let unicode_script_wancho : Array[(Int32, Int32)] = [
   (0x1E2C0, 0x1E2F9),
   (0x1E2FF, 0x1E2FF),
 ]
 
 ///|
-let unicode_script_warang_citi : Array[(Int, Int)] = [
+let unicode_script_warang_citi : Array[(Int32, Int32)] = [
   (0x118A0, 0x118F2),
   (0x118FF, 0x118FF),
 ]
 
 ///|
-let unicode_script_yezidi : Array[(Int, Int)] = [
+let unicode_script_yezidi : Array[(Int32, Int32)] = [
   (0x10E80, 0x10EA9),
   (0x10EAB, 0x10EAD),
   (0x10EB0, 0x10EB1),
 ]
 
 ///|
-let unicode_script_yi : Array[(Int, Int)] = [(0xA000, 0xA48C), (0xA490, 0xA4C6)]
+let unicode_script_yi : Array[(Int32, Int32)] = [
+  (0xA000, 0xA48C),
+  (0xA490, 0xA4C6),
+]
 
 ///|
-let unicode_script_zanabazar_square : Array[(Int, Int)] = [(0x11A00, 0x11A47)]
+let unicode_script_zanabazar_square : Array[(Int32, Int32)] = [
+  (0x11A00, 0x11A47),
+]
 
 ///|
 /// Returns the precomputed, sorted, disjoint UCD 16.0.0 codepoint ranges for a
@@ -9148,7 +9160,7 @@ let unicode_script_zanabazar_square : Array[(Int, Int)] = [(0x11A00, 0x11A47)]
 /// Note: `Cs` (`0xD800..0xDFFF`) is present in the UCD 16.0.0 table for
 /// completeness (matching Go RE2 `\p{Cs}` syntax acceptance), while valid
 /// UTF-8/Unicode scalar `Char` inputs never contain surrogates.
-fn unicode_property_ranges(name : String) -> Array[(Int, Int)]? {
+fn unicode_property_ranges(name : String) -> Array[(Int32, Int32)]? {
   match name {
     "ASCII" => Some(unicode_cat_ascii)
     "Any" => Some(unicode_cat_any)

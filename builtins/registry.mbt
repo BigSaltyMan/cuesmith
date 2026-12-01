@@ -69,7 +69,7 @@ pub fn validate_builtin(
 }
 
 ///|
-/// Returns the default `@eval.EvalConfig` wired with the unified MoonCUE
+/// Returns the default `@eval.EvalConfig` wired with the unified CueSmith
 /// standard library resolvers and validator callback.
 pub fn default_eval_config(limits? : @eval.EvalLimits) -> @eval.EvalConfig {
   @eval.EvalConfig::new(

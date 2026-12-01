@@ -1,6 +1,6 @@
-# MoonCUE Language Support Matrix
+# CueSmith Language Support Matrix
 
-This document compares **MoonCUE (`BigSaltyMan/mooncue` v0.1.0)** feature-by-feature against the official [CUE Language Specification](https://cuelang.org/docs/reference/spec/), records all exact runtime/parser/regex guardrails, details bidirectional JSON Schema Draft-07 / Draft 2020-12 coverage, and documents every known behavioral difference observed against the pinned official `cue v0.12.1` differential oracle.
+This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.0)** feature-by-feature against the official [CUE Language Specification](https://cuelang.org/docs/reference/spec/), records all exact runtime/parser/regex guardrails, details bidirectional JSON Schema Draft-07 / Draft 2020-12 coverage, and documents every known behavioral difference observed against the pinned official `cue v0.12.1` differential oracle.
 
 **Status Legend**
 
@@ -70,13 +70,13 @@ This document compares **MoonCUE (`BigSaltyMan/mooncue` v0.1.0)** feature-by-fea
 | Remote modules (`cue mod`, OCI registries) | Out of Scope | No network or module cache resolution. |
 | Tooling / Workflow layer (`cue cmd`, `tool/*`) | Out of Scope | Pure deterministic evaluation only; zero ambient filesystem/network/exec side effects in the evaluator. |
 | YAML 1.2 codec (`vet_yaml`, `export_yaml`, `encoding/yaml`) | Partial | Single-document YAML 1.2 Core Schema with string mapping keys (`codec/yaml.mbt`). Multi-document streams (`---`/`...`), anchors/aliases (`&`/`*`), merge keys (`<<`), and non-string mapping keys are out of scope and fail closed. |
-| Native CLI (`mooncue`) | Supported | `eval`, `vet` (with `-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving atomic `fmt` (with `--check`), `import-schema`, `export-schema`, `version`, `help` — see [`docs/cli.md`](./cli.md). |
+| Native CLI (`cuesmith`) | Supported | `eval`, `vet` (with `-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving atomic `fmt` (with `--check`), `import-schema`, `export-schema`, `version`, `help` — see [`docs/cli.md`](./cli.md). |
 
 ---
 
 ## 2. Resource Guardrails & `EvalLimits` Defaults
 
-MoonCUE enforces deterministic resource budgets everywhere to prevent DoS attacks (disjunction blowup, ReDoS, stack overflow on Windows 1 MiB debug stacks, oversized allocations).
+CueSmith enforces deterministic resource budgets everywhere to prevent DoS attacks (disjunction blowup, ReDoS, stack overflow on Windows 1 MiB debug stacks, oversized allocations).
 
 ### 2.1 `EvalLimits::default()` (`eval/limits.mbt`)
 
@@ -100,13 +100,13 @@ MoonCUE enforces deterministic resource budgets everywhere to prevent DoS attack
 | Regex group nesting depth | `MAX_GROUP_DEPTH` | `64` | `eval/regex.mbt` |
 | Regex compile work units | `MAX_COMPILE_OPS` | `16384` | `eval/regex.mbt` |
 | CLI max inputs per invocation | `MAX_CLI_FILES` | `256` | `cli/cli.mbt` |
-| Native C11 read chunk size | `MOONCUE_CHUNK_SIZE` | `8192` bytes | `cmd/mooncue/io_native.c` |
+| Native C11 read chunk size | `CUESMITH_CHUNK_SIZE` | `8192` bytes | `cmd/cuesmith/io_native.c` |
 
 ---
 
 ## 3. JSON Schema (Draft-07 / Draft 2020-12) Support & Fail-Closed Boundaries
 
-MoonCUE provides bidirectional JSON Schema translation (`codec/json_schema.mbt`, root facade `@mooncue.import_json_schema` / `@mooncue.export_json_schema`). Rather than silently dropping unsupported validation keywords (which would weaken validation), translation is strictly **fail-closed** with exact JSON Pointer or CUE field-path `InvalidArg` diagnostics.
+CueSmith provides bidirectional JSON Schema translation (`codec/json_schema.mbt`, root facade `@cuesmith.import_json_schema` / `@cuesmith.export_json_schema`). Rather than silently dropping unsupported validation keywords (which would weaken validation), translation is strictly **fail-closed** with exact JSON Pointer or CUE field-path `InvalidArg` diagnostics.
 
 ### 3.1 JSON Schema Import (`import_json_schema`)
 
@@ -157,17 +157,17 @@ Exports evaluated CUE values/definitions to deterministic **JSON Schema Draft 20
 
 ## 4. Differential Oracle & Known Version Diffs (`testdata/oracle/`)
 
-MoonCUE's differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/01_scalars_bounds.json` through `08_fmt_idempotence.json`) contains **236** structured test vectors verified against pinned official **`cue v0.12.1`**:
+CueSmith's differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/01_scalars_bounds.json` through `08_fmt_idempotence.json`) contains **236** structured test vectors verified against pinned official **`cue v0.12.1`**:
 
 | Scope | Count | Purpose |
 | --- | ---: | --- |
 | `common` | 226 | Direct semantic equivalence against `cue v0.12.1` (`export` JSON equality, `vet` error path parity, `fmt` idempotence & comment/semantic preservation). |
-| `mooncue_ext` | 9 | MoonCUE-specific CLI contracts (`vet --json` raw segment path arrays, `fmt --check`, strict exit code `2` flag/stdin/missing-file checks). |
+| `cuesmith_ext` | 9 | CueSmith-specific CLI contracts (`vet --json` raw segment path arrays, `fmt --check`, strict exit code `2` flag/stdin/missing-file checks). |
 | `known_diff` | 1 | Explicitly tracked, intentional behavioral difference vs `cue v0.12.1`. |
 | **Total** | **236** | All 236 vectors pass in CI (`--mode self` across Linux/macOS/Windows and `--mode oracle` vs `cue v0.12.1` on Linux). |
 
 ### Documented Known Version Diffs
 
-| Vector ID | File | MoonCUE Behavior | Official `cue v0.12.1` Behavior | Rationale & Mitigation |
+| Vector ID | File | CueSmith Behavior | Official `cue v0.12.1` Behavior | Rationale & Mitigation |
 | --- | --- | --- | --- | --- |
-| `s06_yaml_marshal_trailing_newline_diff` | `testdata/oracle/06_builtins_stdlib.json` | `yaml.Marshal({a: 1})` returns `"a: 1"` (no trailing `\n`). | `yaml.Marshal({a: 1})` returns `"a: 1\n"` (Go `gopkg.in/yaml.v3` appends a trailing newline). | MoonCUE's YAML emitter (`codec/yaml.mbt`) produces canonical document text without a forced trailing newline (CLI `export --out yaml` appends `\n` at the stream boundary). Round-tripping via `yaml.Unmarshal(yaml.Marshal(v))` or normalizing with `strings.TrimSpace(yaml.Marshal(v))` matches `cue v0.12.1` identically (verified by `s06_yaml_marshal_unmarshal_ok`). |
+| `s06_yaml_marshal_trailing_newline_diff` | `testdata/oracle/06_builtins_stdlib.json` | `yaml.Marshal({a: 1})` returns `"a: 1"` (no trailing `\n`). | `yaml.Marshal({a: 1})` returns `"a: 1\n"` (Go `gopkg.in/yaml.v3` appends a trailing newline). | CueSmith's YAML emitter (`codec/yaml.mbt`) produces canonical document text without a forced trailing newline (CLI `export --out yaml` appends `\n` at the stream boundary). Round-tripping via `yaml.Unmarshal(yaml.Marshal(v))` or normalizing with `strings.TrimSpace(yaml.Marshal(v))` matches `cue v0.12.1` identically (verified by `s06_yaml_marshal_unmarshal_ok`). |

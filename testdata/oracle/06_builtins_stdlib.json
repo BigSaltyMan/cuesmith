@@ -105,7 +105,7 @@
     "kind": "export",
     "expect": "ok",
     "files": {
-      "main.cue": "import \"strings\"\n\npref: strings.HasPrefix(\"mooncue\", \"moon\")\nsuff: strings.HasSuffix(\"mooncue\", \"cue\")\ncont: strings.Contains(\"mooncue\", \"nc\")\nlow: strings.ToLower(\"AbC\")\nup: strings.ToUpper(\"AbC\")\ntrim: strings.TrimSpace(\"  hi \\t\\n\")\n"
+      "main.cue": "import \"strings\"\n\npref: strings.HasPrefix(\"cuesmith\", \"cue\")\nsuff: strings.HasSuffix(\"cuesmith\", \"smith\")\ncont: strings.Contains(\"cuesmith\", \"sm\")\nlow: strings.ToLower(\"AbC\")\nup: strings.ToUpper(\"AbC\")\ntrim: strings.TrimSpace(\"  hi \\t\\n\")\n"
     },
     "expected_json": {"pref": true, "suff": true, "cont": true, "low": "abc", "up": "ABC", "trim": "hi"}
   },

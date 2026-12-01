@@ -238,7 +238,7 @@ test "parse_file handles empty and comment-only files" {
 test "parse_file accepts strict JSON object document" {
   let json =
     #|{
-    #|  "name": "mooncue",
+    #|  "name": "cuesmith",
     #|  "version": 1,
     #|  "stable": true,
     #|  "deprecated": false,
@@ -707,7 +707,7 @@ test "parse_file parses quoted string field labels and disambiguates string embe
     is @syntax.Decl::Embed(
       @syntax.Expr::Binary(@syntax.BinaryOp::Add, _, _, _),
       _,
-      _
+      _,
     ),
   )
   assert_roundtrip(src)
@@ -739,7 +739,7 @@ test "parse_file disambiguates dynamic (expr) labels vs parenthesized embeds" {
     is @syntax.Decl::Embed(
       @syntax.Expr::Binary(@syntax.BinaryOp::Mul, _, _, _),
       _,
-      _
+      _,
     ),
   )
   assert_true(
@@ -771,7 +771,7 @@ test "parse_file disambiguates dynamic interpolated labels vs interpolated embed
     is @syntax.Decl::Embed(
       @syntax.Expr::Binary(@syntax.BinaryOp::Add, _, _, _),
       _,
-      _
+      _,
     ),
   )
   assert_roundtrip(src)
@@ -963,19 +963,19 @@ test "parse_expr enforces exact 7-level CUE binary operator precedence" {
                   @syntax.BinaryOp::Mul,
                   @syntax.Expr::Ident("g", _, _),
                   @syntax.Expr::Ident("h", _, _),
-                  _
+                  _,
                 ),
-                _
+                _,
               ),
-              _
+              _,
             ),
-            _
+            _,
           ),
-          _
+          _,
         ),
-        _
+        _,
       ),
-      _
+      _,
     ) => ()
     _ => fail("precedence tree mismatch: \{@syntax.format_expr(e)}")
   }
@@ -993,7 +993,7 @@ test "parse_expr enforces left associativity for binary operators" {
       @syntax.BinaryOp::Sub,
       @syntax.Expr::Binary(@syntax.BinaryOp::Sub, _, _, _),
       @syntax.Expr::Ident("c", _, _),
-      _
+      _,
     ) => ()
     _ => fail("expected left-associative subtraction")
   }
@@ -1021,12 +1021,12 @@ test "parse_expr parses contextual word operators div, mod, quo, rem" {
         @syntax.Expr::Binary(@syntax.BinaryOp::Mod, _, _, _),
         @syntax.Expr::Paren(
           @syntax.Expr::Binary(@syntax.BinaryOp::Quo, _, _, _),
-          _
+          _,
         ),
-        _
+        _,
       ),
       @syntax.Expr::Ident("d", _, _),
-      _
+      _,
     ) => ()
     _ => fail("unexpected tree for word operators")
   }
@@ -1228,7 +1228,7 @@ test "newline after auto-comma token splits a\\n+b into two separate decls" {
     is @syntax.Decl::Embed(
       @syntax.Expr::Unary(@syntax.UnaryOp::Plus, _, _),
       _,
-      _
+      _,
     ),
   )
 }
@@ -1320,7 +1320,7 @@ test "parse_file parses if comprehensions including unary negation if !cond" {
         cs[0]
         is @syntax.Clause::If(
           @syntax.Expr::Unary(@syntax.UnaryOp::Not, _, _),
-          _
+          _,
         ),
       )
     _ => fail("expected if !disabled comprehension")
@@ -1460,7 +1460,7 @@ test "realistic Kubernetes Deployment CUE config parses, formats idempotently, a
     #|  }
     #|}
     #|
-    #|let appName = "mooncue-api"
+    #|let appName = "cuesmith-api"
     #|let extraEnv = {
     #|  LOG_LEVEL: "info"
     #|  METRICS:   "true"
@@ -1513,7 +1513,7 @@ test "realistic CI pipeline CUE config parses, formats idempotently, and round-t
     #|let enableRelease = false
     #|
     #|workflow: {
-    #|  name: "MoonCUE CI"
+    #|  name: "CueSmith CI"
     #|  on: ["push", "pull_request"]
     #|  jobs: {
     #|    for t in targets let jobId = "test_\(strings.Replace(t, "-", "_", -1))" {

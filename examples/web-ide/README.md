@@ -1,6 +1,6 @@
-# MoonCUE Zero-Backend Web Playground
+# CueSmith Zero-Backend Web IDE
 
-An offline, zero-backend browser playground powered by MoonCUE compiled directly from MoonBit to a standard ES Module (`cmd/playground`) and isolated inside a Module Web Worker.
+An offline, zero-backend browser studio powered by CueSmith compiled directly from MoonBit to a standard ES Module (`cmd/studio`) and isolated inside a Module Web Worker.
 
 ## Features
 
@@ -19,16 +19,16 @@ An offline, zero-backend browser playground powered by MoonCUE compiled directly
 
 ## Build & Run Locally
 
-Build the static bundle into `_build/web-playground/` (generated `mooncue-playground.js` is intentionally kept out of git):
+Build the static bundle into `_build/web-ide/` (generated `cuesmith-studio.js` is intentionally kept out of git):
 
 ```bash
-python scripts/build_playground.py
+python scripts/build_studio.py
 ```
 
 Serve the assembled static directory locally (ES modules + module Web Workers require HTTP rather than `file://`):
 
 ```bash
-python -m http.server 8080 --directory _build/web-playground
+python -m http.server 8080 --directory _build/web-ide
 ```
 
 Then open <http://127.0.0.1:8080/> in any modern browser. Zero CDN calls or external network access are needed.
@@ -38,5 +38,5 @@ Then open <http://127.0.0.1:8080/> in any modern browser. Zero CDN calls or exte
 Run the Node ESM & bundle verification suite:
 
 ```bash
-python scripts/test_playground.py
+python scripts/test_studio.py
 ```

@@ -1,6 +1,6 @@
 # JSON Schema Import & Validation Example (`json-schema-import`)
 
-This example demonstrates importing a JSON Schema Draft 2020-12 specification into a CUE `#Schema` definition with `mooncue import-schema`, then validating external JSON documents against the generated CUE schema with `mooncue vet`.
+This example demonstrates importing a JSON Schema Draft 2020-12 specification into a CUE `#Schema` definition with `cuesmith import-schema`, then validating external JSON documents against the generated CUE schema with `cuesmith vet`.
 
 ## Files
 
@@ -15,7 +15,7 @@ This example demonstrates importing a JSON Schema Draft 2020-12 specification in
 
 ## Workflow
 
-Build the native `mooncue` CLI from the repository root:
+Build the native `cuesmith` CLI from the repository root:
 
 ```sh
 python3 scripts/build_cli.py
@@ -24,14 +24,14 @@ python3 scripts/build_cli.py
 1. **Import the JSON Schema into CUE**:
 
 ```sh
-./_build/native/release/build/cmd/mooncue/mooncue import-schema \
+./_build/native/release/build/cmd/cuesmith/cuesmith import-schema \
   examples/json-schema-import/service.schema.json > /tmp/service.cue
 ```
 
 2. **Validate the valid payload against `#Schema`** (exits `0`):
 
 ```sh
-./_build/native/release/build/cmd/mooncue/mooncue vet -d "#Schema" \
+./_build/native/release/build/cmd/cuesmith/cuesmith vet -d "#Schema" \
   /tmp/service.cue \
   examples/json-schema-import/valid.json
 ```
@@ -39,7 +39,7 @@ python3 scripts/build_cli.py
 3. **Validate the invalid payload with structured JSON diagnostics** (exits `1`):
 
 ```sh
-./_build/native/release/build/cmd/mooncue/mooncue vet --json -d "#Schema" \
+./_build/native/release/build/cmd/cuesmith/cuesmith vet --json -d "#Schema" \
   /tmp/service.cue \
   examples/json-schema-import/invalid.json
 ```
@@ -47,8 +47,8 @@ python3 scripts/build_cli.py
 4. **Using the MoonBit Library API**:
 
 ```moonbit
-let cue_schema = @mooncue.import_json_schema(schema_json, def_name="#Service")
-// Then pass the generated CUE source to @mooncue.vet_json(..., def_name="#Service")
+let cue_schema = @cuesmith.import_json_schema(schema_json, def_name="#Service")
+// Then pass the generated CUE source to @cuesmith.vet_json(..., def_name="#Service")
 ```
 
 See [`docs/language-support.md`](../../docs/language-support.md) for the complete matrix of supported Draft-07 / Draft 2020-12 JSON Schema keywords and fail-closed boundaries.

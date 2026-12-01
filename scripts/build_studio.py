@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build helper assembling the zero-backend MoonCUE Web Playground bundle."""
+"""Build helper assembling the zero-backend CueSmith Web IDE bundle."""
 
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ from typing import Iterator
 WEB_ASSETS = ("index.html", "styles.css", "app.js", "worker.js")
 KNOWN_OUTPUT_FILES = (
     *WEB_ASSETS,
-    "mooncue-playground.js",
-    "mooncue-playground.d.ts",
+    "cuesmith-studio.js",
+    "cuesmith-studio.d.ts",
     "moonbit.d.ts",
 )
 
@@ -31,11 +31,11 @@ def repo_root() -> Path:
 
 
 def expected_js_path(root: Path, mode: str) -> Path:
-    return root / "_build" / "js" / mode / "build" / "cmd" / "playground" / "playground.js"
+    return root / "_build" / "js" / mode / "build" / "cmd" / "studio" / "studio.js"
 
 
 def default_out_dir(root: Path) -> Path:
-    return root / "_build" / "web-playground"
+    return root / "_build" / "web-ide"
 
 
 def _is_junction(path: Path) -> bool:
@@ -195,7 +195,7 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
             dst_parent_st = os.fstat(dst_dir_fd)
             if not stat.S_ISDIR(dst_parent_st.st_mode):
                 raise SystemExit(f"destination parent is not a directory: {dst.parent}")
-            stage_dir = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".mooncue_pg_stage_"))
+            stage_dir = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".cuesmith_studio_stage_"))
             stage_dir_fd = os.open(stage_dir.name, dir_open_flags, dir_fd=dst_dir_fd)
             stage_st = os.fstat(stage_dir_fd)
             if not stat.S_ISDIR(stage_st.st_mode):
@@ -259,7 +259,7 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
 
     if os.name == "nt":
         with _pin_win32_dir_handle(dst.parent):
-            stage_dir = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".mooncue_pg_stage_"))
+            stage_dir = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".cuesmith_studio_stage_"))
             staged_path = stage_dir / staged_name
             try:
                 with _pin_win32_dir_handle(stage_dir):
@@ -294,7 +294,7 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
         return
 
     # Generic fallback for non-POSIX/non-NT environments lacking dir_fd support.
-    stage_dir = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".mooncue_pg_stage_"))
+    stage_dir = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".cuesmith_studio_stage_"))
     staged_path = stage_dir / staged_name
     try:
         with src.open("rb") as src_file:
@@ -335,7 +335,7 @@ def safe_copy_file(src: Path, dst: Path) -> None:
         )
 
 
-def build_playground(
+def build_studio(
     *,
     debug: bool = False,
     out_dir: Path | str | None = None,
@@ -348,11 +348,11 @@ def build_playground(
         for name in KNOWN_OUTPUT_FILES:
             validate_copy_target(raw_dest_dir / name)
 
-    src_web_dir = root / "examples" / "web-playground"
+    src_web_dir = root / "examples" / "web-ide"
     for asset in WEB_ASSETS:
         asset_path = src_web_dir / asset
         if not asset_path.is_file():
-            raise SystemExit(f"missing web playground asset: {asset_path}")
+            raise SystemExit(f"missing web IDE asset: {asset_path}")
 
     target_js = expected_js_path(root, mode)
     # Remove any prior compiled JS output so this build cannot silently reuse a
@@ -363,7 +363,7 @@ def build_playground(
     build_start = time.time()
     cmd = ["moon", "build", "--target", "js"]
     cmd.append("--debug" if debug else "--release")
-    cmd.append("cmd/playground")
+    cmd.append("cmd/studio")
 
     proc = subprocess.run(
         cmd,
@@ -406,13 +406,13 @@ def build_playground(
     copy_plan: list[tuple[Path, Path, str]] = [
         (src_web_dir / asset, raw_dest_dir / asset, asset) for asset in WEB_ASSETS
     ]
-    bundle_js = raw_dest_dir / "mooncue-playground.js"
-    copy_plan.append((target_js, bundle_js, "mooncue-playground.js"))
+    bundle_js = raw_dest_dir / "cuesmith-studio.js"
+    copy_plan.append((target_js, bundle_js, "cuesmith-studio.js"))
 
     dts_src = target_js.with_suffix(".d.ts")
     if dts_src.is_file():
         copy_plan.append(
-            (dts_src, raw_dest_dir / "mooncue-playground.d.ts", "mooncue-playground.d.ts")
+            (dts_src, raw_dest_dir / "cuesmith-studio.d.ts", "cuesmith-studio.d.ts")
         )
         moonbit_dts = target_js.parent / "moonbit.d.ts"
         if moonbit_dts.is_file():
@@ -441,13 +441,13 @@ def build_playground(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build the MoonCUE JS ESM core and assemble the static Web Playground bundle."
+        description="Build the CueSmith JS ESM core and assemble the static Web IDE bundle."
     )
     parser.add_argument(
         "--out-dir",
         type=str,
         default=None,
-        help="Destination directory for the assembled static site (default: _build/web-playground).",
+        help="Destination directory for the assembled static site (default: _build/web-ide).",
     )
     parser.add_argument(
         "--debug",
@@ -462,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    meta = build_playground(debug=args.debug, out_dir=args.out_dir)
+    meta = build_studio(debug=args.debug, out_dir=args.out_dir)
     if args.as_json:
         print(json.dumps(meta))
     else:

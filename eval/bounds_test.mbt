@@ -1,15 +1,15 @@
 ///|
-fn bi(n : Int) -> BigInt {
+fn bi(n : Int32) -> BigInt {
   BigInt::from_int(n)
 }
 
 ///|
 fn bi_str(s : String) -> BigInt {
-  BigInt::from_string(s, radix=10)
+  try! @string.parse_bigint(s, radix=10)
 }
 
 ///|
-fn nv_i(n : Int) -> @eval.NumValue {
+fn nv_i(n : Int32) -> @eval.NumValue {
   @eval.NumValue::Int(bi(n))
 }
 

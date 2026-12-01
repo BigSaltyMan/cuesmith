@@ -4,14 +4,15 @@
 /// The defaults are chosen to protect against pathological inputs such as
 /// disjunction explosion, deep nesting (safe on Windows 1 MB native debug
 /// stacks), huge ASTs, and unbounded output expansion.
+#derive(Eq, Debug)
 pub(all) struct EvalLimits {
-  max_source_bytes : Int
-  max_ast_nodes : Int
-  max_eval_steps : Int
-  max_depth : Int
-  max_disjunction_branches : Int
-  max_output_bytes : Int
-} derive(Eq, Debug)
+  max_source_bytes : Int32
+  max_ast_nodes : Int32
+  max_eval_steps : Int32
+  max_depth : Int32
+  max_disjunction_branches : Int32
+  max_output_bytes : Int32
+}
 
 ///|
 /// Returns the default safe `EvalLimits` configuration.
@@ -30,14 +31,15 @@ pub fn EvalLimits::default() -> EvalLimits {
 /// Diagnostic error returned when an `EvalLimits` guardrail is exceeded.
 ///
 /// Each variant stores `(actual, limit)`.
+#derive(Eq, Debug)
 pub(all) enum LimitError {
-  SourceBytesExceeded(Int, Int)
-  AstNodesExceeded(Int, Int)
-  EvalStepsExceeded(Int, Int)
-  MaxDepthExceeded(Int, Int)
-  DisjunctionBranchesExceeded(Int, Int)
-  OutputBytesExceeded(Int, Int)
-} derive(Eq, Debug)
+  SourceBytesExceeded(Int32, Int32)
+  AstNodesExceeded(Int32, Int32)
+  EvalStepsExceeded(Int32, Int32)
+  MaxDepthExceeded(Int32, Int32)
+  DisjunctionBranchesExceeded(Int32, Int32)
+  OutputBytesExceeded(Int32, Int32)
+}
 
 ///|
 /// Formats a `LimitError` as a human-readable diagnostic message.
@@ -60,11 +62,12 @@ pub fn LimitError::message(self : LimitError) -> String {
 
 ///|
 /// Mutable runtime budget tracker enforcing `EvalLimits` during evaluation.
+#derive(Eq, Debug)
 pub struct EvalBudget {
   priv limits : EvalLimits
-  priv mut steps : Int
-  priv mut depth : Int
-} derive(Eq, Debug)
+  priv mut steps : Int32
+  priv mut depth : Int32
+}
 
 ///|
 /// Creates a fresh `EvalBudget` with the provided `EvalLimits`.
@@ -80,13 +83,13 @@ pub fn EvalBudget::limits(self : EvalBudget) -> EvalLimits {
 
 ///|
 /// Returns the number of evaluation steps consumed so far.
-pub fn EvalBudget::steps_used(self : EvalBudget) -> Int {
+pub fn EvalBudget::steps_used(self : EvalBudget) -> Int32 {
   self.steps
 }
 
 ///|
 /// Returns the current nesting depth tracked by this budget.
-pub fn EvalBudget::current_depth(self : EvalBudget) -> Int {
+pub fn EvalBudget::current_depth(self : EvalBudget) -> Int32 {
   self.depth
 }
 
@@ -94,7 +97,7 @@ pub fn EvalBudget::current_depth(self : EvalBudget) -> Int {
 /// Checks whether an input source byte length fits within `max_source_bytes`.
 pub fn EvalBudget::check_source_bytes(
   self : EvalBudget,
-  byte_len : Int,
+  byte_len : Int32,
 ) -> Result[Unit, LimitError] {
   if byte_len > self.limits.max_source_bytes {
     Err(SourceBytesExceeded(byte_len, self.limits.max_source_bytes))
@@ -141,7 +144,7 @@ pub fn EvalBudget::leave_depth(self : EvalBudget) -> Unit {
 /// Checks whether a disjunction branch count fits within `max_disjunction_branches`.
 pub fn EvalBudget::check_branches(
   self : EvalBudget,
-  count : Int,
+  count : Int32,
 ) -> Result[Unit, LimitError] {
   if count > self.limits.max_disjunction_branches {
     Err(
@@ -156,7 +159,7 @@ pub fn EvalBudget::check_branches(
 /// Checks whether an output byte length fits within `max_output_bytes`.
 pub fn EvalBudget::check_output_bytes(
   self : EvalBudget,
-  byte_len : Int,
+  byte_len : Int32,
 ) -> Result[Unit, LimitError] {
   if byte_len > self.limits.max_output_bytes {
     Err(OutputBytesExceeded(byte_len, self.limits.max_output_bytes))
@@ -176,8 +179,8 @@ priv enum AstWorkItem {
 
 ///|
 fn bump_ast_count(
-  count : Ref[Int],
-  max_nodes : Int,
+  count : Ref[Int32],
+  max_nodes : Int32,
 ) -> Result[Unit, LimitError] {
   let next = count.val + 1
   if next > max_nodes {
@@ -190,10 +193,10 @@ fn bump_ast_count(
 
 ///|
 fn check_worklist_quota(
-  count : Ref[Int],
-  work_len : Int,
+  count : Ref[Int32],
+  work_len : Int32,
   add_count : Int64,
-  max_nodes : Int,
+  max_nodes : Int32,
 ) -> Result[Unit, LimitError] {
   if max_nodes < 0 {
     return Err(AstNodesExceeded(1, max_nodes))
@@ -214,9 +217,9 @@ fn check_worklist_quota(
 ///|
 fn run_ast_worklist(
   work : Array[AstWorkItem],
-  count : Ref[Int],
-  max_nodes : Int,
-) -> Result[Int, LimitError] {
+  count : Ref[Int32],
+  max_nodes : Int32,
+) -> Result[Int32, LimitError] {
   while !work.is_empty() {
     let item = work.pop().unwrap()
     match item {
@@ -510,9 +513,9 @@ fn run_ast_worklist(
 /// cannot overflow the call stack.
 pub fn count_file_ast_nodes(
   file : @syntax.File,
-  max_nodes : Int,
-) -> Result[Int, LimitError] {
-  let count : Ref[Int] = { val: 0, }
+  max_nodes : Int32,
+) -> Result[Int32, LimitError] {
+  let count : Ref[Int32] = { val: 0, }
   if bump_ast_count(count, max_nodes) is Err(e) {
     return Err(e)
   }
@@ -571,9 +574,9 @@ pub fn count_file_ast_nodes(
 /// cannot overflow the call stack.
 pub fn count_expr_ast_nodes(
   expr : @syntax.Expr,
-  max_nodes : Int,
-) -> Result[Int, LimitError] {
-  let count : Ref[Int] = { val: 0, }
+  max_nodes : Int32,
+) -> Result[Int32, LimitError] {
+  let count : Ref[Int32] = { val: 0, }
   let work : Array[AstWorkItem] = [WorkExpr(expr)]
   run_ast_worklist(work, count, max_nodes)
 }

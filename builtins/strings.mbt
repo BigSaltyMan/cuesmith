@@ -1,5 +1,5 @@
 ///|
-fn str_utf8_byte_len(s : String) -> Int {
+fn str_utf8_byte_len(s : String) -> Int32 {
   let mut total = 0
   for ch in s {
     let code = ch.to_int()
@@ -69,7 +69,7 @@ fn str_resolve_arg(arg : @eval.Value, budget : @eval.EvalBudget) -> @eval.Value 
 fn str_expect_arity(
   fn_name : String,
   args : Array[@eval.Value],
-  expected : Int,
+  expected : Int32,
 ) -> @eval.Value? {
   if args.length() != expected {
     Some(
@@ -175,7 +175,7 @@ fn str_is_space(ch : Char) -> Bool {
 ///|
 /// Unicode 16.0.0 simple 1-to-1 lowercase mapping ranges `(start, end, step, delta)`,
 /// matching Go's `unicode.ToLower` / `strings.ToLower` simple case conversion.
-let str_lower_ranges : FixedArray[(Int, Int, Int, Int)] = [
+let str_lower_ranges : FixedArray[(Int32, Int32, Int32, Int32)] = [
   (0x41, 0x5A, 1, 32),
   (0xC0, 0xD6, 1, 32),
   (0xD8, 0xDE, 1, 32),
@@ -364,7 +364,7 @@ let str_lower_ranges : FixedArray[(Int, Int, Int, Int)] = [
 ///|
 /// Unicode 16.0.0 simple 1-to-1 uppercase mapping ranges `(start, end, step, delta)`,
 /// matching Go's `unicode.ToUpper` / `strings.ToUpper` simple case conversion.
-let str_upper_ranges : FixedArray[(Int, Int, Int, Int)] = [
+let str_upper_ranges : FixedArray[(Int32, Int32, Int32, Int32)] = [
   (0x61, 0x7A, 1, -32),
   (0xB5, 0xB5, 1, 743),
   (0xE0, 0xF6, 1, -32),
@@ -561,9 +561,9 @@ let str_upper_ranges : FixedArray[(Int, Int, Int, Int)] = [
 
 ///|
 fn str_lookup_case_range(
-  code : Int,
-  ranges : FixedArray[(Int, Int, Int, Int)],
-) -> Int {
+  code : Int32,
+  ranges : FixedArray[(Int32, Int32, Int32, Int32)],
+) -> Int32 {
   let mut lo = 0
   let mut hi = ranges.length() - 1
   while lo <= hi {
@@ -585,12 +585,12 @@ fn str_char_to_lower(ch : Char) -> Char {
   let c = ch.to_int()
   if c < 0x80 {
     if c >= 0x41 && c <= 0x5A {
-      Int::unsafe_to_char(c + 32)
+      Int32::unsafe_to_char(c + 32)
     } else {
       ch
     }
   } else {
-    Int::unsafe_to_char(str_lookup_case_range(c, str_lower_ranges))
+    Int32::unsafe_to_char(str_lookup_case_range(c, str_lower_ranges))
   }
 }
 
@@ -599,17 +599,17 @@ fn str_char_to_upper(ch : Char) -> Char {
   let c = ch.to_int()
   if c < 0x80 {
     if c >= 0x61 && c <= 0x7A {
-      Int::unsafe_to_char(c - 32)
+      Int32::unsafe_to_char(c - 32)
     } else {
       ch
     }
   } else {
-    Int::unsafe_to_char(str_lookup_case_range(c, str_upper_ranges))
+    Int32::unsafe_to_char(str_lookup_case_range(c, str_upper_ranges))
   }
 }
 
 ///|
-fn str_slice_units(s : String, start : Int, end : Int) -> String {
+fn str_slice_units(s : String, start : Int32, end : Int32) -> String {
   let buf = StringBuilder()
   let mut i = start
   while i < end {
@@ -620,7 +620,7 @@ fn str_slice_units(s : String, start : Int, end : Int) -> String {
         i += if code > 0xFFFF { 2 } else { 1 }
       }
       None => {
-        buf.write_char(Int::unsafe_to_char(s.code_unit_at(i).to_int()))
+        buf.write_char(Int32::unsafe_to_char(s.code_unit_at(i).to_int()))
         i += 1
       }
     }
@@ -629,7 +629,7 @@ fn str_slice_units(s : String, start : Int, end : Int) -> String {
 }
 
 ///|
-fn str_matches_at(s : String, offset : Int, pat : String) -> Bool {
+fn str_matches_at(s : String, offset : Int32, pat : String) -> Bool {
   let plen = pat.length()
   if offset < 0 || offset + plen > s.length() {
     return false
@@ -656,12 +656,12 @@ fn str_has_suffix(s : String, suffix : String) -> Bool {
 fn str_kmp_build_lps(
   pat : String,
   budget : @eval.EvalBudget,
-) -> Result[Array[Int], @eval.Value] {
+) -> Result[Array[Int32], @eval.Value] {
   let plen = pat.length()
   if plen == 0 {
     return Ok([])
   }
-  let lps : Array[Int] = []
+  let lps : Array[Int32] = []
   match budget.consume_step() {
     Err(e) => return Err(@eval.bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
@@ -692,10 +692,10 @@ fn str_kmp_build_lps(
 fn str_kmp_find_from(
   s : String,
   pat : String,
-  lps : Array[Int],
-  start : Int,
+  lps : Array[Int32],
+  start : Int32,
   budget : @eval.EvalBudget,
-) -> Result[Int?, @eval.Value] {
+) -> Result[Int32?, @eval.Value] {
   let slen = s.length()
   let plen = pat.length()
   if plen == 0 {
@@ -960,10 +960,10 @@ fn str_trim_space(s : String, budget : @eval.EvalBudget) -> @eval.Value {
 
 ///|
 fn str_add_output_bytes(
-  cur : Int,
-  add : Int,
+  cur : Int32,
+  add : Int32,
   budget : @eval.EvalBudget,
-) -> Result[Int, @eval.Value] {
+) -> Result[Int32, @eval.Value] {
   let limit = budget.limits().max_output_bytes
   let next = cur.to_int64() + add.to_int64()
   if next > limit.to_int64() {

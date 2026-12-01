@@ -254,7 +254,7 @@ fn js_test_eval_config(limits? : @eval.EvalLimits) -> @eval.EvalConfig {
 fn assert_imported_accepts(
   schema_json : String,
   json_instance : String,
-  def_name? : String = "#Schema",
+  def_name~ : String = "#Schema",
 ) -> Unit raise {
   let cue = match @codec.import_json_schema(schema_json, def_name~) {
     Ok(s) => s
@@ -277,7 +277,7 @@ fn assert_imported_accepts(
 fn assert_imported_rejects(
   schema_json : String,
   json_instance : String,
-  def_name? : String = "#Schema",
+  def_name~ : String = "#Schema",
 ) -> Unit raise {
   let cue = match @codec.import_json_schema(schema_json, def_name~) {
     Ok(s) => s

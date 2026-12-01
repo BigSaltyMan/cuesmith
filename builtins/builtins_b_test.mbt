@@ -1,8 +1,8 @@
 ///|
 fn enc_test_budget(
-  max_steps? : Int = 200_000,
-  max_depth? : Int = 128,
-  max_output_bytes? : Int = 4_194_304,
+  max_steps~ : Int32 = 200_000,
+  max_depth~ : Int32 = 128,
+  max_output_bytes~ : Int32 = 4_194_304,
 ) -> @eval.EvalBudget {
   let base = @eval.EvalLimits::default()
   @eval.EvalBudget::new({
@@ -22,7 +22,7 @@ fn enc_test_validator_dispatch(
   budget : @eval.EvalBudget,
 ) -> @eval.BuiltinValidationResult {
   match
-    validate_encoding_builtin(
+    @builtins.validate_encoding_builtin(
       pkg,
       fn_name,
       args,
@@ -31,7 +31,9 @@ fn enc_test_validator_dispatch(
       validator=enc_test_validator_dispatch,
     ) {
     Unknown =>
-      validate_net_time_regexp_builtin(pkg, fn_name, args, candidate, budget)
+      @builtins.validate_net_time_regexp_builtin(
+        pkg, fn_name, args, candidate, budget,
+      )
     res => res
   }
 }
@@ -54,7 +56,7 @@ test "encoding/json Marshal, Unmarshal, Indent" {
     ("a", String("hi")),
     ("ok", Bool(true)),
   ])
-  let marshaled = eval_encoding_call(
+  let marshaled = @builtins.eval_encoding_call(
     "encoding/json",
     "Marshal",
     [obj],
@@ -62,7 +64,7 @@ test "encoding/json Marshal, Unmarshal, Indent" {
     validator=enc_test_validator_dispatch,
   )
   assert_eq(marshaled, Some(String("{\"a\":\"hi\",\"b\":2,\"ok\":true}")))
-  let unmarshaled = eval_encoding_call(
+  let unmarshaled = @builtins.eval_encoding_call(
     "encoding/json",
     "Unmarshal",
     [String("{\"a\":\"hi\",\"b\":-42,\"f\":1.5,\"arr\":[null,true]}")],
@@ -76,7 +78,7 @@ test "encoding/json Marshal, Unmarshal, Indent" {
   ])
   assert_eq(unmarshaled, Some(expected))
   // UTF-8 Bytes accepted by Unmarshal
-  let from_bytes = eval_encoding_call(
+  let from_bytes = @builtins.eval_encoding_call(
     "encoding/json",
     "Unmarshal",
     [Bytes(Bytes::from_array([b'[', b'1', b',', b'2', b']']))],
@@ -84,7 +86,7 @@ test "encoding/json Marshal, Unmarshal, Indent" {
   )
   assert_eq(from_bytes, Some(List({ elems: [Int(1N), Int(2N)], tail: None, })))
   // Duplicate keys unify
-  let dup_ok = eval_encoding_call(
+  let dup_ok = @builtins.eval_encoding_call(
     "encoding/json",
     "Unmarshal",
     [String("{\"x\":1,\"x\":1}")],
@@ -92,7 +94,7 @@ test "encoding/json Marshal, Unmarshal, Indent" {
   )
   assert_eq(dup_ok, Some(enc_test_struct_fields([("x", Int(1N))])))
   // Indent
-  let indented = eval_encoding_call(
+  let indented = @builtins.eval_encoding_call(
     "encoding/json",
     "Indent",
     [String("{\"a\":1}"), String(">"), String("  ")],
@@ -101,7 +103,12 @@ test "encoding/json Marshal, Unmarshal, Indent" {
   assert_eq(indented, Some(String("{\n>  \"a\": 1\n>}")))
   // Strict JSON rejects comments/trailing comma
   match
-    eval_encoding_call("encoding/json", "Unmarshal", [String("{\"a\":1,}")], b) {
+    @builtins.eval_encoding_call(
+      "encoding/json",
+      "Unmarshal",
+      [String("{\"a\":1,}")],
+      b,
+    ) {
     Some(Bottom(errs)) => assert_true(errs.length() > 0)
     _ => fail("expected Bottom for trailing comma")
   }
@@ -111,11 +118,11 @@ test "encoding/json Marshal, Unmarshal, Indent" {
 test "encoding/json Validate 1-arg, 2-arg, nested validator, shared budget" {
   let b = enc_test_budget()
   let schema = enc_test_struct_fields([
-    ("host", eval_net_time_regexp_value("net", "IPv4", b).unwrap()),
+    ("host", @builtins.eval_net_time_regexp_value("net", "IPv4", b).unwrap()),
     ("port", NumKind(@eval.NumBounds::of_kind(Int))),
   ])
   // 2-arg Validate succeeds with nested net.IPv4 validator
-  let ok2 = eval_encoding_call(
+  let ok2 = @builtins.eval_encoding_call(
     "encoding/json",
     "Validate",
     [String("{\"host\":\"127.0.0.1\",\"port\":8080}"), schema],
@@ -125,7 +132,7 @@ test "encoding/json Validate 1-arg, 2-arg, nested validator, shared budget" {
   assert_eq(ok2, Some(Bool(true)))
   // 2-arg Validate fails nested net.IPv4 validator
   match
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/json",
       "Validate",
       [String("{\"host\":\"999.0.0.1\",\"port\":8080}"), schema],
@@ -136,7 +143,12 @@ test "encoding/json Validate 1-arg, 2-arg, nested validator, shared budget" {
     _ => fail("expected Bottom for bad IPv4 in JSON")
   }
   // 1-arg Validate returns Constrained validator on string | bytes
-  let v1 = eval_encoding_call("encoding/json", "Validate", [schema], b).unwrap()
+  let v1 = @builtins.eval_encoding_call(
+    "encoding/json",
+    "Validate",
+    [schema],
+    b,
+  ).unwrap()
   let unified_ok = @eval.unify(
     v1,
     String("{\"host\":\"10.0.0.1\",\"port\":80}"),
@@ -161,7 +173,7 @@ test "encoding/json Validate 1-arg, 2-arg, nested validator, shared budget" {
   )
   // Pending on non-concrete StringKind
   assert_eq(
-    validate_encoding_builtin(
+    @builtins.validate_encoding_builtin(
       "encoding/json",
       "Validate",
       [schema],
@@ -174,7 +186,7 @@ test "encoding/json Validate 1-arg, 2-arg, nested validator, shared budget" {
   // Shared budget exhaustion propagates ResourceLimit immediately
   let tiny = enc_test_budget(max_steps=3)
   match
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/json",
       "Validate",
       [String("{\"host\":\"127.0.0.1\",\"port\":8080}"), schema],
@@ -195,7 +207,7 @@ test "encoding/yaml Marshal, Unmarshal, Validate 1-arg & 2-arg, shared budget" {
     ("port", Int(8080N)),
   ])
   let yaml_out = match
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/yaml",
       "Marshal",
       [obj],
@@ -207,7 +219,7 @@ test "encoding/yaml Marshal, Unmarshal, Validate 1-arg & 2-arg, shared budget" {
   }
   assert_true(yaml_out.contains("name: app"))
   assert_true(yaml_out.contains("port: 8080"))
-  let unmarshaled = eval_encoding_call(
+  let unmarshaled = @builtins.eval_encoding_call(
     "encoding/yaml",
     "Unmarshal",
     [String("name: app\nport: 8080\n")],
@@ -222,7 +234,7 @@ test "encoding/yaml Marshal, Unmarshal, Validate 1-arg & 2-arg, shared budget" {
     ("port", NumKind(@eval.NumBounds::of_kind(Int))),
   ])
   assert_eq(
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/yaml",
       "Validate",
       [String("name: app\nport: 8080\n"), schema],
@@ -232,7 +244,7 @@ test "encoding/yaml Marshal, Unmarshal, Validate 1-arg & 2-arg, shared budget" {
     Some(Bool(true)),
   )
   match
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/yaml",
       "Validate",
       [String("name: app\nport: not-an-int\n"), schema],
@@ -243,7 +255,12 @@ test "encoding/yaml Marshal, Unmarshal, Validate 1-arg & 2-arg, shared budget" {
     _ => fail("expected Bottom for bad YAML type")
   }
   // 1-arg validator on string | bytes
-  let v1 = eval_encoding_call("encoding/yaml", "Validate", [schema], b).unwrap()
+  let v1 = @builtins.eval_encoding_call(
+    "encoding/yaml",
+    "Validate",
+    [schema],
+    b,
+  ).unwrap()
   let u_ok = @eval.unify(
     v1,
     Bytes(
@@ -265,7 +282,7 @@ test "encoding/yaml Marshal, Unmarshal, Validate 1-arg & 2-arg, shared budget" {
   // Shared budget exhaustion
   let tiny = enc_test_budget(max_steps=2)
   match
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/yaml",
       "Validate",
       [String("name: app\nport: 8080\n"), schema],
@@ -282,11 +299,16 @@ test "encoding/yaml Marshal, Unmarshal, Validate 1-arg & 2-arg, shared budget" {
 test "encoding/base64 Encode and Decode" {
   let b = enc_test_budget()
   assert_eq(
-    eval_encoding_call("encoding/base64", "Encode", [Null, String("hello")], b),
+    @builtins.eval_encoding_call(
+      "encoding/base64",
+      "Encode",
+      [Null, String("hello")],
+      b,
+    ),
     Some(String("aGVsbG8=")),
   )
   assert_eq(
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/base64",
       "Encode",
       [Null, Bytes(Bytes::from_array([0x00, 0xFF, 0x10]))],
@@ -295,7 +317,7 @@ test "encoding/base64 Encode and Decode" {
     Some(String("AP8Q")),
   )
   assert_eq(
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/base64",
       "Decode",
       [Null, String("aGVsbG8=")],
@@ -304,12 +326,17 @@ test "encoding/base64 Encode and Decode" {
     Some(Bytes(Bytes::from_array([b'h', b'e', b'l', b'l', b'o']))),
   )
   assert_eq(
-    eval_encoding_call("encoding/base64", "Decode", [Null, String("")], b),
+    @builtins.eval_encoding_call(
+      "encoding/base64",
+      "Decode",
+      [Null, String("")],
+      b,
+    ),
     Some(Bytes(Bytes::from_array([]))),
   )
   // Non-null encoding rejected
   match
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/base64",
       "Encode",
       [String("raw"), String("hi")],
@@ -321,7 +348,12 @@ test "encoding/base64 Encode and Decode" {
   // Bad length, bad char, non-zero trailing padding bits rejected
   for bad in ["abc", "aGVsbG!", "aGVsbG9=", "AB=="] {
     match
-      eval_encoding_call("encoding/base64", "Decode", [Null, String(bad)], b) {
+      @builtins.eval_encoding_call(
+        "encoding/base64",
+        "Decode",
+        [Null, String(bad)],
+        b,
+      ) {
       Some(Bottom(errs)) => assert_eq(errs[0].kind, InvalidArg)
       _ => fail("expected InvalidArg for base64 '\{bad}'")
     }
@@ -329,7 +361,7 @@ test "encoding/base64 Encode and Decode" {
   // Output byte budget enforced before allocation
   let tiny_out = enc_test_budget(max_output_bytes=4)
   match
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/base64",
       "Encode",
       [Null, String("hello")],
@@ -344,11 +376,11 @@ test "encoding/base64 Encode and Decode" {
 test "encoding/hex Encode and Decode" {
   let b = enc_test_budget()
   assert_eq(
-    eval_encoding_call("encoding/hex", "Encode", [String("Hi!")], b),
+    @builtins.eval_encoding_call("encoding/hex", "Encode", [String("Hi!")], b),
     Some(String("486921")),
   )
   assert_eq(
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/hex",
       "Encode",
       [Bytes(Bytes::from_array([0xde, 0xad, 0xbe, 0xef]))],
@@ -357,19 +389,31 @@ test "encoding/hex Encode and Decode" {
     Some(String("deadbeef")),
   )
   assert_eq(
-    eval_encoding_call("encoding/hex", "Decode", [String("DeAdBeEf")], b),
+    @builtins.eval_encoding_call(
+      "encoding/hex",
+      "Decode",
+      [String("DeAdBeEf")],
+      b,
+    ),
     Some(Bytes(Bytes::from_array([0xde, 0xad, 0xbe, 0xef]))),
   )
   // Odd length and invalid hex char rejected
   for bad in ["abc", "zzzz"] {
-    match eval_encoding_call("encoding/hex", "Decode", [String(bad)], b) {
+    match
+      @builtins.eval_encoding_call("encoding/hex", "Decode", [String(bad)], b) {
       Some(Bottom(errs)) => assert_eq(errs[0].kind, InvalidArg)
       _ => fail("expected InvalidArg for hex '\{bad}'")
     }
   }
   // Output limit enforced
   let tiny_out = enc_test_budget(max_output_bytes=3)
-  match eval_encoding_call("encoding/hex", "Encode", [String("ab")], tiny_out) {
+  match
+    @builtins.eval_encoding_call(
+      "encoding/hex",
+      "Encode",
+      [String("ab")],
+      tiny_out,
+    ) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, ResourceLimit)
     _ => fail("expected ResourceLimit for hex output")
   }
@@ -379,7 +423,7 @@ test "encoding/hex Encode and Decode" {
 test "regexp Match, Find (greedy vs lazy, empty vs no-match), Valid" {
   let b = enc_test_budget()
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Match",
       [String("^[a-z]+$"), String("hello")],
@@ -388,7 +432,7 @@ test "regexp Match, Find (greedy vs lazy, empty vs no-match), Valid" {
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Match",
       [String("^[a-z]+$"), String("Hello")],
@@ -398,7 +442,7 @@ test "regexp Match, Find (greedy vs lazy, empty vs no-match), Valid" {
   )
   // Invalid pattern -> RegexConflict
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Match",
       [String("[unclosed"), String("abc")],
@@ -409,7 +453,7 @@ test "regexp Match, Find (greedy vs lazy, empty vs no-match), Valid" {
   }
   // Find: greedy vs lazy
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Find",
       [String("a.*b"), String("axbxb")],
@@ -418,7 +462,7 @@ test "regexp Match, Find (greedy vs lazy, empty vs no-match), Valid" {
     Some(String("axbxb")),
   )
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Find",
       [String("a.*?b"), String("axbxb")],
@@ -428,7 +472,7 @@ test "regexp Match, Find (greedy vs lazy, empty vs no-match), Valid" {
   )
   // Empty match vs no match
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Find",
       [String("a*"), String("bbb")],
@@ -437,7 +481,7 @@ test "regexp Match, Find (greedy vs lazy, empty vs no-match), Valid" {
     Some(String("")),
   )
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Find",
       [String("z+"), String("abc")],
@@ -448,15 +492,21 @@ test "regexp Match, Find (greedy vs lazy, empty vs no-match), Valid" {
   }
   // Valid direct call -> Bool(true) or Bottom(RegexConflict)
   assert_eq(
-    eval_net_time_regexp_call("regexp", "Valid", [String("^[0-9]+$")], b),
+    @builtins.eval_net_time_regexp_call(
+      "regexp",
+      "Valid",
+      [String("^[0-9]+$")],
+      b,
+    ),
     Some(Bool(true)),
   )
-  match eval_net_time_regexp_call("regexp", "Valid", [String("(")], b) {
+  match
+    @builtins.eval_net_time_regexp_call("regexp", "Valid", [String("(")], b) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, RegexConflict)
     _ => fail("expected RegexConflict for regexp.Valid")
   }
   // Valid as bare validator
-  let v = eval_net_time_regexp_value("regexp", "Valid", b).unwrap()
+  let v = @builtins.eval_net_time_regexp_value("regexp", "Valid", b).unwrap()
   let u_ok = @eval.unify(v, String("foo|bar"), b)
   assert_true(
     @codec.check_concrete_with_budget(
@@ -476,7 +526,7 @@ test "regexp Match, Find (greedy vs lazy, empty vs no-match), Valid" {
     is Err(_),
   )
   assert_eq(
-    validate_net_time_regexp_builtin(
+    @builtins.validate_net_time_regexp_builtin(
       "regexp",
       "Valid",
       [],
@@ -492,28 +542,36 @@ test "net IP, IPv4, IPv6, IPCIDR, FQDN direct calls and validators" {
   let b = enc_test_budget()
   // Direct calls: IP/IPv4/IPv6/FQDN return Bool(false) on invalid values!
   assert_eq(
-    eval_net_time_regexp_call("net", "IPv4", [String("192.168.0.1")], b),
+    @builtins.eval_net_time_regexp_call(
+      "net",
+      "IPv4",
+      [String("192.168.0.1")],
+      b,
+    ),
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call("net", "IPv4", [String("01.2.3.4")], b),
+    @builtins.eval_net_time_regexp_call("net", "IPv4", [String("01.2.3.4")], b),
     Some(Bool(false)),
   )
   assert_eq(
-    eval_net_time_regexp_call("net", "IPv4", [String("::1")], b),
+    @builtins.eval_net_time_regexp_call("net", "IPv4", [String("::1")], b),
     Some(Bool(false)),
   )
   // Bytes and octet list
   let b_ip : @eval.Value = Bytes(
     Bytes::from_array([b'1', b'2', b'7', b'.', b'0', b'.', b'0', b'.', b'1']),
   )
-  assert_eq(eval_net_time_regexp_call("net", "IP", [b_ip], b), Some(Bool(true)))
+  assert_eq(
+    @builtins.eval_net_time_regexp_call("net", "IP", [b_ip], b),
+    Some(Bool(true)),
+  )
   let oct4 : @eval.Value = List({
     elems: [Int(10N), Int(0N), Int(0N), Int(1N)],
     tail: None,
   })
   assert_eq(
-    eval_net_time_regexp_call("net", "IPv4", [oct4], b),
+    @builtins.eval_net_time_regexp_call("net", "IPv4", [oct4], b),
     Some(Bool(true)),
   )
   let bad_oct : @eval.Value = List({
@@ -521,7 +579,7 @@ test "net IP, IPv4, IPv6, IPCIDR, FQDN direct calls and validators" {
     tail: None,
   })
   assert_eq(
-    eval_net_time_regexp_call("net", "IPv4", [bad_oct], b),
+    @builtins.eval_net_time_regexp_call("net", "IPv4", [bad_oct], b),
     Some(Bool(false)),
   )
   let oct16_elems : Array[@eval.Value] = []
@@ -530,7 +588,7 @@ test "net IP, IPv4, IPv6, IPCIDR, FQDN direct calls and validators" {
   }
   oct16_elems.push(Int(1N))
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "net",
       "IPv6",
       [List({ elems: oct16_elems, tail: None, })],
@@ -540,51 +598,87 @@ test "net IP, IPv4, IPv6, IPCIDR, FQDN direct calls and validators" {
   )
   // IPv6 text forms
   assert_eq(
-    eval_net_time_regexp_call("net", "IPv6", [String("::1")], b),
+    @builtins.eval_net_time_regexp_call("net", "IPv6", [String("::1")], b),
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call("net", "IPv6", [String("::ffff:192.0.2.128")], b),
+    @builtins.eval_net_time_regexp_call(
+      "net",
+      "IPv6",
+      [String("::ffff:192.0.2.128")],
+      b,
+    ),
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call("net", "IPv6", [String("fe80::1%eth0")], b),
+    @builtins.eval_net_time_regexp_call(
+      "net",
+      "IPv6",
+      [String("fe80::1%eth0")],
+      b,
+    ),
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call("net", "IPv6", [String("1::2::3")], b),
+    @builtins.eval_net_time_regexp_call("net", "IPv6", [String("1::2::3")], b),
     Some(Bool(false)),
   )
   // IPCIDR direct call returns Bottom(InvalidArg) on malformed CIDR!
   assert_eq(
-    eval_net_time_regexp_call("net", "IPCIDR", [String("10.0.0.0/8")], b),
+    @builtins.eval_net_time_regexp_call(
+      "net",
+      "IPCIDR",
+      [String("10.0.0.0/8")],
+      b,
+    ),
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call("net", "IPCIDR", [String("2001:db8::/32")], b),
+    @builtins.eval_net_time_regexp_call(
+      "net",
+      "IPCIDR",
+      [String("2001:db8::/32")],
+      b,
+    ),
     Some(Bool(true)),
   )
-  match eval_net_time_regexp_call("net", "IPCIDR", [String("10.0.0.0/33")], b) {
+  match
+    @builtins.eval_net_time_regexp_call(
+      "net",
+      "IPCIDR",
+      [String("10.0.0.0/33")],
+      b,
+    ) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, InvalidArg)
     _ => fail("expected InvalidArg for bad IPCIDR")
   }
   // FQDN direct call returns Bool(false) on invalid
   assert_eq(
-    eval_net_time_regexp_call("net", "FQDN", [String("example.com")], b),
+    @builtins.eval_net_time_regexp_call(
+      "net",
+      "FQDN",
+      [String("example.com")],
+      b,
+    ),
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call("net", "FQDN", [String("a.b.example.com.")], b),
+    @builtins.eval_net_time_regexp_call(
+      "net",
+      "FQDN",
+      [String("a.b.example.com.")],
+      b,
+    ),
     Some(Bool(true)),
   )
   for bad in ["localhost", "", ".", "-a.com", "a-.com", "a..b.com", "1.2"] {
     assert_eq(
-      eval_net_time_regexp_call("net", "FQDN", [String(bad)], b),
+      @builtins.eval_net_time_regexp_call("net", "FQDN", [String(bad)], b),
       Some(Bool(false)),
     )
   }
   // Validators turn both false and _|_ into Fail(ValueConflict), Pending on open list
-  let v_ipv4 = eval_net_time_regexp_value("net", "IPv4", b).unwrap()
+  let v_ipv4 = @builtins.eval_net_time_regexp_value("net", "IPv4", b).unwrap()
   assert_true(
     @codec.check_concrete_with_budget(
       @eval.unify(v_ipv4, String("127.0.0.1"), b),
@@ -606,7 +700,7 @@ test "net IP, IPv4, IPv6, IPCIDR, FQDN direct calls and validators" {
     tail: Some(NumKind(@eval.NumBounds::of_kind(Int))),
   })
   assert_eq(
-    validate_net_time_regexp_builtin("net", "IPv4", [], open_list, b),
+    @builtins.validate_net_time_regexp_builtin("net", "IPv4", [], open_list, b),
     Pending,
   )
 }
@@ -616,23 +710,23 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
   let b = enc_test_budget()
   // Constants
   assert_eq(
-    eval_net_time_regexp_value("time", "RFC3339", b),
+    @builtins.eval_net_time_regexp_value("time", "RFC3339", b),
     Some(String("2006-01-02T15:04:05Z07:00")),
   )
   assert_eq(
-    eval_net_time_regexp_value("time", "RFC3339Nano", b),
+    @builtins.eval_net_time_regexp_value("time", "RFC3339Nano", b),
     Some(String("2006-01-02T15:04:05.999999999Z07:00")),
   )
   assert_eq(
-    eval_net_time_regexp_value("time", "DateOnly", b),
+    @builtins.eval_net_time_regexp_value("time", "DateOnly", b),
     Some(String("2006-01-02")),
   )
   assert_eq(
-    eval_net_time_regexp_value("time", "Kitchen", b),
+    @builtins.eval_net_time_regexp_value("time", "Kitchen", b),
     Some(String("3:04PM")),
   )
   assert_eq(
-    eval_net_time_regexp_value("time", "StampNano", b),
+    @builtins.eval_net_time_regexp_value("time", "StampNano", b),
     Some(String("Jan _2 15:04:05.000000000")),
   )
   // time.Time leap years & bounds
@@ -642,7 +736,7 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
       "2024-01-01T00:00:00.1234567890Z",
     ] {
     assert_eq(
-      eval_net_time_regexp_call("time", "Time", [String(good)], b),
+      @builtins.eval_net_time_regexp_call("time", "Time", [String(good)], b),
       Some(Bool(true)),
     )
   }
@@ -651,7 +745,8 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
       "2023-02-29T00:00:00Z", "1900-02-29T00:00:00Z", "2024-04-31T00:00:00Z", "2024-01-01T24:00:00Z",
       "2024-01-01T00:00:00", "2024-02-29T00:00:00.Z",
     ] {
-    match eval_net_time_regexp_call("time", "Time", [String(bad)], b) {
+    match
+      @builtins.eval_net_time_regexp_call("time", "Time", [String(bad)], b) {
       Some(Bottom(errs)) => assert_eq(errs[0].kind, InvalidArg)
       _ => fail("expected InvalidArg for time '\{bad}'")
     }
@@ -663,7 +758,7 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
       "-2562047h47m16s854ms775us808ns", "2562047h47m16s854ms775us807ns",
     ] {
     assert_eq(
-      eval_net_time_regexp_call("time", "Duration", [String(good)], b),
+      @builtins.eval_net_time_regexp_call("time", "Duration", [String(good)], b),
       Some(Bool(true)),
     )
   }
@@ -672,14 +767,15 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
       "", "1", "1d", "2562047h47m16s854ms775us808ns", "-2562047h47m16s854ms775us809ns",
       ".s",
     ] {
-    match eval_net_time_regexp_call("time", "Duration", [String(bad)], b) {
+    match
+      @builtins.eval_net_time_regexp_call("time", "Duration", [String(bad)], b) {
       Some(Bottom(errs)) => assert_eq(errs[0].kind, InvalidArg)
       _ => fail("expected InvalidArg for duration '\{bad}'")
     }
   }
   // time.Format: 2-arg full direct call Format(value, layout)
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Format",
       [String("2024-02-29"), String("2006-01-02")],
@@ -688,7 +784,7 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Format",
       [
@@ -700,7 +796,7 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Format",
       [String("3:04PM"), String("3:04PM")],
@@ -709,7 +805,7 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Format",
       [
@@ -721,7 +817,7 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
     Some(Bool(true)),
   )
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Format",
       [String("2023-02-29"), String("2006-01-02")],
@@ -731,7 +827,7 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
     _ => fail("expected InvalidArg for 2023-02-29")
   }
   // time.Format: 1-arg partial validator Format(layout)
-  let fmt_v = eval_net_time_regexp_call(
+  let fmt_v = @builtins.eval_net_time_regexp_call(
     "time",
     "Format",
     [String("2006-01-02")],
@@ -754,7 +850,7 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
     is Err(_),
   )
   // time.Time & time.Duration validators
-  let tv = eval_net_time_regexp_value("time", "Time", b).unwrap()
+  let tv = @builtins.eval_net_time_regexp_value("time", "Time", b).unwrap()
   assert_true(
     @codec.check_concrete_with_budget(
       @eval.unify(tv, String("2024-01-01T00:00:00Z"), b),
@@ -763,7 +859,7 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
     )
     is Ok(_),
   )
-  let dv = eval_net_time_regexp_value("time", "Duration", b).unwrap()
+  let dv = @builtins.eval_net_time_regexp_value("time", "Duration", b).unwrap()
   assert_true(
     @codec.check_concrete_with_budget(
       @eval.unify(dv, String("5m"), b),
@@ -773,7 +869,7 @@ test "time Time, Duration, Format 1-arg vs 2-arg, and constants" {
     is Ok(_),
   )
   assert_eq(
-    validate_net_time_regexp_builtin(
+    @builtins.validate_net_time_regexp_builtin(
       "time",
       "Duration",
       [],
@@ -820,11 +916,11 @@ test "time all constants and layout formats" {
   for item in samples {
     let (name, expected_layout, sample) = item
     assert_eq(
-      eval_net_time_regexp_value("time", name, b),
+      @builtins.eval_net_time_regexp_value("time", name, b),
       Some(String(expected_layout)),
     )
     assert_eq(
-      eval_net_time_regexp_call(
+      @builtins.eval_net_time_regexp_call(
         "time",
         "Format",
         [String(sample), String(expected_layout)],
@@ -840,17 +936,19 @@ test "edge cases: invalid UTF-8, wrong types, incomplete args, duplicate conflic
   let b = enc_test_budget()
   let bad_utf8 : @eval.Value = Bytes(Bytes::from_array([0xFF, 0xFE]))
   // Invalid UTF-8 rejected by json.Unmarshal and yaml.Unmarshal
-  match eval_encoding_call("encoding/json", "Unmarshal", [bad_utf8], b) {
+  match
+    @builtins.eval_encoding_call("encoding/json", "Unmarshal", [bad_utf8], b) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, InvalidArg)
     _ => fail("expected InvalidArg for bad UTF-8 in json.Unmarshal")
   }
-  match eval_encoding_call("encoding/yaml", "Unmarshal", [bad_utf8], b) {
+  match
+    @builtins.eval_encoding_call("encoding/yaml", "Unmarshal", [bad_utf8], b) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, InvalidArg)
     _ => fail("expected InvalidArg for bad UTF-8 in yaml.Unmarshal")
   }
   // Duplicate conflicting JSON keys fail Validate
   match
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/json",
       "Validate",
       [String("{\"a\":1,\"a\":2}"), Top],
@@ -860,13 +958,19 @@ test "edge cases: invalid UTF-8, wrong types, incomplete args, duplicate conflic
     _ => fail("expected Bottom for conflicting duplicate JSON keys")
   }
   // Base64 non-concrete encoding -> Incomplete
-  match eval_encoding_call("encoding/base64", "Encode", [Top, String("a")], b) {
+  match
+    @builtins.eval_encoding_call(
+      "encoding/base64",
+      "Encode",
+      [Top, String("a")],
+      b,
+    ) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, Incomplete)
     _ => fail("expected Incomplete for non-concrete base64 encoding")
   }
   // Base64 Decode non-null encoding -> InvalidArg
   match
-    eval_encoding_call(
+    @builtins.eval_encoding_call(
       "encoding/base64",
       "Decode",
       [Int(1N), String("YQ==")],
@@ -876,12 +980,12 @@ test "edge cases: invalid UTF-8, wrong types, incomplete args, duplicate conflic
     _ => fail("expected InvalidArg for non-null base64.Decode encoding")
   }
   // net wrong type -> InvalidArg; incomplete -> Incomplete; IPCIDR validator -> ValueConflict
-  match eval_net_time_regexp_call("net", "IPv4", [Int(42N)], b) {
+  match @builtins.eval_net_time_regexp_call("net", "IPv4", [Int(42N)], b) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, InvalidArg)
     _ => fail("expected InvalidArg for net.IPv4(42)")
   }
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "net",
       "IPv4",
       [StringKind(@eval.StringBounds::any(), @eval.RegexConstraints::empty())],
@@ -891,7 +995,13 @@ test "edge cases: invalid UTF-8, wrong types, incomplete args, duplicate conflic
     _ => fail("expected Incomplete for net.IPv4(string)")
   }
   match
-    validate_net_time_regexp_builtin("net", "IPCIDR", [], String("bad/cidr"), b) {
+    @builtins.validate_net_time_regexp_builtin(
+      "net",
+      "IPCIDR",
+      [],
+      String("bad/cidr"),
+      b,
+    ) {
     Fail(errs) => assert_eq(errs[0].kind, ValueConflict)
     _ => fail("expected ValueConflict for net.IPCIDR validator")
   }
@@ -902,16 +1012,19 @@ test "edge cases: invalid UTF-8, wrong types, incomplete args, duplicate conflic
     ]),
   )
   assert_eq(
-    eval_net_time_regexp_call("net", "IPCIDR", [cidr_bytes], b),
+    @builtins.eval_net_time_regexp_call("net", "IPCIDR", [cidr_bytes], b),
     Some(Bool(true)),
   )
   // Unknown package / member returns None / Unknown
-  assert_eq(eval_encoding_call("other", "Foo", [], b), None)
-  assert_eq(eval_net_time_regexp_call("other", "Foo", [], b), None)
-  assert_eq(eval_net_time_regexp_value("other", "Foo", b), None)
-  assert_eq(validate_encoding_builtin("other", "Foo", [], Null, b), Unknown)
+  assert_eq(@builtins.eval_encoding_call("other", "Foo", [], b), None)
+  assert_eq(@builtins.eval_net_time_regexp_call("other", "Foo", [], b), None)
+  assert_eq(@builtins.eval_net_time_regexp_value("other", "Foo", b), None)
   assert_eq(
-    validate_net_time_regexp_builtin("other", "Foo", [], Null, b),
+    @builtins.validate_encoding_builtin("other", "Foo", [], Null, b),
+    Unknown,
+  )
+  assert_eq(
+    @builtins.validate_net_time_regexp_builtin("other", "Foo", [], Null, b),
     Unknown,
   )
 }
@@ -921,7 +1034,7 @@ test "batch4 regressions: time.Duration exact fractional nanoseconds" {
   let b = enc_test_budget()
   // Positive overflow caused by exact 1ns contribution from tiny fractional hour
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Duration",
       [String("9223372036854775807ns0.0000000000002777778h")],
@@ -932,7 +1045,7 @@ test "batch4 regressions: time.Duration exact fractional nanoseconds" {
   }
   // Repeating 7s past 64 fractional digits followed by 8 still contributes 1ns
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Duration",
       [
@@ -947,7 +1060,7 @@ test "batch4 regressions: time.Duration exact fractional nanoseconds" {
   }
   // Exact Int64::MIN boundary accepted
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Duration",
       [String("-9223372036854775808ns")],
@@ -956,7 +1069,7 @@ test "batch4 regressions: time.Duration exact fractional nanoseconds" {
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Duration",
       [String("-9223372036854775807ns0.0000000000002777778h")],
@@ -966,7 +1079,7 @@ test "batch4 regressions: time.Duration exact fractional nanoseconds" {
   )
   // 1ns below Int64::MIN rejected
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Duration",
       [String("-9223372036854775808ns0.0000000000002777778h")],
@@ -977,7 +1090,7 @@ test "batch4 regressions: time.Duration exact fractional nanoseconds" {
   }
   // Slightly below 1ns contributes 0ns and stays at Int64::MAX
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Duration",
       [String("9223372036854775807ns0.0000000000002777777h")],
@@ -1004,7 +1117,7 @@ test "batch4 regressions: time.Format day-of-year and comma fractional seconds" 
     let (value, layout) = pair
     // 2-arg direct call
     assert_eq(
-      eval_net_time_regexp_call(
+      @builtins.eval_net_time_regexp_call(
         "time",
         "Format",
         [String(value), String(layout)],
@@ -1013,7 +1126,12 @@ test "batch4 regressions: time.Format day-of-year and comma fractional seconds" 
       Some(Bool(true)),
     )
     // 1-arg validator
-    let fmt_v = eval_net_time_regexp_call("time", "Format", [String(layout)], b).unwrap()
+    let fmt_v = @builtins.eval_net_time_regexp_call(
+      "time",
+      "Format",
+      [String(layout)],
+      b,
+    ).unwrap()
     assert_true(
       @codec.check_concrete_with_budget(
         @eval.unify(fmt_v, String(value), b),
@@ -1036,7 +1154,7 @@ test "batch4 regressions: time.Format day-of-year and comma fractional seconds" 
     let (value, layout) = pair
     // 2-arg direct call
     match
-      eval_net_time_regexp_call(
+      @builtins.eval_net_time_regexp_call(
         "time",
         "Format",
         [String(value), String(layout)],
@@ -1046,7 +1164,12 @@ test "batch4 regressions: time.Format day-of-year and comma fractional seconds" 
       _ => fail("expected InvalidArg for Format(\{value}, \{layout})")
     }
     // 1-arg validator
-    let fmt_v = eval_net_time_regexp_call("time", "Format", [String(layout)], b).unwrap()
+    let fmt_v = @builtins.eval_net_time_regexp_call(
+      "time",
+      "Format",
+      [String(layout)],
+      b,
+    ).unwrap()
     assert_true(
       @codec.check_concrete_with_budget(
         @eval.unify(fmt_v, String(value), b),
@@ -1063,7 +1186,7 @@ test "batch4 regressions: time.Time >9 frac digits, net IPv6 zones & FQDN" {
   let b = enc_test_budget()
   // time.Time >9 fractional digits accepted, 0 digits after '.' rejected
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Time",
       [String("2024-02-29T00:00:00.1234567890Z")],
@@ -1071,7 +1194,7 @@ test "batch4 regressions: time.Time >9 frac digits, net IPv6 zones & FQDN" {
     ),
     Some(Bool(true)),
   )
-  let tv = eval_net_time_regexp_value("time", "Time", b).unwrap()
+  let tv = @builtins.eval_net_time_regexp_value("time", "Time", b).unwrap()
   assert_true(
     @codec.check_concrete_with_budget(
       @eval.unify(tv, String("2024-02-29T00:00:00.1234567890Z"), b),
@@ -1081,7 +1204,7 @@ test "batch4 regressions: time.Time >9 frac digits, net IPv6 zones & FQDN" {
     is Ok(_),
   )
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Time",
       [String("2024-02-29T00:00:00.Z")],
@@ -1092,33 +1215,48 @@ test "batch4 regressions: time.Time >9 frac digits, net IPv6 zones & FQDN" {
   }
   // net.IPv6 & net.IP zone IDs
   assert_eq(
-    eval_net_time_regexp_call("net", "IPv6", [String("fe80::1%eth0")], b),
+    @builtins.eval_net_time_regexp_call(
+      "net",
+      "IPv6",
+      [String("fe80::1%eth0")],
+      b,
+    ),
     Some(Bool(true)),
   )
   assert_eq(
-    eval_net_time_regexp_call("net", "IP", [String("fe80::1%eth0")], b),
+    @builtins.eval_net_time_regexp_call(
+      "net",
+      "IP",
+      [String("fe80::1%eth0")],
+      b,
+    ),
     Some(Bool(true)),
   )
   for bad_v6 in ["fe80::1%", "fe80::1%a%b", "fe80::1%eth 0", "127.0.0.1%eth0"] {
     assert_eq(
-      eval_net_time_regexp_call("net", "IPv6", [String(bad_v6)], b),
+      @builtins.eval_net_time_regexp_call("net", "IPv6", [String(bad_v6)], b),
       Some(Bool(false)),
     )
   }
   // net.IPCIDR strictly rejects zone IDs
   match
-    eval_net_time_regexp_call("net", "IPCIDR", [String("fe80::1%eth0/64")], b) {
+    @builtins.eval_net_time_regexp_call(
+      "net",
+      "IPCIDR",
+      [String("fe80::1%eth0/64")],
+      b,
+    ) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, InvalidArg)
     _ => fail("expected InvalidArg for IPCIDR with zone ID")
   }
   // net.FQDN single-label absolute domain
   assert_eq(
-    eval_net_time_regexp_call("net", "FQDN", [String("com.")], b),
+    @builtins.eval_net_time_regexp_call("net", "FQDN", [String("com.")], b),
     Some(Bool(true)),
   )
   for bad_fqdn in ["localhost", ".", "..", "123."] {
     assert_eq(
-      eval_net_time_regexp_call("net", "FQDN", [String(bad_fqdn)], b),
+      @builtins.eval_net_time_regexp_call("net", "FQDN", [String(bad_fqdn)], b),
       Some(Bool(false)),
     )
   }
@@ -1129,7 +1267,7 @@ test "batch4 regressions: regexp.Find output limit, Bytes source limit, Int64 ou
   // regexp.Find UTF-8 byte output limit check ("é" is 2 UTF-8 bytes)
   let b_out1 = enc_test_budget(max_output_bytes=1)
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Find",
       [String(".+"), String("é")],
@@ -1141,7 +1279,7 @@ test "batch4 regressions: regexp.Find output limit, Bytes source limit, Int64 ou
   }
   let b_out2 = enc_test_budget(max_output_bytes=2)
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Find",
       [String(".+"), String("é")],
@@ -1154,23 +1292,39 @@ test "batch4 regressions: regexp.Find output limit, Bytes source limit, Int64 ou
   let b_src1 = @eval.EvalBudget::new(src1_limits)
   let arr_bytes : @eval.Value = Bytes(Bytes::from_array([b'[', b']']))
   let bad_utf8_2b : @eval.Value = Bytes(Bytes::from_array([0xFF, 0xFE]))
-  match eval_encoding_call("encoding/json", "Unmarshal", [arr_bytes], b_src1) {
+  match
+    @builtins.eval_encoding_call(
+      "encoding/json",
+      "Unmarshal",
+      [arr_bytes],
+      b_src1,
+    ) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, ResourceLimit)
     _ => fail("expected ResourceLimit for json.Unmarshal(b\"[]\")")
   }
   // Invalid UTF-8 bytes over max_source_bytes must fail ResourceLimit, not InvalidArg
   match
-    eval_encoding_call("encoding/json", "Unmarshal", [bad_utf8_2b], b_src1) {
+    @builtins.eval_encoding_call(
+      "encoding/json",
+      "Unmarshal",
+      [bad_utf8_2b],
+      b_src1,
+    ) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, ResourceLimit)
     _ => fail("expected ResourceLimit before UTF-8 decode in json.Unmarshal")
   }
   match
-    eval_encoding_call("encoding/yaml", "Validate", [arr_bytes, Top], b_src1) {
+    @builtins.eval_encoding_call(
+      "encoding/yaml",
+      "Validate",
+      [arr_bytes, Top],
+      b_src1,
+    ) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, ResourceLimit)
     _ => fail("expected ResourceLimit for 2-arg yaml.Validate(b\"[]\", _)")
   }
   match
-    validate_encoding_builtin(
+    @builtins.validate_encoding_builtin(
       "encoding/yaml",
       "Validate",
       [Top],
@@ -1181,7 +1335,7 @@ test "batch4 regressions: regexp.Find output limit, Bytes source limit, Int64 ou
     _ => fail("expected ResourceLimit for 1-arg yaml.Validate validator")
   }
   match
-    validate_encoding_builtin(
+    @builtins.validate_encoding_builtin(
       "encoding/yaml",
       "Validate",
       [Top],
@@ -1195,58 +1349,91 @@ test "batch4 regressions: regexp.Find output limit, Bytes source limit, Int64 ou
   // Exact boundary checks for base64 & hex encode/decode (including 0-byte limit)
   let b0 = enc_test_budget(max_output_bytes=0)
   assert_eq(
-    eval_encoding_call("encoding/base64", "Encode", [Null, String("")], b0),
+    @builtins.eval_encoding_call(
+      "encoding/base64",
+      "Encode",
+      [Null, String("")],
+      b0,
+    ),
     Some(String("")),
   )
   match
-    eval_encoding_call("encoding/base64", "Encode", [Null, String("a")], b0) {
+    @builtins.eval_encoding_call(
+      "encoding/base64",
+      "Encode",
+      [Null, String("a")],
+      b0,
+    ) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, ResourceLimit)
     _ => fail("expected ResourceLimit for base64.Encode 4 > 0")
   }
   assert_eq(
-    eval_encoding_call("encoding/hex", "Encode", [String("")], b0),
+    @builtins.eval_encoding_call("encoding/hex", "Encode", [String("")], b0),
     Some(String("")),
   )
-  match eval_encoding_call("encoding/hex", "Encode", [String("a")], b0) {
+  match
+    @builtins.eval_encoding_call("encoding/hex", "Encode", [String("a")], b0) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, ResourceLimit)
     _ => fail("expected ResourceLimit for hex.Encode 2 > 0")
   }
   let b3 = enc_test_budget(max_output_bytes=3)
   let b4 = enc_test_budget(max_output_bytes=4)
   match
-    eval_encoding_call("encoding/base64", "Encode", [Null, String("ab")], b3) {
+    @builtins.eval_encoding_call(
+      "encoding/base64",
+      "Encode",
+      [Null, String("ab")],
+      b3,
+    ) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, ResourceLimit)
     _ => fail("expected ResourceLimit for base64.Encode 4 > 3")
   }
   assert_eq(
-    eval_encoding_call("encoding/base64", "Encode", [Null, String("ab")], b4),
+    @builtins.eval_encoding_call(
+      "encoding/base64",
+      "Encode",
+      [Null, String("ab")],
+      b4,
+    ),
     Some(String("YWI=")),
   )
-  match eval_encoding_call("encoding/hex", "Encode", [String("ab")], b3) {
+  match
+    @builtins.eval_encoding_call("encoding/hex", "Encode", [String("ab")], b3) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, ResourceLimit)
     _ => fail("expected ResourceLimit for hex.Encode 4 > 3")
   }
   assert_eq(
-    eval_encoding_call("encoding/hex", "Encode", [String("ab")], b4),
+    @builtins.eval_encoding_call("encoding/hex", "Encode", [String("ab")], b4),
     Some(String("6162")),
   )
   let b1 = enc_test_budget(max_output_bytes=1)
   let b2 = enc_test_budget(max_output_bytes=2)
   match
-    eval_encoding_call("encoding/base64", "Decode", [Null, String("YWI=")], b1) {
+    @builtins.eval_encoding_call(
+      "encoding/base64",
+      "Decode",
+      [Null, String("YWI=")],
+      b1,
+    ) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, ResourceLimit)
     _ => fail("expected ResourceLimit for base64.Decode 2 > 1")
   }
   assert_eq(
-    eval_encoding_call("encoding/base64", "Decode", [Null, String("YWI=")], b2),
+    @builtins.eval_encoding_call(
+      "encoding/base64",
+      "Decode",
+      [Null, String("YWI=")],
+      b2,
+    ),
     Some(Bytes(Bytes::from_array([b'a', b'b']))),
   )
-  match eval_encoding_call("encoding/hex", "Decode", [String("6162")], b1) {
+  match
+    @builtins.eval_encoding_call("encoding/hex", "Decode", [String("6162")], b1) {
     Some(Bottom(errs)) => assert_eq(errs[0].kind, ResourceLimit)
     _ => fail("expected ResourceLimit for hex.Decode 2 > 1")
   }
   assert_eq(
-    eval_encoding_call("encoding/hex", "Decode", [String("6162")], b2),
+    @builtins.eval_encoding_call("encoding/hex", "Decode", [String("6162")], b2),
     Some(Bytes(Bytes::from_array([b'a', b'b']))),
   )
 }
@@ -1255,7 +1442,7 @@ test "batch4 regressions: regexp.Find output limit, Bytes source limit, Int64 ou
 test "batch4 regressions: regexp Match/Find/Valid enforce max_eval_steps during compile and match" {
   // Compile exhaustion: simple pattern fits inside 10 steps, complex pattern exhausts during compilation
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Valid",
       [String("a")],
@@ -1265,7 +1452,7 @@ test "batch4 regressions: regexp Match/Find/Valid enforce max_eval_steps during 
   )
   let complex_pat = "(a|b|c|d|e)+f+g+h+i+j+k+"
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Valid",
       [String(complex_pat)],
@@ -1275,7 +1462,7 @@ test "batch4 regressions: regexp Match/Find/Valid enforce max_eval_steps during 
     _ => fail("expected ResourceLimit during regexp.Valid compile")
   }
   match
-    validate_net_time_regexp_builtin(
+    @builtins.validate_net_time_regexp_builtin(
       "regexp",
       "Valid",
       [],
@@ -1286,7 +1473,7 @@ test "batch4 regressions: regexp Match/Find/Valid enforce max_eval_steps during 
     _ => fail("expected ResourceLimit during regexp.Valid validator compile")
   }
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Match",
       [String(complex_pat), String("a")],
@@ -1296,7 +1483,7 @@ test "batch4 regressions: regexp Match/Find/Valid enforce max_eval_steps during 
     _ => fail("expected ResourceLimit during regexp.Match compile")
   }
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Find",
       [String(complex_pat), String("a")],
@@ -1307,7 +1494,7 @@ test "batch4 regressions: regexp Match/Find/Valid enforce max_eval_steps during 
   }
   // Match exhaustion: compiling "a+b" fits inside 25 steps, matching long input exhausts budget
   assert_eq(
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Valid",
       [String("a+b")],
@@ -1317,7 +1504,7 @@ test "batch4 regressions: regexp Match/Find/Valid enforce max_eval_steps during 
   )
   let long_input = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Match",
       [String("a+b"), String(long_input)],
@@ -1327,7 +1514,7 @@ test "batch4 regressions: regexp Match/Find/Valid enforce max_eval_steps during 
     _ => fail("expected ResourceLimit during regexp.Match execution")
   }
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "regexp",
       "Find",
       [String("a+b"), String(long_input)],
@@ -1353,7 +1540,7 @@ test "round3 regressions: time.Format day-of-year derivation, 999 digit run, and
   for pair in valid_pairs {
     let (value, layout) = pair
     assert_eq(
-      eval_net_time_regexp_call(
+      @builtins.eval_net_time_regexp_call(
         "time",
         "Format",
         [String(value), String(layout)],
@@ -1361,7 +1548,12 @@ test "round3 regressions: time.Format day-of-year derivation, 999 digit run, and
       ),
       Some(Bool(true)),
     )
-    let fmt_v = eval_net_time_regexp_call("time", "Format", [String(layout)], b).unwrap()
+    let fmt_v = @builtins.eval_net_time_regexp_call(
+      "time",
+      "Format",
+      [String(layout)],
+      b,
+    ).unwrap()
     assert_true(
       @codec.check_concrete_with_budget(
         @eval.unify(fmt_v, String(value), b),
@@ -1380,7 +1572,7 @@ test "round3 regressions: time.Format day-of-year derivation, 999 digit run, and
   for pair in invalid_pairs {
     let (value, layout) = pair
     match
-      eval_net_time_regexp_call(
+      @builtins.eval_net_time_regexp_call(
         "time",
         "Format",
         [String(value), String(layout)],
@@ -1389,7 +1581,12 @@ test "round3 regressions: time.Format day-of-year derivation, 999 digit run, and
       Some(Bottom(errs)) => assert_eq(errs[0].kind, InvalidArg)
       _ => fail("expected InvalidArg for Format(\{value}, \{layout})")
     }
-    let fmt_v = eval_net_time_regexp_call("time", "Format", [String(layout)], b).unwrap()
+    let fmt_v = @builtins.eval_net_time_regexp_call(
+      "time",
+      "Format",
+      [String(layout)],
+      b,
+    ).unwrap()
     assert_true(
       @codec.check_concrete_with_budget(
         @eval.unify(fmt_v, String(value), b),
@@ -1406,7 +1603,7 @@ test "round3 regressions: time.Format day-of-year derivation, 999 digit run, and
     long_frac_buf.write_char('1')
   }
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Format",
       [String(long_frac_buf.to_string()), String("15:04:05.999")],
@@ -1423,7 +1620,7 @@ test "round3 regressions: time.Format day-of-year derivation, 999 digit run, and
   }
   let bad_unit_dur = bad_unit_buf.to_string()
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Duration",
       [String(bad_unit_dur)],
@@ -1433,7 +1630,7 @@ test "round3 regressions: time.Format day-of-year derivation, 999 digit run, and
     _ => fail("expected immediate O(1) InvalidArg for 1hhhh...")
   }
   match
-    validate_net_time_regexp_builtin(
+    @builtins.validate_net_time_regexp_builtin(
       "time",
       "Duration",
       [],
@@ -1452,7 +1649,7 @@ test "round3 regressions: time.Format day-of-year derivation, 999 digit run, and
   long_dur_buf.write_string("1s")
   let long_dur = long_dur_buf.to_string()
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Duration",
       [String(long_dur)],
@@ -1462,7 +1659,7 @@ test "round3 regressions: time.Format day-of-year derivation, 999 digit run, and
     _ => fail("expected ResourceLimit on long digit duration")
   }
   match
-    validate_net_time_regexp_builtin(
+    @builtins.validate_net_time_regexp_builtin(
       "time",
       "Duration",
       [],
@@ -1491,7 +1688,7 @@ test "round4 regressions: time.Format cross-separator fractions and budgeted cha
   for pair in valid_pairs {
     let (value, layout) = pair
     assert_eq(
-      eval_net_time_regexp_call(
+      @builtins.eval_net_time_regexp_call(
         "time",
         "Format",
         [String(value), String(layout)],
@@ -1499,7 +1696,12 @@ test "round4 regressions: time.Format cross-separator fractions and budgeted cha
       ),
       Some(Bool(true)),
     )
-    let fmt_v = eval_net_time_regexp_call("time", "Format", [String(layout)], b).unwrap()
+    let fmt_v = @builtins.eval_net_time_regexp_call(
+      "time",
+      "Format",
+      [String(layout)],
+      b,
+    ).unwrap()
     assert_true(
       @codec.check_concrete_with_budget(
         @eval.unify(fmt_v, String(value), b),
@@ -1518,7 +1720,7 @@ test "round4 regressions: time.Format cross-separator fractions and budgeted cha
   for pair in invalid_pairs {
     let (value, layout) = pair
     match
-      eval_net_time_regexp_call(
+      @builtins.eval_net_time_regexp_call(
         "time",
         "Format",
         [String(value), String(layout)],
@@ -1527,7 +1729,12 @@ test "round4 regressions: time.Format cross-separator fractions and budgeted cha
       Some(Bottom(errs)) => assert_eq(errs[0].kind, InvalidArg)
       _ => fail("expected InvalidArg for Format(\{value}, \{layout})")
     }
-    let fmt_v = eval_net_time_regexp_call("time", "Format", [String(layout)], b).unwrap()
+    let fmt_v = @builtins.eval_net_time_regexp_call(
+      "time",
+      "Format",
+      [String(layout)],
+      b,
+    ).unwrap()
     assert_true(
       @codec.check_concrete_with_budget(
         @eval.unify(fmt_v, String(value), b),
@@ -1540,7 +1747,7 @@ test "round4 regressions: time.Format cross-separator fractions and budgeted cha
   // Low max_eval_steps on long time.Format value/layout and time.Time stops via ResourceLimit before full scan
   let long_str = String::make(5000, 'a')
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Format",
       [String(long_str), String("15:04:05")],
@@ -1550,7 +1757,7 @@ test "round4 regressions: time.Format cross-separator fractions and budgeted cha
     _ => fail("expected ResourceLimit on long time.Format value")
   }
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Format",
       [String("12:00:00"), String(long_str)],
@@ -1560,7 +1767,7 @@ test "round4 regressions: time.Format cross-separator fractions and budgeted cha
     _ => fail("expected ResourceLimit on long time.Format layout")
   }
   match
-    validate_net_time_regexp_builtin(
+    @builtins.validate_net_time_regexp_builtin(
       "time",
       "Format",
       [String("15:04:05")],
@@ -1571,7 +1778,7 @@ test "round4 regressions: time.Format cross-separator fractions and budgeted cha
     _ => fail("expected ResourceLimit on long time.Format validator value")
   }
   match
-    validate_net_time_regexp_builtin(
+    @builtins.validate_net_time_regexp_builtin(
       "time",
       "Format",
       [String(long_str)],
@@ -1582,7 +1789,7 @@ test "round4 regressions: time.Format cross-separator fractions and budgeted cha
     _ => fail("expected ResourceLimit on long time.Format validator layout")
   }
   match
-    eval_net_time_regexp_call(
+    @builtins.eval_net_time_regexp_call(
       "time",
       "Time",
       [String(long_str)],
@@ -1592,7 +1799,7 @@ test "round4 regressions: time.Format cross-separator fractions and budgeted cha
     _ => fail("expected ResourceLimit on long time.Time input")
   }
   match
-    validate_net_time_regexp_builtin(
+    @builtins.validate_net_time_regexp_builtin(
       "time",
       "Time",
       [],

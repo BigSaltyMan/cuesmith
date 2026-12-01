@@ -1,9 +1,9 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "BigSaltyMan/mooncue"
+package "BigSaltyMan/cuesmith"
 
 import {
-  "BigSaltyMan/mooncue/eval",
-  "BigSaltyMan/mooncue/syntax",
+  "BigSaltyMan/cuesmith/eval",
+  "BigSaltyMan/cuesmith/syntax",
 }
 
 // Values
@@ -11,9 +11,9 @@ pub fn eval(String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@ev
 
 pub fn eval_all(Array[String], limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
 
-pub fn export_json(Array[String], limits? : @eval.EvalLimits, indent? : Int) -> Result[String, Array[@eval.CueError]]
+pub fn export_json(Array[String], limits? : @eval.EvalLimits, indent? : Int32) -> Result[String, Array[@eval.CueError]]
 
-pub fn export_json_schema(String, def_name? : String, limits? : @eval.EvalLimits, indent? : Int) -> Result[String, Array[@eval.CueError]]
+pub fn export_json_schema(String, def_name? : String, limits? : @eval.EvalLimits, indent? : Int32) -> Result[String, Array[@eval.CueError]]
 
 pub fn export_yaml(Array[String], limits? : @eval.EvalLimits) -> Result[String, Array[@eval.CueError]]
 

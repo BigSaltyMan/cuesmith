@@ -50,8 +50,8 @@ fn main {
     #|}
 
   println("=== 1. vet_json (valid config) ===")
-  match @mooncue.vet_json(schema, valid_json) {
-    Ok(val) => println(@mooncue.format_value(val))
+  match @cuesmith.vet_json(schema, valid_json) {
+    Ok(val) => println(@cuesmith.format_value(val))
     Err(errs) =>
       for err in errs {
         println("ERROR: \{err.format()}")
@@ -59,7 +59,7 @@ fn main {
   }
 
   println("\n=== 2. vet_json (invalid config) ===")
-  match @mooncue.vet_json(schema, invalid_json) {
+  match @cuesmith.vet_json(schema, invalid_json) {
     Ok(_) => println("unexpected pass")
     Err(errs) => {
       println("Found \{errs.length()} validation error(s):")
@@ -76,7 +76,7 @@ fn main {
     #|  replicas: 4
     #|  env: "prod"
     #|}
-  match @mooncue.export_json([schema, overlay], indent=2) {
+  match @cuesmith.export_json([schema, overlay], indent=2) {
     Ok(json_out) => println(json_out)
     Err(errs) =>
       for err in errs {

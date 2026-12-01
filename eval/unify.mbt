@@ -180,7 +180,7 @@ fn find_field_index(
   fields : Array[StructField],
   kind : @syntax.IdentKind,
   name : String,
-) -> Int? {
+) -> Int32? {
   for i, f in fields {
     if f.kind == kind && f.name == name {
       return Some(i)
@@ -236,7 +236,7 @@ fn unify_structs(
   for r in b.closed_rules {
     all_rules.push(r)
   }
-  let all_deferred : Array[Int] = []
+  let all_deferred : Array[Int32] = []
   for id in a.deferred_ids {
     all_deferred.push(id)
   }

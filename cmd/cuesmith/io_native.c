@@ -36,12 +36,12 @@
 #endif
 #endif
 
-#define MOONCUE_TAG_OK 0
-#define MOONCUE_TAG_NOT_FOUND 1
-#define MOONCUE_TAG_TOO_LARGE 2
-#define MOONCUE_TAG_IO_FAILURE 3
+#define CUESMITH_TAG_OK 0
+#define CUESMITH_TAG_NOT_FOUND 1
+#define CUESMITH_TAG_TOO_LARGE 2
+#define CUESMITH_TAG_IO_FAILURE 3
 
-#define MOONCUE_CHUNK_SIZE 8192
+#define CUESMITH_CHUNK_SIZE 8192
 
 static moonbit_bytes_t make_tagged_bytes(uint8_t tag, const void *payload,
                                          size_t len) {
@@ -49,7 +49,7 @@ static moonbit_bytes_t make_tagged_bytes(uint8_t tag, const void *payload,
     const char *msg = "payload exceeds maximum byte array size";
     size_t mlen = strlen(msg);
     moonbit_bytes_t err = moonbit_make_bytes_raw((int32_t)(1 + mlen));
-    err[0] = MOONCUE_TAG_IO_FAILURE;
+    err[0] = CUESMITH_TAG_IO_FAILURE;
     memcpy(err + 1, msg, mlen);
     return err;
   }
@@ -125,11 +125,11 @@ static char *wide_to_utf8(const wchar_t *wsrc) {
   return buf;
 }
 
-#define MOONCUE_BACKUP_NONE 0
-#define MOONCUE_BACKUP_CONFIRMED 1
-#define MOONCUE_BACKUP_UNKNOWN 2
+#define CUESMITH_BACKUP_NONE 0
+#define CUESMITH_BACKUP_CONFIRMED 1
+#define CUESMITH_BACKUP_UNKNOWN 2
 
-static int mooncue_win_get_file_id(const wchar_t *path, DWORD *vol,
+static int cuesmith_win_get_file_id(const wchar_t *path, DWORD *vol,
                                    DWORD *idx_hi, DWORD *idx_lo,
                                    DWORD *err_out) {
   HANDLE h = CreateFileW(
@@ -167,12 +167,12 @@ static int mooncue_win_get_file_id(const wchar_t *path, DWORD *vol,
   return 1;
 }
 
-#define MOONCUE_BAK_OPEN_NOT_FOUND 0
-#define MOONCUE_BAK_OPEN_VERIFIED 1
-#define MOONCUE_BAK_OPEN_FOREIGN 2
-#define MOONCUE_BAK_OPEN_UNKNOWN 3
+#define CUESMITH_BAK_OPEN_NOT_FOUND 0
+#define CUESMITH_BAK_OPEN_VERIFIED 1
+#define CUESMITH_BAK_OPEN_FOREIGN 2
+#define CUESMITH_BAK_OPEN_UNKNOWN 3
 
-static int mooncue_win_open_verified_backup(const wchar_t *wbak,
+static int cuesmith_win_open_verified_backup(const wchar_t *wbak,
                                             int has_orig_id, DWORD orig_vol,
                                             DWORD orig_idx_hi,
                                             DWORD orig_idx_lo,
@@ -181,17 +181,17 @@ static int mooncue_win_open_verified_backup(const wchar_t *wbak,
     *out_handle = INVALID_HANDLE_VALUE;
   }
   if (wbak == NULL) {
-    return MOONCUE_BAK_OPEN_NOT_FOUND;
+    return CUESMITH_BAK_OPEN_NOT_FOUND;
   }
   if (!has_orig_id) {
     DWORD attr = GetFileAttributesW(wbak);
     if (attr == INVALID_FILE_ATTRIBUTES) {
       DWORD err = GetLastError();
       if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-        return MOONCUE_BAK_OPEN_NOT_FOUND;
+        return CUESMITH_BAK_OPEN_NOT_FOUND;
       }
     }
-    return MOONCUE_BAK_OPEN_UNKNOWN;
+    return CUESMITH_BAK_OPEN_UNKNOWN;
   }
 
   HANDLE h = CreateFileW(
@@ -201,15 +201,15 @@ static int mooncue_win_open_verified_backup(const wchar_t *wbak,
   if (h == INVALID_HANDLE_VALUE) {
     DWORD err = GetLastError();
     if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-      return MOONCUE_BAK_OPEN_NOT_FOUND;
+      return CUESMITH_BAK_OPEN_NOT_FOUND;
     }
-    return MOONCUE_BAK_OPEN_UNKNOWN;
+    return CUESMITH_BAK_OPEN_UNKNOWN;
   }
 
   BY_HANDLE_FILE_INFORMATION fi;
   if (!GetFileInformationByHandle(h, &fi)) {
     CloseHandle(h);
-    return MOONCUE_BAK_OPEN_UNKNOWN;
+    return CUESMITH_BAK_OPEN_UNKNOWN;
   }
 
   if ((fi.dwFileAttributes &
@@ -217,7 +217,7 @@ static int mooncue_win_open_verified_backup(const wchar_t *wbak,
       fi.dwVolumeSerialNumber != orig_vol ||
       fi.nFileIndexHigh != orig_idx_hi || fi.nFileIndexLow != orig_idx_lo) {
     CloseHandle(h);
-    return MOONCUE_BAK_OPEN_FOREIGN;
+    return CUESMITH_BAK_OPEN_FOREIGN;
   }
 
   if (out_handle != NULL) {
@@ -225,10 +225,10 @@ static int mooncue_win_open_verified_backup(const wchar_t *wbak,
   } else {
     CloseHandle(h);
   }
-  return MOONCUE_BAK_OPEN_VERIFIED;
+  return CUESMITH_BAK_OPEN_VERIFIED;
 }
 
-static int mooncue_win_rename_handle(HANDLE h, const wchar_t *wtarget) {
+static int cuesmith_win_rename_handle(HANDLE h, const wchar_t *wtarget) {
   if (h == INVALID_HANDLE_VALUE || wtarget == NULL) {
     return 0;
   }
@@ -251,12 +251,12 @@ static int mooncue_win_rename_handle(HANDLE h, const wchar_t *wtarget) {
   return ok ? 1 : 0;
 }
 
-static int mooncue_win_rename_handle_for_test(HANDLE h,
+static int cuesmith_win_rename_handle_for_test(HANDLE h,
                                               const wchar_t *wtarget) {
-  return mooncue_win_rename_handle(h, wtarget);
+  return cuesmith_win_rename_handle(h, wtarget);
 }
 
-static int mooncue_win_delete_handle(HANDLE h) {
+static int cuesmith_win_delete_handle(HANDLE h) {
   if (h == INVALID_HANDLE_VALUE) {
     return 0;
   }
@@ -268,22 +268,22 @@ static int mooncue_win_delete_handle(HANDLE h) {
   return ok ? 1 : 0;
 }
 
-static int mooncue_win_delete_verified_backup(const wchar_t *wbak,
+static int cuesmith_win_delete_verified_backup(const wchar_t *wbak,
                                               int has_orig_id, DWORD orig_vol,
                                               DWORD orig_idx_hi,
                                               DWORD orig_idx_lo) {
   HANDLE h_bak = INVALID_HANDLE_VALUE;
-  int st = mooncue_win_open_verified_backup(wbak, has_orig_id, orig_vol,
+  int st = cuesmith_win_open_verified_backup(wbak, has_orig_id, orig_vol,
                                             orig_idx_hi, orig_idx_lo, &h_bak);
-  if (st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+  if (st != CUESMITH_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
     return 0;
   }
-  int ok = mooncue_win_delete_handle(h_bak);
+  int ok = cuesmith_win_delete_handle(h_bak);
   CloseHandle(h_bak);
   return ok;
 }
 
-static int mooncue_win_path_matches_verified_file(const wchar_t *wbak,
+static int cuesmith_win_path_matches_verified_file(const wchar_t *wbak,
                                                   DWORD orig_vol,
                                                   DWORD orig_idx_hi,
                                                   DWORD orig_idx_lo) {
@@ -314,7 +314,7 @@ static int mooncue_win_path_matches_verified_file(const wchar_t *wbak,
              : 0;
 }
 
-static int mooncue_win_recover_with_verified_handle(
+static int cuesmith_win_recover_with_verified_handle(
     HANDLE h_bak, const wchar_t *wfull, const wchar_t *wbak, DWORD replace_err,
     DWORD orig_vol, DWORD orig_idx_hi, DWORD orig_idx_lo, int *backup_status) {
   /* h_bak is an OPEN, File-ID-VERIFIED handle to the original target file.
@@ -323,12 +323,12 @@ static int mooncue_win_recover_with_verified_handle(
    * recycled by the filesystem during the re-check.
    */
   if (wfull == NULL) {
-    int still_at_wbak = mooncue_win_path_matches_verified_file(
+    int still_at_wbak = cuesmith_win_path_matches_verified_file(
         wbak, orig_vol, orig_idx_hi, orig_idx_lo);
     CloseHandle(h_bak);
     if (backup_status != NULL) {
       *backup_status =
-          still_at_wbak ? MOONCUE_BACKUP_CONFIRMED : MOONCUE_BACKUP_UNKNOWN;
+          still_at_wbak ? CUESMITH_BACKUP_CONFIRMED : CUESMITH_BACKUP_UNKNOWN;
     }
     return -1;
   }
@@ -343,11 +343,11 @@ static int mooncue_win_recover_with_verified_handle(
         full_err == ERROR_FILE_NOT_FOUND));
 
   if (need_rollback) {
-    int renamed = mooncue_win_rename_handle(h_bak, wfull);
+    int renamed = cuesmith_win_rename_handle(h_bak, wfull);
     if (renamed) {
       CloseHandle(h_bak);
       if (backup_status != NULL) {
-        *backup_status = MOONCUE_BACKUP_NONE;
+        *backup_status = CUESMITH_BACKUP_NONE;
       }
       return 0;
     }
@@ -358,12 +358,12 @@ static int mooncue_win_recover_with_verified_handle(
      * Another process could have moved the verified backup away and/or
      * occupied wbak with a foreign file while h_bak was open.
      */
-    int still_at_wbak = mooncue_win_path_matches_verified_file(
+    int still_at_wbak = cuesmith_win_path_matches_verified_file(
         wbak, orig_vol, orig_idx_hi, orig_idx_lo);
     CloseHandle(h_bak);
     if (backup_status != NULL) {
       *backup_status =
-          still_at_wbak ? MOONCUE_BACKUP_CONFIRMED : MOONCUE_BACKUP_UNKNOWN;
+          still_at_wbak ? CUESMITH_BACKUP_CONFIRMED : CUESMITH_BACKUP_UNKNOWN;
     }
     return -1;
   }
@@ -372,64 +372,64 @@ static int mooncue_win_recover_with_verified_handle(
     DWORD cur_vol = 0;
     DWORD cur_idx_hi = 0;
     DWORD cur_idx_lo = 0;
-    if (mooncue_win_get_file_id(wfull, &cur_vol, &cur_idx_hi, &cur_idx_lo,
+    if (cuesmith_win_get_file_id(wfull, &cur_vol, &cur_idx_hi, &cur_idx_lo,
                                 NULL) &&
         cur_vol == orig_vol && cur_idx_hi == orig_idx_hi &&
         cur_idx_lo == orig_idx_lo) {
       CloseHandle(h_bak);
       if (backup_status != NULL) {
-        *backup_status = MOONCUE_BACKUP_NONE;
+        *backup_status = CUESMITH_BACKUP_NONE;
       }
       return 0;
     }
   }
-  int still_at_wbak = mooncue_win_path_matches_verified_file(
+  int still_at_wbak = cuesmith_win_path_matches_verified_file(
       wbak, orig_vol, orig_idx_hi, orig_idx_lo);
   CloseHandle(h_bak);
   if (backup_status != NULL) {
     *backup_status =
-        still_at_wbak ? MOONCUE_BACKUP_CONFIRMED : MOONCUE_BACKUP_UNKNOWN;
+        still_at_wbak ? CUESMITH_BACKUP_CONFIRMED : CUESMITH_BACKUP_UNKNOWN;
   }
   return -1;
 }
 
-static int mooncue_win_recover_replace_failure(
+static int cuesmith_win_recover_replace_failure(
     const wchar_t *wfull, const wchar_t *wbak, DWORD replace_err,
     int has_orig_id, DWORD orig_vol, DWORD orig_idx_hi, DWORD orig_idx_lo,
     int *backup_status) {
   if (backup_status != NULL) {
-    *backup_status = MOONCUE_BACKUP_NONE;
+    *backup_status = CUESMITH_BACKUP_NONE;
   }
   if (wbak == NULL) {
     return 0;
   }
 
   HANDLE h_bak = INVALID_HANDLE_VALUE;
-  int open_st = mooncue_win_open_verified_backup(
+  int open_st = cuesmith_win_open_verified_backup(
       wbak, has_orig_id, orig_vol, orig_idx_hi, orig_idx_lo, &h_bak);
-  if (open_st == MOONCUE_BAK_OPEN_NOT_FOUND) {
+  if (open_st == CUESMITH_BAK_OPEN_NOT_FOUND) {
     return 0;
   }
-  if (open_st == MOONCUE_BAK_OPEN_FOREIGN) {
+  if (open_st == CUESMITH_BAK_OPEN_FOREIGN) {
     /* wbak is a foreign file created by another process! NEVER move it to
      * wfull, NEVER delete it, and NEVER mark CONFIRMED.
      */
     if (backup_status != NULL) {
-      *backup_status = MOONCUE_BACKUP_NONE;
+      *backup_status = CUESMITH_BACKUP_NONE;
     }
     return -1;
   }
-  if (open_st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+  if (open_st != CUESMITH_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
     /* Backup status/ownership is unknown (has_orig_id == 0, access denied, or
      * query failure): NEVER move or delete wbak, and report UNKNOWN.
      */
     if (backup_status != NULL) {
-      *backup_status = MOONCUE_BACKUP_UNKNOWN;
+      *backup_status = CUESMITH_BACKUP_UNKNOWN;
     }
     return -1;
   }
 
-  return mooncue_win_recover_with_verified_handle(
+  return cuesmith_win_recover_with_verified_handle(
       h_bak, wfull, wbak, replace_err, orig_vol, orig_idx_hi, orig_idx_lo,
       backup_status);
 }
@@ -439,12 +439,12 @@ static char *format_win_replace_error_utf8(const wchar_t *wbak,
   const char *base = "failed to replace target file atomically";
   const char *prefix = NULL;
   const char *fallback = NULL;
-  if (backup_status == MOONCUE_BACKUP_CONFIRMED) {
+  if (backup_status == CUESMITH_BACKUP_CONFIRMED) {
     prefix =
         "failed to replace target file atomically; original file preserved at ";
     fallback =
         "failed to replace target file atomically; original file preserved in backup";
-  } else if (backup_status == MOONCUE_BACKUP_UNKNOWN) {
+  } else if (backup_status == CUESMITH_BACKUP_UNKNOWN) {
     prefix =
         "failed to replace target file atomically; original file may be located at ";
     fallback =
@@ -486,10 +486,10 @@ static moonbit_bytes_t make_win_replace_error(const wchar_t *wbak,
                                               int backup_status) {
   char *msg = format_win_replace_error_utf8(wbak, backup_status);
   if (msg == NULL) {
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                            "failed to replace target file atomically");
   }
-  moonbit_bytes_t res = make_tagged_str(MOONCUE_TAG_IO_FAILURE, msg);
+  moonbit_bytes_t res = make_tagged_str(CUESMITH_TAG_IO_FAILURE, msg);
   free(msg);
   return res;
 }
@@ -510,14 +510,14 @@ static char *utf8_to_cstr(const uint8_t *src, int32_t len) {
 
 static moonbit_bytes_t read_stream_bounded(FILE *f, int32_t max_bytes) {
   if (max_bytes < 0) {
-    return make_tagged_bytes(MOONCUE_TAG_TOO_LARGE, NULL, 0);
+    return make_tagged_bytes(CUESMITH_TAG_TOO_LARGE, NULL, 0);
   }
   size_t max_sz = (size_t)max_bytes;
   size_t limit = max_sz + 1;
   size_t cap = 0;
   size_t total = 0;
   uint8_t *buf = NULL;
-  uint8_t chunk[MOONCUE_CHUNK_SIZE];
+  uint8_t chunk[CUESMITH_CHUNK_SIZE];
 
   while (total < limit) {
     size_t want = limit - total;
@@ -528,10 +528,10 @@ static moonbit_bytes_t read_stream_bounded(FILE *f, int32_t max_bytes) {
     if (n > 0) {
       if (total + n > max_sz) {
         free(buf);
-        return make_tagged_bytes(MOONCUE_TAG_TOO_LARGE, NULL, 0);
+        return make_tagged_bytes(CUESMITH_TAG_TOO_LARGE, NULL, 0);
       }
       if (total + n > cap) {
-        size_t new_cap = cap == 0 ? MOONCUE_CHUNK_SIZE : cap * 2;
+        size_t new_cap = cap == 0 ? CUESMITH_CHUNK_SIZE : cap * 2;
         while (new_cap < total + n) {
           if (new_cap > max_sz / 2) {
             new_cap = max_sz;
@@ -545,7 +545,7 @@ static moonbit_bytes_t read_stream_bounded(FILE *f, int32_t max_bytes) {
         uint8_t *nbuf = (uint8_t *)realloc(buf, new_cap);
         if (nbuf == NULL) {
           free(buf);
-          return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "out of memory");
+          return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "out of memory");
         }
         buf = nbuf;
         cap = new_cap;
@@ -557,20 +557,20 @@ static moonbit_bytes_t read_stream_bounded(FILE *f, int32_t max_bytes) {
       if (ferror(f)) {
         int err = errno;
         free(buf);
-        return err != 0 ? make_errno_error(MOONCUE_TAG_IO_FAILURE, err)
-                        : make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+        return err != 0 ? make_errno_error(CUESMITH_TAG_IO_FAILURE, err)
+                        : make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                                           "stream read error");
       }
       break;
     }
   }
 
-  moonbit_bytes_t res = make_tagged_bytes(MOONCUE_TAG_OK, buf, total);
+  moonbit_bytes_t res = make_tagged_bytes(CUESMITH_TAG_OK, buf, total);
   free(buf);
   return res;
 }
 
-void mooncue_init_stdio(void) {
+void cuesmith_init_stdio(void) {
 #ifdef _WIN32
   (void)_setmode(_fileno(stdin), _O_BINARY);
   (void)_setmode(_fileno(stdout), _O_BINARY);
@@ -578,46 +578,46 @@ void mooncue_init_stdio(void) {
 #endif
 }
 
-moonbit_bytes_t mooncue_read_file(moonbit_bytes_t path_utf8,
+moonbit_bytes_t cuesmith_read_file(moonbit_bytes_t path_utf8,
                                   int32_t max_bytes) {
   int32_t path_len = Moonbit_array_length(path_utf8);
   if (path_len <= 0) {
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "empty file path");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "empty file path");
   }
   if (memchr(path_utf8, 0, (size_t)path_len) != NULL) {
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                            "path contains embedded NUL byte");
   }
   if (max_bytes < 0) {
-    return make_tagged_bytes(MOONCUE_TAG_TOO_LARGE, NULL, 0);
+    return make_tagged_bytes(CUESMITH_TAG_TOO_LARGE, NULL, 0);
   }
 
 #ifdef _WIN32
   wchar_t *wpath = utf8_to_wide(path_utf8, path_len);
   if (wpath == NULL) {
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "invalid UTF-8 path");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "invalid UTF-8 path");
   }
   DWORD attr = GetFileAttributesW(wpath);
   if (attr == INVALID_FILE_ATTRIBUTES) {
     DWORD werr = GetLastError();
     free(wpath);
     if (werr == ERROR_FILE_NOT_FOUND || werr == ERROR_PATH_NOT_FOUND) {
-      return make_tagged_str(MOONCUE_TAG_NOT_FOUND, "no such file");
+      return make_tagged_str(CUESMITH_TAG_NOT_FOUND, "no such file");
     }
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "failed to stat file");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "failed to stat file");
   }
   if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
     free(wpath);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "path is a directory");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "path is a directory");
   }
   FILE *f = _wfopen(wpath, L"rb");
   int open_err = errno;
   free(wpath);
   if (f == NULL) {
     if (open_err == ENOENT) {
-      return make_tagged_str(MOONCUE_TAG_NOT_FOUND, "no such file");
+      return make_tagged_str(CUESMITH_TAG_NOT_FOUND, "no such file");
     }
-    return make_errno_error(MOONCUE_TAG_IO_FAILURE, open_err);
+    return make_errno_error(CUESMITH_TAG_IO_FAILURE, open_err);
   }
   moonbit_bytes_t res = read_stream_bounded(f, max_bytes);
   fclose(f);
@@ -625,29 +625,29 @@ moonbit_bytes_t mooncue_read_file(moonbit_bytes_t path_utf8,
 #else
   char *cpath = utf8_to_cstr(path_utf8, path_len);
   if (cpath == NULL) {
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "out of memory");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "out of memory");
   }
   struct stat st;
   if (stat(cpath, &st) != 0) {
     int err = errno;
     free(cpath);
     if (err == ENOENT || err == ENOTDIR) {
-      return make_tagged_str(MOONCUE_TAG_NOT_FOUND, "no such file");
+      return make_tagged_str(CUESMITH_TAG_NOT_FOUND, "no such file");
     }
-    return make_errno_error(MOONCUE_TAG_IO_FAILURE, err);
+    return make_errno_error(CUESMITH_TAG_IO_FAILURE, err);
   }
   if (S_ISDIR(st.st_mode)) {
     free(cpath);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "path is a directory");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "path is a directory");
   }
   FILE *f = fopen(cpath, "rb");
   int open_err = errno;
   free(cpath);
   if (f == NULL) {
     if (open_err == ENOENT) {
-      return make_tagged_str(MOONCUE_TAG_NOT_FOUND, "no such file");
+      return make_tagged_str(CUESMITH_TAG_NOT_FOUND, "no such file");
     }
-    return make_errno_error(MOONCUE_TAG_IO_FAILURE, open_err);
+    return make_errno_error(CUESMITH_TAG_IO_FAILURE, open_err);
   }
   moonbit_bytes_t res = read_stream_bounded(f, max_bytes);
   fclose(f);
@@ -655,40 +655,40 @@ moonbit_bytes_t mooncue_read_file(moonbit_bytes_t path_utf8,
 #endif
 }
 
-moonbit_bytes_t mooncue_read_stdin(int32_t max_bytes) {
+moonbit_bytes_t cuesmith_read_stdin(int32_t max_bytes) {
   return read_stream_bounded(stdin, max_bytes);
 }
 
-static uint32_t mooncue_tmp_counter = 0;
+static uint32_t cuesmith_tmp_counter = 0;
 
-moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
+moonbit_bytes_t cuesmith_write_file_atomic(moonbit_bytes_t path_utf8,
                                           moonbit_bytes_t data) {
   int32_t path_len = Moonbit_array_length(path_utf8);
   int32_t data_len = Moonbit_array_length(data);
   if (path_len <= 0 || memchr(path_utf8, 0, (size_t)path_len) != NULL) {
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "invalid file path");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "invalid file path");
   }
 
 #ifdef _WIN32
   wchar_t *wpath = utf8_to_wide(path_utf8, path_len);
   if (wpath == NULL) {
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "invalid file path");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "invalid file path");
   }
   DWORD full_len = GetFullPathNameW(wpath, 0, NULL, NULL);
   if (full_len == 0) {
     free(wpath);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "invalid file path");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "invalid file path");
   }
   wchar_t *wfull = (wchar_t *)malloc(((size_t)full_len + 1) * sizeof(wchar_t));
   if (wfull == NULL) {
     free(wpath);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "atomic file write failed");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "atomic file write failed");
   }
   DWORD written_full = GetFullPathNameW(wpath, full_len, wfull, NULL);
   free(wpath);
   if (written_full == 0 || written_full >= full_len) {
     free(wfull);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "invalid file path");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "invalid file path");
   }
 
   DWORD attr = GetFileAttributesW(wfull);
@@ -696,19 +696,19 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
   if (attr != INVALID_FILE_ATTRIBUTES) {
     if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
       free(wfull);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                              "refusing to overwrite symlink");
     }
     if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
       free(wfull);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "path is a directory");
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "path is a directory");
     }
     target_exists = 1;
   } else {
     DWORD werr = GetLastError();
     if (werr != ERROR_FILE_NOT_FOUND && werr != ERROR_PATH_NOT_FOUND) {
       free(wfull);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                              "atomic file write failed");
     }
   }
@@ -726,7 +726,7 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
   wchar_t *wtmp = (wchar_t *)malloc(tmp_cap * sizeof(wchar_t));
   if (wtmp == NULL) {
     free(wfull);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "atomic file write failed");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "atomic file write failed");
   }
 
   PSECURITY_DESCRIPTOR heap_sd = NULL;
@@ -741,14 +741,14 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
         sd_needed == 0) {
       free(wtmp);
       free(wfull);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                              "failed to create temporary file");
     }
     heap_sd = (PSECURITY_DESCRIPTOR)malloc((size_t)sd_needed);
     if (heap_sd == NULL) {
       free(wtmp);
       free(wfull);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                              "atomic file write failed");
     }
     if (!GetFileSecurityW(wfull, DACL_SECURITY_INFORMATION, heap_sd, sd_needed,
@@ -756,7 +756,7 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
       free(heap_sd);
       free(wtmp);
       free(wfull);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                              "failed to create temporary file");
     }
     sa.nLength = sizeof(SECURITY_ATTRIBUTES);
@@ -773,7 +773,7 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
     } else {
       free(wtmp);
       free(wfull);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                              "failed to create temporary file");
     }
   }
@@ -781,11 +781,11 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
   HANDLE h = INVALID_HANDLE_VALUE;
   DWORD pid = GetCurrentProcessId();
   for (int attempt = 0; attempt < 64; attempt++) {
-    uint32_t seq = ++mooncue_tmp_counter;
+    uint32_t seq = ++cuesmith_tmp_counter;
     if (dir_len > 0) {
       memcpy(wtmp, wfull, dir_len * sizeof(wchar_t));
     }
-    swprintf(wtmp + dir_len, tmp_cap - dir_len, L".mooncue_tmp_%lu_%u",
+    swprintf(wtmp + dir_len, tmp_cap - dir_len, L".cuesmith_tmp_%lu_%u",
              (unsigned long)pid, (unsigned int)seq);
     h = CreateFileW(wtmp, GENERIC_WRITE, 0, psa, CREATE_NEW,
                     FILE_ATTRIBUTE_NORMAL, NULL);
@@ -805,7 +805,7 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
   if (h == INVALID_HANDLE_VALUE) {
     free(wtmp);
     free(wfull);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                            "failed to create temporary file");
   }
 
@@ -833,7 +833,7 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
     (void)_wunlink(wtmp);
     free(wtmp);
     free(wfull);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                            "failed to write temporary file");
   }
 
@@ -845,16 +845,16 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
       (void)_wunlink(wtmp);
       free(wtmp);
       free(wfull);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                              "atomic file write failed");
     }
     int bak_found = 0;
     for (int attempt = 0; attempt < 64; attempt++) {
-      uint32_t seq = ++mooncue_tmp_counter;
+      uint32_t seq = ++cuesmith_tmp_counter;
       if (dir_len > 0) {
         memcpy(wbak, wfull, dir_len * sizeof(wchar_t));
       }
-      swprintf(wbak + dir_len, bak_cap - dir_len, L".mooncue_bak_%lu_%u",
+      swprintf(wbak + dir_len, bak_cap - dir_len, L".cuesmith_bak_%lu_%u",
                (unsigned long)pid, (unsigned int)seq);
       DWORD bak_attr = GetFileAttributesW(wbak);
       if (bak_attr == INVALID_FILE_ATTRIBUTES &&
@@ -868,7 +868,7 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
       free(wbak);
       free(wtmp);
       free(wfull);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                              "failed to replace target file atomically");
     }
   }
@@ -878,7 +878,7 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
   DWORD orig_idx_hi = 0;
   DWORD orig_idx_lo = 0;
   if (target_exists) {
-    has_orig_id = mooncue_win_get_file_id(wfull, &orig_vol, &orig_idx_hi,
+    has_orig_id = cuesmith_win_get_file_id(wfull, &orig_vol, &orig_idx_hi,
                                           &orig_idx_lo, NULL);
   }
 
@@ -890,8 +890,8 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
   }
   if (!replaced) {
     DWORD err = GetLastError();
-    int backup_status = MOONCUE_BACKUP_NONE;
-    (void)mooncue_win_recover_replace_failure(wfull, wbak, err, has_orig_id,
+    int backup_status = CUESMITH_BACKUP_NONE;
+    (void)cuesmith_win_recover_replace_failure(wfull, wbak, err, has_orig_id,
                                               orig_vol, orig_idx_hi,
                                               orig_idx_lo, &backup_status);
     if (GetFileAttributesW(wtmp) != INVALID_FILE_ATTRIBUTES) {
@@ -905,17 +905,17 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
   }
 
   if (wbak != NULL) {
-    (void)mooncue_win_delete_verified_backup(wbak, has_orig_id, orig_vol,
+    (void)cuesmith_win_delete_verified_backup(wbak, has_orig_id, orig_vol,
                                              orig_idx_hi, orig_idx_lo);
     free(wbak);
   }
   free(wtmp);
   free(wfull);
-  return make_tagged_bytes(MOONCUE_TAG_OK, NULL, 0);
+  return make_tagged_bytes(CUESMITH_TAG_OK, NULL, 0);
 #else
   char *cpath = utf8_to_cstr(path_utf8, path_len);
   if (cpath == NULL) {
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "atomic file write failed");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "atomic file write failed");
   }
 
   size_t clen = strlen(cpath);
@@ -937,7 +937,7 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
       dir_alloc = (char *)malloc(slash_pos + 1);
       if (dir_alloc == NULL) {
         free(cpath);
-        return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+        return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                                "atomic file write failed");
       }
       memcpy(dir_alloc, cpath, slash_pos);
@@ -948,14 +948,14 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
   if (base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
     free(dir_alloc);
     free(cpath);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "path is a directory");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "path is a directory");
   }
 
   int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (dirfd < 0) {
     free(dir_alloc);
     free(cpath);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "atomic file write failed");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "atomic file write failed");
   }
 
   struct stat st;
@@ -966,20 +966,20 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
       close(dirfd);
       free(dir_alloc);
       free(cpath);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                              "refusing to overwrite symlink");
     }
     if (S_ISDIR(st.st_mode)) {
       close(dirfd);
       free(dir_alloc);
       free(cpath);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "path is a directory");
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "path is a directory");
     }
     if (!S_ISREG(st.st_mode)) {
       close(dirfd);
       free(dir_alloc);
       free(cpath);
-      return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                              "refusing to overwrite non-regular file");
     }
     had_orig = 1;
@@ -988,15 +988,15 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
     close(dirfd);
     free(dir_alloc);
     free(cpath);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, "atomic file write failed");
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "atomic file write failed");
   }
 
   char tmpbase[64];
   int fd = -1;
   unsigned long pid = (unsigned long)getpid();
   for (int attempt = 0; attempt < 64; attempt++) {
-    uint32_t seq = ++mooncue_tmp_counter;
-    snprintf(tmpbase, sizeof(tmpbase), ".mooncue_tmp_%lu_%u", pid,
+    uint32_t seq = ++cuesmith_tmp_counter;
+    snprintf(tmpbase, sizeof(tmpbase), ".cuesmith_tmp_%lu_%u", pid,
              (unsigned int)seq);
     fd = openat(dirfd, tmpbase,
                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -1011,7 +1011,7 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
     close(dirfd);
     free(dir_alloc);
     free(cpath);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                            "failed to create temporary file");
   }
 
@@ -1046,7 +1046,7 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
     close(dirfd);
     free(dir_alloc);
     free(cpath);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                            "failed to write temporary file");
   }
 
@@ -1055,14 +1055,14 @@ moonbit_bytes_t mooncue_write_file_atomic(moonbit_bytes_t path_utf8,
     close(dirfd);
     free(dir_alloc);
     free(cpath);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                            "failed to replace target file atomically");
   }
 
   close(dirfd);
   free(dir_alloc);
   free(cpath);
-  return make_tagged_bytes(MOONCUE_TAG_OK, NULL, 0);
+  return make_tagged_bytes(CUESMITH_TAG_OK, NULL, 0);
 #endif
 }
 
@@ -1083,15 +1083,15 @@ static int32_t write_all_stream(FILE *f, moonbit_bytes_t data) {
   return 0;
 }
 
-int32_t mooncue_write_stdout(moonbit_bytes_t data) {
+int32_t cuesmith_write_stdout(moonbit_bytes_t data) {
   return write_all_stream(stdout, data);
 }
 
-int32_t mooncue_write_stderr(moonbit_bytes_t data) {
+int32_t cuesmith_write_stderr(moonbit_bytes_t data) {
   return write_all_stream(stderr, data);
 }
 
-void mooncue_exit(int32_t code) {
+void cuesmith_exit(int32_t code) {
   (void)fflush(stdout);
   (void)fflush(stderr);
   exit((int)code);
@@ -1144,14 +1144,14 @@ static int win_test_file_equals(const wchar_t *path, const char *expected) {
 }
 #endif
 
-moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
+moonbit_bytes_t cuesmith_test_win_replace_recovery(void) {
 #ifndef _WIN32
-  return make_tagged_str(MOONCUE_TAG_OK, "skipped on non-Windows");
+  return make_tagged_str(CUESMITH_TAG_OK, "skipped on non-Windows");
 #else
   wchar_t temp_root[MAX_PATH + 2];
   DWORD tlen = GetTempPathW(MAX_PATH, temp_root);
   if (tlen == 0 || tlen >= MAX_PATH) {
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                            "GetTempPathW failed in recovery test");
   }
   if (temp_root[tlen - 1] != L'\\' && temp_root[tlen - 1] != L'/') {
@@ -1163,9 +1163,9 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   DWORD pid = GetCurrentProcessId();
   int dir_created = 0;
   for (int attempt = 0; attempt < 64; attempt++) {
-    uint32_t seq = ++mooncue_tmp_counter;
+    uint32_t seq = ++cuesmith_tmp_counter;
     swprintf(test_dir, sizeof(test_dir) / sizeof(test_dir[0]),
-             L"%lsmooncue_win_rec_%lu_%u", temp_root, (unsigned long)pid,
+             L"%lscuesmith_win_rec_%lu_%u", temp_root, (unsigned long)pid,
              (unsigned int)seq);
     if (CreateDirectoryW(test_dir, NULL)) {
       dir_created = 1;
@@ -1176,7 +1176,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
     }
   }
   if (!dir_created) {
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE,
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
                            "CreateDirectoryW failed in recovery test");
   }
 
@@ -1188,16 +1188,16 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   wchar_t wtmp_test[MAX_PATH + 256];
   swprintf(wfull, sizeof(wfull) / sizeof(wfull[0]), L"%ls\\target.cue",
            test_dir);
-  swprintf(wbak, sizeof(wbak) / sizeof(wbak[0]), L"%ls\\.mooncue_bak_test_%lu",
+  swprintf(wbak, sizeof(wbak) / sizeof(wbak[0]), L"%ls\\.cuesmith_bak_test_%lu",
            test_dir, (unsigned long)pid);
   swprintf(wbak_bad, sizeof(wbak_bad) / sizeof(wbak_bad[0]),
-           L"%ls\\.mooncue_bak_test_%lu_*", test_dir, (unsigned long)pid);
+           L"%ls\\.cuesmith_bak_test_%lu_*", test_dir, (unsigned long)pid);
   swprintf(wfull_bad, sizeof(wfull_bad) / sizeof(wfull_bad[0]),
            L"%ls\\target_bad_*", test_dir);
   swprintf(wbak_moved, sizeof(wbak_moved) / sizeof(wbak_moved[0]),
-           L"%ls\\.mooncue_bak_moved_%lu", test_dir, (unsigned long)pid);
+           L"%ls\\.cuesmith_bak_moved_%lu", test_dir, (unsigned long)pid);
   swprintf(wtmp_test, sizeof(wtmp_test) / sizeof(wtmp_test[0]),
-           L"%ls\\.mooncue_tmp_test_%lu", test_dir, (unsigned long)pid);
+           L"%ls\\.cuesmith_tmp_test_%lu", test_dir, (unsigned long)pid);
 
   const char *fail_msg = NULL;
   char *err_b_utf8 = NULL;
@@ -1210,7 +1210,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
 
   /* Case (a): ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 with wfull moved to wbak
    * (same NTFS File ID) and wfull absent -> verifies File ID match, restores
-   * wfull, removes wbak, backup_status==MOONCUE_BACKUP_NONE (0).
+   * wfull, removes wbak, backup_status==CUESMITH_BACKUP_NONE (0).
    */
   (void)_wunlink(wfull);
   (void)_wunlink(wbak);
@@ -1220,7 +1220,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   {
     DWORD vol = 0, hi = 0, lo = 0;
-    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+    if (!cuesmith_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
       fail_msg = "case (a): failed to capture original file ID";
       goto cleanup;
     }
@@ -1229,11 +1229,11 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     int backup_status = -1;
-    int rc = mooncue_win_recover_replace_failure(
+    int rc = cuesmith_win_recover_replace_failure(
         wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, 1, vol, hi, lo,
         &backup_status);
-    if (rc != 0 || backup_status != MOONCUE_BACKUP_NONE) {
-      fail_msg = "case (a): expected rc==0 and backup_status==MOONCUE_BACKUP_NONE";
+    if (rc != 0 || backup_status != CUESMITH_BACKUP_NONE) {
+      fail_msg = "case (a): expected rc==0 and backup_status==CUESMITH_BACKUP_NONE";
       goto cleanup;
     }
     if (GetFileAttributesW(wbak) != INVALID_FILE_ATTRIBUTES ||
@@ -1261,7 +1261,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
    * to wbak (same NTFS File ID) and another process concurrently recreated
    * wfull with "concurrent-v2" -> rollback fails, wbak is PRESERVED with
    * "original-v1", wfull stays "concurrent-v2",
-   * backup_status==MOONCUE_BACKUP_CONFIRMED (1), and error message reports
+   * backup_status==CUESMITH_BACKUP_CONFIRMED (1), and error message reports
    * "original file preserved at <wbak_utf8>".
    */
   if (!win_test_write_file(wfull, "original-v1")) {
@@ -1270,7 +1270,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   {
     DWORD vol = 0, hi = 0, lo = 0;
-    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+    if (!cuesmith_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
       fail_msg = "case (b): failed to capture original file ID";
       goto cleanup;
     }
@@ -1283,12 +1283,12 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     int backup_status = -1;
-    int rc = mooncue_win_recover_replace_failure(
+    int rc = cuesmith_win_recover_replace_failure(
         wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, 1, vol, hi, lo,
         &backup_status);
-    if (rc == 0 || backup_status != MOONCUE_BACKUP_CONFIRMED) {
+    if (rc == 0 || backup_status != CUESMITH_BACKUP_CONFIRMED) {
       fail_msg =
-          "case (b): expected rollback failure and backup_status==MOONCUE_BACKUP_CONFIRMED";
+          "case (b): expected rollback failure and backup_status==CUESMITH_BACKUP_CONFIRMED";
       goto cleanup;
     }
     if (GetFileAttributesW(wbak) == INVALID_FILE_ATTRIBUTES) {
@@ -1319,7 +1319,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   /* Case (c): Non-rollback error (ERROR_SHARING_VIOLATION) when wfull exists
    * and another process concurrently created a foreign file at wbak
    * (different File ID) -> MUST NOT move or delete wbak; both wfull and
-   * foreign wbak stay untouched, backup_status==MOONCUE_BACKUP_NONE (0).
+   * foreign wbak stay untouched, backup_status==CUESMITH_BACKUP_NONE (0).
    */
   if (!win_test_write_file(wfull, "original-v3") ||
       !win_test_write_file(wbak, "foreign-process-data")) {
@@ -1328,16 +1328,16 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   {
     DWORD vol = 0, hi = 0, lo = 0;
-    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+    if (!cuesmith_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
       fail_msg = "case (c): failed to capture original file ID";
       goto cleanup;
     }
     int backup_status = -1;
-    int rc = mooncue_win_recover_replace_failure(
+    int rc = cuesmith_win_recover_replace_failure(
         wfull, wbak, ERROR_SHARING_VIOLATION, 1, vol, hi, lo, &backup_status);
-    if (rc == 0 || backup_status != MOONCUE_BACKUP_NONE) {
+    if (rc == 0 || backup_status != CUESMITH_BACKUP_NONE) {
       fail_msg =
-          "case (c): expected rc==-1 and backup_status==MOONCUE_BACKUP_NONE for foreign wbak";
+          "case (c): expected rc==-1 and backup_status==CUESMITH_BACKUP_NONE for foreign wbak";
       goto cleanup;
     }
     if (GetFileAttributesW(wbak) == INVALID_FILE_ATTRIBUTES) {
@@ -1357,7 +1357,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   (void)_wunlink(wbak);
 
   /* Case (d): GetFileAttributesW(wbak) fails with a non-not-found error
-   * (ERROR_INVALID_NAME on wildcard path) -> backup_status==MOONCUE_BACKUP_UNKNOWN (2)
+   * (ERROR_INVALID_NAME on wildcard path) -> backup_status==CUESMITH_BACKUP_UNKNOWN (2)
    * and error message reports "original file may be located at <wbak_utf8>".
    */
   {
@@ -1371,12 +1371,12 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     int backup_status = -1;
-    int rc = mooncue_win_recover_replace_failure(
+    int rc = cuesmith_win_recover_replace_failure(
         wfull, wbak_bad, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, 0, 0, 0, 0,
         &backup_status);
-    if (rc == 0 || backup_status != MOONCUE_BACKUP_UNKNOWN) {
+    if (rc == 0 || backup_status != CUESMITH_BACKUP_UNKNOWN) {
       fail_msg =
-          "case (d): expected failure and backup_status==MOONCUE_BACKUP_UNKNOWN";
+          "case (d): expected failure and backup_status==CUESMITH_BACKUP_UNKNOWN";
       goto cleanup;
     }
     err_d_utf8 = format_win_replace_error_utf8(wbak_bad, backup_status);
@@ -1391,7 +1391,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
 
   /* Case (e): wbak exists on disk, original File ID was unavailable
    * (has_orig_id==0), and wfull status is inaccessible (wfull_bad or NULL)
-   * with a non-rollback error -> backup_status==MOONCUE_BACKUP_UNKNOWN (2),
+   * with a non-rollback error -> backup_status==CUESMITH_BACKUP_UNKNOWN (2),
    * wbak stays untouched on disk, and error message reports
    * "original file may be located at <wbak_utf8>".
    */
@@ -1401,11 +1401,11 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   {
     int backup_status = -1;
-    int rc = mooncue_win_recover_replace_failure(
+    int rc = cuesmith_win_recover_replace_failure(
         wfull_bad, wbak, ERROR_ACCESS_DENIED, 0, 0, 0, 0, &backup_status);
-    if (rc == 0 || backup_status != MOONCUE_BACKUP_UNKNOWN) {
+    if (rc == 0 || backup_status != CUESMITH_BACKUP_UNKNOWN) {
       fail_msg =
-          "case (e): expected failure and backup_status==MOONCUE_BACKUP_UNKNOWN for inaccessible wfull";
+          "case (e): expected failure and backup_status==CUESMITH_BACKUP_UNKNOWN for inaccessible wfull";
       goto cleanup;
     }
     if (!win_test_file_equals(wbak, "original-v4")) {
@@ -1413,11 +1413,11 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     int null_status = -1;
-    int null_rc = mooncue_win_recover_replace_failure(
+    int null_rc = cuesmith_win_recover_replace_failure(
         NULL, wbak, ERROR_ACCESS_DENIED, 0, 0, 0, 0, &null_status);
-    if (null_rc == 0 || null_status != MOONCUE_BACKUP_UNKNOWN) {
+    if (null_rc == 0 || null_status != CUESMITH_BACKUP_UNKNOWN) {
       fail_msg =
-          "case (e): expected failure and backup_status==MOONCUE_BACKUP_UNKNOWN for NULL wfull";
+          "case (e): expected failure and backup_status==CUESMITH_BACKUP_UNKNOWN for NULL wfull";
       goto cleanup;
     }
     err_e_utf8 = format_win_replace_error_utf8(wbak, backup_status);
@@ -1430,20 +1430,20 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   (void)_wunlink(wbak);
 
-  /* Case (f): wbak absent (ERROR_FILE_NOT_FOUND) -> MOONCUE_BACKUP_NONE (0);
+  /* Case (f): wbak absent (ERROR_FILE_NOT_FOUND) -> CUESMITH_BACKUP_NONE (0);
    * plus NULL-wbak fallback formatting for states 1 and 2.
    */
   {
     int backup_status = -1;
-    int rc = mooncue_win_recover_replace_failure(
+    int rc = cuesmith_win_recover_replace_failure(
         wfull, wbak, ERROR_ACCESS_DENIED, 0, 0, 0, 0, &backup_status);
-    if (rc != 0 || backup_status != MOONCUE_BACKUP_NONE) {
+    if (rc != 0 || backup_status != CUESMITH_BACKUP_NONE) {
       fail_msg =
-          "case (f): expected rc==0 and backup_status==MOONCUE_BACKUP_NONE when wbak absent";
+          "case (f): expected rc==0 and backup_status==CUESMITH_BACKUP_NONE when wbak absent";
       goto cleanup;
     }
-    char *fb1 = format_win_replace_error_utf8(NULL, MOONCUE_BACKUP_CONFIRMED);
-    char *fb2 = format_win_replace_error_utf8(NULL, MOONCUE_BACKUP_UNKNOWN);
+    char *fb1 = format_win_replace_error_utf8(NULL, CUESMITH_BACKUP_CONFIRMED);
+    char *fb2 = format_win_replace_error_utf8(NULL, CUESMITH_BACKUP_UNKNOWN);
     if (fb1 == NULL ||
         strcmp(fb1,
                "failed to replace target file atomically; original file preserved in backup") !=
@@ -1466,7 +1466,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
    * Even on ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 with wfull absent, recovery
    * MUST detect the File ID mismatch, NEVER move foreign wbak to wfull,
    * leave wfull absent, leave foreign wbak untouched, and report
-   * backup_status==MOONCUE_BACKUP_NONE (NOT CONFIRMED).
+   * backup_status==CUESMITH_BACKUP_NONE (NOT CONFIRMED).
    */
   if (!win_test_write_file(wfull, "original-v5") ||
       !win_test_write_file(wbak, "foreign-unrelated-data")) {
@@ -1476,8 +1476,8 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   {
     DWORD orig_vol = 0, orig_hi = 0, orig_lo = 0;
     DWORD bak_vol = 0, bak_hi = 0, bak_lo = 0;
-    if (!mooncue_win_get_file_id(wfull, &orig_vol, &orig_hi, &orig_lo, NULL) ||
-        !mooncue_win_get_file_id(wbak, &bak_vol, &bak_hi, &bak_lo, NULL)) {
+    if (!cuesmith_win_get_file_id(wfull, &orig_vol, &orig_hi, &orig_lo, NULL) ||
+        !cuesmith_win_get_file_id(wbak, &bak_vol, &bak_hi, &bak_lo, NULL)) {
       fail_msg = "case (g): failed to capture file IDs";
       goto cleanup;
     }
@@ -1490,12 +1490,12 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     int backup_status = -1;
-    int rc = mooncue_win_recover_replace_failure(
+    int rc = cuesmith_win_recover_replace_failure(
         wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, 1, orig_vol, orig_hi,
         orig_lo, &backup_status);
-    if (rc == 0 || backup_status != MOONCUE_BACKUP_NONE) {
+    if (rc == 0 || backup_status != CUESMITH_BACKUP_NONE) {
       fail_msg =
-          "case (g): expected rc==-1 and backup_status==MOONCUE_BACKUP_NONE for foreign wbak";
+          "case (g): expected rc==-1 and backup_status==CUESMITH_BACKUP_NONE for foreign wbak";
       goto cleanup;
     }
     if (GetFileAttributesW(wfull) != INVALID_FILE_ATTRIBUTES ||
@@ -1519,7 +1519,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
 
   /* Case (h): has_orig_id==0 when wfull is absent and wbak exists during a
    * rollback error -> cannot verify ownership, so MUST NOT move or delete
-   * wbak, wfull stays absent, and backup_status==MOONCUE_BACKUP_UNKNOWN (2).
+   * wbak, wfull stays absent, and backup_status==CUESMITH_BACKUP_UNKNOWN (2).
    */
   if (!win_test_write_file(wbak, "unverified-backup")) {
     fail_msg = "case (h): failed to create wbak";
@@ -1527,12 +1527,12 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   {
     int backup_status = -1;
-    int rc = mooncue_win_recover_replace_failure(
+    int rc = cuesmith_win_recover_replace_failure(
         wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, 0, 0, 0, 0,
         &backup_status);
-    if (rc == 0 || backup_status != MOONCUE_BACKUP_UNKNOWN) {
+    if (rc == 0 || backup_status != CUESMITH_BACKUP_UNKNOWN) {
       fail_msg =
-          "case (h): expected failure and backup_status==MOONCUE_BACKUP_UNKNOWN when has_orig_id==0";
+          "case (h): expected failure and backup_status==CUESMITH_BACKUP_UNKNOWN when has_orig_id==0";
       goto cleanup;
     }
     if (GetFileAttributesW(wfull) != INVALID_FILE_ATTRIBUTES ||
@@ -1547,7 +1547,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   (void)_wunlink(wbak);
 
-  /* Case (i): Handle-based success deletion (`mooncue_win_delete_verified_backup`)
+  /* Case (i): Handle-based success deletion (`cuesmith_win_delete_verified_backup`)
    * deletes ONLY a verified handle matching the original File ID, and refuses
    * to delete a foreign file at wbak (different File ID) or when has_orig_id==0.
    */
@@ -1559,7 +1559,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   {
     DWORD vol = 0, hi = 0, lo = 0;
-    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+    if (!cuesmith_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
       fail_msg = "case (i): failed to capture original file ID";
       goto cleanup;
     }
@@ -1567,7 +1567,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       fail_msg = "case (i): failed to move wfull to wbak";
       goto cleanup;
     }
-    if (!mooncue_win_delete_verified_backup(wbak, 1, vol, hi, lo)) {
+    if (!cuesmith_win_delete_verified_backup(wbak, 1, vol, hi, lo)) {
       fail_msg = "case (i): expected verified backup deletion to succeed";
       goto cleanup;
     }
@@ -1582,15 +1582,15 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       fail_msg = "case (i): failed to create wfull and foreign wbak";
       goto cleanup;
     }
-    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+    if (!cuesmith_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
       fail_msg = "case (i): failed to capture second original file ID";
       goto cleanup;
     }
-    if (mooncue_win_delete_verified_backup(wbak, 1, vol, hi, lo)) {
+    if (cuesmith_win_delete_verified_backup(wbak, 1, vol, hi, lo)) {
       fail_msg = "case (i): foreign wbak was unexpectedly deleted";
       goto cleanup;
     }
-    if (mooncue_win_delete_verified_backup(wbak, 0, 0, 0, 0)) {
+    if (cuesmith_win_delete_verified_backup(wbak, 0, 0, 0, 0)) {
       fail_msg = "case (i): unverified wbak (has_orig_id==0) was unexpectedly deleted";
       goto cleanup;
     }
@@ -1617,7 +1617,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   {
     DWORD vol = 0, hi = 0, lo = 0;
-    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+    if (!cuesmith_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
       fail_msg = "case (j): failed to capture original file ID";
       goto cleanup;
     }
@@ -1626,8 +1626,8 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     HANDLE h_bak = INVALID_HANDLE_VALUE;
-    int open_st = mooncue_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
-    if (open_st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+    int open_st = cuesmith_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
+    if (open_st != CUESMITH_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
       fail_msg = "case (j): failed to open verified backup handle";
       goto cleanup;
     }
@@ -1637,7 +1637,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       fail_msg = "case (j): failed to simulate concurrent path swap at wbak";
       goto cleanup;
     }
-    int renamed = mooncue_win_rename_handle_for_test(h_bak, wfull);
+    int renamed = cuesmith_win_rename_handle_for_test(h_bak, wfull);
     CloseHandle(h_bak);
     if (!renamed) {
       fail_msg = "case (j): handle-based rename failed after path swap";
@@ -1648,7 +1648,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     DWORD restored_vol = 0, restored_hi = 0, restored_lo = 0;
-    if (!mooncue_win_get_file_id(wfull, &restored_vol, &restored_hi,
+    if (!cuesmith_win_get_file_id(wfull, &restored_vol, &restored_hi,
                                  &restored_lo, NULL) ||
         restored_vol != vol || restored_hi != hi || restored_lo != lo) {
       fail_msg = "case (j): restored wfull File ID does not match original";
@@ -1680,7 +1680,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   {
     DWORD vol = 0, hi = 0, lo = 0;
-    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+    if (!cuesmith_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
       fail_msg = "case (k): failed to capture original file ID";
       goto cleanup;
     }
@@ -1689,8 +1689,8 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     HANDLE h_bak = INVALID_HANDLE_VALUE;
-    int open_st = mooncue_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
-    if (open_st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+    int open_st = cuesmith_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
+    if (open_st != CUESMITH_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
       fail_msg = "case (k): failed to open verified backup handle";
       goto cleanup;
     }
@@ -1700,7 +1700,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       fail_msg = "case (k): failed to simulate concurrent path swap at wbak";
       goto cleanup;
     }
-    int deleted = mooncue_win_delete_handle(h_bak);
+    int deleted = cuesmith_win_delete_handle(h_bak);
     CloseHandle(h_bak);
     if (!deleted) {
       fail_msg = "case (k): handle-based delete failed after path swap";
@@ -1721,7 +1721,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   (void)_wunlink(wbak_moved);
 
   /* Case (l): Real ReplaceFileW end-to-end backup cleanup via
-   * mooncue_win_delete_verified_backup verifies File ID preservation through
+   * cuesmith_win_delete_verified_backup verifies File ID preservation through
    * ReplaceFileW and clean handle-based removal of wbak on success.
    */
   if (!win_test_write_file(wfull, "replace-orig-v1") ||
@@ -1731,7 +1731,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   {
     DWORD vol = 0, hi = 0, lo = 0;
-    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+    if (!cuesmith_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
       fail_msg = "case (l): failed to capture wfull file ID";
       goto cleanup;
     }
@@ -1744,7 +1744,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       fail_msg = "case (l): unexpected ReplaceFileW output files";
       goto cleanup;
     }
-    if (!mooncue_win_delete_verified_backup(wbak, 1, vol, hi, lo)) {
+    if (!cuesmith_win_delete_verified_backup(wbak, 1, vol, hi, lo)) {
       fail_msg = "case (l): failed to delete verified ReplaceFileW backup";
       goto cleanup;
     }
@@ -1763,9 +1763,9 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
    *   1) Another process moves the verified backup from wbak -> wbak_moved and
    *      places a foreign file at wbak, AND
    *   2) Another process recreates wfull concurrently.
-   * When mooncue_win_recover_with_verified_handle attempts handle rollback,
+   * When cuesmith_win_recover_with_verified_handle attempts handle rollback,
    * rename(h_bak, wfull) FAILS and re-verifying wbak detects the File ID
-   * mismatch, so backup_status MUST be MOONCUE_BACKUP_UNKNOWN (NEVER
+   * mismatch, so backup_status MUST be CUESMITH_BACKUP_UNKNOWN (NEVER
    * CONFIRMED!), foreign wbak stays untouched, recreated wfull stays
    * untouched, and wbak_moved preserves the original content.
    * Also verify the moved-away-and-absent variant reports UNKNOWN.
@@ -1777,7 +1777,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   {
     DWORD vol = 0, hi = 0, lo = 0;
-    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+    if (!cuesmith_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
       fail_msg = "case (m): failed to capture original file ID";
       goto cleanup;
     }
@@ -1786,8 +1786,8 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     HANDLE h_bak = INVALID_HANDLE_VALUE;
-    int open_st = mooncue_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
-    if (open_st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+    int open_st = cuesmith_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
+    if (open_st != CUESMITH_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
       fail_msg = "case (m): failed to open verified backup handle";
       goto cleanup;
     }
@@ -1799,12 +1799,12 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     int backup_status = -1;
-    int rc = mooncue_win_recover_with_verified_handle(
+    int rc = cuesmith_win_recover_with_verified_handle(
         h_bak, wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, vol, hi, lo,
         &backup_status);
-    if (rc == 0 || backup_status != MOONCUE_BACKUP_UNKNOWN) {
+    if (rc == 0 || backup_status != CUESMITH_BACKUP_UNKNOWN) {
       fail_msg =
-          "case (m): expected rollback failure and backup_status==MOONCUE_BACKUP_UNKNOWN (NEVER CONFIRMED)";
+          "case (m): expected rollback failure and backup_status==CUESMITH_BACKUP_UNKNOWN (NEVER CONFIRMED)";
       goto cleanup;
     }
     if (!win_test_file_equals(wbak, "foreign-occupied-wbak")) {
@@ -1841,7 +1841,7 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
   }
   {
     DWORD vol = 0, hi = 0, lo = 0;
-    if (!mooncue_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
+    if (!cuesmith_win_get_file_id(wfull, &vol, &hi, &lo, NULL)) {
       fail_msg = "case (m2): failed to capture original file ID";
       goto cleanup;
     }
@@ -1850,8 +1850,8 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     HANDLE h_bak = INVALID_HANDLE_VALUE;
-    int open_st = mooncue_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
-    if (open_st != MOONCUE_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
+    int open_st = cuesmith_win_open_verified_backup(wbak, 1, vol, hi, lo, &h_bak);
+    if (open_st != CUESMITH_BAK_OPEN_VERIFIED || h_bak == INVALID_HANDLE_VALUE) {
       fail_msg = "case (m2): failed to open verified backup handle";
       goto cleanup;
     }
@@ -1862,12 +1862,12 @@ moonbit_bytes_t mooncue_test_win_replace_recovery(void) {
       goto cleanup;
     }
     int backup_status = -1;
-    int rc = mooncue_win_recover_with_verified_handle(
+    int rc = cuesmith_win_recover_with_verified_handle(
         h_bak, wfull, wbak, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, vol, hi, lo,
         &backup_status);
-    if (rc == 0 || backup_status != MOONCUE_BACKUP_UNKNOWN) {
+    if (rc == 0 || backup_status != CUESMITH_BACKUP_UNKNOWN) {
       fail_msg =
-          "case (m2): expected rollback failure and backup_status==MOONCUE_BACKUP_UNKNOWN when wbak absent";
+          "case (m2): expected rollback failure and backup_status==CUESMITH_BACKUP_UNKNOWN when wbak absent";
       goto cleanup;
     }
     if (GetFileAttributesW(wbak) != INVALID_FILE_ATTRIBUTES ||
@@ -1899,7 +1899,7 @@ cleanup:
     free(err_e_utf8);
     free(err_g_utf8);
     free(err_m_utf8);
-    return make_tagged_str(MOONCUE_TAG_IO_FAILURE, fail_msg);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, fail_msg);
   }
   if (err_b_utf8 != NULL && err_e_utf8 != NULL && err_g_utf8 != NULL &&
       err_m_utf8 != NULL) {
@@ -1933,7 +1933,7 @@ cleanup:
       memcpy(combined + off, err_m_utf8, lm);
       off += lm;
       memcpy(combined + off, tag_extra, lx + 1);
-      moonbit_bytes_t ok_res = make_tagged_str(MOONCUE_TAG_OK, combined);
+      moonbit_bytes_t ok_res = make_tagged_str(CUESMITH_TAG_OK, combined);
       free(combined);
       free(err_b_utf8);
       free(err_e_utf8);
@@ -1943,7 +1943,7 @@ cleanup:
     }
   }
   moonbit_bytes_t ok_res =
-      make_tagged_str(MOONCUE_TAG_OK, err_b_utf8 != NULL ? err_b_utf8 : "ok");
+      make_tagged_str(CUESMITH_TAG_OK, err_b_utf8 != NULL ? err_b_utf8 : "ok");
   free(err_b_utf8);
   free(err_e_utf8);
   free(err_g_utf8);

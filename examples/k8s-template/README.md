@@ -8,7 +8,7 @@ This example demonstrates multi-file CUE schema unification, closed definitions 
 - [`staging.cue`](./staging.cue) — Staging overlay (`namespace: "staging"`, `replicas: 2`, release candidate image, debug log level, smaller resource requests/limits).
 - [`prod.cue`](./prod.cue) — Production overlay (`namespace: "production"`, `replicas: 6`, release image, info log level, higher resource requests/limits).
 
-## Running with the `mooncue` CLI
+## Running with the `cuesmith` CLI
 
 First build the native CLI from the repository root (if not already built):
 
@@ -19,7 +19,7 @@ python3 scripts/build_cli.py
 ### Export Staging Manifest (YAML)
 
 ```sh
-./_build/native/release/build/cmd/mooncue/mooncue export --out yaml \
+./_build/native/release/build/cmd/cuesmith/cuesmith export --out yaml \
   examples/k8s-template/base.cue \
   examples/k8s-template/staging.cue
 ```
@@ -28,12 +28,12 @@ python3 scripts/build_cli.py
 
 ```sh
 # Deterministic YAML 1.2 Core Schema
-./_build/native/release/build/cmd/mooncue/mooncue export --out yaml \
+./_build/native/release/build/cmd/cuesmith/cuesmith export --out yaml \
   examples/k8s-template/base.cue \
   examples/k8s-template/prod.cue
 
 # Indented RFC 8259 JSON
-./_build/native/release/build/cmd/mooncue/mooncue export --out json \
+./_build/native/release/build/cmd/cuesmith/cuesmith export --out json \
   examples/k8s-template/base.cue \
   examples/k8s-template/prod.cue
 ```
@@ -41,11 +41,11 @@ python3 scripts/build_cli.py
 ### Validate Overlays (`vet`)
 
 ```sh
-./_build/native/release/build/cmd/mooncue/mooncue vet \
+./_build/native/release/build/cmd/cuesmith/cuesmith vet \
   examples/k8s-template/base.cue \
   examples/k8s-template/staging.cue
 
-./_build/native/release/build/cmd/mooncue/mooncue vet \
+./_build/native/release/build/cmd/cuesmith/cuesmith vet \
   examples/k8s-template/base.cue \
   examples/k8s-template/prod.cue
 ```

@@ -1,27 +1,27 @@
 ///|
-extern "C" fn mooncue_init_stdio() -> Unit = "mooncue_init_stdio"
+extern "C" fn cuesmith_init_stdio() -> Unit = "cuesmith_init_stdio"
 
 ///|
 #borrow(path)
-extern "C" fn mooncue_read_file(path : Bytes, max_bytes : Int) -> Bytes = "mooncue_read_file"
+extern "C" fn cuesmith_read_file(path : Bytes, max_bytes : Int32) -> Bytes = "cuesmith_read_file"
 
 ///|
-extern "C" fn mooncue_read_stdin(max_bytes : Int) -> Bytes = "mooncue_read_stdin"
+extern "C" fn cuesmith_read_stdin(max_bytes : Int32) -> Bytes = "cuesmith_read_stdin"
 
 ///|
 #borrow(path, data)
-extern "C" fn mooncue_write_file_atomic(path : Bytes, data : Bytes) -> Bytes = "mooncue_write_file_atomic"
+extern "C" fn cuesmith_write_file_atomic(path : Bytes, data : Bytes) -> Bytes = "cuesmith_write_file_atomic"
 
 ///|
 #borrow(data)
-extern "C" fn mooncue_write_stdout(data : Bytes) -> Int = "mooncue_write_stdout"
+extern "C" fn cuesmith_write_stdout(data : Bytes) -> Int32 = "cuesmith_write_stdout"
 
 ///|
 #borrow(data)
-extern "C" fn mooncue_write_stderr(data : Bytes) -> Int = "mooncue_write_stderr"
+extern "C" fn cuesmith_write_stderr(data : Bytes) -> Int32 = "cuesmith_write_stderr"
 
 ///|
-extern "C" fn mooncue_exit(code : Int) -> Unit = "mooncue_exit"
+extern "C" fn cuesmith_exit(code : Int32) -> Unit = "cuesmith_exit"
 
 ///|
 fn encode_utf8(s : String) -> Bytes {
@@ -48,7 +48,7 @@ fn encode_utf8(s : String) -> Bytes {
 }
 
 ///|
-fn hex_nibble_lower(n : Int) -> Char {
+fn hex_nibble_lower(n : Int32) -> Char {
   match n & 0xF {
     0 => '0'
     1 => '1'
@@ -70,7 +70,7 @@ fn hex_nibble_lower(n : Int) -> Char {
 }
 
 ///|
-fn byte_to_hex_lower(b : Int) -> String {
+fn byte_to_hex_lower(b : Int32) -> String {
   let buf = StringBuilder()
   buf.write_char(hex_nibble_lower(b >> 4))
   buf.write_char(hex_nibble_lower(b))
@@ -78,7 +78,7 @@ fn byte_to_hex_lower(b : Int) -> String {
 }
 
 ///|
-fn decode_utf8_strict(bytes : Bytes, start : Int) -> Result[String, String] {
+fn decode_utf8_strict(bytes : Bytes, start : Int32) -> Result[String, String] {
   let len = bytes.length()
   let buf = StringBuilder()
   let mut i = start
@@ -157,7 +157,7 @@ fn decode_error_msg(bytes : Bytes) -> String {
 ///|
 fn handle_read_result(
   raw : Bytes,
-  max_bytes : Int,
+  max_bytes : Int32,
 ) -> Result[String, @cli.CliIoError] {
   if raw.length() == 0 {
     return Err(IoFailure("empty native I/O response"))
@@ -198,29 +198,29 @@ fn handle_write_result(raw : Bytes) -> Result[Unit, @cli.CliIoError] {
 fn native_cli_io() -> @cli.CliIo {
   {
     read_file: fn(path, max_bytes) {
-      let raw = mooncue_read_file(encode_utf8(path), max_bytes)
+      let raw = cuesmith_read_file(encode_utf8(path), max_bytes)
       handle_read_result(raw, max_bytes)
     },
     write_file_atomic: fn(path, content) {
-      let raw = mooncue_write_file_atomic(
+      let raw = cuesmith_write_file_atomic(
         encode_utf8(path),
         encode_utf8(content),
       )
       handle_write_result(raw)
     },
     read_stdin: fn(max_bytes) {
-      let raw = mooncue_read_stdin(max_bytes)
+      let raw = cuesmith_read_stdin(max_bytes)
       handle_read_result(raw, max_bytes)
     },
     write_stdout: fn(text) {
-      if mooncue_write_stdout(encode_utf8(text)) == 0 {
+      if cuesmith_write_stdout(encode_utf8(text)) == 0 {
         Ok(())
       } else {
         Err(IoFailure("failed to write to stdout"))
       }
     },
     write_stderr: fn(text) {
-      if mooncue_write_stderr(encode_utf8(text)) == 0 {
+      if cuesmith_write_stderr(encode_utf8(text)) == 0 {
         Ok(())
       } else {
         Err(IoFailure("failed to write to stderr"))
@@ -231,12 +231,12 @@ fn native_cli_io() -> @cli.CliIo {
 
 ///|
 fn main {
-  mooncue_init_stdio()
+  cuesmith_init_stdio()
   let all_args = @env.args()
   let sub_args : Array[String] = []
   for i in 1..<all_args.length() {
     sub_args.push(all_args[i])
   }
   let code = @cli.run_cli(sub_args, native_cli_io())
-  mooncue_exit(code)
+  cuesmith_exit(code)
 }

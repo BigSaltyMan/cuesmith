@@ -1,19 +1,19 @@
 ///|
 test "eval_cue handles basic eval, -e expr, concrete check, and syntax error" {
-  let ok_basic = eval_cue("a: 1\nb: a + 2\n", "", false)
+  let ok_basic = @studio.eval_cue("a: 1\nb: a + 2\n", "", false)
   assert_true(ok_basic.contains("\"ok\":true"))
   assert_true(ok_basic.contains("b: 3"))
 
-  let ok_expr = eval_cue("a: 10\nb: 32\n", "a + b", true)
+  let ok_expr = @studio.eval_cue("a: 10\nb: 32\n", "a + b", true)
   assert_true(ok_expr.contains("\"ok\":true"))
   assert_true(ok_expr.contains("\"output\":\"42\""))
 
-  let fail_concrete = eval_cue("port: int\n", "", true)
+  let fail_concrete = @studio.eval_cue("port: int\n", "", true)
   assert_true(fail_concrete.contains("\"ok\":false"))
   assert_true(fail_concrete.contains("\"kind\":\"Incomplete\""))
   assert_true(fail_concrete.contains("\"path\":[\"port\"]"))
 
-  let fail_syntax = eval_cue("a: [1, 2\n", "", false)
+  let fail_syntax = @studio.eval_cue("a: [1, 2\n", "", false)
   assert_true(fail_syntax.contains("\"ok\":false"))
   assert_true(fail_syntax.contains("\"kind\":\"SyntaxError\""))
   assert_true(fail_syntax.contains("\"line\":"))
@@ -27,36 +27,36 @@ test "vet_data supports json, yaml, cue, def_name, and rejects invalid formats" 
     #|  port: int & >=1 & <=65535
     #|}
     #|server: #Server
-  let ok_json = vet_data(
+  let ok_json = @studio.vet_data(
     schema, "{\"server\":{\"host\":\"127.0.0.1\",\"port\":8080}}", "json", "",
   )
   assert_true(ok_json.contains("\"ok\":true"))
   assert_true(ok_json.contains("\"cue\":"))
   assert_true(ok_json.contains("\"json\":"))
 
-  let fail_json = vet_data(
+  let fail_json = @studio.vet_data(
     schema, "{\"server\":{\"host\":\"127.0.0.1\",\"port\":99999}}", "JSON", "",
   )
   assert_true(fail_json.contains("\"ok\":false"))
   assert_true(fail_json.contains("\"path\":[\"server\",\"port\"]"))
   assert_true(fail_json.contains("\"kind\":\"BoundsConflict\""))
 
-  let ok_yaml = vet_data(
+  let ok_yaml = @studio.vet_data(
     schema, "server:\n  host: api.internal\n  port: 443\n", "yaml", "",
   )
   assert_true(ok_yaml.contains("\"ok\":true"))
 
-  let ok_def = vet_data(
+  let ok_def = @studio.vet_data(
     schema, "{\"host\":\"localhost\",\"port\":3000}", "json", "#Server",
   )
   assert_true(ok_def.contains("\"ok\":true"))
 
-  let ok_cue = vet_data(
+  let ok_cue = @studio.vet_data(
     schema, "server: { host: \"cue.local\", port: 8443 }", "cue", "",
   )
   assert_true(ok_cue.contains("\"ok\":true"))
 
-  let bad_fmt = vet_data(schema, "{}", "toml", "")
+  let bad_fmt = @studio.vet_data(schema, "{}", "toml", "")
   assert_true(bad_fmt.contains("\"ok\":false"))
   assert_true(bad_fmt.contains("\"kind\":\"InvalidArg\""))
 }
@@ -64,24 +64,24 @@ test "vet_data supports json, yaml, cue, def_name, and rejects invalid formats" 
 ///|
 test "export_cue exports json, yaml, cue and validates format/indent" {
   let src = "env: \"prod\"\nreplicas: int | *3\n"
-  let j = export_cue(src, "json", 2)
+  let j = @studio.export_cue(src, "json", 2)
   assert_true(j.contains("\"ok\":true"))
   assert_true(j.contains("replicas"))
   assert_true(j.contains("3"))
 
-  let y = export_cue(src, "yaml", 2)
+  let y = @studio.export_cue(src, "yaml", 2)
   assert_true(y.contains("\"ok\":true"))
   assert_true(y.contains("env: prod"))
 
-  let c = export_cue(src, "cue", 0)
+  let c = @studio.export_cue(src, "cue", 0)
   assert_true(c.contains("\"ok\":true"))
   assert_true(c.contains("replicas: 3"))
 
-  let bad_fmt = export_cue(src, "xml", 2)
+  let bad_fmt = @studio.export_cue(src, "xml", 2)
   assert_true(bad_fmt.contains("\"ok\":false"))
   assert_true(bad_fmt.contains("\"kind\":\"InvalidArg\""))
 
-  let bad_indent = export_cue(src, "json", -1)
+  let bad_indent = @studio.export_cue(src, "json", -1)
   assert_true(bad_indent.contains("\"ok\":false"))
   assert_true(bad_indent.contains("\"kind\":\"InvalidArg\""))
 }
@@ -89,13 +89,13 @@ test "export_cue exports json, yaml, cue and validates format/indent" {
 ///|
 test "format_cue preserves comments and enforces source size limit" {
   let raw = "// header\na:1 // inline\nb:   2\n"
-  let formatted = format_cue(raw)
+  let formatted = @studio.format_cue(raw)
   assert_true(formatted.contains("\"ok\":true"))
   assert_true(formatted.contains("// header"))
   assert_true(formatted.contains("// inline"))
   assert_true(formatted.contains("a: 1"))
 
-  let bad = format_cue("a: {")
+  let bad = @studio.format_cue("a: {")
   assert_true(bad.contains("\"ok\":false"))
   assert_true(bad.contains("\"kind\":\"SyntaxError\""))
 
@@ -105,7 +105,7 @@ test "format_cue preserves comments and enforces source size limit" {
     sb.write_char('x')
   }
   sb.write_char('"')
-  let too_big = format_cue(sb.to_string())
+  let too_big = @studio.format_cue(sb.to_string())
   assert_true(too_big.contains("\"ok\":false"))
   assert_true(too_big.contains("\"kind\":\"ResourceLimit\""))
 }
@@ -133,7 +133,7 @@ test "inspect_lattice covers all 5 states, conflicts, independent imports/lets, 
     #|  port: 8080
     #|  conflictField: 443
     #|}
-  let res1 = inspect_lattice(left1, right1)
+  let res1 = @studio.inspect_lattice(left1, right1)
   assert_true(res1.contains("\"ok\":true"))
   assert_true(res1.contains("\"unified_ok\":false"))
   assert_true(res1.contains("\"left_state\":\"absent\""))
@@ -152,7 +152,7 @@ test "inspect_lattice covers all 5 states, conflicts, independent imports/lets, 
     #|server: port: int & >=1 & <=65535
   let right2 =
     #|server: port: basePort + 80
-  let res2 = inspect_lattice(left2, right2)
+  let res2 = @studio.inspect_lattice(left2, right2)
   assert_true(res2.contains("\"ok\":true"))
   assert_true(res2.contains("\"unified_ok\":true"))
   assert_true(res2.contains("\"kind\":\"UndefinedRef\""))
@@ -174,7 +174,7 @@ test "import_json_schema_api and export_json_schema_api round-trip and fail-clos
     #|    "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
     #|  }
     #|}
-  let imported = import_json_schema_api(schema_json, "#App")
+  let imported = @studio.import_json_schema_api(schema_json, "#App")
   assert_true(imported.contains("\"ok\":true"))
   assert_true(imported.contains("#App:"))
 
@@ -183,27 +183,29 @@ test "import_json_schema_api and export_json_schema_api round-trip and fail-clos
     #|  name: string
     #|  port: int & >=1 & <=65535
     #|}
-  let exported = export_json_schema_api(cue_def, "#App")
+  let exported = @studio.export_json_schema_api(cue_def, "#App")
   assert_true(exported.contains("\"ok\":true"))
   assert_true(exported.contains("2020-12"))
 
-  let fail_bytes = export_json_schema_api("#Raw: { data: bytes }", "#Raw")
+  let fail_bytes = @studio.export_json_schema_api(
+    "#Raw: { data: bytes }", "#Raw",
+  )
   assert_true(fail_bytes.contains("\"ok\":false"))
 }
 
 ///|
 test "stress_preset triggers guardrails for all 4 presets and rejects unknown" {
-  let p1 = stress_preset("disjunction_bomb")
+  let p1 = @studio.stress_preset("disjunction_bomb")
   assert_true(p1.contains("\"ok\":false"))
   assert_true(p1.contains("\"guardrail_triggered\":true"))
   assert_true(p1.contains("\"kind\":\"ResourceLimit\""))
 
-  let p2 = stress_preset("cycle_loop")
+  let p2 = @studio.stress_preset("cycle_loop")
   assert_true(p2.contains("\"ok\":false"))
   assert_true(p2.contains("\"guardrail_triggered\":true"))
   assert_true(p2.contains("\"kind\":\"CycleError\""))
 
-  let p3 = stress_preset("deep_nesting")
+  let p3 = @studio.stress_preset("deep_nesting")
   assert_true(p3.contains("\"ok\":false"))
   assert_true(p3.contains("\"guardrail_triggered\":true"))
   assert_true(
@@ -211,18 +213,18 @@ test "stress_preset triggers guardrails for all 4 presets and rejects unknown" {
     p3.contains("\"kind\":\"ResourceLimit\""),
   )
 
-  let p4 = stress_preset("regex_redos")
+  let p4 = @studio.stress_preset("regex_redos")
   assert_true(p4.contains("\"ok\":false"))
   assert_true(p4.contains("\"guardrail_triggered\":true"))
   assert_true(p4.contains("\"kind\":\"RegexConflict\""))
 
-  let unknown = stress_preset("nonexistent")
+  let unknown = @studio.stress_preset("nonexistent")
   assert_true(unknown.contains("\"ok\":false"))
   assert_true(unknown.contains("\"guardrail_triggered\":false"))
   assert_true(unknown.contains("\"kind\":\"InvalidArg\""))
 
   // Follow-up valid eval succeeds cleanly after stress tests
-  let follow_up = eval_cue("ok: true", "", true)
+  let follow_up = @studio.eval_cue("ok: true", "", true)
   assert_true(follow_up.contains("\"ok\":true"))
 }
 
@@ -242,31 +244,31 @@ test "max_source_bytes enforced upfront across all raw input parameters" {
   }
   let huge_expr = sb_ws.to_string()
 
-  let r_eval = eval_cue("a: 1", huge_expr, true)
+  let r_eval = @studio.eval_cue("a: 1", huge_expr, true)
   assert_true(r_eval.contains("\"ok\":false"))
   assert_true(r_eval.contains("\"kind\":\"ResourceLimit\""))
 
-  let r_imp = import_json_schema_api("{\"type\":\"integer\"}", huge_def)
+  let r_imp = @studio.import_json_schema_api("{\"type\":\"integer\"}", huge_def)
   assert_true(r_imp.contains("\"ok\":false"))
   assert_true(r_imp.contains("\"kind\":\"ResourceLimit\""))
 
-  let r_exp_schema = export_json_schema_api("#A: { a: int }", huge_def)
+  let r_exp_schema = @studio.export_json_schema_api("#A: { a: int }", huge_def)
   assert_true(r_exp_schema.contains("\"ok\":false"))
   assert_true(r_exp_schema.contains("\"kind\":\"ResourceLimit\""))
 
-  let r_vet_def = vet_data("a: 1", "{}", "json", huge_def)
+  let r_vet_def = @studio.vet_data("a: 1", "{}", "json", huge_def)
   assert_true(r_vet_def.contains("\"ok\":false"))
   assert_true(r_vet_def.contains("\"kind\":\"ResourceLimit\""))
 
-  let r_vet_fmt = vet_data("a: 1", "{}", huge_def, "")
+  let r_vet_fmt = @studio.vet_data("a: 1", "{}", huge_def, "")
   assert_true(r_vet_fmt.contains("\"ok\":false"))
   assert_true(r_vet_fmt.contains("\"kind\":\"ResourceLimit\""))
 
-  let r_exp_fmt = export_cue("a: 1", huge_def, 2)
+  let r_exp_fmt = @studio.export_cue("a: 1", huge_def, 2)
   assert_true(r_exp_fmt.contains("\"ok\":false"))
   assert_true(r_exp_fmt.contains("\"kind\":\"ResourceLimit\""))
 
-  let r_stress = stress_preset(huge_def)
+  let r_stress = @studio.stress_preset(huge_def)
   assert_true(r_stress.contains("\"ok\":false"))
   assert_true(r_stress.contains("\"guardrail_triggered\":false"))
   assert_true(r_stress.contains("\"kind\":\"ResourceLimit\""))
@@ -282,7 +284,7 @@ test "BoundedJsonWriter enforces max_output_bytes on error responses and 750k NU
     sb_nul.write_char('\u{00}')
   }
   let nul_750k = sb_nul.to_string()
-  let r_nul_stress = stress_preset(nul_750k)
+  let r_nul_stress = @studio.stress_preset(nul_750k)
   assert_true(r_nul_stress.contains("\"ok\":false"))
   assert_true(r_nul_stress.length() < 4096)
   assert_true(
@@ -291,11 +293,11 @@ test "BoundedJsonWriter enforces max_output_bytes on error responses and 750k NU
   )
 
   // 2. Same for unknown data_format / out_format with 750,000 NUL bytes.
-  let r_nul_vet = vet_data("a: 1", "{}", nul_750k, "")
+  let r_nul_vet = @studio.vet_data("a: 1", "{}", nul_750k, "")
   assert_true(r_nul_vet.contains("\"ok\":false"))
   assert_true(r_nul_vet.length() < 4096)
 
-  let r_nul_exp = export_cue("a: 1", nul_750k, 2)
+  let r_nul_exp = @studio.export_cue("a: 1", nul_750k, 2)
   assert_true(r_nul_exp.contains("\"ok\":false"))
   assert_true(r_nul_exp.length() < 4096)
 
@@ -313,7 +315,7 @@ test "BoundedJsonWriter enforces max_output_bytes on error responses and 750k NU
   for i in 0..<260 {
     src.write_string("f\{i}: s & \"x\{i}\"\n")
   }
-  let r_err_overflow = eval_cue(src.to_string(), "", false)
+  let r_err_overflow = @studio.eval_cue(src.to_string(), "", false)
   assert_eq(
     r_err_overflow, "{\"ok\":false,\"errors\":[{\"path\":[],\"kind\":\"ResourceLimit\",\"message\":\"output size exceeds limit\"}]}",
   )
@@ -323,7 +325,7 @@ test "BoundedJsonWriter enforces max_output_bytes on error responses and 750k NU
 test "inspect_lattice collapsed unified struct does not inherit single-side UndefinedRef or duplicate paths" {
   let left = "x: y\nbad: 1\n"
   let right = "y: 2\nbad: 3\n"
-  let res = inspect_lattice(left, right)
+  let res = @studio.inspect_lattice(left, right)
   assert_true(res.contains("\"ok\":true"))
   assert_true(res.contains("\"unified_ok\":false"))
   // Merged conflict is ONLY on ["bad"], never duplicated as ["x","x"].
@@ -347,7 +349,7 @@ test "inspect_lattice collapsed unified struct does not inherit single-side Unde
 ///|
 test "inspect_lattice indexes fixed and open list elements on element conflicts" {
   // Fixed list conflict: [1, 2] vs [1, 3] at ["x", "1"]
-  let res_fixed = inspect_lattice("x: [1, 2]\n", "x: [1, 3]\n")
+  let res_fixed = @studio.inspect_lattice("x: [1, 2]\n", "x: [1, 3]\n")
   assert_true(res_fixed.contains("\"ok\":true"))
   assert_true(res_fixed.contains("\"unified_ok\":false"))
   assert_true(
@@ -357,7 +359,7 @@ test "inspect_lattice indexes fixed and open list elements on element conflicts"
   )
 
   // Open list tail conflict: [...int] vs [1, "bad"] at ["x", "1"]
-  let res_open = inspect_lattice("x: [...int]\n", "x: [1, \"bad\"]\n")
+  let res_open = @studio.inspect_lattice("x: [...int]\n", "x: [1, \"bad\"]\n")
   assert_true(res_open.contains("\"ok\":true"))
   assert_true(res_open.contains("\"unified_ok\":false"))
   assert_true(
@@ -369,7 +371,7 @@ test "inspect_lattice indexes fixed and open list elements on element conflicts"
 
 ///|
 test "inspect_lattice does not classify optional Bottom field as parent struct conflict" {
-  let res = inspect_lattice("a: { x?: _|_ }\n", "a: 42\n")
+  let res = @studio.inspect_lattice("a: { x?: _|_ }\n", "a: 42\n")
   assert_true(res.contains("\"ok\":true"))
   assert_true(res.contains("\"unified_ok\":false"))
   assert_true(res.contains("\"path\":[\"a\"]"))
@@ -391,7 +393,7 @@ test "format_cue rejects deeply nested parens and long binary chains cleanly" {
   for _ in 0..<200 {
     sb_parens.write_char(')')
   }
-  let res_parens = format_cue(sb_parens.to_string())
+  let res_parens = @studio.format_cue(sb_parens.to_string())
   assert_true(res_parens.contains("\"ok\":false"))
   assert_true(
     res_parens.contains("\"kind\":\"SyntaxError\"") ||
@@ -404,7 +406,7 @@ test "format_cue rejects deeply nested parens and long binary chains cleanly" {
   for _ in 0..<300 {
     sb_chain.write_string(" + 1")
   }
-  let res_chain = format_cue(sb_chain.to_string())
+  let res_chain = @studio.format_cue(sb_chain.to_string())
   assert_true(res_chain.contains("\"ok\":false"))
   assert_true(
     res_chain.contains("\"kind\":\"SyntaxError\"") ||
@@ -426,7 +428,7 @@ test "format_cue aborts immediately on nested unindented short comments exceedin
   for _ in 0..<50 {
     big_sb.write_string("}\n")
   }
-  let res_big = format_cue(big_sb.to_string())
+  let res_big = @studio.format_cue(big_sb.to_string())
   assert_true(res_big.contains("\"ok\":false"))
   assert_true(res_big.contains("\"kind\":\"ResourceLimit\""))
   assert_true(res_big.contains("output size"))
@@ -435,7 +437,7 @@ test "format_cue aborts immediately on nested unindented short comments exceedin
 ///|
 test "inspect_lattice classifies open list tail literal as constraint rather than concrete" {
   // Left `a: [...1]` allows `[]`, so element 0 is a tail constraint, NEVER concrete!
-  let res = inspect_lattice("a: [...1]\n", "a: [2]\n")
+  let res = @studio.inspect_lattice("a: [...1]\n", "a: [2]\n")
   assert_true(res.contains("\"ok\":true"))
   assert_true(res.contains("\"unified_ok\":false"))
   assert_true(
@@ -446,7 +448,7 @@ test "inspect_lattice classifies open list tail literal as constraint rather tha
   assert_true(!res.contains("\"left_state\":\"concrete\""))
 
   // Nested struct inside open list tail also remains a tail constraint
-  let res_nested = inspect_lattice("a: [...{x: 1}]\n", "a: [{x: 2}]\n")
+  let res_nested = @studio.inspect_lattice("a: [...{x: 1}]\n", "a: [{x: 2}]\n")
   assert_true(res_nested.contains("\"ok\":true"))
   assert_true(res_nested.contains("\"unified_ok\":false"))
   assert_true(
@@ -475,7 +477,10 @@ test "inspect_lattice handles long common prefix with many leaf errors cleanly" 
   }
   left_ok.write_string("}\n")
   right_ok.write_string("}\n")
-  let res_ok = inspect_lattice(left_ok.to_string(), right_ok.to_string())
+  let res_ok = @studio.inspect_lattice(
+    left_ok.to_string(),
+    right_ok.to_string(),
+  )
   assert_true(res_ok.contains("\"ok\":true"))
   assert_true(res_ok.contains("\"unified_ok\":false"))
   assert_true(res_ok.contains("\"f29\"]"))
@@ -498,7 +503,10 @@ test "inspect_lattice handles long common prefix with many leaf errors cleanly" 
   }
   left_big.write_string("}\n")
   right_big.write_string("}\n")
-  let res_big = inspect_lattice(left_big.to_string(), right_big.to_string())
+  let res_big = @studio.inspect_lattice(
+    left_big.to_string(),
+    right_big.to_string(),
+  )
   assert_true(res_big.contains("\"ok\":false"))
   assert_true(res_big.contains("\"kind\":\"ResourceLimit\""))
 }
@@ -506,17 +514,17 @@ test "inspect_lattice handles long common prefix with many leaf errors cleanly" 
 ///|
 test "preset_matches_expected_guardrail rejects non-depth SyntaxError containing maximum or depth" {
   assert_true(
-    !preset_matches_expected_guardrail("deep_nesting", [
+    !@studio.preset_matches_expected_guardrail("deep_nesting", [
       @eval.CueError::new(SyntaxError, "unexpected token maximum"),
     ]),
   )
   assert_true(
-    !preset_matches_expected_guardrail("deep_nesting", [
+    !@studio.preset_matches_expected_guardrail("deep_nesting", [
       @eval.CueError::new(SyntaxError, "1:5: expected ':', found 'depth'"),
     ]),
   )
   assert_true(
-    preset_matches_expected_guardrail("deep_nesting", [
+    @studio.preset_matches_expected_guardrail("deep_nesting", [
       @eval.CueError::new(
         SyntaxError,
         "1:129: maximum nesting depth (128) exceeded",
@@ -524,7 +532,7 @@ test "preset_matches_expected_guardrail rejects non-depth SyntaxError containing
     ]),
   )
   assert_true(
-    preset_matches_expected_guardrail("deep_nesting", [
+    @studio.preset_matches_expected_guardrail("deep_nesting", [
       @eval.CueError::new(
         ResourceLimit,
         "maximum evaluation depth (129) exceeds limit (128)",

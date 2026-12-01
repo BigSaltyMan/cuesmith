@@ -1,42 +1,45 @@
 ///|
 /// Maximum number of input files accepted in a single CLI invocation.
-pub const MAX_CLI_FILES : Int = 256
+pub const MAX_CLI_FILES : Int32 = 256
 
 ///|
 /// Structured IO error returned by `CliIo` host callbacks.
+#derive(Eq, Debug)
 pub(all) enum CliIoError {
   NotFound(String)
-  TooLarge(Int, Int)
-  InvalidUtf8(String, Int)
+  TooLarge(Int32, Int32)
+  InvalidUtf8(String, Int32)
   IoFailure(String)
-} derive(Eq, Debug)
+}
 
 ///|
-/// Pure target-agnostic IO interface for the MoonCUE CLI.
+/// Pure target-agnostic IO interface for the CueSmith CLI.
 ///
 /// `read_file` and `read_stdin` receive the caller's remaining byte budget so
 /// host implementations can stop reading early before loading oversized inputs.
 pub(all) struct CliIo {
-  read_file : (String, Int) -> Result[String, CliIoError]
+  read_file : (String, Int32) -> Result[String, CliIoError]
   write_file_atomic : (String, String) -> Result[Unit, CliIoError]
-  read_stdin : (Int) -> Result[String, CliIoError]
+  read_stdin : (Int32) -> Result[String, CliIoError]
   write_stdout : (String) -> Result[Unit, CliIoError]
   write_stderr : (String) -> Result[Unit, CliIoError]
 }
 
 ///|
+#derive(Eq)
 priv enum InputKind {
   Cue
   Json
   Yaml
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 priv enum OutputFormat {
   OutCue
   OutJson
   OutYaml
-} derive(Eq)
+}
 
 ///|
 priv struct InputSpec {
@@ -75,7 +78,7 @@ priv struct ByteBudget {
 }
 
 ///|
-fn clamp_int64_to_int(v : Int64) -> Int {
+fn clamp_int64_to_int(v : Int64) -> Int32 {
   if v > 2147483647L {
     2147483647
   } else if v < -2147483648L {
@@ -86,13 +89,13 @@ fn clamp_int64_to_int(v : Int64) -> Int {
 }
 
 ///|
-fn ByteBudget::new(limit : Int) -> ByteBudget {
+fn ByteBudget::new(limit : Int32) -> ByteBudget {
   let lim = if limit < 0 { 0L } else { limit.to_int64() }
   { remaining: lim, limit: lim, }
 }
 
 ///|
-fn ByteBudget::remaining_int(self : ByteBudget) -> Int {
+fn ByteBudget::remaining_int(self : ByteBudget) -> Int32 {
   if self.remaining <= 0L {
     0
   } else {
@@ -179,11 +182,11 @@ fn ascii_lower(s : String) -> String {
 ///|
 fn strip_known_prefix(raw : String) -> (InputKind?, String) {
   if raw.has_prefix("cue:") {
-    (Some(Cue), raw.view(start_offset=4).to_owned())
+    (Some(Cue), raw.clamped_view(start=4).to_owned())
   } else if raw.has_prefix("json:") {
-    (Some(Json), raw.view(start_offset=5).to_owned())
+    (Some(Json), raw.clamped_view(start=5).to_owned())
   } else if raw.has_prefix("yaml:") {
-    (Some(Yaml), raw.view(start_offset=5).to_owned())
+    (Some(Yaml), raw.clamped_view(start=5).to_owned())
   } else {
     (None, raw)
   }
@@ -231,7 +234,7 @@ fn write_stderr_line(io : CliIo, line : String) -> Bool {
 }
 
 ///|
-fn exit_with_stderr(io : CliIo, line : String, code : Int) -> Int {
+fn exit_with_stderr(io : CliIo, line : String, code : Int32) -> Int32 {
   if write_stderr_line(io, line) {
     code
   } else {
@@ -240,7 +243,7 @@ fn exit_with_stderr(io : CliIo, line : String, code : Int) -> Int {
 }
 
 ///|
-fn write_stdout_checked(io : CliIo, text : String) -> Int {
+fn write_stdout_checked(io : CliIo, text : String) -> Int32 {
   match (io.write_stdout)(text) {
     Ok(_) => 0
     Err(err) => {
@@ -263,7 +266,7 @@ fn format_io_error(target : String, err : CliIoError) -> String {
 }
 
 ///|
-fn io_error_exit_code(err : CliIoError) -> Int {
+fn io_error_exit_code(err : CliIoError) -> Int32 {
   match err {
     TooLarge(_, _) | InvalidUtf8(_, _) => 1
     NotFound(_) | IoFailure(_) => 2
@@ -309,7 +312,7 @@ fn read_input_with_budget(
   spec : InputSpec,
   io : CliIo,
   budget : ByteBudget,
-) -> Result[LoadedInput, (Int, CliIoError)] {
+) -> Result[LoadedInput, (Int32, CliIoError)] {
   let rem = budget.remaining_int()
   let raw_res = if spec.is_stdin {
     (io.read_stdin)(rem)
@@ -404,7 +407,7 @@ fn write_vet_errors_stderr(io : CliIo, errs : Array[VetError]) -> Bool {
 }
 
 ///|
-fn hex_digit_lower(n : Int) -> Char {
+fn hex_digit_lower(n : Int32) -> Char {
   match n & 0xF {
     0 => '0'
     1 => '1'
@@ -491,7 +494,7 @@ fn format_vet_json(errs : Array[VetError]) -> String {
 }
 
 ///|
-fn parse_nonneg_int(s : String) -> Int? {
+fn parse_nonneg_int(s : String) -> Int32? {
   if s.is_empty() {
     return None
   }
@@ -541,7 +544,7 @@ fn split_flag_eq(arg : String) -> (String, String?) {
 ///|
 fn main_help_text() -> String {
   let help =
-    #|Usage: mooncue <command> [flags] [files...]
+    #|Usage: cuesmith <command> [flags] [files...]
     #|
     #|Commands:
     #|  eval           Evaluate CUE files or stdin
@@ -563,63 +566,63 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
     "eval" =>
       Some(
         (
-          #|Usage: mooncue eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--indent N] [files...]
+          #|Usage: cuesmith eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--indent N] [files...]
           #|
         ),
       )
     "vet" =>
       Some(
         (
-          #|Usage: mooncue vet [-d|--schema EXPR] [--json] [files...]
+          #|Usage: cuesmith vet [-d|--schema EXPR] [--json] [files...]
           #|
         ),
       )
     "export" =>
       Some(
         (
-          #|Usage: mooncue export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [files...]
+          #|Usage: cuesmith export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [files...]
           #|
         ),
       )
     "def" =>
       Some(
         (
-          #|Usage: mooncue def [-e|--expression EXPR] [files...]
+          #|Usage: cuesmith def [-e|--expression EXPR] [files...]
           #|
         ),
       )
     "fmt" =>
       Some(
         (
-          #|Usage: mooncue fmt [--check] [-w|--write] [files...]
+          #|Usage: cuesmith fmt [--check] [-w|--write] [files...]
           #|
         ),
       )
     "import-schema" =>
       Some(
         (
-          #|Usage: mooncue import-schema [-d|--def NAME] [-o|--out FILE] <SCHEMA.json | ->
+          #|Usage: cuesmith import-schema [-d|--def NAME] [-o|--out FILE] <SCHEMA.json | ->
           #|
         ),
       )
     "export-schema" =>
       Some(
         (
-          #|Usage: mooncue export-schema [-d|--def NAME] [--indent N] [-o|--out FILE] <FILES...>
+          #|Usage: cuesmith export-schema [-d|--def NAME] [--indent N] [-o|--out FILE] <FILES...>
           #|
         ),
       )
     "version" =>
       Some(
         (
-          #|Usage: mooncue version
+          #|Usage: cuesmith version
           #|
         ),
       )
     "help" =>
       Some(
         (
-          #|Usage: mooncue help [command]
+          #|Usage: cuesmith help [command]
           #|
         ),
       )
@@ -655,7 +658,7 @@ fn validate_and_classify_inputs(
   raw_files : Array[String],
   allow_non_cue : Bool,
   cmd_name : String,
-) -> Result[Array[InputSpec], (Int, String)] {
+) -> Result[Array[InputSpec], (Int32, String)] {
   if raw_files.length() > MAX_CLI_FILES {
     return Err(
       (
@@ -690,7 +693,7 @@ fn load_all_inputs(
   specs : Array[InputSpec],
   io : CliIo,
   budget : ByteBudget,
-) -> Result[Array[LoadedInput], (Int, String, CliIoError)] {
+) -> Result[Array[LoadedInput], (Int32, String, CliIoError)] {
   let loaded : Array[LoadedInput] = []
   for spec in specs {
     match read_input_with_budget(spec, io, budget) {
@@ -758,11 +761,11 @@ fn emit_formatted_value(
   val : @eval.Value,
   out_fmt : OutputFormat,
   concrete : Bool,
-  indent : Int,
+  indent : Int32,
   cfg : @eval.EvalConfig,
   io : CliIo,
   default_file : String,
-) -> Int {
+) -> Int32 {
   let budget = @eval.EvalBudget::new(cfg.limits)
   let rendered_res : Result[String, Array[@eval.CueError]] = match out_fmt {
     OutJson =>
@@ -823,7 +826,7 @@ fn emit_formatted_value(
 ///|
 fn take_flag_value(
   args : Array[String],
-  idx : Ref[Int],
+  idx : Ref[Int32],
   inline_val : String?,
   flag_name : String,
 ) -> Result[String, String] {
@@ -845,16 +848,16 @@ fn run_eval_or_def(
   io : CliIo,
   limits : @eval.EvalLimits,
   is_def : Bool,
-) -> Int {
+) -> Int32 {
   let cmd_name = if is_def { "def" } else { "eval" }
   let mut concrete = false
   let mut expr_opt : String? = None
   let mut out_fmt : OutputFormat = OutCue
-  let mut indent : Int = 2
+  let mut indent : Int32 = 2
   let mut indent_explicit = false
   let raw_files : Array[String] = []
   let mut end_flags = false
-  let idx : Ref[Int] = { val: 0, }
+  let idx : Ref[Int32] = { val: 0, }
   while idx.val < args.length() {
     let arg = args[idx.val]
     if !end_flags && arg == "--" {
@@ -1013,14 +1016,14 @@ fn run_export(
   args : Array[String],
   io : CliIo,
   limits : @eval.EvalLimits,
-) -> Int {
+) -> Int32 {
   let mut expr_opt : String? = None
   let mut out_fmt : OutputFormat = OutJson
-  let mut indent : Int = 2
+  let mut indent : Int32 = 2
   let mut indent_explicit = false
   let raw_files : Array[String] = []
   let mut end_flags = false
-  let idx : Ref[Int] = { val: 0, }
+  let idx : Ref[Int32] = { val: 0, }
   while idx.val < args.length() {
     let arg = args[idx.val]
     if !end_flags && arg == "--" {
@@ -1179,7 +1182,7 @@ fn finish_vet(
   json_out : Bool,
   errs : Array[VetError],
   has_io_err : Bool,
-) -> Int {
+) -> Int32 {
   let desired_code = if has_io_err {
     2
   } else if !errs.is_empty() {
@@ -1204,12 +1207,16 @@ fn finish_vet(
 }
 
 ///|
-fn run_vet(args : Array[String], io : CliIo, limits : @eval.EvalLimits) -> Int {
+fn run_vet(
+  args : Array[String],
+  io : CliIo,
+  limits : @eval.EvalLimits,
+) -> Int32 {
   let mut schema_expr_opt : String? = None
   let mut json_out = false
   let raw_files : Array[String] = []
   let mut end_flags = false
-  let idx : Ref[Int] = { val: 0, }
+  let idx : Ref[Int32] = { val: 0, }
   while idx.val < args.length() {
     let arg = args[idx.val]
     if !end_flags && arg == "--" {
@@ -1455,7 +1462,11 @@ fn run_vet(args : Array[String], io : CliIo, limits : @eval.EvalLimits) -> Int {
 }
 
 ///|
-fn run_fmt(args : Array[String], io : CliIo, limits : @eval.EvalLimits) -> Int {
+fn run_fmt(
+  args : Array[String],
+  io : CliIo,
+  limits : @eval.EvalLimits,
+) -> Int32 {
   let mut check_only = false
   let raw_files : Array[String] = []
   let mut end_flags = false
@@ -1575,7 +1586,7 @@ fn run_fmt(args : Array[String], io : CliIo, limits : @eval.EvalLimits) -> Int {
           },
         )
     }
-    let formatted = match @mooncue.format(loaded.content) {
+    let formatted = match @cuesmith.format(loaded.content) {
       Ok(s) => s
       Err(err) => {
         if !write_cue_errors_stderr(io, [
@@ -1641,7 +1652,7 @@ fn write_output_file_or_stdout(
   io : CliIo,
   out_path_opt : String?,
   content : String,
-) -> Int {
+) -> Int32 {
   match out_path_opt {
     Some(out_path) =>
       match (io.write_file_atomic)(out_path, content) {
@@ -1660,12 +1671,12 @@ fn run_import_schema(
   args : Array[String],
   io : CliIo,
   limits : @eval.EvalLimits,
-) -> Int {
+) -> Int32 {
   let mut def_name : String = "#Schema"
   let mut out_path_opt : String? = None
   let raw_files : Array[String] = []
   let mut end_flags = false
-  let idx : Ref[Int] = { val: 0, }
+  let idx : Ref[Int32] = { val: 0, }
   while idx.val < args.length() {
     let arg = args[idx.val]
     if !end_flags && arg == "--" {
@@ -1828,13 +1839,13 @@ fn run_export_schema(
   args : Array[String],
   io : CliIo,
   limits : @eval.EvalLimits,
-) -> Int {
+) -> Int32 {
   let mut def_name_opt : String? = None
-  let mut indent : Int = 2
+  let mut indent : Int32 = 2
   let mut out_path_opt : String? = None
   let raw_files : Array[String] = []
   let mut end_flags = false
-  let idx : Ref[Int] = { val: 0, }
+  let idx : Ref[Int32] = { val: 0, }
   while idx.val < args.length() {
     let arg = args[idx.val]
     if !end_flags && arg == "--" {
@@ -1975,7 +1986,7 @@ fn run_export_schema(
 }
 
 ///|
-/// Runs the pure MoonCUE CLI command dispatcher on `args` (subcommand + flags
+/// Runs the pure CueSmith CLI command dispatcher on `args` (subcommand + flags
 /// + paths, with `argv[0]` stripped by the caller) using `io` callbacks.
 ///
 /// Exit codes:
@@ -1988,7 +1999,7 @@ pub fn run_cli(
   args : Array[String],
   io : CliIo,
   limits? : @eval.EvalLimits,
-) -> Int {
+) -> Int32 {
   let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
   if args.is_empty() {
     let _ = write_stderr_line(io, main_help_text())
@@ -2015,7 +2026,7 @@ pub fn run_cli(
         )
         2
       } else {
-        write_stdout_checked(io, "mooncue 0.1.0\n")
+        write_stdout_checked(io, "cuesmith 0.1.0\n")
       }
     "help" | "--help" | "-h" =>
       if rest.is_empty() {

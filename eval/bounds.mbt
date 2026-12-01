@@ -1,10 +1,11 @@
 ///|
 /// Numeric type kind in the CUE value lattice.
+#derive(Eq, Debug)
 pub(all) enum NumKind {
   Number
   Int
   Float
-} derive(Eq, Debug)
+}
 
 ///|
 /// Unifies two numeric kinds (`Number & Int = Int`, `Number & Float = Float`,
@@ -31,10 +32,11 @@ pub fn NumKind::format(self : NumKind) -> String {
 ///|
 /// A concrete CUE numeric value preserving the distinction between exact
 /// arbitrary-precision `Int(BigInt)` and floating-point `Float(Double)`.
+#derive(Debug)
 pub(all) enum NumValue {
   Int(BigInt)
   Float(Double)
-} derive(Debug)
+}
 
 ///|
 /// Structural equality on `NumValue`: in CUE, `1` (`Int`) and `1.0` (`Float`)
@@ -151,10 +153,10 @@ fn is_bin_digit(ch : Char) -> Bool {
 ///|
 fn scan_validated_digits(
   chars : Array[Char],
-  start : Int,
+  start : Int32,
   is_digit : (Char) -> Bool,
   out : StringBuilder,
-) -> (Int, Int, Bool) {
+) -> (Int32, Int32, Bool) {
   let mut i = start
   let mut digits = 0
   let mut prev_underscore = false
@@ -185,8 +187,8 @@ fn scan_validated_digits(
 ///|
 fn parse_multiplier_suffix(
   chars : Array[Char],
-  start : Int,
-) -> (BigInt, Int, Int)? {
+  start : Int32,
+) -> (BigInt, Int32, Int32)? {
   if start >= chars.length() {
     return None
   }
@@ -220,7 +222,7 @@ fn parse_multiplier_suffix(
 }
 
 ///|
-fn pow10_bigint(exp : Int) -> BigInt {
+fn pow10_bigint(exp : Int32) -> BigInt {
   let mut result = BigInt::from_int(1)
   let ten = BigInt::from_int(10)
   for _ in 0..<exp {
@@ -261,7 +263,7 @@ pub fn parse_int_literal(raw : String) -> Result[BigInt, String] {
   let chars = raw.to_array()
   // Base-prefixed integers: 0x/0X, 0o/0O, 0b/0B (no dot or SI/IEC multiplier).
   if chars.length() >= 2 && chars[0] == '0' {
-    let base_info : (Int, (Char) -> Bool)? = match chars[1] {
+    let base_info : (Int32, (Char) -> Bool)? = match chars[1] {
       'x' | 'X' => Some((16, is_hex_digit))
       'o' | 'O' => Some((8, is_oct_digit))
       'b' | 'B' => Some((2, is_bin_digit))
@@ -276,7 +278,10 @@ pub fn parse_int_literal(raw : String) -> Result[BigInt, String] {
         if count == 0 || bad || next_idx != chars.length() {
           return Err("invalid integer literal '\{raw}'")
         }
-        return Ok(BigInt::from_string(digits_buf.to_string(), radix~))
+        let parsed = @string.parse_bigint(digits_buf.to_string(), radix~) catch {
+          _ => return Err("invalid integer literal '\{raw}'")
+        }
+        return Ok(parsed)
       }
       None => ()
     }
@@ -331,7 +336,10 @@ pub fn parse_int_literal(raw : String) -> Result[BigInt, String] {
     }
     let _ = int_count
     let _ = frac_count
-    return Ok(BigInt::from_string(int_buf.to_string(), radix=10))
+    let parsed = @string.parse_bigint(int_buf.to_string(), radix=10) catch {
+      _ => return Err("invalid integer literal '\{raw}'")
+    }
+    return Ok(parsed)
   }
   // Parse SI/IEC multiplier suffix.
   let (mult, max_frac_scale, end_idx) = match
@@ -344,7 +352,9 @@ pub fn parse_int_literal(raw : String) -> Result[BigInt, String] {
   }
   let int_digits = int_buf.to_string()
   if !has_dot {
-    let base_val = BigInt::from_string(int_digits, radix=10)
+    let base_val = @string.parse_bigint(int_digits, radix=10) catch {
+      _ => return Err("invalid integer literal '\{raw}'")
+    }
     return Ok(base_val * mult)
   }
   let trimmed_frac = trim_trailing_zeros(frac_buf.to_string())
@@ -353,7 +363,9 @@ pub fn parse_int_literal(raw : String) -> Result[BigInt, String] {
     let base_val = if int_digits.is_empty() {
       BigInt::from_int(0)
     } else {
-      BigInt::from_string(int_digits, radix=10)
+      @string.parse_bigint(int_digits, radix=10) catch {
+        _ => return Err("invalid integer literal '\{raw}'")
+      }
     }
     return Ok(base_val * mult)
   }
@@ -366,7 +378,9 @@ pub fn parse_int_literal(raw : String) -> Result[BigInt, String] {
     )
   }
   let combined = int_digits + trimmed_frac
-  let digits_val = BigInt::from_string(combined, radix=10)
+  let digits_val = @string.parse_bigint(combined, radix=10) catch {
+    _ => return Err("invalid integer literal '\{raw}'")
+  }
   let numerator = digits_val * mult
   let denominator = pow10_bigint(scale)
   if !(numerator % denominator).is_zero() {
@@ -383,7 +397,7 @@ pub fn parse_int_literal(raw : String) -> Result[BigInt, String] {
 /// exponent `exp10` representing `sig_digits * 10^exp10`.
 fn decimal_to_finite_double(
   sig_digits : String,
-  exp10 : Int,
+  exp10 : Int32,
 ) -> Result[Double, String] {
   if sig_digits.is_empty() {
     return Ok(0.0)
@@ -432,7 +446,9 @@ fn decimal_to_finite_double(
   if mag_hi <= -324 {
     return Ok(0.0)
   }
-  let mantissa = BigInt::from_string(trimmed, radix=10)
+  let mantissa = @string.parse_bigint(trimmed, radix=10) catch {
+    _ => return Err("invalid decimal mantissa '\{trimmed}'")
+  }
   let (num_raw, den_raw) = if eff_exp10 >= 0 {
     (mantissa * pow10_bigint(eff_exp10), BigInt::from_int(1))
   } else {
@@ -671,7 +687,7 @@ pub fn ceil_to_bigint(d : Double) -> BigInt {
 }
 
 ///|
-fn normalize_cmp(c : Int) -> Int {
+fn normalize_cmp(c : Int32) -> Int32 {
   if c < 0 {
     -1
   } else if c > 0 {
@@ -682,7 +698,7 @@ fn normalize_cmp(c : Int) -> Int {
 }
 
 ///|
-fn compare_bigint_double(n : BigInt, d : Double) -> Int {
+fn compare_bigint_double(n : BigInt, d : Double) -> Int32 {
   if d.is_pos_inf() {
     return -1
   }
@@ -708,7 +724,7 @@ fn compare_bigint_double(n : BigInt, d : Double) -> Int {
 /// Cross-type comparison between `BigInt` and `Double` is exact (never rounds
 /// `BigInt` through `Double`), so `2^53 + 1 > Double(2^53)` and
 /// `compare_num(Int(1), Float(1.0)) == 0`.
-pub fn compare_num(a : NumValue, b : NumValue) -> Int {
+pub fn compare_num(a : NumValue, b : NumValue) -> Int32 {
   match (a, b) {
     (Int(x), Int(y)) => normalize_cmp(x.compare(y))
     (Float(x), Float(y)) =>
@@ -740,13 +756,14 @@ fn prefer_int(a : NumValue, b : NumValue) -> NumValue {
 
 ///|
 /// Ordering and inequality bound operators supported by CUE constraints.
+#derive(Eq, Debug)
 pub(all) enum BoundOp {
   Lt
   Le
   Gt
   Ge
   Neq
-} derive(Eq, Debug)
+}
 
 ///|
 /// Canonical normalized numeric constraint bounds in the CUE value lattice.
@@ -761,12 +778,13 @@ pub(all) enum BoundOp {
 ///   `compare_num`, deduplicated (preferring `Int` on ties), and contains only
 ///   values strictly inside `(lower, upper)`; any excluded value equal to an
 ///   inclusive endpoint tightens that endpoint to exclusive.
+#derive(Eq, Debug)
 pub(all) struct NumBounds {
   kind : NumKind
   lower : (NumValue, Bool)?
   upper : (NumValue, Bool)?
   excluded : Array[NumValue]
-} derive(Eq, Debug)
+}
 
 ///|
 /// Constructs an unconstrained `NumBounds` of the given `NumKind`.
@@ -1287,7 +1305,7 @@ pub fn predeclared_num_bounds(name : String) -> NumBounds? {
 /// Compares two strings lexicographically by Unicode scalar value (identical to
 /// UTF-8 byte lexicographical order as specified by CUE), returning `-1`, `0`,
 /// or `+1`.
-pub fn compare_cue_string(a : String, b : String) -> Int {
+pub fn compare_cue_string(a : String, b : String) -> Int32 {
   let mut ia = 0
   let mut ib = 0
   let la = a.length()
@@ -1327,7 +1345,7 @@ pub fn compare_cue_string(a : String, b : String) -> Int {
 ///|
 /// Compares two byte sequences lexicographically byte-by-byte (unsigned),
 /// returning `-1`, `0`, or `+1`.
-pub fn compare_cue_bytes(a : Bytes, b : Bytes) -> Int {
+pub fn compare_cue_bytes(a : Bytes, b : Bytes) -> Int32 {
   normalize_cmp(a.lexical_compare(b))
 }
 
@@ -1349,11 +1367,12 @@ fn format_cue_bytes_lit(b : Bytes) -> String {
 
 ///|
 /// Canonical normalized lexicographical constraint bounds on CUE `string` values.
+#derive(Eq, Debug)
 pub(all) struct StringBounds {
   lower : (String, Bool)?
   upper : (String, Bool)?
   excluded : Array[String]
-} derive(Eq, Debug)
+}
 
 ///|
 /// Constructs an unconstrained `StringBounds` representing `string`.
@@ -1592,11 +1611,12 @@ pub fn StringBounds::format(self : StringBounds) -> String {
 
 ///|
 /// Canonical normalized lexicographical constraint bounds on CUE `bytes` values.
+#derive(Eq, Debug)
 pub(all) struct BytesBounds {
   lower : (Bytes, Bool)?
   upper : (Bytes, Bool)?
   excluded : Array[Bytes]
-} derive(Eq, Debug)
+}
 
 ///|
 /// Constructs an unconstrained `BytesBounds` representing `bytes`.

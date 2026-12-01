@@ -5,5 +5,5 @@ target/
 .moonagent/
 __pycache__/
 *.pyc
-examples/web-playground/mooncue-playground.js
+examples/web-ide/cuesmith-studio.js
 dist/

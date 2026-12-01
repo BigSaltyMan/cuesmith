@@ -1,8 +1,8 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "BigSaltyMan/mooncue/eval"
+package "BigSaltyMan/cuesmith/eval"
 
 import {
-  "BigSaltyMan/mooncue/syntax",
+  "BigSaltyMan/cuesmith/syntax",
   "moonbitlang/core/bigint",
   "moonbitlang/core/debug",
 }
@@ -18,19 +18,19 @@ pub fn close_value(Value, EvalBudget) -> Value
 
 pub fn collect_errors(Value) -> Array[CueError]
 
-pub fn compare_cue_bytes(Bytes, Bytes) -> Int
+pub fn compare_cue_bytes(Bytes, Bytes) -> Int32
 
-pub fn compare_cue_string(String, String) -> Int
+pub fn compare_cue_string(String, String) -> Int32
 
-pub fn compare_num(NumValue, NumValue) -> Int
+pub fn compare_num(NumValue, NumValue) -> Int32
 
 pub fn compile_regex(String) -> Result[CompiledRegex, String]
 
 pub fn compile_regex_with_budget(String, EvalBudget) -> Result[CompiledRegex, CueError]
 
-pub fn count_expr_ast_nodes(@syntax.Expr, Int) -> Result[Int, LimitError]
+pub fn count_expr_ast_nodes(@syntax.Expr, Int32) -> Result[Int32, LimitError]
 
-pub fn count_file_ast_nodes(@syntax.File, Int) -> Result[Int, LimitError]
+pub fn count_file_ast_nodes(@syntax.File, Int32) -> Result[Int32, LimitError]
 
 pub fn dedup_sorted_errors(Array[CueError]) -> Array[CueError]
 
@@ -100,9 +100,9 @@ pub fn regex_match_with_budget(String, String, EvalBudget) -> Result[Bool, CueEr
 
 pub fn resolve_default(Value, EvalBudget, validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> Value
 
-pub fn scan_constraints_resource_limit(Array[ValidatorConstraint], Int, Int) -> ResourceScanResult
+pub fn scan_constraints_resource_limit(Array[ValidatorConstraint], Int32, Int32) -> ResourceScanResult
 
-pub fn scan_resource_limit(Value, Int, Int) -> ResourceScanResult
+pub fn scan_resource_limit(Value, Int32, Int32) -> ResourceScanResult
 
 pub fn unify(Value, Value, EvalBudget) -> Value
 
@@ -117,58 +117,65 @@ pub fn validate_matchn_value(Value, Array[ValidatorConstraint], EvalBudget, vali
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) struct AllowedSet {
   fields : Array[String]
   patterns : Array[Value]
   allow_all : Bool
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum BoundOp {
   Lt
   Le
   Gt
   Ge
   Neq
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum BuiltinValidationResult {
   Pass
   Fail(Array[CueError])
   Pending
   Unknown
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct BytesBounds {
   lower : (Bytes, Bool)?
   upper : (Bytes, Bool)?
   excluded : Array[Bytes]
-} derive(Eq, @debug.Debug)
+}
 pub fn BytesBounds::any() -> Self
 pub fn BytesBounds::format(Self) -> String
 pub fn BytesBounds::from_bound(BoundOp, Bytes) -> Self
 pub fn BytesBounds::matches(Self, Bytes) -> Result[Unit, String]
 pub fn BytesBounds::unify(Self, Self) -> Result[Self, String]
 
+#derive(Eq, @debug.Debug)
 pub struct CompiledRegex {
   // private fields
-} derive(Eq, @debug.Debug)
+}
 pub fn CompiledRegex::find(Self, String) -> String?
 pub fn CompiledRegex::find_with_budget(Self, String, EvalBudget) -> Result[String?, CueError]
 pub fn CompiledRegex::is_match(Self, String) -> Bool
 pub fn CompiledRegex::is_match_with_budget(Self, String, EvalBudget) -> Result[Bool, CueError]
 pub fn CompiledRegex::pattern(Self) -> String
 
+#derive(Eq, @debug.Debug)
 pub(all) struct CueError {
   path : Array[String]
   kind : CueErrorKind
   message : String
   span : @syntax.Span?
-} derive(Eq, @debug.Debug)
+}
 pub fn CueError::format(Self) -> String
 pub fn CueError::format_path(Self) -> String
 pub fn CueError::new(CueErrorKind, String, span? : @syntax.Span) -> Self
 pub fn CueError::with_prefix(Self, String) -> Self
 
+#derive(Eq, @debug.Debug)
 pub(all) enum CueErrorKind {
   SyntaxError
   TypeConflict
@@ -184,32 +191,35 @@ pub(all) enum CueErrorKind {
   InvalidOp
   ResourceLimit
   InvalidArg
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct Disjunct {
   value : Value
   is_default : Bool
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct DisjunctionValue {
   items : Array[Disjunct]
   default_eliminated : Bool
-} derive(Eq, @debug.Debug)
+}
 pub fn DisjunctionValue::new(Array[Disjunct], default_eliminated? : Bool) -> Self
 
+#derive(Eq, @debug.Debug)
 pub struct EvalBudget {
   // private fields
-} derive(Eq, @debug.Debug)
-pub fn EvalBudget::check_branches(Self, Int) -> Result[Unit, LimitError]
-pub fn EvalBudget::check_output_bytes(Self, Int) -> Result[Unit, LimitError]
-pub fn EvalBudget::check_source_bytes(Self, Int) -> Result[Unit, LimitError]
+}
+pub fn EvalBudget::check_branches(Self, Int32) -> Result[Unit, LimitError]
+pub fn EvalBudget::check_output_bytes(Self, Int32) -> Result[Unit, LimitError]
+pub fn EvalBudget::check_source_bytes(Self, Int32) -> Result[Unit, LimitError]
 pub fn EvalBudget::consume_step(Self) -> Result[Unit, LimitError]
-pub fn EvalBudget::current_depth(Self) -> Int
+pub fn EvalBudget::current_depth(Self) -> Int32
 pub fn EvalBudget::enter_depth(Self) -> Result[Unit, LimitError]
 pub fn EvalBudget::leave_depth(Self) -> Unit
 pub fn EvalBudget::limits(Self) -> EvalLimits
 pub fn EvalBudget::new(EvalLimits) -> Self
-pub fn EvalBudget::steps_used(Self) -> Int
+pub fn EvalBudget::steps_used(Self) -> Int32
 
 pub(all) struct EvalConfig {
   limits : EvalLimits
@@ -221,14 +231,15 @@ pub fn EvalConfig::default() -> Self
 pub fn EvalConfig::from_options(EvalOptions) -> Self
 pub fn EvalConfig::new(limits? : EvalLimits, pkg_resolver? : (String, String, Array[Value], EvalBudget) -> Value?, pkg_value_resolver? : (String, String, EvalBudget) -> Value?, validator_resolver? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> Self
 
+#derive(Eq, @debug.Debug)
 pub(all) struct EvalLimits {
-  max_source_bytes : Int
-  max_ast_nodes : Int
-  max_eval_steps : Int
-  max_depth : Int
-  max_disjunction_branches : Int
-  max_output_bytes : Int
-} derive(Eq, @debug.Debug)
+  max_source_bytes : Int32
+  max_ast_nodes : Int32
+  max_eval_steps : Int32
+  max_depth : Int32
+  max_disjunction_branches : Int32
+  max_output_bytes : Int32
+}
 pub fn EvalLimits::default() -> Self
 
 pub(all) struct EvalOptions {
@@ -237,61 +248,68 @@ pub(all) struct EvalOptions {
 }
 pub fn EvalOptions::default() -> Self
 
+#derive(Eq, @debug.Debug)
 pub(all) enum LimitError {
-  SourceBytesExceeded(Int, Int)
-  AstNodesExceeded(Int, Int)
-  EvalStepsExceeded(Int, Int)
-  MaxDepthExceeded(Int, Int)
-  DisjunctionBranchesExceeded(Int, Int)
-  OutputBytesExceeded(Int, Int)
-} derive(Eq, @debug.Debug)
+  SourceBytesExceeded(Int32, Int32)
+  AstNodesExceeded(Int32, Int32)
+  EvalStepsExceeded(Int32, Int32)
+  MaxDepthExceeded(Int32, Int32)
+  DisjunctionBranchesExceeded(Int32, Int32)
+  OutputBytesExceeded(Int32, Int32)
+}
 pub fn LimitError::message(Self) -> String
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ListValue {
   elems : Array[Value]
   tail : Value?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct NumBounds {
   kind : NumKind
   lower : (NumValue, Bool)?
   upper : (NumValue, Bool)?
   excluded : Array[NumValue]
-} derive(Eq, @debug.Debug)
+}
 pub fn NumBounds::format(Self) -> String
 pub fn NumBounds::from_bound(BoundOp, NumValue) -> Result[Self, String]
 pub fn NumBounds::matches(Self, NumValue) -> Result[Unit, String]
 pub fn NumBounds::of_kind(NumKind) -> Self
 pub fn NumBounds::unify(Self, Self) -> Result[Self, String]
 
+#derive(Eq, @debug.Debug)
 pub(all) enum NumKind {
   Number
   Int
   Float
-} derive(Eq, @debug.Debug)
+}
 pub fn NumKind::format(Self) -> String
 pub fn NumKind::unify(Self, Self) -> Self?
 
+#derive(@debug.Debug)
 pub(all) enum NumValue {
   Int(@bigint.BigInt)
   Float(Double)
-} derive(@debug.Debug)
+}
 pub fn NumValue::float(Double) -> Result[Self, String]
 pub fn NumValue::format(Self) -> String
 pub fn NumValue::int(@bigint.BigInt) -> Self
 pub fn NumValue::kind(Self) -> NumKind
 pub impl Eq for NumValue
 
+#derive(Eq, @debug.Debug)
 pub(all) struct PatternConstraint {
   key_constraint : Value
   value_constraint : Value
   alias_name : String?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct RegexConstraints {
   positive : Array[String]
   negative : Array[String]
-} derive(Eq, @debug.Debug)
+}
 pub fn RegexConstraints::empty() -> Self
 pub fn RegexConstraints::format(Self) -> String
 pub fn RegexConstraints::from_match(String) -> Result[Self, String]
@@ -300,45 +318,51 @@ pub fn RegexConstraints::is_empty(Self) -> Bool
 pub fn RegexConstraints::matches(Self, String) -> Result[Unit, String]
 pub fn RegexConstraints::unify(Self, Self) -> Result[Self, String]
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ResourceScanResult {
   Found(CueError)
   Clean
   Exhausted
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct StringBounds {
   lower : (String, Bool)?
   upper : (String, Bool)?
   excluded : Array[String]
-} derive(Eq, @debug.Debug)
+}
 pub fn StringBounds::any() -> Self
 pub fn StringBounds::format(Self) -> String
 pub fn StringBounds::from_bound(BoundOp, String) -> Self
 pub fn StringBounds::matches(Self, String) -> Result[Unit, String]
 pub fn StringBounds::unify(Self, Self) -> Result[Self, String]
 
+#derive(Eq, @debug.Debug)
 pub(all) struct StructField {
   name : String
   kind : @syntax.IdentKind
   constraint : @syntax.FieldConstraint
   value : Value
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct StructValue {
   fields : Array[StructField]
   patterns : Array[PatternConstraint]
   closed_rules : Array[AllowedSet]
   allow_ellipsis : Bool
-  deferred_ids : Array[Int]
-} derive(Eq, @debug.Debug)
+  deferred_ids : Array[Int32]
+}
 pub fn StructValue::allowed_set_from_literal(Self) -> AllowedSet
-pub fn StructValue::normalized(Array[StructField], Array[PatternConstraint], Array[AllowedSet], Bool, deferred_ids? : Array[Int]) -> Self
+pub fn StructValue::normalized(Array[StructField], Array[PatternConstraint], Array[AllowedSet], Bool, deferred_ids? : Array[Int32]) -> Self
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ValidatorConstraint {
   MatchN(Value, Array[Value])
   Builtin(String, String, Array[Value])
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Value {
   Top
   Bottom(Array[CueError])
@@ -356,7 +380,7 @@ pub(all) enum Value {
   List(ListValue)
   Disjunction(DisjunctionValue)
   Constrained(Value, Array[ValidatorConstraint])
-} derive(Eq, @debug.Debug)
+}
 pub fn Value::errors(Self) -> Array[CueError]
 pub fn Value::float(Double) -> Self
 pub fn Value::is_bottom(Self) -> Bool

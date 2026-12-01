@@ -1,12 +1,12 @@
-# MoonCUE (`BigSaltyMan/mooncue`)
+# CueSmith (`BigSaltyMan/cuesmith`)
 
-[English](https://github.com/BigSaltyMan/mooncue/blob/master/README.md) | **简体中文**
+[English](https://github.com/BigSaltyMan/cuesmith/blob/master/README.md) | **简体中文**
 
-**[CUE (Configure, Unify, Execute)](https://cuelang.org/)** 的纯 MoonBit 实现——基于数学值格（Value Lattice）的配置、校验与数据约束语言引擎，除 `moonbitlang/core` 外**零外部库依赖**，完整支持 `wasm-gc`、`js` 与 `native` 三端目标。
+**[CUE (Configure, Unify, Execute)](https://cuelang.org/)** 的纯 MoonBit（`moonc >= 1.0.0-rc1`）实现——基于数学值格（Value Lattice）的配置、校验与数据约束语言工具链，除 `moonbitlang/core` 外**零外部库依赖**，完整支持 `wasm-gc`、`js` 与 `native` 三端目标。
 
 > **发布状态（`v0.1.0` — Unreleased / 已就绪待发布至 `mooncakes.io`）**
 >
-> `BigSaltyMan/mooncue` v0.1.0 已在本地通过完整的 Clean-Source 双产物发布审计（`scripts/release_audit.py`）、三端（`wasm-gc` / `js` / `native`）严格检查与测试、三平台原生 CLI 端到端测试、Web Playground ESM 验收测试，以及基于固定官方版本 `cue v0.12.1` 的 236 条差分预言机校验。当前版本已**准备好发布至 `mooncakes.io`**，但**尚未正式上架**。发布前可通过 `moon.work` 本地工作区引用（参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/mooncue/tree/master/examples/basic-vet)）。
+> `BigSaltyMan/cuesmith` v0.1.0 已在本地通过完整的 Clean-Source 双产物发布审计（`scripts/release_audit.py`）、三端（`wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`，`--frozen --deny-warn`）与测试、三平台原生 CLI 端到端测试、CueSmith Web IDE ESM 验收测试，以及基于固定官方版本 `cue v0.12.1` 的 236 条差分预言机校验。当前版本已**准备好发布至 `mooncakes.io`**，但**尚未正式上架**。发布前可通过 `moon.work` 本地工作区引用（参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）。
 
 ---
 
@@ -15,7 +15,7 @@
 - **完整 CUE 前端与保留注释格式化器（`syntax`）**
   - 支持 UTF-8 字节偏移位置信息的词法分析器（`tokenize`、`tokenize_with_comments`），CRLF 安全注释收集、十六/八/二进制字面量、`_` 数字分隔符、SI/IEC 单位后缀（`K`–`P`、`Ki`–`Pi`）、普通/多行/原始字符串与字节串、以及嵌套 `\(...)` 插值。
   - 完整递归下降解析器：严格兼容 JSON 超集、自动逗号插入、定义（`#Def`）、隐藏/可选/必填/动态/模式/别名字段、`let` 绑定、嵌入、省略号、结构体与列表推导式、全部 7 级二元运算符优先级，以及有界递归深度保护（`MAX_PARSE_DEPTH = 128`）。
-  - 规范 `cue fmt` 风格格式化器（`@mooncue.format`）：保留前导、行内、声明间与文件末尾注释，并验证严格幂等。
+  - 规范 `cue fmt` 风格格式化器（`@cuesmith.format`）：保留前导、行内、声明间与文件末尾注释，并验证严格幂等。
 - **核心值格求值与封闭性引擎（`eval`）**
   - 满足交换律、结合律、幂等律的统一（Unification，`&`）：支持 `Top`（`_`）、携带 14 种结构化 `CueErrorKind` 及精确字段路径的 `Bottom`（`_|_`）、`null`、`bool`、任意精度 `BigInt` 整数、归一化有限 IEEE-754 `Double` 浮点数、`string`、`bytes`、开放/封闭结构体、开放/封闭列表、带默认值（`*`）的析取（`|`）与延迟校验器。
   - 精确数值/字符串/字节串范围化简与矛盾检测、预定义数值范围别名（`uint`、`int8`..`int128`、`uint8`..`uint128`、`rune`、`float32`、`float64`）、AND-of-ORs 结构体封闭性传播、两阶段推导式求值、外层安全环检测，以及有界 `EvalLimits` 防 DoS 护栏。
@@ -26,12 +26,12 @@
   - 标准库包：`strings`、`list`、`math`、`struct`、`regexp`、`encoding/json`、`encoding/yaml`、`encoding/base64`、`encoding/hex`、`net`、`time`。
 - **校验、编解码器与双向 JSON Schema（`codec`）**
   - 严格 RFC 8259 JSON（`vet_json`、`export_json`）、单文档 YAML 1.2 Core Schema（`vet_yaml`、`export_yaml`）、具体性检查（`check_concrete`）、规范值渲染（`format_value`），以及严格 fail-closed 的双向 **JSON Schema Draft-07 / Draft 2020-12 ↔ CUE** 转换（`import_json_schema`、`export_json_schema`）。
-- **纯三端 `cli` 分发器与独立原生 `mooncue` 可执行文件**
-  - 与目标平台无关的 CLI 分发包（`BigSaltyMan/mooncue/cli`，随库发布并在 `wasm-gc`/`js`/`native` 三端测试）+ 零外部运行时依赖的原生 CLI（`cmd/mooncue`），提供 `eval`、`vet`、`export`、`def`、`fmt`、`import-schema`、`export-schema`、`version` 与 `help`。
-- **零后端浏览器 Web Playground**
-  - 离线 ES Module 构建产物（`cmd/playground` → `examples/web-playground`），在 Module Web Worker 中隔离运行，内置实时 `vet` 与导出工作台、5 状态值格收敛检视器、JSON Schema ↔ CUE 互转以及 4 个对抗性护栏压测预设。
+- **纯三端 `cli` 分发器与独立原生 `cuesmith` 可执行文件**
+  - 与目标平台无关的 CLI 分发包（`BigSaltyMan/cuesmith/cli`，随库发布并在 `wasm-gc`/`js`/`native` 三端测试）+ 零外部运行时依赖的原生 CLI（`cmd/cuesmith`），提供 `eval`、`vet`、`export`、`def`、`fmt`、`import-schema`、`export-schema`、`version` 与 `help`。
+- **零后端浏览器 CueSmith Web IDE**
+  - 离线 ES Module 构建产物（`cmd/studio` → `examples/web-ide`），在 Module Web Worker 中隔离运行，内置实时 `vet` 与导出工作台、5 状态值格收敛检视器、JSON Schema ↔ CUE 互转以及 4 个对抗性护栏压测预设。
 - **基于官方 `cue v0.12.1` 的差分预言机验证**
-  - 236 条结构化差分向量（`226 common`、`9 mooncue_ext`、`1 known_diff`），在 CI 中与固定版本官方 `cue v0.12.1` 逐项比对，并在 Linux / Windows / macOS 三平台执行自检。
+  - 236 条结构化差分向量（`226 common`、`9 cuesmith_ext`、`1 known_diff`），在 CI 中与固定版本官方 `cue v0.12.1` 逐项比对，并在 Linux / Windows / macOS 三平台执行自检。
 
 ---
 
@@ -40,19 +40,19 @@
 待 `v0.1.0` 正式发布至 [mooncakes.io](https://mooncakes.io/) 后，可直接执行：
 
 ```sh
-moon add BigSaltyMan/mooncue
+moon add BigSaltyMan/cuesmith
 ```
 
-在正式发布前的本地开发中，可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/mooncue@0.1.0`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/mooncue/tree/master/examples/basic-vet)）：
+在正式发布前的本地开发中，可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.1.0`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）：
 
 ```toml
 # moon.pkg
 import {
-  "BigSaltyMan/mooncue",
+  "BigSaltyMan/cuesmith",
 }
 ```
 
-Mooncakes 发布包仅包含纯三端库代码（`BigSaltyMan/mooncue`、`syntax`、`eval`、`builtins`、`codec`、`cli`），排除了 `cmd/` 下的原生 C stub 与浏览器 JS 入口，确保下游 `wasm-gc`、`js` 和 `native` 消费方均能零障碍编译通过。
+Mooncakes 发布包仅包含纯三端库代码（`BigSaltyMan/cuesmith`、`syntax`、`eval`、`builtins`、`codec`、`cli`），排除了 `cmd/` 下的原生 C stub 与浏览器 JS 入口，确保下游 `wasm-gc`、`js` 和 `native` 消费方均能零障碍编译通过。
 
 ---
 
@@ -82,8 +82,8 @@ fn demo_vet_and_export() -> Unit {
   let json_data =
     #|{"server": {"port": 8443, "env": "prod"}}
 
-  match @mooncue.vet_json(schema, json_data) {
-    Ok(val) => println(@mooncue.format_value(val))
+  match @cuesmith.vet_json(schema, json_data) {
+    Ok(val) => println(@cuesmith.format_value(val))
     Err(errs) =>
       for err in errs {
         println(err.format())
@@ -96,8 +96,8 @@ fn demo_vet_and_export() -> Unit {
     #|  port: 8080
     #|  timeout: 1m
 
-  match @mooncue.vet_yaml(schema, yaml_data) {
-    Ok(val) => println(@mooncue.format_value(val))
+  match @cuesmith.vet_yaml(schema, yaml_data) {
+    Ok(val) => println(@cuesmith.format_value(val))
     Err(errs) =>
       for err in errs {
         println(err.format())
@@ -110,7 +110,7 @@ fn demo_vet_and_export() -> Unit {
     #|  env:  "prod"
     #|}
 
-  match @mooncue.export_json([schema, prod_overlay], indent=2) {
+  match @cuesmith.export_json([schema, prod_overlay], indent=2) {
     Ok(json_text) => println(json_text)
     Err(errs) =>
       for err in errs {
@@ -118,7 +118,7 @@ fn demo_vet_and_export() -> Unit {
       }
   }
 
-  match @mooncue.export_yaml([schema, prod_overlay]) {
+  match @cuesmith.export_yaml([schema, prod_overlay]) {
     Ok(yaml_text) => println(yaml_text)
     Err(errs) =>
       for err in errs {
@@ -138,7 +138,7 @@ fn demo_format_and_schema() -> Unit {
     #|#Port:int&>=1&<=65535
     #|port:#Port| *8080
 
-  match @mooncue.format(raw_cue) {
+  match @cuesmith.format(raw_cue) {
     Ok(formatted) => println(formatted)
     Err(err) => println(err.message())
   }
@@ -155,11 +155,11 @@ fn demo_format_and_schema() -> Unit {
     #|  }
     #|}
 
-  match @mooncue.import_json_schema(json_schema, def_name="#Service") {
+  match @cuesmith.import_json_schema(json_schema, def_name="#Service") {
     Ok(cue_schema) => {
       println(cue_schema)
       match
-        @mooncue.export_json_schema(cue_schema, def_name="#Service", indent=2) {
+        @cuesmith.export_json_schema(cue_schema, def_name="#Service", indent=2) {
         Ok(roundtrip_json) => println(roundtrip_json)
         Err(errs) =>
           for err in errs {
@@ -175,26 +175,26 @@ fn demo_format_and_schema() -> Unit {
 }
 ```
 
-### 顶层 API 速览（`mooncue.mbt`）
+### 顶层 API 速览（`cuesmith.mbt`）
 
 | 函数 | 用途 |
 | --- | --- |
-| `@mooncue.tokenize(source)` | 将 CUE 源码词法分析为 `Array[@syntax.Token]` |
-| `@mooncue.parse(source)` / `@mooncue.parse_expr(source)` | 解析完整 CUE 文件（`@syntax.File`）或独立表达式（`@syntax.Expr`） |
-| `@mooncue.format(source)` | 保留注释的规范 CUE 源码格式化 |
-| `@mooncue.eval(source, limits?)` / `@mooncue.eval_all(sources, limits?)` | 在完整标准库环境下求值单文件或多文件 CUE |
-| `@mooncue.vet(schema, data, def_name?, limits?)` | 按 CUE Schema 校验 CUE 数据并检查具体性 |
-| `@mooncue.vet_json(schema, json_data, def_name?, limits?)` | 按 CUE Schema 校验严格 RFC 8259 JSON 数据 |
-| `@mooncue.vet_yaml(schema, yaml_data, def_name?, limits?)` | 按 CUE Schema 校验 YAML 1.2 Core Schema 数据 |
-| `@mooncue.export_json(sources, limits?, indent?)` | 统一多个 CUE 源码并导出确定性 RFC 8259 JSON |
-| `@mooncue.export_yaml(sources, limits?)` | 统一多个 CUE 源码并导出确定性 YAML 1.2 Core Schema |
-| `@mooncue.import_json_schema(schema_json, def_name?, limits?)` | 将 JSON Schema Draft-07 / Draft 2020-12 导入为自包含 CUE |
-| `@mooncue.export_json_schema(cue_source, def_name?, limits?, indent?)` | 将 CUE 定义或值导出为 JSON Schema Draft 2020-12 |
-| `@mooncue.format_value(val)` | 将求值结果 `@eval.Value` 渲染为规范 CUE 文本 |
+| `@cuesmith.tokenize(source)` | 将 CUE 源码词法分析为 `Array[@syntax.Token]` |
+| `@cuesmith.parse(source)` / `@cuesmith.parse_expr(source)` | 解析完整 CUE 文件（`@syntax.File`）或独立表达式（`@syntax.Expr`） |
+| `@cuesmith.format(source)` | 保留注释的规范 CUE 源码格式化 |
+| `@cuesmith.eval(source, limits?)` / `@cuesmith.eval_all(sources, limits?)` | 在完整标准库环境下求值单文件或多文件 CUE |
+| `@cuesmith.vet(schema, data, def_name?, limits?)` | 按 CUE Schema 校验 CUE 数据并检查具体性 |
+| `@cuesmith.vet_json(schema, json_data, def_name?, limits?)` | 按 CUE Schema 校验严格 RFC 8259 JSON 数据 |
+| `@cuesmith.vet_yaml(schema, yaml_data, def_name?, limits?)` | 按 CUE Schema 校验 YAML 1.2 Core Schema 数据 |
+| `@cuesmith.export_json(sources, limits?, indent?)` | 统一多个 CUE 源码并导出确定性 RFC 8259 JSON |
+| `@cuesmith.export_yaml(sources, limits?)` | 统一多个 CUE 源码并导出确定性 YAML 1.2 Core Schema |
+| `@cuesmith.import_json_schema(schema_json, def_name?, limits?)` | 将 JSON Schema Draft-07 / Draft 2020-12 导入为自包含 CUE |
+| `@cuesmith.export_json_schema(cue_source, def_name?, limits?, indent?)` | 将 CUE 定义或值导出为 JSON Schema Draft 2020-12 |
+| `@cuesmith.format_value(val)` | 将求值结果 `@eval.Value` 渲染为规范 CUE 文本 |
 
 ---
 
-## 原生 CLI 快速上手（`mooncue`）
+## 原生 CLI 快速上手（`cuesmith`）
 
 在仓库根目录构建独立原生可执行文件（仅依赖 Python 3 标准库）：
 
@@ -206,7 +206,7 @@ BIN="$(python3 scripts/build_cli.py)"
 $BIN = (python scripts/build_cli.py).Trim()
 ```
 
-常用子命令示例（完整参数与退出码请见 [CLI 参考手册](https://github.com/BigSaltyMan/mooncue/blob/master/docs/cli.md)）：
+常用子命令示例（完整参数与退出码请见 [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md)）：
 
 ```sh
 # 求值 CUE 文件或表达式
@@ -234,16 +234,16 @@ $BIN = (python scripts/build_cli.py).Trim()
 
 ---
 
-## 零后端浏览器 Web Playground
+## 零后端浏览器 CueSmith Web IDE
 
-将 `cmd/playground` 编译为标准 ES Module 并打包至 `_build/web-playground/`（完全离线，无任何外部 CDN 请求）：
+将 `cmd/studio` 编译为标准 ES Module 并打包至 `_build/web-ide/`（完全离线，无任何外部 CDN 请求）：
 
 ```sh
-python3 scripts/build_playground.py
-python3 -m http.server 8080 --directory _build/web-playground
+python3 scripts/build_studio.py
+python3 -m http.server 8080 --directory _build/web-ide
 ```
 
-使用任意现代浏览器访问 `http://127.0.0.1:8080/` 即可体验。详情与自动化 Node ESM 验收测试（`python3 scripts/test_playground.py`）见 [`examples/web-playground`](https://github.com/BigSaltyMan/mooncue/tree/master/examples/web-playground)。
+使用任意现代浏览器访问 `http://127.0.0.1:8080/` 即可体验。详情与自动化 Node ESM 验收测试（`python3 scripts/test_studio.py`）见 [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)。
 
 ---
 
@@ -251,44 +251,48 @@ python3 -m http.server 8080 --directory _build/web-playground
 
 ### 可运行示例
 
-- [`examples/basic-vet`](https://github.com/BigSaltyMan/mooncue/tree/master/examples/basic-vet) — CLI `vet` 校验流程 + 在三端调用 `@mooncue.vet_json` / `@mooncue.export_json` 的独立 MoonBit 消费项目。
-- [`examples/k8s-template`](https://github.com/BigSaltyMan/mooncue/tree/master/examples/k8s-template) — 多环境 Kubernetes `Deployment` 基础 Schema 与 `staging`/`prod` 覆盖层统一导出示例。
-- [`examples/json-schema-import`](https://github.com/BigSaltyMan/mooncue/tree/master/examples/json-schema-import) — Draft 2020-12 JSON Schema（含 `$defs`/`$ref`）导入 CUE `#Schema` 并配合 `vet` 校验的完整流程。
-- [`examples/web-playground`](https://github.com/BigSaltyMan/mooncue/tree/master/examples/web-playground) — 基于 `cmd/playground` 与 Module Web Worker 的零后端浏览器值格 Playground。
+- [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) — CLI `vet` 校验流程 + 在三端调用 `@cuesmith.vet_json` / `@cuesmith.export_json` 的独立 MoonBit 消费项目。
+- [`examples/k8s-template`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/k8s-template) — 多环境 Kubernetes `Deployment` 基础 Schema 与 `staging`/`prod` 覆盖层统一导出示例。
+- [`examples/json-schema-import`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/json-schema-import) — Draft 2020-12 JSON Schema（含 `$defs`/`$ref`）导入 CUE `#Schema` 并配合 `vet` 校验的完整流程。
+- [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — 基于 `cmd/studio` 与 Module Web Worker 的零后端浏览器 CueSmith Web IDE。
 
 ### 参考文档
 
-- [语言支持矩阵与安全护栏](https://github.com/BigSaltyMan/mooncue/blob/master/docs/language-support.md) — CUE 规范覆盖度、`EvalLimits` 默认值、JSON Schema Draft-07/2020-12 fail-closed 边界与 236 条 `cue v0.12.1` 差分预言机统计。
-- [架构设计指南](https://github.com/BigSaltyMan/mooncue/blob/master/docs/architecture.md) — 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎及 CLI 分层架构。
-- [内置函数与标准库参考](https://github.com/BigSaltyMan/mooncue/blob/master/docs/builtins.md) — 9 个全局内置函数与 11 个标准库包的精确签名与边界语义。
-- [CLI 参考手册](https://github.com/BigSaltyMan/mooncue/blob/master/docs/cli.md) — 全部子命令、选项、退出码、`vet --json` 输出格式与符号链接安全的原子 `fmt`。
-- [变更日志（CHANGELOG）](https://github.com/BigSaltyMan/mooncue/blob/master/CHANGELOG.md) — 版本历史与发布说明。
+- [语言支持矩阵与安全护栏](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — CUE 规范覆盖度、`EvalLimits` 默认值、JSON Schema Draft-07/2020-12 fail-closed 边界与 236 条 `cue v0.12.1` 差分预言机统计。
+- [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎及 CLI 分层架构。
+- [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 11 个标准库包的精确签名与边界语义。
+- [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令、选项、退出码、`vet --json` 输出格式与符号链接安全的原子 `fmt`。
+- [变更日志（CHANGELOG）](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — 版本历史与发布说明。
 
 ---
 
 ## 开发与验证命令
 
+要求 MoonBit 工具链 `moonc >= 1.0.0-rc1`：
+
 ```sh
 # 1. 代码格式化与公开接口基线（.mbti）漂移检查
 moon fmt --check
-moon info && git diff --exit-code -- '*.mbti'
+moon info --frozen && git diff --exit-code -- '*.mbti'
 
-# 2. 三端严格类型检查（--deny-warn）与单元测试
-moon check --deny-warn --target wasm-gc && moon test --target wasm-gc
-moon check --deny-warn --target js      && moon test --target js
-moon check --deny-warn --target native  && moon test --target native
+# 2. 三端严格类型检查（--frozen --deny-warn）与单元测试
+moon check --frozen --deny-warn --target wasm-gc && moon test --target wasm-gc
+moon check --frozen --deny-warn --target js      && moon test --target js
+moon check --frozen --deny-warn --target native  && moon test --target native
 
 # 3. 原生 CLI 构建、真实子进程 E2E 测试与 236 条差分预言机自检
+python3 scripts/build_cli.py --self-test
 python3 scripts/build_cli.py
 python3 scripts/test_cli_native.py
 python3 scripts/differential_oracle.py --self-test
 python3 scripts/differential_oracle.py --mode self
 
-# 4. Web Playground 静态包构建与 Node ESM 验收测试
-python3 scripts/build_playground.py
-python3 scripts/test_playground.py
+# 4. Web IDE 静态包构建与 Node ESM 验收测试
+python3 scripts/build_studio.py
+python3 scripts/test_studio.py
 
 # 5. 双产物 Clean-Source 与 Mooncakes 发布包全量审计
+python3 scripts/release_audit.py --self-test
 python3 scripts/release_audit.py
 ```
 
@@ -296,5 +300,5 @@ python3 scripts/release_audit.py
 
 ## 许可证与第三方声明
 
-- **MoonCUE** 基于 [Apache License, Version 2.0](https://github.com/BigSaltyMan/mooncue/blob/master/LICENSE) 开源。
-- [`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/mooncue/blob/master/eval/regex_unicode.mbt) 中的 Unicode 字符属性表由 Unicode Character Database (UCD) 16.0.0 可复现生成，遵循 [Unicode License v3（`Unicode-3.0`）](https://www.unicode.org/license.txt)。
+- **CueSmith** 基于 [Apache License, Version 2.0](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSE) 开源。
+- [`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/eval/regex_unicode.mbt) 中的 Unicode 字符属性表由 Unicode Character Database (UCD) 16.0.0 可复现生成，遵循 [Unicode License v3（`Unicode-3.0`）](https://www.unicode.org/license.txt)。

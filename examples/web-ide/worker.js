@@ -7,7 +7,7 @@ import {
   import_json_schema_api,
   export_json_schema_api,
   stress_preset,
-} from "./mooncue-playground.js";
+} from "./cuesmith-studio.js";
 
 function parseEnvelope(raw) {
   try {
@@ -19,7 +19,7 @@ function parseEnvelope(raw) {
         {
           path: [],
           kind: "InvalidOp",
-          message: `Failed to parse MoonCUE response JSON: ${err && err.message ? err.message : String(err)}`,
+          message: `Failed to parse CueSmith response JSON: ${err && err.message ? err.message : String(err)}`,
           line: null,
           column: null,
         },

@@ -261,7 +261,7 @@
     "scope": "common",
     "kind": "export",
     "expect": "ok",
-    "mooncue_args": ["--out", "json", "-e", "a + b"],
+    "cuesmith_args": ["--out", "json", "-e", "a + b"],
     "files": {
       "main.cue": "a: 19\nb: 23\n"
     },
@@ -272,7 +272,7 @@
     "scope": "common",
     "kind": "export",
     "expect": "ok",
-    "mooncue_args": ["--out", "json", "-e", "a.b[0]"],
+    "cuesmith_args": ["--out", "json", "-e", "a.b[0]"],
     "files": {
       "main.cue": "a: {b: [\"first\", \"second\"]}\n"
     },
@@ -283,7 +283,7 @@
     "scope": "common",
     "kind": "export",
     "expect": "ok",
-    "mooncue_args": ["--out", "json", "-e", "#Defaults"],
+    "cuesmith_args": ["--out", "json", "-e", "#Defaults"],
     "files": {
       "main.cue": "#Defaults: {retries: 3, timeout: 30}\n"
     },
@@ -294,7 +294,7 @@
     "scope": "common",
     "kind": "export",
     "expect": "ok",
-    "mooncue_args": ["--out", "json", "-e", "#Item & {id: 7}"],
+    "cuesmith_args": ["--out", "json", "-e", "#Item & {id: 7}"],
     "files": {
       "main.cue": "#Item: {id: int, enabled: *true | bool}\n"
     },

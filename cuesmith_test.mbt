@@ -5,7 +5,7 @@ test "root facade tokenizes CUE definition snippet" {
     #|  host: string | *"127.0.0.1"
     #|  port: int & >=1 & <=65535
     #|}
-  match @mooncue.tokenize(src) {
+  match @cuesmith.tokenize(src) {
     Ok(tokens) => {
       assert_eq(tokens[0].lexeme, "#Server")
       assert_eq(tokens[0].span.start.line, 1)
@@ -21,7 +21,7 @@ test "root facade tokenizes CUE definition snippet" {
 
 ///|
 test "root facade surfaces lexer errors with span" {
-  match @mooncue.tokenize("port: \"8080") {
+  match @cuesmith.tokenize("port: \"8080") {
     Ok(_) => fail("expected unterminated string error")
     Err(err) => {
       assert_eq(err.span.start.line, 1)
@@ -39,18 +39,18 @@ test "root facade parses files and formats idempotently" {
     #|  port: int & >=1 & <=65535
     #|  tls?: bool
     #|}
-  match @mooncue.parse(src) {
+  match @cuesmith.parse(src) {
     Ok(file) => {
       assert_eq(file.package_clause.map(fn(p) { p.name }), Some("app"))
       assert_eq(file.decls.length(), 1)
     }
     Err(err) => fail("unexpected parse error: \{err.message()}")
   }
-  match @mooncue.format(src) {
+  match @cuesmith.format(src) {
     Ok(formatted) => {
       let expected = "package app\n\n#Server: {\n\thost: string | *\"127.0.0.1\"\n\tport: int & >=1 & <=65535\n\ttls?: bool\n}\n"
       assert_eq(formatted, expected)
-      assert_eq(@mooncue.format(formatted), Ok(expected))
+      assert_eq(@cuesmith.format(formatted), Ok(expected))
     }
     Err(err) => fail("unexpected format error: \{err.message()}")
   }
@@ -58,11 +58,11 @@ test "root facade parses files and formats idempotently" {
 
 ///|
 test "root facade parse_expr parses standalone expressions and reports diagnostics" {
-  match @mooncue.parse_expr("int & >=1 & <=65535") {
+  match @cuesmith.parse_expr("int & >=1 & <=65535") {
     Ok(expr) => assert_eq(@syntax.format_expr(expr), "int & >=1 & <=65535")
     Err(err) => fail("unexpected parse_expr error: \{err.message()}")
   }
-  match @mooncue.parse_expr("1 + 2 extra") {
+  match @cuesmith.parse_expr("1 + 2 extra") {
     Ok(_) => fail("expected trailing token error")
     Err(err) => {
       assert_eq(err.span().start.line, 1)
@@ -70,7 +70,7 @@ test "root facade parse_expr parses standalone expressions and reports diagnosti
       assert_true(err.message().has_prefix("1:7: "))
     }
   }
-  match @mooncue.parse("a: 1 b: 2") {
+  match @cuesmith.parse("a: 1 b: 2") {
     Ok(_) => fail("expected syntax error")
     Err(err) => {
       assert_eq(err.span().start.line, 1)
@@ -102,7 +102,7 @@ test "root facade vet_json validates PLAN.md Server example" {
     #|server: #Server
   let data =
     #|{"server": {"port": 8080}}
-  match @mooncue.vet_json(schema, data) {
+  match @cuesmith.vet_json(schema, data) {
     Ok(val) =>
       assert_eq(
         @codec.export_json_value(val),
@@ -112,7 +112,7 @@ test "root facade vet_json validates PLAN.md Server example" {
   }
   let bad_data =
     #|{"server": {"port": 70000}}
-  match @mooncue.vet_json(schema, bad_data) {
+  match @cuesmith.vet_json(schema, bad_data) {
     Ok(_) => fail("expected BoundsConflict error")
     Err(errs) => {
       assert_eq(errs.length(), 1)
@@ -137,11 +137,11 @@ test "root facade export_json unifies base and prod overlay" {
     #|  env: "prod"
     #|}
   assert_eq(
-    @mooncue.export_json([base_cue, prod_overlay_cue]),
+    @cuesmith.export_json([base_cue, prod_overlay_cue]),
     Ok("{\"service\":{\"env\":\"prod\",\"name\":\"api\",\"replicas\":4}}"),
   )
   assert_eq(
-    @mooncue.export_json([base_cue, prod_overlay_cue], indent=2),
+    @cuesmith.export_json([base_cue, prod_overlay_cue], indent=2),
     Ok(
       "{\n  \"service\": {\n    \"env\": \"prod\",\n    \"name\": \"api\",\n    \"replicas\": 4\n  }\n}",
     ),
@@ -150,15 +150,15 @@ test "root facade export_json unifies base and prod overlay" {
 
 ///|
 test "root facade eval, eval_all, vet with def_name, and format_value" {
-  match @mooncue.eval("a: int & >=1 & <=10\nb: a & 5") {
+  match @cuesmith.eval("a: int & >=1 & <=10\nb: a & 5") {
     Ok(val) => {
-      let formatted = @mooncue.format_value(val)
+      let formatted = @cuesmith.format_value(val)
       assert_true(formatted.contains("a: int & >=1 & <=10"))
       assert_true(formatted.contains("b: 5"))
     }
     Err(errs) => fail("unexpected eval error: \{format_cue_errors(errs)}")
   }
-  match @mooncue.eval("a: 1 & 2") {
+  match @cuesmith.eval("a: 1 & 2") {
     Ok(_) => fail("expected conflict error from eval")
     Err(errs) => {
       assert_eq(errs.length(), 1)
@@ -166,8 +166,8 @@ test "root facade eval, eval_all, vet with def_name, and format_value" {
       assert_eq(errs[0].kind, ValueConflict)
     }
   }
-  match @mooncue.eval_all(["a: int & >0", "a: 42"]) {
-    Ok(val) => assert_eq(@mooncue.format_value(val), "{\n  a: 42\n}")
+  match @cuesmith.eval_all(["a: int & >0", "a: 42"]) {
+    Ok(val) => assert_eq(@cuesmith.format_value(val), "{\n  a: 42\n}")
     Err(errs) => fail("unexpected eval_all error: \{format_cue_errors(errs)}")
   }
   let schema =
@@ -175,7 +175,7 @@ test "root facade eval, eval_all, vet with def_name, and format_value" {
     #|  host: string | *"127.0.0.1"
     #|  port: int & >=1 & <=65535
     #|}
-  match @mooncue.vet(schema, "port: 8443", def_name="#Server") {
+  match @cuesmith.vet(schema, "port: 8443", def_name="#Server") {
     Ok(val) =>
       assert_eq(
         @codec.export_json_value(val),
@@ -190,7 +190,7 @@ test "root facade eval enforces determined stdlib constraints while keeping open
   let bad =
     #|import "strings"
     #|a: strings.MinRunes(3) & "ab"
-  match @mooncue.eval(bad) {
+  match @cuesmith.eval(bad) {
     Ok(_) => fail("expected determined constraint failure on field a")
     Err(errs) => {
       assert_eq(errs.length(), 1)
@@ -205,9 +205,9 @@ test "root facade eval enforces determined stdlib constraints while keeping open
     #|)
     #|x: list.MinItems(2)
     #|s: struct.MinFields(2) & {a: 1}
-  match @mooncue.eval(open_schema) {
+  match @cuesmith.eval(open_schema) {
     Ok(val) => {
-      let formatted = @mooncue.format_value(val)
+      let formatted = @cuesmith.format_value(val)
       assert_true(formatted.contains("x:"))
       assert_true(formatted.contains("s:"))
     }
@@ -220,7 +220,7 @@ test "root facade eval enforces determined stdlib constraints while keeping open
     #|name: strings.MinRunes(3)
   let part2 =
     #|name: "ab"
-  match @mooncue.eval_all([part1, part2]) {
+  match @cuesmith.eval_all([part1, part2]) {
     Ok(_) => fail("expected eval_all failure on determined constraint")
     Err(errs) => {
       assert_eq(errs.length(), 1)
@@ -244,7 +244,7 @@ test "root facade vet, vet_json, vet_yaml, export_json, export_yaml with stdlib 
     #|}
     #|endpoint: #Endpoint
 
-  match @mooncue.vet(schema, "endpoint: {name: \"api\", host: \"10.0.0.1\"}") {
+  match @cuesmith.vet(schema, "endpoint: {name: \"api\", host: \"10.0.0.1\"}") {
     Ok(val) =>
       assert_eq(
         @codec.export_json_value(val),
@@ -256,7 +256,7 @@ test "root facade vet, vet_json, vet_yaml, export_json, export_yaml with stdlib 
   }
 
   match
-    @mooncue.vet_json(
+    @cuesmith.vet_json(
       schema,
       "{\"name\":\"gateway\",\"host\":\"192.168.1.5\"}",
       def_name="#Endpoint",
@@ -272,7 +272,7 @@ test "root facade vet, vet_json, vet_yaml, export_json, export_yaml with stdlib 
   }
 
   match
-    @mooncue.vet_yaml(
+    @cuesmith.vet_yaml(
       schema, "endpoint:\n  host: 10.1.2.3\n  name: worker\n  timeout: 5m\n",
     ) {
     Ok(val) =>
@@ -286,7 +286,7 @@ test "root facade vet, vet_json, vet_yaml, export_json, export_yaml with stdlib 
   }
 
   match
-    @mooncue.vet_yaml(schema, "endpoint:\n  host: not-an-ip\n  name: worker\n") {
+    @cuesmith.vet_yaml(schema, "endpoint:\n  host: not-an-ip\n  name: worker\n") {
     Ok(_) => fail("expected vet_yaml failure for invalid IPv4")
     Err(errs) => {
       assert_true(errs.length() >= 1)
@@ -304,10 +304,10 @@ test "root facade vet, vet_json, vet_yaml, export_json, export_yaml with stdlib 
     #|ports: list.Sort([443, 80], list.Ascending)
     #|limit: math.Ceil(math.Pi)
   assert_eq(
-    @mooncue.export_json([export_src]),
+    @cuesmith.export_json([export_src]),
     Ok("{\"app\":\"DEMO\",\"limit\":4,\"ports\":[80,443]}"),
   )
-  match @mooncue.export_yaml([export_src]) {
+  match @cuesmith.export_yaml([export_src]) {
     Ok(yaml_out) => {
       assert_true(yaml_out.contains("app: DEMO"))
       assert_true(yaml_out.contains("limit: 4"))
@@ -336,14 +336,14 @@ test "root facade import_json_schema + vet_json + export_json_schema round-trip 
     #|  "additionalProperties": false
     #|}
   let cue = match
-    @mooncue.import_json_schema(schema_json, def_name="#Service") {
+    @cuesmith.import_json_schema(schema_json, def_name="#Service") {
     Ok(s) => s
     Err(errs) =>
       fail("unexpected import_json_schema error: \{format_cue_errors(errs)}")
   }
   // Valid instance (including JSON float 8080.0 for JSON Schema integer and 0.3 for multipleOf 0.1!)
   match
-    @mooncue.vet_json(
+    @cuesmith.vet_json(
       cue,
       "{\"name\":\"api-1\",\"port\":8080.0,\"step\":0.3,\"tags\":[\"web\",\"v1\"],\"mode\":\"prod\"}",
       def_name="#Service",
@@ -354,7 +354,7 @@ test "root facade import_json_schema + vet_json + export_json_schema round-trip 
   }
   // Invalid instances: fractional integer, bad multipleOf, duplicate tags, extra key, missing required
   assert_true(
-    @mooncue.vet_json(
+    @cuesmith.vet_json(
       cue,
       "{\"name\":\"api-1\",\"port\":80.5}",
       def_name="#Service",
@@ -362,7 +362,7 @@ test "root facade import_json_schema + vet_json + export_json_schema round-trip 
     is Err(_),
   )
   assert_true(
-    @mooncue.vet_json(
+    @cuesmith.vet_json(
       cue,
       "{\"name\":\"api-1\",\"port\":80,\"step\":0.25}",
       def_name="#Service",
@@ -370,7 +370,7 @@ test "root facade import_json_schema + vet_json + export_json_schema round-trip 
     is Err(_),
   )
   assert_true(
-    @mooncue.vet_json(
+    @cuesmith.vet_json(
       cue,
       "{\"name\":\"api-1\",\"port\":80,\"tags\":[\"a\",\"a\"]}",
       def_name="#Service",
@@ -378,7 +378,7 @@ test "root facade import_json_schema + vet_json + export_json_schema round-trip 
     is Err(_),
   )
   assert_true(
-    @mooncue.vet_json(
+    @cuesmith.vet_json(
       cue,
       "{\"name\":\"api-1\",\"port\":80,\"extra\":1}",
       def_name="#Service",
@@ -386,12 +386,12 @@ test "root facade import_json_schema + vet_json + export_json_schema round-trip 
     is Err(_),
   )
   assert_true(
-    @mooncue.vet_json(cue, "{\"name\":\"api-1\"}", def_name="#Service")
+    @cuesmith.vet_json(cue, "{\"name\":\"api-1\"}", def_name="#Service")
     is Err(_),
   )
   // Export imported CUE back to JSON Schema Draft 2020-12 and re-import!
   let exported = match
-    @mooncue.export_json_schema(cue, def_name="#Service", indent=2) {
+    @cuesmith.export_json_schema(cue, def_name="#Service", indent=2) {
     Ok(j) => j
     Err(errs) =>
       fail("unexpected export_json_schema error: \{format_cue_errors(errs)}")
@@ -406,12 +406,12 @@ test "root facade import_json_schema + vet_json + export_json_schema round-trip 
   assert_true(exported.contains("\"uniqueItems\": true"))
   assert_true(exported.contains("\"additionalProperties\": false"))
   let reimported = match
-    @mooncue.import_json_schema(exported, def_name="#Service2") {
+    @cuesmith.import_json_schema(exported, def_name="#Service2") {
     Ok(s) => s
     Err(errs) => fail("unexpected re-import error: \{format_cue_errors(errs)}")
   }
   assert_true(
-    @mooncue.vet_json(
+    @cuesmith.vet_json(
       reimported,
       "{\"name\":\"api-1\",\"port\":443,\"step\":0.3,\"tags\":[\"ok\"],\"mode\":\"dev\"}",
       def_name="#Service2",
@@ -419,7 +419,7 @@ test "root facade import_json_schema + vet_json + export_json_schema round-trip 
     is Ok(_),
   )
   assert_true(
-    @mooncue.vet_json(
+    @cuesmith.vet_json(
       reimported,
       "{\"name\":\"api-1\",\"port\":443.5}",
       def_name="#Service2",
@@ -435,7 +435,7 @@ test "root facade export_json_schema recursive #Def and fail-closed diagnostics"
     #|  val:   int
     #|  next?: #Node
     #|}
-  let rec_json = match @mooncue.export_json_schema(rec_cue, def_name="#Node") {
+  let rec_json = match @cuesmith.export_json_schema(rec_cue, def_name="#Node") {
     Ok(j) => j
     Err(errs) =>
       fail("unexpected recursive export error: \{format_cue_errors(errs)}")
@@ -443,18 +443,18 @@ test "root facade export_json_schema recursive #Def and fail-closed diagnostics"
   assert_true(rec_json.contains("\"$defs\":{\"Node\":"))
   assert_true(rec_json.contains("\"$ref\":\"#/$defs/Node\""))
   // Round-trip recursive schema back to CUE and validate finite linked list
-  let rec_reimported = match @mooncue.import_json_schema(rec_json) {
+  let rec_reimported = match @cuesmith.import_json_schema(rec_json) {
     Ok(s) => s
     Err(errs) =>
       fail("unexpected recursive re-import error: \{format_cue_errors(errs)}")
   }
   let wrapped = "\{rec_reimported}\nnode: #Schema\n"
   assert_true(
-    @mooncue.vet_json(wrapped, "{\"node\":{\"val\":1,\"next\":{\"val\":2}}}")
+    @cuesmith.vet_json(wrapped, "{\"node\":{\"val\":1,\"next\":{\"val\":2}}}")
     is Ok(_),
   )
   assert_true(
-    @mooncue.vet_json(wrapped, "{\"node\":{\"val\":1,\"next\":{\"val\":2.5}}}")
+    @cuesmith.vet_json(wrapped, "{\"node\":{\"val\":1,\"next\":{\"val\":2.5}}}")
     is Err(_),
   )
   // Real stdlib unmapped validator (net.IPv4 / time.Duration) fails closed with exact path
@@ -467,7 +467,7 @@ test "root facade export_json_schema recursive #Def and fail-closed diagnostics"
     #|  ip:      net.IPv4
     #|  timeout: time.Duration
     #|}
-  match @mooncue.export_json_schema(unmapped, def_name="#NetCfg") {
+  match @cuesmith.export_json_schema(unmapped, def_name="#NetCfg") {
     Ok(j) => fail("expected fail-closed InvalidArg, got \{j}")
     Err(errs) => {
       assert_eq(errs[0].kind, InvalidArg)
@@ -475,7 +475,7 @@ test "root facade export_json_schema recursive #Def and fail-closed diagnostics"
     }
   }
   // CUE `float` fails closed on root facade export_json_schema
-  match @mooncue.export_json_schema("#F: { v: float }", def_name="#F") {
+  match @cuesmith.export_json_schema("#F: { v: float }", def_name="#F") {
     Ok(j) => fail("expected InvalidArg for float, got \{j}")
     Err(errs) => {
       assert_eq(errs[0].kind, InvalidArg)
@@ -483,21 +483,21 @@ test "root facade export_json_schema recursive #Def and fail-closed diagnostics"
     }
   }
   // Root facade bare stdlib validator exports required JSON type
-  let bare_str_json = @mooncue.export_json_schema(
+  let bare_str_json = @cuesmith.export_json_schema(
     "import \"strings\"\n#S: strings.MinRunes(2)",
     def_name="#S",
   ).unwrap()
   assert_true(bare_str_json.contains("\"type\":\"string\""))
   assert_true(bare_str_json.contains("\"minLength\":2"))
   // Root facade regex `.` & `\s` parity round-trip
-  let dot_cue = @mooncue.import_json_schema(
+  let dot_cue = @cuesmith.import_json_schema(
     "{\"type\":\"string\",\"pattern\":\"^.$\"}",
   ).unwrap()
-  assert_true(@mooncue.vet_json(dot_cue, "\"a\"", def_name="#Schema") is Ok(_))
+  assert_true(@cuesmith.vet_json(dot_cue, "\"a\"", def_name="#Schema") is Ok(_))
   assert_true(
-    @mooncue.vet_json(dot_cue, "\"\\r\"", def_name="#Schema") is Err(_),
+    @cuesmith.vet_json(dot_cue, "\"\\r\"", def_name="#Schema") is Err(_),
   )
   assert_true(
-    @mooncue.vet_json(dot_cue, "\"\\u2028\"", def_name="#Schema") is Err(_),
+    @cuesmith.vet_json(dot_cue, "\"\\u2028\"", def_name="#Schema") is Err(_),
   )
 }

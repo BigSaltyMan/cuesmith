@@ -1,38 +1,40 @@
 ///|
 fn ta_budget(
-  limits? : @eval.EvalLimits = @eval.EvalLimits::default(),
+  limits~ : @eval.EvalLimits = @eval.EvalLimits::default(),
 ) -> @eval.EvalBudget {
   @eval.EvalBudget::new(limits)
 }
 
 ///|
 fn ta_config(
-  limits? : @eval.EvalLimits = @eval.EvalLimits::default(),
+  limits~ : @eval.EvalLimits = @eval.EvalLimits::default(),
 ) -> @eval.EvalConfig {
   @eval.EvalConfig::new(
     limits~,
     pkg_resolver=fn(pkg, name, args, budget) {
       match pkg {
-        "strings" => eval_strings_call(name, args, budget)
-        "list" => eval_list_call(name, args, budget)
-        "math" => eval_math_call(name, args, budget)
-        "struct" => eval_struct_call(name, args, budget)
+        "strings" => @builtins.eval_strings_call(name, args, budget)
+        "list" => @builtins.eval_list_call(name, args, budget)
+        "math" => @builtins.eval_math_call(name, args, budget)
+        "struct" => @builtins.eval_struct_call(name, args, budget)
         _ => None
       }
     },
     pkg_value_resolver=fn(pkg, name, budget) {
       match pkg {
-        "list" => eval_list_value(name, budget)
-        "math" => eval_math_value(name, budget)
+        "list" => @builtins.eval_list_value(name, budget)
+        "math" => @builtins.eval_math_value(name, budget)
         _ => None
       }
     },
     validator_resolver=fn(pkg, name, args, candidate, budget) {
       match pkg {
-        "strings" => validate_strings_builtin(name, args, candidate, budget)
-        "list" => validate_list_builtin(name, args, candidate, budget)
-        "math" => validate_math_builtin(name, args, candidate, budget)
-        "struct" => validate_struct_builtin(name, args, candidate, budget)
+        "strings" =>
+          @builtins.validate_strings_builtin(name, args, candidate, budget)
+        "list" => @builtins.validate_list_builtin(name, args, candidate, budget)
+        "math" => @builtins.validate_math_builtin(name, args, candidate, budget)
+        "struct" =>
+          @builtins.validate_struct_builtin(name, args, candidate, budget)
         _ => Unknown
       }
     },
@@ -42,7 +44,7 @@ fn ta_config(
 ///|
 fn ta_eval(
   src : String,
-  limits? : @eval.EvalLimits = @eval.EvalLimits::default(),
+  limits~ : @eval.EvalLimits = @eval.EvalLimits::default(),
 ) -> @eval.Value {
   let cfg = ta_config(limits~)
   match @syntax.parse_file(src) {
@@ -73,7 +75,7 @@ fn ta_has_err_kind(val : @eval.Value, kind : @eval.CueErrorKind) -> Bool {
 }
 
 ///|
-fn ta_int(n : Int) -> @eval.Value {
+fn ta_int(n : Int32) -> @eval.Value {
   @eval.Value::Int(BigInt::from_int(n))
 }
 
@@ -81,43 +83,67 @@ fn ta_int(n : Int) -> @eval.Value {
 test "strings predicates and case conversion" {
   let b = ta_budget()
   assert_eq(
-    eval_strings_call("HasPrefix", [String("foobar"), String("foo")], b),
+    @builtins.eval_strings_call(
+      "HasPrefix",
+      [String("foobar"), String("foo")],
+      b,
+    ),
     Some(Bool(true)),
   )
   assert_eq(
-    eval_strings_call("HasPrefix", [String("foobar"), String("bar")], b),
+    @builtins.eval_strings_call(
+      "HasPrefix",
+      [String("foobar"), String("bar")],
+      b,
+    ),
     Some(Bool(false)),
   )
   assert_eq(
-    eval_strings_call("HasSuffix", [String("foobar"), String("bar")], b),
+    @builtins.eval_strings_call(
+      "HasSuffix",
+      [String("foobar"), String("bar")],
+      b,
+    ),
     Some(Bool(true)),
   )
   assert_eq(
-    eval_strings_call("HasSuffix", [String("foobar"), String("foo")], b),
+    @builtins.eval_strings_call(
+      "HasSuffix",
+      [String("foobar"), String("foo")],
+      b,
+    ),
     Some(Bool(false)),
   )
   assert_eq(
-    eval_strings_call("Contains", [String("foobar"), String("oba")], b),
+    @builtins.eval_strings_call(
+      "Contains",
+      [String("foobar"), String("oba")],
+      b,
+    ),
     Some(Bool(true)),
   )
   assert_eq(
-    eval_strings_call("Contains", [String("foobar"), String("")], b),
+    @builtins.eval_strings_call("Contains", [String("foobar"), String("")], b),
     Some(Bool(true)),
   )
   assert_eq(
-    eval_strings_call("Contains", [String("foobar"), String("xyz")], b),
+    @builtins.eval_strings_call(
+      "Contains",
+      [String("foobar"), String("xyz")],
+      b,
+    ),
     Some(Bool(false)),
   )
   assert_eq(
-    eval_strings_call("ToLower", [String("HeLLo ÉÜΩЖ")], b),
+    @builtins.eval_strings_call("ToLower", [String("HeLLo ÉÜΩЖ")], b),
     Some(String("hello éüωж")),
   )
   assert_eq(
-    eval_strings_call("ToUpper", [String("HeLLo éüωж")], b),
+    @builtins.eval_strings_call("ToUpper", [String("HeLLo éüωж")], b),
     Some(String("HELLO ÉÜΩЖ")),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "TrimSpace",
       [String(" \t\n\r\u{0B}\u{0C}\u{A0}\u{2003}\u{3000}hi there\u{2028} ")],
       b,
@@ -125,37 +151,37 @@ test "strings predicates and case conversion" {
     Some(String("hi there")),
   )
   assert_eq(
-    eval_strings_call("TrimSpace", [String("  \u{A0}\t ")], b),
+    @builtins.eval_strings_call("TrimSpace", [String("  \u{A0}\t ")], b),
     Some(String("")),
   )
-  assert_eq(eval_strings_call("UnknownFn", [], b), None)
+  assert_eq(@builtins.eval_strings_call("UnknownFn", [], b), None)
 }
 
 ///|
 test "strings Split Join Replace Go semantics" {
   let b = ta_budget()
   assert_eq(
-    eval_strings_call("Split", [String("a,b,c"), String(",")], b),
+    @builtins.eval_strings_call("Split", [String("a,b,c"), String(",")], b),
     Some(List({ elems: [String("a"), String("b"), String("c")], tail: None, })),
   )
   assert_eq(
-    eval_strings_call("Split", [String("abc"), String("")], b),
+    @builtins.eval_strings_call("Split", [String("abc"), String("")], b),
     Some(List({ elems: [String("a"), String("b"), String("c")], tail: None, })),
   )
   assert_eq(
-    eval_strings_call("Split", [String("é😀"), String("")], b),
+    @builtins.eval_strings_call("Split", [String("é😀"), String("")], b),
     Some(List({ elems: [String("é"), String("😀")], tail: None, })),
   )
   assert_eq(
-    eval_strings_call("Split", [String(""), String("")], b),
+    @builtins.eval_strings_call("Split", [String(""), String("")], b),
     Some(List({ elems: [], tail: None, })),
   )
   assert_eq(
-    eval_strings_call("Split", [String(""), String(",")], b),
+    @builtins.eval_strings_call("Split", [String(""), String(",")], b),
     Some(List({ elems: [String("")], tail: None, })),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Join",
       [
         List({ elems: [String("a"), String("b"), String("c")], tail: None, }),
@@ -166,7 +192,7 @@ test "strings Split Join Replace Go semantics" {
     Some(String("a-b-c")),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Join",
       [List({ elems: [], tail: None, }), String(",")],
       b,
@@ -174,7 +200,7 @@ test "strings Split Join Replace Go semantics" {
     Some(String("")),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Replace",
       [String("oink oink oink"), String("k"), String("ky"), ta_int(2)],
       b,
@@ -182,7 +208,7 @@ test "strings Split Join Replace Go semantics" {
     Some(String("oinky oinky oink")),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Replace",
       [String("oink oink oink"), String("oink"), String("moo"), ta_int(-1)],
       b,
@@ -190,7 +216,7 @@ test "strings Split Join Replace Go semantics" {
     Some(String("moo moo moo")),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Replace",
       [String("ab"), String(""), String("-"), ta_int(-1)],
       b,
@@ -198,7 +224,7 @@ test "strings Split Join Replace Go semantics" {
     Some(String("-a-b-")),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Replace",
       [String("ab"), String(""), String("-"), ta_int(2)],
       b,
@@ -206,7 +232,7 @@ test "strings Split Join Replace Go semantics" {
     Some(String("-a-b")),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Replace",
       [String("é😀"), String(""), String("|"), ta_int(-1)],
       b,
@@ -214,7 +240,7 @@ test "strings Split Join Replace Go semantics" {
     Some(String("|é|😀|")),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Replace",
       [String("ab"), String(""), String("-"), ta_int(0)],
       b,
@@ -228,15 +254,23 @@ test "strings ByteSlice MinRunes MaxRunes and errors" {
   let b = ta_budget()
   // "é" in UTF-8 is 0xC3 0xA9; ByteSlice("é", 0, 1) returns single byte 0xC3
   assert_eq(
-    eval_strings_call("ByteSlice", [String("é"), ta_int(0), ta_int(1)], b),
+    @builtins.eval_strings_call(
+      "ByteSlice",
+      [String("é"), ta_int(0), ta_int(1)],
+      b,
+    ),
     Some(Bytes(Bytes::from_array([b'\xC3']))),
   )
   assert_eq(
-    eval_strings_call("ByteSlice", [String("é"), ta_int(0), ta_int(2)], b),
+    @builtins.eval_strings_call(
+      "ByteSlice",
+      [String("é"), ta_int(0), ta_int(2)],
+      b,
+    ),
     Some(Bytes(Bytes::from_array([b'\xC3', b'\xA9']))),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "ByteSlice",
       [
         Bytes(Bytes::from_array([b'\x01', b'\x02', b'\x03'])),
@@ -249,42 +283,76 @@ test "strings ByteSlice MinRunes MaxRunes and errors" {
   )
   assert_true(
     ta_has_err_kind(
-      eval_strings_call("ByteSlice", [String("abc"), ta_int(2), ta_int(1)], b).unwrap(),
+      @builtins.eval_strings_call(
+        "ByteSlice",
+        [String("abc"), ta_int(2), ta_int(1)],
+        b,
+      ).unwrap(),
       InvalidArg,
     ),
   )
   assert_true(
     ta_has_err_kind(
-      eval_strings_call("ByteSlice", [String("abc"), ta_int(-1), ta_int(2)], b).unwrap(),
+      @builtins.eval_strings_call(
+        "ByteSlice",
+        [String("abc"), ta_int(-1), ta_int(2)],
+        b,
+      ).unwrap(),
       InvalidArg,
     ),
   )
   assert_true(
     ta_has_err_kind(
-      eval_strings_call("ByteSlice", [String("abc"), ta_int(0), ta_int(4)], b).unwrap(),
+      @builtins.eval_strings_call(
+        "ByteSlice",
+        [String("abc"), ta_int(0), ta_int(4)],
+        b,
+      ).unwrap(),
       InvalidArg,
     ),
   )
   // MinRunes / MaxRunes count Unicode scalar runes, NOT UTF-16 code units!
   // "😀" is 1 rune (2 UTF-16 code units, 4 UTF-8 bytes)
   assert_eq(
-    validate_strings_builtin("MinRunes", [ta_int(1)], String("😀"), b),
+    @builtins.validate_strings_builtin(
+      "MinRunes",
+      [ta_int(1)],
+      String("😀"),
+      b,
+    ),
     Pass,
   )
   assert_eq(
-    validate_strings_builtin("MaxRunes", [ta_int(1)], String("😀"), b),
+    @builtins.validate_strings_builtin(
+      "MaxRunes",
+      [ta_int(1)],
+      String("😀"),
+      b,
+    ),
     Pass,
   )
-  match validate_strings_builtin("MinRunes", [ta_int(2)], String("😀"), b) {
+  match
+    @builtins.validate_strings_builtin(
+      "MinRunes",
+      [ta_int(2)],
+      String("😀"),
+      b,
+    ) {
     Fail(errs) => assert_eq(errs[0].kind, ValueConflict)
     _ => fail("expected ValueConflict for MinRunes(2) on single emoji rune")
   }
-  match validate_strings_builtin("MaxRunes", [ta_int(1)], String("éa"), b) {
+  match
+    @builtins.validate_strings_builtin(
+      "MaxRunes",
+      [ta_int(1)],
+      String("éa"),
+      b,
+    ) {
     Fail(errs) => assert_eq(errs[0].kind, ValueConflict)
     _ => fail("expected ValueConflict for MaxRunes(1) on 2 runes")
   }
   assert_eq(
-    validate_strings_builtin(
+    @builtins.validate_strings_builtin(
       "MinRunes",
       [ta_int(2)],
       StringKind(@eval.StringBounds::any(), @eval.RegexConstraints::empty()),
@@ -292,25 +360,26 @@ test "strings ByteSlice MinRunes MaxRunes and errors" {
     ),
     Pending,
   )
-  match validate_strings_builtin("MinRunes", [ta_int(2)], ta_int(42), b) {
+  match
+    @builtins.validate_strings_builtin("MinRunes", [ta_int(2)], ta_int(42), b) {
     Fail(errs) => assert_eq(errs[0].kind, TypeConflict)
     _ => fail("expected TypeConflict")
   }
   assert_true(
     ta_has_err_kind(
-      eval_strings_call("MinRunes", [ta_int(-1)], b).unwrap(),
+      @builtins.eval_strings_call("MinRunes", [ta_int(-1)], b).unwrap(),
       InvalidArg,
     ),
   )
   assert_true(
     ta_has_err_kind(
-      eval_strings_call("HasPrefix", [String("a")], b).unwrap(),
+      @builtins.eval_strings_call("HasPrefix", [String("a")], b).unwrap(),
       InvalidArg,
     ),
   )
   assert_true(
     ta_has_err_kind(
-      eval_strings_call(
+      @builtins.eval_strings_call(
         "HasPrefix",
         [
           StringKind(@eval.StringBounds::any(), @eval.RegexConstraints::empty()),
@@ -328,7 +397,7 @@ test "strings ByteSlice MinRunes MaxRunes and errors" {
   })
   assert_true(
     ta_has_err_kind(
-      eval_strings_call(
+      @builtins.eval_strings_call(
         "Replace",
         [String("aaaa"), String("a"), String("1234"), ta_int(-1)],
         tight,
@@ -338,7 +407,7 @@ test "strings ByteSlice MinRunes MaxRunes and errors" {
   )
   assert_true(
     ta_has_err_kind(
-      eval_strings_call(
+      @builtins.eval_strings_call(
         "Join",
         [
           List({ elems: [String("hello"), String("world")], tail: None, }),
@@ -356,7 +425,7 @@ test "list Contains Concat FlattenN Slice Repeat" {
   let b = ta_budget()
   // Contains deep equality: Int(1) == Float(1.0), nested List/Struct
   assert_eq(
-    eval_list_call(
+    @builtins.eval_list_call(
       "Contains",
       [
         List({ elems: [ta_int(1), String("a")], tail: None, }),
@@ -390,12 +459,16 @@ test "list Contains Concat FlattenN Slice Repeat" {
     ),
   )
   assert_eq(
-    eval_list_call("Contains", [List({ elems: [s1], tail: None, }), s2], b),
+    @builtins.eval_list_call(
+      "Contains",
+      [List({ elems: [s1], tail: None, }), s2],
+      b,
+    ),
     Some(Bool(true)),
   )
   assert_true(
     ta_has_err_kind(
-      eval_list_call(
+      @builtins.eval_list_call(
         "Contains",
         [List({ elems: [ta_int(1)], tail: Some(Top), }), ta_int(1)],
         b,
@@ -405,7 +478,7 @@ test "list Contains Concat FlattenN Slice Repeat" {
   )
   assert_true(
     ta_has_err_kind(
-      eval_list_call(
+      @builtins.eval_list_call(
         "Contains",
         [List({ elems: [ta_int(1)], tail: None, }), Top],
         b,
@@ -417,7 +490,11 @@ test "list Contains Concat FlattenN Slice Repeat" {
   let l1 : @eval.Value = List({ elems: [ta_int(1), ta_int(2)], tail: None, })
   let l2 : @eval.Value = List({ elems: [ta_int(3)], tail: None, })
   assert_eq(
-    eval_list_call("Concat", [List({ elems: [l1, l2], tail: None, })], b),
+    @builtins.eval_list_call(
+      "Concat",
+      [List({ elems: [l1, l2], tail: None, })],
+      b,
+    ),
     Some(List({ elems: [ta_int(1), ta_int(2), ta_int(3)], tail: None, })),
   )
   // FlattenN depth <0, 0, 1, 2, open list
@@ -431,9 +508,12 @@ test "list Contains Concat FlattenN Slice Repeat" {
     ],
     tail: None,
   })
-  assert_eq(eval_list_call("FlattenN", [nested, ta_int(0)], b), Some(nested))
   assert_eq(
-    eval_list_call("FlattenN", [nested, ta_int(1)], b),
+    @builtins.eval_list_call("FlattenN", [nested, ta_int(0)], b),
+    Some(nested),
+  )
+  assert_eq(
+    @builtins.eval_list_call("FlattenN", [nested, ta_int(1)], b),
     Some(
       List({
         elems: [ta_int(1), ta_int(2), List({ elems: [ta_int(3)], tail: None, })],
@@ -442,7 +522,7 @@ test "list Contains Concat FlattenN Slice Repeat" {
     ),
   )
   assert_eq(
-    eval_list_call("FlattenN", [nested, ta_int(-1)], b),
+    @builtins.eval_list_call("FlattenN", [nested, ta_int(-1)], b),
     Some(List({ elems: [ta_int(1), ta_int(2), ta_int(3)], tail: None, })),
   )
   let open_nested : @eval.Value = List({
@@ -451,7 +531,7 @@ test "list Contains Concat FlattenN Slice Repeat" {
   })
   assert_true(
     ta_has_err_kind(
-      eval_list_call("FlattenN", [open_nested, ta_int(1)], b).unwrap(),
+      @builtins.eval_list_call("FlattenN", [open_nested, ta_int(1)], b).unwrap(),
       Incomplete,
     ),
   )
@@ -461,30 +541,33 @@ test "list Contains Concat FlattenN Slice Repeat" {
     tail: None,
   })
   assert_eq(
-    eval_list_call("Slice", [seq, ta_int(1), ta_int(3)], b),
+    @builtins.eval_list_call("Slice", [seq, ta_int(1), ta_int(3)], b),
     Some(List({ elems: [ta_int(20), ta_int(30)], tail: None, })),
   )
   assert_true(
     ta_has_err_kind(
-      eval_list_call("Slice", [seq, ta_int(3), ta_int(2)], b).unwrap(),
+      @builtins.eval_list_call("Slice", [seq, ta_int(3), ta_int(2)], b).unwrap(),
       InvalidArg,
     ),
   )
   assert_eq(
-    eval_list_call("Repeat", [l1, ta_int(2)], b),
+    @builtins.eval_list_call("Repeat", [l1, ta_int(2)], b),
     Some(
       List({ elems: [ta_int(1), ta_int(2), ta_int(1), ta_int(2)], tail: None, }),
     ),
   )
   assert_eq(
-    eval_list_call("Repeat", [l1, ta_int(0)], b),
+    @builtins.eval_list_call("Repeat", [l1, ta_int(0)], b),
     Some(List({ elems: [], tail: None, })),
   )
   // Overflow-safe budget rejection on huge Repeat count
-  let huge = BigInt::from_string("999999999999999999999999999999", radix=10)
+  let huge = try! @string.parse_bigint(
+    "999999999999999999999999999999",
+    radix=10,
+  )
   assert_true(
     ta_has_err_kind(
-      eval_list_call("Repeat", [l1, @eval.Value::Int(huge)], b).unwrap(),
+      @builtins.eval_list_call("Repeat", [l1, @eval.Value::Int(huge)], b).unwrap(),
       ResourceLimit,
     ),
   )
@@ -493,15 +576,15 @@ test "list Contains Concat FlattenN Slice Repeat" {
 ///|
 test "list Sort SortStrings stability and comparator checks" {
   let b = ta_budget()
-  let asc = eval_list_value("Ascending", b).unwrap()
-  let desc = eval_list_value("Descending", b).unwrap()
+  let asc = @builtins.eval_list_value("Ascending", b).unwrap()
+  let desc = @builtins.eval_list_value("Descending", b).unwrap()
   // Stability: equal keys Int(1) and Float(1.0) preserve input order!
   let xs1 : @eval.Value = List({
     elems: [ta_int(2), ta_int(1), @eval.Value::float(1.0), ta_int(0)],
     tail: None,
   })
   assert_eq(
-    eval_list_call("Sort", [xs1, asc], b),
+    @builtins.eval_list_call("Sort", [xs1, asc], b),
     Some(
       List({
         elems: [ta_int(0), ta_int(1), @eval.Value::float(1.0), ta_int(2)],
@@ -514,7 +597,7 @@ test "list Sort SortStrings stability and comparator checks" {
     tail: None,
   })
   assert_eq(
-    eval_list_call("Sort", [xs2, desc], b),
+    @builtins.eval_list_call("Sort", [xs2, desc], b),
     Some(
       List({
         elems: [ta_int(3), @eval.Value::float(1.0), ta_int(1)],
@@ -531,7 +614,7 @@ test "list Sort SortStrings stability and comparator checks" {
     tail: None,
   })
   assert_eq(
-    eval_list_call("Sort", [bs, asc], b),
+    @builtins.eval_list_call("Sort", [bs, asc], b),
     Some(
       List({
         elems: [
@@ -543,7 +626,7 @@ test "list Sort SortStrings stability and comparator checks" {
     ),
   )
   assert_eq(
-    eval_list_call(
+    @builtins.eval_list_call(
       "SortStrings",
       [List({ elems: [String("c"), String("a"), String("b")], tail: None, })],
       b,
@@ -554,18 +637,18 @@ test "list Sort SortStrings stability and comparator checks" {
   let custom = @eval.Value::Struct(
     @eval.StructValue::normalized([], [], [], true),
   )
-  let bad_cmp = eval_list_call("Sort", [xs1, custom], b).unwrap()
+  let bad_cmp = @builtins.eval_list_call("Sort", [xs1, custom], b).unwrap()
   assert_true(ta_has_err_kind(bad_cmp, InvalidArg))
   assert_true(
     ta_has_err_kind(
-      eval_list_call("Sort", [xs1, String("asc")], b).unwrap(),
+      @builtins.eval_list_call("Sort", [xs1, String("asc")], b).unwrap(),
       InvalidArg,
     ),
   )
   // Heterogeneous rejection
   assert_true(
     ta_has_err_kind(
-      eval_list_call(
+      @builtins.eval_list_call(
         "Sort",
         [List({ elems: [ta_int(1), String("a")], tail: None, }), asc],
         b,
@@ -580,7 +663,7 @@ test "list UniqueItems MinItems MaxItems validators" {
   let b = ta_budget()
   // Direct 1-arg UniqueItems: 1 and 1.0 are duplicates!
   assert_eq(
-    eval_list_call(
+    @builtins.eval_list_call(
       "UniqueItems",
       [List({ elems: [ta_int(1), ta_int(2), String("1")], tail: None, })],
       b,
@@ -588,7 +671,7 @@ test "list UniqueItems MinItems MaxItems validators" {
     Some(Bool(true)),
   )
   assert_eq(
-    eval_list_call(
+    @builtins.eval_list_call(
       "UniqueItems",
       [List({ elems: [ta_int(1), @eval.Value::float(1.0)], tail: None, })],
       b,
@@ -597,7 +680,7 @@ test "list UniqueItems MinItems MaxItems validators" {
   )
   assert_true(
     ta_has_err_kind(
-      eval_list_call(
+      @builtins.eval_list_call(
         "UniqueItems",
         [List({ elems: [ta_int(1)], tail: Some(Top), })],
         b,
@@ -607,11 +690,11 @@ test "list UniqueItems MinItems MaxItems validators" {
   )
   // Validator mode: 0-arg call and bare value both return Constrained
   assert_eq(
-    eval_list_value("UniqueItems", b),
-    eval_list_call("UniqueItems", [], b),
+    @builtins.eval_list_value("UniqueItems", b),
+    @builtins.eval_list_call("UniqueItems", [], b),
   )
   assert_eq(
-    validate_list_builtin(
+    @builtins.validate_list_builtin(
       "UniqueItems",
       [],
       List({ elems: [ta_int(1), ta_int(2)], tail: None, }),
@@ -620,7 +703,7 @@ test "list UniqueItems MinItems MaxItems validators" {
     Pass,
   )
   match
-    validate_list_builtin(
+    @builtins.validate_list_builtin(
       "UniqueItems",
       [],
       List({ elems: [ta_int(1), @eval.Value::float(1.0)], tail: None, }),
@@ -630,7 +713,7 @@ test "list UniqueItems MinItems MaxItems validators" {
     _ => fail("expected ValueConflict for duplicate 1 and 1.0")
   }
   assert_eq(
-    validate_list_builtin(
+    @builtins.validate_list_builtin(
       "UniqueItems",
       [],
       List({ elems: [ta_int(1), ta_int(2)], tail: Some(Top), }),
@@ -640,7 +723,7 @@ test "list UniqueItems MinItems MaxItems validators" {
   )
   // MinItems / MaxItems open vs closed
   assert_eq(
-    validate_list_builtin(
+    @builtins.validate_list_builtin(
       "MinItems",
       [ta_int(2)],
       List({ elems: [ta_int(1)], tail: Some(Top), }),
@@ -649,7 +732,7 @@ test "list UniqueItems MinItems MaxItems validators" {
     Pending,
   )
   match
-    validate_list_builtin(
+    @builtins.validate_list_builtin(
       "MinItems",
       [ta_int(2)],
       List({ elems: [ta_int(1)], tail: None, }),
@@ -660,7 +743,7 @@ test "list UniqueItems MinItems MaxItems validators" {
   }
   // MaxItems fails immediately even on open list when prefix already exceeds limit
   match
-    validate_list_builtin(
+    @builtins.validate_list_builtin(
       "MaxItems",
       [ta_int(1)],
       List({ elems: [ta_int(1), ta_int(2)], tail: Some(Top), }),
@@ -671,7 +754,7 @@ test "list UniqueItems MinItems MaxItems validators" {
       fail("expected immediate ValueConflict for open list exceeding MaxItems")
   }
   assert_eq(
-    validate_list_builtin(
+    @builtins.validate_list_builtin(
       "MaxItems",
       [ta_int(2)],
       List({ elems: [ta_int(1)], tail: Some(Top), }),
@@ -680,7 +763,7 @@ test "list UniqueItems MinItems MaxItems validators" {
     Pending,
   )
   assert_eq(
-    validate_list_builtin(
+    @builtins.validate_list_builtin(
       "MaxItems",
       [ta_int(2)],
       List({ elems: [ta_int(1)], tail: None, }),
@@ -694,135 +777,143 @@ test "list UniqueItems MinItems MaxItems validators" {
 test "math constants Abs Ceil Floor Round Pow Sqrt" {
   let b = ta_budget()
   assert_eq(
-    eval_math_value("Pi", b),
+    @builtins.eval_math_value("Pi", b),
     Some(@eval.Value::float(3.141592653589793)),
   )
   assert_eq(
-    eval_math_value("E", b),
+    @builtins.eval_math_value("E", b),
     Some(@eval.Value::float(2.718281828459045)),
   )
   assert_eq(
-    eval_math_value("Phi", b),
+    @builtins.eval_math_value("Phi", b),
     Some(@eval.Value::float(1.618033988749895)),
   )
   assert_eq(
-    eval_math_value("Sqrt2", b),
+    @builtins.eval_math_value("Sqrt2", b),
     Some(@eval.Value::float(1.4142135623730951)),
   )
   assert_eq(
-    eval_math_value("Ln2", b),
+    @builtins.eval_math_value("Ln2", b),
     Some(@eval.Value::float(0.6931471805599453)),
   )
   assert_eq(
-    eval_math_value("Ln10", b),
+    @builtins.eval_math_value("Ln10", b),
     Some(@eval.Value::float(2.302585092994046)),
   )
   assert_eq(
-    eval_math_value("Log2E", b),
+    @builtins.eval_math_value("Log2E", b),
     Some(@eval.Value::float(1.4426950408889634)),
   )
   assert_eq(
-    eval_math_value("Log10E", b),
+    @builtins.eval_math_value("Log10E", b),
     Some(@eval.Value::float(0.4342944819032518)),
   )
-  assert_eq(eval_math_value("NoSuchConst", b), None)
+  assert_eq(@builtins.eval_math_value("NoSuchConst", b), None)
   // Abs
-  assert_eq(eval_math_call("Abs", [ta_int(-42)], b), Some(ta_int(42)))
+  assert_eq(@builtins.eval_math_call("Abs", [ta_int(-42)], b), Some(ta_int(42)))
   assert_eq(
-    eval_math_call("Abs", [@eval.Value::float(-3.5)], b),
+    @builtins.eval_math_call("Abs", [@eval.Value::float(-3.5)], b),
     Some(@eval.Value::float(3.5)),
   )
   // Ceil / Floor / Round return Int(BigInt), with half-away-from-zero Round
   assert_eq(
-    eval_math_call("Ceil", [@eval.Value::float(1.2)], b),
+    @builtins.eval_math_call("Ceil", [@eval.Value::float(1.2)], b),
     Some(ta_int(2)),
   )
   assert_eq(
-    eval_math_call("Ceil", [@eval.Value::float(-1.2)], b),
+    @builtins.eval_math_call("Ceil", [@eval.Value::float(-1.2)], b),
     Some(ta_int(-1)),
   )
   assert_eq(
-    eval_math_call("Floor", [@eval.Value::float(1.8)], b),
+    @builtins.eval_math_call("Floor", [@eval.Value::float(1.8)], b),
     Some(ta_int(1)),
   )
   assert_eq(
-    eval_math_call("Floor", [@eval.Value::float(-1.2)], b),
+    @builtins.eval_math_call("Floor", [@eval.Value::float(-1.2)], b),
     Some(ta_int(-2)),
   )
   assert_eq(
-    eval_math_call("Round", [@eval.Value::float(1.5)], b),
+    @builtins.eval_math_call("Round", [@eval.Value::float(1.5)], b),
     Some(ta_int(2)),
   )
   assert_eq(
-    eval_math_call("Round", [@eval.Value::float(-1.5)], b),
+    @builtins.eval_math_call("Round", [@eval.Value::float(-1.5)], b),
     Some(ta_int(-2)),
   )
   assert_eq(
-    eval_math_call("Round", [@eval.Value::float(2.5)], b),
+    @builtins.eval_math_call("Round", [@eval.Value::float(2.5)], b),
     Some(ta_int(3)),
   )
   assert_eq(
-    eval_math_call("Round", [@eval.Value::float(-2.5)], b),
+    @builtins.eval_math_call("Round", [@eval.Value::float(-2.5)], b),
     Some(ta_int(-3)),
   )
   assert_eq(
-    eval_math_call("Round", [@eval.Value::float(1.4)], b),
+    @builtins.eval_math_call("Round", [@eval.Value::float(1.4)], b),
     Some(ta_int(1)),
   )
   assert_eq(
-    eval_math_call("Round", [@eval.Value::float(-1.4)], b),
+    @builtins.eval_math_call("Round", [@eval.Value::float(-1.4)], b),
     Some(ta_int(-1)),
   )
-  assert_eq(eval_math_call("Ceil", [ta_int(7)], b), Some(ta_int(7)))
+  assert_eq(@builtins.eval_math_call("Ceil", [ta_int(7)], b), Some(ta_int(7)))
   // Large finite float -> exact BigInt
   let big_f = 1.0e25
-  match eval_math_call("Round", [@eval.Value::float(big_f)], b) {
+  match @builtins.eval_math_call("Round", [@eval.Value::float(big_f)], b) {
     Some(Int(n)) => assert_true(n > BigInt::from_int(1_000_000_000))
     _ => fail("expected Int(BigInt) for Round(1e25)")
   }
   // Pow & Sqrt
   assert_eq(
-    eval_math_call("Pow", [ta_int(2), ta_int(10)], b),
+    @builtins.eval_math_call("Pow", [ta_int(2), ta_int(10)], b),
     Some(@eval.Value::float(1024.0)),
   )
   assert_eq(
-    eval_math_call("Pow", [ta_int(2), ta_int(-3)], b),
+    @builtins.eval_math_call("Pow", [ta_int(2), ta_int(-3)], b),
     Some(@eval.Value::float(0.125)),
   )
   assert_eq(
-    eval_math_call("Pow", [ta_int(-2), ta_int(3)], b),
+    @builtins.eval_math_call("Pow", [ta_int(-2), ta_int(3)], b),
     Some(@eval.Value::float(-8.0)),
   )
   assert_eq(
-    eval_math_call("Pow", [ta_int(9), @eval.Value::float(0.5)], b),
+    @builtins.eval_math_call("Pow", [ta_int(9), @eval.Value::float(0.5)], b),
     Some(@eval.Value::float(3.0)),
   )
-  match eval_math_call("Pow", [ta_int(27), @eval.Value::float(1.0 / 3.0)], b) {
+  match
+    @builtins.eval_math_call(
+      "Pow",
+      [ta_int(27), @eval.Value::float(1.0 / 3.0)],
+      b,
+    ) {
     Some(Float(v)) => assert_true((v - 3.0).abs() < 1.0e-12)
     _ => fail("expected finite float for 27^(1/3)")
   }
   assert_true(
     ta_has_err_kind(
-      eval_math_call("Pow", [ta_int(10), ta_int(400)], b).unwrap(),
+      @builtins.eval_math_call("Pow", [ta_int(10), ta_int(400)], b).unwrap(),
       InvalidOp,
     ),
   )
   assert_true(
     ta_has_err_kind(
-      eval_math_call("Pow", [ta_int(-2), @eval.Value::float(0.5)], b).unwrap(),
+      @builtins.eval_math_call("Pow", [ta_int(-2), @eval.Value::float(0.5)], b).unwrap(),
       InvalidOp,
     ),
   )
   assert_eq(
-    eval_math_call("Sqrt", [ta_int(16)], b),
+    @builtins.eval_math_call("Sqrt", [ta_int(16)], b),
     Some(@eval.Value::float(4.0)),
   )
   assert_eq(
-    eval_math_call("Sqrt", [ta_int(0)], b),
+    @builtins.eval_math_call("Sqrt", [ta_int(0)], b),
     Some(@eval.Value::float(0.0)),
   )
   assert_true(
-    ta_has_err_kind(eval_math_call("Sqrt", [ta_int(-1)], b).unwrap(), InvalidOp),
+    ta_has_err_kind(
+      @builtins.eval_math_call("Sqrt", [ta_int(-1)], b).unwrap(),
+      InvalidOp,
+    ),
   )
 }
 
@@ -831,27 +922,28 @@ test "math MultipleOf validator exact decimal and limits" {
   let b = ta_budget()
   assert_true(
     ta_has_err_kind(
-      eval_math_call("MultipleOf", [ta_int(0)], b).unwrap(),
+      @builtins.eval_math_call("MultipleOf", [ta_int(0)], b).unwrap(),
       InvalidArg,
     ),
   )
   assert_true(
     ta_has_err_kind(
-      eval_math_call("MultipleOf", [@eval.Value::float(0.0)], b).unwrap(),
+      @builtins.eval_math_call("MultipleOf", [@eval.Value::float(0.0)], b).unwrap(),
       InvalidArg,
     ),
   )
   assert_eq(
-    validate_math_builtin("MultipleOf", [ta_int(5)], ta_int(15), b),
+    @builtins.validate_math_builtin("MultipleOf", [ta_int(5)], ta_int(15), b),
     Pass,
   )
-  match validate_math_builtin("MultipleOf", [ta_int(5)], ta_int(14), b) {
+  match
+    @builtins.validate_math_builtin("MultipleOf", [ta_int(5)], ta_int(14), b) {
     Fail(errs) => assert_eq(errs[0].kind, ValueConflict)
     _ => fail("expected ValueConflict")
   }
   // Exact decimal scaling: 0.3 is a multiple of 0.1, 1.5 of 0.5, 2 of 0.5
   assert_eq(
-    validate_math_builtin(
+    @builtins.validate_math_builtin(
       "MultipleOf",
       [@eval.Value::float(0.1)],
       @eval.Value::float(0.3),
@@ -860,7 +952,7 @@ test "math MultipleOf validator exact decimal and limits" {
     Pass,
   )
   assert_eq(
-    validate_math_builtin(
+    @builtins.validate_math_builtin(
       "MultipleOf",
       [@eval.Value::float(0.5)],
       @eval.Value::float(1.5),
@@ -869,11 +961,16 @@ test "math MultipleOf validator exact decimal and limits" {
     Pass,
   )
   assert_eq(
-    validate_math_builtin("MultipleOf", [@eval.Value::float(0.5)], ta_int(2), b),
+    @builtins.validate_math_builtin(
+      "MultipleOf",
+      [@eval.Value::float(0.5)],
+      ta_int(2),
+      b,
+    ),
     Pass,
   )
   match
-    validate_math_builtin(
+    @builtins.validate_math_builtin(
       "MultipleOf",
       [@eval.Value::float(0.3)],
       @eval.Value::float(0.7),
@@ -883,7 +980,7 @@ test "math MultipleOf validator exact decimal and limits" {
     _ => fail("expected ValueConflict for 0.7 not multiple of 0.3")
   }
   assert_eq(
-    validate_math_builtin(
+    @builtins.validate_math_builtin(
       "MultipleOf",
       [ta_int(2)],
       NumKind(@eval.NumBounds::of_kind(Int)),
@@ -897,7 +994,7 @@ test "math MultipleOf validator exact decimal and limits" {
     max_output_bytes: 10,
   })
   match
-    validate_math_builtin(
+    @builtins.validate_math_builtin(
       "MultipleOf",
       [@eval.Value::float(1.0e-50)],
       @eval.Value::float(1.0e50),
@@ -925,13 +1022,19 @@ test "struct MinFields MaxFields open vs closed" {
     ),
   )
   // Only Regular + Normal fields count -> count is 1
-  assert_eq(validate_struct_builtin("MinFields", [ta_int(1)], open_1, b), Pass)
   assert_eq(
-    validate_struct_builtin("MinFields", [ta_int(2)], open_1, b),
+    @builtins.validate_struct_builtin("MinFields", [ta_int(1)], open_1, b),
+    Pass,
+  )
+  assert_eq(
+    @builtins.validate_struct_builtin("MinFields", [ta_int(2)], open_1, b),
     Pending,
   )
-  assert_eq(validate_struct_builtin("MaxFields", [ta_int(1)], open_1, b), Pass)
-  match validate_struct_builtin("MaxFields", [ta_int(0)], open_1, b) {
+  assert_eq(
+    @builtins.validate_struct_builtin("MaxFields", [ta_int(1)], open_1, b),
+    Pass,
+  )
+  match @builtins.validate_struct_builtin("MaxFields", [ta_int(0)], open_1, b) {
     Fail(errs) => assert_eq(errs[0].kind, ValueConflict)
     _ => fail("expected ValueConflict for MaxFields(0) on 1-field open struct")
   }
@@ -944,7 +1047,8 @@ test "struct MinFields MaxFields open vs closed" {
       false,
     ),
   )
-  match validate_struct_builtin("MinFields", [ta_int(2)], closed_1, b) {
+  match
+    @builtins.validate_struct_builtin("MinFields", [ta_int(2)], closed_1, b) {
     Fail(errs) => assert_eq(errs[0].kind, ValueConflict)
     _ =>
       fail("expected ValueConflict for closed 1-field struct vs MinFields(2)")
@@ -962,12 +1066,12 @@ test "struct MinFields MaxFields open vs closed" {
     ),
   )
   assert_eq(
-    validate_struct_builtin("MinFields", [ta_int(2)], closed_opt, b),
+    @builtins.validate_struct_builtin("MinFields", [ta_int(2)], closed_opt, b),
     Pending,
   )
   assert_true(
     ta_has_err_kind(
-      eval_struct_call("MinFields", [ta_int(-1)], b).unwrap(),
+      @builtins.eval_struct_call("MinFields", [ta_int(-1)], b).unwrap(),
       InvalidArg,
     ),
   )
@@ -1021,25 +1125,25 @@ test "resource limit propagation and default/constrained arg resolution" {
   // ResourceLimit in later arg propagates even if earlier arg is invalid
   assert_true(
     ta_has_err_kind(
-      eval_strings_call("HasPrefix", [ta_int(1), rl], b).unwrap(),
+      @builtins.eval_strings_call("HasPrefix", [ta_int(1), rl], b).unwrap(),
       ResourceLimit,
     ),
   )
   assert_true(
     ta_has_err_kind(
-      eval_list_call("Contains", [ta_int(1), rl], b).unwrap(),
+      @builtins.eval_list_call("Contains", [ta_int(1), rl], b).unwrap(),
       ResourceLimit,
     ),
   )
   assert_true(
     ta_has_err_kind(
-      eval_math_call("Pow", [String("bad"), rl], b).unwrap(),
+      @builtins.eval_math_call("Pow", [String("bad"), rl], b).unwrap(),
       ResourceLimit,
     ),
   )
   assert_true(
     ta_has_err_kind(
-      eval_struct_call("MinFields", [rl], b).unwrap(),
+      @builtins.eval_struct_call("MinFields", [rl], b).unwrap(),
       ResourceLimit,
     ),
   )
@@ -1050,14 +1154,17 @@ test "resource limit propagation and default/constrained arg resolution" {
       { value: String("world"), is_default: false, },
     ]),
   )
-  assert_eq(eval_strings_call("ToUpper", [def_str], b), Some(String("HELLO")))
+  assert_eq(
+    @builtins.eval_strings_call("ToUpper", [def_str], b),
+    Some(String("HELLO")),
+  )
   let constrained_str = @eval.make_constrained(
     String("abc"),
     [Builtin("strings", "MinRunes", [ta_int(1)])],
     b,
   )
   assert_eq(
-    eval_strings_call("HasPrefix", [constrained_str, String("ab")], b),
+    @builtins.eval_strings_call("HasPrefix", [constrained_str, String("ab")], b),
     Some(Bool(true)),
   )
   let bad_constrained_str = @eval.make_constrained(
@@ -1067,7 +1174,11 @@ test "resource limit propagation and default/constrained arg resolution" {
   )
   assert_true(
     ta_has_err_kind(
-      eval_strings_call("HasPrefix", [bad_constrained_str, String("a")], b).unwrap(),
+      @builtins.eval_strings_call(
+        "HasPrefix",
+        [bad_constrained_str, String("a")],
+        b,
+      ).unwrap(),
       ValueConflict,
     ),
   )
@@ -1082,7 +1193,7 @@ test "resource limit propagation and default/constrained arg resolution" {
   })
   assert_true(
     ta_has_err_kind(
-      eval_list_call("FlattenN", [deep, ta_int(-1)], shallow_budget).unwrap(),
+      @builtins.eval_list_call("FlattenN", [deep, ta_int(-1)], shallow_budget).unwrap(),
       ResourceLimit,
     ),
   )
@@ -1105,7 +1216,7 @@ test "batch3 strings KMP budgeted search TrimSpace budget and full Unicode case"
   let low_step_limits = { ..@eval.EvalLimits::default(), max_eval_steps: 500, }
   assert_true(
     ta_has_err_kind(
-      eval_strings_call(
+      @builtins.eval_strings_call(
         "Contains",
         [String(hay), String(pat)],
         ta_budget(limits=low_step_limits),
@@ -1115,7 +1226,7 @@ test "batch3 strings KMP budgeted search TrimSpace budget and full Unicode case"
   )
   assert_true(
     ta_has_err_kind(
-      eval_strings_call(
+      @builtins.eval_strings_call(
         "Split",
         [String(hay), String(pat)],
         ta_budget(limits=low_step_limits),
@@ -1125,7 +1236,7 @@ test "batch3 strings KMP budgeted search TrimSpace budget and full Unicode case"
   )
   assert_true(
     ta_has_err_kind(
-      eval_strings_call(
+      @builtins.eval_strings_call(
         "Replace",
         [String(hay), String(pat), String("c"), ta_int(-1)],
         ta_budget(limits=low_step_limits),
@@ -1136,7 +1247,7 @@ test "batch3 strings KMP budgeted search TrimSpace budget and full Unicode case"
   // Linear O(N+M) KMP completes well within 40,000 steps (naive O(N*M) would take ~25,000,000!)
   let linear_limits = { ..@eval.EvalLimits::default(), max_eval_steps: 40000, }
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Contains",
       [String(hay), String(pat)],
       ta_budget(limits=linear_limits),
@@ -1147,7 +1258,7 @@ test "batch3 strings KMP budgeted search TrimSpace budget and full Unicode case"
   let one_byte_limits = { ..@eval.EvalLimits::default(), max_output_bytes: 1, }
   assert_true(
     ta_has_err_kind(
-      eval_strings_call(
+      @builtins.eval_strings_call(
         "TrimSpace",
         [String(" é ")],
         ta_budget(limits=one_byte_limits),
@@ -1156,7 +1267,7 @@ test "batch3 strings KMP budgeted search TrimSpace budget and full Unicode case"
     ),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "TrimSpace",
       [String(" a ")],
       ta_budget(limits=one_byte_limits),
@@ -1165,20 +1276,26 @@ test "batch3 strings KMP budgeted search TrimSpace budget and full Unicode case"
   )
   // #3: Complete Unicode simple ToLower / ToUpper across BMP + SMP
   let b = ta_budget()
-  assert_eq(eval_strings_call("ToLower", [String("Ա")], b), Some(String("ա")))
-  assert_eq(eval_strings_call("ToUpper", [String("ա")], b), Some(String("Ա")))
+  assert_eq(
+    @builtins.eval_strings_call("ToLower", [String("Ա")], b),
+    Some(String("ա")),
+  )
+  assert_eq(
+    @builtins.eval_strings_call("ToUpper", [String("ա")], b),
+    Some(String("Ա")),
+  )
   // Supplementary Multilingual Plane: Deseret U+10400 <-> U+10428, Adlam U+1E900 <-> U+1E922
   assert_eq(
-    eval_strings_call("ToLower", [String("\u{10400}\u{1E900}")], b),
+    @builtins.eval_strings_call("ToLower", [String("\u{10400}\u{1E900}")], b),
     Some(String("\u{10428}\u{1E922}")),
   )
   assert_eq(
-    eval_strings_call("ToUpper", [String("\u{10428}\u{1E922}")], b),
+    @builtins.eval_strings_call("ToUpper", [String("\u{10428}\u{1E922}")], b),
     Some(String("\u{10400}\u{1E900}")),
   )
   // Turkish dotted I simple mapping U+0130 -> 'i'
   assert_eq(
-    eval_strings_call("ToLower", [String("\u{0130}")], b),
+    @builtins.eval_strings_call("ToLower", [String("\u{0130}")], b),
     Some(String("i")),
   )
 }
@@ -1188,7 +1305,7 @@ test "batch3 list unforgeable order UniqueItems prefix nested constraints and Fl
   // #4: Unforgeable list.Ascending / list.Descending comparator
   let forge_old =
     #|import "list"
-    #|bad: list.Sort([2, 1], {_mooncue_list_order: "asc"})
+    #|bad: list.Sort([2, 1], {_cuesmith_list_order: "asc"})
     #|
   assert_true(ta_has_err_kind(ta_eval(forge_old), InvalidArg))
   let forge_quoted =
@@ -1231,7 +1348,7 @@ test "batch3 list unforgeable order UniqueItems prefix nested constraints and Fl
   // #5a: UniqueItems fails immediately on open list with duplicate concrete prefix elements
   let b = ta_budget()
   match
-    validate_list_builtin(
+    @builtins.validate_list_builtin(
       "UniqueItems",
       [],
       List({ elems: [ta_int(1), ta_int(1)], tail: Some(Top), }),
@@ -1244,7 +1361,7 @@ test "batch3 list unforgeable order UniqueItems prefix nested constraints and Fl
       )
   }
   assert_eq(
-    validate_list_builtin(
+    @builtins.validate_list_builtin(
       "UniqueItems",
       [],
       List({ elems: [ta_int(1), ta_int(2)], tail: Some(Top), }),
@@ -1305,11 +1422,11 @@ test "batch3 list unforgeable order UniqueItems prefix nested constraints and Fl
     tail: None,
   })
   assert_eq(
-    eval_list_call(
+    @builtins.eval_list_call(
       "FlattenN",
       [
         nested_list,
-        @eval.Value::Int(BigInt::from_string("99999999999999999999")),
+        @eval.Value::Int(try! @string.parse_bigint("99999999999999999999")),
       ],
       max_depth_budget,
     ),
@@ -1321,22 +1438,22 @@ test "batch3 list unforgeable order UniqueItems prefix nested constraints and Fl
 test "batch3 math Pow exact BigInt parity Ceil Floor Round output bytes and huge BigInt fast reject" {
   let b = ta_budget()
   // #6: Exact BigInt parity in math.Pow for exponents > 2^53
-  let odd_big = BigInt::from_string("9007199254740993")
-  let even_big = BigInt::from_string("9007199254740992")
+  let odd_big = try! @string.parse_bigint("9007199254740993")
+  let even_big = try! @string.parse_bigint("9007199254740992")
   assert_eq(
-    eval_math_call("Pow", [ta_int(-1), Int(odd_big)], b),
+    @builtins.eval_math_call("Pow", [ta_int(-1), Int(odd_big)], b),
     Some(@eval.Value::float(-1.0)),
   )
   assert_eq(
-    eval_math_call("Pow", [ta_int(-1), Int(even_big)], b),
+    @builtins.eval_math_call("Pow", [ta_int(-1), Int(even_big)], b),
     Some(@eval.Value::float(1.0)),
   )
   assert_eq(
-    eval_math_call("Pow", [ta_int(-1), Int(-odd_big)], b),
+    @builtins.eval_math_call("Pow", [ta_int(-1), Int(-odd_big)], b),
     Some(@eval.Value::float(-1.0)),
   )
   assert_eq(
-    eval_math_call("Pow", [ta_int(-1), Int(-even_big)], b),
+    @builtins.eval_math_call("Pow", [ta_int(-1), Int(-even_big)], b),
     Some(@eval.Value::float(1.0)),
   )
   let pow_src =
@@ -1352,7 +1469,7 @@ test "batch3 math Pow exact BigInt parity Ceil Floor Round output bytes and huge
   // #7: Exact output-bytes check for Ceil / Floor / Round on both Int and Float branches
   let one_byte_limits = { ..@eval.EvalLimits::default(), max_output_bytes: 1, }
   assert_eq(
-    eval_math_call(
+    @builtins.eval_math_call(
       "Ceil",
       [@eval.Value::float(0.1)],
       ta_budget(limits=one_byte_limits),
@@ -1360,7 +1477,7 @@ test "batch3 math Pow exact BigInt parity Ceil Floor Round output bytes and huge
     Some(ta_int(1)),
   )
   assert_eq(
-    eval_math_call(
+    @builtins.eval_math_call(
       "Ceil",
       [@eval.Value::float(9.0)],
       ta_budget(limits=one_byte_limits),
@@ -1369,7 +1486,7 @@ test "batch3 math Pow exact BigInt parity Ceil Floor Round output bytes and huge
   )
   assert_true(
     ta_has_err_kind(
-      eval_math_call(
+      @builtins.eval_math_call(
         "Ceil",
         [@eval.Value::float(10.0)],
         ta_budget(limits=one_byte_limits),
@@ -1379,7 +1496,7 @@ test "batch3 math Pow exact BigInt parity Ceil Floor Round output bytes and huge
   )
   assert_true(
     ta_has_err_kind(
-      eval_math_call(
+      @builtins.eval_math_call(
         "Floor",
         [@eval.Value::float(-1.0)],
         ta_budget(limits=one_byte_limits),
@@ -1389,22 +1506,33 @@ test "batch3 math Pow exact BigInt parity Ceil Floor Round output bytes and huge
   )
   assert_true(
     ta_has_err_kind(
-      eval_math_call("Round", [ta_int(123)], ta_budget(limits=one_byte_limits)).unwrap(),
+      @builtins.eval_math_call(
+        "Round",
+        [ta_int(123)],
+        ta_budget(limits=one_byte_limits),
+      ).unwrap(),
       ResourceLimit,
     ),
   )
   assert_eq(
-    eval_math_call("Round", [ta_int(0)], ta_budget(limits=one_byte_limits)),
+    @builtins.eval_math_call(
+      "Round",
+      [ta_int(0)],
+      ta_budget(limits=one_byte_limits),
+    ),
     Some(ta_int(0)),
   )
   // Non-blocking: huge BigInt with bit_length > 1024 rejected in O(1) without decimal string allocation
   let huge = BigInt::from_int(1) << 20000
   assert_true(
-    ta_has_err_kind(eval_math_call("Sqrt", [Int(huge)], b).unwrap(), InvalidOp),
+    ta_has_err_kind(
+      @builtins.eval_math_call("Sqrt", [Int(huge)], b).unwrap(),
+      InvalidOp,
+    ),
   )
   assert_true(
     ta_has_err_kind(
-      eval_math_call("Pow", [Int(huge), ta_int(2)], b).unwrap(),
+      @builtins.eval_math_call("Pow", [Int(huge), ta_int(2)], b).unwrap(),
       InvalidOp,
     ),
   )
@@ -1415,7 +1543,7 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
   // 1a. Impossible-match fast path: 1 remaining step returns immediately without building LPS
   let one_step_limits = { ..@eval.EvalLimits::default(), max_eval_steps: 1, }
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Contains",
       [String(""), String("ab")],
       ta_budget(limits=one_step_limits),
@@ -1423,7 +1551,7 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
     Some(Bool(false)),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Split",
       [String(""), String("ab")],
       ta_budget(limits=one_step_limits),
@@ -1431,7 +1559,7 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
     Some(List({ elems: [String("")], tail: None, })),
   )
   assert_eq(
-    eval_strings_call(
+    @builtins.eval_strings_call(
       "Replace",
       [String(""), String("ab"), String("c"), ta_int(-1)],
       ta_budget(limits=one_step_limits),
@@ -1447,7 +1575,7 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
   let tiny_step_limits = { ..@eval.EvalLimits::default(), max_eval_steps: 5, }
   assert_true(
     ta_has_err_kind(
-      eval_strings_call(
+      @builtins.eval_strings_call(
         "Contains",
         [String(big_str), String(big_str)],
         ta_budget(limits=tiny_step_limits),
@@ -1457,7 +1585,7 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
   )
   assert_true(
     ta_has_err_kind(
-      eval_strings_call(
+      @builtins.eval_strings_call(
         "Split",
         [String(big_str), String(big_str)],
         ta_budget(limits=tiny_step_limits),
@@ -1467,7 +1595,7 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
   )
   assert_true(
     ta_has_err_kind(
-      eval_strings_call(
+      @builtins.eval_strings_call(
         "Replace",
         [String(big_str), String(big_str), String("b"), ta_int(-1)],
         ta_budget(limits=tiny_step_limits),
@@ -1487,7 +1615,7 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
     tail: Some(Top),
   })
   assert_eq(
-    validate_list_builtin("UniqueItems", [], open_outer_list, b),
+    @builtins.validate_list_builtin("UniqueItems", [], open_outer_list, b),
     Pending,
   )
   let open_constrained_outer = @eval.make_constrained(
@@ -1498,7 +1626,7 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
   let validated_open = @eval.validate_determined_constraints(
     open_constrained_outer,
     b,
-    validator=validate_builtin,
+    validator=@builtins.validate_builtin,
   )
   assert_eq(@eval.collect_errors(validated_open), [])
   let open_nested_src =
@@ -1520,7 +1648,7 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
   // Direct call: open nested element -> Incomplete; concrete duplicate prefix -> Bool(false)
   assert_true(
     ta_has_err_kind(
-      eval_list_call(
+      @builtins.eval_list_call(
         "UniqueItems",
         [List({ elems: [open_nested_elem], tail: None, })],
         b,
@@ -1529,7 +1657,7 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
     ),
   )
   assert_eq(
-    eval_list_call(
+    @builtins.eval_list_call(
       "UniqueItems",
       [List({ elems: [ta_int(1), ta_int(1), open_nested_elem], tail: None, })],
       b,

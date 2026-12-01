@@ -1,5 +1,5 @@
 ///|
-fn utf8_char_byte_len(ch : Char) -> Int {
+fn utf8_char_byte_len(ch : Char) -> Int32 {
   let code = ch.to_int()
   if code <= 0x7F {
     1
@@ -13,7 +13,7 @@ fn utf8_char_byte_len(ch : Char) -> Int {
 }
 
 ///|
-fn utf8_string_byte_len(s : String) -> Int {
+fn utf8_string_byte_len(s : String) -> Int32 {
   let mut n = 0
   for ch in s {
     n += utf8_char_byte_len(ch)
@@ -22,7 +22,7 @@ fn utf8_string_byte_len(s : String) -> Int {
 }
 
 ///|
-fn error_kind_rank(kind : @eval.CueErrorKind) -> Int {
+fn error_kind_rank(kind : @eval.CueErrorKind) -> Int32 {
   match kind {
     SyntaxError => 0
     TypeConflict => 1
@@ -42,18 +42,18 @@ fn error_kind_rank(kind : @eval.CueErrorKind) -> Int {
 }
 
 ///|
-fn hash_mix(h : Int, v : Int) -> Int {
+fn hash_mix(h : Int32, v : Int32) -> Int32 {
   (h ^ v) * 16777619
 }
 
 ///|
-const RESOURCE_SCAN_MAX_VISITS : Int = 10_000
+const RESOURCE_SCAN_MAX_VISITS : Int32 = 10_000
 
 ///|
-const RESOURCE_SCAN_MIN_DEPTH : Int = 128
+const RESOURCE_SCAN_MIN_DEPTH : Int32 = 128
 
 ///|
-fn hash_string_fnv1a(h0 : Int, s : String) -> Int {
+fn hash_string_fnv1a(h0 : Int32, s : String) -> Int32 {
   let len = s.length()
   let mut h = hash_mix(h0, len)
   for i in 0..<len {
@@ -63,7 +63,7 @@ fn hash_string_fnv1a(h0 : Int, s : String) -> Int {
 }
 
 ///|
-fn cue_error_hash(err : @eval.CueError) -> Int {
+fn cue_error_hash(err : @eval.CueError) -> Int32 {
   let mut h = hash_mix(-2128831035, error_kind_rank(err.kind))
   h = hash_mix(h, err.path.length())
   for seg in err.path {
@@ -87,7 +87,7 @@ fn cue_error_hash(err : @eval.CueError) -> Int {
 ///|
 fn dedup_errors(errs : Array[@eval.CueError]) -> Array[@eval.CueError] {
   let out : Array[@eval.CueError] = []
-  let buckets : Map[Int, Array[@eval.CueError]] = Map(
+  let buckets : Map[Int32, Array[@eval.CueError]] = Map(
     [],
     capacity=errs.length(),
   )
@@ -119,7 +119,7 @@ fn has_resource_limit_error(errs : Array[@eval.CueError]) -> Bool {
 }
 
 ///|
-fn resource_scan_depth(budget : @eval.EvalBudget) -> Int {
+fn resource_scan_depth(budget : @eval.EvalBudget) -> Int32 {
   let d = budget.limits().max_depth
   if d > RESOURCE_SCAN_MIN_DEPTH {
     d
@@ -175,7 +175,7 @@ fn scan_constraints_for_resource_limit(
 }
 
 ///|
-fn hex_lower(n : Int) -> Char {
+fn hex_lower(n : Int32) -> Char {
   match n & 0xF {
     0 => '0'
     1 => '1'
@@ -524,11 +524,11 @@ priv struct JsonWriter {
   buf : StringBuilder
   mut byte_len : Int64
   budget : @eval.EvalBudget
-  indent : Int
+  indent : Int32
 }
 
 ///|
-fn JsonWriter::new(budget : @eval.EvalBudget, indent : Int) -> JsonWriter {
+fn JsonWriter::new(budget : @eval.EvalBudget, indent : Int32) -> JsonWriter {
   { buf: StringBuilder(), byte_len: 0L, budget, indent, }
 }
 
@@ -603,7 +603,7 @@ fn JsonWriter::write_spaces(
 }
 
 ///|
-fn pow10_bigint(exp : Int) -> BigInt {
+fn pow10_bigint(exp : Int32) -> BigInt {
   let mut result = 1N
   let mut base = 10N
   let mut e = exp
@@ -620,7 +620,7 @@ fn pow10_bigint(exp : Int) -> BigInt {
 }
 
 ///|
-fn mul_log10_2_floor_lower(b : Int) -> Int64 {
+fn mul_log10_2_floor_lower(b : Int32) -> Int64 {
   if b <= 0 {
     return 0L
   }
@@ -629,7 +629,7 @@ fn mul_log10_2_floor_lower(b : Int) -> Int64 {
 }
 
 ///|
-fn mul_log10_2_floor_upper(b : Int) -> Int64 {
+fn mul_log10_2_floor_upper(b : Int32) -> Int64 {
   if b <= 0 {
     return 0L
   }
@@ -712,7 +712,7 @@ fn JsonWriter::write_json_string(
 }
 
 ///|
-fn base64_char(idx : Int) -> Char {
+fn base64_char(idx : Int32) -> Char {
   let i = idx & 0x3F
   if i < 26 {
     (65 + i).to_char().unwrap()
@@ -781,7 +781,7 @@ fn format_json_float(d : Double) -> Result[String, @eval.CueError] {
 fn JsonWriter::write_value(
   self : JsonWriter,
   val : @eval.Value,
-  level : Int,
+  level : Int32,
 ) -> Unit raise ExportFail {
   match self.budget.enter_depth() {
     Err(e) => raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
@@ -893,7 +893,7 @@ fn JsonWriter::write_value(
 pub fn export_json_value_with_budget(
   val : @eval.Value,
   budget : @eval.EvalBudget,
-  indent? : Int,
+  indent? : Int32,
   validator? : (
     String,
     String,
@@ -928,7 +928,7 @@ pub fn export_json_value_with_budget(
 pub fn export_json_value(
   val : @eval.Value,
   limits? : @eval.EvalLimits,
-  indent? : Int,
+  indent? : Int32,
   validator? : (
     String,
     String,
@@ -953,12 +953,12 @@ priv suberror JsonParseFail {
 ///|
 priv struct StrictJsonParser {
   chars : Array[Char]
-  mut idx : Int
-  mut offset : Int
-  mut line : Int
-  mut col : Int
+  mut idx : Int32
+  mut offset : Int32
+  mut line : Int32
+  mut col : Int32
   budget : @eval.EvalBudget
-  mut nodes : Int
+  mut nodes : Int32
 }
 
 ///|
@@ -1040,7 +1040,7 @@ fn StrictJsonParser::skip_ws(self : StrictJsonParser) -> Unit {
 }
 
 ///|
-fn json_hex_val(ch : Char) -> Int? {
+fn json_hex_val(ch : Char) -> Int32? {
   let code = ch.to_int()
   if code >= 48 && code <= 57 {
     Some(code - 48)
@@ -1057,7 +1057,7 @@ fn json_hex_val(ch : Char) -> Int? {
 fn StrictJsonParser::parse_u4(
   self : StrictJsonParser,
   esc_start : @syntax.Position,
-) -> Int raise JsonParseFail {
+) -> Int32 raise JsonParseFail {
   let mut val = 0
   for _ in 0..<4 {
     match self.advance() {
@@ -1506,7 +1506,7 @@ fn JsonIndentWriter::write_char(
 ///|
 fn JsonIndentWriter::write_newline_indent(
   self : JsonIndentWriter,
-  level : Int,
+  level : Int32,
 ) -> Unit raise ExportFail {
   let lvl = if level > 0 { level.to_int64() } else { 0L }
   self.reserve_bytes(1L)
@@ -1769,7 +1769,7 @@ fn write_field_label(buf : StringBuilder, f : @eval.StructField) -> Unit {
 }
 
 ///|
-fn write_cue_indent(buf : StringBuilder, level : Int) -> Unit {
+fn write_cue_indent(buf : StringBuilder, level : Int32) -> Unit {
   for _ in 0..<level {
     buf.write_string("  ")
   }
@@ -1779,7 +1779,7 @@ fn write_cue_indent(buf : StringBuilder, level : Int) -> Unit {
 fn write_allowed_set(
   buf : StringBuilder,
   rule : @eval.AllowedSet,
-  level : Int,
+  level : Int32,
 ) -> Unit {
   if rule.allow_all {
     buf.write_string("{...}")
@@ -1815,7 +1815,7 @@ fn write_allowed_set(
 fn write_struct_body(
   buf : StringBuilder,
   s : @eval.StructValue,
-  level : Int,
+  level : Int32,
 ) -> Unit {
   let has_entries = !s.fields.is_empty() ||
     !s.patterns.is_empty() ||
@@ -1883,7 +1883,7 @@ fn short_pkg_name(pkg : String) -> String {
 fn write_validator_constraint(
   buf : StringBuilder,
   c : @eval.ValidatorConstraint,
-  level : Int,
+  level : Int32,
 ) -> Unit {
   match c {
     MatchN(count_c, pats) => {
@@ -1948,7 +1948,7 @@ fn detect_list_comparator(s : @eval.StructValue) -> String? {
 fn write_formatted_value(
   buf : StringBuilder,
   val : @eval.Value,
-  level : Int,
+  level : Int32,
 ) -> Unit {
   match val {
     Top => buf.write_char('_')
@@ -2179,7 +2179,7 @@ fn CueFormatWriter::write_utf8(
 ///|
 fn CueFormatWriter::write_indent(
   self : CueFormatWriter,
-  level : Int,
+  level : Int32,
 ) -> Unit raise ExportFail {
   if level <= 0 {
     return
@@ -2416,7 +2416,7 @@ fn CueFormatWriter::write_field_label(
 fn CueFormatWriter::write_allowed_set(
   self : CueFormatWriter,
   rule : @eval.AllowedSet,
-  level : Int,
+  level : Int32,
 ) -> Unit raise ExportFail {
   if rule.allow_all {
     self.write_ascii("{...}")
@@ -2452,7 +2452,7 @@ fn CueFormatWriter::write_allowed_set(
 fn CueFormatWriter::write_struct_body(
   self : CueFormatWriter,
   s : @eval.StructValue,
-  level : Int,
+  level : Int32,
 ) -> Unit raise ExportFail {
   let has_entries = !s.fields.is_empty() ||
     !s.patterns.is_empty() ||
@@ -2503,7 +2503,7 @@ fn CueFormatWriter::write_struct_body(
 fn CueFormatWriter::write_validator_constraint(
   self : CueFormatWriter,
   c : @eval.ValidatorConstraint,
-  level : Int,
+  level : Int32,
 ) -> Unit raise ExportFail {
   match self.budget.consume_step() {
     Err(e) => raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
@@ -2552,7 +2552,7 @@ fn CueFormatWriter::write_validator_constraint(
 fn CueFormatWriter::write_value(
   self : CueFormatWriter,
   val : @eval.Value,
-  level : Int,
+  level : Int32,
 ) -> Unit raise ExportFail {
   match self.budget.consume_step() {
     Err(e) => raise ExportFail(@eval.CueError::new(ResourceLimit, e.message()))
@@ -2890,7 +2890,7 @@ fn CueFormatWriter::write_imports_header(
 pub fn format_value_with_budget(
   val : @eval.Value,
   budget : @eval.EvalBudget,
-  include_imports? : Bool = false,
+  include_imports~ : Bool = false,
 ) -> Result[String, Array[@eval.CueError]] {
   try {
     let (sorted_pkgs, pkg_aliases) = if include_imports {

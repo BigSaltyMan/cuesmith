@@ -2,10 +2,10 @@
 priv struct InterpFrame {
   is_bytes : Bool
   is_multiline : Bool
-  hashes : Int
+  hashes : Int32
   expected_indent : Array[Char]?
   lit_start : Position
-  mut paren_depth : Int
+  mut paren_depth : Int32
 }
 
 ///|
@@ -94,10 +94,10 @@ fn LitBuf::into_interp_end(self : LitBuf) -> TokenKind {
 ///|
 priv struct Lexer {
   chars : Array[Char]
-  mut index : Int
-  mut offset : Int
-  mut line : Int
-  mut column : Int
+  mut index : Int32
+  mut offset : Int32
+  mut line : Int32
+  mut column : Int32
   interp_stack : Array[InterpFrame]
   comments : Array[Comment]
 }
@@ -116,7 +116,7 @@ fn Lexer::new(source : String) -> Lexer {
 }
 
 ///|
-fn utf8_char_len(ch : Char) -> Int {
+fn utf8_char_len(ch : Char) -> Int32 {
   let code = ch.to_int()
   if code < 0x80 {
     1
@@ -144,7 +144,7 @@ fn Lexer::peek(self : Lexer) -> Char? {
 }
 
 ///|
-fn Lexer::peek_at(self : Lexer, delta : Int) -> Char? {
+fn Lexer::peek_at(self : Lexer, delta : Int32) -> Char? {
   let target = self.index + delta
   if target >= 0 && target < self.chars.length() {
     Some(self.chars[target])
@@ -183,7 +183,7 @@ fn is_hex_digit(ch : Char) -> Bool {
 }
 
 ///|
-fn hex_digit_value(ch : Char) -> Int? {
+fn hex_digit_value(ch : Char) -> Int32? {
   if ch >= '0' && ch <= '9' {
     Some(ch.to_int() - '0'.to_int())
   } else if ch >= 'a' && ch <= 'f' {
@@ -201,7 +201,7 @@ fn is_octal_digit(ch : Char) -> Bool {
 }
 
 ///|
-fn octal_digit_value(ch : Char) -> Int? {
+fn octal_digit_value(ch : Char) -> Int32? {
   if ch >= '0' && ch <= '7' {
     Some(ch.to_int() - '0'.to_int())
   } else {
@@ -365,7 +365,7 @@ fn Lexer::scan_digits_with_underscores(
   self : Lexer,
   buf : StringBuilder,
   is_digit : (Char) -> Bool,
-) -> (Int, Bool) {
+) -> (Int32, Bool) {
   let mut count = 0
   let mut prev_underscore = false
   let mut bad_underscore = false
@@ -626,8 +626,8 @@ fn Lexer::finish_number_suffix(
 ///|
 fn matches_hashes_chars(
   chars : Array[Char],
-  start_idx : Int,
-  hashes : Int,
+  start_idx : Int32,
+  hashes : Int32,
 ) -> Bool {
   if start_idx + hashes > chars.length() {
     return false
@@ -643,9 +643,9 @@ fn matches_hashes_chars(
 ///|
 fn matches_closing_multiline_chars(
   chars : Array[Char],
-  start_idx : Int,
+  start_idx : Int32,
   quote : Char,
-  hashes : Int,
+  hashes : Int32,
 ) -> Bool {
   if start_idx + 3 + hashes > chars.length() {
     return false
@@ -659,9 +659,9 @@ fn matches_closing_multiline_chars(
 ///|
 fn skip_attr_quoted_in_prescan(
   chars : Array[Char],
-  start_idx : Int,
-  hashes : Int,
-) -> Int {
+  start_idx : Int32,
+  hashes : Int32,
+) -> Int32 {
   let mut i = start_idx + hashes
   if i >= chars.length() {
     return i
@@ -710,7 +710,7 @@ fn skip_attr_quoted_in_prescan(
 }
 
 ///|
-fn skip_attr_in_prescan(chars : Array[Char], start_idx : Int) -> Int {
+fn skip_attr_in_prescan(chars : Array[Char], start_idx : Int32) -> Int32 {
   let mut i = start_idx
   let delim_stack : Array[Char] = []
   while i < chars.length() {
@@ -756,10 +756,10 @@ fn skip_attr_in_prescan(chars : Array[Char], start_idx : Int) -> Int {
 ///|
 fn skip_lit_in_prescan(
   chars : Array[Char],
-  start_idx : Int,
-  hashes : Int,
-  max_nest : Int,
-) -> Int {
+  start_idx : Int32,
+  hashes : Int32,
+  max_nest : Int32,
+) -> Int32 {
   if max_nest <= 0 {
     return chars.length()
   }
@@ -831,9 +831,9 @@ fn skip_lit_in_prescan(
 ///|
 fn skip_interp_expr(
   chars : Array[Char],
-  start_idx : Int,
-  max_nest : Int,
-) -> Int {
+  start_idx : Int32,
+  max_nest : Int32,
+) -> Int32 {
   if max_nest <= 0 {
     return chars.length()
   }
@@ -887,9 +887,9 @@ fn skip_interp_expr(
 ///|
 fn prescan_multiline_indent(
   chars : Array[Char],
-  start_idx : Int,
+  start_idx : Int32,
   quote : Char,
-  hashes : Int,
+  hashes : Int32,
 ) -> Array[Char]? {
   let mut i = start_idx
   let mut at_line_start = true
@@ -952,16 +952,20 @@ fn prescan_multiline_indent(
 }
 
 ///|
-fn Lexer::matches_hashes_at(self : Lexer, delta : Int, hashes : Int) -> Bool {
+fn Lexer::matches_hashes_at(
+  self : Lexer,
+  delta : Int32,
+  hashes : Int32,
+) -> Bool {
   matches_hashes_chars(self.chars, self.index + delta, hashes)
 }
 
 ///|
 fn Lexer::matches_closing_multiline_at(
   self : Lexer,
-  delta : Int,
+  delta : Int32,
   quote : Char,
-  hashes : Int,
+  hashes : Int32,
 ) -> Bool {
   matches_closing_multiline_chars(self.chars, self.index + delta, quote, hashes)
 }
@@ -970,7 +974,7 @@ fn Lexer::matches_closing_multiline_at(
 fn Lexer::peek_is_closing_multiline_line(
   self : Lexer,
   quote : Char,
-  hashes : Int,
+  hashes : Int32,
 ) -> Bool {
   let mut d = 0
   while self.peek_at(d) == Some(' ') || self.peek_at(d) == Some('\t') {
@@ -997,7 +1001,7 @@ fn Lexer::consume_closing_multiline(
   self : Lexer,
   raw : StringBuilder,
   quote : Char,
-  hashes : Int,
+  hashes : Int32,
 ) -> Unit {
   for _i = 0; _i < 3; _i = _i + 1 {
     let _ = self.advance()
@@ -1045,7 +1049,7 @@ fn unterminated_kind(is_bytes : Bool) -> LexErrorKind {
 fn Lexer::decode_unicode_escape(
   self : Lexer,
   esc_start : Position,
-  digits : Int,
+  digits : Int32,
   raw : StringBuilder,
 ) -> Result[Char, LexError] {
   let label = if digits == 4 { "\\u" } else { "\\U" }
@@ -1287,7 +1291,7 @@ fn Lexer::lex_string_or_bytes(
   self : Lexer,
   start : Position,
   is_bytes : Bool,
-  hashes : Int,
+  hashes : Int32,
 ) -> Result[Token, LexError] {
   let quote = if is_bytes { '\'' } else { '"' }
   let raw = StringBuilder()
@@ -1340,7 +1344,7 @@ fn Lexer::scan_single_line_chunk(
   self : Lexer,
   token_start : Position,
   is_bytes : Bool,
-  hashes : Int,
+  hashes : Int32,
   is_continuation : Bool,
   lit_start : Position,
   raw : StringBuilder,
@@ -1433,7 +1437,7 @@ fn Lexer::scan_multiline_chunk(
   self : Lexer,
   token_start : Position,
   is_bytes : Bool,
-  hashes : Int,
+  hashes : Int32,
   is_continuation : Bool,
   expected_indent : Array[Char]?,
   at_line_start_init : Bool,
@@ -1627,7 +1631,7 @@ fn Lexer::scan_attr_quoted(
   self : Lexer,
   raw : StringBuilder,
   body : StringBuilder,
-  hashes : Int,
+  hashes : Int32,
 ) -> Bool {
   for _i = 0; _i < hashes; _i = _i + 1 {
     let _ = self.advance()

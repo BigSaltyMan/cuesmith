@@ -11,8 +11,8 @@ priv struct MockEnv {
 
 ///|
 fn MockEnv::new(
-  files? : Array[(String, String)] = [],
-  stdin? : String = "",
+  files~ : Array[(String, String)] = [],
+  stdin~ : String = "",
 ) -> MockEnv {
   let map : Map[String, String] = Map([])
   for pair in files {
@@ -31,7 +31,7 @@ fn MockEnv::new(
 
 ///|
 fn MockEnv::io(self : MockEnv) -> @cli.CliIo {
-  let utf8_len = fn(s : String) -> Int {
+  let utf8_len = fn(s : String) -> Int32 {
     let mut n = 0
     for ch in s {
       let c = ch.to_int()
@@ -97,16 +97,16 @@ fn MockEnv::io(self : MockEnv) -> @cli.CliIo {
 test "cli: version, help, and unknown command exit codes" {
   let env1 = MockEnv::new()
   assert_eq(@cli.run_cli(["version"], env1.io()), 0)
-  assert_eq(env1.stdout.to_string(), "mooncue 0.1.0\n")
+  assert_eq(env1.stdout.to_string(), "cuesmith 0.1.0\n")
   let env2 = MockEnv::new()
   assert_eq(@cli.run_cli(["--version"], env2.io()), 0)
-  assert_eq(env2.stdout.to_string(), "mooncue 0.1.0\n")
+  assert_eq(env2.stdout.to_string(), "cuesmith 0.1.0\n")
   let env3 = MockEnv::new()
   assert_eq(@cli.run_cli(["help"], env3.io()), 0)
   assert_true(env3.stdout.to_string().contains("Commands:"))
   let env4 = MockEnv::new()
   assert_eq(@cli.run_cli(["eval", "--help"], env4.io()), 0)
-  assert_true(env4.stdout.to_string().contains("mooncue eval"))
+  assert_true(env4.stdout.to_string().contains("cuesmith eval"))
   let env5 = MockEnv::new()
   assert_eq(@cli.run_cli(["bogus"], env5.io()), 2)
   assert_true(env5.stderr.to_string().contains("unknown command"))
@@ -476,14 +476,14 @@ test "cli flags, stderr escalation, indent validation, version and help" {
   assert_eq(@cli.run_cli(["help", "unknown"], env6.io()), 2)
   let env7 = MockEnv::new()
   assert_eq(@cli.run_cli(["help", "vet"], env7.io()), 0)
-  assert_true(env7.stdout.to_string().contains("mooncue vet"))
+  assert_true(env7.stdout.to_string().contains("cuesmith vet"))
 }
 
 ///|
 test "cli vet: TooLarge exhausts cumulative read budget for subsequent files" {
   // Two >1 MiB JSON files: first exhausts the 1 MiB budget via TooLarge,
   // second MUST receive max_bytes == 0 and cannot reuse the full budget.
-  let recorded : Array[(String, Int)] = []
+  let recorded : Array[(String, Int32)] = []
   let stdout = StringBuilder()
   let stderr = StringBuilder()
   let oversized_len = 1048577
@@ -519,7 +519,7 @@ test "cli vet: TooLarge exhausts cumulative read budget for subsequent files" {
   assert_true(out.contains("\"kind\":\"ResourceLimit\""))
   assert_eq(stderr.to_string(), "")
   // Also verify Ok(content) exceeding budget.remaining exhausts budget to 0
-  let recorded2 : Array[(String, Int)] = []
+  let recorded2 : Array[(String, Int32)] = []
   let stdout2 = StringBuilder()
   let io2 : @cli.CliIo = {
     read_file: fn(path, max_bytes) {
@@ -623,7 +623,7 @@ test "cli fmt: prior stderr write failure is not masked by later read error" {
   let base1 = MockEnv::new(files=[("bad1.cue", "a: [\n")])
   base1.bad_utf8["bad2.cue"] = "invalid byte 0xFF"
   let base_io1 = base1.io()
-  let stderr_calls1 : Ref[Int] = { val: 0, }
+  let stderr_calls1 : Ref[Int32] = { val: 0, }
   let io1 : @cli.CliIo = {
     ..base_io1,
     write_stderr: fn(s) {
@@ -645,7 +645,7 @@ test "cli fmt: prior stderr write failure is not masked by later read error" {
     ("big2.cue", "x: 12345678901234567890\n"),
   ])
   let base_io2 = base2.io()
-  let stderr_calls2 : Ref[Int] = { val: 0, }
+  let stderr_calls2 : Ref[Int32] = { val: 0, }
   let io2 : @cli.CliIo = {
     ..base_io2,
     write_stderr: fn(s) {
@@ -671,7 +671,7 @@ test "cli fmt: prior stderr write failure is not masked by later read error" {
 test "cli vet: InvalidUtf8 deducts bytes read from cumulative read budget" {
   // (a) Two 1 MiB (1048576-byte) files returning InvalidUtf8(..., 1048576):
   //     file 1 receives max_bytes == 1048576, file 2 receives max_bytes == 0.
-  let recorded1 : Array[(String, Int)] = []
+  let recorded1 : Array[(String, Int32)] = []
   let stdout1 = StringBuilder()
   let stderr1 = StringBuilder()
   let io1 : @cli.CliIo = {
@@ -707,7 +707,7 @@ test "cli vet: InvalidUtf8 deducts bytes read from cumulative read budget" {
   assert_eq(stderr1.to_string(), "")
   // (b) Partial deduction: file 1 returns InvalidUtf8(..., 600000) ->
   //     file 2 receives max_bytes == 1048576 - 600000 (448576).
-  let recorded2 : Array[(String, Int)] = []
+  let recorded2 : Array[(String, Int32)] = []
   let stdout2 = StringBuilder()
   let stderr2 = StringBuilder()
   let io2 : @cli.CliIo = {
@@ -1225,14 +1225,14 @@ test "cli export-schema & help: errors, cumulative budget, stderr escalation, an
   assert_true(env_h1.stdout.to_string().contains("export-schema"))
   let env_h2 = MockEnv::new()
   assert_eq(@cli.run_cli(["help", "import-schema"], env_h2.io()), 0)
-  assert_true(env_h2.stdout.to_string().contains("mooncue import-schema"))
+  assert_true(env_h2.stdout.to_string().contains("cuesmith import-schema"))
   let env_h3 = MockEnv::new()
   assert_eq(@cli.run_cli(["help", "export-schema"], env_h3.io()), 0)
-  assert_true(env_h3.stdout.to_string().contains("mooncue export-schema"))
+  assert_true(env_h3.stdout.to_string().contains("cuesmith export-schema"))
   let env_h4 = MockEnv::new()
   assert_eq(@cli.run_cli(["import-schema", "-h"], env_h4.io()), 0)
-  assert_true(env_h4.stdout.to_string().contains("mooncue import-schema"))
+  assert_true(env_h4.stdout.to_string().contains("cuesmith import-schema"))
   let env_h5 = MockEnv::new()
   assert_eq(@cli.run_cli(["export-schema", "--help"], env_h5.io()), 0)
-  assert_true(env_h5.stdout.to_string().contains("mooncue export-schema"))
+  assert_true(env_h5.stdout.to_string().contains("cuesmith export-schema"))
 }

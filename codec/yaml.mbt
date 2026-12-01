@@ -47,8 +47,8 @@ priv suberror YamlParseFail {
 
 ///|
 fn bump_yaml_ast_nodes(
-  count : Ref[Int],
-  add : Int,
+  count : Ref[Int32],
+  add : Int32,
   budget : @eval.EvalBudget,
 ) -> Unit raise YamlParseFail {
   let max_nodes = budget.limits().max_ast_nodes
@@ -68,7 +68,7 @@ fn bump_yaml_ast_nodes(
 fn yaml_node_to_expr_with_budget(
   node : YamlNode,
   budget : @eval.EvalBudget,
-  count : Ref[Int],
+  count : Ref[Int32],
 ) -> @syntax.Expr raise YamlParseFail {
   match node {
     Null(sp) => {
@@ -231,7 +231,10 @@ fn parse_yaml_int_token(s : String) -> BigInt? {
       }
       sb.write_char(chars[i])
     }
-    return Some(BigInt::from_string(sb.to_string(), radix=8))
+    let parsed = @string.parse_bigint(sb.to_string(), radix=8) catch {
+      _ => return None
+    }
+    return Some(parsed)
   }
   // YAML 1.2 Core Schema: 0x[0-9a-fA-F]+
   if len >= 3 && chars[0] == '0' && chars[1] == 'x' {
@@ -242,7 +245,10 @@ fn parse_yaml_int_token(s : String) -> BigInt? {
       }
       sb.write_char(chars[i])
     }
-    return Some(BigInt::from_string(sb.to_string(), radix=16))
+    let parsed = @string.parse_bigint(sb.to_string(), radix=16) catch {
+      _ => return None
+    }
+    return Some(parsed)
   }
   // YAML 1.2 Core Schema: [-+]?[0-9]+
   let mut idx = 0
@@ -263,7 +269,9 @@ fn parse_yaml_int_token(s : String) -> BigInt? {
     }
     sb.write_char(chars[i])
   }
-  let mag = BigInt::from_string(sb.to_string(), radix=10)
+  let mag = @string.parse_bigint(sb.to_string(), radix=10) catch {
+    _ => return None
+  }
   Some(if neg { -mag } else { mag })
 }
 
@@ -494,12 +502,12 @@ fn apply_yaml_tag_to_scalar(
 ///|
 priv struct YamlParser {
   chars : Array[Char]
-  mut idx : Int
-  mut offset : Int
-  mut line : Int
-  mut col : Int
+  mut idx : Int32
+  mut offset : Int32
+  mut line : Int32
+  mut col : Int32
   budget : @eval.EvalBudget
-  mut nodes : Int
+  mut nodes : Int32
 }
 
 ///|
@@ -534,7 +542,7 @@ fn YamlParser::peek(self : YamlParser) -> Char? {
 }
 
 ///|
-fn YamlParser::peek_at(self : YamlParser, delta : Int) -> Char? {
+fn YamlParser::peek_at(self : YamlParser, delta : Int32) -> Char? {
   let i = self.idx + delta
   if i >= 0 && i < self.chars.length() {
     Some(self.chars[i])
@@ -648,7 +656,7 @@ fn YamlParser::skip_hspaces(self : YamlParser) -> Unit {
 }
 
 ///|
-fn YamlParser::skip_spaces_only(self : YamlParser) -> Int {
+fn YamlParser::skip_spaces_only(self : YamlParser) -> Int32 {
   let mut count = 0
   while self.peek() == Some(' ') {
     let _ = self.advance()
@@ -727,7 +735,7 @@ fn YamlParser::skip_blank_and_comment_lines(
 /// Rejects tab indentation on content lines.
 fn YamlParser::peek_content_indent(
   self : YamlParser,
-) -> Int raise YamlParseFail {
+) -> Int32 raise YamlParseFail {
   let mut i = self.idx
   let len = self.chars.length()
   let mut spaces = 0
@@ -759,10 +767,10 @@ fn YamlParser::peek_content_indent(
 ///|
 fn YamlParser::parse_hex_n(
   self : YamlParser,
-  count : Int,
+  count : Int32,
   esc_start : @syntax.Position,
   label : String,
-) -> Int raise YamlParseFail {
+) -> Int32 raise YamlParseFail {
   let mut val = 0
   for _ in 0..<count {
     match self.advance() {
@@ -1044,7 +1052,7 @@ fn YamlParser::parse_tag(
 ///|
 fn YamlParser::parse_block_scalar(
   self : YamlParser,
-  parent_indent : Int,
+  parent_indent : Int32,
 ) -> (String, @syntax.Span) raise YamlParseFail {
   let start = self.pos()
   let style = self.advance().unwrap() // '|' or '>'
@@ -1103,7 +1111,7 @@ fn YamlParser::parse_block_scalar(
   }
   // Each collected line: (is_blank, text_after_content_indent, had_break)
   // Leading blank lines before content_indent is known store (space_count, had_break).
-  let leading_blank_spaces : Array[(Int, Bool)] = []
+  let leading_blank_spaces : Array[(Int32, Bool)] = []
   let lines : Array[(Bool, String, Bool)] = []
   let mut max_leading_spaces = 0
   while self.peek() is Some(_) {
@@ -1409,7 +1417,7 @@ fn trim_trailing_hspaces(s : String) -> String {
 fn YamlParser::parse_plain_scalar_raw(
   self : YamlParser,
   in_flow : Bool,
-  min_cont_indent : Int,
+  min_cont_indent : Int32,
 ) -> (String, @syntax.Span) raise YamlParseFail {
   let start = self.pos()
   let out = StringBuilder()
@@ -1998,7 +2006,7 @@ fn YamlParser::expect_eol_after_flow(
 ///|
 fn YamlParser::parse_block_seq(
   self : YamlParser,
-  seq_indent : Int,
+  seq_indent : Int32,
 ) -> YamlNode raise YamlParseFail {
   self.enter_depth()
   defer self.budget.leave_depth()
@@ -2069,7 +2077,7 @@ fn YamlParser::parse_block_seq(
 ///|
 fn YamlParser::parse_block_value_after_colon(
   self : YamlParser,
-  map_indent : Int,
+  map_indent : Int32,
   colon_pos : @syntax.Position,
 ) -> YamlNode raise YamlParseFail {
   self.skip_hspaces()
@@ -2118,7 +2126,7 @@ fn YamlParser::parse_block_value_after_colon(
 ///|
 fn YamlParser::parse_block_map_rest(
   self : YamlParser,
-  map_indent : Int,
+  map_indent : Int32,
   first_key : String,
   first_key_span : @syntax.Span,
 ) -> YamlNode raise YamlParseFail {
@@ -2190,11 +2198,11 @@ fn validate_yaml_collection_tag(
 ///|
 fn YamlParser::parse_block_node(
   self : YamlParser,
-  cur_indent : Int,
-  parent_indent : Int,
+  cur_indent : Int32,
+  parent_indent : Int32,
   allow_inline_map : Bool,
-  allow_compact_seq? : Bool = false,
-  inherited_tag? : YamlTag? = None,
+  allow_compact_seq~ : Bool = false,
+  inherited_tag~ : YamlTag? = None,
 ) -> YamlNode raise YamlParseFail {
   let start = self.pos()
   if allow_inline_map {
@@ -2413,7 +2421,7 @@ pub fn parse_yaml_expr_with_budget(
 ) -> Result[@syntax.Expr, Array[@eval.CueError]] {
   match parse_yaml_node_with_budget(source, budget) {
     Ok(node) => {
-      let count : Ref[Int] = { val: 0, }
+      let count : Ref[Int32] = { val: 0, }
       Ok(yaml_node_to_expr_with_budget(node, budget, count)) catch {
         YamlParseFail(err) => Err([err])
       }

@@ -1,12 +1,12 @@
-# MoonCUE Architecture Guide
+# CueSmith Architecture Guide
 
-This guide describes the internal architecture of **MoonCUE (`BigSaltyMan/mooncue`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, and bidirectional JSON Schema translation.
+This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, and bidirectional JSON Schema translation.
 
 ---
 
 ## 1. Repository Package Layering
 
-MoonCUE is structured as a strict, acyclic dependency DAG with **zero external library dependencies** beyond `moonbitlang/core`. All core packages compile and pass identical test suites across `wasm-gc`, `js`, and `native`.
+CueSmith is structured as a strict, acyclic dependency DAG with **zero external library dependencies** beyond `moonbitlang/core`. All core packages compile and pass identical test suites across `wasm-gc`, `js`, and `native`.
 
 ```mermaid
 flowchart TD
@@ -14,10 +14,10 @@ flowchart TD
     eval["eval\n(lattice Value, bounds, unify, disjunction,\ncomprehensions, RE2 NFA + UCD 16.0.0, limits)"]
     codec["codec\n(concreteness, strict JSON, YAML 1.2,\nJSON Schema Draft-07/2020-12, format_value)"]
     builtins["builtins\n(unified registry + 11 stdlib packages)"]
-    root["BigSaltyMan/mooncue\n(root facade: mooncue.mbt)"]
+    root["BigSaltyMan/cuesmith\n(root facade: cuesmith.mbt)"]
     cli["cli\n(pure 3-target CLI dispatcher + CliIo interface)"]
-    cmd_cli["cmd/mooncue\n(native executable + io_native.c C11 shim)"]
-    cmd_play["cmd/playground\n(browser JS/ESM playground bridge)"]
+    cmd_cli["cmd/cuesmith\n(native executable + io_native.c C11 shim)"]
+    cmd_studio["cmd/studio\n(browser JS/ESM studio bridge)"]
 
     eval --> syntax
     codec --> eval
@@ -35,13 +35,13 @@ flowchart TD
     cli --> eval
     cli --> syntax
     cmd_cli --> cli
-    cmd_play --> root
+    cmd_studio --> root
 ```
 
 ```text
                        ┌────────────────────┐     ┌────────────────────────┐
-                       │    cmd/mooncue     │     │     cmd/playground     │
-                       │ (native + C11 I/O) │     │  (browser JS / WASM)   │
+                       │    cmd/cuesmith    │     │       cmd/studio       │
+                       │ (native + C11 I/O) │     │  (browser JS / ESM)    │
                        └─────────┬──────────┘     └───────────┬────────────┘
                                  │                            │
                        ┌─────────▼──────────┐                 │
@@ -50,7 +50,7 @@ flowchart TD
                        └─────────┬──────────┘                 │
                                  │                            │
                        ┌─────────▼────────────────────────────▼────────────┐
-                       │         BigSaltyMan/mooncue (mooncue.mbt)         │
+                       │        BigSaltyMan/cuesmith (cuesmith.mbt)        │
                        │    Root facade wiring @builtins.default_eval_cfg  │
                        └─────┬──────────┬──────────┬──────────────┬────────┘
                              │          │          │              │
@@ -126,7 +126,7 @@ pub(all) enum Value {
 
 CUE's struct closedness semantics distinguish between **conjoining** two closed structs (`#A & #B`, where a field must be permitted by **both** `#A` **and** `#B`) and **embedding** structs inside a closed definition (`#C: { #A, #B, c: int }`, where a field is permitted if allowed by `#A` **or** `#B` **or** `#C`'s own literal fields).
 
-MoonCUE models this directly as a conjunction (AND) of disjunctions (OR) on every `StructValue`:
+CueSmith models this directly as a conjunction (AND) of disjunctions (OR) on every `StructValue`:
 
 ```moonbit
 pub(all) struct AllowedSet {
@@ -146,7 +146,7 @@ pub(all) struct StructValue {
 
 - **Closing (`#Def` / `close(...)`)**: `close_value` recursively walks regular fields, lists, disjunctions, pattern values, and constrained values. On every `Struct` without `allow_ellipsis`, it appends `s.allowed_set_from_literal()` to `closed_rules`. Definitions (`#Def`) and hidden fields (`_x`) are exempt.
 - **Unification (`&`, `unify_structs`)**: Concatenates `a.closed_rules` and `b.closed_rules` (AND of rules) and sets `allow_ellipsis = a.allow_ellipsis && b.allow_ellipsis`.
-- **Embedding (`combine_closed_rules_or`)**: When combining an embedded closed struct with sibling declarations/embeddings inside a struct literal, MoonCUE distributes OR across the AND-of-ORs clauses (`(R1 ∧ R2) ∨ S = (R1 ∨ S) ∧ (R2 ∨ S)`), checking the product against `budget.limits().max_disjunction_branches` before allocating.
+- **Embedding (`combine_closed_rules_or`)**: When combining an embedded closed struct with sibling declarations/embeddings inside a struct literal, CueSmith distributes OR across the AND-of-ORs clauses (`(R1 ∧ R2) ∨ S = (R1 ∨ S) ∧ (R2 ∨ S)`), checking the product against `budget.limits().max_disjunction_branches` before allocating.
 - **Enforcement (`check_struct_closedness`)**: Every regular non-optional field `f.name` must satisfy **every** `AllowedSet` in `closed_rules` — checked in `O(log N)` via binary search (`sorted_strings_contain`) over `rule.fields`, falling back to `key_matches(pat_key, f.name)` for pattern constraints. Rejected fields emit `FieldNotAllowed` prefixed with `f.name`.
 
 ---
@@ -244,7 +244,7 @@ Regular expressions (`=~`, `!~`, `regexp.Match`, `regexp.Find`, `regexp.Valid`) 
 
 ---
 
-## 8. Layered Pure `cli` + Thin Native C11 I/O Shim (`cli/`, `cmd/mooncue/`)
+## 8. Layered Pure `cli` + Thin Native C11 I/O Shim (`cli/`, `cmd/cuesmith/`)
 
 To keep 100% of CLI argument parsing, command orchestration, formatting, and error rendering testable across `wasm-gc`, `js`, and `native` without touching the OS filesystem:
 
@@ -253,12 +253,12 @@ To keep 100% of CLI argument parsing, command orchestration, formatting, and err
    - Tracks a shared `ByteBudget` across all files, stdin, and `-e`/`-d` expressions (`EvalLimits::default().max_source_bytes`, `MAX_CLI_FILES = 256`), passing `remaining_int()` down to each `read_file`/`read_stdin` call.
    - Implements input format inference (`.cue`, `.json`, `.yaml`/`.yml`) and explicit prefixes (`cue:`, `json:`, `yaml:`) while preserving Windows drive letters (`C:\...`).
    - Enforces independent per-file validation in multi-data `vet`, raw path-segment arrays in `vet --json`, and deterministic `def` self-contained import synthesis.
-2. **Native Entrypoint & Strict UTF-8 Bridge (`cmd/mooncue/main.mbt`)**:
+2. **Native Entrypoint & Strict UTF-8 Bridge (`cmd/cuesmith/main.mbt`)**:
    - Implements `CliIo` over 7 minimal `extern "C"` FFI functions using a 1-byte tagged `Bytes` response protocol (`0 = OK`, `1 = NotFound`, `2 = TooLarge`, `3 = IoFailure`).
    - Decodes raw OS bytes with a strict UTF-8 validator rejecting invalid leading/continuation bytes, overlong sequences, UTF-16 surrogates, and out-of-range code points.
-3. **Portable C11 OS Shim (`cmd/mooncue/io_native.c`)**:
-   - **Windows binary stdio**: `mooncue_init_stdio` sets `_O_BINARY` on stdin/stdout/stderr so output LF (`\n`) endings match Linux and macOS byte-for-byte.
-   - **Streaming bounded reads**: Reads in `8192`-byte chunks (`MOONCUE_CHUNK_SIZE`) and aborts with `MOONCUE_TAG_TOO_LARGE` at `max_bytes + 1` before allocating oversized buffers; rejects directories and symlinks/reparse points cleanly.
+3. **Portable C11 OS Shim (`cmd/cuesmith/io_native.c`)**:
+   - **Windows binary stdio**: `cuesmith_init_stdio` sets `_O_BINARY` on stdin/stdout/stderr so output LF (`\n`) endings match Linux and macOS byte-for-byte.
+   - **Streaming bounded reads**: Reads in `8192`-byte chunks (`CUESMITH_CHUNK_SIZE`) and aborts with `CUESMITH_TAG_TOO_LARGE` at `max_bytes + 1` before allocating oversized buffers; rejects directories and symlinks/reparse points cleanly.
    - **Symlink-safe atomic `fmt` writes**:
      - *POSIX*: opens parent directory fd, creates unique temp file via `openat(..., O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`, copies permissions via `fchmod`, and replaces target with `renameat`.
      - *Windows*: creates temp file via `CreateFileW(..., CREATE_NEW)` preserving target DACL, flushes via `FlushFileBuffers`, and swaps via `ReplaceFileW` with a same-directory backup and structured rollback/recovery diagnostics (new targets use `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`).

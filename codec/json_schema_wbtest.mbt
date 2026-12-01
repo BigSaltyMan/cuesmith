@@ -1,5 +1,5 @@
 ///|
-fn count_total_scope_entries(scopes : Array[LocalDefScope]) -> Int {
+fn count_total_scope_entries(scopes : Array[LocalDefScope]) -> Int32 {
   let mut total = 0
   for sc in scopes {
     total += sc.shadowed_defs.length() +

@@ -1,12 +1,12 @@
 # Changelog
 
-All notable changes to **MoonCUE (`BigSaltyMan/mooncue`)** are documented in this file.
+All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.1.0] - Unreleased
 
-Initial pre-release of **MoonCUE**, a pure-MoonBit implementation of the CUE (Configure, Unify, Execute) configuration and constraint language engine targeting `wasm-gc`, `js`, and `native` with zero external library dependencies beyond `moonbitlang/core`.
+Initial pre-release of **CueSmith**, a pure-MoonBit (`moonc >= 1.0.0-rc1`) implementation of the CUE (Configure, Unify, Execute) configuration and constraint language toolchain targeting `wasm-gc`, `js`, and `native` with zero external library dependencies beyond `moonbitlang/core`.
 
 ### Added
 
@@ -23,13 +23,15 @@ Initial pre-release of **MoonCUE**, a pure-MoonBit implementation of the CUE (Co
   - Unified stdlib registry (`builtins/registry.mbt`: `resolve_call`, `resolve_value`, `validate_builtin`, `default_eval_config`) covering 11 packages: `strings`, `list`, `math`, `struct`, `regexp`, `encoding/json`, `encoding/yaml`, `encoding/base64`, `encoding/hex`, `net`, and `time`.
 - **Validation & Codecs (`codec`)**:
   - Concreteness checking (`check_concrete`), deterministic RFC 8259 JSON serialization and strict RFC 8259 input validation (`codec/export.mbt`), single-document YAML 1.2 Core Schema parser & deterministic emitter (`codec/yaml.mbt`), `vet` / `vet_json` / `vet_yaml` with `-d` definition targeting (`codec/vet.mbt`), canonical evaluated-value formatting (`format_value`), and bidirectional JSON Schema Draft-07 / Draft 2020-12 import & export (`codec/json_schema.mbt`).
-- **Root Facade (`mooncue.mbt`)**:
+- **Root Facade (`cuesmith.mbt`)**:
   - High-level API: `tokenize`, `parse`, `parse_expr`, `format`, `eval`, `eval_all`, `vet`, `vet_json`, `vet_yaml`, `export_json`, `export_yaml`, `import_json_schema`, `export_json_schema`, and `format_value`.
-- **Native CLI (`cli`, `cmd/mooncue`)**:
-  - Pure 3-target CLI dispatcher (`cli/cli.mbt`) + standalone native executable (`cmd/mooncue/main.mbt`, portable C11 I/O shim `cmd/mooncue/io_native.c`, builder `scripts/build_cli.py`, real-subprocess E2E suite `scripts/test_cli_native.py`) providing `eval`, `vet` (`-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving symlink-safe atomic `fmt` (`--check`), `import-schema`, `export-schema`, `version`, and `help`.
+- **Native CLI (`cli`, `cmd/cuesmith`)**:
+  - Pure 3-target CLI dispatcher (`cli/cli.mbt`) + standalone native executable (`cmd/cuesmith/main.mbt`, portable C11 I/O shim `cmd/cuesmith/io_native.c`, builder `scripts/build_cli.py`, real-subprocess E2E suite `scripts/test_cli_native.py`) providing `eval`, `vet` (`-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving symlink-safe atomic `fmt` (`--check`), `import-schema`, `export-schema`, `version`, and `help`.
 - **Differential Oracle, Red-Team Testing & CI**:
-  - 236-vector differential oracle (`scripts/differential_oracle.py`, `testdata/oracle/`) verified against pinned official `cue v0.12.1` (`226 common`, `9 mooncue_ext`, `1 known_diff`).
+  - 236-vector differential oracle (`scripts/differential_oracle.py`, `testdata/oracle/`) verified against pinned official `cue v0.12.1` (`226 common`, `9 cuesmith_ext`, `1 known_diff`).
   - Multi-target (`wasm-gc`, `js`, `native`) and 3-OS (`ubuntu-latest`, `windows-latest`, `macos-latest`) GitHub Actions CI matrix.
+- **Zero-Backend Web IDE (`cmd/studio`, `examples/web-ide`)**:
+  - Foreign-library ESM bridge (`cmd/studio/studio.mbt`, `scripts/build_studio.py`, `scripts/test_studio.py`) powering the zero-backend browser CueSmith Web IDE inside a Module Web Worker.
 - **Examples & Documentation**:
-  - Runnable examples: `examples/basic-vet/` (CLI `vet` + standalone MoonBit consumer), `examples/k8s-template/` (multi-environment Kubernetes Deployment unification), and `examples/json-schema-import/` (Draft 2020-12 JSON Schema import + `vet` workflow).
+  - Runnable examples: `examples/basic-vet/` (CLI `vet` + standalone MoonBit consumer), `examples/k8s-template/` (multi-environment Kubernetes Deployment unification), `examples/json-schema-import/` (Draft 2020-12 JSON Schema import + `vet` workflow), and `examples/web-ide/` (offline CueSmith Web IDE).
   - Reference documentation: `docs/language-support.md`, `docs/architecture.md`, `docs/builtins.md`, and `docs/cli.md`.

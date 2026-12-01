@@ -72,7 +72,7 @@ metadata: {
 	name: appName
 	labels: {
 		app: appName
-		"app.kubernetes.io/managed-by": "mooncue"
+		"app.kubernetes.io/managed-by": "cuesmith"
 	}
 }
 spec: {

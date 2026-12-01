@@ -5,7 +5,7 @@ fn dummy_span() -> @syntax.Span {
 }
 
 ///|
-fn span_at(line : Int, column : Int) -> @syntax.Span {
+fn span_at(line : Int32, column : Int32) -> @syntax.Span {
   let start : @syntax.Position = { offset: 0, line, column, }
   let end : @syntax.Position = { offset: 1, line, column: column + 1, }
   { start, end, }
@@ -24,9 +24,9 @@ fn int_lit(raw : String) -> @syntax.Expr {
 ///|
 fn fl_ident(
   name : String,
-  kind? : @syntax.IdentKind = Regular,
-  alias_name? : String? = None,
-  constraint? : @syntax.FieldConstraint = Normal,
+  kind~ : @syntax.IdentKind = Regular,
+  alias_name~ : String? = None,
+  constraint~ : @syntax.FieldConstraint = Normal,
 ) -> @syntax.FieldLabel {
   let s = dummy_span()
   {
@@ -902,7 +902,7 @@ test "formats empty struct, empty grouped import, and package-only file" {
 
 ///|
 test "SyntaxError::message formats lex and parse diagnostics with line:column" {
-  let lex_cases : Array[(@syntax.LexErrorKind, Int, Int, String)] = [
+  let lex_cases : Array[(@syntax.LexErrorKind, Int32, Int32, String)] = [
     (
       @syntax.LexErrorKind::UnexpectedChar('@'),
       1,
@@ -936,7 +936,7 @@ test "SyntaxError::message formats lex and parse diagnostics with line:column" {
     assert_eq(err.span().start.column, col)
   }
 
-  let parse_cases : Array[(@syntax.ParseErrorKind, Int, Int, String)] = [
+  let parse_cases : Array[(@syntax.ParseErrorKind, Int32, Int32, String)] = [
     (
       @syntax.ParseErrorKind::UnexpectedToken("':'", "'}'"),
       2,
@@ -1252,7 +1252,7 @@ test "tokenize_with_comments records exact spans, strips CRLF, and ignores strin
 ///|
 test "formats file header, pre-package attrs, package, and imports with comments" {
   let input =
-    #|// Copyright 2026 MoonCue
+    #|// Copyright 2026 CueSmith
     #|// All rights reserved.
     #|
     #|
@@ -1272,7 +1272,7 @@ test "formats file header, pre-package attrs, package, and imports with comments
     #|
     #|// App name
     #|name: "api"
-  let expected = "// Copyright 2026 MoonCue\n" +
+  let expected = "// Copyright 2026 CueSmith\n" +
     "// All rights reserved.\n" +
     "\n" +
     "package app // main package\n" +
@@ -1537,7 +1537,7 @@ test "formats comments inside parentheses without drifting ownership and stays i
 }
 
 ///|
-fn utf8_byte_len(s : String) -> Int {
+fn utf8_byte_len(s : String) -> Int32 {
   let mut total = 0
   for ch in s {
     let code = ch.to_int()

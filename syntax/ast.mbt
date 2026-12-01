@@ -3,105 +3,118 @@
 ///
 /// Identifiers in the AST store their full source text as emitted by the lexer
 /// (for example `"foo"`, `"#Server"`, `"_secret"`, `"_#Private"`).
+#derive(Eq, Debug)
 pub(all) enum IdentKind {
   Regular
   Def
   Hidden
   HiddenDef
-} derive(Eq, Debug)
+}
 
 ///|
 /// A `package <name>` clause at the top of a CUE file.
+#derive(Eq, Debug)
 pub(all) struct PackageClause {
   name : String
   span : Span
-} derive(Eq, Debug)
+}
 
 ///|
 /// A single import specification such as `"strings"` or `str "strings"`.
+#derive(Eq, Debug)
 pub(all) struct ImportSpec {
   alias_name : String?
   path : String
   span : Span
-} derive(Eq, Debug)
+}
 
 ///|
 /// An `import` declaration, either single (`import "strings"`) or grouped (`import ( ... )`).
+#derive(Eq, Debug)
 pub(all) struct ImportDecl {
   grouped : Bool
   specs : Array[ImportSpec]
   span : Span
-} derive(Eq, Debug)
+}
 
 ///|
 /// The root AST node of a parsed CUE source file.
+#derive(Eq, Debug)
 pub(all) struct File {
   pre_package_attrs : Array[Attribute]
   package_clause : PackageClause?
   imports : Array[ImportDecl]
   decls : Array[Decl]
   span : Span
-} derive(Eq, Debug)
+}
 
 ///|
 /// Field presence constraint marker (`?` optional, `!` required, or regular).
+#derive(Eq, Debug)
 pub(all) enum FieldConstraint {
   Normal
   Optional
   Required
-} derive(Eq, Debug)
+}
 
 ///|
 /// A segment of an interpolated string literal (`"hello \(name)"`).
+#derive(Eq, Debug)
 pub(all) enum StringInterpPart {
   Text(String)
   Expr(Expr)
-} derive(Eq, Debug)
+}
 
 ///|
 /// A segment of an interpolated bytes literal (`'hello \(name)'`).
+#derive(Eq, Debug)
 pub(all) enum BytesInterpPart {
   BytesChunk(Bytes)
   Expr(Expr)
-} derive(Eq, Debug)
+}
 
 ///|
 /// A label identifying a field or pattern constraint in a struct declaration.
+#derive(Eq, Debug)
 pub(all) enum Label {
   Ident(String, IdentKind, Span)
   StringLit(String, Span)
   DynamicExpr(Expr, Span)
   DynamicInterp(Array[StringInterpPart], Span)
   Pattern(String?, Expr, Span)
-} derive(Eq, Debug)
+}
 
 ///|
 /// A single label entry in a field declaration, including optional alias and `?`/`!` constraint.
+#derive(Eq, Debug)
 pub(all) struct FieldLabel {
   alias_name : String?
   label : Label
   constraint : FieldConstraint
   span : Span
-} derive(Eq, Debug)
+}
 
 ///|
 /// A CUE attribute such as `@protobuf(1,name=foo)` or `@if(debug)`.
+#derive(Eq, Debug)
 pub(all) struct Attribute {
   name : String
   body : String
   span : Span
-} derive(Eq, Debug)
+}
 
 ///|
 /// A comprehension clause (`for`, `if`, or `let`).
+#derive(Eq, Debug)
 pub(all) enum Clause {
   For(String?, String, Expr, Span)
   If(Expr, Span)
   Let(String, Expr, Span)
-} derive(Eq, Debug)
+}
 
 ///|
 /// A declaration inside a CUE file or struct body.
+#derive(Eq, Debug)
 pub(all) enum Decl {
   Field(Array[FieldLabel], Expr, Array[Attribute], Span)
   Let(String, Expr, Span)
@@ -109,24 +122,27 @@ pub(all) enum Decl {
   Ellipsis(Span)
   Comprehension(Array[Clause], Array[Decl], Span)
   Attribute(Attribute)
-} derive(Eq, Debug)
+}
 
 ///|
 /// An element inside a CUE list literal: an expression or a list comprehension.
+#derive(Eq, Debug)
 pub(all) enum ListElem {
   Expr(Expr)
   Comprehension(Array[Clause], Expr, Span)
-} derive(Eq, Debug)
+}
 
 ///|
 /// A selector label used in member access expressions (`a.b` or `a."b-c"`).
+#derive(Eq, Debug)
 pub(all) enum SelectorLabel {
   Ident(String, IdentKind)
   StringLit(String)
-} derive(Eq, Debug)
+}
 
 ///|
 /// Unary operators supported by CUE expressions, including bound and regex constraints.
+#derive(Eq, Debug)
 pub(all) enum UnaryOp {
   Plus
   Minus
@@ -139,10 +155,11 @@ pub(all) enum UnaryOp {
   Neq
   Match
   NotMatch
-} derive(Eq, Debug)
+}
 
 ///|
 /// Binary operators supported by CUE expressions.
+#derive(Eq, Debug)
 pub(all) enum BinaryOp {
   Or
   And
@@ -164,10 +181,11 @@ pub(all) enum BinaryOp {
   Mod
   Quo
   Rem
-} derive(Eq, Debug)
+}
 
 ///|
 /// A CUE expression AST node.
+#derive(Eq, Debug)
 pub(all) enum Expr {
   Null(Span)
   Bool(Bool, Span)
@@ -189,7 +207,7 @@ pub(all) enum Expr {
   Call(Expr, Array[Expr], Span)
   Paren(Expr, Span)
   Alias(String, Expr, Span)
-} derive(Eq, Debug)
+}
 
 ///|
 /// Returns the source span of a label node.
@@ -253,30 +271,33 @@ pub fn Expr::span(self : Expr) -> Span {
 
 ///|
 /// Syntactic diagnostic categories produced by the parser.
+#derive(Eq, Debug)
 pub(all) enum ParseErrorKind {
   UnexpectedToken(String, String)
   UnexpectedEof(String)
-  MaxDepthExceeded(Int)
+  MaxDepthExceeded(Int32)
   InvalidLabel(String)
   InvalidSlice
   InvalidImport(String)
   InvalidPackage(String)
   InvalidExpr(String)
-} derive(Eq, Debug)
+}
 
 ///|
 /// A parser diagnostic with its exact source span.
+#derive(Eq, Debug)
 pub(all) struct ParseError {
   kind : ParseErrorKind
   span : Span
-} derive(Eq, Debug)
+}
 
 ///|
 /// Unified lexical and syntactic diagnostic type for the `syntax` package.
+#derive(Eq, Debug)
 pub(all) enum SyntaxError {
   Lex(LexError)
   Parse(ParseError)
-} derive(Eq, Debug)
+}
 
 ///|
 /// Returns the source span associated with a `SyntaxError`.

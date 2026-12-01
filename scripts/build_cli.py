@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Cross-platform build helper for the MoonCUE native CLI executable."""
+"""Cross-platform build helper for the CueSmith native CLI executable."""
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import platform
@@ -11,8 +12,12 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+import unittest.mock
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 
 def repo_root() -> Path:
@@ -20,8 +25,13 @@ def repo_root() -> Path:
 
 
 def expected_binary_path(root: Path, mode: str) -> Path:
-    exe = "mooncue.exe" if os.name == "nt" else "mooncue"
-    return root / "_build" / "native" / mode / "build" / "cmd" / "mooncue" / exe
+    exe = "cuesmith.exe" if os.name == "nt" else "cuesmith"
+    return root / "_build" / "native" / mode / "build" / "cmd" / "cuesmith" / exe
+
+
+def _is_junction(path: Path) -> bool:
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction(path)) if isjunction is not None else False
 
 
 def validate_out_path(
@@ -50,15 +60,350 @@ def validate_out_path(
     if last_segment in ("", ".", ".."):
         raise SystemExit(f"--out must be a file path, not a directory: {raw!r}")
     p = Path(raw)
+    if p.is_symlink() or _is_junction(p):
+        raise SystemExit(f"refusing to overwrite symlink/junction destination: {raw!r}")
     if p.exists() and p.is_dir():
         raise SystemExit(f"--out must be a file path, not a directory: {raw!r}")
     return p
+
+
+def _validate_copy_target_stat(st: os.stat_result, dst: Path) -> None:
+    if stat.S_ISLNK(st.st_mode):
+        raise SystemExit(f"refusing to overwrite symlink destination: {dst}")
+    if stat.S_ISDIR(st.st_mode):
+        raise SystemExit(
+            f"refusing to copy file into pre-existing directory: {dst}"
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"destination path is not a regular file: {dst}")
+
+
+def validate_copy_target(dst: Path) -> None:
+    if dst.is_symlink() or _is_junction(dst):
+        raise SystemExit(f"refusing to overwrite symlink/junction destination: {dst}")
+    if dst.is_dir():
+        raise SystemExit(
+            f"refusing to copy file into pre-existing directory: {dst}"
+        )
+    if dst.exists() and not dst.is_file():
+        raise SystemExit(f"destination path is not a regular file: {dst}")
+
+
+def validate_copy_parent(parent: Path) -> None:
+    probe = parent
+    while not probe.exists() and not probe.is_symlink() and not _is_junction(probe):
+        next_probe = probe.parent
+        if next_probe == probe:
+            break
+        probe = next_probe
+    if probe.is_symlink() or _is_junction(probe):
+        raise SystemExit(
+            f"refusing to use symlink/junction parent directory: {probe}"
+        )
+    if parent.is_symlink() or _is_junction(parent):
+        raise SystemExit(
+            f"refusing to use symlink/junction parent directory: {parent}"
+        )
+    if parent.exists() and not parent.is_dir():
+        raise SystemExit(
+            f"destination parent must be a directory, not a file: {parent}"
+        )
+
+
+@contextmanager
+def _pin_win32_dir_handle(dir_path: Path) -> Iterator[int]:
+    """Pin a Windows directory handle without FILE_SHARE_DELETE to forbid rename/delete."""
+    from ctypes import wintypes
+
+    FILE_LIST_DIRECTORY = 0x0001
+    FILE_SHARE_READ = 0x0001
+    FILE_SHARE_WRITE = 0x0002
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    FILE_ATTRIBUTE_DIRECTORY = 0x0010
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", wintypes.DWORD),
+            ("dwHighDateTime", wintypes.DWORD),
+        ]
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", _FILETIME),
+            ("ftLastAccessTime", _FILETIME),
+            ("ftLastWriteTime", _FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+    ]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.CreateFileW(
+        str(dir_path),
+        FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle is None or handle == 0 or handle == INVALID_HANDLE_VALUE:
+        err = ctypes.get_last_error()
+        raise SystemExit(
+            f"failed to pin directory handle for {dir_path} (WinError {err})"
+        )
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            err = ctypes.get_last_error()
+            raise SystemExit(
+                f"failed to inspect pinned directory handle for {dir_path} (WinError {err})"
+            )
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise SystemExit(
+                f"refusing to use symlink/junction directory during atomic copy: {dir_path}"
+            )
+        if not (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY):
+            raise SystemExit(
+                f"pinned path is not a directory during atomic copy: {dir_path}"
+            )
+        yield int(handle)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _supports_dir_fd_atomic_copy() -> bool:
+    # CPython registers `os.rename` and `os.stat` (not `os.replace` / `os.lstat`)
+    # in `os.supports_dir_fd` even though `os.replace(..., src_dir_fd=, dst_dir_fd=)`
+    # and `os.stat(..., dir_fd=, follow_symlinks=False)` share those capabilities.
+    return (
+        os.name == "posix"
+        and os.open in os.supports_dir_fd
+        and os.rename in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+        and os.unlink in os.supports_dir_fd
+        and os.rmdir in os.supports_dir_fd
+    )
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Copy `src` to `dst` through a pinned private 0700 staging dir and fd-based fchmod."""
+    staged_name = f"{dst.name}.tmp"
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    for opt_flag in ("O_BINARY", "O_NOFOLLOW", "O_CLOEXEC"):
+        open_flags |= getattr(os, opt_flag, 0)
+
+    if _supports_dir_fd_atomic_copy():
+        dir_open_flags = os.O_RDONLY
+        for opt_flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC"):
+            dir_open_flags |= getattr(os, opt_flag, 0)
+        try:
+            dst_dir_fd = os.open(dst.parent, dir_open_flags)
+        except OSError as exc:
+            raise SystemExit(
+                f"refusing to use destination parent directory {dst.parent}: {exc}"
+            ) from exc
+        stage_dir: Path | None = None
+        stage_dir_fd: int | None = None
+        try:
+            dst_parent_st = os.fstat(dst_dir_fd)
+            if not stat.S_ISDIR(dst_parent_st.st_mode):
+                raise SystemExit(f"destination parent is not a directory: {dst.parent}")
+            stage_dir = Path(
+                tempfile.mkdtemp(dir=dst.parent, prefix=".cuesmith_cli_stage_")
+            )
+            stage_dir_fd = os.open(stage_dir.name, dir_open_flags, dir_fd=dst_dir_fd)
+            stage_st = os.fstat(stage_dir_fd)
+            if not stat.S_ISDIR(stage_st.st_mode):
+                raise SystemExit(f"staging path is not a directory: {stage_dir}")
+            geteuid = getattr(os, "geteuid", None)
+            if geteuid is not None and stage_st.st_uid != geteuid():
+                raise SystemExit(f"staging directory owner mismatch: {stage_dir}")
+            if stat.S_IMODE(stage_st.st_mode) & 0o077:
+                raise SystemExit(
+                    f"staging directory permissions too permissive "
+                    f"({oct(stat.S_IMODE(stage_st.st_mode))}): {stage_dir}"
+                )
+
+            with src.open("rb") as src_file:
+                src_st = os.fstat(src_file.fileno())
+                fd = os.open(staged_name, open_flags, 0o600, dir_fd=stage_dir_fd)
+                try:
+                    tmp_file = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with tmp_file:
+                    shutil.copyfileobj(src_file, tmp_file)
+                    tmp_file.flush()
+                    fchmod = getattr(os, "fchmod", None)
+                    if fchmod is not None:
+                        fchmod(tmp_file.fileno(), stat.S_IMODE(src_st.st_mode) | 0o111)
+                    os.fsync(tmp_file.fileno())
+
+            try:
+                dst_st = os.stat(dst.name, dir_fd=dst_dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                dst_st = None
+            if dst_st is not None:
+                _validate_copy_target_stat(dst_st, dst)
+            os.replace(
+                staged_name,
+                dst.name,
+                src_dir_fd=stage_dir_fd,
+                dst_dir_fd=dst_dir_fd,
+            )
+        finally:
+            if stage_dir_fd is not None:
+                try:
+                    os.unlink(staged_name, dir_fd=stage_dir_fd)
+                except OSError:
+                    pass
+                try:
+                    os.close(stage_dir_fd)
+                except OSError:
+                    pass
+            if stage_dir is not None:
+                try:
+                    os.rmdir(stage_dir.name, dir_fd=dst_dir_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(dst_dir_fd)
+            except OSError:
+                pass
+        return
+
+    if os.name == "nt":
+        with _pin_win32_dir_handle(dst.parent):
+            stage_dir = Path(
+                tempfile.mkdtemp(dir=dst.parent, prefix=".cuesmith_cli_stage_")
+            )
+            staged_path = stage_dir / staged_name
+            try:
+                with _pin_win32_dir_handle(stage_dir):
+                    try:
+                        with src.open("rb") as src_file:
+                            src_st = os.fstat(src_file.fileno())
+                            fd = os.open(staged_path, open_flags, 0o600)
+                            try:
+                                tmp_file = os.fdopen(fd, "wb")
+                            except BaseException:
+                                os.close(fd)
+                                raise
+                            with tmp_file:
+                                shutil.copyfileobj(src_file, tmp_file)
+                                tmp_file.flush()
+                                fchmod = getattr(os, "fchmod", None)
+                                if fchmod is not None:
+                                    fchmod(
+                                        tmp_file.fileno(),
+                                        stat.S_IMODE(src_st.st_mode) | 0o111,
+                                    )
+                                os.fsync(tmp_file.fileno())
+                        validate_copy_target(dst)
+                        os.replace(staged_path, dst)
+                    finally:
+                        try:
+                            staged_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            finally:
+                try:
+                    stage_dir.rmdir()
+                except OSError:
+                    pass
+        return
+
+    stage_dir = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".cuesmith_cli_stage_"))
+    staged_path = stage_dir / staged_name
+    try:
+        with src.open("rb") as src_file:
+            src_st = os.fstat(src_file.fileno())
+            fd = os.open(staged_path, open_flags, 0o600)
+            try:
+                tmp_file = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with tmp_file:
+                shutil.copyfileobj(src_file, tmp_file)
+                tmp_file.flush()
+                fchmod = getattr(os, "fchmod", None)
+                if fchmod is not None:
+                    fchmod(tmp_file.fileno(), stat.S_IMODE(src_st.st_mode) | 0o111)
+                os.fsync(tmp_file.fileno())
+        validate_copy_target(dst)
+        os.replace(staged_path, dst)
+    finally:
+        try:
+            staged_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            stage_dir.rmdir()
+        except OSError:
+            pass
+
+
+def safe_copy_executable(src: Path, dst: Path) -> Path:
+    abs_dst = Path(os.path.abspath(dst))
+    validate_copy_target(abs_dst)
+    validate_copy_parent(abs_dst.parent)
+    abs_dst.parent.mkdir(parents=True, exist_ok=True)
+    validate_copy_parent(abs_dst.parent)
+    validate_copy_target(abs_dst)
+
+    src_resolved = src.resolve()
+    if abs_dst.exists():
+        dest_resolved = abs_dst.resolve()
+        if src_resolved == dest_resolved:
+            if abs_dst.is_symlink() or _is_junction(abs_dst) or not abs_dst.is_file():
+                raise SystemExit(
+                    f"destination is not a regular non-symlink file: {abs_dst}"
+                )
+            return dest_resolved
+
+    _atomic_copy_file(src_resolved, abs_dst)
+    if abs_dst.is_symlink() or _is_junction(abs_dst) or not abs_dst.is_file():
+        raise SystemExit(
+            f"copied destination is not a regular non-symlink file: {abs_dst}"
+        )
+    return abs_dst.resolve()
 
 
 def build_cli(debug: bool = False, out_path: Path | str | None = None) -> Path:
     validated_out: Path | None = None
     if out_path is not None:
         validated_out = validate_out_path(out_path)
+        validate_copy_parent(Path(os.path.abspath(validated_out)).parent)
 
     root = repo_root()
     mode = "debug" if debug else "release"
@@ -75,7 +420,7 @@ def build_cli(debug: bool = False, out_path: Path | str | None = None) -> Path:
         cmd.append("--debug")
     else:
         cmd.append("--release")
-    cmd.append("cmd/mooncue")
+    cmd.append("cmd/cuesmith")
 
     proc = subprocess.run(
         cmd,
@@ -106,24 +451,237 @@ def build_cli(debug: bool = False, out_path: Path | str | None = None) -> Path:
 
     resolved = target_bin.resolve()
     if validated_out is not None:
-        dest = validated_out.resolve()
-        if dest.exists() and dest.is_dir():
-            raise SystemExit(
-                f"--out must be a file path, not a directory: {out_path!r}"
-            )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(resolved, dest)
-        if os.name != "nt":
-            st = dest.stat()
-            dest.chmod(st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        return dest
+        return safe_copy_executable(resolved, validated_out)
 
     return resolved
 
 
+def _expect_system_exit(fn, *args, **kwargs) -> str:
+    try:
+        fn(*args, **kwargs)
+    except SystemExit as exc:
+        return str(exc)
+    raise AssertionError(f"expected SystemExit from {fn.__name__}({args}, {kwargs})")
+
+
+def run_self_tests() -> None:
+    self_src = Path(__file__).read_text(encoding="utf-8")
+    prod_src = self_src.split("def run_self_tests", 1)[0]
+    assert "copymode" not in prod_src, "build_cli.py must never use shutil.copymode"
+    assert "os.chmod(" not in prod_src, "build_cli.py must never use path-based os.chmod"
+
+    root = repo_root()
+    exp_rel = expected_binary_path(root, "release")
+    expected_exe = "cuesmith.exe" if os.name == "nt" else "cuesmith"
+    assert exp_rel == root / "_build" / "native" / "release" / "build" / "cmd" / "cuesmith" / expected_exe
+
+    with tempfile.TemporaryDirectory(prefix="cuesmith_build_cli_test_") as td:
+        tmp = Path(td)
+
+        # 1. Directory & trailing-slash validation
+        for bad in ("", "dir/", ".", "..", "sub/.", "sub/.."):
+            _expect_system_exit(validate_out_path, bad, is_windows=False)
+        for bad_win in ("dir\\", "C:", "C:\\", "sub\\."):
+            _expect_system_exit(validate_out_path, bad_win, is_windows=True)
+
+        existing_dir = tmp / "existing_dir"
+        existing_dir.mkdir()
+        _expect_system_exit(validate_out_path, existing_dir)
+
+        src = tmp / expected_exe
+        src_bytes = b"FAKE-CUESMITH-BINARY-PAYLOAD\n"
+        src.write_bytes(src_bytes)
+        if os.name == "posix":
+            os.chmod(src, 0o640)
+
+        # 2. Same-path skip when resolved == dest_resolved
+        with unittest.mock.patch(
+            f"{__name__}._atomic_copy_file",
+            side_effect=AssertionError("same-path copy should be skipped"),
+        ):
+            skipped = safe_copy_executable(src, src)
+        assert skipped == src.resolve()
+        assert src.read_bytes() == src_bytes
+
+        # 3. Symlink destination & symlink/junction parent rejection
+        outside_file = tmp / "outside_target.bin"
+        outside_bytes = b"OUTSIDE-DO-NOT-OVERWRITE\n"
+        outside_file.write_bytes(outside_bytes)
+        sym_dst = tmp / "sym_dst_bin"
+        try:
+            os.symlink(outside_file, sym_dst)
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                sym_dst = None
+            else:
+                raise
+        if sym_dst is not None:
+            _expect_system_exit(validate_out_path, sym_dst)
+            _expect_system_exit(safe_copy_executable, src, sym_dst)
+            assert outside_file.read_bytes() == outside_bytes
+
+        outside_dir = tmp / "outside_dir"
+        outside_dir.mkdir()
+        sym_parent = tmp / "sym_parent"
+        try:
+            os.symlink(outside_dir, sym_parent, target_is_directory=True)
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                sym_parent = None
+            else:
+                raise
+        if sym_parent is not None:
+            _expect_system_exit(safe_copy_executable, src, sym_parent / expected_exe)
+            _expect_system_exit(safe_copy_executable, src, sym_parent / "nested" / expected_exe)
+            assert not (outside_dir / expected_exe).exists()
+
+        if os.name == "nt":
+            junction_parent = tmp / "junction_parent"
+            j_proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction_parent), str(outside_dir)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if j_proc.returncode == 0:
+                def _enter_pin(p: Path) -> None:
+                    with _pin_win32_dir_handle(p):
+                        pass
+
+                _expect_system_exit(_enter_pin, junction_parent)
+                _expect_system_exit(safe_copy_executable, src, junction_parent / expected_exe)
+                _expect_system_exit(
+                    safe_copy_executable, src, junction_parent / "nested" / expected_exe
+                )
+                assert not (outside_dir / expected_exe).exists()
+
+        # 4. Pre-existing hardlink replaced atomically with a new inode; original bytes intact
+        hl_dir = tmp / "hardlink_out"
+        hl_dir.mkdir()
+        external_hl = tmp / "external_hardlink.bin"
+        external_hl_bytes = b"EXTERNAL-HARDLINK-BYTES-INTACT\n"
+        external_hl.write_bytes(external_hl_bytes)
+        dst_hl = hl_dir / expected_exe
+        os.link(external_hl, dst_hl)
+        res_hl = safe_copy_executable(src, dst_hl)
+        assert res_hl == dst_hl.resolve()
+        assert external_hl.read_bytes() == external_hl_bytes, (
+            "original hardlinked file bytes were mutated!"
+        )
+        assert dst_hl.read_bytes() == src_bytes
+        assert not os.path.samefile(external_hl, dst_hl), (
+            "destination was not replaced with a brand-new inode"
+        )
+        stray = list(hl_dir.glob(".cuesmith_cli_stage_*"))
+        assert not stray, f"stray staging entries left behind: {stray}"
+
+        # 5. POSIX supports_dir_fd probe (live on POSIX + mocked CPython capability matrix)
+        cpython_posix_dir_fd = {os.open, os.rename, os.stat, os.unlink, os.rmdir}
+        cpython_posix_follow = {os.stat}
+        with (
+            unittest.mock.patch.object(os, "name", "posix"),
+            unittest.mock.patch.object(os, "supports_dir_fd", cpython_posix_dir_fd),
+            unittest.mock.patch.object(os, "supports_follow_symlinks", cpython_posix_follow),
+        ):
+            assert _supports_dir_fd_atomic_copy() is True
+        with (
+            unittest.mock.patch.object(os, "name", "posix"),
+            unittest.mock.patch.object(os, "supports_dir_fd", cpython_posix_dir_fd),
+            unittest.mock.patch.object(os, "supports_follow_symlinks", set()),
+        ):
+            assert _supports_dir_fd_atomic_copy() is False
+        if os.name == "posix":
+            expected_dir_fd = (
+                os.open in os.supports_dir_fd
+                and os.rename in os.supports_dir_fd
+                and os.stat in os.supports_dir_fd
+                and os.stat in os.supports_follow_symlinks
+                and os.unlink in os.supports_dir_fd
+                and os.rmdir in os.supports_dir_fd
+            )
+            assert _supports_dir_fd_atomic_copy() == expected_dir_fd
+            assert _supports_dir_fd_atomic_copy() is True
+
+        # 6. Private staging dir, fd-based fchmod (mode | 0o111), and dir pinning
+        pin_out = tmp / "pin_out"
+        pin_out.mkdir()
+        dst_pin = pin_out / expected_exe
+        observed_stage_dirs: list[Path] = []
+        observed_fchmod: list[tuple[int, int]] = []
+        rename_blocked = False
+        rmdir_blocked = False
+        swapped_aside: Path | None = None
+        decoy_dir_planted: Path | None = None
+        real_mkdtemp = tempfile.mkdtemp
+        real_fsync = os.fsync
+        real_fchmod = getattr(os, "fchmod", None)
+
+        def tracking_mkdtemp(*args, **kwargs):
+            d = Path(real_mkdtemp(*args, **kwargs))
+            observed_stage_dirs.append(d)
+            return str(d)
+
+        def tracking_fchmod(fd, mode):
+            observed_fchmod.append((fd, mode))
+            if real_fchmod is not None:
+                real_fchmod(fd, mode)
+
+        def tamper_stage_during_fsync(fd):
+            nonlocal rename_blocked, rmdir_blocked, swapped_aside, decoy_dir_planted
+            real_fsync(fd)
+            assert len(observed_stage_dirs) == 1
+            sdir = observed_stage_dirs[0]
+            if os.name == "nt":
+                try:
+                    os.rename(sdir, pin_out / ".cuesmith_cli_hijacked")
+                except OSError:
+                    rename_blocked = True
+                try:
+                    sdir.rmdir()
+                except OSError:
+                    rmdir_blocked = True
+            elif _supports_dir_fd_atomic_copy():
+                swapped_aside = pin_out / ".cuesmith_cli_swapped_aside"
+                os.rename(sdir, swapped_aside)
+                sdir.mkdir(mode=0o700)
+                decoy_dir_planted = sdir
+                (sdir / f"{dst_pin.name}.tmp").write_bytes(b"DECOY-BINARY\n")
+
+        with (
+            unittest.mock.patch.object(tempfile, "mkdtemp", side_effect=tracking_mkdtemp),
+            unittest.mock.patch.object(os, "fsync", side_effect=tamper_stage_during_fsync),
+            unittest.mock.patch.object(os, "fchmod", side_effect=tracking_fchmod, create=True),
+        ):
+            safe_copy_executable(src, dst_pin)
+
+        assert dst_pin.read_bytes() == src_bytes
+        assert len(observed_stage_dirs) == 1
+        assert observed_stage_dirs[0].name.startswith(".cuesmith_cli_stage_")
+        assert not observed_stage_dirs[0].exists()
+        assert len(observed_fchmod) == 1
+        assert observed_fchmod[0][1] == (stat.S_IMODE(src.stat().st_mode) | 0o111)
+        if os.name == "nt":
+            assert rename_blocked, "Windows pinned stage handle must block os.rename"
+            assert rmdir_blocked, "Windows pinned stage handle must block rmdir"
+            # Direct _pin_win32_dir_handle test on pin_out
+            with _pin_win32_dir_handle(pin_out):
+                blocked = False
+                try:
+                    os.rename(pin_out, tmp / "pin_out_renamed")
+                except OSError:
+                    blocked = True
+                assert blocked, "Windows _pin_win32_dir_handle must block directory rename"
+        elif _supports_dir_fd_atomic_copy():
+            assert stat.S_IMODE(dst_pin.stat().st_mode) == 0o751
+            if swapped_aside is not None and swapped_aside.exists():
+                shutil.rmtree(swapped_aside, ignore_errors=True)
+            if decoy_dir_planted is not None and decoy_dir_planted.exists():
+                shutil.rmtree(decoy_dir_planted, ignore_errors=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build the MoonCUE native CLI executable."
+        description="Build the CueSmith native CLI executable."
     )
     parser.add_argument(
         "--debug",
@@ -142,7 +700,17 @@ def main(argv: list[str] | None = None) -> int:
         dest="as_json",
         help="Print build metadata as JSON on stdout.",
     )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in atomic copy and path validation self-tests.",
+    )
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        run_self_tests()
+        print("PASS: build_cli.py self-tests passed.")
+        return 0
 
     binary = build_cli(debug=args.debug, out_path=args.out)
     if args.as_json:

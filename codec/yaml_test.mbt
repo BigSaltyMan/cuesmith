@@ -1,5 +1,5 @@
 ///|
-fn y_int(n : Int) -> @eval.Value {
+fn y_int(n : Int32) -> @eval.Value {
   @eval.Value::Int(BigInt::from_int(n))
 }
 
@@ -93,7 +93,9 @@ test "yaml: Core Schema scalars and YAML 1.1 booleans stay strings" {
     y_field("i_lead0", y_int(777)),
     y_field(
       "i_big",
-      @eval.Value::Int(BigInt::from_string("123456789012345678901234567890")),
+      @eval.Value::Int(
+        try! @string.parse_bigint("123456789012345678901234567890"),
+      ),
     ),
     y_field("f1", @eval.Value::Float(3.14)),
     y_field("f2", @eval.Value::Float(-0.5)),

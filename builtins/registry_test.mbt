@@ -3,7 +3,7 @@ fn reg_eval(
   src : String,
   limits? : @eval.EvalLimits,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  let cfg = default_eval_config(limits?)
+  let cfg = @builtins.default_eval_config(limits?)
   let raw = @eval.eval_source_with_config(src, cfg)
   let budget = @eval.EvalBudget::new(cfg.limits)
   let checked = @eval.validate_determined_constraints(
@@ -36,7 +36,7 @@ test "registry dispatches all 10 stdlib packages simultaneously" {
     #|  "time"
     #|)
     #|
-    #|name: strings.ToUpper("mooncue") & strings.MinRunes(5)
+    #|name: strings.ToUpper("cuesmith") & strings.MinRunes(5)
     #|items: list.Sort([3, 1, 2], list.Ascending) & list.MinItems(3) & list.UniqueItems
     #|radius: math.Ceil(math.Pi) & math.MultipleOf(2)
     #|cfg: struct.MinFields(2) & {
@@ -51,9 +51,9 @@ test "registry dispatches all 10 stdlib packages simultaneously" {
     #|dur: "1h30m" & time.Duration
     #|j: json.Marshal({a: 1, b: "ok"})
     #|y: yaml.Marshal({a: 1, b: "ok"})
-  match @codec.export_json_with_config([src], default_eval_config()) {
+  match @codec.export_json_with_config([src], @builtins.default_eval_config()) {
     Ok(out) => {
-      assert_true(out.contains("\"name\":\"MOONCUE\""))
+      assert_true(out.contains("\"name\":\"CUESMITH\""))
       assert_true(out.contains("\"items\":[1,2,3]"))
       assert_true(out.contains("\"radius\":4"))
       assert_true(out.contains("\"host\":\"10.0.0.1\""))
@@ -82,7 +82,7 @@ test "registry cross-package constrained args prune defaults accurately" {
     #|c: hex.Encode((*"x" | "10.0.0.1") & net.IPv4)
     #|d: list.SortStrings((*[1] | ["b", "a"]) & list.MinItems(2))
     #|e: math.Abs((*-3 | -4) & math.MultipleOf(2))
-  match @codec.export_json_with_config([src], default_eval_config()) {
+  match @codec.export_json_with_config([src], @builtins.default_eval_config()) {
     Ok(out) =>
       assert_eq(
         out, "{\"a\":\"1.2.3.4\",\"b\":true,\"c\":\"31302e302e302e31\",\"d\":[\"a\",\"b\"],\"e\":4}",
@@ -106,7 +106,8 @@ test "registry json.Validate and yaml.Validate enforce nested cross-pkg validato
     #|}
     #|j_ok: "{\"host\":\"192.168.1.1\",\"label\":\"web\"}" & json.Validate(#Node)
     #|y_ok: "host: 10.0.0.2\nlabel: api\n" & yaml.Validate(#Node)
-  match @codec.export_json_with_config([ok_src], default_eval_config()) {
+  match
+    @codec.export_json_with_config([ok_src], @builtins.default_eval_config()) {
     Ok(out) => {
       assert_true(out.contains("\"j_ok\""))
       assert_true(out.contains("\"y_ok\""))
@@ -156,7 +157,10 @@ test "registry json.Validate and yaml.Validate enforce nested cross-pkg validato
     max_eval_steps: 25,
   }
   match
-    @codec.export_json_with_config([ok_src], default_eval_config(limits=tight)) {
+    @codec.export_json_with_config(
+      [ok_src],
+      @builtins.default_eval_config(limits=tight),
+    ) {
     Ok(_) => fail("expected ResourceLimit under tight budget")
     Err(errs) => assert_true(errs.any(fn(e) { e.kind == ResourceLimit }))
   }
@@ -169,7 +173,8 @@ test "registry time.Format handles literal dot after seconds and huge duration e
     #|a: time.Format("12:34:56.txt", "15:04:05.txt")
     #|b: "12:34:56.txt" & time.Format("15:04:05.txt")
     #|c: "12:34:56.123" & time.Format("15:04:05")
-  match @codec.export_json_with_config([ok_src], default_eval_config()) {
+  match
+    @codec.export_json_with_config([ok_src], @builtins.default_eval_config()) {
     Ok(out) =>
       assert_eq(
         out, "{\"a\":true,\"b\":\"12:34:56.txt\",\"c\":\"12:34:56.123\"}",
@@ -195,7 +200,7 @@ test "registry time.Format handles literal dot after seconds and huge duration e
   let huge_dur = digits.to_string()
   let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
   match
-    validate_builtin(
+    @builtins.validate_builtin(
       "time",
       "Duration",
       [],
@@ -211,16 +216,26 @@ test "registry time.Format handles literal dot after seconds and huge duration e
 test "registry ValidatorConstraint::Builtin lattice laws" {
   let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
   let c1 = match
-    resolve_call("strings", "MinRunes", [@eval.Value::Int(4N)], budget) {
+    @builtins.resolve_call(
+      "strings",
+      "MinRunes",
+      [@eval.Value::Int(4N)],
+      budget,
+    ) {
     Some(v) => v
     None => fail("missing strings.MinRunes")
   }
   let c2 = match
-    resolve_call("strings", "MaxRunes", [@eval.Value::Int(20N)], budget) {
+    @builtins.resolve_call(
+      "strings",
+      "MaxRunes",
+      [@eval.Value::Int(20N)],
+      budget,
+    ) {
     Some(v) => v
     None => fail("missing strings.MaxRunes")
   }
-  let c3 = match resolve_value("net", "IPv4", budget) {
+  let c3 = match @builtins.resolve_value("net", "IPv4", budget) {
     Some(v) => v
     None => fail("missing net.IPv4")
   }
@@ -244,7 +259,7 @@ test "registry ValidatorConstraint::Builtin lattice laws" {
   let checked_good = @eval.validate_determined_constraints(
     good,
     budget,
-    validator=validate_builtin,
+    validator=@builtins.validate_builtin,
   )
   assert_true(@eval.collect_errors(checked_good).is_empty())
 
@@ -252,7 +267,7 @@ test "registry ValidatorConstraint::Builtin lattice laws" {
   let checked_bad = @eval.validate_determined_constraints(
     bad,
     budget,
-    validator=validate_builtin,
+    validator=@builtins.validate_builtin,
   )
   assert_true(!@eval.collect_errors(checked_bad).is_empty())
 }
@@ -305,11 +320,17 @@ test "registry comprehensions with stdlib validator pruning and open schemas" {
 ///|
 test "registry returns None and Unknown for unsupported packages and members" {
   let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
-  assert_true(resolve_call("unknown/pkg", "Foo", [], budget) is None)
-  assert_true(resolve_value("unknown/pkg", "Bar", budget) is None)
-  assert_true(resolve_value("strings", "MinRunes", budget) is None)
+  assert_true(@builtins.resolve_call("unknown/pkg", "Foo", [], budget) is None)
+  assert_true(@builtins.resolve_value("unknown/pkg", "Bar", budget) is None)
+  assert_true(@builtins.resolve_value("strings", "MinRunes", budget) is None)
   assert_true(
-    validate_builtin("unknown/pkg", "Foo", [], @eval.Value::String("x"), budget)
+    @builtins.validate_builtin(
+      "unknown/pkg",
+      "Foo",
+      [],
+      @eval.Value::String("x"),
+      budget,
+    )
     is Unknown,
   )
 }

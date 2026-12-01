@@ -334,7 +334,7 @@ class PlaygroundWorkerClient {
       const message =
         err && err.message
           ? `Failed to start Web Worker: ${err.message}`
-          : "Failed to start Web Worker (serve via HTTP with mooncue-playground.js built).";
+          : "Failed to start Web Worker (serve via HTTP with cuesmith-studio.js built).";
       this.handleFatalWorkerError(message);
       return;
     }
@@ -391,11 +391,11 @@ class PlaygroundWorkerClient {
       const detail = event && event.message ? event.message : "";
       const message = detail
         ? `Web Worker error: ${detail}`
-        : "Failed to load MoonCUE Web Worker (verify bundle was built via scripts/build_playground.py and served over HTTP).";
+        : "Failed to load CueSmith Web Worker (verify bundle was built via scripts/build_studio.py and served over HTTP).";
       this.terminate(message, { isError: true });
 
       // Never auto-respawn if the worker failed before reaching ready (e.g.
-      // missing mooncue-playground.js, file:// origin, or module load failure),
+      // missing cuesmith-studio.js, file:// origin, or module load failure),
       // or once consecutive crashes exceed the bounded retry cap.
       if (!wasReady || this.consecutiveErrors > MAX_AUTO_WORKER_RETRIES) {
         this.handleFatalWorkerError(message);
@@ -492,7 +492,7 @@ class PlaygroundWorkerClient {
       this.panelLatestId.set(panel, id);
       const message =
         this.lastError ||
-        "MoonCUE Web Worker failed to load. Click Cancel / Restart Worker to retry.";
+        "CueSmith Web Worker failed to load. Click Cancel / Restart Worker to retry.";
       return Promise.resolve({
         stale: false,
         cancelled: false,

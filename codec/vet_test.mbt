@@ -286,7 +286,7 @@ test "export_json unifies multi-layer sources deterministically and reports erro
   let base =
     #|#Env: "dev" | "prod"
     #|app: {
-    #|  name: "mooncue"
+    #|  name: "cuesmith"
     #|  env: #Env | *"dev"
     #|  replicas: int | *1
     #|}
@@ -297,12 +297,12 @@ test "export_json unifies multi-layer sources deterministically and reports erro
     #|}
   assert_eq(
     @codec.export_json([base, prod]),
-    Ok("{\"app\":{\"env\":\"prod\",\"name\":\"mooncue\",\"replicas\":3}}"),
+    Ok("{\"app\":{\"env\":\"prod\",\"name\":\"cuesmith\",\"replicas\":3}}"),
   )
   assert_eq(
     @codec.export_json([base, prod], indent=2),
     Ok(
-      "{\n  \"app\": {\n    \"env\": \"prod\",\n    \"name\": \"mooncue\",\n    \"replicas\": 3\n  }\n}",
+      "{\n  \"app\": {\n    \"env\": \"prod\",\n    \"name\": \"cuesmith\",\n    \"replicas\": 3\n  }\n}",
     ),
   )
   // Empty source list exports empty object

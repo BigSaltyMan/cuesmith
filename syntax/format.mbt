@@ -1,10 +1,10 @@
 ///|
 priv suberror FormatBudgetExceeded {
-  FormatBudgetExceeded(Int64, Int)
+  FormatBudgetExceeded(Int64, Int32)
 }
 
 ///|
-fn utf8_char_byte_len(ch : Char) -> Int {
+fn utf8_char_byte_len(ch : Char) -> Int32 {
   let code = ch.to_int()
   if code <= 0x7F {
     1
@@ -18,7 +18,7 @@ fn utf8_char_byte_len(ch : Char) -> Int {
 }
 
 ///|
-fn hex_digit(n : Int) -> Char {
+fn hex_digit(n : Int32) -> Char {
   match n & 0xf {
     0 => '0'
     1 => '1'
@@ -43,15 +43,15 @@ fn hex_digit(n : Int) -> Char {
 priv struct Formatter {
   buf : StringBuilder
   comments : Array[Comment]
-  mut comment_idx : Int
-  max_output_bytes : Int?
+  mut comment_idx : Int32
+  max_output_bytes : Int32?
   mut byte_len : Int64
 }
 
 ///|
 fn Formatter::new(
   comments : Array[Comment],
-  max_output_bytes? : Int? = None,
+  max_output_bytes~ : Int32? = None,
 ) -> Formatter {
   {
     buf: StringBuilder(),
@@ -105,7 +105,7 @@ fn Formatter::write_string(
 ///|
 fn Formatter::write_indent(
   self : Formatter,
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   if indent <= 0 {
     return
@@ -259,8 +259,8 @@ fn Formatter::peek_comment(self : Formatter) -> Comment? {
 ///|
 fn Formatter::has_comment_in_range(
   self : Formatter,
-  start_offset : Int,
-  end_offset : Int,
+  start_offset : Int32,
+  end_offset : Int32,
 ) -> Bool {
   if self.comment_idx >= self.comments.length() || start_offset >= end_offset {
     return false
@@ -286,7 +286,7 @@ fn Formatter::has_comment_in_span(self : Formatter, span : Span) -> Bool {
 fn Formatter::emit_inline_comment(
   self : Formatter,
   end_pos : Position,
-  limit_offset : Int?,
+  limit_offset : Int32?,
 ) -> Bool raise FormatBudgetExceeded {
   match self.peek_comment() {
     Some(c) if c.span.start.line == end_pos.line &&
@@ -312,7 +312,7 @@ fn Formatter::emit_inline_comment(
 fn Formatter::emit_open_delim_comment(
   self : Formatter,
   open_pos : Position,
-  limit_offset : Int,
+  limit_offset : Int32,
 ) -> Bool raise FormatBudgetExceeded {
   match self.peek_comment() {
     Some(c) if c.span.start.line == open_pos.line &&
@@ -333,10 +333,10 @@ fn Formatter::emit_open_delim_comment(
 /// blocks, and before `next_start_line` (collapsing 2+ blank lines to 1).
 fn Formatter::emit_leading_comments(
   self : Formatter,
-  before_offset : Int,
-  next_start_line : Int,
-  indent : Int,
-  prev_end_line : Int?,
+  before_offset : Int32,
+  next_start_line : Int32,
+  indent : Int32,
+  prev_end_line : Int32?,
 ) -> Bool raise FormatBudgetExceeded {
   let mut emitted = false
   let mut prev_line = prev_end_line
@@ -362,9 +362,9 @@ fn Formatter::emit_leading_comments(
 /// remaining comments when `end_offset` is `None`) at `indent`.
 fn Formatter::flush_trailing_comments(
   self : Formatter,
-  end_offset : Int?,
-  indent : Int,
-  prev_end_line : Int?,
+  end_offset : Int32?,
+  indent : Int32,
+  prev_end_line : Int32?,
 ) -> Bool raise FormatBudgetExceeded {
   let mut emitted = false
   let mut prev_line = prev_end_line
@@ -406,7 +406,7 @@ fn binary_op_allows_newline_after(op : BinaryOp) -> Bool {
 fn Formatter::format_string_interp(
   self : Formatter,
   parts : Array[StringInterpPart],
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   self.write_char('"')
   for part in parts {
@@ -426,7 +426,7 @@ fn Formatter::format_string_interp(
 fn Formatter::format_bytes_interp(
   self : Formatter,
   parts : Array[BytesInterpPart],
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   self.write_char('\'')
   for part in parts {
@@ -488,7 +488,7 @@ fn Formatter::format_import_decl(
     }
     let _ = self.emit_open_delim_comment(decl.span.start, open_limit)
     self.write_char('\n')
-    let mut last_end_line : Int? = None
+    let mut last_end_line : Int32? = None
     for i, spec in decl.specs {
       let _ = self.emit_leading_comments(
         spec.span.start.offset,
@@ -569,7 +569,7 @@ fn binary_op_str(op : BinaryOp) -> String {
 }
 
 ///|
-fn binary_prec(op : BinaryOp) -> Int {
+fn binary_prec(op : BinaryOp) -> Int32 {
   match op {
     Or => 1
     And => 2
@@ -610,7 +610,7 @@ fn Formatter::format_paren_with_comments(
   self : Formatter,
   inner : Expr,
   span : Span,
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   self.write_char('(')
   let inner_span = inner.span()
@@ -636,7 +636,7 @@ fn Formatter::format_paren_with_comments(
 }
 
 ///|
-fn expr_prec(expr : Expr) -> Int {
+fn expr_prec(expr : Expr) -> Int32 {
   match expr {
     Alias(_, _, _) => 0
     Binary(op, _, _, _) => binary_prec(op)
@@ -801,7 +801,7 @@ fn Formatter::format_selector_label(
 fn Formatter::expr_starts_with_match(
   self : Formatter,
   expr : Expr,
-  min_prec : Int,
+  min_prec : Int32,
 ) -> Bool {
   let e = self.unwrap_comment_free_parens(expr)
   if e is Paren(_, _) {
@@ -825,7 +825,7 @@ fn Formatter::expr_starts_with_match(
 fn Formatter::format_label(
   self : Formatter,
   label : Label,
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   match label {
     Ident(name, kind, _) => self.format_ident(name, kind)
@@ -858,7 +858,7 @@ fn Formatter::format_label(
 fn Formatter::format_field_label(
   self : Formatter,
   field_label : FieldLabel,
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   match field_label.alias_name {
     Some(name) => {
@@ -879,7 +879,7 @@ fn Formatter::format_field_label(
 fn Formatter::format_clause(
   self : Formatter,
   clause : Clause,
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   match clause {
     For(key_opt, val_name, iter, _) => {
@@ -912,7 +912,7 @@ fn Formatter::format_clause(
 fn Formatter::format_clauses(
   self : Formatter,
   clauses : Array[Clause],
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   for i, clause in clauses {
     if i > 0 {
@@ -927,7 +927,7 @@ fn Formatter::format_struct_decls(
   self : Formatter,
   decls : Array[Decl],
   span : Span,
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   if decls.is_empty() && !self.has_comment_in_span(span) {
     self.write_string("{}")
@@ -941,7 +941,7 @@ fn Formatter::format_struct_decls(
   }
   let _ = self.emit_open_delim_comment(span.start, open_limit)
   self.write_char('\n')
-  let mut last_end_line : Int? = None
+  let mut last_end_line : Int32? = None
   for i, decl in decls {
     let decl_span = decl.span()
     let _ = self.emit_leading_comments(
@@ -973,7 +973,7 @@ fn Formatter::format_struct_decls(
 fn Formatter::format_list_elem(
   self : Formatter,
   elem : ListElem,
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   match elem {
     Expr(expr) => self.format_expr_prec(expr, 0, indent)
@@ -1042,7 +1042,7 @@ fn Formatter::format_list(
   ellipsis_type : Expr?,
   has_ellipsis : Bool,
   span : Span,
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   let show_ellipsis = has_ellipsis || ellipsis_type is Some(_)
   if elems.is_empty() && !show_ellipsis && !self.has_comment_in_span(span) {
@@ -1060,7 +1060,7 @@ fn Formatter::format_list(
     }
     let _ = self.emit_open_delim_comment(span.start, open_limit)
     self.write_char('\n')
-    let mut last_end_line : Int? = None
+    let mut last_end_line : Int32? = None
     for i, elem in elems {
       let elem_span = list_elem_span(elem)
       let _ = self.emit_leading_comments(
@@ -1144,7 +1144,7 @@ fn Formatter::format_list(
 fn Formatter::format_decl(
   self : Formatter,
   decl : Decl,
-  indent : Int,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   self.write_indent(indent)
   match decl {
@@ -1203,8 +1203,8 @@ fn Formatter::format_decl(
 fn Formatter::format_expr_prec(
   self : Formatter,
   expr : Expr,
-  min_prec : Int,
-  indent : Int,
+  min_prec : Int32,
+  indent : Int32,
 ) -> Unit raise FormatBudgetExceeded {
   let e = self.unwrap_comment_free_parens(expr)
   match e {
@@ -1306,7 +1306,7 @@ fn Formatter::format_expr_prec(
         }
         let _ = self.emit_open_delim_comment(callee_end, open_limit)
         self.write_char('\n')
-        let mut last_end_line : Int? = None
+        let mut last_end_line : Int32? = None
         for i, arg in args {
           let arg_span = arg.span()
           let _ = self.emit_leading_comments(
@@ -1375,7 +1375,7 @@ fn next_section_start_offset(
   pkg : PackageClause?,
   imports : Array[ImportDecl],
   decls : Array[Decl],
-) -> Int? {
+) -> Int32? {
   match pkg {
     Some(p) => Some(p.span.start.offset)
     None =>
@@ -1395,7 +1395,7 @@ fn Formatter::format_file_body(
   file : File,
 ) -> Unit raise FormatBudgetExceeded {
   let mut has_content = false
-  let mut last_end_line : Int? = None
+  let mut last_end_line : Int32? = None
   if !file.pre_package_attrs.is_empty() {
     let after_attrs = next_section_start_offset(
       file.package_clause,
@@ -1527,7 +1527,7 @@ pub fn format_file_with_comments(
 pub fn format_file_with_comments_bounded(
   file : File,
   comments : Array[Comment],
-  max_output_bytes : Int,
+  max_output_bytes : Int32,
 ) -> Result[String, String] {
   if max_output_bytes < 0 {
     return Err(

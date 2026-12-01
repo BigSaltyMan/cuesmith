@@ -1,5 +1,5 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "BigSaltyMan/mooncue/syntax"
+package "BigSaltyMan/cuesmith/syntax"
 
 import {
   "moonbitlang/core/debug",
@@ -14,7 +14,7 @@ pub fn format_file(File) -> String
 
 pub fn format_file_with_comments(File, Array[Comment]) -> String
 
-pub fn format_file_with_comments_bounded(File, Array[Comment], Int) -> Result[String, String]
+pub fn format_file_with_comments_bounded(File, Array[Comment], Int32) -> Result[String, String]
 
 pub fn parse_expr(String) -> Result[Expr, SyntaxError]
 
@@ -27,12 +27,14 @@ pub fn tokenize_with_comments(String) -> Result[(Array[Token], Array[Comment]), 
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) struct Attribute {
   name : String
   body : String
   span : Span
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum BinaryOp {
   Or
   And
@@ -54,25 +56,29 @@ pub(all) enum BinaryOp {
   Mod
   Quo
   Rem
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum BytesInterpPart {
   BytesChunk(Bytes)
   Expr(Expr)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Clause {
   For(String?, String, Expr, Span)
   If(Expr, Span)
   Let(String, Expr, Span)
-} derive(Eq, @debug.Debug)
+}
 pub fn Clause::span(Self) -> Span
 
+#derive(Eq, @debug.Debug)
 pub(all) struct Comment {
   text : String
   span : Span
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Decl {
   Field(Array[FieldLabel], Expr, Array[Attribute], Span)
   Let(String, Expr, Span)
@@ -80,9 +86,10 @@ pub(all) enum Decl {
   Ellipsis(Span)
   Comprehension(Array[Clause], Array[Decl], Span)
   Attribute(Attribute)
-} derive(Eq, @debug.Debug)
+}
 pub fn Decl::span(Self) -> Span
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Expr {
   Null(Span)
   Bool(Bool, Span)
@@ -104,63 +111,72 @@ pub(all) enum Expr {
   Call(Expr, Array[Expr], Span)
   Paren(Expr, Span)
   Alias(String, Expr, Span)
-} derive(Eq, @debug.Debug)
+}
 pub fn Expr::span(Self) -> Span
 
+#derive(Eq, @debug.Debug)
 pub(all) enum FieldConstraint {
   Normal
   Optional
   Required
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct FieldLabel {
   alias_name : String?
   label : Label
   constraint : FieldConstraint
   span : Span
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct File {
   pre_package_attrs : Array[Attribute]
   package_clause : PackageClause?
   imports : Array[ImportDecl]
   decls : Array[Decl]
   span : Span
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum IdentKind {
   Regular
   Def
   Hidden
   HiddenDef
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ImportDecl {
   grouped : Bool
   specs : Array[ImportSpec]
   span : Span
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ImportSpec {
   alias_name : String?
   path : String
   span : Span
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Label {
   Ident(String, IdentKind, Span)
   StringLit(String, Span)
   DynamicExpr(Expr, Span)
   DynamicInterp(Array[StringInterpPart], Span)
   Pattern(String?, Expr, Span)
-} derive(Eq, @debug.Debug)
+}
 pub fn Label::span(Self) -> Span
 
+#derive(Eq, @debug.Debug)
 pub(all) struct LexError {
   kind : LexErrorKind
   span : Span
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum LexErrorKind {
   UnexpectedChar(Char)
   UnterminatedString
@@ -170,68 +186,79 @@ pub(all) enum LexErrorKind {
   InvalidEscapeSequence(String)
   InvalidMultilineString(String)
   InvalidNumber(String)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ListElem {
   Expr(Expr)
   Comprehension(Array[Clause], Expr, Span)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct PackageClause {
   name : String
   span : Span
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ParseError {
   kind : ParseErrorKind
   span : Span
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ParseErrorKind {
   UnexpectedToken(String, String)
   UnexpectedEof(String)
-  MaxDepthExceeded(Int)
+  MaxDepthExceeded(Int32)
   InvalidLabel(String)
   InvalidSlice
   InvalidImport(String)
   InvalidPackage(String)
   InvalidExpr(String)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct Position {
-  offset : Int
-  line : Int
-  column : Int
-} derive(Eq, @debug.Debug)
+  offset : Int32
+  line : Int32
+  column : Int32
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum SelectorLabel {
   Ident(String, IdentKind)
   StringLit(String)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct Span {
   start : Position
   end : Position
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum StringInterpPart {
   Text(String)
   Expr(Expr)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum SyntaxError {
   Lex(LexError)
   Parse(ParseError)
-} derive(Eq, @debug.Debug)
+}
 pub fn SyntaxError::message(Self) -> String
 pub fn SyntaxError::span(Self) -> Span
 
+#derive(Eq, @debug.Debug)
 pub(all) struct Token {
   kind : TokenKind
   lexeme : String
   span : Span
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum TokenKind {
   Ident(String)
   DefIdent(String)
@@ -288,8 +315,9 @@ pub(all) enum TokenKind {
   Minus
   Slash
   Eof
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum UnaryOp {
   Plus
   Minus
@@ -302,7 +330,7 @@ pub(all) enum UnaryOp {
   Neq
   Match
   NotMatch
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 

@@ -1,5 +1,6 @@
 ///|
 /// Category of evaluation error in the CUE value lattice.
+#derive(Eq, Debug)
 pub(all) enum CueErrorKind {
   SyntaxError
   TypeConflict
@@ -15,16 +16,17 @@ pub(all) enum CueErrorKind {
   InvalidOp
   ResourceLimit
   InvalidArg
-} derive(Eq, Debug)
+}
 
 ///|
 /// A structured CUE evaluation diagnostic carrying its field path and optional span.
+#derive(Eq, Debug)
 pub(all) struct CueError {
   path : Array[String]
   kind : CueErrorKind
   message : String
   span : @syntax.Span?
-} derive(Eq, Debug)
+}
 
 ///|
 /// Creates a `CueError` with an empty path and optional source span.
@@ -75,95 +77,106 @@ pub fn CueError::with_prefix(self : CueError, seg : String) -> CueError {
 
 ///|
 /// One OR-clause in CUE's AND-of-ORs struct closedness model.
+#derive(Eq, Debug)
 pub(all) struct AllowedSet {
   fields : Array[String]
   patterns : Array[Value]
   allow_all : Bool
-} derive(Eq, Debug)
+}
 
 ///|
 /// A pattern constraint `[key_constraint]: value_constraint` on a struct.
+#derive(Eq, Debug)
 pub(all) struct PatternConstraint {
   key_constraint : Value
   value_constraint : Value
   alias_name : String?
-} derive(Eq, Debug)
+}
 
 ///|
 /// A single field entry inside a `StructValue`.
+#derive(Eq, Debug)
 pub(all) struct StructField {
   name : String
   kind : @syntax.IdentKind
   constraint : @syntax.FieldConstraint
   value : Value
-} derive(Eq, Debug)
+}
 
 ///|
 /// Canonical CUE struct value with fields, pattern constraints, and closedness rules.
+#derive(Eq, Debug)
 pub(all) struct StructValue {
   fields : Array[StructField]
   patterns : Array[PatternConstraint]
   closed_rules : Array[AllowedSet]
   allow_ellipsis : Bool
-  deferred_ids : Array[Int]
-} derive(Eq, Debug)
+  deferred_ids : Array[Int32]
+}
 
 ///|
 /// A CUE list value: fixed prefix elements plus optional open tail element constraint.
+#derive(Eq, Debug)
 pub(all) struct ListValue {
   elems : Array[Value]
   tail : Value?
-} derive(Eq, Debug)
+}
 
 ///|
 /// One branch of a CUE disjunction, optionally marked as default (`*`).
+#derive(Eq, Debug)
 pub(all) struct Disjunct {
   value : Value
   is_default : Bool
-} derive(Eq, Debug)
+}
 
 ///|
 /// Canonical CUE disjunction value with branch list and default-elimination tracking.
+#derive(Eq, Debug)
 pub(all) struct DisjunctionValue {
   items : Array[Disjunct]
   default_eliminated : Bool
-} derive(Eq, Debug)
+}
 
 ///|
 /// Constructs a `DisjunctionValue` with `default_eliminated` defaulting to `false`.
 pub fn DisjunctionValue::new(
   items : Array[Disjunct],
-  default_eliminated? : Bool = false,
+  default_eliminated~ : Bool = false,
 ) -> DisjunctionValue {
   { items, default_eliminated, }
 }
 
 ///|
 /// A deferred validator constraint attached to a `Value` (such as `matchN` or stdlib validators).
+#derive(Eq, Debug)
 pub(all) enum ValidatorConstraint {
   MatchN(Value, Array[Value])
   Builtin(String, String, Array[Value])
-} derive(Eq, Debug)
+}
 
 ///|
 /// Outcome of evaluating a stdlib builtin validator constraint against a value.
+#derive(Eq, Debug)
 pub(all) enum BuiltinValidationResult {
   Pass
   Fail(Array[CueError])
   Pending
   Unknown
-} derive(Eq, Debug)
+}
 
 ///|
 /// Outcome of scanning a `Value` subtree for embedded `ResourceLimit` errors.
+#derive(Eq, Debug)
 pub(all) enum ResourceScanResult {
   Found(CueError)
   Clean
   Exhausted
-} derive(Eq, Debug)
+}
 
 ///|
 /// Core CUE value lattice representation.
+#derive(Eq, Debug)
 pub(all) enum Value {
   Top
   Bottom(Array[CueError])
@@ -181,7 +194,7 @@ pub(all) enum Value {
   List(ListValue)
   Disjunction(DisjunctionValue)
   Constrained(Value, Array[ValidatorConstraint])
-} derive(Eq, Debug)
+}
 
 ///|
 /// Constructs a validated finite `Value::Float`, rejecting `NaN`/`±Inf` and normalizing `-0.0` to `0.0`.
@@ -232,7 +245,7 @@ pub fn bottom_err(
 }
 
 ///|
-fn error_kind_rank(kind : CueErrorKind) -> Int {
+fn error_kind_rank(kind : CueErrorKind) -> Int32 {
   match kind {
     SyntaxError => 0
     TypeConflict => 1
@@ -252,7 +265,7 @@ fn error_kind_rank(kind : CueErrorKind) -> Int {
 }
 
 ///|
-fn compare_string_array(a : Array[String], b : Array[String]) -> Int {
+fn compare_string_array(a : Array[String], b : Array[String]) -> Int32 {
   let min_len = if a.length() <= b.length() { a.length() } else { b.length() }
   for i in 0..<min_len {
     let cmp = a[i].compare(b[i])
@@ -264,7 +277,7 @@ fn compare_string_array(a : Array[String], b : Array[String]) -> Int {
 }
 
 ///|
-fn compare_position(a : @syntax.Position, b : @syntax.Position) -> Int {
+fn compare_position(a : @syntax.Position, b : @syntax.Position) -> Int32 {
   let c1 = a.offset.compare(b.offset)
   if c1 != 0 {
     return c1
@@ -277,7 +290,7 @@ fn compare_position(a : @syntax.Position, b : @syntax.Position) -> Int {
 }
 
 ///|
-fn compare_opt_span(a : @syntax.Span?, b : @syntax.Span?) -> Int {
+fn compare_opt_span(a : @syntax.Span?, b : @syntax.Span?) -> Int32 {
   match (a, b) {
     (None, None) => 0
     (None, Some(_)) => -1
@@ -294,7 +307,7 @@ fn compare_opt_span(a : @syntax.Span?, b : @syntax.Span?) -> Int {
 }
 
 ///|
-fn compare_cue_error(a : CueError, b : CueError) -> Int {
+fn compare_cue_error(a : CueError, b : CueError) -> Int32 {
   let c_path = compare_string_array(a.path, b.path)
   if c_path != 0 {
     return c_path
@@ -376,9 +389,9 @@ pub fn merge_errors(
 
 ///|
 fn scan_resource_limit_stack(
-  stack : Array[(Value, Int)],
-  max_visits : Int,
-  max_depth : Int,
+  stack : Array[(Value, Int32)],
+  max_visits : Int32,
+  max_depth : Int32,
 ) -> ResourceScanResult {
   if max_visits <= 0 || max_depth <= 0 {
     return if stack.is_empty() { Clean } else { Exhausted }
@@ -455,8 +468,8 @@ fn scan_resource_limit_stack(
 /// `max_depth` is reached.
 pub fn scan_resource_limit(
   val : Value,
-  max_visits : Int,
-  max_depth : Int,
+  max_visits : Int32,
+  max_depth : Int32,
 ) -> ResourceScanResult {
   scan_resource_limit_stack([(val, 0)], max_visits, max_depth)
 }
@@ -525,7 +538,7 @@ pub fn collect_errors(val : Value) -> Array[CueError] {
 }
 
 ///|
-fn ident_kind_rank(kind : @syntax.IdentKind) -> Int {
+fn ident_kind_rank(kind : @syntax.IdentKind) -> Int32 {
   match kind {
     Regular => 0
     Def => 1
@@ -1242,7 +1255,7 @@ pub fn StructValue::normalized(
   patterns : Array[PatternConstraint],
   closed_rules : Array[AllowedSet],
   allow_ellipsis : Bool,
-  deferred_ids? : Array[Int] = [],
+  deferred_ids~ : Array[Int32] = [],
 ) -> StructValue {
   let norm_fields = fields.copy()
   norm_fields.sort_by(fn(a, b) {
@@ -1278,7 +1291,7 @@ pub fn StructValue::normalized(
       norm_rules.push(rule)
     }
   }
-  let norm_deferred : Array[Int] = []
+  let norm_deferred : Array[Int32] = []
   if !deferred_ids.is_empty() {
     let sorted_ids = deferred_ids.copy()
     sorted_ids.sort()
@@ -1424,10 +1437,10 @@ pub fn close_value(val : Value, budget : EvalBudget) -> Value {
 /// diagnostic using a single shared iterative stack and `max_visits` budget.
 pub fn scan_constraints_resource_limit(
   constraints : Array[ValidatorConstraint],
-  max_visits : Int,
-  max_depth : Int,
+  max_visits : Int32,
+  max_depth : Int32,
 ) -> ResourceScanResult {
-  let stack : Array[(Value, Int)] = []
+  let stack : Array[(Value, Int32)] = []
   for i = constraints.length() - 1; i >= 0; i = i - 1 {
     match constraints[i] {
       MatchN(count_c, pats) => {

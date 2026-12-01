@@ -57,7 +57,7 @@
     "scope": "common",
     "kind": "vet",
     "expect": "ok",
-    "mooncue_args": ["-d", "#Server"],
+    "cuesmith_args": ["-d", "#Server"],
     "files": {
       "schema.cue": "#Server: {\n\thost: string\n\tport: int & >0\n}\n",
       "data.json": "{\"host\": \"api.internal\", \"port\": 443}\n"
@@ -68,7 +68,7 @@
     "scope": "common",
     "kind": "vet",
     "expect": "error",
-    "mooncue_args": ["-d", "#Server"],
+    "cuesmith_args": ["-d", "#Server"],
     "files": {
       "schema.cue": "#Server: {\n\thost: string\n\tport: int & >0\n}\n",
       "data.json": "{\"host\": \"api.internal\", \"port\": 443, \"unexpected\": true}\n"
@@ -80,7 +80,7 @@
     "scope": "common",
     "kind": "vet",
     "expect": "ok",
-    "mooncue_args": ["-d", "#Deploy"],
+    "cuesmith_args": ["-d", "#Deploy"],
     "files": {
       "schema.cue": "#Deploy: {\n\timage: string\n\tenv: \"dev\" | \"prod\"\n}\n",
       "data.yaml": "image: app:v1\nenv: prod\n"
@@ -91,7 +91,7 @@
     "scope": "common",
     "kind": "vet",
     "expect": "error",
-    "mooncue_args": ["-d", "#Deploy"],
+    "cuesmith_args": ["-d", "#Deploy"],
     "files": {
       "schema.cue": "#Deploy: {\n\timage: string\n\tenv: \"dev\" | \"prod\"\n}\n",
       "data.yaml": "image: app:v1\nenv: staging\n"
@@ -171,7 +171,7 @@
     "scope": "common",
     "kind": "export",
     "expect": "ok",
-    "mooncue_args": ["--out", "yaml"],
+    "cuesmith_args": ["--out", "yaml"],
     "files": {
       "main.cue": "name: \"api\"\nport: 8080\nenabled: true\n"
     },
@@ -183,7 +183,7 @@
     "scope": "common",
     "kind": "export",
     "expect": "ok",
-    "mooncue_args": ["--out", "yaml"],
+    "cuesmith_args": ["--out", "yaml"],
     "files": {
       "main.cue": "app: {\n\thost: \"localhost\"\n\ttags: [\"v1\", \"stable\"]\n}\n"
     },
@@ -192,10 +192,10 @@
   },
   {
     "id": "s07_ext_vet_json_ok",
-    "scope": "mooncue_ext",
+    "scope": "cuesmith_ext",
     "kind": "vet",
     "expect": "ok",
-    "mooncue_args": ["--json"],
+    "cuesmith_args": ["--json"],
     "files": {
       "schema.cue": "a: int\n",
       "data.json": "{\"a\": 42}\n"
@@ -204,10 +204,10 @@
   },
   {
     "id": "s07_ext_vet_json_dotted_key_raw_path",
-    "scope": "mooncue_ext",
+    "scope": "cuesmith_ext",
     "kind": "vet",
     "expect": "error",
-    "mooncue_args": ["--json"],
+    "cuesmith_args": ["--json"],
     "files": {
       "schema.cue": "\"a.b\": int & >0\n",
       "data.json": "{\"a.b\": \"wrong\"}\n"
@@ -217,10 +217,10 @@
   },
   {
     "id": "s07_ext_vet_json_nested_path_segments",
-    "scope": "mooncue_ext",
+    "scope": "cuesmith_ext",
     "kind": "vet",
     "expect": "error",
-    "mooncue_args": ["--json"],
+    "cuesmith_args": ["--json"],
     "files": {
       "schema.cue": "a: {b: int & >0}\n",
       "data.json": "{\"a\": {\"b\": -1}}\n"
@@ -230,20 +230,20 @@
   },
   {
     "id": "s07_ext_fmt_check_clean_ok",
-    "scope": "mooncue_ext",
+    "scope": "cuesmith_ext",
     "kind": "fmt",
     "expect": "ok",
-    "mooncue_args": ["--check"],
+    "cuesmith_args": ["--check"],
     "files": {
       "clean.cue": "a: 1\nb: 2\n"
     }
   },
   {
     "id": "s07_ext_fmt_check_dirty_exit1",
-    "scope": "mooncue_ext",
+    "scope": "cuesmith_ext",
     "kind": "fmt",
     "expect": "error",
-    "mooncue_args": ["--check"],
+    "cuesmith_args": ["--check"],
     "files": {
       "dirty.cue": "a:1\nb:   2\n"
     },
@@ -251,10 +251,10 @@
   },
   {
     "id": "s07_ext_vet_unknown_flag_exit2",
-    "scope": "mooncue_ext",
+    "scope": "cuesmith_ext",
     "kind": "vet",
     "expect": "error",
-    "mooncue_args": ["--no-such-flag"],
+    "cuesmith_args": ["--no-such-flag"],
     "files": {
       "a.cue": "a: 1\n"
     },
@@ -263,10 +263,10 @@
   },
   {
     "id": "s07_ext_export_dup_stdin_exit2",
-    "scope": "mooncue_ext",
+    "scope": "cuesmith_ext",
     "kind": "export",
     "expect": "error",
-    "mooncue_args": ["--out", "json"],
+    "cuesmith_args": ["--out", "json"],
     "files": {},
     "input_order": ["-", "-"],
     "stdin": "a: 1\n",
@@ -275,7 +275,7 @@
   },
   {
     "id": "s07_ext_vet_missing_file_exit2",
-    "scope": "mooncue_ext",
+    "scope": "cuesmith_ext",
     "kind": "vet",
     "expect": "error",
     "files": {},
@@ -284,7 +284,7 @@
   },
   {
     "id": "s07_ext_fmt_dup_stdin_exit2",
-    "scope": "mooncue_ext",
+    "scope": "cuesmith_ext",
     "kind": "fmt",
     "expect": "error",
     "files": {},

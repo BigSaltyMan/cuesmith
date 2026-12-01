@@ -1,5 +1,5 @@
 ///|
-fn enc_utf8_char_byte_len(ch : Char) -> Int {
+fn enc_utf8_char_byte_len(ch : Char) -> Int32 {
   let code = ch.to_int()
   if code <= 0x7F {
     1
@@ -13,7 +13,7 @@ fn enc_utf8_char_byte_len(ch : Char) -> Int {
 }
 
 ///|
-fn enc_utf8_string_byte_len(s : String) -> Int {
+fn enc_utf8_string_byte_len(s : String) -> Int32 {
   let mut total = 0
   for ch in s {
     total += enc_utf8_char_byte_len(ch)
@@ -53,7 +53,7 @@ fn enc_decode_utf8(data : Bytes) -> Result[String, String] {
   while i < len {
     let b0 = data[i].to_int()
     if b0 <= 0x7F {
-      buf.write_char(Int::unsafe_to_char(b0))
+      buf.write_char(Int32::unsafe_to_char(b0))
       i += 1
     } else if b0 >= 0xC2 && b0 <= 0xDF {
       if i + 1 >= len {
@@ -64,7 +64,7 @@ fn enc_decode_utf8(data : Bytes) -> Result[String, String] {
         return Err("invalid UTF-8: bad continuation byte")
       }
       let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
-      buf.write_char(Int::unsafe_to_char(cp))
+      buf.write_char(Int32::unsafe_to_char(cp))
       i += 2
     } else if b0 >= 0xE0 && b0 <= 0xEF {
       if i + 2 >= len {
@@ -79,7 +79,7 @@ fn enc_decode_utf8(data : Bytes) -> Result[String, String] {
       if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) {
         return Err("invalid UTF-8: overlong or surrogate code point")
       }
-      buf.write_char(Int::unsafe_to_char(cp))
+      buf.write_char(Int32::unsafe_to_char(cp))
       i += 3
     } else if b0 >= 0xF0 && b0 <= 0xF4 {
       if i + 3 >= len {
@@ -98,7 +98,7 @@ fn enc_decode_utf8(data : Bytes) -> Result[String, String] {
       if cp < 0x10000 || cp > 0x10FFFF {
         return Err("invalid UTF-8: overlong or out-of-range code point")
       }
-      buf.write_char(Int::unsafe_to_char(cp))
+      buf.write_char(Int32::unsafe_to_char(cp))
       i += 4
     } else {
       return Err("invalid UTF-8: illegal leading byte")
@@ -249,7 +249,7 @@ fn enc_expect_bytes_input_len(
     @eval.Value,
     @eval.EvalBudget,
   ) -> @eval.BuiltinValidationResult,
-) -> Result[(@eval.Value, Int), Array[@eval.CueError]] {
+) -> Result[(@eval.Value, Int32), Array[@eval.CueError]] {
   let resolved = match enc_resolve_scalar(val, budget, validator?) {
     Ok(v) => v
     Err(errs) => return Err(errs)
@@ -401,7 +401,7 @@ fn enc_json_expr_to_value(
     }
     Struct(decls, _) => {
       let fields : Array[@eval.StructField] = []
-      let index_by_key : Map[String, Int] = Map([])
+      let index_by_key : Map[String, Int32] = Map([])
       for decl in decls {
         match decl {
           Field(labels, val_expr, _, _) if labels.length() == 1 => {
@@ -490,13 +490,13 @@ fn enc_check_output_len_i64(
 }
 
 ///|
-fn enc_b64_char(v : Int) -> Char {
+fn enc_b64_char(v : Int32) -> Char {
   if v < 26 {
-    Int::unsafe_to_char(65 + v)
+    Int32::unsafe_to_char(65 + v)
   } else if v < 52 {
-    Int::unsafe_to_char(97 + (v - 26))
+    Int32::unsafe_to_char(97 + (v - 26))
   } else if v < 62 {
-    Int::unsafe_to_char(48 + (v - 52))
+    Int32::unsafe_to_char(48 + (v - 52))
   } else if v == 62 {
     '+'
   } else {
@@ -505,7 +505,7 @@ fn enc_b64_char(v : Int) -> Char {
 }
 
 ///|
-fn enc_b64_val(code : Int) -> Int {
+fn enc_b64_val(code : Int32) -> Int32 {
   if code >= 65 && code <= 90 {
     code - 65
   } else if code >= 97 && code <= 122 {
@@ -657,16 +657,16 @@ fn enc_base64_decode_string(
 }
 
 ///|
-fn enc_hex_digit_char(n : Int) -> Char {
+fn enc_hex_digit_char(n : Int32) -> Char {
   if n < 10 {
-    Int::unsafe_to_char(48 + n)
+    Int32::unsafe_to_char(48 + n)
   } else {
-    Int::unsafe_to_char(97 + (n - 10))
+    Int32::unsafe_to_char(97 + (n - 10))
   }
 }
 
 ///|
-fn enc_hex_digit_val(code : Int) -> Int {
+fn enc_hex_digit_val(code : Int32) -> Int32 {
   if code >= 48 && code <= 57 {
     code - 48
   } else if code >= 97 && code <= 102 {

@@ -1,6 +1,6 @@
 ///|
 /// Maximum indentation spaces accepted by `export_cue`.
-const MAX_EXPORT_INDENT : Int = 16
+const MAX_EXPORT_INDENT : Int32 = 16
 
 ///|
 /// Fixed small JSON fallback returned whenever serializing any response would
@@ -10,11 +10,11 @@ const OUTPUT_LIMIT_FALLBACK_JSON : String = "{\"ok\":false,\"errors\":[{\"path\"
 ///|
 /// Maximum characters retained when echoing an unrecognized argument name in a
 /// diagnostic message.
-const MAX_DIAG_ARG_CHARS : Int = 64
+const MAX_DIAG_ARG_CHARS : Int32 = 64
 
 ///|
 /// Computes the UTF-8 byte length of a single Unicode scalar value.
-fn utf8_char_byte_len(ch : Char) -> Int {
+fn utf8_char_byte_len(ch : Char) -> Int32 {
   let code = ch.to_int()
   if code <= 0x7F {
     1
@@ -109,7 +109,7 @@ fn ascii_lower(s : String) -> String {
 }
 
 ///|
-fn hex_digit_lower(n : Int) -> Char {
+fn hex_digit_lower(n : Int32) -> Char {
   match n & 0xF {
     0 => '0'
     1 => '1'
@@ -133,7 +133,7 @@ fn hex_digit_lower(n : Int) -> Char {
 ///|
 /// Produces a short, printable preview of an untrusted argument string so error
 /// diagnostics never echo unbounded or control-heavy user inputs verbatim.
-fn sanitize_short_arg(s : String, max_chars : Int) -> String {
+fn sanitize_short_arg(s : String, max_chars : Int32) -> String {
   let buf = StringBuilder()
   let mut count = 0
   let mut truncated = false
@@ -387,6 +387,7 @@ fn syntax_err_to_cue(err : @syntax.SyntaxError) -> @eval.CueError {
 /// Returns a JSON envelope:
 /// - `{"ok": true, "output": "..."}` on success
 /// - `{"ok": false, "errors": [...]}` on syntax, evaluation, concreteness, or guardrail errors
+#export_name("eval_cue")
 pub fn eval_cue(source : String, expr : String, concrete : Bool) -> String {
   let limits = @eval.EvalLimits::default()
   match check_sources_bytes([source, expr], limits) {
@@ -438,6 +439,7 @@ pub fn eval_cue(source : String, expr : String, concrete : Bool) -> String {
 /// Returns a JSON envelope:
 /// - `{"ok": true, "cue": "...", "json": "..."}` on success
 /// - `{"ok": false, "errors": [...]}` on error
+#export_name("vet_data")
 pub fn vet_data(
   schema : String,
   data : String,
@@ -465,9 +467,9 @@ pub fn vet_data(
     Some(trimmed_def)
   }
   let vetted = match fmt {
-    "json" => @mooncue.vet_json(schema, data, def_name?=def_opt, limits~)
-    "yaml" => @mooncue.vet_yaml(schema, data, def_name?=def_opt, limits~)
-    _ => @mooncue.vet(schema, data, def_name?=def_opt, limits~)
+    "json" => @cuesmith.vet_json(schema, data, def_name?=def_opt, limits~)
+    "yaml" => @cuesmith.vet_yaml(schema, data, def_name?=def_opt, limits~)
+    _ => @cuesmith.vet(schema, data, def_name?=def_opt, limits~)
   }
   let val = match vetted {
     Ok(v) => v
@@ -503,7 +505,12 @@ pub fn vet_data(
 /// Evaluates `source` and exports the concretized result as `"json"`, `"yaml"`, or `"cue"`.
 ///
 /// Validates `indent >= 0` (clamped at `MAX_EXPORT_INDENT`) and enforces `EvalLimits::default()`.
-pub fn export_cue(source : String, out_format : String, indent : Int) -> String {
+#export_name("export_cue")
+pub fn export_cue(
+  source : String,
+  out_format : String,
+  indent : Int32,
+) -> String {
   let limits = @eval.EvalLimits::default()
   match check_sources_bytes([source, out_format], limits) {
     Err(errs) => return json_error_envelope(errs, limits)
@@ -531,8 +538,8 @@ pub fn export_cue(source : String, out_format : String, indent : Int) -> String 
     indent
   }
   let rendered : Result[String, Array[@eval.CueError]] = match fmt {
-    "json" => @mooncue.export_json([source], limits~, indent=eff_indent)
-    "yaml" => @mooncue.export_yaml([source], limits~)
+    "json" => @cuesmith.export_json([source], limits~, indent=eff_indent)
+    "yaml" => @cuesmith.export_yaml([source], limits~)
     _ => {
       let cfg = @builtins.default_eval_config(limits~)
       let val = @eval.eval_source_with_config(source, cfg)
@@ -570,12 +577,12 @@ priv enum FormatAstItem {
 /// left-associative expression chains.
 fn check_file_ast_depth(
   file : @syntax.File,
-  max_depth : Int,
+  max_depth : Int32,
 ) -> Result[Unit, @eval.LimitError] {
   if max_depth < 0 {
     return Err(@eval.LimitError::MaxDepthExceeded(1, max_depth))
   }
-  let work : Array[(FormatAstItem, Int)] = []
+  let work : Array[(FormatAstItem, Int32)] = []
   for decl in file.decls {
     work.push((FDecl(decl), 1))
   }
@@ -745,6 +752,7 @@ fn format_cue_with_limits(source : String, limits : @eval.EvalLimits) -> String 
 /// Formats CUE `source` into canonical `cue fmt`-style text while preserving
 /// comments and enforcing `max_source_bytes`, AST depth/node caps, and
 /// `max_output_bytes`.
+#export_name("format_cue")
 pub fn format_cue(source : String) -> String {
   format_cue_with_limits(source, @eval.EvalLimits::default())
 }
@@ -778,7 +786,7 @@ fn FieldView::value(self : FieldView) -> @eval.Value {
 ///|
 fn FieldView::direct(
   value : @eval.Value,
-  constraint? : @syntax.FieldConstraint = Normal,
+  constraint~ : @syntax.FieldConstraint = Normal,
 ) -> FieldView {
   { lookup: Direct(value), constraint, }
 }
@@ -786,7 +794,7 @@ fn FieldView::direct(
 ///|
 fn FieldView::tail(
   value : @eval.Value,
-  constraint? : @syntax.FieldConstraint = Normal,
+  constraint~ : @syntax.FieldConstraint = Normal,
 ) -> FieldView {
   { lookup: TailConstraint(value), constraint, }
 }
@@ -838,7 +846,7 @@ fn check_output_bytes_budget(
 priv struct ErrorTrieNode {
   children : Map[String, ErrorTrieNode]
   exact : Array[@eval.CueError]
-  mut subtree_count : Int
+  mut subtree_count : Int32
 }
 
 ///|
@@ -1172,7 +1180,7 @@ fn regular_field_map(
 }
 
 ///|
-fn parse_nonneg_index(seg : String) -> Int? {
+fn parse_nonneg_index(seg : String) -> Int32? {
   if seg.is_empty() {
     return None
   }
@@ -1769,6 +1777,7 @@ fn serialize_lattice_response(
 /// Parses both files separately, evaluates `A` alone, `B` alone, and merged
 /// `A & B` via multi-file `@eval.eval_files_with_config`, and walks the union
 /// of all regular fields across `A`, `B`, and `A & B`.
+#export_name("inspect_lattice")
 pub fn inspect_lattice(left_cue : String, right_cue : String) -> String {
   let limits = @eval.EvalLimits::default()
   match check_sources_bytes([left_cue, right_cue], limits) {
@@ -1957,6 +1966,7 @@ pub fn inspect_lattice(left_cue : String, right_cue : String) -> String {
 ///|
 /// Imports a JSON Schema (Draft-07 or Draft 2020-12) document into CUE source
 /// defining `def_name` (defaults to `"#Schema"` when empty).
+#export_name("import_json_schema_api")
 pub fn import_json_schema_api(
   schema_json : String,
   def_name : String,
@@ -1968,7 +1978,7 @@ pub fn import_json_schema_api(
   }
   let trimmed_def = trim_ws(def_name)
   let eff_def = if trimmed_def.is_empty() { "#Schema" } else { trimmed_def }
-  match @mooncue.import_json_schema(schema_json, def_name=eff_def, limits~) {
+  match @cuesmith.import_json_schema(schema_json, def_name=eff_def, limits~) {
     Ok(cue_src) => json_ok_single_field("cue", cue_src, limits)
     Err(errs) => json_error_envelope(errs, limits)
   }
@@ -1977,6 +1987,7 @@ pub fn import_json_schema_api(
 ///|
 /// Evaluates `cue_source` and exports a JSON Schema Draft 2020-12 document
 /// (optionally targeting `def_name` when non-empty).
+#export_name("export_json_schema_api")
 pub fn export_json_schema_api(cue_source : String, def_name : String) -> String {
   let limits = @eval.EvalLimits::default()
   match check_sources_bytes([cue_source, def_name], limits) {
@@ -1990,7 +2001,7 @@ pub fn export_json_schema_api(cue_source : String, def_name : String) -> String 
     Some(trimmed_def)
   }
   match
-    @mooncue.export_json_schema(
+    @cuesmith.export_json_schema(
       cue_source,
       def_name?=def_opt,
       limits~,
@@ -2002,7 +2013,7 @@ pub fn export_json_schema_api(cue_source : String, def_name : String) -> String 
 }
 
 ///|
-fn repeat_string(chunk : String, count : Int) -> String {
+fn repeat_string(chunk : String, count : Int32) -> String {
   let buf = StringBuilder()
   for _ in 0..<count {
     buf.write_string(chunk)
@@ -2094,6 +2105,7 @@ pub fn preset_matches_expected_guardrail(
 /// - `"cycle_loop"`: mutual arithmetic cycle (`CycleError`)
 /// - `"deep_nesting"`: 256-deep nested structs (`SyntaxError` / `ResourceLimit`)
 /// - `"regex_redos"`: catastrophic backtracking pattern against 80 `'a'`s (`RegexConflict`)
+#export_name("stress_preset")
 pub fn stress_preset(preset_name : String) -> String {
   let limits = @eval.EvalLimits::default()
   match check_sources_bytes([preset_name], limits) {

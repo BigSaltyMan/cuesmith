@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dual-artifact release audit for MoonCUE (BigSaltyMan/mooncue).
+"""Dual-artifact release audit for CueSmith (BigSaltyMan/cuesmith).
 
 Performs four independent release audits with zero third-party dependencies:
   1. Git Clean Source Archive (`git archive HEAD`) integrity & hygiene check
@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-EXPECTED_MODULE_NAME = "BigSaltyMan/mooncue"
+EXPECTED_MODULE_NAME = "BigSaltyMan/cuesmith"
 EXPECTED_LICENSE = "Apache-2.0"
 MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 CONSUMER_TARGETS = ("wasm-gc", "js", "native")
@@ -41,6 +41,8 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "README.zh-CN.md",
     "CHANGELOG.md",
     "moon.mod",
+    "cuesmith.mbt",
+    "cuesmith_test.mbt",
     "docs/architecture.md",
     "docs/builtins.md",
     "docs/cli.md",
@@ -48,18 +50,21 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "examples/basic-vet/main.mbt",
     "examples/k8s-template/base.cue",
     "examples/json-schema-import/service.schema.json",
-    "examples/web-playground/index.html",
+    "examples/web-ide/index.html",
     "scripts/build_cli.py",
-    "scripts/build_playground.py",
+    "scripts/build_studio.py",
+    "scripts/test_cli_native.py",
+    "scripts/test_studio.py",
     "scripts/differential_oracle.py",
     "scripts/release_audit.py",
-    "cmd/mooncue/main.mbt",
-    "cmd/playground/playground.mbt",
+    "cmd/cuesmith/main.mbt",
+    "cmd/cuesmith/io_native.c",
+    "cmd/studio/studio.mbt",
     "testdata/oracle/01_scalars_bounds.json",
 )
 
 FORBIDDEN_GIT_DIRS = ("__pycache__", "_build", "target", ".agents")
-FORBIDDEN_GIT_PATHS = ("examples/web-playground/mooncue-playground.js",)
+FORBIDDEN_GIT_PATHS = ("examples/web-ide/cuesmith-studio.js",)
 FORBIDDEN_GIT_EXTS = (".pyc", ".exe", ".dll", ".so", ".dylib")
 
 REQUIRED_PKG_FILES = (
@@ -68,7 +73,8 @@ REQUIRED_PKG_FILES = (
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
-    "mooncue.mbt",
+    "cuesmith.mbt",
+    "cuesmith_test.mbt",
     "eval/regex_unicode.mbt",
     "cli/cli.mbt",
     "codec/json_schema.mbt",
@@ -94,7 +100,7 @@ FORBIDDEN_PKG_DIRS = (
     "__pycache__",
     "dist",
 )
-FORBIDDEN_PKG_EXACT = ("PLAN.md", ".gitattributes")
+FORBIDDEN_PKG_EXACT = ("PLAN.md", "PLAN_DEC2026.md", ".gitattributes")
 FORBIDDEN_PKG_EXTS = (".pyc", ".exe", ".dll", ".so", ".dylib")
 
 EXPECTED_MBTI_FILES = (
@@ -859,7 +865,7 @@ def audit_git_archive_tar(
     worktree_set: set[str] | None = None,
 ) -> list[str]:
     """Audit raw `git archive --format=tar` bytes for symlinks, required files, and hygiene."""
-    with tempfile.TemporaryDirectory(prefix="mooncue_git_archive_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="cuesmith_git_archive_") as tmp:
         archive_dir = Path(tmp) / "head_src"
         archive_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -1070,16 +1076,16 @@ fn make_mem_io(
 
 ///|
 fn main {{
-  // 1. @mooncue.eval
-  match @mooncue.eval("a: 1 + 2\\nb: a * 3") {{
+  // 1. @cuesmith.eval
+  match @cuesmith.eval("a: 1 + 2\\nb: a * 3") {{
     Ok(v) => {{
-      let rendered = @mooncue.format_value(v)
+      let rendered = @cuesmith.format_value(v)
       assert_true(rendered.contains("b: 9"), "eval rendered mismatch: " + rendered)
     }}
     Err(errs) => abort("eval failed: " + errs[0].format())
   }}
 
-  // 2. @mooncue.vet_json & @mooncue.vet_yaml
+  // 2. @cuesmith.vet_json & @cuesmith.vet_yaml
   let schema =
     #|import (
     #|  "net"
@@ -1095,30 +1101,30 @@ fn main {{
   let invalid_json = "{{\\"svc\\": {{\\"port\\": 99999}}}}"
   let valid_yaml = "svc:\\n  host: 10.0.0.5\\n  port: 8443\\n  timeout: 1m\\n"
 
-  match @mooncue.vet_json(schema, valid_json) {{
+  match @cuesmith.vet_json(schema, valid_json) {{
     Ok(v) =>
       assert_true(
-        @mooncue.format_value(v).contains("8080"),
+        @cuesmith.format_value(v).contains("8080"),
         "vet_json valid output missing port",
       )
     Err(errs) => abort("vet_json valid failed: " + errs[0].format())
   }}
-  match @mooncue.vet_json(schema, invalid_json) {{
+  match @cuesmith.vet_json(schema, invalid_json) {{
     Ok(_) => abort("vet_json invalid unexpectedly passed")
     Err(errs) => assert_true(!errs.is_empty(), "vet_json invalid returned empty errs")
   }}
-  match @mooncue.vet_yaml(schema, valid_yaml) {{
+  match @cuesmith.vet_yaml(schema, valid_yaml) {{
     Ok(v) =>
       assert_true(
-        @mooncue.format_value(v).contains("8443"),
+        @cuesmith.format_value(v).contains("8443"),
         "vet_yaml valid output missing port",
       )
     Err(errs) => abort("vet_yaml valid failed: " + errs[0].format())
   }}
 
-  // 3. @mooncue.export_json & @mooncue.export_yaml
+  // 3. @cuesmith.export_json & @cuesmith.export_yaml
   let overlay = "svc: {{ port: 9000 }}"
-  match @mooncue.export_json([schema, overlay], indent=2) {{
+  match @cuesmith.export_json([schema, overlay], indent=2) {{
     Ok(j) =>
       assert_true(
         j.contains("\\"port\\": 9000") && j.contains("\\"host\\": \\"127.0.0.1\\""),
@@ -1126,7 +1132,7 @@ fn main {{
       )
     Err(errs) => abort("export_json failed: " + errs[0].format())
   }}
-  match @mooncue.export_yaml([schema, overlay]) {{
+  match @cuesmith.export_yaml([schema, overlay]) {{
     Ok(y) =>
       assert_true(
         y.contains("port: 9000") && y.contains("host: 127.0.0.1"),
@@ -1135,8 +1141,8 @@ fn main {{
     Err(errs) => abort("export_yaml failed: " + errs[0].format())
   }}
 
-  // 4. @mooncue.format
-  match @mooncue.format("// comment\\na:1+2\\n") {{
+  // 4. @cuesmith.format
+  match @cuesmith.format("// comment\\na:1+2\\n") {{
     Ok(f) =>
       assert_true(
         f.contains("// comment") && f.contains("a: 1 + 2"),
@@ -1145,7 +1151,7 @@ fn main {{
     Err(e) => abort("format failed: " + e.message())
   }}
 
-  // 5. @mooncue.import_json_schema & @mooncue.export_json_schema
+  // 5. @cuesmith.import_json_schema & @cuesmith.export_json_schema
   let js_schema =
     #|{{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1157,12 +1163,12 @@ fn main {{
     #|  }}
     #|}}
   let imported_cue = match
-    @mooncue.import_json_schema(js_schema, def_name="#Item") {{
+    @cuesmith.import_json_schema(js_schema, def_name="#Item") {{
     Ok(cue_src) => cue_src
     Err(errs) => abort("import_json_schema failed: " + errs[0].format())
   }}
   assert_true(imported_cue.contains("#Item"), "imported CUE missing #Item")
-  match @mooncue.export_json_schema(imported_cue, def_name="#Item", indent=2) {{
+  match @cuesmith.export_json_schema(imported_cue, def_name="#Item", indent=2) {{
     Ok(exported_js) =>
       assert_true(
         exported_js.contains("https://json-schema.org/draft/2020-12/schema") &&
@@ -1186,7 +1192,7 @@ fn main {{
   )
   assert_true(rc_ver == 0, "cli version exit code != 0")
   assert_true(
-    out_ver.to_string() == "mooncue {expected_version}\\n",
+    out_ver.to_string() == "cuesmith {expected_version}\\n",
     "cli version mismatch: " + out_ver.to_string(),
   )
   assert_true(err_ver.to_string().is_empty(), "cli version stderr non-empty")
@@ -1276,11 +1282,11 @@ def audit_mooncakes_package(
 
     # Never touch or delete anything under <repo>/_build/publish; isolate all
     # `moon package` outputs inside a dedicated TemporaryDirectory via --target-dir.
-    with tempfile.TemporaryDirectory(prefix="mooncue_pkg_audit_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="cuesmith_pkg_audit_") as tmp:
         tmp_path = Path(tmp)
         target_dir = tmp_path / "pkg_target"
         target_dir.mkdir(parents=True, exist_ok=True)
-        expected_zip = target_dir / "publish" / f"BigSaltyMan-mooncue-{version}.zip"
+        expected_zip = target_dir / "publish" / f"BigSaltyMan-cuesmith-{version}.zip"
 
         build_start = time.time()
 
@@ -1362,7 +1368,7 @@ def audit_mooncakes_package(
             newline="\n",
         )
         (consumer / "moon.mod").write_text(
-            f'name = "audit/mooncue_consumer"\n\n'
+            f'name = "audit/cuesmith_consumer"\n\n'
             f'version = "0.1.0"\n\n'
             f'import {{\n  "{EXPECTED_MODULE_NAME}@{version}",\n}}\n',
             encoding="utf-8",
@@ -1467,9 +1473,9 @@ def _overlaps_ranges(start: int, end: int, ranges: list[tuple[int, int]]) -> boo
 _BQ_MARKER_RE = re.compile(r"^ {0,3}>")
 
 
-def _leading_indent_columns(line: str) -> int:
-    """Compute CommonMark leading indentation columns (tab stops at multiples of 4)."""
-    col = 0
+def _leading_indent_columns(line: str, base_col: int = 0) -> int:
+    """Compute CommonMark leading indentation columns from `base_col` (4-col tab stops)."""
+    col = base_col
     for ch in line:
         if ch == " ":
             col += 1
@@ -1477,59 +1483,92 @@ def _leading_indent_columns(line: str) -> int:
             col += 4 - (col % 4)
         else:
             break
-    return col
+    return col - base_col
+
+
+def _expand_sub4_leading_tabs(line: str, base_col: int = 0) -> str:
+    """Expand leading tabs to spaces when total leading indent is `< 4` columns."""
+    if "\t" not in line[:4]:
+        return line
+    if _leading_indent_columns(line, base_col=base_col) >= 4:
+        return line
+    col = base_col
+    out: list[str] = []
+    idx = 0
+    n = len(line)
+    while idx < n:
+        ch = line[idx]
+        if ch == " ":
+            out.append(" ")
+            col += 1
+            idx += 1
+        elif ch == "\t":
+            step = 4 - (col % 4)
+            out.append(" " * step)
+            col += step
+            idx += 1
+        else:
+            break
+    return "".join(out) + line[idx:]
 
 
 def _strip_blockquote_markers(
     line: str,
     *,
     max_depth: int | None = None,
-) -> tuple[int, str]:
-    """Strip CommonMark blockquote prefixes (` {0,3}>[ ]?`), stopping before 4-col indented code."""
+    base_col: int = 0,
+) -> tuple[int, str, int]:
+    """Strip CommonMark blockquote prefixes (` {0,3}>[ ]?`), tracking display column."""
     depth = 0
     rest = line
+    col = base_col
     while max_depth is None or depth < max_depth:
-        if _leading_indent_columns(rest) >= 4:
+        if _leading_indent_columns(rest, base_col=col) >= 4:
             break
-        m = _BQ_MARKER_RE.match(rest)
+        rest_norm = _expand_sub4_leading_tabs(rest, base_col=col)
+        m = _BQ_MARKER_RE.match(rest_norm)
         if not m:
             break
         depth += 1
-        after = rest[m.end() :]
+        col_after_gt = col + m.end()
+        after = rest_norm[m.end() :]
         if after.startswith(" "):
             rest = after[1:]
+            col = col_after_gt + 1
         elif after.startswith("\t"):
-            col_after_gt = m.end()
             tab_cols = 4 - (col_after_gt % 4)
             rest = (" " * max(0, tab_cols - 1)) + after[1:]
+            col = col_after_gt + 1
         else:
             rest = after
-    return depth, rest
+            col = col_after_gt
+    return depth, rest, col
 
 
 _LIST_MARKER_RE = re.compile(r"^( {0,3})([-+*]|\d{1,9}[.)])(?:([ \t]+)|$)")
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$")
 
 
-def _strip_indent_columns(line: str, cols: int) -> str:
-    """Strip up to `cols` display columns of leading spaces/tabs (4-col tab stops)."""
+def _strip_indent_columns(line: str, cols: int, base_col: int = 0) -> str:
+    """Strip up to `cols` display columns of leading spaces/tabs from `base_col`."""
     if cols <= 0:
         return line
-    col = 0
+    target_col = base_col + cols
+    col = base_col
     idx = 0
     n = len(line)
-    while idx < n and col < cols:
+    while idx < n and col < target_col:
         ch = line[idx]
         if ch == " ":
             col += 1
             idx += 1
         elif ch == "\t":
             tab_stop = col + (4 - (col % 4))
-            if tab_stop <= cols:
+            if tab_stop <= target_col:
                 col = tab_stop
                 idx += 1
             else:
-                return (" " * (tab_stop - cols)) + line[idx + 1 :]
+                return (" " * (tab_stop - target_col)) + line[idx + 1 :]
         else:
             break
     return line[idx:]
@@ -1587,6 +1626,7 @@ def extract_markdown_links(markdown_text: str) -> list[tuple[int, str]]:
         # BEFORE checking fence closing, so list-nested blockquoted fences like
         # `10. item\n\n    > ```md\n    > [x](docs/x.md)\n    > ``` ` stay inside the fence.
         rest = raw_line
+        cur_col = 0
         matched_count = 0
         fence_body: str | None = None
         if in_fence and fence_container_depth == 0:
@@ -1594,9 +1634,11 @@ def extract_markdown_links(markdown_text: str) -> list[tuple[int, str]]:
 
         for idx_c, (kind, val) in enumerate(containers):
             if kind == "bq":
-                if not rest.strip() or _leading_indent_columns(rest) >= 4:
+                if not rest.strip() or _leading_indent_columns(rest, base_col=cur_col) >= 4:
                     break
-                got_bq, after_bq = _strip_blockquote_markers(rest, max_depth=1)
+                got_bq, after_bq, cur_col = _strip_blockquote_markers(
+                    rest, max_depth=1, base_col=cur_col
+                )
                 if got_bq == 0:
                     break
                 rest = after_bq
@@ -1606,8 +1648,9 @@ def extract_markdown_links(markdown_text: str) -> list[tuple[int, str]]:
                 if not rest.strip():
                     rest = ""
                     matched_count += 1
-                elif _leading_indent_columns(rest) >= val:
-                    rest = _strip_indent_columns(rest, val)
+                elif _leading_indent_columns(rest, base_col=cur_col) >= val:
+                    rest = _strip_indent_columns(rest, val, base_col=cur_col)
+                    cur_col += val
                     matched_count += 1
                 else:
                     break
@@ -1643,7 +1686,7 @@ def extract_markdown_links(markdown_text: str) -> list[tuple[int, str]]:
                 in_indented_code = False
             continue
 
-        line_is_indented = _leading_indent_columns(rest) >= 4
+        line_is_indented = _leading_indent_columns(rest, base_col=cur_col) >= 4
         if in_indented_code:
             if matched_count >= indented_code_container_depth and line_is_indented:
                 continue
@@ -1655,19 +1698,26 @@ def extract_markdown_links(markdown_text: str) -> list[tuple[int, str]]:
             continue
 
         # Peel any newly opened blockquotes and/or list markers on this line.
-        while _leading_indent_columns(rest) < 4:
-            got_bq, after_bq = _strip_blockquote_markers(rest, max_depth=1)
+        peeled_new_container = False
+        while _leading_indent_columns(rest, base_col=cur_col) < 4:
+            got_bq, after_bq, next_col = _strip_blockquote_markers(
+                rest, max_depth=1, base_col=cur_col
+            )
             if got_bq > 0:
                 containers.append(("bq", 1))
                 rest = after_bq
+                cur_col = next_col
+                peeled_new_container = True
                 if not rest.strip():
                     break
                 continue
-            lm = _match_list_marker(rest)
+            lm = _match_list_marker(_expand_sub4_leading_tabs(rest, base_col=cur_col), base_col=cur_col)
             if lm is not None:
                 delta, after_lm = lm
                 containers.append(("list", delta))
                 rest = after_lm
+                cur_col += delta
+                peeled_new_container = True
                 if not rest.strip():
                     break
                 continue
@@ -1675,6 +1725,11 @@ def extract_markdown_links(markdown_text: str) -> list[tuple[int, str]]:
 
         if not rest.strip():
             can_start_indented_code = True
+            continue
+
+        if peeled_new_container and _leading_indent_columns(rest, base_col=cur_col) >= 4:
+            in_indented_code = True
+            indented_code_container_depth = len(containers)
             continue
 
         fence_open = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", rest)
@@ -1847,7 +1902,7 @@ def audit_metadata_and_links(root: Path) -> tuple[AuditSectionResult, str]:
         res.fail("missing cli/cli.mbt")
     else:
         cli_text = cli_path.read_text(encoding="utf-8")
-        expected_cli_ver = f'"mooncue {version}\\n"'
+        expected_cli_ver = f'"cuesmith {version}\\n"'
         if expected_cli_ver not in cli_text:
             res.fail(
                 f"cli/cli.mbt version string does not match moon.mod version {version!r} "
@@ -1892,7 +1947,7 @@ def audit_metadata_and_links(root: Path) -> tuple[AuditSectionResult, str]:
             elif target.startswith("#"):
                 continue
             elif target.startswith(("https://", "http://")):
-                repo_prefix = "https://github.com/BigSaltyMan/mooncue/"
+                repo_prefix = "https://github.com/BigSaltyMan/cuesmith/"
                 if target.startswith(repo_prefix):
                     rest = target[len(repo_prefix) :].split("#", 1)[0].split("?", 1)[0]
                     if rest.startswith("blob/master/"):
@@ -2027,7 +2082,7 @@ def _create_minimal_audit3_repo(root: Path, readme_en: str, readme_zh: str) -> N
     )
     (root / "cli").mkdir(parents=True, exist_ok=True)
     (root / "cli" / "cli.mbt").write_text(
-        'const VERSION = "mooncue 0.1.0\\n"\n',
+        'const VERSION = "cuesmith 0.1.0\\n"\n',
         encoding="utf-8",
         newline="\n",
     )
@@ -2053,10 +2108,10 @@ def run_self_tests(*, json_output: bool = False) -> int:
     sentinel_bytes = b"PREEXISTING_USER_ZIP_SENTINEL_V010"
     try:
         # 1a: Failing `moon package` leaves pre-existing ZIP untouched.
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_pkg_fail_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_pkg_fail_") as tmp:
             fake_repo = Path(tmp)
             (fake_repo / "moon.mod").write_text("not valid moon.mod {{{\n", encoding="utf-8")
-            old_zip = fake_repo / "_build" / "publish" / "BigSaltyMan-mooncue-0.1.0.zip"
+            old_zip = fake_repo / "_build" / "publish" / "BigSaltyMan-cuesmith-0.1.0.zip"
             old_zip.parent.mkdir(parents=True, exist_ok=True)
             old_zip.write_bytes(sentinel_bytes)
 
@@ -2071,7 +2126,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
                 st1.fail("pre-existing _build/publish ZIP was modified or deleted on moon package failure")
 
         # 1b: Succeeding `moon package --target-dir <isolated_tmp>` leaves pre-existing ZIP untouched.
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_pkg_ok_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_pkg_ok_") as tmp:
             tiny_repo = Path(tmp)
             (tiny_repo / "moon.mod").write_text(
                 f'name = "{EXPECTED_MODULE_NAME}"\n'
@@ -2082,7 +2137,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             )
             (tiny_repo / "moon.pkg").write_text("", encoding="utf-8", newline="\n")
             (tiny_repo / "lib.mbt").write_text("///|\npub fn ping() -> Int {\n  1\n}\n", encoding="utf-8", newline="\n")
-            old_zip = tiny_repo / "_build" / "publish" / "BigSaltyMan-mooncue-0.1.0.zip"
+            old_zip = tiny_repo / "_build" / "publish" / "BigSaltyMan-cuesmith-0.1.0.zip"
             old_zip.parent.mkdir(parents=True, exist_ok=True)
             old_zip.write_bytes(sentinel_bytes)
 
@@ -2141,7 +2196,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
     # Self-test 3: ZIP symlink entry rejected in Audit 2 and safe_extract_zip
     st3 = AuditSectionResult(name="self_test_3_zip_symlink_rejected")
     try:
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_zip_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_zip_") as tmp:
             bad_zip = Path(tmp) / "symlink_pkg.zip"
             with zipfile.ZipFile(bad_zip, "w") as zf:
                 for req in REQUIRED_PKG_FILES:
@@ -2185,16 +2240,16 @@ def run_self_tests(*, json_output: bool = False) -> int:
             "```md\n[ignored][r]\n\n[r]: docs/ignored.md\n```\n\n"
             "Inline code `[code][c]` should be ignored.\n\n"
             "[cue]: <https://cuelang.org/> \"CUE\"\n"
-            "[CLI]: https://github.com/BigSaltyMan/mooncue/blob/master/docs/cli.md\n"
+            "[CLI]: https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md\n"
         )
         bad_rel_readme = "See [guide][g]\n\n[g]: docs/guide.md\n"
         bad_collapsed_readme = "See [guide][]\n\n[guide]: docs/guide.md\n"
         bad_missing_repo_readme = (
             "See [missing][m]\n\n"
-            "[m]: https://github.com/BigSaltyMan/mooncue/blob/master/docs/no_such_file.md\n"
+            "[m]: https://github.com/BigSaltyMan/cuesmith/blob/master/docs/no_such_file.md\n"
         )
 
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_md_rel_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_md_rel_") as tmp:
             _create_minimal_audit3_repo(Path(tmp), bad_rel_readme, valid_readme)
             res_rel, _ = audit_metadata_and_links(Path(tmp))
             if res_rel.passed:
@@ -2202,13 +2257,13 @@ def run_self_tests(*, json_output: bool = False) -> int:
             if not any("docs/guide.md" in e and "non-absolute" in e for e in res_rel.errors):
                 st4.fail(f"missing non-absolute error for docs/guide.md: {res_rel.errors}")
 
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_md_col_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_md_col_") as tmp:
             _create_minimal_audit3_repo(Path(tmp), valid_readme, bad_collapsed_readme)
             res_col, _ = audit_metadata_and_links(Path(tmp))
             if res_col.passed:
                 st4.fail("collapsed reference-style relative link `[guide][]` unexpectedly passed Audit 3")
 
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_md_miss_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_md_miss_") as tmp:
             _create_minimal_audit3_repo(Path(tmp), bad_missing_repo_readme, valid_readme)
             res_miss, _ = audit_metadata_and_links(Path(tmp))
             if res_miss.passed:
@@ -2216,7 +2271,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             if not any("missing repo file" in e for e in res_miss.errors):
                 st4.fail(f"missing repo-file error for reference link: {res_miss.errors}")
 
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_md_ok_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_md_ok_") as tmp:
             _create_minimal_audit3_repo(Path(tmp), valid_readme, valid_readme)
             res_valid, _ = audit_metadata_and_links(Path(tmp))
             if not res_valid.passed:
@@ -2251,7 +2306,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             )
 
         # Real git round-trip with core.quotepath=true to prove zero octal escaping.
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_git_utf8_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_git_utf8_") as tmp:
             git_repo = Path(tmp)
             init_p = run_cmd(["git", "init", "-q"], cwd=git_repo)
             if init_p.returncode != 0:
@@ -2345,7 +2400,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             st6.fail(f"NUL byte path was not rejected: rel={nul_rel!r}, err={nul_err!r}")
 
         # 6d: ZIP with backslash, duplicate, and case-folded collision rejected in Audit 2 & safe_extract_zip
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_zip_coll_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_zip_coll_") as tmp:
             bad_zip = Path(tmp) / "colliding_pkg.zip"
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
@@ -2455,9 +2510,19 @@ def run_self_tests(*, json_output: bool = False) -> int:
             "    >\n"
             "    > [ign_ref]: docs/ignored_nested_ref.md\n"
             "    > ```\n\n"
+            "- 外层\n"
+            "  -\t> ```md\n"
+            "    > [指南](docs/guide.md)\n"
+            "    > ```\n\n"
+            ">     [ign_bq_sp](docs/ign.md)\n\n"
+            ">\t\t[ign_bq_tab](docs/ign.md)\n\n"
+            "-     [ign_li_sp](docs/ign.md)\n\n"
+            "-\t\t[ign_li_tab](docs/ign.md)\n\n"
+            "- outer\n"
+            "  \t>\t\t[ign_nested_tab](docs/ign.md)\n\n"
             "Paragraph without blank line:\n"
             "    > [para_code]: docs/para_code.md\n\n"
-            "> [cli]: https://github.com/BigSaltyMan/mooncue/blob/master/docs/cli.md\n"
+            "> [cli]: https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md\n"
         )
         bad_bq_single = "See [guide][g]\n\n> [g]: docs/guide.md\n"
         bad_bq_indented_3 = "See [guide][g]\n\n   > [g]: docs/guide.md\n"
@@ -2471,6 +2536,15 @@ def run_self_tests(*, json_output: bool = False) -> int:
         bad_list_bq_unclosed_fence = (
             "10. 说明\n\n    > ```md\n    > [code](docs/code.md)\n\n    [指南](docs/guide.md)\n"
         )
+        bad_nested_tab_list_bq_unclosed_fence = (
+            "- 外层\n  -\t> ```md\n    > [code](docs/code.md)\n\n    [指南](docs/guide.md)\n"
+        )
+        bad_list_open_indented_then_para = (
+            "-     [ign](docs/ign.md)\n  [指南](docs/guide.md)\n"
+        )
+        bad_para_cont = "para\n    [指南](docs/guide.md)\n"
+        bad_bq_para_cont = "> para\n>     [指南](docs/guide.md)\n"
+        bad_list_para_cont = "- para\n      [指南](docs/guide.md)\n"
 
         for label, bad_md in (
             ("single blockquote", bad_bq_single),
@@ -2483,8 +2557,13 @@ def run_self_tests(*, json_output: bool = False) -> int:
             ("blockquoted ordered list continuation", bad_list_cont_bq),
             ("nested bullet list continuation", bad_list_nested_cont),
             ("unclosed list-nested blockquote fence", bad_list_bq_unclosed_fence),
+            ("unclosed nested tab-list blockquote fence", bad_nested_tab_list_bq_unclosed_fence),
+            ("indented code on list opening followed by para", bad_list_open_indented_then_para),
+            ("paragraph 4-space continuation", bad_para_cont),
+            ("blockquote paragraph 4-space continuation", bad_bq_para_cont),
+            ("list paragraph 4-space continuation", bad_list_para_cont),
         ):
-            with tempfile.TemporaryDirectory(prefix="mooncue_selftest_bq_") as tmp:
+            with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_bq_") as tmp:
                 _create_minimal_audit3_repo(Path(tmp), bad_md, valid_bq_readme)
                 res_bq, _ = audit_metadata_and_links(Path(tmp))
                 if res_bq.passed:
@@ -2494,7 +2573,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
                         f"{label} missing non-absolute error for docs/guide.md: {res_bq.errors}"
                     )
 
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_bq_ok_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_bq_ok_") as tmp:
             _create_minimal_audit3_repo(Path(tmp), valid_bq_readme, valid_bq_readme)
             res_bq_ok, _ = audit_metadata_and_links(Path(tmp))
             if not res_bq_ok.passed:
@@ -2528,7 +2607,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             if not any(expected_seg in e and "trailing" in e for e in res_tar_tr.errors):
                 st9.fail(f"missing TAR trailing-char error for {expected_seg!r}: {res_tar_tr.errors}")
 
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_zip_trail_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_zip_trail_") as tmp:
             trail_zip = Path(tmp) / "trailing_pkg.zip"
             with zipfile.ZipFile(trail_zip, "w") as zf:
                 for req in REQUIRED_PKG_FILES:
@@ -2567,7 +2646,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
     # Self-test 10: Corrupted or truncated ZIP Local File Header hard-fails Audit 2
     st10 = AuditSectionResult(name="self_test_10_corrupt_zip_lfh_hard_failure")
     try:
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_zip_lfh_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_zip_lfh_") as tmp:
             good_zip = Path(tmp) / "base.zip"
             with zipfile.ZipFile(good_zip, "w") as zf:
                 for req in REQUIRED_PKG_FILES:
@@ -2688,7 +2767,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
                 f"parse_git_status_porcelain_z rewrote literal backslash: got {parsed_bs_status!r}"
             )
 
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_wt_bs_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_wt_bs_") as tmp:
             wt_root = Path(tmp)
             (wt_root / "docs").mkdir(parents=True, exist_ok=True)
             (wt_root / "docs" / "guide.md").write_text("# benign\n", encoding="utf-8")
@@ -2726,7 +2805,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             if not any(expected_seg in e and "forbidden ':'" in e for e in res_tar_ads.errors):
                 st12.fail(f"missing TAR colon error for {expected_seg!r}: {res_tar_ads.errors}")
 
-        with tempfile.TemporaryDirectory(prefix="mooncue_selftest_zip_ads_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_zip_ads_") as tmp:
             ads_zip = Path(tmp) / "ads_pkg.zip"
             with zipfile.ZipFile(ads_zip, "w") as zf:
                 for req in REQUIRED_PKG_FILES:
@@ -2820,7 +2899,7 @@ def print_human_report(results: list[AuditSectionResult], elapsed: float) -> Non
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the MoonCUE dual-artifact Clean-Source & Mooncakes release audit."
+        description="Run the CueSmith dual-artifact Clean-Source & Mooncakes release audit."
     )
     parser.add_argument(
         "--allow-dirty",

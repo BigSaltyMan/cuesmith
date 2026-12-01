@@ -80,7 +80,7 @@ pub fn EvalConfig::default() -> EvalConfig {
 ///|
 /// Constructs an `EvalConfig` with optional limits and resolver callbacks.
 pub fn EvalConfig::new(
-  limits? : EvalLimits = EvalLimits::default(),
+  limits~ : EvalLimits = EvalLimits::default(),
   pkg_resolver? : (String, String, Array[Value], EvalBudget) -> Value?,
   pkg_value_resolver? : (String, String, EvalBudget) -> Value?,
   validator_resolver? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
@@ -109,7 +109,7 @@ priv struct EmbedEntry {
 
 ///|
 priv struct Scope {
-  id : Int
+  id : Int32
   parent : Scope?
   fields : Array[FieldGroup]
   lets : Array[LetBinding]
@@ -132,12 +132,12 @@ priv struct Evaluator {
   pkg_resolver : ((String, String, Array[Value], EvalBudget) -> Value?)?
   pkg_value_resolver : ((String, String, EvalBudget) -> Value?)?
   validator_resolver : ((String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult)?
-  mut next_scope_id : Int
-  mut next_template_id : Int
-  active_keys : Array[(Int, String)]
-  mut min_cycle_depth : Int
-  deferred_opt_templates : Map[Int, Array[DeferredOptField]]
-  aliased_raw_patterns : Map[Int, Array[RawPattern]]
+  mut next_scope_id : Int32
+  mut next_template_id : Int32
+  active_keys : Array[(Int32, String)]
+  mut min_cycle_depth : Int32
+  deferred_opt_templates : Map[Int32, Array[DeferredOptField]]
+  aliased_raw_patterns : Map[Int32, Array[RawPattern]]
 }
 
 ///|
@@ -160,7 +160,7 @@ fn Evaluator::new_with_config(config : EvalConfig) -> Evaluator {
 fn Evaluator::new_scope(
   self : Evaluator,
   parent : Scope?,
-  skip_optional_local? : Bool = false,
+  skip_optional_local~ : Bool = false,
 ) -> Scope {
   let id = self.next_scope_id
   self.next_scope_id += 1
@@ -179,7 +179,7 @@ fn Evaluator::new_scope(
 ///|
 fn Evaluator::record_cycle_target(
   self : Evaluator,
-  scope_id : Int,
+  scope_id : Int32,
   key : String,
 ) -> Unit {
   for i, pair in self.active_keys {
@@ -205,7 +205,7 @@ fn Evaluator::has_active_def(self : Evaluator) -> Bool {
 ///|
 fn Evaluator::enter_active(
   self : Evaluator,
-  scope_id : Int,
+  scope_id : Int32,
   key : String,
   label : String,
   span : @syntax.Span?,
@@ -232,7 +232,7 @@ fn Evaluator::leave_active(self : Evaluator) -> Unit {
 }
 
 ///|
-fn Evaluator::alloc_template_id(self : Evaluator) -> Int {
+fn Evaluator::alloc_template_id(self : Evaluator) -> Int32 {
   let id = self.next_template_id
   self.next_template_id += 1
   id
@@ -248,7 +248,7 @@ fn Evaluator::has_any_deferred_templates(self : Evaluator) -> Bool {
 fn Evaluator::register_deferred_opt_id(
   self : Evaluator,
   fields : Array[DeferredOptField],
-) -> Int? {
+) -> Int32? {
   if fields.is_empty() {
     return None
   }
@@ -261,7 +261,7 @@ fn Evaluator::register_deferred_opt_id(
 fn Evaluator::register_aliased_patterns_id(
   self : Evaluator,
   raw_patterns : Array[RawPattern],
-) -> Int? {
+) -> Int32? {
   let aliased : Array[RawPattern] = []
   for rp in raw_patterns {
     if rp.alias_name is Some(_) {
@@ -460,7 +460,7 @@ fn Evaluator::close_value_with_deferred(self : Evaluator, v : Value) -> Value {
       if !s.allow_ellipsis {
         rules.push(s.allowed_set_from_literal())
       }
-      let new_deferred_ids : Array[Int] = []
+      let new_deferred_ids : Array[Int32] = []
       for id in s.deferred_ids {
         match self.aliased_raw_patterns.get(id) {
           Some(rps) => {
@@ -609,7 +609,7 @@ fn Evaluator::expand_deferred_on_struct(
   if !expanded_any {
     return Struct(sv)
   }
-  let next_ids : Array[Int] = []
+  let next_ids : Array[Int32] = []
   for id in sv.deferred_ids {
     if self.aliased_raw_patterns.contains(id) {
       next_ids.push(id)
@@ -1013,7 +1013,7 @@ fn add_utf8_bytes_bounded(
 ///|
 fn check_output_bytes_i64(
   total_bytes : Int64,
-  max_bytes : Int,
+  max_bytes : Int32,
   span : @syntax.Span,
 ) -> Value? {
   let max_i64 = max_bytes.to_int64()
@@ -1068,7 +1068,7 @@ fn bigint_to_finite_double(n : BigInt) -> Result[Double, String] {
 }
 
 ///|
-fn bigint_to_nonneg_int(n : BigInt, max_val : Int) -> Int? {
+fn bigint_to_nonneg_int(n : BigInt, max_val : Int32) -> Int32? {
   let zero = BigInt::from_int(0)
   if n < zero || n > BigInt::from_int(max_val) {
     None
@@ -1354,7 +1354,7 @@ pub fn eval_files_expr_with_config(
 ///|
 fn check_cumulative_source_bytes(
   total_bytes : Int64,
-  max_bytes : Int,
+  max_bytes : Int32,
 ) -> Value? {
   let max_i64 = max_bytes.to_int64()
   if max_i64 < 0L || total_bytes > max_i64 {
@@ -1794,7 +1794,7 @@ fn has_cycle_error(errs : Array[CueError]) -> Bool {
 fn Evaluator::eval_embed_entry(
   self : Evaluator,
   scope : Scope,
-  idx : Int,
+  idx : Int32,
   ref_span : @syntax.Span?,
 ) -> Value {
   let emb = scope.embeds[idx]
@@ -2216,7 +2216,7 @@ fn merge_struct_fields_and_patterns(
   ev : Evaluator,
   closed_rules : Array[AllowedSet],
   allow_ellipsis : Bool,
-  deferred_ids : Array[Int],
+  deferred_ids : Array[Int32],
 ) -> Value {
   let merged_fields : Array[StructField] = []
   for f in fields {
@@ -2349,7 +2349,7 @@ fn Evaluator::combine_struct_with_embeds_raw(
   local_deferred : Array[DeferredOptField],
   local_allow_ellipsis : Bool,
   embed_values : Array[Value],
-  embed_idx : Int,
+  embed_idx : Int32,
   accum_structs : Array[StructValue],
   had_any_embed : Bool,
 ) -> Result[RawDisjunctResult, Value] {
@@ -2496,7 +2496,7 @@ fn Evaluator::combine_struct_with_embeds_raw(
         raw_single(make_constrained(Top, embed_constraints, self.budget)),
       )
     }
-    let all_deferred_ids : Array[Int] = []
+    let all_deferred_ids : Array[Int32] = []
     match self.register_deferred_opt_id(local_deferred) {
       Some(id) => all_deferred_ids.push(id)
       None => ()
@@ -2533,7 +2533,7 @@ fn Evaluator::combine_struct_with_embeds_raw(
   let all_fields : Array[StructField] = []
   let all_patterns : Array[PatternConstraint] = []
   let all_raw_patterns : Array[RawPattern] = []
-  let all_deferred_ids : Array[Int] = []
+  let all_deferred_ids : Array[Int32] = []
   for emb in structs {
     for f in emb.fields {
       all_fields.push(f)
@@ -2636,8 +2636,8 @@ priv struct AstBranchChoice {
 
 ///|
 priv enum EmbedPin {
-  PinAst(Int, Int?, Scope?, @syntax.Expr, Bool)
-  PinVal(Int, Value)
+  PinAst(Int32, Int32?, Scope?, @syntax.Expr, Bool)
+  PinVal(Int32, Value)
 }
 
 ///|
@@ -2645,7 +2645,7 @@ fn extract_embed_ast_branches(
   scope : Scope,
   expr : @syntax.Expr,
   close_result : Bool,
-  visited : Array[(Int, String)],
+  visited : Array[(Int32, String)],
   budget : EvalBudget,
 ) -> Result[(Array[AstBranchChoice], Bool)?, Value] {
   match budget.consume_step() {
@@ -2841,7 +2841,7 @@ fn extract_embed_ast_branches(
 
 ///|
 fn check_ast_sources_product(
-  sources : Array[(Int, Array[AstBranchChoice], Bool)],
+  sources : Array[(Int32, Array[AstBranchChoice], Bool)],
   budget : EvalBudget,
 ) -> Result[Unit, Value] {
   let limit = budget.limits().max_disjunction_branches
@@ -2864,12 +2864,12 @@ fn check_ast_sources_product(
 
 ///|
 fn build_embed_pin_combinations(
-  sources : Array[(Int, Array[AstBranchChoice], Bool)],
-  src_idx : Int,
+  sources : Array[(Int32, Array[AstBranchChoice], Bool)],
+  src_idx : Int32,
   cur_pins : Array[EmbedPin],
   cur_is_def : Bool,
   any_def : Bool,
-  scope_to_tag : (Scope) -> Int?,
+  scope_to_tag : (Scope) -> Int32?,
   out : Array[(Array[EmbedPin], Bool)],
 ) -> Unit {
   if src_idx >= sources.length() {
@@ -2902,8 +2902,8 @@ fn build_embed_pin_combinations(
 fn collect_ast_disj_embeds(
   embeds : Array[EmbedEntry],
   budget : EvalBudget,
-) -> Result[Array[(Int, Array[AstBranchChoice], Bool)], Value] {
-  let sources : Array[(Int, Array[AstBranchChoice], Bool)] = []
+) -> Result[Array[(Int32, Array[AstBranchChoice], Bool)], Value] {
+  let sources : Array[(Int32, Array[AstBranchChoice], Bool)] = []
   for idx, emb in embeds {
     match emb.state {
       Evaluated(_) => continue
@@ -2931,7 +2931,7 @@ fn Evaluator::eval_struct_decls_in_scope(
   scope : Scope,
   decls : Array[@syntax.Decl],
   pkg_scope : Scope?,
-  pre_scoped? : Array[ScopedDecl]? = None,
+  pre_scoped~ : Array[ScopedDecl]? = None,
 ) -> Value {
   match self.eval_struct_decls_raw(scope, decls, pkg_scope, pre_scoped~) {
     Err(limit_v) => limit_v
@@ -2945,8 +2945,8 @@ fn Evaluator::eval_struct_decls_raw(
   scope : Scope,
   decls : Array[@syntax.Decl],
   pkg_scope : Scope?,
-  pre_scoped? : Array[ScopedDecl]? = None,
-  pinned_embeds? : Array[EmbedPin] = [],
+  pre_scoped~ : Array[ScopedDecl]? = None,
+  pinned_embeds~ : Array[EmbedPin] = [],
 ) -> Result[RawDisjunctResult, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
@@ -2969,7 +2969,7 @@ fn Evaluator::eval_struct_decls_raw(
         scoped_decls.push(item)
       }
     None => {
-      let emb_cursor : Ref[Int] = { val: 0, }
+      let emb_cursor : Ref[Int32] = { val: 0, }
       register_decls_scoped(
         lookup_field_scope,
         scope,
@@ -3488,7 +3488,7 @@ fn Evaluator::eval_files_raw_with_expr(
   let pkg_scope = self.new_scope(None)
   let file_scopes : Array[Scope] = []
   let file_scoped_decls : Array[Array[ScopedDecl]] = []
-  let emb_cursor : Ref[Int] = { val: 0, }
+  let emb_cursor : Ref[Int32] = { val: 0, }
   for file in files {
     let fscope = self.new_scope(Some(pkg_scope))
     match self.register_file_imports(fscope, file) {
@@ -5241,7 +5241,7 @@ fn eval_ordered_compare(
   a : Value,
   b : Value,
   span : @syntax.Span,
-) -> Result[Int, Value] {
+) -> Result[Int32, Value] {
   match (a, b) {
     (Bottom(ea), Bottom(eb)) => Err(Bottom(merge_errors(ea, eb)))
     (Bottom(e), _) | (_, Bottom(e)) => Err(Bottom(e))

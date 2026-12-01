@@ -277,7 +277,7 @@ pub fn vet_yaml(
 pub fn export_json_with_config(
   sources : Array[String],
   config : @eval.EvalConfig,
-  indent? : Int,
+  indent? : Int32,
 ) -> Result[String, Array[@eval.CueError]] {
   let val = @eval.eval_sources_with_config(sources, config)
   export_json_value(
@@ -294,7 +294,7 @@ pub fn export_json_with_config(
 pub fn export_json(
   sources : Array[String],
   limits? : @eval.EvalLimits,
-  indent? : Int,
+  indent? : Int32,
 ) -> Result[String, Array[@eval.CueError]] {
   let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
   export_json_with_config(

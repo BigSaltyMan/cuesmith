@@ -3,24 +3,24 @@
 // ============================================================================
 
 ///|
-fn rt_fresh_budget() -> EvalBudget {
-  EvalBudget::new(EvalLimits::default())
+fn rt_fresh_budget() -> @eval.EvalBudget {
+  @eval.EvalBudget::new(@eval.EvalLimits::default())
 }
 
 ///|
-fn rt_eval_expr(src : String, limits? : EvalLimits) -> Value {
+fn rt_eval_expr(src : String, limits? : @eval.EvalLimits) -> @eval.Value {
   match @syntax.parse_expr(src) {
-    Err(err) => bottom_err(SyntaxError, err.message(), span=err.span())
+    Err(err) => @eval.bottom_err(SyntaxError, err.message(), span=err.span())
     Ok(expr) =>
       match limits {
-        Some(lim) => eval_expr(expr, limits=lim)
-        None => eval_expr(expr)
+        Some(lim) => @eval.eval_expr(expr, limits=lim)
+        None => @eval.eval_expr(expr)
       }
   }
 }
 
 ///|
-fn rt_repeat_str(chunk : String, count : Int) -> String {
+fn rt_repeat_str(chunk : String, count : Int32) -> String {
   let sb = StringBuilder()
   for _ in 0..<count {
     sb.write_string(chunk)
@@ -29,8 +29,8 @@ fn rt_repeat_str(chunk : String, count : Int) -> String {
 }
 
 ///|
-fn rt_has_error_kind(val : Value, expected : CueErrorKind) -> Bool {
-  for err in collect_errors(val) {
+fn rt_has_error_kind(val : @eval.Value, expected : @eval.CueErrorKind) -> Bool {
+  for err in @eval.collect_errors(val) {
     if err.kind == expected {
       return true
     }
@@ -44,7 +44,7 @@ fn rt_has_error_kind(val : Value, expected : CueErrorKind) -> Bool {
 }
 
 ///|
-fn rt_is_cycle_or_limit(val : Value) -> Bool {
+fn rt_is_cycle_or_limit(val : @eval.Value) -> Bool {
   rt_has_error_kind(val, CycleError) || rt_has_error_kind(val, ResourceLimit)
 }
 
@@ -55,12 +55,12 @@ fn rt_is_cycle_or_limit(val : Value) -> Bool {
 /// comparison ignores raw error message text, spans, or error counts), normalizes
 /// `-0.0` to `0.0`, and recursively normalizes structs, lists, disjunctions, and
 /// constraints.
-fn rt_canonical_bottom() -> Value {
-  Bottom([CueError::new(ValueConflict, "_|_")])
+fn rt_canonical_bottom() -> @eval.Value {
+  Bottom([@eval.CueError::new(ValueConflict, "_|_")])
 }
 
 ///|
-fn rt_normalize_allowed_set(rule : AllowedSet) -> AllowedSet {
+fn rt_normalize_allowed_set(rule : @eval.AllowedSet) -> @eval.AllowedSet {
   let fields = rule.fields.copy()
   fields.sort()
   let uniq_fields : Array[String] = []
@@ -69,13 +69,13 @@ fn rt_normalize_allowed_set(rule : AllowedSet) -> AllowedSet {
       uniq_fields.push(f)
     }
   }
-  let pats : Array[(String, Value)] = []
+  let pats : Array[(String, @eval.Value)] = []
   for p in rule.patterns {
     let np = rt_normalize_semantic(p)
     pats.push((rt_sem_key(np), np))
   }
   pats.sort_by(fn(a, b) { a.0.compare(b.0) })
-  let uniq_pats : Array[Value] = []
+  let uniq_pats : Array[@eval.Value] = []
   for i, pair in pats {
     if i == 0 || pair.0 != pats[i - 1].0 {
       uniq_pats.push(pair.1)
@@ -85,7 +85,7 @@ fn rt_normalize_allowed_set(rule : AllowedSet) -> AllowedSet {
 }
 
 ///|
-fn rt_normalize_semantic(val : Value) -> Value {
+fn rt_normalize_semantic(val : @eval.Value) -> @eval.Value {
   match val {
     Top => Top
     Bottom(_) => rt_canonical_bottom()
@@ -100,11 +100,11 @@ fn rt_normalize_semantic(val : Value) -> Value {
     BytesKind(bb) => BytesKind(bb)
     Bytes(bs) => Bytes(bs)
     Struct(s) => {
-      let norm_fields : Array[StructField] = []
+      let norm_fields : Array[@eval.StructField] = []
       for f in s.fields {
         norm_fields.push({ ..f, value: rt_normalize_semantic(f.value), })
       }
-      let norm_pats : Array[PatternConstraint] = []
+      let norm_pats : Array[@eval.PatternConstraint] = []
       for p in s.patterns {
         norm_pats.push({
           key_constraint: rt_normalize_semantic(p.key_constraint),
@@ -112,12 +112,12 @@ fn rt_normalize_semantic(val : Value) -> Value {
           alias_name: p.alias_name,
         })
       }
-      let norm_rules : Array[AllowedSet] = []
+      let norm_rules : Array[@eval.AllowedSet] = []
       for r in s.closed_rules {
         norm_rules.push(rt_normalize_allowed_set(r))
       }
       Struct(
-        StructValue::normalized(
+        @eval.StructValue::normalized(
           norm_fields,
           norm_pats,
           norm_rules,
@@ -126,7 +126,7 @@ fn rt_normalize_semantic(val : Value) -> Value {
       )
     }
     List(l) => {
-      let norm_elems : Array[Value] = []
+      let norm_elems : Array[@eval.Value] = []
       for e in l.elems {
         norm_elems.push(rt_normalize_semantic(e))
       }
@@ -137,7 +137,7 @@ fn rt_normalize_semantic(val : Value) -> Value {
       List({ elems: norm_elems, tail: norm_tail, })
     }
     Disjunction(d) => {
-      let keyed : Array[(String, Disjunct)] = []
+      let keyed : Array[(String, @eval.Disjunct)] = []
       for item in d.items {
         let nv = rt_normalize_semantic(item.value)
         keyed.push(
@@ -145,7 +145,7 @@ fn rt_normalize_semantic(val : Value) -> Value {
         )
       }
       keyed.sort_by(fn(a, b) { a.0.compare(b.0) })
-      let dedup : Array[Disjunct] = []
+      let dedup : Array[@eval.Disjunct] = []
       let mut prev_key = ""
       for i, pair in keyed {
         if i > 0 && pair.0 == prev_key {
@@ -162,18 +162,18 @@ fn rt_normalize_semantic(val : Value) -> Value {
     }
     Constrained(inner, cs) => {
       let ni = rt_normalize_semantic(inner)
-      let ncs : Array[ValidatorConstraint] = []
+      let ncs : Array[@eval.ValidatorConstraint] = []
       for c in cs {
         match c {
           MatchN(cnt, pats) => {
-            let npats : Array[Value] = []
+            let npats : Array[@eval.Value] = []
             for p in pats {
               npats.push(rt_normalize_semantic(p))
             }
             ncs.push(MatchN(rt_normalize_semantic(cnt), npats))
           }
           Builtin(pkg, name, args) => {
-            let nargs : Array[Value] = []
+            let nargs : Array[@eval.Value] = []
             for a in args {
               nargs.push(rt_normalize_semantic(a))
             }
@@ -187,7 +187,7 @@ fn rt_normalize_semantic(val : Value) -> Value {
 }
 
 ///|
-fn rt_write_sem_key(val : Value, buf : StringBuilder) -> Unit {
+fn rt_write_sem_key(val : @eval.Value, buf : StringBuilder) -> Unit {
   match val {
     Top => buf.write_string("0:_")
     Bottom(_) => buf.write_string("1:_|_")
@@ -204,7 +204,9 @@ fn rt_write_sem_key(val : Value, buf : StringBuilder) -> Unit {
     }
     Float(d) => {
       buf.write_string("7:")
-      buf.write_string(NumValue::Float(if d == 0.0 { 0.0 } else { d }).format())
+      buf.write_string(
+        @eval.NumValue::Float(if d == 0.0 { 0.0 } else { d }).format(),
+      )
     }
     StringKind(sb, rc) => {
       buf.write_string("8:")
@@ -369,14 +371,14 @@ fn rt_write_sem_key(val : Value, buf : StringBuilder) -> Unit {
 }
 
 ///|
-fn rt_sem_key(val : Value) -> String {
+fn rt_sem_key(val : @eval.Value) -> String {
   let buf = StringBuilder()
   rt_write_sem_key(val, buf)
   buf.to_string()
 }
 
 ///|
-fn rt_sem_eq(a : Value, b : Value) -> Bool {
+fn rt_sem_eq(a : @eval.Value, b : @eval.Value) -> Bool {
   rt_normalize_semantic(a) == rt_normalize_semantic(b)
 }
 
@@ -437,28 +439,28 @@ test "redteam (a): disjunction explosion hits DisjunctionBranchesExceeded" {
 ///|
 test "redteam (b): mutual, indirect, #Def, and comprehension/list cycles fail closed" {
   // 2-way mutual arithmetic cycle
-  let c2 = eval_source(
+  let c2 = @eval.eval_source(
     (
       #|a: b + 1
       #|b: a + 1
     ),
   )
-  assert_true(c2.is_bottom() || !collect_errors(c2).is_empty())
+  assert_true(c2.is_bottom() || !@eval.collect_errors(c2).is_empty())
   assert_true(rt_is_cycle_or_limit(c2))
 
   // 3-way indirect cycle a -> b -> c -> a
-  let c3 = eval_source(
+  let c3 = @eval.eval_source(
     (
       #|a: b + 1
       #|b: c + 1
       #|c: a + 1
     ),
   )
-  assert_true(c3.is_bottom() || !collect_errors(c3).is_empty())
+  assert_true(c3.is_bottom() || !@eval.collect_errors(c3).is_empty())
   assert_true(rt_is_cycle_or_limit(c3))
 
   // Cyclic #Def alias chain
-  let c_def_alias = eval_source(
+  let c_def_alias = @eval.eval_source(
     (
       #|#A: #B
       #|#B: #A
@@ -466,12 +468,12 @@ test "redteam (b): mutual, indirect, #Def, and comprehension/list cycles fail cl
     ),
   )
   assert_true(
-    c_def_alias.is_bottom() || !collect_errors(c_def_alias).is_empty(),
+    c_def_alias.is_bottom() || !@eval.collect_errors(c_def_alias).is_empty(),
   )
   assert_true(rt_is_cycle_or_limit(c_def_alias))
 
   // Self-recursive #Def instantiation
-  let c_def_rec = eval_source(
+  let c_def_rec = @eval.eval_source(
     (
       #|#Node: {
       #|  val: 1
@@ -480,22 +482,24 @@ test "redteam (b): mutual, indirect, #Def, and comprehension/list cycles fail cl
       #|root: #Node
     ),
   )
-  assert_true(c_def_rec.is_bottom() || !collect_errors(c_def_rec).is_empty())
+  assert_true(
+    c_def_rec.is_bottom() || !@eval.collect_errors(c_def_rec).is_empty(),
+  )
   assert_true(rt_is_cycle_or_limit(c_def_rec))
 
   // Cyclic list comprehension referencing itself
-  let c_list_comp = eval_source(
+  let c_list_comp = @eval.eval_source(
     (
       #|xs: [for x in xs { x + 1 }]
     ),
   )
   assert_true(
-    c_list_comp.is_bottom() || !collect_errors(c_list_comp).is_empty(),
+    c_list_comp.is_bottom() || !@eval.collect_errors(c_list_comp).is_empty(),
   )
   assert_true(rt_is_cycle_or_limit(c_list_comp))
 
   // Cyclic struct comprehension referencing its own enclosing struct
-  let c_struct_comp = eval_source(
+  let c_struct_comp = @eval.eval_source(
     (
       #|obj: {
       #|  for k, v in obj {
@@ -505,15 +509,18 @@ test "redteam (b): mutual, indirect, #Def, and comprehension/list cycles fail cl
     ),
   )
   assert_true(
-    c_struct_comp.is_bottom() || !collect_errors(c_struct_comp).is_empty(),
+    c_struct_comp.is_bottom() || !@eval.collect_errors(c_struct_comp).is_empty(),
   )
   assert_true(rt_is_cycle_or_limit(c_struct_comp))
 }
 
 ///|
 test "redteam (c): deep nesting evaluation exceeds max_depth with ResourceLimit" {
-  let shallow_limits : EvalLimits = { ..EvalLimits::default(), max_depth: 16, }
-  let shallow_cfg = EvalConfig::new(limits=shallow_limits)
+  let shallow_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_depth: 16,
+  }
+  let shallow_cfg = @eval.EvalConfig::new(limits=shallow_limits)
 
   // Deeply nested structs (40 levels parses cleanly, exceeds eval max_depth=16)
   let sb_struct = StringBuilder()
@@ -524,7 +531,10 @@ test "redteam (c): deep nesting evaluation exceeds max_depth with ResourceLimit"
   for _ in 0..<40 {
     sb_struct.write_string(" }")
   }
-  let res_struct = eval_source_with_config(sb_struct.to_string(), shallow_cfg)
+  let res_struct = @eval.eval_source_with_config(
+    sb_struct.to_string(),
+    shallow_cfg,
+  )
   assert_true(rt_has_error_kind(res_struct, ResourceLimit))
 
   // Also test default max_depth=128 with 95 nested structs (passes parser depth 128, exceeds eval depth 128)
@@ -536,7 +546,7 @@ test "redteam (c): deep nesting evaluation exceeds max_depth with ResourceLimit"
   for _ in 0..<95 {
     sb_struct_def.write_string(" }")
   }
-  let res_struct_def = eval_source(sb_struct_def.to_string())
+  let res_struct_def = @eval.eval_source(sb_struct_def.to_string())
   assert_true(rt_has_error_kind(res_struct_def, ResourceLimit))
 
   // Deeply nested lists
@@ -565,16 +575,16 @@ test "redteam (c): deep nesting evaluation exceeds max_depth with ResourceLimit"
   assert_true(rt_has_error_kind(res_disj, ResourceLimit))
 
   // (2) Programmatic nested Disjunction values exceed flatten_disjuncts max_depth
-  let mut deep_disj : Value = Int(1N)
+  let mut deep_disj : @eval.Value = Int(1N)
   for _ in 0..<25 {
     deep_disj = Disjunction({
       items: [{ value: deep_disj, is_default: false, }],
       default_eliminated: false,
     })
   }
-  let res_flat_disj = make_disjunction(
+  let res_flat_disj = @eval.make_disjunction(
     [{ value: deep_disj, is_default: false, }],
-    EvalBudget::new(shallow_limits),
+    @eval.EvalBudget::new(shallow_limits),
   )
   assert_true(res_flat_disj.is_bottom())
   assert_eq(res_flat_disj.errors()[0].kind, ResourceLimit)
@@ -588,17 +598,17 @@ test "redteam (c): deep nesting evaluation exceeds max_depth with ResourceLimit"
   for _ in 0..<30 {
     sb_comp.write_string(" }")
   }
-  let res_comp = eval_source_with_config(sb_comp.to_string(), shallow_cfg)
+  let res_comp = @eval.eval_source_with_config(sb_comp.to_string(), shallow_cfg)
   assert_true(rt_has_error_kind(res_comp, ResourceLimit))
 
   // Deeply nested programmatic Value unification exceeding default max_depth=128
-  let mut deep_a : Value = Int(1N)
-  let mut deep_b : Value = Int(1N)
+  let mut deep_a : @eval.Value = Int(1N)
+  let mut deep_b : @eval.Value = Int(1N)
   for _ in 0..<140 {
     deep_a = List({ elems: [deep_a], tail: None, })
     deep_b = List({ elems: [deep_b], tail: None, })
   }
-  let res_unify_deep = unify(deep_a, deep_b, rt_fresh_budget())
+  let res_unify_deep = @eval.unify(deep_a, deep_b, rt_fresh_budget())
   assert_true(res_unify_deep.is_bottom())
   assert_eq(res_unify_deep.errors()[0].kind, ResourceLimit)
 }
@@ -609,7 +619,7 @@ test "redteam (d): pathological regex / ReDoS defense and malformed patterns" {
   // Linear-time Thompson NFA terminates immediately as RegexConflict.
   let evil_input = rt_repeat_str("a", 80) + "c"
   let redos_src = "x: =~\"(a+)+b\" & \"\{evil_input}\""
-  let redos_v = eval_source(redos_src)
+  let redos_v = @eval.eval_source(redos_src)
   assert_true(redos_v.is_bottom())
   assert_eq(redos_v.errors()[0].kind, RegexConflict)
 
@@ -618,15 +628,15 @@ test "redteam (d): pathological regex / ReDoS defense and malformed patterns" {
   assert_eq(redos_bool, Bool(false))
 
   // Nested quantifier variant `((a+)+)+b` and `(a|aa)+b`
-  let redos2 = eval_source("x: =~\"((a+)+)+b\" & \"\{evil_input}\"")
+  let redos2 = @eval.eval_source("x: =~\"((a+)+)+b\" & \"\{evil_input}\"")
   assert_true(redos2.is_bottom())
   assert_eq(redos2.errors()[0].kind, RegexConflict)
-  let redos3 = eval_source("x: =~\"(a|aa)+b\" & \"\{evil_input}\"")
+  let redos3 = @eval.eval_source("x: =~\"(a|aa)+b\" & \"\{evil_input}\"")
   assert_true(redos3.is_bottom())
   assert_eq(redos3.errors()[0].kind, RegexConflict)
 
   // Huge repetition count `{100000}` rejected cleanly by compiler bounds
-  let huge_rep = eval_source("x: =~\"a{100000}\" & \"a\"")
+  let huge_rep = @eval.eval_source("x: =~\"a{100000}\" & \"a\"")
   assert_true(huge_rep.is_bottom())
   assert_true(
     rt_has_error_kind(huge_rep, RegexConflict) ||
@@ -639,7 +649,7 @@ test "redteam (d): pathological regex / ReDoS defense and malformed patterns" {
     "[unclosed", "(abc", "*leading", "(?P<bad", "a{5,2}", "\\p{NoSuchScript}", "a\\xZZ",
   ]
   for pat in bad_patterns {
-    let v = eval_source("x: =~#\"\{pat}\"# & \"abc\"")
+    let v = @eval.eval_source("x: =~#\"\{pat}\"# & \"abc\"")
     assert_true(v.is_bottom())
     assert_false(v.errors().is_empty())
   }
@@ -655,37 +665,37 @@ test "redteam (e): numeric boundary extremes, BigInt, float overflow, -0.0, cont
     #|div_min64: (-9223372036854775808) div -1
     #|quo_min64: (-9223372036854775808) quo -1
     #|add_max64: 9223372036854775807 + 1
-  let v64 = eval_source(int64_src)
+  let v64 = @eval.eval_source(int64_src)
   assert_false(v64.is_bottom())
   assert_eq(
     lookup_regular_field(v64, "min64"),
-    Some(Int(BigInt::from_string("-9223372036854775808"))),
+    Some(Int(try! @string.parse_bigint("-9223372036854775808"))),
   )
   assert_eq(
     lookup_regular_field(v64, "max64"),
-    Some(Int(BigInt::from_string("9223372036854775807"))),
+    Some(Int(try! @string.parse_bigint("9223372036854775807"))),
   )
   assert_eq(
     lookup_regular_field(v64, "neg_min64"),
-    Some(Int(BigInt::from_string("9223372036854775808"))),
+    Some(Int(try! @string.parse_bigint("9223372036854775808"))),
   )
   assert_eq(
     lookup_regular_field(v64, "div_min64"),
-    Some(Int(BigInt::from_string("9223372036854775808"))),
+    Some(Int(try! @string.parse_bigint("9223372036854775808"))),
   )
   assert_eq(
     lookup_regular_field(v64, "quo_min64"),
-    Some(Int(BigInt::from_string("9223372036854775808"))),
+    Some(Int(try! @string.parse_bigint("9223372036854775808"))),
   )
   assert_eq(
     lookup_regular_field(v64, "add_max64"),
-    Some(Int(BigInt::from_string("9223372036854775808"))),
+    Some(Int(try! @string.parse_bigint("9223372036854775808"))),
   )
 
   // Huge BigInt (10^2000) in unification, bounds, and div-by-zero
   let huge_str = "1" + rt_repeat_str("0", 2000)
-  let huge_bi = BigInt::from_string(huge_str)
-  let huge_ok = eval_source(
+  let huge_bi = try! @string.parse_bigint(huge_str)
+  let huge_ok = @eval.eval_source(
     "big: \{huge_str}\neq_self: big & \{huge_str}\nbounded: int & >(\{huge_str} - 1) & <(\{huge_str} + 1) & \{huge_str}",
   )
   assert_false(huge_ok.is_bottom())
@@ -710,7 +720,7 @@ test "redteam (e): numeric boundary extremes, BigInt, float overflow, -0.0, cont
   }
 
   // -0.0 normalization across constructor, evaluator, and unification
-  assert_eq(Value::float(-0.0), Float(0.0))
+  assert_eq(@eval.Value::float(-0.0), Float(0.0))
   assert_eq(rt_eval_expr("-0.0"), Float(0.0))
   assert_eq(rt_eval_expr("-0.0 & 0.0"), Float(0.0))
   assert_eq(rt_eval_expr("-0.0 == 0.0"), Bool(true))
@@ -734,19 +744,19 @@ test "redteam (f): malformed inputs, NUL/control chars, invalid escapes, and sou
     "a: \u{0}", "a: \u{01}", "a: \u{07}", "a: \u{1b}", "a: \u{7f}", "\u{0}a: 1",
   ]
   for bad in ctrl_inputs {
-    let v = eval_source(bad)
+    let v = @eval.eval_source(bad)
     assert_true(v.is_bottom())
     assert_eq(v.errors()[0].kind, SyntaxError)
   }
 
   // Embedded NUL byte inside string literal or comment never truncates or panics
-  let nul_str_v = eval_source("a: \"hello\u{0}world\"")
+  let nul_str_v = @eval.eval_source("a: \"hello\u{0}world\"")
   assert_false(nul_str_v.is_bottom())
   assert_eq(
     lookup_regular_field(nul_str_v, "a"),
     Some(String("hello\u{0}world")),
   )
-  let nul_cmt_v = eval_source("// comment\u{0}\na: 1")
+  let nul_cmt_v = @eval.eval_source("// comment\u{0}\na: 1")
   assert_false(nul_cmt_v.is_bottom())
   assert_eq(lookup_regular_field(nul_cmt_v, "a"), Some(Int(1N)))
 
@@ -757,32 +767,32 @@ test "redteam (f): malformed inputs, NUL/control chars, invalid escapes, and sou
     "a: '''\n  truncated", "a: \"\\(1 + )\"",
   ]
   for bad in malformed_inputs {
-    let v = eval_source(bad)
+    let v = @eval.eval_source(bad)
     assert_true(v.is_bottom())
     assert_eq(v.errors()[0].kind, SyntaxError)
   }
 
   // Source exceeding max_source_bytes fails closed with ResourceLimit before parsing
-  let small_src_cfg = EvalConfig::new(limits={
-    ..EvalLimits::default(),
+  let small_src_cfg = @eval.EvalConfig::new(limits={
+    ..@eval.EvalLimits::default(),
     max_source_bytes: 128,
   })
   let big_src = "a: \"" + rt_repeat_str("x", 256) + "\""
-  let src_limit_v = eval_source_with_config(big_src, small_src_cfg)
+  let src_limit_v = @eval.eval_source_with_config(big_src, small_src_cfg)
   assert_true(src_limit_v.is_bottom())
   assert_eq(src_limit_v.errors()[0].kind, ResourceLimit)
   assert_true(src_limit_v.errors()[0].message.contains("source size"))
 
   // AST exceeding max_ast_nodes fails closed with ResourceLimit
-  let small_ast_cfg = EvalConfig::new(limits={
-    ..EvalLimits::default(),
+  let small_ast_cfg = @eval.EvalConfig::new(limits={
+    ..@eval.EvalLimits::default(),
     max_ast_nodes: 20,
   })
   let many_fields = StringBuilder()
   for i in 0..<30 {
     many_fields.write_string("f\{i}: \{i}\n")
   }
-  let ast_limit_v = eval_source_with_config(
+  let ast_limit_v = @eval.eval_source_with_config(
     many_fields.to_string(),
     small_ast_cfg,
   )
@@ -794,16 +804,16 @@ test "redteam (f): malformed inputs, NUL/control chars, invalid escapes, and sou
 ///|
 test "redteam (g): EvalBudget isolation across consecutive evaluations" {
   // Reusing the same EvalConfig after hitting max_eval_steps must not affect subsequent calls
-  let tight_steps_cfg = EvalConfig::new(limits={
-    ..EvalLimits::default(),
+  let tight_steps_cfg = @eval.EvalConfig::new(limits={
+    ..@eval.EvalLimits::default(),
     max_eval_steps: 25,
   })
   let big_comp = "xs: [for x in [1,2,3,4,5,6,7,8,9,10] for y in [1,2,3,4,5] { x + y }]"
-  let limited = eval_source_with_config(big_comp, tight_steps_cfg)
+  let limited = @eval.eval_source_with_config(big_comp, tight_steps_cfg)
   assert_true(rt_has_error_kind(limited, ResourceLimit))
 
   // Immediate follow-up call with same EvalConfig succeeds cleanly
-  let ok1 = eval_source_with_config("a: 1 + 2", tight_steps_cfg)
+  let ok1 = @eval.eval_source_with_config("a: 1 + 2", tight_steps_cfg)
   assert_false(ok1.is_bottom())
   assert_eq(lookup_regular_field(ok1, "a"), Some(Int(3N)))
 
@@ -815,22 +825,25 @@ test "redteam (g): EvalBudget isolation across consecutive evaluations" {
     }
     sb.write_string("({k\{i}: 1} | {k\{i}: 2})")
   }
-  let boom = eval_source("v: " + sb.to_string())
+  let boom = @eval.eval_source("v: " + sb.to_string())
   assert_true(rt_has_error_kind(boom, ResourceLimit))
-  let ok2 = eval_source("v: (*1 | int) & >0")
+  let ok2 = @eval.eval_source("v: (*1 | int) & >0")
   assert_false(ok2.is_bottom())
   let v_field = lookup_regular_field(ok2, "v").unwrap()
-  assert_eq(resolve_default(v_field, rt_fresh_budget()), Int(1N))
+  assert_eq(@eval.resolve_default(v_field, rt_fresh_budget()), Int(1N))
 
   // Direct EvalBudget isolation: exhausting b1 leaves b2 untouched
-  let tight_lim : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
-  let b1 = EvalBudget::new(tight_lim)
-  let b2 = EvalBudget::new(tight_lim)
+  let tight_lim : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 1,
+  }
+  let b1 = @eval.EvalBudget::new(tight_lim)
+  let b2 = @eval.EvalBudget::new(tight_lim)
   assert_true(b1.consume_step() is Ok(_))
   assert_true(b1.consume_step() is Err(_))
   assert_eq(b2.steps_used(), 0)
   assert_eq(b2.current_depth(), 0)
-  assert_eq(unify(Int(5N), Int(5N), b2), Int(5N))
+  assert_eq(@eval.unify(Int(5N), Int(5N), b2), Int(5N))
 }
 
 // ============================================================================
@@ -838,58 +851,61 @@ test "redteam (g): EvalBudget isolation across consecutive evaluations" {
 // ============================================================================
 
 ///|
-fn rt_lattice_grid() -> Array[(String, Value)] {
-  let int_kind : Value = NumKind(NumBounds::of_kind(Int))
-  let str_kind : Value = StringKind(
-    StringBounds::any(),
-    RegexConstraints::empty(),
+fn rt_lattice_grid() -> Array[(String, @eval.Value)] {
+  let int_kind : @eval.Value = NumKind(@eval.NumBounds::of_kind(Int))
+  let str_kind : @eval.Value = StringKind(
+    @eval.StringBounds::any(),
+    @eval.RegexConstraints::empty(),
   )
-  let gt0 : Value = NumKind(
-    NumBounds::from_bound(Gt, NumValue::int(BigInt::from_int(0))).unwrap(),
+  let gt0 : @eval.Value = NumKind(
+    @eval.NumBounds::from_bound(Gt, @eval.NumValue::int(BigInt::from_int(0))).unwrap(),
   )
-  let le10 : Value = NumKind(
-    NumBounds::from_bound(Le, NumValue::int(BigInt::from_int(10))).unwrap(),
+  let le10 : @eval.Value = NumKind(
+    @eval.NumBounds::from_bound(Le, @eval.NumValue::int(BigInt::from_int(10))).unwrap(),
   )
-  let re_a : Value = StringKind(
-    StringBounds::any(),
-    RegexConstraints::from_match("^a").unwrap(),
+  let re_a : @eval.Value = StringKind(
+    @eval.StringBounds::any(),
+    @eval.RegexConstraints::from_match("^a").unwrap(),
   )
-  let s_a_int : Value = Struct(
-    StructValue::normalized(
+  let s_a_int : @eval.Value = Struct(
+    @eval.StructValue::normalized(
       [{ name: "a", kind: Regular, constraint: Normal, value: int_kind, }],
       [],
       [],
       false,
     ),
   )
-  let s_b_str : Value = Struct(
-    StructValue::normalized(
+  let s_b_str : @eval.Value = Struct(
+    @eval.StructValue::normalized(
       [{ name: "b", kind: Regular, constraint: Normal, value: str_kind, }],
       [],
       [],
       false,
     ),
   )
-  let closed_a_int : Value = close_value(s_a_int, rt_fresh_budget())
-  let disj_1_2 : Value = make_disjunction(
+  let closed_a_int : @eval.Value = @eval.close_value(s_a_int, rt_fresh_budget())
+  let disj_1_2 : @eval.Value = @eval.make_disjunction(
     [
       { value: Int(1N), is_default: false, },
       { value: Int(2N), is_default: false, },
     ],
     rt_fresh_budget(),
   )
-  let disj_def1_int : Value = make_disjunction(
+  let disj_def1_int : @eval.Value = @eval.make_disjunction(
     [
       { value: Int(1N), is_default: true, },
       { value: int_kind, is_default: false, },
     ],
     rt_fresh_budget(),
   )
-  let open_list_int : Value = List({ elems: [], tail: Some(int_kind), })
-  let closed_list_12 : Value = List({ elems: [Int(1N), Int(2N)], tail: None, })
+  let open_list_int : @eval.Value = List({ elems: [], tail: Some(int_kind), })
+  let closed_list_12 : @eval.Value = List({
+    elems: [Int(1N), Int(2N)],
+    tail: None,
+  })
   [
     ("_", Top),
-    ("_|_", bottom_err(ValueConflict, "bottom")),
+    ("_|_", @eval.bottom_err(ValueConflict, "bottom")),
     ("null", Null),
     ("bool", BoolKind),
     ("true", Bool(true)),
@@ -913,17 +929,17 @@ fn rt_lattice_grid() -> Array[(String, Value)] {
 ///|
 test "lattice axioms: idempotence, top identity, and bottom annihilation across full grid" {
   let grid = rt_lattice_grid()
-  let bot = bottom_err(ValueConflict, "annihilate")
+  let bot = @eval.bottom_err(ValueConflict, "annihilate")
   for pair in grid {
     let (label, a) = pair
     // Idempotence: unify(a, a) == a
-    let aa = unify(a, a, rt_fresh_budget())
+    let aa = @eval.unify(a, a, rt_fresh_budget())
     if !rt_sem_eq(aa, a) {
       fail("idempotence failed for \{label}")
     }
     // Top identity: unify(a, Top) == a and unify(Top, a) == a
-    let a_top = unify(a, Top, rt_fresh_budget())
-    let top_a = unify(Top, a, rt_fresh_budget())
+    let a_top = @eval.unify(a, Top, rt_fresh_budget())
+    let top_a = @eval.unify(Top, a, rt_fresh_budget())
     if !rt_sem_eq(a_top, a) {
       fail("right top identity failed for \{label}")
     }
@@ -931,8 +947,8 @@ test "lattice axioms: idempotence, top identity, and bottom annihilation across 
       fail("left top identity failed for \{label}")
     }
     // Bottom annihilation: unify(a, Bottom).is_bottom() and unify(Bottom, a).is_bottom()
-    let a_bot = unify(a, bot, rt_fresh_budget())
-    let bot_a = unify(bot, a, rt_fresh_budget())
+    let a_bot = @eval.unify(a, bot, rt_fresh_budget())
+    let bot_a = @eval.unify(bot, a, rt_fresh_budget())
     if !a_bot.is_bottom() {
       fail("right bottom annihilation failed for \{label}")
     }
@@ -949,13 +965,13 @@ test "lattice axioms: commutativity across all 19x19 = 361 pairs" {
     let (la, a) = pa
     for pb in grid {
       let (lb, b) = pb
-      let ab = unify(a, b, rt_fresh_budget())
-      let ba = unify(b, a, rt_fresh_budget())
+      let ab = @eval.unify(a, b, rt_fresh_budget())
+      let ba = @eval.unify(b, a, rt_fresh_budget())
       if !rt_sem_eq(ab, ba) {
         fail("commutativity failed for (\{la}, \{lb})")
       }
-      let rab = resolve_default(ab, rt_fresh_budget())
-      let rba = resolve_default(ba, rt_fresh_budget())
+      let rab = @eval.resolve_default(ab, rt_fresh_budget())
+      let rba = @eval.resolve_default(ba, rt_fresh_budget())
       if !rt_sem_eq(rab, rba) {
         fail("resolved-default commutativity failed for (\{la}, \{lb})")
       }
@@ -970,17 +986,17 @@ test "lattice axioms: associativity across all 19x19x19 = 6859 triples" {
     let (la, a) = pa
     for pb in grid {
       let (lb, b) = pb
-      let ab = unify(a, b, rt_fresh_budget())
+      let ab = @eval.unify(a, b, rt_fresh_budget())
       for pc in grid {
         let (lc, c) = pc
-        let lhs = unify(ab, c, rt_fresh_budget())
-        let bc = unify(b, c, rt_fresh_budget())
-        let rhs = unify(a, bc, rt_fresh_budget())
+        let lhs = @eval.unify(ab, c, rt_fresh_budget())
+        let bc = @eval.unify(b, c, rt_fresh_budget())
+        let rhs = @eval.unify(a, bc, rt_fresh_budget())
         if !rt_sem_eq(lhs, rhs) {
           fail("associativity failed for (\{la}, \{lb}, \{lc})")
         }
-        let rlhs = resolve_default(lhs, rt_fresh_budget())
-        let rrhs = resolve_default(rhs, rt_fresh_budget())
+        let rlhs = @eval.resolve_default(lhs, rt_fresh_budget())
+        let rrhs = @eval.resolve_default(rhs, rt_fresh_budget())
         if !rt_sem_eq(rlhs, rrhs) {
           fail(
             "resolved-default associativity failed for (\{la}, \{lb}, \{lc})",

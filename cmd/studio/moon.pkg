@@ -1,0 +1,15 @@
+import {
+  "BigSaltyMan/cuesmith",
+  "BigSaltyMan/cuesmith/eval",
+  "BigSaltyMan/cuesmith/codec",
+  "BigSaltyMan/cuesmith/builtins",
+  "BigSaltyMan/cuesmith/syntax",
+}
+
+supported_targets = "js"
+
+pkgtype(kind: "foreign_library")
+
+options(
+  link: { "js": { "format": "esm" } },
+)

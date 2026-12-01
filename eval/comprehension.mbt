@@ -6,11 +6,11 @@ priv enum ScopedDecl {
     String,
     @syntax.FieldConstraint,
     @syntax.Expr,
-    @syntax.Span
+    @syntax.Span,
   )
   DynamicField(Scope, @syntax.FieldLabel, @syntax.Expr)
   PatternField(Scope, String?, @syntax.Expr, @syntax.Expr)
-  ScopedEmbed(Scope, @syntax.Expr, Int, @syntax.Span)
+  ScopedEmbed(Scope, @syntax.Expr, Int32, @syntax.Span)
   ScopedEllipsis
 }
 
@@ -88,7 +88,7 @@ fn register_decls_scoped(
   decls : Array[@syntax.Decl],
   out : Array[ScopedDecl],
   register_into_scope : Bool,
-  embed_cursor : Ref[Int],
+  embed_cursor : Ref[Int32],
 ) -> Unit {
   for decl in decls {
     match decl {
@@ -200,11 +200,11 @@ fn register_decls_scoped(
 
 ///|
 priv struct PendingCompWork {
-  comp_idx : Int
+  comp_idx : Int32
   decl_scope : Scope
   cur_scope : Scope
   clauses : Array[@syntax.Clause]
-  clause_idx : Int
+  clause_idx : Int32
   body_decls : Array[@syntax.Decl]
   span : @syntax.Span
   out : Array[ScopedDecl]
@@ -216,7 +216,7 @@ fn Evaluator::expand_comp_body_decls(
   self : Evaluator,
   field_scope : Scope,
   decl_scope : Scope,
-  comp_idx : Int,
+  comp_idx : Int32,
   iter_scope : Scope,
   body_decls : Array[@syntax.Decl],
   comp_span : @syntax.Span,
@@ -560,10 +560,10 @@ fn Evaluator::eval_struct_comp_clauses(
   self : Evaluator,
   field_scope : Scope,
   decl_scope : Scope,
-  comp_idx : Int,
+  comp_idx : Int32,
   cur_scope : Scope,
   clauses : Array[@syntax.Clause],
-  clause_idx : Int,
+  clause_idx : Int32,
   body_decls : Array[@syntax.Decl],
   span : @syntax.Span,
   out : Array[ScopedDecl],
@@ -1014,7 +1014,7 @@ fn Evaluator::eval_list_comp_clauses(
   self : Evaluator,
   cur_scope : Scope,
   clauses : Array[@syntax.Clause],
-  clause_idx : Int,
+  clause_idx : Int32,
   body_expr : @syntax.Expr,
   values : Array[Value],
   errs : Array[CueError],

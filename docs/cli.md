@@ -1,6 +1,6 @@
-# MoonCUE CLI Reference
+# CueSmith CLI Reference
 
-`mooncue` is the standalone native command-line interface for MoonCUE. Its command dispatcher (`cli/`) is pure, target-agnostic MoonBit (tested across `wasm-gc`, `js`, and `native`), paired with a minimal C11 OS I/O shim (`cmd/mooncue/io_native.c`) for native binaries with zero external runtime dependencies.
+`cuesmith` is the standalone native command-line interface for CueSmith. Its command dispatcher (`cli/`) is pure, target-agnostic MoonBit (tested across `wasm-gc`, `js`, and `native`), paired with a minimal C11 OS I/O shim (`cmd/cuesmith/io_native.c`) for native binaries with zero external runtime dependencies.
 
 ## Building the Native Binary
 
@@ -14,16 +14,16 @@ python3 scripts/build_cli.py
 python scripts/build_cli.py
 ```
 
-By default, `scripts/build_cli.py` removes any stale binary, builds `cmd/mooncue` in `--release` mode for the `native` target, verifies the output timestamp, and prints the resolved executable path:
+By default, `scripts/build_cli.py` removes any stale binary, builds `cmd/cuesmith` in `--release` mode for the `native` target, verifies the output timestamp, and prints the resolved executable path:
 
 | Platform | Default Release Output Path |
 | --- | --- |
-| Linux / macOS | `_build/native/release/build/cmd/mooncue/mooncue` |
-| Windows | `_build/native/release/build/cmd/mooncue/mooncue.exe` |
+| Linux / macOS | `_build/native/release/build/cmd/cuesmith/cuesmith` |
+| Windows | `_build/native/release/build/cmd/cuesmith/cuesmith.exe` |
 
 Useful helper flags:
 
-- `--debug`: build under `_build/native/debug/build/cmd/mooncue/` instead of `release`.
+- `--debug`: build under `_build/native/debug/build/cmd/cuesmith/` instead of `release`.
 - `--out PATH`: copy the built executable to file path `PATH` (preserving executable bits on POSIX; rejects directories, trailing path separators, and `.`/`..` path targets).
 - `--json`: emit build metadata (`{"binary": "...", "mode": "...", "platform": "..."}`) on stdout.
 
@@ -36,17 +36,17 @@ Stdio streams are initialized in binary mode on Windows (`_O_BINARY`), ensuring 
 General synopsis:
 
 ```text
-mooncue <command> [flags] [files...]
+cuesmith <command> [flags] [files...]
 ```
 
 All subcommands accept `-h` / `--help`, `--flag=value` syntax, and `--` to terminate flag parsing before positional file paths.
 
-### `mooncue eval`
+### `cuesmith eval`
 
 Evaluate one or more CUE files (or stdin) in a unified package scope.
 
 ```text
-mooncue eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--indent N] [FILES...]
+cuesmith eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--indent N] [FILES...]
 ```
 
 - `-c`, `--concrete`: require the evaluated result to be fully concrete (fails with exit code `1` on incomplete values).
@@ -55,24 +55,24 @@ mooncue eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--ind
 - `--indent N`: non-negative integer indentation width; applies only to `--out json` (default: `2`; `0` produces compact single-line JSON; rejected with exit code `2` for `--out cue` or `--out yaml`).
 - `FILES...`: CUE inputs only; defaults to `-` (stdin) when omitted.
 
-### `mooncue vet`
+### `cuesmith vet`
 
 Validate CUE, JSON, or YAML data inputs against CUE schemas and check concreteness.
 
 ```text
-mooncue vet [-d|--schema EXPR] [--json] [FILES...]
+cuesmith vet [-d|--schema EXPR] [--json] [FILES...]
 ```
 
 - `-d`, `--schema EXPR`: validate data inputs against a specific schema/definition expression (e.g. `-d "#Server"`).
 - `--json`: emit structured validation results as JSON on stdout (see [Structured `--json` Error Schema](#structured---json-error-schema)).
 - `FILES...`: at least one file or `-` is required (missing inputs exit `2`). On success without `--json`, stdout and stderr are silent and exit code is `0`.
 
-### `mooncue export`
+### `cuesmith export`
 
 Unify CUE, JSON, and YAML inputs and export concrete data.
 
 ```text
-mooncue export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [FILES...]
+cuesmith export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [FILES...]
 ```
 
 - `-e`, `--expression EXPR`: extract and export a specific CUE expression.
@@ -80,35 +80,35 @@ mooncue export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [FILES.
 - `--indent N`: non-negative integer indentation width; applies only to `--out json` (default: `2`; `0` emits compact single-line JSON; rejected with exit code `2` for `--out cue` or `--out yaml`).
 - `FILES...`: CUE, JSON, and/or YAML inputs; defaults to `-` (stdin) when omitted.
 
-### `mooncue def`
+### `cuesmith def`
 
 Evaluate CUE files and print normalized definitions and constraints with deterministic self-contained stdlib `import` headers so emitted definitions can be re-evaluated standalone.
 
 ```text
-mooncue def [-e|--expression EXPR] [FILES...]
+cuesmith def [-e|--expression EXPR] [FILES...]
 ```
 
 - `-e`, `--expression EXPR`: extract a specific definition or expression.
 - `FILES...`: CUE inputs only; defaults to `-` (stdin) when omitted.
 
-### `mooncue fmt`
+### `cuesmith fmt`
 
 Format CUE source files (or stdin) into canonical, comment-preserving CUE syntax.
 
 ```text
-mooncue fmt [--check] [-w|--write] [FILES...]
+cuesmith fmt [--check] [-w|--write] [FILES...]
 ```
 
 - `--check`: do not modify files; print each unformatted input path to stdout (one per line) and exit `1` if any input needs formatting (`0` if all are already canonical).
 - `-w`, `--write`: write formatted changes in-place (default behavior for file arguments; accepted for flag compatibility).
 - `FILES...`: CUE inputs only (`cue:<path>` and `cue:-` prefixes are accepted; `json:` and `yaml:` prefixes are rejected with exit code `2`). Defaults to `-` (stdin), which writes formatted CUE to stdout. File arguments are formatted in-place atomically; already-canonical files are skipped without rewriting or changing mtime.
 
-### `mooncue import-schema`
+### `cuesmith import-schema`
 
 Import a JSON Schema (Draft-07 or Draft 2020-12) document into a canonical, self-contained CUE definition. Fails closed with exit code `1` on unknown dialects, unsupported validation keywords, external/dangling `$ref`s, or malformed JSON.
 
 ```text
-mooncue import-schema [-d|--def NAME] [-o|--out FILE] <SCHEMA.json | ->
+cuesmith import-schema [-d|--def NAME] [-o|--out FILE] <SCHEMA.json | ->
 ```
 
 - `-d`, `--def NAME`: target CUE definition name (default: `#Schema`; must be a valid `#Ident` or `_#Ident`).
@@ -119,19 +119,19 @@ Examples:
 
 ```sh
 # Import a JSON Schema into a #Service definition and validate payloads
-mooncue import-schema examples/json-schema-import/service.schema.json -d "#Service" -o service.cue
-mooncue vet -d "#Service" service.cue examples/json-schema-import/valid.json
+cuesmith import-schema examples/json-schema-import/service.schema.json -d "#Service" -o service.cue
+cuesmith vet -d "#Service" service.cue examples/json-schema-import/valid.json
 
 # Read JSON Schema from stdin and print generated CUE to stdout
-cat schema.json | mooncue import-schema -
+cat schema.json | cuesmith import-schema -
 ```
 
-### `mooncue export-schema`
+### `cuesmith export-schema`
 
 Evaluate one or more CUE files (or stdin) in a unified package scope and export a deterministic **JSON Schema Draft 2020-12** document. Each CUE input file is parsed individually so per-file `import` aliases and `let` bindings remain strictly scoped to their own file. Fails closed with exit code `1` on CUE constructs without a sound JSON Schema equivalent (such as `bytes`, `net.IPv4`, or non-JSON-Schema string bounds).
 
 ```text
-mooncue export-schema [-d|--def NAME] [--indent N] [-o|--out FILE] <FILES...>
+cuesmith export-schema [-d|--def NAME] [--indent N] [-o|--out FILE] <FILES...>
 ```
 
 - `-d`, `--def NAME`: optional CUE definition name (e.g. `-d "#Server"`) to export from the unified package. When omitted, exports the package root value.
@@ -143,16 +143,16 @@ Examples:
 
 ```sh
 # Export a #Server definition across multiple CUE files to a formatted JSON Schema file
-mooncue export-schema -d "#Server" --indent 2 -o server.schema.json base.cue limits.cue
+cuesmith export-schema -d "#Server" --indent 2 -o server.schema.json base.cue limits.cue
 
 # Export compact single-line JSON Schema from stdin
-mooncue export-schema --indent 0 - < schema.cue
+cuesmith export-schema --indent 0 - < schema.cue
 ```
 
-### `mooncue version` and `mooncue help`
+### `cuesmith version` and `cuesmith help`
 
-- `mooncue version` (aliases: `--version`, `-V`): prints `mooncue 0.1.0` to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
-- `mooncue help [COMMAND]` (aliases: `--help`, `-h`): prints global usage or subcommand usage to stdout and exits `0`. Accepts at most one valid subcommand name; unknown subcommands or extra arguments exit `2`.
+- `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith 0.1.0` to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
+- `cuesmith help [COMMAND]` (aliases: `--help`, `-h`): prints global usage or subcommand usage to stdout and exits `0`. Accepts at most one valid subcommand name; unknown subcommands or extra arguments exit `2`.
 
 ---
 
@@ -168,7 +168,7 @@ mooncue export-schema --indent 0 - < schema.cue
 
 ## Structured `--json` Error Schema
 
-`mooncue vet --json` always writes a single JSON document followed by `\n` to **stdout** for validation results (exit codes `0` and `1`) as well as file read / host I/O errors (while exiting `2`); CLI flag/usage parsing errors with exit code `2` remain plain-text diagnostics on stderr.
+`cuesmith vet --json` always writes a single JSON document followed by `\n` to **stdout** for validation results (exit codes `0` and `1`) as well as file read / host I/O errors (while exiting `2`); CLI flag/usage parsing errors with exit code `2` remain plain-text diagnostics on stderr.
 
 Success (`exit 0`):
 
@@ -222,7 +222,7 @@ Stdin (`-`, `cue:-`, `json:-`, or `yaml:-`) may be specified at most once per CL
 
 ### Multi-Data `vet` Independence
 
-When multiple JSON or YAML data files are passed to `mooncue vet`, each data file is validated **independently** against the CUE schema (or `-d` expression). Data files are never unified with one another, so a valid field in `data1.json` cannot mask a missing or conflicting field in `data2.json`.
+When multiple JSON or YAML data files are passed to `cuesmith vet`, each data file is validated **independently** against the CUE schema (or `-d` expression). Data files are never unified with one another, so a valid field in `data1.json` cannot mask a missing or conflicting field in `data2.json`.
 
 ### Comment-Preserving Atomic `fmt`
 
@@ -269,7 +269,7 @@ python3 scripts/differential_oracle.py --mode oracle
 Additional runner options:
 
 - `--mode {auto,self,oracle}`: `auto` uses `oracle` if `cue` is found, else `self`; CI explicitly passes `--mode self` on the 3-OS matrix and `--mode oracle` against pinned `cue v0.12.1` on Linux.
-- `--mooncue-bin PATH`: use an existing `mooncue` executable instead of auto-building via `scripts/build_cli.py`.
+- `--cuesmith-bin PATH`: use an existing `cuesmith` executable instead of auto-building via `scripts/build_cli.py`.
 - `--cue-bin PATH`: path to the reference `cue` binary (default: `cue` in `PATH`).
 - `--filter PATTERN`: run only vectors whose `id` contains `PATTERN`.
 - `--report-json PATH`: write a structured JSON summary report to `PATH`.

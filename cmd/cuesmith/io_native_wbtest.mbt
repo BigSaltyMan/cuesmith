@@ -1,9 +1,9 @@
 ///|
-extern "C" fn mooncue_test_win_replace_recovery() -> Bytes = "mooncue_test_win_replace_recovery"
+extern "C" fn cuesmith_test_win_replace_recovery() -> Bytes = "cuesmith_test_win_replace_recovery"
 
 ///|
 test "io_native: windows ReplaceFileW rollback and backup preservation" {
-  let raw = mooncue_test_win_replace_recovery()
+  let raw = cuesmith_test_win_replace_recovery()
   assert_true(raw.length() > 0)
   let msg = match decode_utf8_strict(raw, 1) {
     Ok(s) => s
@@ -15,7 +15,7 @@ test "io_native: windows ReplaceFileW rollback and backup preservation" {
   if msg != "skipped on non-Windows" {
     assert_true(msg.contains("original file preserved at "))
     assert_true(msg.contains("original file may be located at "))
-    assert_true(msg.contains(".mooncue_bak_test_"))
+    assert_true(msg.contains(".cuesmith_bak_test_"))
     assert_true(
       msg.contains(
         "foreign_wbak_untouched: failed to replace target file atomically",

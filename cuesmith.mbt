@@ -119,7 +119,7 @@ pub fn vet_yaml(
 pub fn export_json(
   sources : Array[String],
   limits? : @eval.EvalLimits,
-  indent? : Int,
+  indent? : Int32,
 ) -> Result[String, Array[@eval.CueError]] {
   let cfg = @builtins.default_eval_config(limits?)
   @codec.export_json_with_config(sources, cfg, indent?)
@@ -147,7 +147,7 @@ pub fn format_value(val : @eval.Value) -> String {
 /// self-contained CUE source defining `def_name` (default `"#Schema"`).
 pub fn import_json_schema(
   schema_json : String,
-  def_name? : String = "#Schema",
+  def_name~ : String = "#Schema",
   limits? : @eval.EvalLimits,
 ) -> Result[String, Array[@eval.CueError]] {
   @codec.import_json_schema(schema_json, def_name~, limits?)
@@ -161,7 +161,7 @@ pub fn export_json_schema(
   cue_source : String,
   def_name? : String,
   limits? : @eval.EvalLimits,
-  indent? : Int,
+  indent? : Int32,
 ) -> Result[String, Array[@eval.CueError]] {
   let cfg = @builtins.default_eval_config(limits?)
   @codec.export_json_schema_with_config(cue_source, cfg, def_name?, indent?)
