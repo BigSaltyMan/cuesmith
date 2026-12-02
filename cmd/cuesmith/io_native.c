@@ -743,6 +743,57 @@ moonbit_bytes_t cuesmith_read_stdin(int32_t max_bytes) {
   return read_stream_bounded(stdin, max_bytes);
 }
 
+moonbit_bytes_t cuesmith_read_stdin_chunk(int32_t max_bytes) {
+  if (max_bytes <= 0) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "invalid max_bytes");
+  }
+  size_t want = (size_t)max_bytes;
+  if (want > 65536u) {
+    want = 65536u;
+  }
+  uint8_t *buf = (uint8_t *)malloc(want);
+  if (buf == NULL) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "out of memory");
+  }
+#ifdef _WIN32
+  HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+  if (h == NULL || h == INVALID_HANDLE_VALUE) {
+    free(buf);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "stdin handle unavailable");
+  }
+  DWORD nread = 0;
+  BOOL ok = ReadFile(h, buf, (DWORD)want, &nread, NULL);
+  if (!ok) {
+    DWORD err = GetLastError();
+    free(buf);
+    if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF) {
+      return make_tagged_bytes(CUESMITH_TAG_OK, NULL, 0);
+    }
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "stdin read error");
+  }
+  moonbit_bytes_t res = make_tagged_bytes(CUESMITH_TAG_OK, buf, (size_t)nread);
+  free(buf);
+  return res;
+#else
+  ssize_t n;
+  do {
+    n = read(STDIN_FILENO, buf, want);
+  } while (n < 0 && errno == EINTR);
+  if (n < 0) {
+    int err = errno;
+    free(buf);
+    return make_errno_error(CUESMITH_TAG_IO_FAILURE, err);
+  }
+  if (n == 0) {
+    free(buf);
+    return make_tagged_bytes(CUESMITH_TAG_OK, NULL, 0);
+  }
+  moonbit_bytes_t res = make_tagged_bytes(CUESMITH_TAG_OK, buf, (size_t)n);
+  free(buf);
+  return res;
+#endif
+}
+
 static uint32_t cuesmith_tmp_counter = 0;
 
 moonbit_bytes_t cuesmith_write_file_atomic(moonbit_bytes_t path_utf8,

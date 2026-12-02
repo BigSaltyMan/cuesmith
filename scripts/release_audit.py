@@ -54,9 +54,11 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "examples/schema-compat-gate/openapi-v1.yaml",
     "examples/schema-compat-gate/openapi-v2.yaml",
     "examples/web-ide/index.html",
+    "examples/editor-lsp/README.md",
     "scripts/build_cli.py",
     "scripts/build_studio.py",
     "scripts/test_cli_native.py",
+    "scripts/test_lsp_e2e.py",
     "scripts/test_studio.py",
     "scripts/differential_oracle.py",
     "scripts/release_audit.py",
@@ -64,12 +66,15 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "trim/trim.mbt",
     "compat/compat.mbt",
     "codec/openapi.mbt",
+    "lsp/server.mbt",
+    "lsp/pkg.generated.mbti",
     "cmd/cuesmith/main.mbt",
     "cmd/cuesmith/io_native.c",
     "cmd/studio/studio.mbt",
     "testdata/oracle/01_scalars_bounds.json",
     "testdata/oracle/09_modsys_packages.json",
     "testdata/oracle/10_trim.json",
+    "testdata/lsp/basic_session.json",
 )
 
 FORBIDDEN_GIT_DIRS = ("__pycache__", "_build", "target", ".agents")
@@ -89,6 +94,7 @@ REQUIRED_PKG_FILES = (
     "trim/trim.mbt",
     "compat/compat.mbt",
     "cli/cli.mbt",
+    "lsp/server.mbt",
     "codec/json_schema.mbt",
     "codec/openapi.mbt",
     "pkg.generated.mbti",
@@ -100,6 +106,7 @@ REQUIRED_PKG_FILES = (
     "builtins/pkg.generated.mbti",
     "compat/pkg.generated.mbti",
     "cli/pkg.generated.mbti",
+    "lsp/pkg.generated.mbti",
 )
 
 FORBIDDEN_PKG_DIRS = (
@@ -129,6 +136,7 @@ EXPECTED_MBTI_FILES = (
     "builtins/pkg.generated.mbti",
     "compat/pkg.generated.mbti",
     "cli/pkg.generated.mbti",
+    "lsp/pkg.generated.mbti",
 )
 
 # Constructed so this audit script never self-matches its own regex literals.
@@ -1237,6 +1245,17 @@ fn main {{
     "cli vet --json output mismatch: " + out_bad.to_string(),
   )
 
+  // 7. @lsp.LspServer initialize round-trip
+  let lsp = @lsp.LspServer::new()
+  let lsp_resps = lsp.handle_json(
+    "{{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"initialize\\",\\"params\\":{{}}}}",
+  )
+  assert_true(lsp_resps.length() == 1, "lsp initialize response count != 1")
+  assert_true(
+    lsp_resps[0].contains("hoverProvider"),
+    "lsp initialize missing hoverProvider: " + lsp_resps[0],
+  )
+
   println("AUDIT_CONSUMER_OK")
 }}
 '''
@@ -1397,6 +1416,7 @@ def audit_mooncakes_package(
             f'import {{\n'
             f'  "{EXPECTED_MODULE_NAME}",\n'
             f'  "{EXPECTED_MODULE_NAME}/cli",\n'
+            f'  "{EXPECTED_MODULE_NAME}/lsp",\n'
             f'}}\n\n'
             f'pkgtype(kind: "executable")\n',
             encoding="utf-8",

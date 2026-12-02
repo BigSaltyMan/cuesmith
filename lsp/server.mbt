@@ -1,0 +1,1000 @@
+///|
+/// Stateful pure-MoonBit LSP 3.17 / JSON-RPC 2.0 server engine supporting
+/// incremental document synchronization, multi-file `cue.mod` overlays,
+/// and 7 core IDE capabilities across all 3 MoonBit targets.
+pub struct LspServer {
+  backing_fs : @modsys.ModuleFs?
+  mut root_uri : String?
+  limits : @eval.EvalLimits
+  frame_reader : FrameReader
+  mut initialized : Bool
+  mut initialized_notified : Bool
+  mut shutdown_requested : Bool
+  mut exited : Bool
+  docs : Array[OpenDoc]
+}
+
+///|
+/// Creates a new `LspServer` with optional backing filesystem, workspace
+/// `root_uri`, evaluation resource limits, and maximum frame byte limit.
+pub fn LspServer::new(
+  fs? : @modsys.ModuleFs,
+  root_uri? : String,
+  limits? : @eval.EvalLimits,
+  max_frame_bytes? : Int32,
+) -> LspServer {
+  let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
+  let eff_max_frame = max_frame_bytes.unwrap_or(DEFAULT_MAX_FRAME_BYTES)
+  {
+    backing_fs: fs,
+    root_uri,
+    limits: eff_limits,
+    frame_reader: FrameReader::new(max_frame_bytes=eff_max_frame),
+    initialized: false,
+    initialized_notified: false,
+    shutdown_requested: false,
+    exited: false,
+    docs: [],
+  }
+}
+
+///|
+/// Returns `true` after the client has sent an `exit` notification.
+pub fn LspServer::should_exit(self : LspServer) -> Bool {
+  self.exited
+}
+
+///|
+/// Returns `0` iff `shutdown` was received before `exit`, and `1` otherwise.
+pub fn LspServer::exit_code(self : LspServer) -> Int32 {
+  if self.exited && self.shutdown_requested {
+    0
+  } else {
+    1
+  }
+}
+
+///|
+/// Returns the URIs of all currently open documents in deterministic order.
+pub fn LspServer::open_document_uris(self : LspServer) -> Array[String] {
+  self.docs.map(fn(d) { d.uri })
+}
+
+///|
+fn json_rpc_result(id : JsonValue, result : JsonValue) -> String {
+  JsonValue::obj([("jsonrpc", JString("2.0")), ("id", id), ("result", result)]).stringify()
+}
+
+///|
+fn json_rpc_error(id : JsonValue, code : Int32, message : String) -> String {
+  JsonValue::obj([
+    ("jsonrpc", JString("2.0")),
+    ("id", id),
+    (
+      "error",
+      JsonValue::obj([
+        ("code", JsonValue::int(code)),
+        ("message", JString(message)),
+      ]),
+    ),
+  ]).stringify()
+}
+
+///|
+fn json_rpc_notification(method_name : String, params : JsonValue) -> String {
+  JsonValue::obj([
+    ("jsonrpc", JString("2.0")),
+    ("method", JString(method_name)),
+    ("params", params),
+  ]).stringify()
+}
+
+///|
+fn pos_to_json(pos : LspPosition) -> JsonValue {
+  JsonValue::obj([
+    ("line", JsonValue::int(pos.line)),
+    ("character", JsonValue::int(pos.character)),
+  ])
+}
+
+///|
+fn range_to_json(range : LspRange) -> JsonValue {
+  JsonValue::obj([
+    ("start", pos_to_json(range.start)),
+    ("end", pos_to_json(range.end)),
+  ])
+}
+
+///|
+fn location_to_json(loc : LspLocation) -> JsonValue {
+  JsonValue::obj([
+    ("uri", JString(loc.uri)),
+    ("range", range_to_json(loc.range)),
+  ])
+}
+
+///|
+fn diag_to_json(diag : LspDiagnostic) -> JsonValue {
+  JsonValue::obj([
+    ("range", range_to_json(diag.range)),
+    ("severity", JsonValue::int(diag.severity)),
+    ("source", JString(diag.source)),
+    ("message", JString(diag.message)),
+  ])
+}
+
+///|
+fn symbol_to_json(sym : LspDocumentSymbol) -> JsonValue {
+  let pairs : Array[(String, JsonValue)] = [
+    ("name", JString(sym.name)),
+    ("detail", JString(sym.detail)),
+    ("kind", JsonValue::int(sym.kind)),
+    ("range", range_to_json(sym.range)),
+    ("selectionRange", range_to_json(sym.selection_range)),
+  ]
+  if !sym.children.is_empty() {
+    pairs.push(("children", JArray(sym.children.map(symbol_to_json))))
+  }
+  JsonValue::obj(pairs)
+}
+
+///|
+fn completion_item_to_json(item : LspCompletionItem) -> JsonValue {
+  let pairs : Array[(String, JsonValue)] = [
+    ("label", JString(item.label)),
+    ("kind", JsonValue::int(item.kind)),
+    ("detail", JString(item.detail)),
+    ("insertText", JString(item.insert_text)),
+    ("sortText", JString(item.sort_text)),
+  ]
+  if !item.documentation.is_empty() {
+    pairs.push(
+      (
+        "documentation",
+        JsonValue::obj([
+          ("kind", JString("markdown")),
+          ("value", JString(item.documentation)),
+        ]),
+      ),
+    )
+  }
+  JsonValue::obj(pairs)
+}
+
+///|
+fn parse_lsp_position(val : JsonValue) -> LspPosition? {
+  let line = match val.get("line") {
+    Some(v) =>
+      match v.as_int32() {
+        Some(n) if n >= 0 => n
+        _ => return None
+      }
+    None => return None
+  }
+  let character = match val.get("character") {
+    Some(v) =>
+      match v.as_int32() {
+        Some(n) if n >= 0 => n
+        _ => return None
+      }
+    None => return None
+  }
+  Some({ line, character, })
+}
+
+///|
+fn parse_lsp_range(val : JsonValue) -> LspRange? {
+  let start = match val.get("start") {
+    Some(v) =>
+      match parse_lsp_position(v) {
+        Some(p) => p
+        None => return None
+      }
+    None => return None
+  }
+  let end = match val.get("end") {
+    Some(v) =>
+      match parse_lsp_position(v) {
+        Some(p) => p
+        None => return None
+      }
+    None => return None
+  }
+  Some({ start, end, })
+}
+
+///|
+fn parse_text_document_uri(params : JsonValue) -> String? {
+  match params.get("textDocument") {
+    Some(td) =>
+      match td.get("uri") {
+        Some(u) => u.as_string()
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+fn LspServer::find_doc_index(self : LspServer, uri : String) -> Int32? {
+  for i, doc in self.docs {
+    if doc.uri == uri {
+      return Some(i)
+    }
+  }
+  None
+}
+
+///|
+fn LspServer::find_doc(self : LspServer, uri : String) -> OpenDoc? {
+  match self.find_doc_index(uri) {
+    Some(i) => Some(self.docs[i])
+    None => None
+  }
+}
+
+///|
+fn LspServer::upsert_doc(
+  self : LspServer,
+  uri : String,
+  version : Int32,
+  text : String,
+) -> OpenDoc {
+  let path = uri_to_path(uri)
+  let norm_path = mod_normalize_path(path)
+  let doc : OpenDoc = {
+    uri,
+    path,
+    norm_path,
+    version,
+    text,
+    line_index: LineIndex::new(text),
+  }
+  match self.find_doc_index(uri) {
+    Some(i) => self.docs[i] = doc
+    None => self.docs.push(doc)
+  }
+  doc
+}
+
+///|
+fn LspServer::remove_doc(self : LspServer, uri : String) -> Bool {
+  match self.find_doc_index(uri) {
+    Some(idx) => {
+      let next : Array[OpenDoc] = []
+      for i, d in self.docs {
+        if i != idx {
+          next.push(d)
+        }
+      }
+      self.docs.clear()
+      for d in next {
+        self.docs.push(d)
+      }
+      true
+    }
+    None => false
+  }
+}
+
+///|
+fn publish_diagnostics_payload(
+  uri : String,
+  diags : Array[LspDiagnostic],
+  version : Int32?,
+) -> String {
+  let pairs : Array[(String, JsonValue)] = [
+    ("uri", JString(uri)),
+    ("diagnostics", JArray(diags.map(diag_to_json))),
+  ]
+  match version {
+    Some(v) => pairs.push(("version", JsonValue::int(v)))
+    None => ()
+  }
+  json_rpc_notification(
+    "textDocument/publishDiagnostics",
+    JsonValue::obj(pairs),
+  )
+}
+
+///|
+fn LspServer::collect_diagnostics_notifications(
+  self : LspServer,
+  primary_doc : OpenDoc?,
+  cleared_uri : String?,
+) -> Array[String] {
+  let by_uri : Map[String, Array[LspDiagnostic]] = Map([])
+  let uri_order : Array[String] = []
+  let record_uri = fn(uri : String, diags : Array[LspDiagnostic]) {
+    if !by_uri.contains(uri) {
+      uri_order.push(uri)
+      by_uri.set(uri, diags.copy())
+    } else {
+      let existing = by_uri.get(uri).unwrap()
+      for d in diags {
+        if !existing.contains(d) {
+          existing.push(d)
+        }
+      }
+    }
+  }
+  match cleared_uri {
+    Some(cu) => {
+      uri_order.push(cu)
+      by_uri.set(cu, [])
+    }
+    None => ()
+  }
+  match primary_doc {
+    Some(doc) => {
+      let analyzed = analyze_document(
+        doc,
+        self.docs,
+        self.backing_fs,
+        self.limits,
+      )
+      for pair in analyzed.diagnostics_by_uri {
+        record_uri(pair.0, pair.1)
+      }
+    }
+    None => ()
+  }
+  // Re-analyze all other open docs (siblings / importers) so diagnostics stay fresh
+  for other in self.docs {
+    match primary_doc {
+      Some(p) if p.uri == other.uri => continue
+      _ => ()
+    }
+    let analyzed = analyze_document(
+      other,
+      self.docs,
+      self.backing_fs,
+      self.limits,
+    )
+    for pair in analyzed.diagnostics_by_uri {
+      if pair.0 == other.uri {
+        // Ensure open doc always gets its own authoritative diagnostic list
+        if !by_uri.contains(other.uri) {
+          uri_order.push(other.uri)
+        }
+        by_uri.set(other.uri, pair.1)
+      } else {
+        record_uri(pair.0, pair.1)
+      }
+    }
+  }
+  let out : Array[String] = []
+  for u in uri_order {
+    let diags = by_uri.get(u).unwrap_or([])
+    let ver = match self.find_doc(u) {
+      Some(d) => Some(d.version)
+      None => None
+    }
+    out.push(publish_diagnostics_payload(u, diags, ver))
+  }
+  out
+}
+
+///|
+fn initialize_result_json() -> JsonValue {
+  let capabilities = JsonValue::obj([
+    (
+      "textDocumentSync",
+      JsonValue::obj([
+        ("openClose", JBool(true)),
+        ("change", JsonValue::int(2)), // Incremental
+        ("save", JsonValue::obj([("includeText", JBool(true))])),
+      ]),
+    ),
+    ("hoverProvider", JBool(true)),
+    ("definitionProvider", JBool(true)),
+    ("referencesProvider", JBool(true)),
+    ("documentSymbolProvider", JBool(true)),
+    (
+      "completionProvider",
+      JsonValue::obj([
+        ("triggerCharacters", JArray([JString("."), JString("#")])),
+        ("resolveProvider", JBool(false)),
+      ]),
+    ),
+    ("documentFormattingProvider", JBool(true)),
+    ("codeActionProvider", JBool(true)),
+  ])
+  JsonValue::obj([
+    ("capabilities", capabilities),
+    (
+      "serverInfo",
+      JsonValue::obj([
+        ("name", JString("cuesmith-lsp")),
+        ("version", JString("0.1.0")),
+      ]),
+    ),
+  ])
+}
+
+///|
+fn is_valid_jsonrpc_id(val : JsonValue) -> Bool {
+  match val {
+    JNull | JString(_) | JNumber(_) => true
+    _ => false
+  }
+}
+
+///|
+fn full_document_range(doc : OpenDoc) -> LspRange {
+  let end_pos = doc.line_index.offset_to_position(doc.line_index.total_utf8)
+  { start: { line: 0, character: 0, }, end: end_pos, }
+}
+
+///|
+fn code_action_only_allows(params : JsonValue, kind : String) -> Bool {
+  match params.get("context") {
+    Some(ctx) =>
+      match ctx.get("only") {
+        Some(JArray(allowed)) if !allowed.is_empty() => {
+          for item in allowed {
+            match item.as_string() {
+              Some(prefix) =>
+                if kind == prefix || kind.has_prefix(prefix + ".") {
+                  return true
+                }
+              None => ()
+            }
+          }
+          false
+        }
+        _ => true
+      }
+    None => true
+  }
+}
+
+///|
+fn make_document_code_action(
+  title : String,
+  kind : String,
+  uri : String,
+  range : LspRange,
+  new_text : String,
+) -> JsonValue {
+  JsonValue::obj([
+    ("title", JString(title)),
+    ("kind", JString(kind)),
+    (
+      "edit",
+      JsonValue::obj([
+        (
+          "changes",
+          JsonValue::obj([
+            (
+              uri,
+              JArray([
+                JsonValue::obj([
+                  ("range", range_to_json(range)),
+                  ("newText", JString(new_text)),
+                ]),
+              ]),
+            ),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+}
+
+///|
+fn LspServer::handle_notification(
+  self : LspServer,
+  method_name : String,
+  params : JsonValue,
+) -> Array[String] {
+  if method_name == "exit" {
+    self.exited = true
+    return []
+  }
+  if !self.initialized || self.shutdown_requested {
+    return []
+  }
+  match method_name {
+    "initialized" => {
+      self.initialized_notified = true
+      []
+    }
+    "textDocument/didOpen" => {
+      let td = match params.get("textDocument") {
+        Some(v) => v
+        None => return []
+      }
+      let uri = match td.get("uri") {
+        Some(v) =>
+          match v.as_string() {
+            Some(s) => s
+            None => return []
+          }
+        None => return []
+      }
+      let text = match td.get("text") {
+        Some(v) =>
+          match v.as_string() {
+            Some(s) => s
+            None => return []
+          }
+        None => return []
+      }
+      let version = match td.get("version") {
+        Some(v) => v.as_int32().unwrap_or(0)
+        None => 0
+      }
+      let doc = self.upsert_doc(uri, version, text)
+      self.collect_diagnostics_notifications(Some(doc), None)
+    }
+    "textDocument/didChange" => {
+      let td = match params.get("textDocument") {
+        Some(v) => v
+        None => return []
+      }
+      let uri = match td.get("uri") {
+        Some(v) =>
+          match v.as_string() {
+            Some(s) => s
+            None => return []
+          }
+        None => return []
+      }
+      let existing = match self.find_doc(uri) {
+        Some(d) => d
+        None => return []
+      }
+      let version = match td.get("version") {
+        Some(v) => v.as_int32().unwrap_or(existing.version)
+        None => existing.version
+      }
+      let changes = match params.get("contentChanges") {
+        Some(v) =>
+          match v.as_array() {
+            Some(arr) => arr
+            None => return []
+          }
+        None => return []
+      }
+      let mut cur_text = existing.text
+      for ch in changes {
+        let new_text = match ch.get("text") {
+          Some(v) =>
+            match v.as_string() {
+              Some(s) => s
+              None => return []
+            }
+          None => return []
+        }
+        let range_opt = match ch.get("range") {
+          Some(JNull) | None => None
+          Some(rv) =>
+            match parse_lsp_range(rv) {
+              Some(r) => Some(r)
+              None => return []
+            }
+        }
+        cur_text = apply_text_change(cur_text, range_opt, new_text)
+      }
+      let doc = self.upsert_doc(uri, version, cur_text)
+      self.collect_diagnostics_notifications(Some(doc), None)
+    }
+    "textDocument/didSave" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return []
+      }
+      let doc = match (params.get("text"), self.find_doc(uri)) {
+        (Some(tv), existing) =>
+          match tv.as_string() {
+            Some(new_text) => {
+              let ver = match existing {
+                Some(d) => d.version
+                None => 0
+              }
+              self.upsert_doc(uri, ver, new_text)
+            }
+            None =>
+              match existing {
+                Some(d) => d
+                None => return []
+              }
+          }
+        (None, Some(d)) => d
+        (None, None) => return []
+      }
+      self.collect_diagnostics_notifications(Some(doc), None)
+    }
+    "textDocument/didClose" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return []
+      }
+      let _ = self.remove_doc(uri)
+      self.collect_diagnostics_notifications(None, Some(uri))
+    }
+    _ => []
+  }
+}
+
+///|
+fn LspServer::handle_request(
+  self : LspServer,
+  id : JsonValue,
+  method_name : String,
+  params : JsonValue,
+) -> Array[String] {
+  if self.shutdown_requested {
+    return [json_rpc_error(id, -32600, "server has received shutdown request")]
+  }
+  if method_name == "initialize" {
+    if self.initialized {
+      return [json_rpc_error(id, -32600, "server is already initialized")]
+    }
+    if self.root_uri is None {
+      match params.get("rootUri") {
+        Some(JString(u)) if !u.is_empty() => self.root_uri = Some(u)
+        _ =>
+          match params.get("rootPath") {
+            Some(JString(p)) if !p.is_empty() =>
+              self.root_uri = Some(path_to_uri(p))
+            _ => ()
+          }
+      }
+    }
+    self.initialized = true
+    return [json_rpc_result(id, initialize_result_json())]
+  }
+  if !self.initialized {
+    return [json_rpc_error(id, -32002, "server not initialized")]
+  }
+  if method_name == "shutdown" {
+    self.shutdown_requested = true
+    return [json_rpc_result(id, JNull)]
+  }
+  match method_name {
+    "textDocument/hover" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let pos = match params.get("position") {
+        Some(pv) =>
+          match parse_lsp_position(pv) {
+            Some(p) => p
+            None => return [json_rpc_error(id, -32602, "invalid position")]
+          }
+        None => return [json_rpc_error(id, -32602, "missing position")]
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None => return [json_rpc_result(id, JNull)]
+      }
+      let analyzed = analyze_document(
+        doc,
+        self.docs,
+        self.backing_fs,
+        self.limits,
+      )
+      match hover_at_position(doc, analyzed, pos, self.limits) {
+        Some(md) =>
+          [
+            json_rpc_result(
+              id,
+              JsonValue::obj([
+                (
+                  "contents",
+                  JsonValue::obj([
+                    ("kind", JString("markdown")),
+                    ("value", JString(md)),
+                  ]),
+                ),
+              ]),
+            ),
+          ]
+        None => [json_rpc_result(id, JNull)]
+      }
+    }
+    "textDocument/definition" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let pos = match params.get("position") {
+        Some(pv) =>
+          match parse_lsp_position(pv) {
+            Some(p) => p
+            None => return [json_rpc_error(id, -32602, "invalid position")]
+          }
+        None => return [json_rpc_error(id, -32602, "missing position")]
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None => return [json_rpc_result(id, JArray([]))]
+      }
+      let analyzed = analyze_document(
+        doc,
+        self.docs,
+        self.backing_fs,
+        self.limits,
+      )
+      let locs = definition_at_position(doc, analyzed, pos)
+      [json_rpc_result(id, JArray(locs.map(location_to_json)))]
+    }
+    "textDocument/references" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let pos = match params.get("position") {
+        Some(pv) =>
+          match parse_lsp_position(pv) {
+            Some(p) => p
+            None => return [json_rpc_error(id, -32602, "invalid position")]
+          }
+        None => return [json_rpc_error(id, -32602, "missing position")]
+      }
+      let include_decl = match params.get("context") {
+        Some(ctx) =>
+          match ctx.get("includeDeclaration") {
+            Some(JBool(b)) => b
+            Some(_) =>
+              return [
+                json_rpc_error(id, -32602, "invalid context.includeDeclaration"),
+              ]
+            None => true
+          }
+        None => true
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None => return [json_rpc_result(id, JArray([]))]
+      }
+      let analyzed = analyze_document(
+        doc,
+        self.docs,
+        self.backing_fs,
+        self.limits,
+      )
+      let locs = references_at_position(
+        doc,
+        self.docs,
+        self.backing_fs,
+        analyzed,
+        pos,
+        include_decl,
+        self.limits,
+      )
+      [json_rpc_result(id, JArray(locs.map(location_to_json)))]
+    }
+    "textDocument/documentSymbol" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None => return [json_rpc_result(id, JArray([]))]
+      }
+      let analyzed = analyze_document(
+        doc,
+        self.docs,
+        self.backing_fs,
+        self.limits,
+      )
+      match analyzed.target_unit {
+        Some(unit) => {
+          let syms = document_symbols(unit)
+          [json_rpc_result(id, JArray(syms.map(symbol_to_json)))]
+        }
+        None => [json_rpc_result(id, JArray([]))]
+      }
+    }
+    "textDocument/completion" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let pos = match params.get("position") {
+        Some(pv) =>
+          match parse_lsp_position(pv) {
+            Some(p) => p
+            None => return [json_rpc_error(id, -32602, "invalid position")]
+          }
+        None => return [json_rpc_error(id, -32602, "missing position")]
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None =>
+          return [
+            json_rpc_result(
+              id,
+              JsonValue::obj([
+                ("isIncomplete", JBool(false)),
+                ("items", JArray([])),
+              ]),
+            ),
+          ]
+      }
+      let analyzed = analyze_document(
+        doc,
+        self.docs,
+        self.backing_fs,
+        self.limits,
+      )
+      let items = completions_at_position(doc, analyzed, pos, self.limits)
+      [
+        json_rpc_result(
+          id,
+          JsonValue::obj([
+            ("isIncomplete", JBool(false)),
+            ("items", JArray(items.map(completion_item_to_json))),
+          ]),
+        ),
+      ]
+    }
+    "textDocument/formatting" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None => return [json_rpc_result(id, JArray([]))]
+      }
+      match compute_format_replacement(doc) {
+        Some(formatted) => {
+          let full_range = full_document_range(doc)
+          [
+            json_rpc_result(
+              id,
+              JArray([
+                JsonValue::obj([
+                  ("range", range_to_json(full_range)),
+                  ("newText", JString(formatted)),
+                ]),
+              ]),
+            ),
+          ]
+        }
+        None => [json_rpc_result(id, JArray([]))]
+      }
+    }
+    "textDocument/codeAction" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None => return [json_rpc_result(id, JArray([]))]
+      }
+      let full_range = full_document_range(doc)
+      let actions : Array[JsonValue] = []
+      let analyzed = analyze_document(
+        doc,
+        self.docs,
+        self.backing_fs,
+        self.limits,
+      )
+      if code_action_only_allows(params, "quickfix") {
+        match compute_trim_replacement(doc, analyzed, self.limits) {
+          Some(trimmed) =>
+            actions.push(
+              make_document_code_action(
+                "Trim redundant fields",
+                "quickfix",
+                doc.uri,
+                full_range,
+                trimmed,
+              ),
+            )
+          None => ()
+        }
+        match compute_format_replacement(doc) {
+          Some(formatted) =>
+            actions.push(
+              make_document_code_action(
+                "Format CUE document",
+                "quickfix",
+                doc.uri,
+                full_range,
+                formatted,
+              ),
+            )
+          None => ()
+        }
+      }
+      [json_rpc_result(id, JArray(actions))]
+    }
+    _ => [json_rpc_error(id, -32601, "method not found: \{method_name}")]
+  }
+}
+
+///|
+/// Processes a single decoded JSON-RPC 2.0 payload string and returns all
+/// JSON-RPC response and notification strings to send back to the client.
+pub fn LspServer::handle_json(
+  self : LspServer,
+  payload : String,
+) -> Array[String] {
+  let root = match JsonValue::parse(payload) {
+    Ok(v) => v
+    Err(msg) => return [json_rpc_error(JNull, -32700, "parse error: \{msg}")]
+  }
+  match root {
+    JObject(_) => ()
+    _ => return [json_rpc_error(JNull, -32600, "invalid JSON-RPC request")]
+  }
+  let has_id = root.get("id") is Some(_)
+  let id_val = match root.get("id") {
+    Some(v) =>
+      if is_valid_jsonrpc_id(v) {
+        v
+      } else {
+        return [json_rpc_error(JNull, -32600, "invalid request id")]
+      }
+    None => JNull
+  }
+  match root.get("jsonrpc") {
+    Some(JString("2.0")) => ()
+    _ =>
+      return [
+        json_rpc_error(
+          if has_id {
+            id_val
+          } else {
+            JNull
+          },
+          -32600,
+          "invalid or missing jsonrpc version",
+        ),
+      ]
+  }
+  let method_name = match root.get("method") {
+    Some(JString(m)) if !m.is_empty() => m
+    _ =>
+      return [
+        json_rpc_error(
+          if has_id {
+            id_val
+          } else {
+            JNull
+          },
+          -32600,
+          "invalid or missing method",
+        ),
+      ]
+  }
+  let params = root.get("params").unwrap_or(JObject([]))
+  if has_id && id_val != JNull {
+    self.handle_request(id_val, method_name, params)
+  } else if has_id {
+    // Request explicitly sent with `"id": null`
+    self.handle_request(JNull, method_name, params)
+  } else {
+    self.handle_notification(method_name, params)
+  }
+}
+
+///|
+/// Feeds raw incoming transport bytes into the frame reader, processes every
+/// complete JSON-RPC frame through `handle_json`, and returns framed response bytes.
+pub fn LspServer::feed_bytes(
+  self : LspServer,
+  chunk : Bytes,
+) -> Result[Array[Bytes], LspTransportError] {
+  let payloads = match self.frame_reader.push_bytes(chunk) {
+    Ok(ps) => ps
+    Err(e) => return Err(e)
+  }
+  let out : Array[Bytes] = []
+  for payload in payloads {
+    let responses = self.handle_json(payload)
+    for resp in responses {
+      out.push(encode_frame(resp))
+    }
+  }
+  Ok(out)
+}

@@ -71,9 +71,23 @@ This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.0)** feature-by-f
 | Remote modules (OCI registries) | Out of Scope | Local `cue.mod/module.cue` and vendored `cue.mod/pkg/...` packages are supported offline; network registry fetches remain out of scope. |
 | Tooling / Workflow layer (`cue cmd`, `tool/*`) | Out of Scope | Pure deterministic evaluation only; zero ambient filesystem/network/exec side effects in the evaluator. |
 | YAML 1.2 codec (`vet_yaml`, `export_yaml`, `encoding/yaml`) | Partial | Single-document YAML 1.2 Core Schema with string mapping keys (`codec/yaml.mbt`). Multi-document streams (`---`/`...`), anchors/aliases (`&`/`*`), merge keys (`<<`), and non-string mapping keys are out of scope and fail closed. |
-| Native CLI (`cuesmith`) | Supported | `eval`, `vet` (with `-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving atomic `fmt` (with `--check`), semantic-equivalence-verified `trim` (with `--diff`, `--check`, `-w`/`--write`), `import-schema`, `export-schema`, `diff-schema` (`text`/`json`/`sarif`, `--fail-on-breaking`, `--old-format`/`--new-format`, `-d`, `--indent`, `-o`), `version`, `help`, plus directory/`cue.mod` package targets (`./app`, `./multi:alpha`) — see [`docs/cli.md`](./cli.md). |
+| Native CLI (`cuesmith`) | Supported | `eval`, `vet` (with `-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving atomic `fmt` (with `--check`), semantic-equivalence-verified `trim` (with `--diff`, `--check`, `-w`/`--write`), `import-schema`, `export-schema`, `diff-schema` (`text`/`json`/`sarif`, `--fail-on-breaking`, `--old-format`/`--new-format`, `-d`, `--indent`, `-o`), `lsp` (LSP 3.17 over `stdio`), `version`, `help`, plus directory/`cue.mod` package targets (`./app`, `./multi:alpha`) — see [`docs/cli.md`](./cli.md). |
 | Redundant field trimming (`trim/`) | Supported | `trim_source`, `trim_against_schema`, `trim_sources`, `trim_package`, `unified_diff`, `@cuesmith.trim`, `@cuesmith.trim_against_schema`: subsumes-verified pruning, duplicate concrete sibling guard, conservative `#Def`/`_hidden`/`?`/`!`/`@attr`/`& {}` preservation, comment-preserving formatting, and mandatory fail-closed post-trim re-parse + re-eval equivalence self-proof. |
 | Schema compatibility & SARIF (`compat/`) | Supported | `diff_schemas`, `diff_values`, `diff_packages`, `format_text`, `format_json`, `format_sarif` (SARIF 2.1.0), `SchemaFormat`, `ChangeSeverity`, `ChangeKind` (`CS001`–`CS022`), `@cuesmith.diff_schema`, `@cuesmith.diff_schema_values`: backward-compatibility invariant enforced via `@eval.subsumes_with_options` across CUE, JSON Schema, and OpenAPI 3.0/3.1 (`testdata/compat/`, `examples/schema-compat-gate/`). |
+
+### 1.5 LSP 3.17 Language Server (`lsp/`, `cuesmith lsp`)
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| JSON-RPC 2.0 `Content-Length` Transport & Lifecycle | Supported | Pure 3-target `FrameReader` / `encode_frame` + strict RFC 8259 `JsonValue` (`lsp/jsonrpc.mbt`), unbuffered native chunk I/O (`cuesmith_read_stdin_chunk`), lifecycle enforcement (`initialize`, `initialized`, `shutdown`, `exit`), and standard error codes (`-32700`, `-32600`, `-32601`, `-32602`, `-32002`). |
+| Document Sync & UTF-16 Positions | Supported | `textDocument/didOpen`, full & incremental `textDocument/didChange`, `textDocument/didSave`, `textDocument/didClose`; `LineIndex` maps UTF-8 byte offsets <-> UTF-16 code units with supplementary Unicode surrogate-pair accuracy (`>= 0x10000` = 2 code units) and `\r\n`/`\n` safety; `build_overlay_fs` overlays unsaved buffers onto `cue.mod` while preserving symlink checks. |
+| `textDocument/publishDiagnostics` | Supported | Live syntax, module-resolution, and lattice evaluation diagnostics mapped to exact UTF-16 ranges; re-publishes diagnostics for open sibling files in the same package and clears diagnostics on `didClose`. |
+| `textDocument/hover` | Supported | Markdown hover cards with declaration constraint (`!` / `?`), evaluated lattice value, resolved default for disjunctions (`Default: \`...\``), and leading `//` doc comments. |
+| `textDocument/definition` & `textDocument/references` | Supported | Local, same-package, and cross-package `cue.mod` definition jump and reference search (honoring `context.includeDeclaration`). |
+| `textDocument/documentSymbol` | Supported | Hierarchical `DocumentSymbol` trees (`#Def`, `_hidden`, `let`, regular fields, nested structs) with `selectionRange` inside `range`. |
+| `textDocument/completion` | Supported | Context-aware completions for all 11 stdlib packages, imported user packages, unfilled schema fields (`!` / `?`), local declarations/`let`s, and built-in types/globals. |
+| `textDocument/formatting` & `textDocument/codeAction` | Supported | Comment-preserving `@syntax.format` edits (`[]` when canonical), proof-verified `"Trim redundant fields"` (`@trim`) quick-fix, and `"Format CUE document"` action. |
+| Workspace-wide rename / semantic tokens / inlay hints | Out of Scope | Core 7 LSP 3.17 capabilities above are supported in v0.1.0; workspace symbol search, rename, semantic tokens, and inlay hints are deferred beyond v0.1.0. |
 
 ---
 
@@ -109,6 +123,9 @@ CueSmith enforces deterministic resource budgets everywhere to prevent DoS attac
 | Module import DFS depth cap | `DEFAULT_MAX_IMPORT_DEPTH` | `32` | `modsys/modsys.mbt` |
 | Directory listing entry cap | `DEFAULT_MAX_DIR_ENTRIES` | `4096` | `modsys/modsys.mbt` |
 | Trim equivalence probe cap | `DEFAULT_MAX_TRIM_PROBES` | `256` | `trim/trim.mbt` |
+| LSP max JSON-RPC frame size | `DEFAULT_MAX_FRAME_BYTES` | `4_194_304` (4 MiB) | `lsp/jsonrpc.mbt` |
+| LSP max header block size | `DEFAULT_MAX_HEADER_BYTES` | `8192` bytes | `lsp/jsonrpc.mbt` |
+| LSP JSON parser nesting depth | `MAX_JSON_DEPTH` | `64` | `lsp/jsonrpc.mbt` |
 
 ---
 

@@ -10,7 +10,7 @@ import {
 // Values
 pub const MAX_CLI_FILES : Int32 = 256
 
-pub fn run_cli(Array[String], CliIo, limits? : @eval.EvalLimits, fs? : @modsys.ModuleFs, cwd? : String) -> Int32
+pub fn run_cli(Array[String], CliIo, limits? : @eval.EvalLimits, fs? : @modsys.ModuleFs, cwd? : String, lsp_stdio? : LspStdio) -> Int32
 
 // Errors
 
@@ -29,6 +29,11 @@ pub(all) enum CliIoError {
   TooLarge(Int32, Int32)
   InvalidUtf8(String, Int32)
   IoFailure(String)
+}
+
+pub(all) struct LspStdio {
+  read_chunk : (Int32) -> Result[Bytes, CliIoError]
+  write_bytes : (Bytes) -> Result[Unit, CliIoError]
 }
 
 // Type aliases

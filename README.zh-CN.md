@@ -34,7 +34,10 @@
 - **模块系统与跨包导入（`modsys`）**
   - 沙箱化 `ModuleFs` 与确定性 `MemoryFs` 包解析：支持向上查找 `cue.mod/module.cue`、目录级包聚合、`:pkg` 限定符、祖先目录包继承、`cue.mod/{pkg,gen,usr}/...` vendored 依赖解析、包私有 `_hidden` 剥离、`ImportCycle` 诊断，以及 fail-closed 符号链接/路径穿越/资源护栏。
 - **纯三端 `cli` 分发器与独立原生 `cuesmith` 可执行文件**
-  - 与目标平台无关的 CLI 分发包（`BigSaltyMan/cuesmith/cli`，随库发布并在 `wasm-gc`/`js`/`native` 三端测试）+ 零外部运行时依赖的原生 CLI（`cmd/cuesmith`），提供 `eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`（`text|json|sarif`、`--fail-on-breaking`、`--old-format`、`--new-format`、`-d`、`--indent`、`-o`）、`version` 与 `help`（支持 `./app`、`./multi:alpha` 等目录与 `cue.mod` 包目标）。
+  - 与目标平台无关的 CLI 分发包（`BigSaltyMan/cuesmith/cli`，随库发布并在 `wasm-gc`/`js`/`native` 三端测试）+ 零外部运行时依赖的原生 CLI（`cmd/cuesmith`），提供 `eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`（`text|json|sarif`、`--fail-on-breaking`、`--old-format`、`--new-format`、`-d`、`--indent`、`-o`）、`lsp`、`version` 与 `help`（支持 `./app`、`./multi:alpha` 等目录与 `cue.mod` 包目标）。
+- **纯 MoonBit LSP 3.17 语言服务器（`lsp`、`cuesmith lsp`）**
+  - 零外部依赖的纯三端 LSP 3.17 / JSON-RPC 2.0 引擎（`BigSaltyMan/cuesmith/lsp`，`lsp/server.mbt`），统一服务于原生 `cuesmith lsp`（基于非缓冲 `cuesmith_read_stdin_chunk` 的 `stdio` 管道通信）与浏览器 Web IDE。
+  - 支持 UTF-16 代理对偏移、增量 `didChange`、多文件 `cue.mod` 内存覆盖层以及全部 7 项核心 LSP 能力：实时 `publishDiagnostics`（含同包兄弟文件联动刷新）、Markdown `hover`（值格求值结果、析取默认值与 `//` 文档注释）、跨包 `definition` 与 `references`、层级化 `documentSymbol`、标准库/导入包/Schema 字段 `completion`、保留注释 `formatting`，以及 `codeAction`（`"Trim redundant fields"` 与 `"Format CUE document"`），配套 VS Code 与 Neovim 配置见 [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp)。
 - **零后端浏览器 CueSmith Web IDE**
   - 离线 ES Module 构建产物（`cmd/studio` → `examples/web-ide`），在 Module Web Worker 中隔离运行，内置实时 `vet` 与导出工作台、5 状态值格收敛检视器、JSON Schema ↔ CUE 互转以及 4 个对抗性护栏压测预设。
 - **基于官方 `cue v0.12.1` 的差分预言机验证**
@@ -59,7 +62,7 @@ import {
 }
 ```
 
-Mooncakes 发布包完整包含 **9** 个纯三端库包（`BigSaltyMan/cuesmith`、`syntax`、`eval`、`modsys`、`trim`、`codec`、`builtins`、`compat`、`cli`，均锁定 `.mbti` 公共接口），并排除了 `cmd/` 下的原生 C stub 与浏览器 JS 入口，确保下游 `wasm-gc`、`js` 和 `native` 消费方均能零障碍编译通过。
+Mooncakes 发布包完整包含 **10** 个纯三端库包（`BigSaltyMan/cuesmith`、`syntax`、`eval`、`modsys`、`trim`、`codec`、`builtins`、`compat`、`lsp`、`cli`，均锁定 `.mbti` 公共接口），并排除了 `cmd/` 下的原生 C stub 与浏览器 JS 入口，确保下游 `wasm-gc`、`js` 和 `native` 消费方均能零障碍编译通过。
 
 ---
 
@@ -253,6 +256,9 @@ $BIN = (python scripts/build_cli.py).Trim()
 "$BIN" diff-schema examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
 "$BIN" diff-schema --format sarif --fail-on-breaking -o /tmp/compat.sarif \
   examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
+
+# 启动内置 stdio LSP 3.17 语言服务器（供 VS Code、Neovim 等编辑器接入）
+"$BIN" lsp
 ```
 
 ---
@@ -279,14 +285,15 @@ python3 -m http.server 8080 --directory _build/web-ide
 - [`examples/json-schema-import`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/json-schema-import) — Draft 2020-12 JSON Schema（含 `$defs`/`$ref`）导入 CUE `#Schema` 并配合 `vet` 校验的完整流程。
 - [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — 多包 `cue.mod` 模块示例，展示跨包 Schema/默认值导入、同包多文件统一以及 CLI `export`/`vet`/`def`/`export-schema` 工作流。
 - [`examples/schema-compat-gate`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/schema-compat-gate) — OpenAPI 3.0.3（`openapi-v1.yaml`/`openapi-v2.yaml`）与 CUE（`schema-v1.cue`/`schema-v2.cue`）兼容性 diff 及 SARIF 2.1.0 CI 门禁示例（配套跨格式测试夹具位于 [`testdata/compat`](https://github.com/BigSaltyMan/cuesmith/tree/master/testdata/compat)）。
+- [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp) — `cuesmith lsp` 的 VS Code 与 Neovim 0.10+/0.11+ 编辑器接入配置（标准协议会话参考见 [`testdata/lsp/basic_session.json`](https://github.com/BigSaltyMan/cuesmith/blob/master/testdata/lsp/basic_session.json)）。
 - [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — 基于 `cmd/studio` 与 Module Web Worker 的零后端浏览器 CueSmith Web IDE。
 
 ### 参考文档
 
-- [语言支持矩阵与安全护栏](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — CUE 规范覆盖度、`EvalLimits` 默认值、JSON Schema Draft-07/2020-12 与 OpenAPI 3.0/3.1 fail-closed 边界、`compat/` 分析器，以及 302 条 `cue v0.12.1` 差分预言机统计。
-- [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 9 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`compat` SARIF 2.1.0 引擎及 CLI 分层架构。
+- [语言支持矩阵与安全护栏](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — CUE 规范覆盖度、LSP 3.17 支持矩阵、`EvalLimits` 默认值、JSON Schema Draft-07/2020-12 与 OpenAPI 3.0/3.1 fail-closed 边界、`compat/` 分析器，以及 302 条 `cue v0.12.1` 差分预言机统计。
+- [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`compat` SARIF 2.1.0 引擎、`lsp` 3.17 引擎及 CLI 分层架构。
 - [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 11 个标准库包的精确签名与边界语义。
-- [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令（`eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`）、选项、退出码、`vet --json` 输出格式与原子写回。
+- [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令（`eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`、`lsp`）、选项、退出码、`vet --json` 输出格式与原子写回。
 - [变更日志（CHANGELOG）](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — 版本历史与发布说明。
 
 ---
@@ -305,10 +312,11 @@ moon check --frozen --deny-warn --target wasm-gc && moon test --target wasm-gc
 moon check --frozen --deny-warn --target js      && moon test --target js
 moon check --frozen --deny-warn --target native  && moon test --target native
 
-# 3. 原生 CLI 构建、真实子进程 E2E 测试与 302 条差分预言机自检
+# 3. 原生 CLI 构建、真实子进程 CLI 与 LSP E2E 测试、以及 302 条差分预言机自检
 python3 scripts/build_cli.py --self-test
 python3 scripts/build_cli.py
 python3 scripts/test_cli_native.py
+python3 scripts/test_lsp_e2e.py
 python3 scripts/differential_oracle.py --self-test
 python3 scripts/differential_oracle.py --mode self
 

@@ -2611,3 +2611,283 @@ test "run_cli: diff-schema -d <Name> mixes OpenAPI with cue.mod package and mods
     1,
   )
 }
+
+///|
+fn lsp_test_split_chunks(data : Bytes, chunk_size : Int32) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  let mut i : Int32 = 0
+  while i < data.length() {
+    let end = if i + chunk_size > data.length() {
+      data.length()
+    } else {
+      i + chunk_size
+    }
+    let slice : Array[Byte] = []
+    for j in i..<end {
+      slice.push(data[j])
+    }
+    out.push(Bytes::from_array(slice))
+    i = end
+  }
+  out
+}
+
+///|
+fn lsp_test_concat_frames(frames : Array[Bytes]) -> Bytes {
+  let buf : Array[Byte] = []
+  for frame in frames {
+    for b in frame {
+      buf.push(b)
+    }
+  }
+  Bytes::from_array(buf)
+}
+
+///|
+fn lsp_test_stdio_from_chunks(
+  chunks : Array[Bytes],
+) -> (@cli.LspStdio, Array[Bytes]) {
+  let idx : Ref[Int32] = { val: 0, }
+  let written : Array[Bytes] = []
+  let stdio : @cli.LspStdio = {
+    read_chunk: fn(_max_bytes) {
+      if idx.val >= chunks.length() {
+        Ok(b"")
+      } else {
+        let chunk = chunks[idx.val]
+        idx.val += 1
+        Ok(chunk)
+      }
+    },
+    write_bytes: fn(data) {
+      written.push(data)
+      Ok(())
+    },
+  }
+  (stdio, written)
+}
+
+///|
+fn lsp_test_decode_responses(
+  written : Array[Bytes],
+) -> Array[@lsp.JsonValue] raise Error {
+  let reader = @lsp.FrameReader::new()
+  let payloads : Array[String] = []
+  for frame in written {
+    match reader.push_bytes(frame) {
+      Ok(ps) =>
+        for p in ps {
+          payloads.push(p)
+        }
+      Err(e) => fail("invalid LSP response frame: \{e.format()}")
+    }
+  }
+  assert_false(reader.has_pending())
+  let out : Array[@lsp.JsonValue] = []
+  for payload in payloads {
+    match @lsp.JsonValue::parse(payload) {
+      Ok(v) => out.push(v)
+      Err(msg) => fail("invalid JSON-RPC response payload: \{msg}")
+    }
+  }
+  out
+}
+
+///|
+test "cli lsp: help, usage errors, and missing stdio transport" {
+  let env1 = MockEnv::new()
+  assert_eq(@cli.run_cli(["help", "lsp"], env1.io()), 0)
+  assert_eq(env1.stdout.to_string(), "Usage: cuesmith lsp\n")
+  assert_eq(env1.stderr.to_string(), "")
+
+  let env2 = MockEnv::new()
+  assert_eq(@cli.run_cli(["lsp", "--help"], env2.io()), 0)
+  assert_eq(env2.stdout.to_string(), "Usage: cuesmith lsp\n")
+  assert_eq(env2.stderr.to_string(), "")
+
+  let env3 = MockEnv::new()
+  assert_eq(@cli.run_cli(["lsp", "--unknown", "-h"], env3.io()), 0)
+  assert_eq(env3.stdout.to_string(), "Usage: cuesmith lsp\n")
+  assert_eq(env3.stderr.to_string(), "")
+
+  let env4 = MockEnv::new()
+  assert_eq(@cli.run_cli(["lsp", "--unknown"], env4.io()), 2)
+  assert_eq(env4.stdout.to_string(), "")
+  assert_true(env4.stderr.to_string().contains("unknown flag '--unknown'"))
+
+  let env5 = MockEnv::new()
+  assert_eq(@cli.run_cli(["lsp", "foo"], env5.io()), 2)
+  assert_eq(env5.stdout.to_string(), "")
+  assert_true(env5.stderr.to_string().contains("unexpected argument 'foo'"))
+
+  let env6 = MockEnv::new()
+  assert_eq(@cli.run_cli(["lsp"], env6.io()), 2)
+  assert_eq(env6.stdout.to_string(), "")
+  assert_eq(
+    env6.stderr.to_string(),
+    "cuesmith lsp: stdio transport unavailable\n",
+  )
+
+  let env7 = MockEnv::new()
+  assert_true(
+    @cli.run_cli(["help"], env7.io()) == 0 &&
+    env7.stdout.to_string().contains("  lsp "),
+  )
+}
+
+///|
+test "cli lsp: full chunked session (initialize, didOpen, hover, shutdown, exit)" {
+  let uri = "file:///ws/main.cue"
+  let cue_src =
+    #|package app
+    #|
+    #|// Server listening port
+    #|port: int | *8080
+    #|
+  let req_init = @lsp.JsonValue::obj([
+    ("jsonrpc", JString("2.0")),
+    ("id", @lsp.JsonValue::int(1)),
+    ("method", JString("initialize")),
+    ("params", @lsp.JsonValue::obj([])),
+  ]).stringify()
+  let notif_inited = @lsp.JsonValue::obj([
+    ("jsonrpc", JString("2.0")),
+    ("method", JString("initialized")),
+    ("params", @lsp.JsonValue::obj([])),
+  ]).stringify()
+  let notif_open = @lsp.JsonValue::obj([
+    ("jsonrpc", JString("2.0")),
+    ("method", JString("textDocument/didOpen")),
+    (
+      "params",
+      @lsp.JsonValue::obj([
+        (
+          "textDocument",
+          @lsp.JsonValue::obj([
+            ("uri", JString(uri)),
+            ("languageId", JString("cue")),
+            ("version", @lsp.JsonValue::int(1)),
+            ("text", JString(cue_src)),
+          ]),
+        ),
+      ]),
+    ),
+  ]).stringify()
+  let req_hover = @lsp.JsonValue::obj([
+    ("jsonrpc", JString("2.0")),
+    ("id", @lsp.JsonValue::int(2)),
+    ("method", JString("textDocument/hover")),
+    (
+      "params",
+      @lsp.JsonValue::obj([
+        ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+        (
+          "position",
+          @lsp.JsonValue::obj([
+            ("line", @lsp.JsonValue::int(3)),
+            ("character", @lsp.JsonValue::int(1)),
+          ]),
+        ),
+      ]),
+    ),
+  ]).stringify()
+  let req_shutdown = @lsp.JsonValue::obj([
+    ("jsonrpc", JString("2.0")),
+    ("id", @lsp.JsonValue::int(3)),
+    ("method", JString("shutdown")),
+    ("params", @lsp.JsonValue::obj([])),
+  ]).stringify()
+  let notif_exit = @lsp.JsonValue::obj([
+    ("jsonrpc", JString("2.0")),
+    ("method", JString("exit")),
+    ("params", @lsp.JsonValue::obj([])),
+  ]).stringify()
+
+  let wire = lsp_test_concat_frames([
+    @lsp.encode_frame(req_init),
+    @lsp.encode_frame(notif_inited),
+    @lsp.encode_frame(notif_open),
+    @lsp.encode_frame(req_hover),
+    @lsp.encode_frame(req_shutdown),
+    @lsp.encode_frame(notif_exit),
+  ])
+  let chunks = lsp_test_split_chunks(wire, 13)
+  let (stdio, written) = lsp_test_stdio_from_chunks(chunks)
+  let env = MockEnv::new()
+  assert_eq(@cli.run_cli(["lsp"], env.io(), cwd="/ws", lsp_stdio=stdio), 0)
+  assert_eq(env.stdout.to_string(), "")
+  assert_eq(env.stderr.to_string(), "")
+
+  let messages = lsp_test_decode_responses(written)
+  // initialize + publishDiagnostics + hover + shutdown = 4 messages
+  assert_eq(messages.length(), 4)
+  assert_eq(messages[0].get("id"), Some(@lsp.JsonValue::int(1)))
+  assert_true(messages[0].get("result").unwrap().get("capabilities") is Some(_))
+  assert_eq(
+    messages[1].get("method"),
+    Some(JString("textDocument/publishDiagnostics")),
+  )
+  assert_eq(messages[1].get("params").unwrap().get("uri"), Some(JString(uri)))
+  assert_eq(messages[2].get("id"), Some(@lsp.JsonValue::int(2)))
+  let hover_val = messages[2]
+    .get("result")
+    .unwrap()
+    .get("contents")
+    .unwrap()
+    .get("value")
+    .unwrap()
+    .as_string()
+    .unwrap()
+  assert_true(hover_val.contains("Server listening port"))
+  assert_eq(messages[3].get("id"), Some(@lsp.JsonValue::int(3)))
+  assert_eq(messages[3].get("result"), Some(JNull))
+}
+
+///|
+test "cli lsp: exit without shutdown, malformed Content-Length, and IO failures" {
+  // 1. exit without shutdown -> exit 1
+  let req_init = @lsp.JsonValue::obj([
+    ("jsonrpc", JString("2.0")),
+    ("id", @lsp.JsonValue::int(1)),
+    ("method", JString("initialize")),
+    ("params", @lsp.JsonValue::obj([])),
+  ]).stringify()
+  let notif_exit = @lsp.JsonValue::obj([
+    ("jsonrpc", JString("2.0")),
+    ("method", JString("exit")),
+    ("params", @lsp.JsonValue::obj([])),
+  ]).stringify()
+  let wire1 = lsp_test_concat_frames([
+    @lsp.encode_frame(req_init),
+    @lsp.encode_frame(notif_exit),
+  ])
+  let (stdio1, written1) = lsp_test_stdio_from_chunks(
+    lsp_test_split_chunks(wire1, 17),
+  )
+  let env1 = MockEnv::new()
+  assert_eq(@cli.run_cli(["lsp"], env1.io(), lsp_stdio=stdio1), 1)
+  assert_eq(env1.stderr.to_string(), "")
+  let msgs1 = lsp_test_decode_responses(written1)
+  assert_eq(msgs1.length(), 1)
+  assert_eq(msgs1[0].get("id"), Some(@lsp.JsonValue::int(1)))
+
+  // 2. Malformed Content-Length -> exit 1, error ONLY on stderr, stdout empty
+  let (stdio2, written2) = lsp_test_stdio_from_chunks([
+    b"Content-Length: nope\r\n\r\n",
+  ])
+  let env2 = MockEnv::new()
+  assert_eq(@cli.run_cli(["lsp"], env2.io(), lsp_stdio=stdio2), 1)
+  assert_eq(written2.length(), 0)
+  assert_eq(env2.stdout.to_string(), "")
+  assert_true(env2.stderr.to_string().contains("invalid LSP header"))
+
+  // 3. read_chunk IO error -> exit 1, error on stderr, stdout empty
+  let stdio3 : @cli.LspStdio = {
+    read_chunk: fn(_n) { Err(IoFailure("stdin broken")) },
+    write_bytes: fn(_b) { Ok(()) },
+  }
+  let env3 = MockEnv::new()
+  assert_eq(@cli.run_cli(["lsp"], env3.io(), lsp_stdio=stdio3), 1)
+  assert_eq(env3.stdout.to_string(), "")
+  assert_true(env3.stderr.to_string().contains("stdin broken"))
+}

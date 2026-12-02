@@ -9,6 +9,9 @@ extern "C" fn cuesmith_read_file(path : Bytes, max_bytes : Int32) -> Bytes = "cu
 extern "C" fn cuesmith_read_stdin(max_bytes : Int32) -> Bytes = "cuesmith_read_stdin"
 
 ///|
+extern "C" fn cuesmith_read_stdin_chunk(max_bytes : Int32) -> Bytes = "cuesmith_read_stdin_chunk"
+
+///|
 #borrow(path, data)
 extern "C" fn cuesmith_write_file_atomic(path : Bytes, data : Bytes) -> Bytes = "cuesmith_write_file_atomic"
 
@@ -280,6 +283,38 @@ fn native_cli_io() -> @cli.CliIo {
 }
 
 ///|
+fn native_lsp_stdio() -> @cli.LspStdio {
+  {
+    read_chunk: fn(max_bytes) {
+      let raw = cuesmith_read_stdin_chunk(max_bytes)
+      if raw.length() == 0 {
+        return Err(IoFailure("empty native I/O response"))
+      }
+      match raw[0].to_int() {
+        0 =>
+          if raw.length() == 1 {
+            Ok(b"")
+          } else {
+            Ok(
+              Bytes::from_array(
+                Array::makei(raw.length() - 1, fn(i) { raw[i + 1] }),
+              ),
+            )
+          }
+        _ => Err(IoFailure(decode_error_msg(raw)))
+      }
+    },
+    write_bytes: fn(data) {
+      if cuesmith_write_stdout(data) == 0 {
+        Ok(())
+      } else {
+        Err(IoFailure("failed to write LSP response to stdout"))
+      }
+    },
+  }
+}
+
+///|
 fn map_fs_io_failure(msg : String) -> @modsys.FsError {
   let lower = ascii_lower(msg)
   if lower.contains("symlink") || lower.contains("reparse") {
@@ -426,6 +461,7 @@ fn main {
     native_cli_io(),
     fs=native_module_fs(),
     cwd=native_cwd(),
+    lsp_stdio=native_lsp_stdio(),
   )
   cuesmith_exit(code)
 }

@@ -1,0 +1,209 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "BigSaltyMan/cuesmith/lsp"
+
+import {
+  "BigSaltyMan/cuesmith/eval",
+  "BigSaltyMan/cuesmith/modsys",
+  "BigSaltyMan/cuesmith/syntax",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub const DEFAULT_MAX_FRAME_BYTES : Int32 = 4194304
+
+pub const DEFAULT_MAX_HEADER_BYTES : Int32 = 8192
+
+pub const MAX_JSON_DEPTH : Int32 = 64
+
+pub fn analyze_document(OpenDoc, Array[OpenDoc], @modsys.ModuleFs?, @eval.EvalLimits) -> AnalyzedPackage
+
+pub fn apply_text_change(String, LspRange?, String) -> String
+
+pub fn build_overlay_fs(Array[OpenDoc], @modsys.ModuleFs?) -> @modsys.ModuleFs
+
+pub fn completions_at_position(OpenDoc, AnalyzedPackage, LspPosition, @eval.EvalLimits) -> Array[LspCompletionItem]
+
+pub fn compute_format_replacement(OpenDoc) -> String?
+
+pub fn compute_trim_replacement(OpenDoc, AnalyzedPackage, @eval.EvalLimits) -> String?
+
+pub fn definition_at_position(OpenDoc, AnalyzedPackage, LspPosition) -> Array[LspLocation]
+
+pub fn document_symbols(ParsedDocUnit) -> Array[LspDocumentSymbol]
+
+pub fn encode_frame(String) -> Bytes
+
+pub fn hover_at_position(OpenDoc, AnalyzedPackage, LspPosition, @eval.EvalLimits) -> String?
+
+pub fn mod_normalize_path(String) -> String
+
+pub fn path_to_uri(String) -> String
+
+pub fn references_at_position(OpenDoc, Array[OpenDoc], @modsys.ModuleFs?, AnalyzedPackage, LspPosition, Bool, @eval.EvalLimits) -> Array[LspLocation]
+
+pub fn uri_to_path(String) -> String
+
+// Errors
+
+// Types and methods
+pub struct AnalyzedPackage {
+  target_unit : ParsedDocUnit?
+  fallback_imports : Array[ImportBinding]
+  pkg_units : Array[ParsedDocUnit]
+  deps : Array[@eval.PackageUnit]
+  dep_units : Array[(String, String, Array[ParsedDocUnit])]
+  eval_value : @eval.Value
+  diagnostics_by_uri : Array[(String, Array[LspDiagnostic])]
+}
+
+pub struct FrameReader {
+  max_frame_bytes : Int32
+  max_header_bytes : Int32
+  mut buf : Array[Byte]
+}
+pub fn FrameReader::has_pending(Self) -> Bool
+pub fn FrameReader::new(max_frame_bytes? : Int32, max_header_bytes? : Int32) -> Self
+pub fn FrameReader::push_bytes(Self, Bytes) -> Result[Array[String], LspTransportError]
+
+pub struct ImportBinding {
+  alias_name : String
+  raw_path : String
+  base_path : String
+  pkg_name : String
+  is_stdlib : Bool
+  span : @syntax.Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum JsonValue {
+  JNull
+  JBool(Bool)
+  JNumber(String)
+  JString(String)
+  JArray(Array[JsonValue])
+  JObject(Array[(String, JsonValue)])
+}
+pub fn JsonValue::as_array(Self) -> Array[Self]?
+pub fn JsonValue::as_bool(Self) -> Bool?
+pub fn JsonValue::as_int32(Self) -> Int32?
+pub fn JsonValue::as_object(Self) -> Array[(String, Self)]?
+pub fn JsonValue::as_string(Self) -> String?
+pub fn JsonValue::get(Self, String) -> Self?
+pub fn JsonValue::int(Int32) -> Self
+pub fn JsonValue::obj(Array[(String, Self)]) -> Self
+pub fn JsonValue::parse(String) -> Result[Self, String]
+pub fn JsonValue::stringify(Self) -> String
+
+pub struct LineIndex {
+  source : String
+  total_utf8 : Int32
+  total_utf16 : Int32
+  line_start_utf8 : Array[Int32]
+  line_end_utf8 : Array[Int32]
+  line_start_utf16 : Array[Int32]
+  line_end_utf16 : Array[Int32]
+}
+pub fn LineIndex::line_count(Self) -> Int32
+pub fn LineIndex::new(String) -> Self
+pub fn LineIndex::offset_to_position(Self, Int32) -> LspPosition
+pub fn LineIndex::position_to_offset(Self, LspPosition) -> Int32
+pub fn LineIndex::position_to_utf16_offset(Self, LspPosition) -> Int32
+pub fn LineIndex::span_to_range(Self, @syntax.Span) -> LspRange
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LspCompletionItem {
+  label : String
+  kind : Int32
+  detail : String
+  documentation : String
+  insert_text : String
+  sort_text : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LspDiagnostic {
+  range : LspRange
+  severity : Int32
+  source : String
+  message : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LspDocumentSymbol {
+  name : String
+  detail : String
+  kind : Int32
+  range : LspRange
+  selection_range : LspRange
+  children : Array[LspDocumentSymbol]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LspLocation {
+  uri : String
+  range : LspRange
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LspPosition {
+  line : Int32
+  character : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LspRange {
+  start : LspPosition
+  end : LspPosition
+}
+
+pub struct LspServer {
+  backing_fs : @modsys.ModuleFs?
+  mut root_uri : String?
+  limits : @eval.EvalLimits
+  frame_reader : FrameReader
+  mut initialized : Bool
+  mut initialized_notified : Bool
+  mut shutdown_requested : Bool
+  mut exited : Bool
+  docs : Array[OpenDoc]
+}
+pub fn LspServer::exit_code(Self) -> Int32
+pub fn LspServer::feed_bytes(Self, Bytes) -> Result[Array[Bytes], LspTransportError]
+pub fn LspServer::handle_json(Self, String) -> Array[String]
+pub fn LspServer::new(fs? : @modsys.ModuleFs, root_uri? : String, limits? : @eval.EvalLimits, max_frame_bytes? : Int32) -> Self
+pub fn LspServer::open_document_uris(Self) -> Array[String]
+pub fn LspServer::should_exit(Self) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) enum LspTransportError {
+  HeaderTooLarge(Int32)
+  InvalidHeader(String)
+  MissingContentLength
+  FrameTooLarge(Int32, Int32)
+  InvalidUtf8(String)
+}
+pub fn LspTransportError::format(Self) -> String
+
+pub struct OpenDoc {
+  uri : String
+  path : String
+  norm_path : String
+  version : Int32
+  text : String
+  line_index : LineIndex
+}
+
+pub struct ParsedDocUnit {
+  uri : String
+  norm_path : String
+  source : String
+  line_index : LineIndex
+  ast : @syntax.File
+  comments : Array[@syntax.Comment]
+  code_lines : Map[Int32, Bool]
+  imports : Array[ImportBinding]
+}
+
+// Type aliases
+
+// Traits

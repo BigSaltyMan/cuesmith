@@ -182,3 +182,25 @@ test "io_native: path_kind, getcwd, list_dir, and read_file_nofollow" {
   )
   assert_eq(file_nul[0].to_int(), 3)
 }
+
+///|
+extern "C" fn wb_cuesmith_read_stdin_chunk(max_bytes : Int32) -> Bytes = "cuesmith_read_stdin_chunk"
+
+///|
+test "io_native: read_stdin_chunk rejects non-positive max_bytes" {
+  let zero = wb_cuesmith_read_stdin_chunk(0)
+  assert_true(zero.length() > 1)
+  assert_eq(zero[0].to_int(), 3)
+  match decode_utf8_strict(zero, 1) {
+    Ok(msg) => assert_eq(msg, "invalid max_bytes")
+    Err(e) => fail("invalid UTF-8 error message: \{e}")
+  }
+
+  let neg = wb_cuesmith_read_stdin_chunk(-1)
+  assert_true(neg.length() > 1)
+  assert_eq(neg[0].to_int(), 3)
+  match decode_utf8_strict(neg, 1) {
+    Ok(msg) => assert_eq(msg, "invalid max_bytes")
+    Err(e) => fail("invalid UTF-8 error message: \{e}")
+  }
+}

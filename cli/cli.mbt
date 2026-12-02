@@ -26,6 +26,13 @@ pub(all) struct CliIo {
 }
 
 ///|
+/// Pure target-agnostic byte-stream stdio interface for `cuesmith lsp`.
+pub(all) struct LspStdio {
+  read_chunk : (Int32) -> Result[Bytes, CliIoError]
+  write_bytes : (Bytes) -> Result[Unit, CliIoError]
+}
+
+///|
 #derive(Eq)
 priv enum InputKind {
   Cue
@@ -816,6 +823,7 @@ fn main_help_text() -> String {
     #|  import-schema  Import a JSON Schema document into a CUE definition
     #|  export-schema  Export CUE definitions or packages as JSON Schema Draft 2020-12
     #|  diff-schema    Compare two schemas (CUE, JSON Schema, OpenAPI) for compatibility
+    #|  lsp            Run the CUE Language Server over stdio
     #|  version        Print version information
     #|  help           Show help information
     #|
@@ -885,6 +893,13 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
       Some(
         (
           #|Usage: cuesmith diff-schema [-d|--def NAME] [--format text|json|sarif] [--old-format auto|cue|json-schema|openapi] [--new-format auto|cue|json-schema|openapi] [--fail-on-breaking] [--indent N] [-o|--out FILE] <OLD> <NEW>
+          #|
+        ),
+      )
+    "lsp" =>
+      Some(
+        (
+          #|Usage: cuesmith lsp
           #|
         ),
       )
@@ -3933,6 +3948,85 @@ fn run_diff_schema(
 }
 
 ///|
+fn run_lsp(
+  args : Array[String],
+  io : CliIo,
+  limits : @eval.EvalLimits,
+  fs : @modsys.ModuleFs?,
+  cwd : String,
+  lsp_stdio : LspStdio?,
+) -> Int32 {
+  for arg in args {
+    if arg == "--" {
+      break
+    }
+    if arg == "-h" || arg == "--help" {
+      return write_stdout_checked(io, subcommand_help_text("lsp"))
+    }
+  }
+  for arg in args {
+    if arg == "--" {
+      return exit_with_stderr(io, "unexpected argument '--' for lsp", 2)
+    }
+    if arg.length() > 1 && arg.has_prefix("-") {
+      let (flag, _) = split_flag_eq(arg)
+      if flag == "-h" || flag == "--help" {
+        return exit_with_stderr(io, "flag '\{flag}' does not take a value", 2)
+      }
+      return exit_with_stderr(io, "unknown flag '\{flag}' for lsp", 2)
+    }
+    return exit_with_stderr(io, "unexpected argument '\{arg}' for lsp", 2)
+  }
+  let stdio = match lsp_stdio {
+    Some(s) => s
+    None =>
+      return exit_with_stderr(
+        io, "cuesmith lsp: stdio transport unavailable", 2,
+      )
+  }
+  let root_uri : String? = if cwd.is_empty() || cwd == "." {
+    None
+  } else {
+    Some(@lsp.path_to_uri(cwd))
+  }
+  let server = @lsp.LspServer::new(fs?, root_uri?, limits~)
+  while true {
+    match (stdio.read_chunk)(16384) {
+      Ok(chunk) => {
+        if chunk.length() == 0 {
+          return server.exit_code()
+        }
+        match server.feed_bytes(chunk) {
+          Ok(frames) => {
+            for frame in frames {
+              match (stdio.write_bytes)(frame) {
+                Ok(_) => ()
+                Err(err) => {
+                  let _ = write_stderr_line(io, format_io_error("stdout", err))
+                  return 1
+                }
+              }
+            }
+            if server.should_exit() {
+              return server.exit_code()
+            }
+          }
+          Err(err) => {
+            let _ = write_stderr_line(io, err.format())
+            return 1
+          }
+        }
+      }
+      Err(io_err) => {
+        let _ = write_stderr_line(io, format_io_error("stdin", io_err))
+        return 1
+      }
+    }
+  }
+  server.exit_code()
+}
+
+///|
 /// Runs the pure CueSmith CLI command dispatcher on `args` (subcommand + flags
 /// + paths, with `argv[0]` stripped by the caller) using `io` callbacks.
 ///
@@ -3948,6 +4042,7 @@ pub fn run_cli(
   limits? : @eval.EvalLimits,
   fs? : @modsys.ModuleFs,
   cwd~ : String = ".",
+  lsp_stdio? : LspStdio,
 ) -> Int32 {
   let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
   if args.is_empty() {
@@ -3969,6 +4064,7 @@ pub fn run_cli(
     "import-schema" => run_import_schema(rest, io, eff_limits)
     "export-schema" => run_export_schema(rest, io, eff_limits, fs, cwd)
     "diff-schema" => run_diff_schema(rest, io, eff_limits, fs, cwd)
+    "lsp" => run_lsp(rest, io, eff_limits, fs, cwd, lsp_stdio)
     "version" | "--version" | "-V" =>
       if !rest.is_empty() {
         let _ = write_stderr_line(

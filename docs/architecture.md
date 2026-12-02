@@ -1,12 +1,12 @@
 # CueSmith Architecture Guide
 
-This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, bidirectional JSON Schema + OpenAPI 3.0/3.1 translation (`codec/`), the sandboxed `cue.mod` module system (`modsys/`), lattice subsumption + equivalence-verified trimming (`eval/subsumes.mbt`, `trim/`), and lattice-backed schema compatibility & SARIF 2.1.0 analysis (`compat/`).
+This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, bidirectional JSON Schema + OpenAPI 3.0/3.1 translation (`codec/`), the sandboxed `cue.mod` module system (`modsys/`), lattice subsumption + equivalence-verified trimming (`eval/subsumes.mbt`, `trim/`), lattice-backed schema compatibility & SARIF 2.1.0 analysis (`compat/`), and the pure 3-target LSP 3.17 language server (`lsp/`).
 
 ---
 
 ## 1. Repository Package Layering
 
-CueSmith is structured as a strict, acyclic dependency DAG with **zero external library dependencies** beyond `moonbitlang/core`. All **9** core library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `codec`, `builtins`, `modsys`, `trim`, `compat`, `cli`) expose locked `.mbti` interfaces and compile and pass identical test suites across `wasm-gc`, `js`, and `native`.
+CueSmith is structured as a strict, acyclic dependency DAG with **zero external library dependencies** beyond `moonbitlang/core`. All **10** core library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `codec`, `builtins`, `modsys`, `trim`, `compat`, `lsp`, `cli`) expose locked `.mbti` interfaces and compile and pass identical test suites across `wasm-gc`, `js`, and `native`.
 
 ```mermaid
 flowchart TD
@@ -17,8 +17,9 @@ flowchart TD
     modsys["modsys\n(ModuleFs, MemoryFs, cue.mod discovery,\nDFS package graph, cycle & symlink guards)"]
     trim["trim\n(subsumes-backed redundant field pruning,\nequivalence self-proof, unified_diff)"]
     compat["compat\n(subsumes-backed schema diff,\nCUE / JSON Schema / OpenAPI, text/JSON/SARIF 2.1.0)"]
+    lsp["lsp\n(pure 3-target LSP 3.17 engine:\nposition, jsonrpc, analysis, server)"]
     root["BigSaltyMan/cuesmith\n(root facade: cuesmith.mbt)"]
-    cli["cli\n(pure 3-target CLI dispatcher + CliIo interface)"]
+    cli["cli\n(pure 3-target CLI dispatcher + CliIo / LspStdio)"]
     cmd_cli["cmd/cuesmith\n(native executable + io_native.c C11 shim)"]
     cmd_studio["cmd/studio\n(browser JS/ESM studio bridge)"]
 
@@ -40,6 +41,12 @@ flowchart TD
     compat --> builtins
     compat --> eval
     compat --> syntax
+    lsp --> trim
+    lsp --> modsys
+    lsp --> builtins
+    lsp --> codec
+    lsp --> eval
+    lsp --> syntax
     root --> compat
     root --> trim
     root --> modsys
@@ -47,6 +54,7 @@ flowchart TD
     root --> eval
     root --> codec
     root --> builtins
+    cli --> lsp
     cli --> compat
     cli --> root
     cli --> trim
@@ -68,38 +76,38 @@ flowchart TD
                        ┌─────────▼──────────┐                 │
                        │        cli         │                 │
                        │ (pure 3-target CLI)│                 │
-                       └─────────┬──────────┘                 │
-                                 │                            │
-                       ┌─────────▼────────────────────────────▼────────────┐
-                       │        BigSaltyMan/cuesmith (cuesmith.mbt)        │
-                       │ Root facade: compat + trim + modsys + codec + ... │
-                       └──┬──────┬──────┬──────────┬────────────┬──────────┘
-                          │      │      │          │            │
-                          │  ┌───▼──────▼───┐  ┌───▼──────┐     │
-                          │  │     trim     │  │  compat  │     │
-                          │  │ (self-proof) │  │ (SARIF)  │     │
-                          │  └───┬───┬──────┘  └─┬───┬────┘     │
-                          │      │   │           │   │          │
-                          │      │ ┌─▼───────────▼─┐ │          │
-                          │      │ │    modsys     │ │          │
-                          │      │ │  (cue.mod)    │ │          │
-                          │      │ └──┬───┬───┬────┘ │          │
-                          │      │    │   │   │      │          │
-                          │      │    │   │ ┌─▼──────▼───┐      │
-                          │      │    │   │ │  builtins  │      │
-                          │      │    │   │ │(11 stdlib) │      │
-                          │      │    │   │ └─┬──┬───┬───┘      │
-                          │      │    │   │   │  │   │          │
-                          │      │    │   │   │ ┌▼───▼────────┐ │
-                          │      │    │   │   │ │    codec    │ │
-                          │      │    │   │   │ │JSON/YAML/OA │ │
-                          │      │    │   │   │ └─┬─────────┬─┘ │
-                          │      │    │ ┌─▼───▼───▼──┐      │   │
-                          │      │    │ │    eval    │      │   │
-                          │      │    │ │lattice+sub │      │   │
-                          │      │    │ └─────┬──────┘      │   │
-                          │      │    │       │             │   │
-                       ┌──▼──────▼────▼───────▼─────────────▼───▼──────────┐
+                       └────┬──────────┬────┘                 │
+                            │          │                      │
+                       ┌────▼────┐ ┌───▼──────────────────────▼────────────┐
+                       │   lsp   │ │     BigSaltyMan/cuesmith (facade)     │
+                       │(LSP3.17)│ │ compat + trim + modsys + codec + ...  │
+                       └──┬─┬─┬──┘ └──┬──────┬──────┬──────────┬───────────┘
+                          │ │ │       │      │      │          │
+                          │ │ │       │  ┌───▼──────▼───┐  ┌───▼──────┐
+                          │ │ │       │  │     trim     │  │  compat  │
+                          │ │ │       │  │ (self-proof) │  │ (SARIF)  │
+                          │ │ │       │  └───┬───┬──────┘  └─┬───┬────┘
+                          │ │ │       │      │   │           │   │
+                          │ │ └───────┼──────┼─┐ │           │   │
+                          │ │         │      │ │▼───────────▼─┐  │
+                          │ └─────────┼──────┼─┤    modsys     │ │
+                          │           │      │ │  (cue.mod)    │ │
+                          │           │      │ └──┬───┬───┬────┘ │
+                          │           │      │    │   │ ┌─▼──────▼───┐
+                          │           │      │    │   │ │  builtins  │
+                          │           │      │    │   │ │(11 stdlib) │
+                          │           │      │    │   │ └─┬──┬───┬───┘
+                          │           │      │    │   │   │  │   │
+                          │           │      │    │   │   │ ┌▼───▼──────┐
+                          │           │      │    │   │   │ │   codec   │
+                          │           │      │    │   │   │ │JSON/YAML/ │
+                          │           │      │    │   │   │ │Schema/OA  │
+                          │           │      │    │   │   │ └─┬───────┬─┘
+                          │           │      │ ┌──▼───▼───▼───▼┐      │
+                          │           │      │ │     eval      │      │
+                          │           │      │ │ (lattice+sub) │      │
+                          │           │      │ └──────┬────────┘      │
+                       ┌──▼───────────▼──────▼────────▼───────────────▼────┐
                        │                      syntax                       │
                        │     lexer · token · ast · parser · formatter      │
                        └───────────────────────────────────────────────────┘
@@ -279,15 +287,15 @@ Regular expressions (`=~`, `!~`, `regexp.Match`, `regexp.Find`, `regexp.Valid`) 
 To keep 100% of CLI argument parsing, command orchestration, formatting, and error rendering testable across `wasm-gc`, `js`, and `native` without touching the OS filesystem:
 
 1. **Pure Dispatcher (`cli/cli.mbt`)**:
-   - Exposes `run_cli(args : Array[String], io : CliIo) -> Int`, taking a pure callback struct `CliIo { read_file, write_file_atomic, read_stdin, write_stdout, write_stderr }`.
+   - Exposes `run_cli(args : Array[String], io : CliIo, limits?, fs?, cwd?, lsp_stdio?) -> Int32`, taking a pure callback struct `CliIo { read_file, write_file_atomic, read_stdin, write_stdout, write_stderr }` and an optional `LspStdio { read_chunk, write_bytes }` transport for `cuesmith lsp`.
    - Tracks a shared `ByteBudget` across all files, stdin, and `-e`/`-d` expressions (`EvalLimits::default().max_source_bytes`, `MAX_CLI_FILES = 256`), passing `remaining_int()` down to each `read_file`/`read_stdin` call.
    - Implements input format inference (`.cue`, `.json`, `.yaml`/`.yml`) and explicit prefixes (`cue:`, `json:`, `yaml:`) while preserving Windows drive letters (`C:\...`).
-   - Enforces independent per-file validation in multi-data `vet`, raw path-segment arrays in `vet --json`, and deterministic `def` self-contained import synthesis.
+   - Enforces independent per-file validation in multi-data `vet`, raw path-segment arrays in `vet --json`, deterministic `def` self-contained import synthesis, and chunked `LspServer::feed_bytes` dispatch for `cuesmith lsp`.
 2. **Native Entrypoint & Strict UTF-8 Bridge (`cmd/cuesmith/main.mbt`)**:
-   - Implements `CliIo` and `@modsys.ModuleFs` over minimal `extern "C"` FFI functions using a 1-byte tagged `Bytes` response protocol (`0 = OK`, `1 = NotFound`, `2 = TooLarge`, `3 = IoFailure`).
-   - Decodes raw OS bytes with a strict UTF-8 validator rejecting invalid leading/continuation bytes, overlong sequences, UTF-16 surrogates, and out-of-range code points.
+   - Implements `CliIo`, `LspStdio`, and `@modsys.ModuleFs` over minimal `extern "C"` FFI functions using a 1-byte tagged `Bytes` response protocol (`0 = OK`, `1 = NotFound`, `2 = TooLarge`, `3 = IoFailure`).
+   - Decodes raw OS bytes with a strict UTF-8 validator rejecting invalid leading/continuation bytes, overlong sequences, UTF-16 surrogates, and out-of-range code points (while passing raw byte chunks directly to `@lsp.LspServer::feed_bytes` for frame-level UTF-8 validation).
 3. **Portable C11 OS Shim (`cmd/cuesmith/io_native.c`)**:
-   - **Windows binary stdio**: `cuesmith_init_stdio` sets `_O_BINARY` on stdin/stdout/stderr so output LF (`\n`) endings match Linux and macOS byte-for-byte.
+   - **Windows binary stdio & unbuffered LSP chunk reads**: `cuesmith_init_stdio` sets `_O_BINARY` on stdin/stdout/stderr so output LF (`\n`) endings and LSP `\r\n\r\n` frames match Linux and macOS byte-for-byte. `cuesmith_read_stdin_chunk` performs a single unbuffered OS read (`ReadFile` on `STD_INPUT_HANDLE` / `read(STDIN_FILENO, ...)` retrying only on `EINTR`, clamped to `64 KiB`) so interactive LSP requests arriving on pipes never block waiting for `fread()` buffer-fill or EOF, and `cuesmith_write_stdout` flushes every write (`fflush(stdout)`).
    - **Streaming bounded reads**: Reads in `8192`-byte chunks (`CUESMITH_CHUNK_SIZE`) and aborts with `CUESMITH_TAG_TOO_LARGE` at `max_bytes + 1` before allocating oversized buffers; rejects directories and symlinks/reparse points cleanly.
    - **Module filesystem & directory FFI**: Provides `cuesmith_path_kind` (`0 = Missing`, `1 = File`, `2 = Dir`, `3 = SymlinkOrSpecial`, `4 = Error` via `lstat` / `GetFileAttributesW` without following symlinks), `cuesmith_list_dir` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` on POSIX / `FindFirstFileW` with reparse-point check on Windows, bounded by `max_entries`), `cuesmith_getcwd`, and `cuesmith_read_file_nofollow` (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`).
    - **Symlink-safe atomic `fmt` writes**:
@@ -397,3 +405,25 @@ The `compat` package (`compat/compat.mbt`, `compat/pkg.generated.mbti`) implemen
   - Supports `-d`/`def_name` targeting (`#` automatically stripped when matching OpenAPI `components.schemas`), auto-selecting a single `#Def` (or `#Schema` when paired with JSON Schema), and diffing the sorted union of `components.schemas` across two OpenAPI documents (`OptionalFieldAdded` for new schemas, `FieldRemoved` for deleted schemas).
 - **SARIF 2.1.0 CI Output (`format_sarif`)**:
   - Emits schema-valid **SARIF 2.1.0** (`"$schema": "https://json.schemastore.org/sarif-2.1.0.json"`, `"version": "2.1.0"`) under driver `"CueSmith"` with deduplicated `rules` (`CS001`–`CS022`), `results` mapping `Breaking -> "error"` and `Compatible`/`Info -> "note"`, `physicalLocation.artifactLocation.uri` (`report.new_source`), `logicalLocations[].fullyQualifiedName`, and `properties` (`severity`, `old`, `new`).
+
+---
+
+## 13. Pure 3-Target LSP 3.17 Engine (`lsp/`)
+
+The `lsp` package (`BigSaltyMan/cuesmith/lsp`, `lsp/pkg.generated.mbti`) implements a full **LSP 3.17 / JSON-RPC 2.0** language server in pure 3-target MoonBit (`wasm-gc`, `js`, `native`) split into four focused modules:
+
+1. **Position, UTF-16 Offsets & URI Normalization (`lsp/position.mbt`)**:
+   - `LspPosition` (0-based `line`, 0-based UTF-16 `character`) and `LspRange`.
+   - `LineIndex::new(source)` precomputes UTF-8 byte offsets and UTF-16 code-unit offsets per line (handling `\n` and `\r\n`), converting `@syntax.Span` (`offset_to_position`, `span_to_range`) and cursor positions (`position_to_offset`, `position_to_utf16_offset`) with supplementary Unicode scalar surrogate-pair accounting (code points `>= 0x10000` count as 2 UTF-16 code units) and non-panicking out-of-range clamping.
+   - `apply_text_change(source, range?, new_text)` applies both full-document (`None`) and incremental UTF-16 range (`Some(r)`) edits.
+   - `uri_to_path` and `path_to_uri` decode/encode `%XX`, normalize `file:///D:/...`, `file://localhost/...`, and Windows backslashes, while passing virtual non-`file://` URIs (such as `inmemory:///...`) through unchanged.
+2. **Bounded Transport Framing & Strict JSON (`lsp/jsonrpc.mbt`)**:
+   - `FrameReader` buffers arbitrary byte chunks (down to 1-byte reads and split multi-byte UTF-8 sequences), scans `\r\n\r\n` headers up to `DEFAULT_MAX_HEADER_BYTES = 8192`, validates case-insensitive `Content-Length` up to `DEFAULT_MAX_FRAME_BYTES = 4194304` (4 MiB), rejects negative/non-digit/overflow/conflicting headers, and decodes payload bytes with strict UTF-8 validation (`LspTransportError`). `encode_frame` emits `Content-Length: <utf8_bytes>\r\n\r\n` frames.
+   - `JsonValue::parse` / `JsonValue::stringify` implement a dedicated strict RFC 8259 JSON parser/serializer with `MAX_JSON_DEPTH = 64` and full `\uXXXX` + UTF-16 surrogate pair handling.
+3. **Overlay Module Analyzer & Language Features (`lsp/analysis.mbt`)**:
+   - `build_overlay_fs(docs, backing_fs)` overlays unsaved in-memory `OpenDoc` buffers on top of an optional `@modsys.ModuleFs` while preserving underlying `SymlinkOrSpecial` rejection checks.
+   - `analyze_document` parses the active buffer, recovers mid-edit header/import tokens on syntax errors, resolves multi-file and cross-package `cue.mod` dependencies via `@modsys`, evaluates with `@eval` + `@builtins`, and maps diagnostics back to exact file URIs and `LspRange`s.
+   - Implements `hover_at_position` (Markdown header, evaluated lattice value, resolved default for disjunctions, and leading `//` doc comments), `definition_at_position` & `references_at_position` (local, same-package, and cross-package `cue.mod`), `document_symbols` (hierarchical `LspDocumentSymbol`), `completions_at_position` (exact 11-package stdlib catalog, imported user packages, unfilled schema fields with `!`/`?`, local declarations, and built-in types), `compute_format_replacement` (`@syntax.format_file_with_comments_bounded`), and `compute_trim_replacement` (equivalence-verified `@trim`).
+4. **Stateful Server & Dual-Target Reuse (`lsp/server.mbt`)**:
+   - `LspServer` exposes both `feed_bytes(chunk) -> Result[Array[Bytes], LspTransportError]` (used by native `cuesmith lsp` over `LspStdio` + `cuesmith_read_stdin_chunk`) and `handle_json(payload) -> Array[String]` (enabling direct in-worker JSON-RPC dispatch on `wasm-gc` / `js` for the browser Web IDE over `@modsys.MemoryFs`).
+   - Enforces the JSON-RPC 2.0 / LSP 3.17 lifecycle (`initialize` -> `initialized` -> `shutdown` -> `exit`), emits standard error codes (`-32700`, `-32600`, `-32601`, `-32602`, `-32002`), tracks `should_exit()` / `exit_code()` (`0` iff `shutdown` preceded `exit`), re-publishes diagnostics across open sibling files on edits, and clears diagnostics on `didClose`.

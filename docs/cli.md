@@ -213,6 +213,27 @@ cuesmith diff-schema --fail-on-breaking testdata/compat/cue_v1.cue testdata/comp
 cuesmith diff-schema --fail-on-breaking ./v1 ./v2
 ```
 
+### `cuesmith lsp`
+
+Start the built-in **LSP 3.17** language server over `stdio` using binary JSON-RPC 2.0 `Content-Length` framing (`BigSaltyMan/cuesmith/lsp` + unbuffered `cuesmith_read_stdin_chunk` I/O).
+
+```text
+cuesmith lsp
+```
+
+- Accepts `-h` / `--help` (exit `0`). Any unknown flag or unexpected positional argument is rejected on stderr with exit code `2`.
+- **Supported LSP 3.17 Capabilities (7)**:
+  1. `textDocument/publishDiagnostics`: live syntax, `cue.mod` resolution, and lattice evaluation diagnostics on `didOpen`, incremental/full `didChange` (UTF-16 offsets), and `didSave`; clears diagnostics on `didClose` and re-publishes diagnostics for open sibling files in the same package.
+  2. `textDocument/hover`: Markdown hover cards displaying declaration kind (`!` / `?`), evaluated lattice value, resolved default value for disjunctions, and leading `//` doc comments.
+  3. `textDocument/definition` & `textDocument/references`: jump-to-definition and reference search within a file, across files in the same package, and across `cue.mod` package imports (honoring `context.includeDeclaration`).
+  4. `textDocument/documentSymbol`: hierarchical `DocumentSymbol` outlines for `#Def`, `_hidden`, `let`, and concrete fields.
+  5. `textDocument/completion`: context-aware completions for all 11 stdlib packages (`strings.`, `list.`, `math.`, `struct.`, `encoding/json.`, `encoding/yaml.`, `encoding/base64.`, `encoding/hex.`, `net.`, `time.`, `regexp.`), imported user packages, unfilled schema fields (`!` / `?`), local declarations, and built-in types.
+  6. `textDocument/formatting`: canonical, comment-preserving CUE formatting returning a full-document edit when changes are needed (`[]` when already canonical).
+  7. `textDocument/codeAction`: proof-verified `"Trim redundant fields"` quick-fix (`@trim`) and `"Format CUE document"` when unformatted.
+- **Multi-file `cue.mod` overlays**: Unsaved open editor buffers are overlaid on top of on-disk workspace files (while preserving symlink rejection checks), updating cross-file diagnostics, navigation, and completions immediately without saving to disk.
+- **Exit code contract**: Exits `0` only when `shutdown` was received before `exit`; exits `1` on `exit` without `shutdown` or malformed/oversized `Content-Length` framing errors.
+- **Editor setup & protocol reference**: See [`examples/editor-lsp/README.md`](../examples/editor-lsp/README.md) (with ready-to-use [`vscode/settings.json`](../examples/editor-lsp/vscode/settings.json) and [`neovim/cuesmith_lsp.lua`](../examples/editor-lsp/neovim/cuesmith_lsp.lua)) and [`testdata/lsp/basic_session.json`](../testdata/lsp/basic_session.json).
+
 ### `cuesmith version` and `cuesmith help`
 
 - `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith 0.1.0` to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
@@ -224,9 +245,9 @@ cuesmith diff-schema --fail-on-breaking ./v1 ./v2
 
 | Exit Code | Meaning |
 | --- | --- |
-| `0` | Success (`vet` passed, `eval`/`export`/`def`/`import-schema`/`export-schema` produced output, `diff-schema` completed without `--fail-on-breaking` or with zero breaking changes, `fmt`/`trim` succeeded or `--check` found no drift, `version`/`help`). |
-| `1` | Language, data, module-eval, schema-translation, schema-compatibility, trim-proof, or limit error: CUE/JSON/YAML syntax error, evaluation/unification/bounds/regex/closedness conflict, incomplete concrete check, cross-package `ImportCycle` / hidden-field / manifest / missing-import / ambiguous-package diagnostic, fail-closed `import-schema`/`export-schema`/`diff-schema` schema error (unsupported keyword/construct, unknown dialect, missing `-d` definition, invalid definition name, external `$ref` or unguarded `$ref` cycle), `diff-schema --fail-on-breaking` when any breaking change is detected, `trim` initial-eval/equivalence-proof failure, `ResourceLimit` (source bytes, AST nodes, eval steps, depth, disjunction branches, output bytes, `> MAX_CLI_FILES`, `DEFAULT_MAX_TRIM_PROBES`, or `ModLimits`), `InvalidUtf8` input bytes, or `fmt --check` / `trim --check` detecting drift. |
-| `2` | CLI usage or host I/O error: missing subcommand, unknown command/flag, conflicting flags (e.g. `trim --check --write`), `trim --write -`, `diff-schema` with `!= 2` positional arguments or `--indent` combined with `--format text`, invalid `--format`/`--old-format`/`--new-format`, missing or invalid flag value, invalid `:pkg` qualifier (`app:`), unsupported file extension, non-CUE input to `eval`/`def`/`fmt`/`trim`/`export-schema`, non-JSON input or wrong input count to `import-schema`, missing inputs to `vet`/`export-schema`, duplicate stdin (`-`), embedded NUL byte in path, missing file or directory (`NotFound`), path traversal (`../escape`), directory passed to `fmt` or file-only position, symlink / Windows reparse point rejection, or OS read/write/atomic-rename `IoFailure`. |
+| `0` | Success (`vet` passed, `eval`/`export`/`def`/`import-schema`/`export-schema` produced output, `diff-schema` completed without `--fail-on-breaking` or with zero breaking changes, `fmt`/`trim` succeeded or `--check` found no drift, `lsp` completed `shutdown` + `exit`, `version`/`help`). |
+| `1` | Language, data, module-eval, schema-translation, schema-compatibility, trim-proof, LSP lifecycle/framing, or limit error: CUE/JSON/YAML syntax error, evaluation/unification/bounds/regex/closedness conflict, incomplete concrete check, cross-package `ImportCycle` / hidden-field / manifest / missing-import / ambiguous-package diagnostic, fail-closed `import-schema`/`export-schema`/`diff-schema` schema error (unsupported keyword/construct, unknown dialect, missing `-d` definition, invalid definition name, external `$ref` or unguarded `$ref` cycle), `diff-schema --fail-on-breaking` when any breaking change is detected, `trim` initial-eval/equivalence-proof failure, `lsp` `exit` without prior `shutdown` or invalid/oversized `Content-Length` frame, `ResourceLimit` (source bytes, AST nodes, eval steps, depth, disjunction branches, output bytes, `> MAX_CLI_FILES`, `DEFAULT_MAX_TRIM_PROBES`, or `ModLimits`), `InvalidUtf8` input bytes, or `fmt --check` / `trim --check` detecting drift. |
+| `2` | CLI usage or host I/O error: missing subcommand, unknown command/flag, unexpected positional argument on `lsp`, conflicting flags (e.g. `trim --check --write`), `trim --write -`, `diff-schema` with `!= 2` positional arguments or `--indent` combined with `--format text`, invalid `--format`/`--old-format`/`--new-format`, missing or invalid flag value, invalid `:pkg` qualifier (`app:`), unsupported file extension, non-CUE input to `eval`/`def`/`fmt`/`trim`/`export-schema`, non-JSON input or wrong input count to `import-schema`, missing inputs to `vet`/`export-schema`, duplicate stdin (`-`), embedded NUL byte in path, missing file or directory (`NotFound`), path traversal (`../escape`), directory passed to `fmt` or file-only position, symlink / Windows reparse point rejection, or OS read/write/atomic-rename `IoFailure`. |
 
 ---
 
@@ -314,6 +335,14 @@ Builds a fresh release binary and executes all **11** real-subprocess E2E suites
 
 ```sh
 python3 scripts/test_cli_native.py
+```
+
+### LSP 3.17 End-to-End Tests (`scripts/test_lsp_e2e.py`)
+
+Builds (or accepts `--cuesmith-bin`) the native `cuesmith` binary and drives real `cuesmith lsp` stdio subprocesses through timeout-safe binary `Content-Length` framing across CLI flags, `initialize` capabilities, incremental `didChange` diagnostics, UTF-16 `🚀` surrogate-pair offsets, Markdown `hover`, multi-file `cue.mod` `definition` & `references`, `documentSymbol`, stdlib/package/schema `completion`, `formatting`, `codeAction` (`"Trim redundant fields"` + `"Format CUE document"`), JSON-RPC error resilience (`-32700`, `-32600`, `-32601`), clean `shutdown` + `exit` (`0`), `exit` without `shutdown` (`1`), and malformed/oversized `Content-Length` framing guardrails:
+
+```sh
+python3 scripts/test_lsp_e2e.py
 ```
 
 ### Differential Oracle (`scripts/differential_oracle.py`)

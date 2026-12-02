@@ -1,0 +1,25 @@
+{
+  "files.associations": {
+    "*.cue": "cue"
+  },
+  "cue.cueCommand": "cuesmith",
+  "glspc.server.languageId": "cue",
+  "glspc.server.command": "cuesmith",
+  "glspc.server.commandArguments": [
+    "lsp"
+  ],
+  "lsp_generic_client": {
+    "servers": {
+      "cuesmith": {
+        "name": "CueSmith Language Server",
+        "path": "cuesmith",
+        "args": [
+          "lsp"
+        ],
+        "documentSelector": [
+          "cue"
+        ]
+      }
+    }
+  }
+}

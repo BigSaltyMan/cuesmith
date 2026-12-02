@@ -4,6 +4,7 @@ import {
   "BigSaltyMan/cuesmith/codec",
   "BigSaltyMan/cuesmith/compat",
   "BigSaltyMan/cuesmith/eval",
+  "BigSaltyMan/cuesmith/lsp",
   "BigSaltyMan/cuesmith/modsys",
   "BigSaltyMan/cuesmith/syntax",
   "BigSaltyMan/cuesmith/trim",

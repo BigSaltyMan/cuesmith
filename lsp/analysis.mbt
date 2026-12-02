@@ -1,0 +1,4187 @@
+///|
+/// An open text document managed in memory by the LSP server.
+pub struct OpenDoc {
+  uri : String
+  path : String
+  norm_path : String
+  version : Int32
+  text : String
+  line_index : LineIndex
+}
+
+///|
+/// LSP diagnostic entry produced by document/package analysis.
+#derive(Eq, Debug)
+pub(all) struct LspDiagnostic {
+  range : LspRange
+  severity : Int32
+  source : String
+  message : String
+}
+
+///|
+/// LSP source location (`uri` + `range`) for definition and references.
+#derive(Eq, Debug)
+pub(all) struct LspLocation {
+  uri : String
+  range : LspRange
+}
+
+///|
+/// Hierarchical LSP `DocumentSymbol` entry.
+#derive(Eq, Debug)
+pub(all) struct LspDocumentSymbol {
+  name : String
+  detail : String
+  kind : Int32
+  range : LspRange
+  selection_range : LspRange
+  children : Array[LspDocumentSymbol]
+}
+
+///|
+/// LSP completion item returned by `textDocument/completion`.
+#derive(Eq, Debug)
+pub(all) struct LspCompletionItem {
+  label : String
+  kind : Int32
+  detail : String
+  documentation : String
+  insert_text : String
+  sort_text : String
+}
+
+///|
+/// Stdlib completion catalog entry derived from `builtins/*.mbt`.
+priv struct StdlibEntry {
+  name : String
+  kind : Int32 // 3 = Function, 21 = Constant
+  detail : String
+  doc : String
+}
+
+///|
+fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
+  match pkg {
+    "strings" =>
+      [
+        {
+          name: "HasPrefix",
+          kind: 3,
+          detail: "strings.HasPrefix(s: string, prefix: string) -> bool",
+          doc: "Reports whether string `s` begins with `prefix`.",
+        },
+        {
+          name: "HasSuffix",
+          kind: 3,
+          detail: "strings.HasSuffix(s: string, suffix: string) -> bool",
+          doc: "Reports whether string `s` ends with `suffix`.",
+        },
+        {
+          name: "Contains",
+          kind: 3,
+          detail: "strings.Contains(s: string, substr: string) -> bool",
+          doc: "Reports whether `substr` is within `s`.",
+        },
+        {
+          name: "Split",
+          kind: 3,
+          detail: "strings.Split(s: string, sep: string) -> [...string]",
+          doc: "Splits `s` around each instance of separator `sep`.",
+        },
+        {
+          name: "Join",
+          kind: 3,
+          detail: "strings.Join(elems: [...string], sep: string) -> string",
+          doc: "Concatenates elements of `elems` separated by `sep`.",
+        },
+        {
+          name: "ToLower",
+          kind: 3,
+          detail: "strings.ToLower(s: string) -> string",
+          doc: "Returns `s` with all Unicode letters mapped to lower case.",
+        },
+        {
+          name: "ToUpper",
+          kind: 3,
+          detail: "strings.ToUpper(s: string) -> string",
+          doc: "Returns `s` with all Unicode letters mapped to upper case.",
+        },
+        {
+          name: "TrimSpace",
+          kind: 3,
+          detail: "strings.TrimSpace(s: string) -> string",
+          doc: "Removes leading and trailing Unicode whitespace from `s`.",
+        },
+        {
+          name: "Replace",
+          kind: 3,
+          detail: "strings.Replace(s: string, old: string, new: string, n: int) -> string",
+          doc: "Replaces the first `n` non-overlapping instances of `old` with `new`.",
+        },
+        {
+          name: "MinRunes",
+          kind: 3,
+          detail: "strings.MinRunes(n: int) -> string validator",
+          doc: "Validates that a string contains at least `n` Unicode runes.",
+        },
+        {
+          name: "MaxRunes",
+          kind: 3,
+          detail: "strings.MaxRunes(n: int) -> string validator",
+          doc: "Validates that a string contains at most `n` Unicode runes.",
+        },
+        {
+          name: "ByteSlice",
+          kind: 3,
+          detail: "strings.ByteSlice(s: string, start: int, end: int) -> string",
+          doc: "Returns the UTF-8 byte slice of `s` from `start` to `end`.",
+        },
+      ]
+    "list" =>
+      [
+        {
+          name: "Ascending",
+          kind: 21,
+          detail: "list.Ascending",
+          doc: "Comparator value sorting elements in ascending order.",
+        },
+        {
+          name: "Descending",
+          kind: 21,
+          detail: "list.Descending",
+          doc: "Comparator value sorting elements in descending order.",
+        },
+        {
+          name: "UniqueItems",
+          kind: 3,
+          detail: "list.UniqueItems | list.UniqueItems(list) -> bool",
+          doc: "Validates or checks that all elements in a list are distinct.",
+        },
+        {
+          name: "Contains",
+          kind: 3,
+          detail: "list.Contains(list: [...], elem: _) -> bool",
+          doc: "Reports whether `elem` is contained in `list`.",
+        },
+        {
+          name: "Concat",
+          kind: 3,
+          detail: "list.Concat(lists: [...[...]]) -> [...]",
+          doc: "Concatenates a list of lists into a single list.",
+        },
+        {
+          name: "FlattenN",
+          kind: 3,
+          detail: "list.FlattenN(list: [...], depth: int) -> [...]",
+          doc: "Flattens nested lists up to `depth` levels.",
+        },
+        {
+          name: "Sort",
+          kind: 3,
+          detail: "list.Sort(list: [...], cmp: _) -> [...]",
+          doc: "Sorts `list` according to comparator `cmp`.",
+        },
+        {
+          name: "SortStrings",
+          kind: 3,
+          detail: "list.SortStrings(list: [...string]) -> [...string]",
+          doc: "Sorts a list of strings lexicographically.",
+        },
+        {
+          name: "MinItems",
+          kind: 3,
+          detail: "list.MinItems(n: int) -> list validator",
+          doc: "Validates that a list has at least `n` items.",
+        },
+        {
+          name: "MaxItems",
+          kind: 3,
+          detail: "list.MaxItems(n: int) -> list validator",
+          doc: "Validates that a list has at most `n` items.",
+        },
+        {
+          name: "Slice",
+          kind: 3,
+          detail: "list.Slice(list: [...], start: int, end: int) -> [...]",
+          doc: "Returns the slice `list[start:end]`.",
+        },
+        {
+          name: "Repeat",
+          kind: 3,
+          detail: "list.Repeat(list: [...], count: int) -> [...]",
+          doc: "Returns `list` repeated `count` times.",
+        },
+      ]
+    "math" =>
+      [
+        {
+          name: "Pi",
+          kind: 21,
+          detail: "math.Pi: float",
+          doc: "Mathematical constant pi (3.141592653589793).",
+        },
+        {
+          name: "E",
+          kind: 21,
+          detail: "math.E: float",
+          doc: "Euler's number e (2.718281828459045).",
+        },
+        {
+          name: "Phi",
+          kind: 21,
+          detail: "math.Phi: float",
+          doc: "Golden ratio phi (1.618033988749895).",
+        },
+        {
+          name: "Sqrt2",
+          kind: 21,
+          detail: "math.Sqrt2: float",
+          doc: "Square root of 2 (1.4142135623730951).",
+        },
+        {
+          name: "Ln2",
+          kind: 21,
+          detail: "math.Ln2: float",
+          doc: "Natural logarithm of 2 (0.6931471805599453).",
+        },
+        {
+          name: "Ln10",
+          kind: 21,
+          detail: "math.Ln10: float",
+          doc: "Natural logarithm of 10 (2.302585092994046).",
+        },
+        {
+          name: "Log2E",
+          kind: 21,
+          detail: "math.Log2E: float",
+          doc: "Base-2 logarithm of e (1.4426950408889634).",
+        },
+        {
+          name: "Log10E",
+          kind: 21,
+          detail: "math.Log10E: float",
+          doc: "Base-10 logarithm of e (0.4342944819032518).",
+        },
+        {
+          name: "Abs",
+          kind: 3,
+          detail: "math.Abs(x: number) -> number",
+          doc: "Returns the absolute value of `x`.",
+        },
+        {
+          name: "Ceil",
+          kind: 3,
+          detail: "math.Ceil(x: number) -> number",
+          doc: "Returns the least integer value greater than or equal to `x`.",
+        },
+        {
+          name: "Floor",
+          kind: 3,
+          detail: "math.Floor(x: number) -> number",
+          doc: "Returns the greatest integer value less than or equal to `x`.",
+        },
+        {
+          name: "Round",
+          kind: 3,
+          detail: "math.Round(x: number) -> number",
+          doc: "Returns the nearest integer, rounding half away from zero.",
+        },
+        {
+          name: "Pow",
+          kind: 3,
+          detail: "math.Pow(x: number, y: number) -> float",
+          doc: "Returns `x` raised to the power `y`.",
+        },
+        {
+          name: "Sqrt",
+          kind: 3,
+          detail: "math.Sqrt(x: number) -> float",
+          doc: "Returns the square root of `x`.",
+        },
+        {
+          name: "MultipleOf",
+          kind: 3,
+          detail: "math.MultipleOf(m: number) -> number validator",
+          doc: "Validates that a number is an integer multiple of `m`.",
+        },
+      ]
+    "struct" =>
+      [
+        {
+          name: "MinFields",
+          kind: 3,
+          detail: "struct.MinFields(n: int) -> struct validator",
+          doc: "Validates that a struct has at least `n` regular fields.",
+        },
+        {
+          name: "MaxFields",
+          kind: 3,
+          detail: "struct.MaxFields(n: int) -> struct validator",
+          doc: "Validates that a struct has at most `n` regular fields.",
+        },
+      ]
+    "encoding/json" =>
+      [
+        {
+          name: "Marshal",
+          kind: 3,
+          detail: "encoding/json.Marshal(v: _) -> string",
+          doc: "Encodes `v` as a JSON string.",
+        },
+        {
+          name: "Unmarshal",
+          kind: 3,
+          detail: "encoding/json.Unmarshal(s: string | bytes) -> _",
+          doc: "Decodes JSON text into a CUE value.",
+        },
+        {
+          name: "Validate",
+          kind: 3,
+          detail: "encoding/json.Validate(schema) | Validate(s, schema) -> bool",
+          doc: "Validates JSON text against a CUE schema.",
+        },
+        {
+          name: "Indent",
+          kind: 3,
+          detail: "encoding/json.Indent(src: string, prefix: string, indent: string) -> string",
+          doc: "Formats JSON string `src` with `prefix` and `indent`.",
+        },
+      ]
+    "encoding/yaml" =>
+      [
+        {
+          name: "Marshal",
+          kind: 3,
+          detail: "encoding/yaml.Marshal(v: _) -> string",
+          doc: "Encodes `v` as a YAML string.",
+        },
+        {
+          name: "Unmarshal",
+          kind: 3,
+          detail: "encoding/yaml.Unmarshal(s: string | bytes) -> _",
+          doc: "Decodes YAML text into a CUE value.",
+        },
+        {
+          name: "Validate",
+          kind: 3,
+          detail: "encoding/yaml.Validate(schema) | Validate(s, schema) -> bool",
+          doc: "Validates YAML text against a CUE schema.",
+        },
+      ]
+    "encoding/base64" =>
+      [
+        {
+          name: "Encode",
+          kind: 3,
+          detail: "encoding/base64.Encode(encoding: null, data: string | bytes) -> string",
+          doc: "Encodes `data` into standard Base64.",
+        },
+        {
+          name: "Decode",
+          kind: 3,
+          detail: "encoding/base64.Decode(encoding: null, s: string) -> bytes",
+          doc: "Decodes standard Base64 string `s` into bytes.",
+        },
+      ]
+    "encoding/hex" =>
+      [
+        {
+          name: "Encode",
+          kind: 3,
+          detail: "encoding/hex.Encode(data: string | bytes) -> string",
+          doc: "Encodes `data` into lowercase hexadecimal.",
+        },
+        {
+          name: "Decode",
+          kind: 3,
+          detail: "encoding/hex.Decode(s: string) -> bytes",
+          doc: "Decodes hexadecimal string `s` into bytes.",
+        },
+      ]
+    "regexp" =>
+      [
+        {
+          name: "Match",
+          kind: 3,
+          detail: "regexp.Match(pattern: string, s: string) -> bool",
+          doc: "Reports whether string `s` matches regular expression `pattern`.",
+        },
+        {
+          name: "Find",
+          kind: 3,
+          detail: "regexp.Find(pattern: string, s: string) -> string",
+          doc: "Finds the leftmost match of `pattern` in `s`.",
+        },
+        {
+          name: "Valid",
+          kind: 3,
+          detail: "regexp.Valid | regexp.Valid(pattern: string) -> bool",
+          doc: "Validates that a string is a valid RE2 regular expression.",
+        },
+      ]
+    "net" =>
+      [
+        {
+          name: "IP",
+          kind: 3,
+          detail: "net.IP | net.IP(v) -> bool",
+          doc: "Validates an IPv4 or IPv6 address (string, bytes, or octet list).",
+        },
+        {
+          name: "IPv4",
+          kind: 3,
+          detail: "net.IPv4 | net.IPv4(v) -> bool",
+          doc: "Validates an IPv4 address.",
+        },
+        {
+          name: "IPv6",
+          kind: 3,
+          detail: "net.IPv6 | net.IPv6(v) -> bool",
+          doc: "Validates an IPv6 address.",
+        },
+        {
+          name: "IPCIDR",
+          kind: 3,
+          detail: "net.IPCIDR | net.IPCIDR(v) -> bool",
+          doc: "Validates an IP CIDR block.",
+        },
+        {
+          name: "FQDN",
+          kind: 3,
+          detail: "net.FQDN | net.FQDN(v) -> bool",
+          doc: "Validates a fully qualified domain name.",
+        },
+      ]
+    "time" =>
+      [
+        {
+          name: "Time",
+          kind: 3,
+          detail: "time.Time | time.Time(s: string) -> bool",
+          doc: "Validates an RFC 3339 timestamp.",
+        },
+        {
+          name: "Duration",
+          kind: 3,
+          detail: "time.Duration | time.Duration(s: string) -> bool",
+          doc: "Validates a Go/CUE duration string.",
+        },
+        {
+          name: "Format",
+          kind: 3,
+          detail: "time.Format(layout) | time.Format(s, layout) -> bool",
+          doc: "Validates a timestamp against a Go time layout.",
+        },
+        {
+          name: "RFC3339",
+          kind: 21,
+          detail: "time.RFC3339: \"2006-01-02T15:04:05Z07:00\"",
+          doc: "RFC 3339 timestamp layout constant.",
+        },
+        {
+          name: "RFC3339Nano",
+          kind: 21,
+          detail: "time.RFC3339Nano: \"2006-01-02T15:04:05.999999999Z07:00\"",
+          doc: "RFC 3339 with nanoseconds layout constant.",
+        },
+        {
+          name: "DateOnly",
+          kind: 21,
+          detail: "time.DateOnly: \"2006-01-02\"",
+          doc: "Date-only layout constant.",
+        },
+        {
+          name: "TimeOnly",
+          kind: 21,
+          detail: "time.TimeOnly: \"15:04:05\"",
+          doc: "Time-only layout constant.",
+        },
+        {
+          name: "DateTime",
+          kind: 21,
+          detail: "time.DateTime: \"2006-01-02 15:04:05\"",
+          doc: "Date-time layout constant.",
+        },
+        {
+          name: "RFC822",
+          kind: 21,
+          detail: "time.RFC822: \"02 Jan 06 15:04 MST\"",
+          doc: "RFC 822 layout constant.",
+        },
+        {
+          name: "RFC822Z",
+          kind: 21,
+          detail: "time.RFC822Z: \"02 Jan 06 15:04 -0700\"",
+          doc: "RFC 822 with numeric zone layout constant.",
+        },
+        {
+          name: "RFC850",
+          kind: 21,
+          detail: "time.RFC850: \"Monday, 02-Jan-06 15:04:05 MST\"",
+          doc: "RFC 850 layout constant.",
+        },
+        {
+          name: "RFC1123",
+          kind: 21,
+          detail: "time.RFC1123: \"Mon, 02 Jan 2006 15:04:05 MST\"",
+          doc: "RFC 1123 layout constant.",
+        },
+        {
+          name: "RFC1123Z",
+          kind: 21,
+          detail: "time.RFC1123Z: \"Mon, 02 Jan 2006 15:04:05 -0700\"",
+          doc: "RFC 1123 with numeric zone layout constant.",
+        },
+        {
+          name: "ANSIC",
+          kind: 21,
+          detail: "time.ANSIC: \"Mon Jan _2 15:04:05 2006\"",
+          doc: "ANSIC layout constant.",
+        },
+        {
+          name: "UnixDate",
+          kind: 21,
+          detail: "time.UnixDate: \"Mon Jan _2 15:04:05 MST 2006\"",
+          doc: "UnixDate layout constant.",
+        },
+        {
+          name: "RubyDate",
+          kind: 21,
+          detail: "time.RubyDate: \"Mon Jan 02 15:04:05 -0700 2006\"",
+          doc: "RubyDate layout constant.",
+        },
+        {
+          name: "Kitchen",
+          kind: 21,
+          detail: "time.Kitchen: \"3:04PM\"",
+          doc: "Kitchen time layout constant.",
+        },
+        {
+          name: "Stamp",
+          kind: 21,
+          detail: "time.Stamp: \"Jan _2 15:04:05\"",
+          doc: "Stamp layout constant.",
+        },
+        {
+          name: "StampMilli",
+          kind: 21,
+          detail: "time.StampMilli: \"Jan _2 15:04:05.000\"",
+          doc: "StampMilli layout constant.",
+        },
+        {
+          name: "StampMicro",
+          kind: 21,
+          detail: "time.StampMicro: \"Jan _2 15:04:05.000000\"",
+          doc: "StampMicro layout constant.",
+        },
+        {
+          name: "StampNano",
+          kind: 21,
+          detail: "time.StampNano: \"Jan _2 15:04:05.000000000\"",
+          doc: "StampNano layout constant.",
+        },
+      ]
+    _ => []
+  }
+}
+
+///|
+fn find_stdlib_entry(pkg : String, name : String) -> StdlibEntry? {
+  for entry in stdlib_entries_for_package(pkg) {
+    if entry.name == name {
+      return Some(entry)
+    }
+  }
+  None
+}
+
+///|
+/// Normalizes a filesystem path using the same slash/dot rules as `modsys`.
+pub fn mod_normalize_path(path : String) -> String {
+  let slash = normalize_slashes(path)
+  if slash.is_empty() {
+    return "."
+  }
+  let chars = slash.to_array()
+  let (prefix, rest_start) = if chars.length() >= 2 &&
+    is_ascii_alpha(chars[0]) &&
+    chars[1] == ':' &&
+    (chars.length() == 2 || chars[2] == '/') {
+    let p = StringBuilder()
+    p.write_char(chars[0])
+    p.write_string(":/")
+    let start : Int32 = if chars.length() >= 3 { 3 } else { 2 }
+    (p.to_string(), start)
+  } else if chars[0] == '/' {
+    ("/", 1)
+  } else {
+    ("", 0)
+  }
+  let rest_buf = StringBuilder()
+  for i in rest_start..<chars.length() {
+    rest_buf.write_char(chars[i])
+  }
+  let raw_segs = split_by_char(rest_buf.to_string(), '/')
+  let stack : Array[String] = []
+  for seg in raw_segs {
+    if seg.is_empty() || seg == "." {
+      continue
+    }
+    if seg == ".." {
+      if !stack.is_empty() && stack[stack.length() - 1] != ".." {
+        let _ = stack.pop()
+      } else if prefix.is_empty() {
+        stack.push("..")
+      }
+    } else {
+      stack.push(seg)
+    }
+  }
+  if prefix.is_empty() {
+    if stack.is_empty() {
+      "."
+    } else {
+      stack.join("/")
+    }
+  } else if stack.is_empty() {
+    prefix
+  } else {
+    let joined = stack.join("/")
+    "\{prefix}\{joined}"
+  }
+}
+
+///|
+fn split_by_char(s : String, sep : Char) -> Array[String] {
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  for ch in s {
+    if ch == sep {
+      out.push(buf.to_string())
+      buf.reset()
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  out.push(buf.to_string())
+  out
+}
+
+///|
+fn mod_parent_dir(norm_path : String) -> String? {
+  if norm_path == "." || norm_path == "/" {
+    return None
+  }
+  let chars = norm_path.to_array()
+  if chars.length() == 3 &&
+    is_ascii_alpha(chars[0]) &&
+    chars[1] == ':' &&
+    chars[2] == '/' {
+    return None
+  }
+  let mut last_slash : Int32 = -1
+  for i, ch in chars {
+    if ch == '/' {
+      last_slash = i
+    }
+  }
+  if last_slash < 0 {
+    return Some(".")
+  }
+  if last_slash == 0 {
+    return Some("/")
+  }
+  if last_slash == 2 && is_ascii_alpha(chars[0]) && chars[1] == ':' {
+    let buf = StringBuilder()
+    buf.write_char(chars[0])
+    buf.write_string(":/")
+    return Some(buf.to_string())
+  }
+  Some(slice_chars(chars, 0, last_slash))
+}
+
+///|
+fn mod_direct_parent_and_name(norm_path : String) -> (String, String)? {
+  match mod_parent_dir(norm_path) {
+    None => None
+    Some(p) => {
+      let chars = norm_path.to_array()
+      let mut last_sep : Int32 = -1
+      for i, ch in chars {
+        if ch == '/' {
+          last_sep = i
+        }
+      }
+      Some((p, slice_chars(chars, last_sep + 1, chars.length())))
+    }
+  }
+}
+
+///|
+fn contains_nul_char(s : String) -> Bool {
+  for ch in s {
+    if ch == '\u{0000}' {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn utf8_len_bounded_i64(s : String, limit : Int64) -> Int64 {
+  let mut total : Int64 = 0L
+  for ch in s {
+    let n = utf8_len_of_codepoint(ch.to_int()).to_int64()
+    total += n
+    if limit >= 0L && total > limit {
+      return total
+    }
+  }
+  total
+}
+
+///|
+/// Builds an overlay `@modsys.ModuleFs` combining unsaved `docs` over optional
+/// `backing_fs`, while preserving symlink and path-escape checks from `backing_fs`.
+pub fn build_overlay_fs(
+  docs : Array[OpenDoc],
+  backing_fs : @modsys.ModuleFs?,
+) -> @modsys.ModuleFs {
+  let overlay_files : Map[String, String] = Map([])
+  let overlay_dirs : Map[String, Bool] = Map([(".", true)])
+  for doc in docs {
+    overlay_files.set(doc.norm_path, doc.text)
+    let mut cur = mod_parent_dir(doc.norm_path)
+    while cur is Some(dir) {
+      overlay_dirs.set(dir, true)
+      cur = mod_parent_dir(dir)
+    }
+  }
+  let path_kind = fn(
+    raw_path : String,
+  ) -> Result[@modsys.FsPathKind, @modsys.FsError] {
+    if contains_nul_char(raw_path) {
+      return Err(@modsys.FsError::PathEscape("path contains NUL byte"))
+    }
+    let norm = mod_normalize_path(raw_path)
+    match backing_fs {
+      Some(bfs) =>
+        match (bfs.path_kind)(raw_path) {
+          Err(e) => return Err(e)
+          Ok(SymlinkOrSpecial) => return Ok(SymlinkOrSpecial)
+          Ok(disk_kind) =>
+            if overlay_files.contains(norm) {
+              return Ok(File)
+            } else if overlay_dirs.contains(norm) {
+              return Ok(Dir)
+            } else {
+              return Ok(disk_kind)
+            }
+        }
+      None =>
+        if overlay_files.contains(norm) {
+          Ok(File)
+        } else if overlay_dirs.contains(norm) {
+          Ok(Dir)
+        } else {
+          Ok(Missing)
+        }
+    }
+  }
+  let read_file = fn(
+    raw_path : String,
+    max_bytes : Int32,
+  ) -> Result[String, @modsys.FsError] {
+    if contains_nul_char(raw_path) {
+      return Err(@modsys.FsError::PathEscape("path contains NUL byte"))
+    }
+    let norm = mod_normalize_path(raw_path)
+    match backing_fs {
+      Some(bfs) =>
+        match (bfs.path_kind)(raw_path) {
+          Err(e) => return Err(e)
+          Ok(SymlinkOrSpecial) =>
+            return Err(
+              @modsys.FsError::SymlinkRejected("symlink rejected: \{raw_path}"),
+            )
+          Ok(_) => ()
+        }
+      None => ()
+    }
+    match overlay_files.get(norm) {
+      Some(content) => {
+        let max_i64 = max_bytes.to_int64()
+        let byte_len = utf8_len_bounded_i64(content, max_i64)
+        if max_i64 < 0L || byte_len > max_i64 {
+          let actual : Int32 = if byte_len > 2147483647L {
+            2147483647
+          } else {
+            byte_len.to_int()
+          }
+          Err(@modsys.FsError::TooLarge(actual, max_bytes))
+        } else {
+          Ok(content)
+        }
+      }
+      None =>
+        if overlay_dirs.contains(norm) {
+          Err(@modsys.FsError::IoFailure("path is a directory: \{raw_path}"))
+        } else {
+          match backing_fs {
+            Some(bfs) => (bfs.read_file)(raw_path, max_bytes)
+            None =>
+              Err(@modsys.FsError::NotFound("file not found: \{raw_path}"))
+          }
+        }
+    }
+  }
+  let list_dir = fn(
+    raw_path : String,
+    max_entries : Int32,
+  ) -> Result[Array[String], @modsys.FsError] {
+    if contains_nul_char(raw_path) {
+      return Err(@modsys.FsError::PathEscape("path contains NUL byte"))
+    }
+    let norm = mod_normalize_path(raw_path)
+    let seen : Map[String, Bool] = Map([])
+    let mut found_dir = overlay_dirs.contains(norm)
+    match backing_fs {
+      Some(bfs) =>
+        match (bfs.list_dir)(raw_path, max_entries) {
+          Ok(entries) => {
+            found_dir = true
+            for e in entries {
+              seen.set(e, true)
+            }
+          }
+          Err(NotFound(_)) => ()
+          Err(e) => return Err(e)
+        }
+      None => ()
+    }
+    if !found_dir {
+      if overlay_files.contains(norm) {
+        return Err(
+          @modsys.FsError::IoFailure("path is not a directory: \{raw_path}"),
+        )
+      }
+      return Err(@modsys.FsError::NotFound("directory not found: \{raw_path}"))
+    }
+    for k, _ in overlay_files {
+      match mod_direct_parent_and_name(k) {
+        Some((p, name)) if p == norm => seen.set(name, true)
+        _ => ()
+      }
+    }
+    for k, _ in overlay_dirs {
+      match mod_direct_parent_and_name(k) {
+        Some((p, name)) if p == norm => seen.set(name, true)
+        _ => ()
+      }
+    }
+    let out : Array[String] = []
+    for name, _ in seen {
+      out.push(name)
+    }
+    out.sort()
+    if max_entries < 0 || out.length() > max_entries {
+      return Err(@modsys.FsError::TooLarge(out.length(), max_entries))
+    }
+    Ok(out)
+  }
+  { read_file, list_dir, path_kind, }
+}
+
+///|
+fn strip_comment_prefix(raw : String) -> String {
+  let chars = raw.to_array()
+  let mut start : Int32 = 0
+  if chars.length() >= 2 && chars[0] == '/' && chars[1] == '/' {
+    start = 2
+    if start < chars.length() && chars[start] == ' ' {
+      start += 1
+    }
+  }
+  slice_chars(chars, start, chars.length())
+}
+
+///|
+fn build_code_line_set(tokens : Array[@syntax.Token]) -> Map[Int32, Bool] {
+  let lines : Map[Int32, Bool] = Map([])
+  for tok in tokens {
+    if tok.kind == Eof {
+      continue
+    }
+    for line in tok.span.start.line..<=tok.span.end.line {
+      lines.set(line, true)
+    }
+  }
+  lines
+}
+
+///|
+/// Extracts contiguous standalone `//` doc comments immediately preceding
+/// `decl_start_line` (1-based).
+fn extract_leading_doc_comment(
+  comments : Array[@syntax.Comment],
+  code_lines : Map[Int32, Bool],
+  decl_start_line : Int32,
+) -> String {
+  if decl_start_line <= 1 || comments.is_empty() {
+    return ""
+  }
+  let by_line : Map[Int32, String] = Map([])
+  for c in comments {
+    let ln = c.span.start.line
+    if !code_lines.contains(ln) {
+      by_line.set(ln, strip_comment_prefix(c.text))
+    }
+  }
+  let collected : Array[String] = []
+  let mut cur = decl_start_line - 1
+  while cur >= 1 {
+    match by_line.get(cur) {
+      Some(line_text) => {
+        collected.push(line_text)
+        cur -= 1
+      }
+      None => break
+    }
+  }
+  if collected.is_empty() {
+    return ""
+  }
+  let ordered : Array[String] = []
+  let mut i = collected.length() - 1
+  while i >= 0 {
+    ordered.push(collected[i])
+    i -= 1
+  }
+  ordered.join("\n")
+}
+
+///|
+/// Parsed file metadata including URI, tokens, comments, AST, and imports.
+pub struct ParsedDocUnit {
+  uri : String
+  norm_path : String
+  source : String
+  line_index : LineIndex
+  ast : @syntax.File
+  comments : Array[@syntax.Comment]
+  code_lines : Map[Int32, Bool]
+  imports : Array[ImportBinding]
+}
+
+///|
+/// Import declaration resolved for a single file.
+pub struct ImportBinding {
+  alias_name : String
+  raw_path : String
+  base_path : String
+  pkg_name : String
+  is_stdlib : Bool
+  span : @syntax.Span
+}
+
+///|
+fn last_segment_of(path : String) -> String {
+  let chars = path.to_array()
+  let mut last_sep : Int32 = -1
+  for i, ch in chars {
+    if ch == '/' {
+      last_sep = i
+    }
+  }
+  slice_chars(chars, last_sep + 1, chars.length())
+}
+
+///|
+fn parse_import_binding(spec : @syntax.ImportSpec) -> ImportBinding {
+  let raw = spec.path
+  let chars = raw.to_array()
+  let mut colon_idx : Int32 = -1
+  for i, ch in chars {
+    if ch == ':' {
+      colon_idx = i
+    }
+  }
+  let (base_path, pkg_name) = if colon_idx >= 0 {
+    (
+      slice_chars(chars, 0, colon_idx),
+      slice_chars(chars, colon_idx + 1, chars.length()),
+    )
+  } else {
+    (raw, last_segment_of(raw))
+  }
+  let alias_name = match spec.alias_name {
+    Some(a) => a
+    None => pkg_name
+  }
+  let is_stdlib = @modsys.is_stdlib_import(base_path)
+  {
+    alias_name,
+    raw_path: raw,
+    base_path,
+    pkg_name,
+    is_stdlib,
+    span: spec.span,
+  }
+}
+
+///|
+fn build_parsed_doc_unit(
+  uri : String,
+  norm_path : String,
+  source : String,
+) -> Result[ParsedDocUnit, @syntax.SyntaxError] {
+  let (tokens, comments) = match @syntax.tokenize_with_comments(source) {
+    Ok(pair) => pair
+    Err(le) => return Err(@syntax.SyntaxError::Lex(le))
+  }
+  let ast = match @syntax.parse_file(source) {
+    Ok(f) => f
+    Err(se) => return Err(se)
+  }
+  let imports : Array[ImportBinding] = []
+  for imp in ast.imports {
+    for spec in imp.specs {
+      imports.push(parse_import_binding(spec))
+    }
+  }
+  Ok({
+    uri,
+    norm_path,
+    source,
+    line_index: LineIndex::new(source),
+    ast,
+    comments,
+    code_lines: build_code_line_set(tokens),
+    imports,
+  })
+}
+
+///|
+fn find_import_by_alias(unit : ParsedDocUnit, name : String) -> ImportBinding? {
+  for imp in unit.imports {
+    if imp.alias_name == name {
+      return Some(imp)
+    }
+  }
+  None
+}
+
+///|
+/// Resolved package context for evaluating and querying a target document.
+pub struct AnalyzedPackage {
+  target_unit : ParsedDocUnit?
+  fallback_imports : Array[ImportBinding]
+  pkg_units : Array[ParsedDocUnit]
+  deps : Array[@eval.PackageUnit]
+  dep_units : Array[(String, String, Array[ParsedDocUnit])] // (import_path, pkg_name, files)
+  eval_value : @eval.Value
+  diagnostics_by_uri : Array[(String, Array[LspDiagnostic])]
+}
+
+///|
+fn span_contains_offset_inclusive(span : @syntax.Span, offset : Int32) -> Bool {
+  offset >= span.start.offset && offset <= span.end.offset
+}
+
+///|
+fn expr_contains_span(expr : @syntax.Expr, target : @syntax.Span) -> Bool {
+  if expr.span() == target {
+    return true
+  }
+  match expr {
+    Null(_)
+    | Bool(_, _)
+    | Int(_, _)
+    | Float(_, _)
+    | String(_, _)
+    | Bytes(_, _)
+    | Bottom(_)
+    | Ident(_, _, _) => false
+    StringInterp(parts, _) => {
+      for part in parts {
+        match part {
+          Expr(e) => if expr_contains_span(e, target) { return true }
+          Text(_) => ()
+        }
+      }
+      false
+    }
+    BytesInterp(parts, _) => {
+      for part in parts {
+        match part {
+          Expr(e) => if expr_contains_span(e, target) { return true }
+          BytesChunk(_) => ()
+        }
+      }
+      false
+    }
+    Unary(_, inner, _) | Paren(inner, _) | Alias(_, inner, _) =>
+      expr_contains_span(inner, target)
+    Binary(_, l, r, _) =>
+      expr_contains_span(l, target) || expr_contains_span(r, target)
+    Struct(decls, _) => {
+      for d in decls {
+        if decl_contains_span(d, target) {
+          return true
+        }
+      }
+      false
+    }
+    List(elems, tail, _, _) => {
+      for elem in elems {
+        match elem {
+          Expr(e) => if expr_contains_span(e, target) { return true }
+          Comprehension(clauses, body, _) => {
+            for c in clauses {
+              if clause_contains_span(c, target) {
+                return true
+              }
+            }
+            if expr_contains_span(body, target) {
+              return true
+            }
+          }
+        }
+      }
+      match tail {
+        Some(t) => expr_contains_span(t, target)
+        None => false
+      }
+    }
+    Selector(base, _, _) => expr_contains_span(base, target)
+    Index(base, idx, _) =>
+      expr_contains_span(base, target) || expr_contains_span(idx, target)
+    Slice(base, lo, hi, _) => {
+      if expr_contains_span(base, target) {
+        return true
+      }
+      match lo {
+        Some(e) => if expr_contains_span(e, target) { return true }
+        None => ()
+      }
+      match hi {
+        Some(e) => expr_contains_span(e, target)
+        None => false
+      }
+    }
+    Call(callee, args, _) => {
+      if expr_contains_span(callee, target) {
+        return true
+      }
+      for a in args {
+        if expr_contains_span(a, target) {
+          return true
+        }
+      }
+      false
+    }
+  }
+}
+
+///|
+fn clause_contains_span(clause : @syntax.Clause, target : @syntax.Span) -> Bool {
+  if clause.span() == target {
+    return true
+  }
+  match clause {
+    For(_, _, src, _) => expr_contains_span(src, target)
+    If(cond, _) => expr_contains_span(cond, target)
+    Let(_, rhs, _) => expr_contains_span(rhs, target)
+  }
+}
+
+///|
+fn label_contains_span(label : @syntax.Label, target : @syntax.Span) -> Bool {
+  if label.span() == target {
+    return true
+  }
+  match label {
+    Ident(_, _, _) | StringLit(_, _) => false
+    DynamicExpr(e, _) | Pattern(_, e, _) => expr_contains_span(e, target)
+    DynamicInterp(parts, _) => {
+      for p in parts {
+        match p {
+          Expr(e) => if expr_contains_span(e, target) { return true }
+          Text(_) => ()
+        }
+      }
+      false
+    }
+  }
+}
+
+///|
+fn decl_contains_span(decl : @syntax.Decl, target : @syntax.Span) -> Bool {
+  if decl.span() == target {
+    return true
+  }
+  match decl {
+    Field(labels, expr, _, _) => {
+      for lbl in labels {
+        if lbl.span == target || label_contains_span(lbl.label, target) {
+          return true
+        }
+      }
+      expr_contains_span(expr, target)
+    }
+    Let(_, expr, _) | Embed(expr, _, _) => expr_contains_span(expr, target)
+    Ellipsis(_) | Attribute(_) => false
+    Comprehension(clauses, body, _) => {
+      for c in clauses {
+        if clause_contains_span(c, target) {
+          return true
+        }
+      }
+      for d in body {
+        if decl_contains_span(d, target) {
+          return true
+        }
+      }
+      false
+    }
+  }
+}
+
+///|
+fn file_contains_span(file : @syntax.File, target : @syntax.Span) -> Bool {
+  if file.span == target {
+    return true
+  }
+  for imp in file.imports {
+    if imp.span == target {
+      return true
+    }
+    for spec in imp.specs {
+      if spec.span == target {
+        return true
+      }
+    }
+  }
+  for d in file.decls {
+    if decl_contains_span(d, target) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn push_diag(
+  map : Map[String, Array[LspDiagnostic]],
+  uri : String,
+  diag : LspDiagnostic,
+) -> Unit {
+  match map.get(uri) {
+    Some(list) => if !list.contains(diag) { list.push(diag) }
+    None => map.set(uri, [diag])
+  }
+}
+
+///|
+fn resolve_uri_for_path(docs : Array[OpenDoc], raw_path : String) -> String {
+  let norm = mod_normalize_path(raw_path)
+  for doc in docs {
+    if doc.norm_path == norm {
+      return doc.uri
+    }
+  }
+  path_to_uri(raw_path)
+}
+
+///|
+fn line_index_for_uri(
+  docs : Array[OpenDoc],
+  pkg_units : Array[ParsedDocUnit],
+  uri : String,
+) -> LineIndex? {
+  for doc in docs {
+    if doc.uri == uri {
+      return Some(doc.line_index)
+    }
+  }
+  for unit in pkg_units {
+    if unit.uri == uri {
+      return Some(unit.line_index)
+    }
+  }
+  None
+}
+
+///|
+fn fallback_range_at_origin() -> LspRange {
+  { start: { line: 0, character: 0, }, end: { line: 0, character: 0, }, }
+}
+
+///|
+fn syntax_span_to_range_or_origin(
+  idx : LineIndex?,
+  span : @syntax.Span?,
+) -> LspRange {
+  match (idx, span) {
+    (Some(li), Some(sp)) => li.span_to_range(sp)
+    _ => fallback_range_at_origin()
+  }
+}
+
+///|
+fn find_error_path_span_in_expr(
+  expr : @syntax.Expr,
+  path : Array[String],
+  idx : Int32,
+) -> @syntax.Span? {
+  match expr {
+    Struct(decls, _) => find_error_path_span_in_decls(decls, path, idx)
+    Paren(inner, _) => find_error_path_span_in_expr(inner, path, idx)
+    Binary(_, l, r, _) =>
+      match find_error_path_span_in_expr(l, path, idx) {
+        Some(sp) => Some(sp)
+        None => find_error_path_span_in_expr(r, path, idx)
+      }
+    _ => None
+  }
+}
+
+///|
+fn find_error_path_span_in_decls(
+  decls : Array[@syntax.Decl],
+  path : Array[String],
+  idx : Int32,
+) -> @syntax.Span? {
+  if idx >= path.length() {
+    return None
+  }
+  let mut fallback_span : @syntax.Span? = None
+  for decl in decls {
+    match decl {
+      Field(labels, rhs, _, field_span) =>
+        if labels.length() > 0 && idx + labels.length() <= path.length() {
+          let mut all_match = true
+          for k in 0..<labels.length() {
+            match field_label_static_name(labels[k]) {
+              Some((name, _)) =>
+                if name != path[idx + k] {
+                  all_match = false
+                  break
+                }
+              None => {
+                all_match = false
+                break
+              }
+            }
+          }
+          if all_match {
+            let next_idx = idx + labels.length()
+            if next_idx == path.length() {
+              return Some(field_span)
+            }
+            match find_error_path_span_in_expr(rhs, path, next_idx) {
+              Some(sub_sp) => return Some(sub_sp)
+              None =>
+                if fallback_span is None {
+                  fallback_span = Some(field_span)
+                }
+            }
+          }
+        }
+      Embed(e, _, _) =>
+        match find_error_path_span_in_expr(e, path, idx) {
+          Some(sp) => return Some(sp)
+          None => ()
+        }
+      Comprehension(_, body, _) =>
+        match find_error_path_span_in_decls(body, path, idx) {
+          Some(sp) => return Some(sp)
+          None => ()
+        }
+      _ => ()
+    }
+  }
+  fallback_span
+}
+
+///|
+fn resolve_error_span_from_path(
+  target_unit : ParsedDocUnit,
+  pkg_units : Array[ParsedDocUnit],
+  path : Array[String],
+) -> (String?, @syntax.Span?) {
+  if path.is_empty() {
+    return (None, None)
+  }
+  match find_error_path_span_in_decls(target_unit.ast.decls, path, 0) {
+    Some(sp) => return (Some(target_unit.uri), Some(sp))
+    None => ()
+  }
+  for pu in pkg_units {
+    if pu.uri != target_unit.uri {
+      match find_error_path_span_in_decls(pu.ast.decls, path, 0) {
+        Some(sp) => return (Some(pu.uri), Some(sp))
+        None => ()
+      }
+    }
+  }
+  (None, None)
+}
+
+///|
+fn evaluate_with_deps(
+  pkg_asts : Array[@syntax.File],
+  deps : Array[@eval.PackageUnit],
+  limits : @eval.EvalLimits,
+) -> @eval.Value {
+  let cfg = @builtins.default_eval_config(limits~)
+  let raw_val = @eval.eval_package_graph_with_config(deps, pkg_asts, cfg)
+  let budget = @eval.EvalBudget::new(limits)
+  @eval.validate_determined_constraints(
+    raw_val,
+    budget,
+    validator?=cfg.validator_resolver,
+  )
+}
+
+///|
+fn build_dep_parsed_units(
+  deps : Array[@eval.PackageUnit],
+  overlay_fs : @modsys.ModuleFs,
+  docs : Array[OpenDoc],
+  limits : @eval.EvalLimits,
+) -> Array[(String, String, Array[ParsedDocUnit])] {
+  let out : Array[(String, String, Array[ParsedDocUnit])] = []
+  let mod_limits : @modsys.ModLimits = {
+    ..@modsys.ModLimits::default(),
+    eval_limits: limits,
+  }
+  let mut manifest : @modsys.ModuleManifest? = None
+  for doc in docs {
+    let dir = mod_parent_dir(doc.norm_path).unwrap_or(".")
+    match @modsys.load_module_manifest(overlay_fs, dir, limits=mod_limits) {
+      Ok(Some(m)) => {
+        manifest = Some(m)
+        break
+      }
+      _ => ()
+    }
+  }
+  for dep in deps {
+    let units : Array[ParsedDocUnit] = []
+    match manifest {
+      Some(m) => {
+        let base_path = match split_import_base_pkg(dep.import_path) {
+          (b, _) => b
+        }
+        let sub_dir = if base_path == m.import_prefix {
+          Some(m.root_dir)
+        } else {
+          let prefix_slash = "\{m.import_prefix}/"
+          if base_path.has_prefix(prefix_slash) {
+            let bchars = base_path.to_array()
+            let pchars = prefix_slash.to_array()
+            let rel = slice_chars(bchars, pchars.length(), bchars.length())
+            Some(mod_normalize_path("\{m.root_dir}/\{rel}"))
+          } else {
+            None
+          }
+        }
+        match sub_dir {
+          Some(dir) =>
+            match
+              @modsys.resolve_package(
+                overlay_fs,
+                dir,
+                pkg_name=dep.pkg_name,
+                limits=mod_limits,
+              ) {
+              Ok(g) =>
+                for lf in g.root.files {
+                  let u = resolve_uri_for_path(docs, lf.path)
+                  match
+                    build_parsed_doc_unit(
+                      u,
+                      mod_normalize_path(lf.path),
+                      lf.source,
+                    ) {
+                    Ok(pu) => units.push(pu)
+                    Err(_) => ()
+                  }
+                }
+              Err(_) => ()
+            }
+          None => ()
+        }
+      }
+      None => ()
+    }
+    out.push((dep.import_path, dep.pkg_name, units))
+  }
+  out
+}
+
+///|
+fn split_import_base_pkg(raw : String) -> (String, String) {
+  let chars = raw.to_array()
+  let mut colon_idx : Int32 = -1
+  for i, ch in chars {
+    if ch == ':' {
+      colon_idx = i
+    }
+  }
+  if colon_idx >= 0 {
+    (
+      slice_chars(chars, 0, colon_idx),
+      slice_chars(chars, colon_idx + 1, chars.length()),
+    )
+  } else {
+    (raw, last_segment_of(raw))
+  }
+}
+
+///|
+fn extract_header_from_tokens(
+  source : String,
+) -> (@syntax.PackageClause?, Array[@syntax.ImportDecl], Array[ImportBinding]) {
+  let tokens = match @syntax.tokenize(source) {
+    Ok(t) => t
+    Err(_) => return (None, [], [])
+  }
+  let mut pkg_clause : @syntax.PackageClause? = None
+  let import_decls : Array[@syntax.ImportDecl] = []
+  let bindings : Array[ImportBinding] = []
+  let mut i : Int32 = 0
+  let n = tokens.length()
+  while i < n {
+    match tokens[i].kind {
+      Package if i + 1 < n =>
+        match tokens[i + 1].kind {
+          Ident(pname) => {
+            pkg_clause = Some({ name: pname, span: tokens[i + 1].span, })
+            i += 2
+            continue
+          }
+          _ => ()
+        }
+      Import if i + 1 < n =>
+        if tokens[i + 1].kind == LParen {
+          let specs : Array[@syntax.ImportSpec] = []
+          let start_sp = tokens[i].span
+          let mut end_sp = tokens[i + 1].span
+          i += 2
+          while i < n && tokens[i].kind != RParen {
+            match tokens[i].kind {
+              Ident(alias_name) if i + 1 < n =>
+                match tokens[i + 1].kind {
+                  StringLit(path) => {
+                    let sp : @syntax.Span = {
+                      start: tokens[i].span.start,
+                      end: tokens[i + 1].span.end,
+                    }
+                    let spec : @syntax.ImportSpec = {
+                      alias_name: Some(alias_name),
+                      path,
+                      span: sp,
+                    }
+                    specs.push(spec)
+                    bindings.push(parse_import_binding(spec))
+                    end_sp = tokens[i + 1].span
+                    i += 2
+                    continue
+                  }
+                  _ => ()
+                }
+              StringLit(path) => {
+                let spec : @syntax.ImportSpec = {
+                  alias_name: None,
+                  path,
+                  span: tokens[i].span,
+                }
+                specs.push(spec)
+                bindings.push(parse_import_binding(spec))
+                end_sp = tokens[i].span
+              }
+              _ => ()
+            }
+            i += 1
+          }
+          if !specs.is_empty() {
+            import_decls.push({
+              grouped: true,
+              specs,
+              span: { start: start_sp.start, end: end_sp.end, },
+            })
+          }
+        } else {
+          match tokens[i + 1].kind {
+            Ident(alias_name) if i + 2 < n =>
+              match tokens[i + 2].kind {
+                StringLit(path) => {
+                  let sp : @syntax.Span = {
+                    start: tokens[i].span.start,
+                    end: tokens[i + 2].span.end,
+                  }
+                  let spec : @syntax.ImportSpec = {
+                    alias_name: Some(alias_name),
+                    path,
+                    span: sp,
+                  }
+                  import_decls.push({ grouped: false, specs: [spec], span: sp, })
+                  bindings.push(parse_import_binding(spec))
+                  i += 3
+                  continue
+                }
+                _ => ()
+              }
+            StringLit(path) => {
+              let sp : @syntax.Span = {
+                start: tokens[i].span.start,
+                end: tokens[i + 1].span.end,
+              }
+              let spec : @syntax.ImportSpec = {
+                alias_name: None,
+                path,
+                span: tokens[i + 1].span,
+              }
+              import_decls.push({ grouped: false, specs: [spec], span: sp, })
+              bindings.push(parse_import_binding(spec))
+              i += 2
+              continue
+            }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+    i += 1
+  }
+  (pkg_clause, import_decls, bindings)
+}
+
+///|
+/// Analyzes `target_doc` in the context of all open documents and optional
+/// `backing_fs`, returning diagnostics, package AST units, and evaluated lattice value.
+pub fn analyze_document(
+  target_doc : OpenDoc,
+  docs : Array[OpenDoc],
+  backing_fs : @modsys.ModuleFs?,
+  limits : @eval.EvalLimits,
+) -> AnalyzedPackage {
+  let diag_map : Map[String, Array[LspDiagnostic]] = Map([])
+  diag_map.set(target_doc.uri, [])
+  let overlay_fs = build_overlay_fs(docs, backing_fs)
+  let mod_limits : @modsys.ModLimits = {
+    ..@modsys.ModLimits::default(),
+    eval_limits: limits,
+  }
+  let doc_dir = mod_parent_dir(target_doc.norm_path).unwrap_or(".")
+  let parsed_res = build_parsed_doc_unit(
+    target_doc.uri,
+    target_doc.norm_path,
+    target_doc.text,
+  )
+  let target_unit = match parsed_res {
+    Ok(u) => u
+    Err(err) => {
+      let range = target_doc.line_index.span_to_range(err.span())
+      push_diag(diag_map, target_doc.uri, {
+        range,
+        severity: 1,
+        source: "cuesmith",
+        message: err.message(),
+      })
+      let diagnostics_by_uri : Array[(String, Array[LspDiagnostic])] = []
+      for k, v in diag_map {
+        diagnostics_by_uri.push((k, v))
+      }
+      let (pkg_clause, import_decls, fallback_imports) = extract_header_from_tokens(
+        target_doc.text,
+      )
+      let stub_ast : @syntax.File = {
+        pre_package_attrs: [],
+        package_clause: pkg_clause,
+        imports: import_decls,
+        decls: [],
+        span: err.span(),
+      }
+      let fallback_deps = match
+        @modsys.resolve_files_imports(
+          overlay_fs,
+          [target_doc.norm_path],
+          [stub_ast],
+          cwd=doc_dir,
+          limits=mod_limits,
+        ) {
+        Ok(d) => d
+        Err(_) => []
+      }
+      let dep_units = build_dep_parsed_units(
+        fallback_deps, overlay_fs, docs, limits,
+      )
+      return {
+        target_unit: None,
+        fallback_imports,
+        pkg_units: [],
+        deps: fallback_deps,
+        dep_units,
+        eval_value: @eval.Value::Top,
+        diagnostics_by_uri,
+      }
+    }
+  }
+  let pkg_units : Array[ParsedDocUnit] = []
+  let mut deps : Array[@eval.PackageUnit] = []
+  let mut has_mod_error = false
+  match target_unit.ast.package_clause {
+    Some(pc) =>
+      match
+        @modsys.resolve_package(
+          overlay_fs,
+          doc_dir,
+          pkg_name=pc.name,
+          limits=mod_limits,
+        ) {
+        Ok(graph) => {
+          deps = graph.deps
+          for lf in graph.root.files {
+            let f_uri = resolve_uri_for_path(docs, lf.path)
+            let f_norm = mod_normalize_path(lf.path)
+            if f_norm == target_doc.norm_path {
+              pkg_units.push(target_unit)
+            } else {
+              match build_parsed_doc_unit(f_uri, f_norm, lf.source) {
+                Ok(pu) => pkg_units.push(pu)
+                Err(_) => ()
+              }
+            }
+          }
+        }
+        Err(mod_errs) => {
+          has_mod_error = true
+          for me in mod_errs {
+            let err_uri = if me.path.is_empty() ||
+              mod_normalize_path(me.path) == doc_dir {
+              target_doc.uri
+            } else {
+              resolve_uri_for_path(docs, me.path)
+            }
+            let idx = line_index_for_uri(docs, [], err_uri)
+            let range = syntax_span_to_range_or_origin(idx, me.span)
+            push_diag(diag_map, err_uri, {
+              range,
+              severity: 1,
+              source: "cuesmith",
+              message: me.message,
+            })
+            if err_uri != target_doc.uri {
+              push_diag(diag_map, target_doc.uri, {
+                range: fallback_range_at_origin(),
+                severity: 1,
+                source: "cuesmith",
+                message: me.format(),
+              })
+            }
+          }
+        }
+      }
+    None =>
+      match
+        @modsys.resolve_files_imports(
+          overlay_fs,
+          [target_doc.norm_path],
+          [target_unit.ast],
+          cwd=doc_dir,
+          limits=mod_limits,
+        ) {
+        Ok(resolved_deps) => {
+          deps = resolved_deps
+          pkg_units.push(target_unit)
+        }
+        Err(mod_errs) => {
+          has_mod_error = true
+          for me in mod_errs {
+            let range = syntax_span_to_range_or_origin(
+              Some(target_doc.line_index),
+              me.span,
+            )
+            push_diag(diag_map, target_doc.uri, {
+              range,
+              severity: 1,
+              source: "cuesmith",
+              message: me.message,
+            })
+          }
+        }
+      }
+  }
+  if pkg_units.is_empty() {
+    pkg_units.push(target_unit)
+  }
+  let eval_value = if has_mod_error {
+    // Still evaluate standalone file so hover/completion stay useful
+    let cfg = @builtins.default_eval_config(limits~)
+    @eval.eval_file_with_config(target_unit.ast, cfg)
+  } else {
+    let asts = pkg_units.map(fn(u) { u.ast })
+    let v = evaluate_with_deps(asts, deps, limits)
+    let errs = @eval.collect_errors(v)
+    for err in errs {
+      let mut assigned_uri : String? = None
+      let mut resolved_span : @syntax.Span? = err.span
+      match err.span {
+        Some(sp) =>
+          if file_contains_span(target_unit.ast, sp) {
+            assigned_uri = Some(target_doc.uri)
+          } else {
+            for pu in pkg_units {
+              if pu.uri != target_doc.uri && file_contains_span(pu.ast, sp) {
+                assigned_uri = Some(pu.uri)
+                break
+              }
+            }
+          }
+        None => {
+          let (path_uri, path_sp) = resolve_error_span_from_path(
+            target_unit,
+            pkg_units,
+            err.path,
+          )
+          assigned_uri = path_uri
+          resolved_span = path_sp
+        }
+      }
+      let diag_uri = assigned_uri.unwrap_or(target_doc.uri)
+      let idx = line_index_for_uri(docs, pkg_units, diag_uri)
+      let range = syntax_span_to_range_or_origin(idx, resolved_span)
+      push_diag(diag_map, diag_uri, {
+        range,
+        severity: 1,
+        source: "cuesmith",
+        message: err.format(),
+      })
+    }
+    v
+  }
+  let dep_units = build_dep_parsed_units(deps, overlay_fs, docs, limits)
+  let diagnostics_by_uri : Array[(String, Array[LspDiagnostic])] = []
+  for k, v in diag_map {
+    diagnostics_by_uri.push((k, v))
+  }
+  return {
+    target_unit: Some(target_unit),
+    fallback_imports: target_unit.imports,
+    pkg_units,
+    deps,
+    dep_units,
+    eval_value,
+    diagnostics_by_uri,
+  }
+}
+
+///|
+fn field_label_display(fl : @syntax.FieldLabel) -> (String, @syntax.IdentKind) {
+  match fl.label {
+    Ident(name, kind, _) => (name, kind)
+    StringLit(s, _) => (s, Regular)
+    DynamicExpr(e, _) => (@syntax.format_expr(e), Regular)
+    DynamicInterp(_, _) => ("\"...\"", Regular)
+    Pattern(_, e, _) => ("[\{@syntax.format_expr(e)}]", Regular)
+  }
+}
+
+///|
+fn field_label_static_name(
+  fl : @syntax.FieldLabel,
+) -> (String, @syntax.IdentKind)? {
+  match fl.label {
+    Ident(name, kind, _) => Some((name, kind))
+    StringLit(s, _) => Some((s, Regular))
+    _ => None
+  }
+}
+
+///|
+fn constraint_suffix(c : @syntax.FieldConstraint) -> String {
+  match c {
+    Normal => ""
+    Optional => "?"
+    Required => "!"
+  }
+}
+
+///|
+fn span_cover(a : LspRange, b : LspRange) -> LspRange {
+  let start = if a.start.line < b.start.line ||
+    (a.start.line == b.start.line && a.start.character <= b.start.character) {
+    a.start
+  } else {
+    b.start
+  }
+  let end = if a.end.line > b.end.line ||
+    (a.end.line == b.end.line && a.end.character >= b.end.character) {
+    a.end
+  } else {
+    b.end
+  }
+  { start, end, }
+}
+
+///|
+fn expr_symbols(
+  unit : ParsedDocUnit,
+  expr : @syntax.Expr,
+) -> Array[LspDocumentSymbol] {
+  match expr {
+    Struct(decls, _) => decls_to_symbols(unit, decls)
+    Binary(_, l, r, _) => {
+      let out = expr_symbols(unit, l)
+      for s in expr_symbols(unit, r) {
+        out.push(s)
+      }
+      out
+    }
+    Paren(inner, _) | Unary(_, inner, _) | Alias(_, inner, _) =>
+      expr_symbols(unit, inner)
+    _ => []
+  }
+}
+
+///|
+fn decls_to_symbols(
+  unit : ParsedDocUnit,
+  decls : Array[@syntax.Decl],
+) -> Array[LspDocumentSymbol] {
+  let out : Array[LspDocumentSymbol] = []
+  for decl in decls {
+    match decl {
+      Field(labels, expr, _, decl_span) => {
+        let mut children = expr_symbols(unit, expr)
+        let mut i = labels.length() - 1
+        while i >= 0 {
+          let fl = labels[i]
+          let (raw_name, kind) = field_label_display(fl)
+          let sym_name = raw_name + constraint_suffix(fl.constraint)
+          let sym_kind : Int32 = match kind {
+            Def | HiddenDef => 23 // Struct / Definition
+            Hidden => 8 // Field
+            Regular =>
+              if children.is_empty() {
+                8 // Field
+              } else {
+                23 // Struct
+              }
+          }
+          let sel = unit.line_index.span_to_range(fl.label.span())
+          let outer_span : @syntax.Span = {
+            start: fl.span.start,
+            end: decl_span.end,
+          }
+          let range = span_cover(unit.line_index.span_to_range(outer_span), sel)
+          let detail = match kind {
+            Def => "definition"
+            HiddenDef => "hidden definition"
+            Hidden => "hidden field"
+            Regular =>
+              match fl.constraint {
+                Required => "required field"
+                Optional => "optional field"
+                Normal => "field"
+              }
+          }
+          let sym : LspDocumentSymbol = {
+            name: sym_name,
+            detail,
+            kind: sym_kind,
+            range,
+            selection_range: sel,
+            children,
+          }
+          children = [sym]
+          i -= 1
+        }
+        for s in children {
+          out.push(s)
+        }
+      }
+      Let(name, expr, decl_span) => {
+        let children = expr_symbols(unit, expr)
+        let decl_range = unit.line_index.span_to_range(decl_span)
+        // Selection range covers `let <name>` start cleanly inside decl_range
+        let sel : LspRange = {
+          start: decl_range.start,
+          end: {
+            line: decl_range.start.line,
+            character: decl_range.start.character + 4 + name.length(),
+          },
+        }
+        let clamped_sel : LspRange = if sel.end.line > decl_range.end.line ||
+          (
+            sel.end.line == decl_range.end.line &&
+            sel.end.character > decl_range.end.character
+          ) {
+          decl_range
+        } else {
+          sel
+        }
+        out.push({
+          name: "let \{name}",
+          detail: "let binding",
+          kind: 13, // Variable
+          range: span_cover(decl_range, clamped_sel),
+          selection_range: clamped_sel,
+          children,
+        })
+      }
+      Embed(expr, _, _) =>
+        for s in expr_symbols(unit, expr) {
+          out.push(s)
+        }
+      Comprehension(_, body, _) =>
+        for s in decls_to_symbols(unit, body) {
+          out.push(s)
+        }
+      Ellipsis(_) | Attribute(_) => ()
+    }
+  }
+  out
+}
+
+///|
+/// Builds the hierarchical `DocumentSymbol[]` tree for `unit`.
+pub fn document_symbols(unit : ParsedDocUnit) -> Array[LspDocumentSymbol] {
+  decls_to_symbols(unit, unit.ast.decls)
+}
+
+///|
+/// A lexical or declaration binding collected during AST scope traversal.
+priv struct AstDeclInfo {
+  unit : ParsedDocUnit
+  path : Array[String]
+  name : String
+  kind : @syntax.IdentKind
+  constraint : @syntax.FieldConstraint
+  is_let : Bool
+  label_span : @syntax.Span
+  doc_comment : String
+}
+
+///|
+fn collect_decls_in_expr(
+  unit : ParsedDocUnit,
+  prefix : Array[String],
+  expr : @syntax.Expr,
+  out : Array[AstDeclInfo],
+) -> Unit {
+  match expr {
+    Struct(decls, _) => collect_decls_in_list(unit, prefix, decls, out)
+    Binary(_, l, r, _) => {
+      collect_decls_in_expr(unit, prefix, l, out)
+      collect_decls_in_expr(unit, prefix, r, out)
+    }
+    Paren(inner, _) | Unary(_, inner, _) | Alias(_, inner, _) =>
+      collect_decls_in_expr(unit, prefix, inner, out)
+    _ => ()
+  }
+}
+
+///|
+fn collect_decls_in_list(
+  unit : ParsedDocUnit,
+  prefix : Array[String],
+  decls : Array[@syntax.Decl],
+  out : Array[AstDeclInfo],
+) -> Unit {
+  for decl in decls {
+    match decl {
+      Field(labels, expr, _, decl_span) => {
+        let doc_comment = extract_leading_doc_comment(
+          unit.comments,
+          unit.code_lines,
+          decl_span.start.line,
+        )
+        let cur_path = prefix.copy()
+        let mut all_static = true
+        for i, fl in labels {
+          match field_label_static_name(fl) {
+            Some((name, kind)) => {
+              cur_path.push(name)
+              let c = if i == 0 { doc_comment } else { "" }
+              out.push({
+                unit,
+                path: cur_path.copy(),
+                name,
+                kind,
+                constraint: fl.constraint,
+                is_let: false,
+                label_span: fl.label.span(),
+                doc_comment: c,
+              })
+            }
+            None => {
+              all_static = false
+              break
+            }
+          }
+        }
+        if all_static {
+          collect_decls_in_expr(unit, cur_path, expr, out)
+        }
+      }
+      Let(name, expr, decl_span) => {
+        let doc_comment = extract_leading_doc_comment(
+          unit.comments,
+          unit.code_lines,
+          decl_span.start.line,
+        )
+        let p = prefix.copy()
+        p.push(name)
+        out.push({
+          unit,
+          path: p.copy(),
+          name,
+          kind: Regular,
+          constraint: Normal,
+          is_let: true,
+          label_span: decl_span,
+          doc_comment,
+        })
+        collect_decls_in_expr(unit, p, expr, out)
+      }
+      Embed(expr, _, _) => collect_decls_in_expr(unit, prefix, expr, out)
+      Comprehension(_, body, _) =>
+        collect_decls_in_list(unit, prefix, body, out)
+      Ellipsis(_) | Attribute(_) => ()
+    }
+  }
+}
+
+///|
+fn collect_package_decls(units : Array[ParsedDocUnit]) -> Array[AstDeclInfo] {
+  let out : Array[AstDeclInfo] = []
+  for u in units {
+    collect_decls_in_list(u, [], u.ast.decls, out)
+  }
+  out
+}
+
+///|
+fn lookup_eval_path(
+  root : @eval.Value,
+  path : Array[String],
+) -> (@eval.Value, @syntax.FieldConstraint)? {
+  if path.is_empty() {
+    return Some((root, Normal))
+  }
+  let mut cur = root
+  let mut last_constraint : @syntax.FieldConstraint = Normal
+  for seg in path {
+    let unwrapped = unwrap_constrained_val(cur)
+    match unwrapped {
+      Struct(s) => {
+        let mut found : @eval.StructField? = None
+        for f in s.fields {
+          if f.name == seg {
+            found = Some(f)
+            break
+          }
+        }
+        match found {
+          Some(f) => {
+            cur = f.value
+            last_constraint = f.constraint
+          }
+          None => return None
+        }
+      }
+      _ => return None
+    }
+  }
+  Some((cur, last_constraint))
+}
+
+///|
+fn unwrap_constrained_val(val : @eval.Value) -> @eval.Value {
+  let mut cur = val
+  while true {
+    match cur {
+      Constrained(inner, _) => cur = inner
+      _ => return cur
+    }
+  }
+  cur
+}
+
+///|
+fn format_hover_markdown(
+  title : String,
+  val : @eval.Value?,
+  constraint : @syntax.FieldConstraint,
+  doc_comment : String,
+  limits : @eval.EvalLimits,
+) -> String {
+  let sections : Array[String] = []
+  let header = match constraint {
+    Required => "**\{title}** `(required !)`"
+    Optional => "**\{title}** `(optional ?)`"
+    Normal => "**\{title}**"
+  }
+  sections.push(header)
+  match val {
+    Some(v) => {
+      let formatted = @codec.format_value(v)
+      sections.push("```cue\n\{formatted}\n```")
+      let budget = @eval.EvalBudget::new(limits)
+      let def_val = @eval.resolve_default(
+        v,
+        budget,
+        validator=@builtins.validate_builtin,
+      )
+      if def_val != v && !def_val.is_bottom() {
+        let def_str = @codec.format_value(def_val)
+        sections.push("Default: `\{def_str}`")
+      }
+    }
+    None => ()
+  }
+  if !doc_comment.is_empty() {
+    sections.push(doc_comment)
+  }
+  sections.join("\n\n")
+}
+
+///|
+priv enum CursorTarget {
+  TargetImport(ImportBinding)
+  TargetFieldLabel(
+    Array[String],
+    String,
+    @syntax.IdentKind,
+    @syntax.FieldConstraint,
+    @syntax.Span,
+  )
+  TargetLetDecl(Array[String], String, @syntax.Span)
+  TargetIdent(Array[String], String, @syntax.IdentKind)
+  TargetSelector(Array[String], @syntax.Expr, String, @syntax.IdentKind)
+}
+
+///|
+fn selector_label_info(
+  sel : @syntax.SelectorLabel,
+) -> (String, @syntax.IdentKind) {
+  match sel {
+    Ident(name, kind) => (name, kind)
+    StringLit(s) => (s, Regular)
+  }
+}
+
+///|
+fn find_target_in_expr(
+  struct_path : Array[String],
+  expr : @syntax.Expr,
+  offset : Int32,
+) -> CursorTarget? {
+  if !span_contains_offset_inclusive(expr.span(), offset) {
+    return None
+  }
+  match expr {
+    Ident(name, kind, span) =>
+      if span_contains_offset_inclusive(span, offset) {
+        Some(TargetIdent(struct_path.copy(), name, kind))
+      } else {
+        None
+      }
+    Selector(base, sel_lbl, span) => {
+      match find_target_in_expr(struct_path, base, offset) {
+        Some(found) => return Some(found)
+        None => ()
+      }
+      if span_contains_offset_inclusive(span, offset) {
+        let (sname, skind) = selector_label_info(sel_lbl)
+        Some(TargetSelector(struct_path.copy(), base, sname, skind))
+      } else {
+        None
+      }
+    }
+    Struct(decls, _) => find_target_in_decls(struct_path, decls, offset)
+    Unary(_, inner, _) | Paren(inner, _) =>
+      find_target_in_expr(struct_path, inner, offset)
+    Alias(_, inner, _) => find_target_in_expr(struct_path, inner, offset)
+    Binary(_, l, r, _) =>
+      match find_target_in_expr(struct_path, l, offset) {
+        Some(t) => Some(t)
+        None => find_target_in_expr(struct_path, r, offset)
+      }
+    Call(callee, args, _) => {
+      match find_target_in_expr(struct_path, callee, offset) {
+        Some(t) => return Some(t)
+        None => ()
+      }
+      for a in args {
+        match find_target_in_expr(struct_path, a, offset) {
+          Some(t) => return Some(t)
+          None => ()
+        }
+      }
+      None
+    }
+    Index(base, idx, _) =>
+      match find_target_in_expr(struct_path, base, offset) {
+        Some(t) => Some(t)
+        None => find_target_in_expr(struct_path, idx, offset)
+      }
+    Slice(base, lo, hi, _) => {
+      match find_target_in_expr(struct_path, base, offset) {
+        Some(t) => return Some(t)
+        None => ()
+      }
+      match lo {
+        Some(e) =>
+          match find_target_in_expr(struct_path, e, offset) {
+            Some(t) => return Some(t)
+            None => ()
+          }
+        None => ()
+      }
+      match hi {
+        Some(e) => find_target_in_expr(struct_path, e, offset)
+        None => None
+      }
+    }
+    List(elems, tail, _, _) => {
+      for elem in elems {
+        match elem {
+          Expr(e) =>
+            match find_target_in_expr(struct_path, e, offset) {
+              Some(t) => return Some(t)
+              None => ()
+            }
+          Comprehension(clauses, body, _) => {
+            for c in clauses {
+              match find_target_in_clause(struct_path, c, offset) {
+                Some(t) => return Some(t)
+                None => ()
+              }
+            }
+            match find_target_in_expr(struct_path, body, offset) {
+              Some(t) => return Some(t)
+              None => ()
+            }
+          }
+        }
+      }
+      match tail {
+        Some(t) => find_target_in_expr(struct_path, t, offset)
+        None => None
+      }
+    }
+    StringInterp(parts, _) => {
+      for p in parts {
+        match p {
+          Expr(e) =>
+            match find_target_in_expr(struct_path, e, offset) {
+              Some(t) => return Some(t)
+              None => ()
+            }
+          Text(_) => ()
+        }
+      }
+      None
+    }
+    BytesInterp(parts, _) => {
+      for p in parts {
+        match p {
+          Expr(e) =>
+            match find_target_in_expr(struct_path, e, offset) {
+              Some(t) => return Some(t)
+              None => ()
+            }
+          BytesChunk(_) => ()
+        }
+      }
+      None
+    }
+    Null(_)
+    | Bool(_, _)
+    | Int(_, _)
+    | Float(_, _)
+    | String(_, _)
+    | Bytes(_, _)
+    | Bottom(_) => None
+  }
+}
+
+///|
+fn find_target_in_clause(
+  struct_path : Array[String],
+  clause : @syntax.Clause,
+  offset : Int32,
+) -> CursorTarget? {
+  match clause {
+    For(_, _, src, _) => find_target_in_expr(struct_path, src, offset)
+    If(cond, _) => find_target_in_expr(struct_path, cond, offset)
+    Let(_, rhs, _) => find_target_in_expr(struct_path, rhs, offset)
+  }
+}
+
+///|
+fn find_target_in_decls(
+  struct_path : Array[String],
+  decls : Array[@syntax.Decl],
+  offset : Int32,
+) -> CursorTarget? {
+  for decl in decls {
+    if !span_contains_offset_inclusive(decl.span(), offset) {
+      continue
+    }
+    match decl {
+      Field(labels, expr, _, _) => {
+        let cur_path = struct_path.copy()
+        for fl in labels {
+          let lspan = fl.label.span()
+          if span_contains_offset_inclusive(lspan, offset) {
+            match field_label_static_name(fl) {
+              Some((name, kind)) => {
+                cur_path.push(name)
+                return Some(
+                  TargetFieldLabel(cur_path, name, kind, fl.constraint, lspan),
+                )
+              }
+              None => ()
+            }
+          }
+          match fl.label {
+            DynamicExpr(e, _) | Pattern(_, e, _) =>
+              match find_target_in_expr(struct_path, e, offset) {
+                Some(t) => return Some(t)
+                None => ()
+              }
+            DynamicInterp(parts, _) =>
+              for p in parts {
+                match p {
+                  Expr(e) =>
+                    match find_target_in_expr(struct_path, e, offset) {
+                      Some(t) => return Some(t)
+                      None => ()
+                    }
+                  Text(_) => ()
+                }
+              }
+            _ => ()
+          }
+          match field_label_static_name(fl) {
+            Some((name, _)) => cur_path.push(name)
+            None => ()
+          }
+        }
+        match find_target_in_expr(cur_path, expr, offset) {
+          Some(t) => return Some(t)
+          None => ()
+        }
+      }
+      Let(name, expr, span) => {
+        // Check rhs first; if not in rhs, cursor is on `let <name>`
+        match find_target_in_expr(struct_path, expr, offset) {
+          Some(t) => return Some(t)
+          None => ()
+        }
+        return Some(TargetLetDecl(struct_path.copy(), name, span))
+      }
+      Embed(expr, _, _) =>
+        match find_target_in_expr(struct_path, expr, offset) {
+          Some(t) => return Some(t)
+          None => ()
+        }
+      Comprehension(clauses, body, _) => {
+        for c in clauses {
+          match find_target_in_clause(struct_path, c, offset) {
+            Some(t) => return Some(t)
+            None => ()
+          }
+        }
+        match find_target_in_decls(struct_path, body, offset) {
+          Some(t) => return Some(t)
+          None => ()
+        }
+      }
+      Ellipsis(_) | Attribute(_) => ()
+    }
+  }
+  None
+}
+
+///|
+fn find_cursor_target(unit : ParsedDocUnit, offset : Int32) -> CursorTarget? {
+  for imp in unit.imports {
+    if span_contains_offset_inclusive(imp.span, offset) {
+      return Some(TargetImport(imp))
+    }
+  }
+  find_target_in_decls([], unit.ast.decls, offset)
+}
+
+///|
+fn extract_selector_chain(
+  expr : @syntax.Expr,
+) -> Array[(String, @syntax.IdentKind)]? {
+  match expr {
+    Ident(name, kind, _) => Some([(name, kind)])
+    Selector(base, sel, _) =>
+      match extract_selector_chain(base) {
+        Some(chain) => {
+          chain.push(selector_label_info(sel))
+          Some(chain)
+        }
+        None => None
+      }
+    Paren(inner, _) => extract_selector_chain(inner)
+    _ => None
+  }
+}
+
+///|
+fn resolve_local_decl(
+  decls : Array[AstDeclInfo],
+  scope_path : Array[String],
+  name : String,
+  kind : @syntax.IdentKind,
+) -> Array[AstDeclInfo] {
+  // Walk scope_path from innermost to root ([]).
+  let mut depth = scope_path.length()
+  while depth >= 0 {
+    let prefix : Array[String] = []
+    for i in 0..<depth {
+      prefix.push(scope_path[i])
+    }
+    let wanted = prefix.copy()
+    wanted.push(name)
+    let matches : Array[AstDeclInfo] = []
+    for d in decls {
+      if d.path == wanted && (d.is_let || d.kind == kind) {
+        matches.push(d)
+      }
+    }
+    if !matches.is_empty() {
+      return matches
+    }
+    depth -= 1
+  }
+  []
+}
+
+///|
+fn join_doc_comments(decls : Array[AstDeclInfo]) -> String {
+  let parts : Array[String] = []
+  for d in decls {
+    if !d.doc_comment.is_empty() && !parts.contains(d.doc_comment) {
+      parts.push(d.doc_comment)
+    }
+  }
+  parts.join("\n\n")
+}
+
+///|
+fn find_matching_dep_units(
+  analyzed : AnalyzedPackage,
+  imp : ImportBinding,
+) -> (String, Array[ParsedDocUnit])? {
+  for entry in analyzed.dep_units {
+    let (imp_path, pkg_name, units) = entry
+    let (base, _) = split_import_base_pkg(imp_path)
+    if base == imp.base_path && pkg_name == imp.pkg_name {
+      return Some((imp_path, units))
+    }
+  }
+  None
+}
+
+///|
+fn eval_dep_package_value(
+  analyzed : AnalyzedPackage,
+  imp_path : String,
+  limits : @eval.EvalLimits,
+) -> @eval.Value? {
+  for dep in analyzed.deps {
+    if dep.import_path == imp_path {
+      return Some(evaluate_with_deps(dep.files, analyzed.deps, limits))
+    }
+  }
+  None
+}
+
+///|
+/// Computes Markdown hover text for `pos` in `doc`.
+pub fn hover_at_position(
+  doc : OpenDoc,
+  analyzed : AnalyzedPackage,
+  pos : LspPosition,
+  limits : @eval.EvalLimits,
+) -> String? {
+  let unit = match analyzed.target_unit {
+    Some(u) => u
+    None => return None
+  }
+  let offset = doc.line_index.position_to_offset(pos)
+  let pkg_decls = collect_package_decls(analyzed.pkg_units)
+  match find_cursor_target(unit, offset) {
+    None => None
+    Some(TargetImport(imp)) => {
+      let kind_str = if imp.is_stdlib {
+        "standard library package"
+      } else {
+        "module package"
+      }
+      Some(
+        "```cue\nimport \{imp.alias_name} \"\{imp.raw_path}\"\n```\n\n(\{kind_str})",
+      )
+    }
+    Some(TargetLetDecl(_, name, _)) =>
+      Some("**let \{name}**\n\nLocal `let` binding.")
+    Some(TargetFieldLabel(path, name, kind, constraint, _)) => {
+      let matching = pkg_decls.filter(fn(d) { d.path == path && d.kind == kind })
+      let doc_comment = join_doc_comments(matching)
+      let label_title = name
+      match lookup_eval_path(analyzed.eval_value, path) {
+        Some((val, eff_constraint)) => {
+          let c = if constraint != Normal { constraint } else { eff_constraint }
+          Some(
+            format_hover_markdown(
+              label_title,
+              Some(val),
+              c,
+              doc_comment,
+              limits,
+            ),
+          )
+        }
+        None =>
+          Some(
+            format_hover_markdown(
+              label_title,
+              None,
+              constraint,
+              doc_comment,
+              limits,
+            ),
+          )
+      }
+    }
+    Some(TargetIdent(scope_path, name, kind)) => {
+      match find_import_by_alias(unit, name) {
+        Some(imp) if kind == Regular =>
+          return Some(
+            "```cue\npackage \{imp.pkg_name} (\"\{imp.raw_path}\")\n```",
+          )
+        _ => ()
+      }
+      let resolved = resolve_local_decl(pkg_decls, scope_path, name, kind)
+      if resolved.is_empty() {
+        return None
+      }
+      let target_path = resolved[0].path
+      let doc_comment = join_doc_comments(resolved)
+      if resolved[0].is_let {
+        return Some(
+          format_hover_markdown(
+            "let \{name}",
+            None,
+            Normal,
+            doc_comment,
+            limits,
+          ),
+        )
+      }
+      match lookup_eval_path(analyzed.eval_value, target_path) {
+        Some((val, c)) =>
+          Some(format_hover_markdown(name, Some(val), c, doc_comment, limits))
+        None =>
+          Some(
+            format_hover_markdown(
+              name,
+              None,
+              resolved[0].constraint,
+              doc_comment,
+              limits,
+            ),
+          )
+      }
+    }
+    Some(TargetSelector(scope_path, base, mem_name, kind)) => {
+      match base {
+        Ident(alias_name, Regular, _) =>
+          match find_import_by_alias(unit, alias_name) {
+            Some(imp) => {
+              if imp.is_stdlib {
+                match find_stdlib_entry(imp.base_path, mem_name) {
+                  Some(entry) =>
+                    return Some("```cue\n\{entry.detail}\n```\n\n\{entry.doc}")
+                  None => return None
+                }
+              }
+              match find_matching_dep_units(analyzed, imp) {
+                Some((imp_path, dep_files)) => {
+                  let dep_decls = collect_package_decls(dep_files)
+                  let matched = dep_decls.filter(fn(d) {
+                    d.path == [mem_name] && d.kind == kind
+                  })
+                  let doc_comment = join_doc_comments(matched)
+                  let dep_val = eval_dep_package_value(
+                    analyzed, imp_path, limits,
+                  )
+                  match dep_val {
+                    Some(dv) =>
+                      match lookup_eval_path(dv, [mem_name]) {
+                        Some((mv, c)) =>
+                          return Some(
+                            format_hover_markdown(
+                              "\{alias_name}.\{mem_name}",
+                              Some(mv),
+                              c,
+                              doc_comment,
+                              limits,
+                            ),
+                          )
+                        None => ()
+                      }
+                    None => ()
+                  }
+                  if !matched.is_empty() {
+                    return Some(
+                      format_hover_markdown(
+                        "\{alias_name}.\{mem_name}",
+                        None,
+                        matched[0].constraint,
+                        doc_comment,
+                        limits,
+                      ),
+                    )
+                  }
+                }
+                None => ()
+              }
+            }
+            None => ()
+          }
+        _ => ()
+      }
+      // Fallback: selector chain on local/package value
+      match extract_selector_chain(base) {
+        Some(chain) if !chain.is_empty() => {
+          let (head_name, head_kind) = chain[0]
+          let resolved = resolve_local_decl(
+            pkg_decls, scope_path, head_name, head_kind,
+          )
+          let full_path = if !resolved.is_empty() {
+            let p = resolved[0].path.copy()
+            for i in 1..<chain.length() {
+              p.push(chain[i].0)
+            }
+            p.push(mem_name)
+            p
+          } else {
+            let p : Array[String] = []
+            for seg in chain {
+              p.push(seg.0)
+            }
+            p.push(mem_name)
+            p
+          }
+          let matched = pkg_decls.filter(fn(d) {
+            d.path == full_path && d.kind == kind
+          })
+          let doc_comment = join_doc_comments(matched)
+          match lookup_eval_path(analyzed.eval_value, full_path) {
+            Some((mv, c)) =>
+              Some(
+                format_hover_markdown(
+                  mem_name,
+                  Some(mv),
+                  c,
+                  doc_comment,
+                  limits,
+                ),
+              )
+            None => None
+          }
+        }
+        _ => None
+      }
+    }
+  }
+}
+
+///|
+/// Symbol identity used to match declarations and references across files/packages.
+priv enum SymbolKey {
+  SamePkgSymbol(Array[String], @syntax.IdentKind, Bool) // (path, kind, is_let)
+  CrossPkgSymbol(String, String, String, @syntax.IdentKind) // (base_import, pkg_name, member, kind)
+}
+
+///|
+fn collect_expr_refs_in_expr(
+  unit : ParsedDocUnit,
+  analyzed : AnalyzedPackage,
+  pkg_decls : Array[AstDeclInfo],
+  scope_path : Array[String],
+  expr : @syntax.Expr,
+  key : SymbolKey,
+  out : Array[LspLocation],
+) -> Unit {
+  match expr {
+    Ident(name, kind, span) =>
+      match key {
+        SamePkgSymbol(target_path, target_kind, target_is_let) =>
+          if kind == target_kind || target_is_let {
+            let res = resolve_local_decl(pkg_decls, scope_path, name, kind)
+            if !res.is_empty() &&
+              res[0].path == target_path &&
+              res[0].is_let == target_is_let {
+              out.push({
+                uri: unit.uri,
+                range: unit.line_index.span_to_range(span),
+              })
+            }
+          }
+        CrossPkgSymbol(_, _, _, _) => ()
+      }
+    Selector(base, sel_lbl, span) => {
+      collect_expr_refs_in_expr(
+        unit, analyzed, pkg_decls, scope_path, base, key, out,
+      )
+      let (mem_name, mkind) = selector_label_info(sel_lbl)
+      match (base, key) {
+        (
+          Ident(alias_name, Regular, _),
+          CrossPkgSymbol(target_base, target_pkg, target_member, target_kind),
+        ) =>
+          match find_import_by_alias(unit, alias_name) {
+            Some(imp) if !imp.is_stdlib &&
+              imp.base_path == target_base &&
+              imp.pkg_name == target_pkg &&
+              mem_name == target_member &&
+              mkind == target_kind => {
+              let sel_start_off = base.span().end.offset + 1
+              let sel_span : @syntax.Span = {
+                start: {
+                  offset: sel_start_off,
+                  line: span.end.line,
+                  column: span.end.column,
+                },
+                end: span.end,
+              }
+              out.push({
+                uri: unit.uri,
+                range: unit.line_index.span_to_range(sel_span),
+              })
+            }
+            _ => ()
+          }
+        (Ident(_, _, _), SamePkgSymbol(target_path, target_kind, _)) =>
+          match extract_selector_chain(base) {
+            Some(chain) if !chain.is_empty() => {
+              let res = resolve_local_decl(
+                pkg_decls,
+                scope_path,
+                chain[0].0,
+                chain[0].1,
+              )
+              if !res.is_empty() {
+                let p = res[0].path.copy()
+                for i in 1..<chain.length() {
+                  p.push(chain[i].0)
+                }
+                p.push(mem_name)
+                if p == target_path && mkind == target_kind {
+                  let sel_start_off = base.span().end.offset + 1
+                  let sel_span : @syntax.Span = {
+                    start: {
+                      offset: sel_start_off,
+                      line: span.end.line,
+                      column: span.end.column,
+                    },
+                    end: span.end,
+                  }
+                  out.push({
+                    uri: unit.uri,
+                    range: unit.line_index.span_to_range(sel_span),
+                  })
+                }
+              }
+            }
+            _ => ()
+          }
+        _ => ()
+      }
+    }
+    Struct(decls, _) =>
+      collect_expr_refs_in_decls(
+        unit, analyzed, pkg_decls, scope_path, decls, key, out,
+      )
+    Unary(_, inner, _) | Paren(inner, _) | Alias(_, inner, _) =>
+      collect_expr_refs_in_expr(
+        unit, analyzed, pkg_decls, scope_path, inner, key, out,
+      )
+    Binary(_, l, r, _) => {
+      collect_expr_refs_in_expr(
+        unit, analyzed, pkg_decls, scope_path, l, key, out,
+      )
+      collect_expr_refs_in_expr(
+        unit, analyzed, pkg_decls, scope_path, r, key, out,
+      )
+    }
+    Call(callee, args, _) => {
+      collect_expr_refs_in_expr(
+        unit, analyzed, pkg_decls, scope_path, callee, key, out,
+      )
+      for a in args {
+        collect_expr_refs_in_expr(
+          unit, analyzed, pkg_decls, scope_path, a, key, out,
+        )
+      }
+    }
+    Index(base, idx, _) => {
+      collect_expr_refs_in_expr(
+        unit, analyzed, pkg_decls, scope_path, base, key, out,
+      )
+      collect_expr_refs_in_expr(
+        unit, analyzed, pkg_decls, scope_path, idx, key, out,
+      )
+    }
+    Slice(base, lo, hi, _) => {
+      collect_expr_refs_in_expr(
+        unit, analyzed, pkg_decls, scope_path, base, key, out,
+      )
+      match lo {
+        Some(e) =>
+          collect_expr_refs_in_expr(
+            unit, analyzed, pkg_decls, scope_path, e, key, out,
+          )
+        None => ()
+      }
+      match hi {
+        Some(e) =>
+          collect_expr_refs_in_expr(
+            unit, analyzed, pkg_decls, scope_path, e, key, out,
+          )
+        None => ()
+      }
+    }
+    List(elems, tail, _, _) => {
+      for elem in elems {
+        match elem {
+          Expr(e) =>
+            collect_expr_refs_in_expr(
+              unit, analyzed, pkg_decls, scope_path, e, key, out,
+            )
+          Comprehension(clauses, body, _) => {
+            for c in clauses {
+              match c {
+                For(_, _, e, _) | If(e, _) | Let(_, e, _) =>
+                  collect_expr_refs_in_expr(
+                    unit, analyzed, pkg_decls, scope_path, e, key, out,
+                  )
+              }
+            }
+            collect_expr_refs_in_expr(
+              unit, analyzed, pkg_decls, scope_path, body, key, out,
+            )
+          }
+        }
+      }
+      match tail {
+        Some(e) =>
+          collect_expr_refs_in_expr(
+            unit, analyzed, pkg_decls, scope_path, e, key, out,
+          )
+        None => ()
+      }
+    }
+    StringInterp(parts, _) =>
+      for p in parts {
+        match p {
+          Expr(e) =>
+            collect_expr_refs_in_expr(
+              unit, analyzed, pkg_decls, scope_path, e, key, out,
+            )
+          Text(_) => ()
+        }
+      }
+    BytesInterp(parts, _) =>
+      for p in parts {
+        match p {
+          Expr(e) =>
+            collect_expr_refs_in_expr(
+              unit, analyzed, pkg_decls, scope_path, e, key, out,
+            )
+          BytesChunk(_) => ()
+        }
+      }
+    Null(_)
+    | Bool(_, _)
+    | Int(_, _)
+    | Float(_, _)
+    | String(_, _)
+    | Bytes(_, _)
+    | Bottom(_) => ()
+  }
+}
+
+///|
+fn collect_expr_refs_in_decls(
+  unit : ParsedDocUnit,
+  analyzed : AnalyzedPackage,
+  pkg_decls : Array[AstDeclInfo],
+  scope_path : Array[String],
+  decls : Array[@syntax.Decl],
+  key : SymbolKey,
+  out : Array[LspLocation],
+) -> Unit {
+  for decl in decls {
+    match decl {
+      Field(labels, expr, _, _) => {
+        let cur_path = scope_path.copy()
+        for fl in labels {
+          match field_label_static_name(fl) {
+            Some((name, _)) => cur_path.push(name)
+            None => ()
+          }
+        }
+        collect_expr_refs_in_expr(
+          unit, analyzed, pkg_decls, cur_path, expr, key, out,
+        )
+      }
+      Let(_, expr, _) | Embed(expr, _, _) =>
+        collect_expr_refs_in_expr(
+          unit, analyzed, pkg_decls, scope_path, expr, key, out,
+        )
+      Comprehension(clauses, body, _) => {
+        for c in clauses {
+          match c {
+            For(_, _, e, _) | If(e, _) | Let(_, e, _) =>
+              collect_expr_refs_in_expr(
+                unit, analyzed, pkg_decls, scope_path, e, key, out,
+              )
+          }
+        }
+        collect_expr_refs_in_decls(
+          unit, analyzed, pkg_decls, scope_path, body, key, out,
+        )
+      }
+      Ellipsis(_) | Attribute(_) => ()
+    }
+  }
+}
+
+///|
+fn dedup_locations(locs : Array[LspLocation]) -> Array[LspLocation] {
+  let out : Array[LspLocation] = []
+  for loc in locs {
+    if !out.contains(loc) {
+      out.push(loc)
+    }
+  }
+  out
+}
+
+///|
+/// Computes the module-relative import base & package name for `doc` if it sits
+/// inside a `cue.mod` module.
+fn module_package_identity_of(
+  doc_norm_path : String,
+  pkg_name : String?,
+  overlay_fs : @modsys.ModuleFs,
+  limits : @eval.EvalLimits,
+) -> (String, String)? {
+  let p = match pkg_name {
+    Some(n) => n
+    None => return None
+  }
+  let dir = mod_parent_dir(doc_norm_path).unwrap_or(".")
+  let mod_limits : @modsys.ModLimits = {
+    ..@modsys.ModLimits::default(),
+    eval_limits: limits,
+  }
+  match @modsys.load_module_manifest(overlay_fs, dir, limits=mod_limits) {
+    Ok(Some(m)) => {
+      let root = m.root_dir
+      let rel = if dir == root {
+        ""
+      } else {
+        let prefix = if root.has_suffix("/") { root } else { "\{root}/" }
+        if dir.has_prefix(prefix) {
+          let dchars = dir.to_array()
+          let pchars = prefix.to_array()
+          slice_chars(dchars, pchars.length(), dchars.length())
+        } else {
+          return None
+        }
+      }
+      let base = if rel.is_empty() {
+        m.import_prefix
+      } else {
+        "\{m.import_prefix}/\{rel}"
+      }
+      Some((base, p))
+    }
+    _ => None
+  }
+}
+
+///|
+/// Collects all workspace CUE files (open docs + disk files under module root)
+/// for cross-package `references`.
+fn collect_workspace_units(
+  docs : Array[OpenDoc],
+  backing_fs : @modsys.ModuleFs?,
+  analyzed : AnalyzedPackage,
+  limits : @eval.EvalLimits,
+) -> Array[ParsedDocUnit] {
+  let seen_norm : Map[String, Bool] = Map([])
+  let out : Array[ParsedDocUnit] = []
+  for pu in analyzed.pkg_units {
+    if !seen_norm.contains(pu.norm_path) {
+      seen_norm.set(pu.norm_path, true)
+      out.push(pu)
+    }
+  }
+  for doc in docs {
+    if !seen_norm.contains(doc.norm_path) {
+      match build_parsed_doc_unit(doc.uri, doc.norm_path, doc.text) {
+        Ok(pu) => {
+          seen_norm.set(doc.norm_path, true)
+          out.push(pu)
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  let overlay_fs = build_overlay_fs(docs, backing_fs)
+  let mod_limits : @modsys.ModLimits = {
+    ..@modsys.ModLimits::default(),
+    eval_limits: limits,
+  }
+  let mut mod_root : String? = None
+  for doc in docs {
+    let dir = mod_parent_dir(doc.norm_path).unwrap_or(".")
+    match @modsys.find_module_root(overlay_fs, dir) {
+      Ok(Some(r)) => {
+        mod_root = Some(r)
+        break
+      }
+      _ => ()
+    }
+  }
+  match mod_root {
+    Some(root) => {
+      let queue : Array[String] = [root]
+      let visited_dirs : Map[String, Bool] = Map([])
+      let mut files_scanned : Int32 = 0
+      while !queue.is_empty() && files_scanned < mod_limits.max_files {
+        let dir = queue[0]
+        // pop front
+        let next_q : Array[String] = []
+        for i in 1..<queue.length() {
+          next_q.push(queue[i])
+        }
+        queue.clear()
+        for q in next_q {
+          queue.push(q)
+        }
+        if visited_dirs.contains(dir) {
+          continue
+        }
+        visited_dirs.set(dir, true)
+        match (overlay_fs.list_dir)(dir, mod_limits.max_dir_entries) {
+          Ok(entries) =>
+            for entry in entries {
+              if entry.has_prefix(".") || entry == "cue.mod" {
+                continue
+              }
+              let full = if dir == "." {
+                entry
+              } else if dir.has_suffix("/") {
+                "\{dir}\{entry}"
+              } else {
+                "\{dir}/\{entry}"
+              }
+              match (overlay_fs.path_kind)(full) {
+                Ok(Dir) => queue.push(full)
+                Ok(File) if entry.has_suffix(".cue") &&
+                  !entry.has_suffix("_tool.cue") => {
+                  files_scanned += 1
+                  let norm = mod_normalize_path(full)
+                  if !seen_norm.contains(norm) {
+                    match
+                      (overlay_fs.read_file)(full, limits.max_source_bytes) {
+                      Ok(src) =>
+                        match
+                          build_parsed_doc_unit(
+                            resolve_uri_for_path(docs, full),
+                            norm,
+                            src,
+                          ) {
+                          Ok(pu) => {
+                            seen_norm.set(norm, true)
+                            out.push(pu)
+                          }
+                          Err(_) => ()
+                        }
+                      Err(_) => ()
+                    }
+                  }
+                }
+                _ => ()
+              }
+            }
+          Err(_) => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+///|
+/// Resolves `textDocument/definition` locations for `pos` in `doc`.
+pub fn definition_at_position(
+  doc : OpenDoc,
+  analyzed : AnalyzedPackage,
+  pos : LspPosition,
+) -> Array[LspLocation] {
+  let unit = match analyzed.target_unit {
+    Some(u) => u
+    None => return []
+  }
+  let offset = doc.line_index.position_to_offset(pos)
+  let pkg_decls = collect_package_decls(analyzed.pkg_units)
+  let out : Array[LspLocation] = []
+  match find_cursor_target(unit, offset) {
+    None => ()
+    Some(TargetImport(imp)) =>
+      if !imp.is_stdlib {
+        match find_matching_dep_units(analyzed, imp) {
+          Some((_, dep_files)) if !dep_files.is_empty() => {
+            let first = dep_files[0]
+            let sp = match first.ast.package_clause {
+              Some(pc) => pc.span
+              None => first.ast.span
+            }
+            out.push({
+              uri: first.uri,
+              range: first.line_index.span_to_range(sp),
+            })
+          }
+          _ => ()
+        }
+      }
+    Some(TargetFieldLabel(path, _, kind, _, span)) => {
+      let matches = pkg_decls.filter(fn(d) { d.path == path && d.kind == kind })
+      for m in matches {
+        out.push({
+          uri: m.unit.uri,
+          range: m.unit.line_index.span_to_range(m.label_span),
+        })
+      }
+      if out.is_empty() {
+        out.push({ uri: doc.uri, range: doc.line_index.span_to_range(span), })
+      }
+    }
+    Some(TargetLetDecl(_, _, span)) =>
+      out.push({ uri: doc.uri, range: doc.line_index.span_to_range(span), })
+    Some(TargetIdent(scope_path, name, kind)) => {
+      match find_import_by_alias(unit, name) {
+        Some(imp) if kind == Regular => {
+          if !imp.is_stdlib {
+            match find_matching_dep_units(analyzed, imp) {
+              Some((_, dep_files)) if !dep_files.is_empty() => {
+                let first = dep_files[0]
+                let sp = match first.ast.package_clause {
+                  Some(pc) => pc.span
+                  None => first.ast.span
+                }
+                out.push({
+                  uri: first.uri,
+                  range: first.line_index.span_to_range(sp),
+                })
+                return dedup_locations(out)
+              }
+              _ => ()
+            }
+          }
+          out.push({
+            uri: doc.uri,
+            range: doc.line_index.span_to_range(imp.span),
+          })
+          return dedup_locations(out)
+        }
+        _ => ()
+      }
+      let resolved = resolve_local_decl(pkg_decls, scope_path, name, kind)
+      for r in resolved {
+        out.push({
+          uri: r.unit.uri,
+          range: r.unit.line_index.span_to_range(r.label_span),
+        })
+      }
+    }
+    Some(TargetSelector(scope_path, base, mem_name, kind)) => {
+      match base {
+        Ident(alias_name, Regular, _) =>
+          match find_import_by_alias(unit, alias_name) {
+            Some(imp) => {
+              if !imp.is_stdlib {
+                match find_matching_dep_units(analyzed, imp) {
+                  Some((_, dep_files)) => {
+                    let dep_decls = collect_package_decls(dep_files)
+                    for d in dep_decls {
+                      if d.path == [mem_name] && d.kind == kind {
+                        out.push({
+                          uri: d.unit.uri,
+                          range: d.unit.line_index.span_to_range(d.label_span),
+                        })
+                      }
+                    }
+                  }
+                  None => ()
+                }
+              }
+              return dedup_locations(out)
+            }
+            None => ()
+          }
+        _ => ()
+      }
+      match extract_selector_chain(base) {
+        Some(chain) if !chain.is_empty() => {
+          let resolved = resolve_local_decl(
+            pkg_decls,
+            scope_path,
+            chain[0].0,
+            chain[0].1,
+          )
+          if !resolved.is_empty() {
+            let full_path = resolved[0].path.copy()
+            for i in 1..<chain.length() {
+              full_path.push(chain[i].0)
+            }
+            full_path.push(mem_name)
+            for d in pkg_decls {
+              if d.path == full_path && d.kind == kind {
+                out.push({
+                  uri: d.unit.uri,
+                  range: d.unit.line_index.span_to_range(d.label_span),
+                })
+              }
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  dedup_locations(out)
+}
+
+///|
+/// Resolves `textDocument/references` locations for `pos` in `doc`.
+pub fn references_at_position(
+  doc : OpenDoc,
+  docs : Array[OpenDoc],
+  backing_fs : @modsys.ModuleFs?,
+  analyzed : AnalyzedPackage,
+  pos : LspPosition,
+  include_declaration : Bool,
+  limits : @eval.EvalLimits,
+) -> Array[LspLocation] {
+  let unit = match analyzed.target_unit {
+    Some(u) => u
+    None => return []
+  }
+  let offset = doc.line_index.position_to_offset(pos)
+  let pkg_decls = collect_package_decls(analyzed.pkg_units)
+  let overlay_fs = build_overlay_fs(docs, backing_fs)
+  let out : Array[LspLocation] = []
+  match find_cursor_target(unit, offset) {
+    None => ()
+    Some(TargetImport(_)) => ()
+    Some(TargetLetDecl(scope_path, name, _)) => {
+      let target_path = scope_path.copy()
+      target_path.push(name)
+      let res = resolve_local_decl(pkg_decls, scope_path, name, Regular)
+      if include_declaration {
+        for r in res {
+          if r.is_let {
+            out.push({
+              uri: r.unit.uri,
+              range: r.unit.line_index.span_to_range(r.label_span),
+            })
+          }
+        }
+      }
+      collect_expr_refs_in_decls(
+        unit,
+        analyzed,
+        pkg_decls,
+        [],
+        unit.ast.decls,
+        SamePkgSymbol(target_path, Regular, true),
+        out,
+      )
+    }
+    Some(TargetFieldLabel(path, name, kind, _, _)) => {
+      if include_declaration {
+        for d in pkg_decls {
+          if d.path == path && d.kind == kind {
+            out.push({
+              uri: d.unit.uri,
+              range: d.unit.line_index.span_to_range(d.label_span),
+            })
+          }
+        }
+      }
+      for pu in analyzed.pkg_units {
+        collect_expr_refs_in_decls(
+          pu,
+          analyzed,
+          pkg_decls,
+          [],
+          pu.ast.decls,
+          SamePkgSymbol(path, kind, false),
+          out,
+        )
+      }
+      if path.length() == 1 && (kind == Regular || kind == Def) {
+        let pkg_name = match unit.ast.package_clause {
+          Some(pc) => Some(pc.name)
+          None => None
+        }
+        match
+          module_package_identity_of(
+            doc.norm_path,
+            pkg_name,
+            overlay_fs,
+            limits,
+          ) {
+          Some((base_imp, p_name)) => {
+            let ws_units = collect_workspace_units(
+              docs, backing_fs, analyzed, limits,
+            )
+            let cross_key = CrossPkgSymbol(base_imp, p_name, name, kind)
+            for wu in ws_units {
+              collect_expr_refs_in_decls(
+                wu,
+                analyzed,
+                [],
+                [],
+                wu.ast.decls,
+                cross_key,
+                out,
+              )
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    Some(TargetIdent(scope_path, name, kind)) => {
+      let resolved = resolve_local_decl(pkg_decls, scope_path, name, kind)
+      if !resolved.is_empty() {
+        let target_path = resolved[0].path
+        let is_let = resolved[0].is_let
+        if include_declaration {
+          for r in resolved {
+            out.push({
+              uri: r.unit.uri,
+              range: r.unit.line_index.span_to_range(r.label_span),
+            })
+          }
+        }
+        for pu in analyzed.pkg_units {
+          collect_expr_refs_in_decls(
+            pu,
+            analyzed,
+            pkg_decls,
+            [],
+            pu.ast.decls,
+            SamePkgSymbol(target_path, kind, is_let),
+            out,
+          )
+        }
+        if !is_let &&
+          target_path.length() == 1 &&
+          (kind == Regular || kind == Def) {
+          let pkg_name = match unit.ast.package_clause {
+            Some(pc) => Some(pc.name)
+            None => None
+          }
+          match
+            module_package_identity_of(
+              doc.norm_path,
+              pkg_name,
+              overlay_fs,
+              limits,
+            ) {
+            Some((base_imp, p_name)) => {
+              let ws_units = collect_workspace_units(
+                docs, backing_fs, analyzed, limits,
+              )
+              let cross_key = CrossPkgSymbol(base_imp, p_name, name, kind)
+              for wu in ws_units {
+                collect_expr_refs_in_decls(
+                  wu,
+                  analyzed,
+                  [],
+                  [],
+                  wu.ast.decls,
+                  cross_key,
+                  out,
+                )
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    Some(TargetSelector(scope_path, base, mem_name, kind)) => {
+      let mut handled_cross = false
+      match base {
+        Ident(alias_name, Regular, _) =>
+          match find_import_by_alias(unit, alias_name) {
+            Some(imp) => {
+              handled_cross = true
+              if !imp.is_stdlib {
+                if include_declaration {
+                  match find_matching_dep_units(analyzed, imp) {
+                    Some((_, dep_files)) =>
+                      for d in collect_package_decls(dep_files) {
+                        if d.path == [mem_name] && d.kind == kind {
+                          out.push({
+                            uri: d.unit.uri,
+                            range: d.unit.line_index.span_to_range(d.label_span),
+                          })
+                        }
+                      }
+                    None => ()
+                  }
+                }
+                let ws_units = collect_workspace_units(
+                  docs, backing_fs, analyzed, limits,
+                )
+                let cross_key = CrossPkgSymbol(
+                  imp.base_path,
+                  imp.pkg_name,
+                  mem_name,
+                  kind,
+                )
+                for wu in ws_units {
+                  collect_expr_refs_in_decls(
+                    wu,
+                    analyzed,
+                    [],
+                    [],
+                    wu.ast.decls,
+                    cross_key,
+                    out,
+                  )
+                }
+              }
+            }
+            None => ()
+          }
+        _ => ()
+      }
+      if !handled_cross {
+        match extract_selector_chain(base) {
+          Some(chain) if !chain.is_empty() => {
+            let resolved = resolve_local_decl(
+              pkg_decls,
+              scope_path,
+              chain[0].0,
+              chain[0].1,
+            )
+            if !resolved.is_empty() {
+              let full_path = resolved[0].path.copy()
+              for i in 1..<chain.length() {
+                full_path.push(chain[i].0)
+              }
+              full_path.push(mem_name)
+              if include_declaration {
+                for d in pkg_decls {
+                  if d.path == full_path && d.kind == kind {
+                    out.push({
+                      uri: d.unit.uri,
+                      range: d.unit.line_index.span_to_range(d.label_span),
+                    })
+                  }
+                }
+              }
+              for pu in analyzed.pkg_units {
+                collect_expr_refs_in_decls(
+                  pu,
+                  analyzed,
+                  pkg_decls,
+                  [],
+                  pu.ast.decls,
+                  SamePkgSymbol(full_path, kind, false),
+                  out,
+                )
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  dedup_locations(out)
+}
+
+///|
+fn is_cue_ident_char(ch : Char) -> Bool {
+  (ch >= 'a' && ch <= 'z') ||
+  (ch >= 'A' && ch <= 'Z') ||
+  (ch >= '0' && ch <= '9') ||
+  ch == '_' ||
+  ch == '#' ||
+  ch == '$'
+}
+
+///|
+/// Extracts `(dot_prefix_opt, typed_word)` immediately before `offset` in `source`.
+fn completion_prefix_before(
+  source : String,
+  offset : Int32,
+) -> (Array[String], String) {
+  let bytes_limit = offset
+  let chars : Array[Char] = []
+  let mut utf8_acc : Int32 = 0
+  for ch in source {
+    let clen = utf8_len_of_codepoint(ch.to_int())
+    if utf8_acc + clen > bytes_limit {
+      break
+    }
+    chars.push(ch)
+    utf8_acc += clen
+  }
+  let mut i = chars.length() - 1
+  while i >= 0 && is_cue_ident_char(chars[i]) {
+    i -= 1
+  }
+  let typed = slice_chars(chars, i + 1, chars.length())
+  let chain : Array[String] = []
+  while i >= 0 && chars[i] == '.' {
+    let end_seg = i
+    i -= 1
+    let mut start_seg = i
+    while start_seg >= 0 && is_cue_ident_char(chars[start_seg]) {
+      start_seg -= 1
+    }
+    let seg = slice_chars(chars, start_seg + 1, end_seg)
+    if seg.is_empty() {
+      break
+    }
+    chain.push(seg)
+    i = start_seg
+  }
+  let ordered : Array[String] = []
+  let mut j = chain.length() - 1
+  while j >= 0 {
+    ordered.push(chain[j])
+    j -= 1
+  }
+  (ordered, typed)
+}
+
+///|
+/// Finds the enclosing struct path `(path, existing_field_names)` at `offset`.
+fn find_enclosing_struct_in_decls(
+  cur_path : Array[String],
+  decls : Array[@syntax.Decl],
+  offset : Int32,
+) -> (Array[String], Array[String])? {
+  let existing : Array[String] = []
+  for d in decls {
+    match d {
+      Field(labels, _, _, _) if !labels.is_empty() =>
+        match field_label_static_name(labels[0]) {
+          Some((name, _)) => existing.push(name)
+          None => ()
+        }
+      _ => ()
+    }
+  }
+  for d in decls {
+    if !span_contains_offset_inclusive(d.span(), offset) {
+      continue
+    }
+    match d {
+      Field(labels, expr, _, _) => {
+        let next_path = cur_path.copy()
+        for fl in labels {
+          match field_label_static_name(fl) {
+            Some((name, _)) => next_path.push(name)
+            None => ()
+          }
+        }
+        match find_enclosing_struct_in_expr(next_path, expr, offset) {
+          Some(found) => return Some(found)
+          None => ()
+        }
+      }
+      Embed(expr, _, _) =>
+        match find_enclosing_struct_in_expr(cur_path, expr, offset) {
+          Some(found) => return Some(found)
+          None => ()
+        }
+      Comprehension(_, body, _) =>
+        match find_enclosing_struct_in_decls(cur_path, body, offset) {
+          Some(found) => return Some(found)
+          None => ()
+        }
+      _ => ()
+    }
+  }
+  None
+}
+
+///|
+fn find_enclosing_struct_in_expr(
+  cur_path : Array[String],
+  expr : @syntax.Expr,
+  offset : Int32,
+) -> (Array[String], Array[String])? {
+  if !span_contains_offset_inclusive(expr.span(), offset) {
+    return None
+  }
+  match expr {
+    Struct(decls, _) =>
+      match find_enclosing_struct_in_decls(cur_path, decls, offset) {
+        Some(deeper) => Some(deeper)
+        None => {
+          let existing : Array[String] = []
+          for d in decls {
+            match d {
+              Field(labels, _, _, _) if !labels.is_empty() =>
+                match field_label_static_name(labels[0]) {
+                  Some((name, _)) => existing.push(name)
+                  None => ()
+                }
+              _ => ()
+            }
+          }
+          Some((cur_path.copy(), existing))
+        }
+      }
+    Binary(_, l, r, _) =>
+      match find_enclosing_struct_in_expr(cur_path, l, offset) {
+        Some(found) => Some(found)
+        None => find_enclosing_struct_in_expr(cur_path, r, offset)
+      }
+    Paren(inner, _) | Unary(_, inner, _) | Alias(_, inner, _) =>
+      find_enclosing_struct_in_expr(cur_path, inner, offset)
+    _ => None
+  }
+}
+
+///|
+fn infer_enclosing_struct_via_tokens(
+  source : String,
+  offset : Int32,
+) -> (Array[String], Array[String])? {
+  let tokens = match @syntax.tokenize(source) {
+    Ok(toks) => toks
+    Err(_) => return None
+  }
+  let brace_stack : Array[(Array[String], Array[String])] = []
+  let mut cur_fields : Array[String] = []
+  let mut last_label : String? = None
+  let mut expecting_struct = false
+  let mut i : Int32 = 0
+  while i < tokens.length() {
+    let tok = tokens[i]
+    if tok.kind == Eof || tok.span.start.offset >= offset {
+      break
+    }
+    match tok.kind {
+      Ident(s) | DefIdent(s) | HiddenIdent(s) | HiddenDefIdent(s) =>
+        if i + 1 < tokens.length() {
+          let next_k = tokens[i + 1].kind
+          if next_k == Colon || next_k == Question || next_k == Bang {
+            last_label = Some(s)
+            expecting_struct = true
+            if !cur_fields.contains(s) {
+              cur_fields.push(s)
+            }
+          }
+        }
+      LBrace => {
+        let base_path = if brace_stack.is_empty() {
+          []
+        } else {
+          brace_stack[brace_stack.length() - 1].0.copy()
+        }
+        if expecting_struct {
+          match last_label {
+            Some(lbl) => base_path.push(lbl)
+            None => ()
+          }
+        }
+        brace_stack.push((base_path, cur_fields))
+        cur_fields = []
+        last_label = None
+        expecting_struct = false
+      }
+      RBrace =>
+        if !brace_stack.is_empty() {
+          let (_, prev_fields) = brace_stack.pop().unwrap()
+          cur_fields = prev_fields
+          last_label = None
+          expecting_struct = false
+        }
+      Comma => {
+        last_label = None
+        expecting_struct = false
+      }
+      _ => ()
+    }
+    i += 1
+  }
+  if brace_stack.is_empty() {
+    None
+  } else {
+    Some((brace_stack[brace_stack.length() - 1].0, cur_fields))
+  }
+}
+
+///|
+fn add_completion_if_absent(
+  items : Array[LspCompletionItem],
+  seen : Map[String, Bool],
+  item : LspCompletionItem,
+) -> Unit {
+  if !seen.contains(item.label) {
+    seen.set(item.label, true)
+    items.push(item)
+  }
+}
+
+///|
+fn struct_field_completion_items(
+  s : @eval.StructValue,
+  existing : Array[String],
+  typed : String,
+  items : Array[LspCompletionItem],
+  seen : Map[String, Bool],
+) -> Unit {
+  for f in s.fields {
+    if (f.kind == Hidden || f.kind == HiddenDef) && !typed.has_prefix("_") {
+      continue
+    }
+    if existing.contains(f.name) {
+      continue
+    }
+    let val_str = @codec.format_value(f.value)
+    let (marker, prio) = match f.constraint {
+      Required => ("! ", "0_req_")
+      Optional => ("? ", "1_opt_")
+      Normal => ("", "2_fld_")
+    }
+    let detail = "\{marker}\{val_str}"
+    add_completion_if_absent(items, seen, {
+      label: f.name,
+      kind: if f.kind == Def || f.kind == HiddenDef {
+        22
+      } else {
+        5
+      }, // Struct / Field
+      detail,
+      documentation: "",
+      insert_text: "\{f.name}: ",
+      sort_text: prio + f.name,
+    })
+  }
+}
+
+///|
+/// Computes context-aware `textDocument/completion` items at `pos` in `doc`.
+pub fn completions_at_position(
+  doc : OpenDoc,
+  analyzed : AnalyzedPackage,
+  pos : LspPosition,
+  limits : @eval.EvalLimits,
+) -> Array[LspCompletionItem] {
+  let offset = doc.line_index.position_to_offset(pos)
+  let (chain, typed) = completion_prefix_before(doc.text, offset)
+  let items : Array[LspCompletionItem] = []
+  let seen : Map[String, Bool] = Map([])
+  // Recover imports even when current buffer is mid-edit by checking parsed unit or tokens
+  let imports : Array[ImportBinding] = match analyzed.target_unit {
+    Some(u) => u.imports
+    None => analyzed.fallback_imports
+  }
+  if !chain.is_empty() {
+    let head = chain[0]
+    if chain.length() == 1 {
+      for imp in imports {
+        if imp.alias_name == head {
+          if imp.is_stdlib {
+            for entry in stdlib_entries_for_package(imp.base_path) {
+              if typed.is_empty() || entry.name.has_prefix(typed) {
+                add_completion_if_absent(items, seen, {
+                  label: entry.name,
+                  kind: entry.kind,
+                  detail: entry.detail,
+                  documentation: entry.doc,
+                  insert_text: entry.name,
+                  sort_text: "0_std_" + entry.name,
+                })
+              }
+            }
+            return items
+          }
+          match find_matching_dep_units(analyzed, imp) {
+            Some((imp_path, dep_files)) => {
+              let dep_val = eval_dep_package_value(analyzed, imp_path, limits)
+              match dep_val {
+                Some(Struct(s)) =>
+                  struct_field_completion_items(s, [], typed, items, seen)
+                _ => ()
+              }
+              for d in collect_package_decls(dep_files) {
+                if d.path.length() == 1 && (d.kind == Regular || d.kind == Def) {
+                  if typed.is_empty() || d.name.has_prefix(typed) {
+                    add_completion_if_absent(items, seen, {
+                      label: d.name,
+                      kind: if d.kind == Def {
+                        22
+                      } else {
+                        5
+                      },
+                      detail: if d.kind == Def {
+                        "definition"
+                      } else {
+                        "field"
+                      },
+                      documentation: d.doc_comment,
+                      insert_text: d.name,
+                      sort_text: "0_pkg_" + d.name,
+                    })
+                  }
+                }
+              }
+              return items
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    // Member completion on an evaluated struct path
+    match lookup_eval_path(analyzed.eval_value, chain) {
+      Some((val, _)) =>
+        match unwrap_constrained_val(val) {
+          Struct(s) => struct_field_completion_items(s, [], typed, items, seen)
+          _ => ()
+        }
+      None => ()
+    }
+    return items
+  }
+  // 1. Schema unfilled fields inside enclosing struct literal
+  let enclosing : (Array[String], Array[String])? = match analyzed.target_unit {
+    Some(u) => find_enclosing_struct_in_decls([], u.ast.decls, offset)
+    None => infer_enclosing_struct_via_tokens(doc.text, offset)
+  }
+  match enclosing {
+    Some((struct_path, existing)) =>
+      match lookup_eval_path(analyzed.eval_value, struct_path) {
+        Some((val, _)) =>
+          match unwrap_constrained_val(val) {
+            Struct(s) =>
+              struct_field_completion_items(s, existing, typed, items, seen)
+            _ => ()
+          }
+        None => ()
+      }
+    None => ()
+  }
+  // 2. Package declarations, definitions, lets, and imports
+  for d in collect_package_decls(analyzed.pkg_units) {
+    if d.path.length() == 1 || d.is_let {
+      if typed.is_empty() || d.name.has_prefix(typed) {
+        let kind : Int32 = if d.is_let {
+          6 // Variable
+        } else if d.kind == Def || d.kind == HiddenDef {
+          22 // Struct
+        } else {
+          5 // Field
+        }
+        add_completion_if_absent(items, seen, {
+          label: d.name,
+          kind,
+          detail: if d.is_let {
+            "let binding"
+          } else if d.kind == Def {
+            "definition"
+          } else {
+            "field"
+          },
+          documentation: d.doc_comment,
+          insert_text: d.name,
+          sort_text: "3_loc_" + d.name,
+        })
+      }
+    }
+  }
+  for imp in imports {
+    if typed.is_empty() || imp.alias_name.has_prefix(typed) {
+      add_completion_if_absent(items, seen, {
+        label: imp.alias_name,
+        kind: 9, // Module
+        detail: "import \"\{imp.raw_path}\"",
+        documentation: "",
+        insert_text: imp.alias_name,
+        sort_text: "4_imp_" + imp.alias_name,
+      })
+    }
+  }
+  // 3. Supported predeclared types & global builtins
+  let builtin_types : Array[(String, String)] = [
+    ("string", "predeclared string type"),
+    ("bytes", "predeclared bytes type"),
+    ("bool", "predeclared boolean type"),
+    ("int", "predeclared integer type"),
+    ("float", "predeclared floating-point type"),
+    ("number", "predeclared number type"),
+    ("null", "null value/type"),
+    ("uint", "non-negative integer (>=0)"),
+    ("uint8", "8-bit unsigned integer (0..255)"),
+    ("int8", "8-bit signed integer (-128..127)"),
+    ("uint16", "16-bit unsigned integer (0..65535)"),
+    ("int16", "16-bit signed integer (-32768..32767)"),
+    ("uint32", "32-bit unsigned integer"),
+    ("int32", "32-bit signed integer"),
+    ("rune", "Unicode code point (0..0x10FFFF)"),
+    ("uint64", "64-bit unsigned integer"),
+    ("int64", "64-bit signed integer"),
+    ("uint128", "128-bit unsigned integer"),
+    ("int128", "128-bit signed integer"),
+    ("float32", "32-bit IEEE-754 float"),
+    ("float64", "64-bit IEEE-754 float"),
+  ]
+  for pair in builtin_types {
+    if typed.is_empty() || pair.0.has_prefix(typed) {
+      add_completion_if_absent(items, seen, {
+        label: pair.0,
+        kind: 14, // Keyword
+        detail: pair.1,
+        documentation: "",
+        insert_text: pair.0,
+        sort_text: "5_typ_" + pair.0,
+      })
+    }
+  }
+  let global_builtins : Array[(String, String)] = [
+    ("close", "close(struct) -> closed struct"),
+    ("len", "len(x) -> int"),
+    ("and", "and(list) -> unified value"),
+    ("or", "or(list) -> disjunction"),
+    ("div", "div(a, b) -> int"),
+    ("mod", "mod(a, b) -> int"),
+    ("quo", "quo(a, b) -> int"),
+    ("rem", "rem(a, b) -> int"),
+    ("matchN", "matchN(n, patterns) -> validator"),
+  ]
+  for pair in global_builtins {
+    if typed.is_empty() || pair.0.has_prefix(typed) {
+      add_completion_if_absent(items, seen, {
+        label: pair.0,
+        kind: 3, // Function
+        detail: pair.1,
+        documentation: "",
+        insert_text: pair.0,
+        sort_text: "6_blt_" + pair.0,
+      })
+    }
+  }
+  let keywords : Array[String] = [
+    "package", "import", "let", "for", "in", "if", "true", "false",
+  ]
+  for kw in keywords {
+    if typed.is_empty() || kw.has_prefix(typed) {
+      add_completion_if_absent(items, seen, {
+        label: kw,
+        kind: 14, // Keyword
+        detail: "CUE keyword",
+        documentation: "",
+        insert_text: kw,
+        sort_text: "7_kw_" + kw,
+      })
+    }
+  }
+  items
+}
+
+///|
+/// Computes `"Trim redundant fields"` result for `doc` if changed AND proof-verified.
+pub fn compute_trim_replacement(
+  doc : OpenDoc,
+  analyzed : AnalyzedPackage,
+  limits : @eval.EvalLimits,
+) -> String? {
+  let readonly_sources : Array[(String, String)] = []
+  for pu in analyzed.pkg_units {
+    if pu.norm_path != doc.norm_path {
+      readonly_sources.push((pu.norm_path, pu.source))
+    }
+  }
+  let opts : @trim.TrimOptions = {
+    max_probes: @trim.DEFAULT_MAX_TRIM_PROBES,
+    limits,
+  }
+  let res = if readonly_sources.is_empty() && analyzed.deps.is_empty() {
+    match @trim.trim_source(doc.text, path=doc.norm_path, options=opts) {
+      Ok(file_res) =>
+        if file_res.changed && file_res.proof_verified {
+          Some(file_res.trimmed)
+        } else {
+          None
+        }
+      Err(_) => None
+    }
+  } else {
+    match
+      @trim.trim_sources(
+        [(doc.norm_path, doc.text)],
+        readonly_sources~,
+        package_deps=analyzed.deps,
+        options=opts,
+      ) {
+      Ok(trim_res) =>
+        if trim_res.changed &&
+          trim_res.proof_verified &&
+          !trim_res.files.is_empty() &&
+          trim_res.files[0].changed &&
+          trim_res.files[0].proof_verified {
+          Some(trim_res.files[0].trimmed)
+        } else {
+          None
+        }
+      Err(_) => None
+    }
+  }
+  res
+}
+
+///|
+/// Computes full-document formatting result when `@syntax.format` succeeds and
+/// changes `doc.text`.
+pub fn compute_format_replacement(doc : OpenDoc) -> String? {
+  match @syntax.format(doc.text) {
+    Ok(formatted) => if formatted != doc.text { Some(formatted) } else { None }
+    Err(_) => None
+  }
+}

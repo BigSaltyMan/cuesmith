@@ -34,7 +34,10 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
 - **Module System & Cross-Package Imports (`modsys`)**
   - Sandboxed `ModuleFs` & deterministic `MemoryFs` package resolution (`cue.mod/module.cue` upward discovery, directory package aggregation, `:pkg` qualifiers, ancestor directory inheritance, vendored `cue.mod/{pkg,gen,usr}/...` resolution, package-private `_hidden` stripping, `ImportCycle` diagnostics, and fail-closed symlink/traversal/resource guardrails).
 - **Pure 3-Target `cli` + Standalone Native `cuesmith` Binary**
-  - Target-agnostic CLI dispatcher (`BigSaltyMan/cuesmith/cli`, published in the library package and tested on `wasm-gc`, `js`, and `native`) plus a zero-dependency native executable (`cmd/cuesmith`) providing `eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema` (`text|json|sarif`, `--fail-on-breaking`, `--old-format`, `--new-format`, `-d`, `--indent`, `-o`), `version`, and `help` (including directory/`cue.mod` package targets such as `./app` and `./multi:alpha`).
+  - Target-agnostic CLI dispatcher (`BigSaltyMan/cuesmith/cli`, published in the library package and tested on `wasm-gc`, `js`, and `native`) plus a zero-dependency native executable (`cmd/cuesmith`) providing `eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema` (`text|json|sarif`, `--fail-on-breaking`, `--old-format`, `--new-format`, `-d`, `--indent`, `-o`), `lsp`, `version`, and `help` (including directory/`cue.mod` package targets such as `./app` and `./multi:alpha`).
+- **Pure MoonBit LSP 3.17 Language Server (`lsp`, `cuesmith lsp`)**
+  - Zero-dependency LSP 3.17 / JSON-RPC 2.0 engine (`BigSaltyMan/cuesmith/lsp`, `lsp/server.mbt`) compiling on `wasm-gc`, `js`, and `native`, powering both `cuesmith lsp` over `stdio` (with unbuffered `cuesmith_read_stdin_chunk` pipe reads) and browser IDE integrations.
+  - Supports UTF-16 surrogate-pair positions, incremental `didChange`, multi-file `cue.mod` in-memory overlays, and all 7 core LSP capabilities: live `publishDiagnostics` (including sibling re-publishing), Markdown `hover` (lattice value, disjunction defaults, `//` doc comments), cross-package `definition` & `references`, hierarchical `documentSymbol`, stdlib/package/schema `completion`, comment-preserving `formatting`, and `codeAction` (`"Trim redundant fields"` + `"Format CUE document"`), with ready-to-use VS Code & Neovim configs in [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp).
 - **Zero-Backend Browser CueSmith Web IDE**
   - Offline ES Module build (`cmd/studio` → `examples/web-ide`) executing inside a Module Web Worker with Live `vet` & Export, a 5-state Lattice Convergence Inspector, JSON Schema ↔ CUE conversion, and 4 adversarial guardrail stress presets.
 - **Differential Oracle Verified Against Official `cue v0.12.1`**
@@ -59,7 +62,7 @@ import {
 }
 ```
 
-The published package includes all **9** pure 3-target library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `modsys`, `trim`, `codec`, `builtins`, `compat`, `cli`, each with a locked `.mbti` interface) and excludes native/JS host entrypoints under `cmd/` so downstream `wasm-gc`, `js`, and `native` consumers build cleanly without target-specific stubs.
+The published package includes all **10** pure 3-target library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `modsys`, `trim`, `codec`, `builtins`, `compat`, `lsp`, `cli`, each with a locked `.mbti` interface) and excludes native/JS host entrypoints under `cmd/` so downstream `wasm-gc`, `js`, and `native` consumers build cleanly without target-specific stubs.
 
 ---
 
@@ -253,6 +256,9 @@ Core subcommands (see the full [CLI Reference](https://github.com/BigSaltyMan/cu
 "$BIN" diff-schema examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
 "$BIN" diff-schema --format sarif --fail-on-breaking -o /tmp/compat.sarif \
   examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
+
+# Start the built-in LSP 3.17 language server over stdio (for VS Code, Neovim, etc.)
+"$BIN" lsp
 ```
 
 ---
@@ -279,14 +285,15 @@ Open `http://127.0.0.1:8080/` in any modern browser. See [`examples/web-ide`](ht
 - [`examples/json-schema-import`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/json-schema-import) — Draft 2020-12 JSON Schema `$defs`/`$ref` import into CUE `#Schema` followed by `vet` validation.
 - [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — Multi-package `cue.mod` module with cross-package schema/defaults imports, multi-file unification, and CLI `export`/`vet`/`def`/`export-schema` workflows.
 - [`examples/schema-compat-gate`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/schema-compat-gate) — OpenAPI 3.0.3 (`openapi-v1.yaml`/`openapi-v2.yaml`) and CUE (`schema-v1.cue`/`schema-v2.cue`) compatibility diffing & SARIF 2.1.0 CI gate (`testdata/compat/` fixtures included in [`testdata/compat`](https://github.com/BigSaltyMan/cuesmith/tree/master/testdata/compat)).
+- [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp) — VS Code and Neovim 0.10+/0.11+ editor configurations for `cuesmith lsp` (plus canonical session walkthrough in [`testdata/lsp/basic_session.json`](https://github.com/BigSaltyMan/cuesmith/blob/master/testdata/lsp/basic_session.json)).
 - [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — Zero-backend browser CueSmith Web IDE powered by `cmd/studio` in a Module Web Worker.
 
 ### Reference Documentation
 
-- [Language Support Matrix & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Spec coverage, `EvalLimits` defaults, JSON Schema Draft-07/2020-12 & OpenAPI 3.0/3.1 fail-closed boundaries, `compat/` analyzer, and the 302-vector `cue v0.12.1` oracle summary.
-- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 9-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `compat` SARIF 2.1.0 engine, and CLI layering.
+- [Language Support Matrix & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Spec coverage, LSP 3.17 matrix, `EvalLimits` defaults, JSON Schema Draft-07/2020-12 & OpenAPI 3.0/3.1 fail-closed boundaries, `compat/` analyzer, and the 302-vector `cue v0.12.1` oracle summary.
+- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `compat` SARIF 2.1.0 engine, `lsp` 3.17 engine, and CLI layering.
 - [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 11 stdlib packages.
-- [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`), flags, exit codes, structured `vet --json` schema, and atomic writes.
+- [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`, `lsp`), flags, exit codes, structured `vet --json` schema, and atomic writes.
 - [Changelog](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — Version history and release notes.
 
 ---
@@ -305,10 +312,11 @@ moon check --frozen --deny-warn --target wasm-gc && moon test --target wasm-gc
 moon check --frozen --deny-warn --target js      && moon test --target js
 moon check --frozen --deny-warn --target native  && moon test --target native
 
-# 3. Native CLI build, real-subprocess E2E tests, and 302-vector differential oracle
+# 3. Native CLI build, real-subprocess CLI & LSP E2E tests, and 302-vector differential oracle
 python3 scripts/build_cli.py --self-test
 python3 scripts/build_cli.py
 python3 scripts/test_cli_native.py
+python3 scripts/test_lsp_e2e.py
 python3 scripts/differential_oracle.py --self-test
 python3 scripts/differential_oracle.py --mode self
 
