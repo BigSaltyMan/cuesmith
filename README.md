@@ -39,7 +39,7 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
   - Zero-dependency LSP 3.17 / JSON-RPC 2.0 engine (`BigSaltyMan/cuesmith/lsp`, `lsp/server.mbt`) compiling on `wasm-gc`, `js`, and `native`, powering both `cuesmith lsp` over `stdio` (with unbuffered `cuesmith_read_stdin_chunk` pipe reads) and browser IDE integrations.
   - Supports UTF-16 surrogate-pair positions, incremental `didChange`, multi-file `cue.mod` in-memory overlays, and all 7 core LSP capabilities: live `publishDiagnostics` (including sibling re-publishing), Markdown `hover` (lattice value, disjunction defaults, `//` doc comments), cross-package `definition` & `references`, hierarchical `documentSymbol`, stdlib/package/schema `completion`, comment-preserving `formatting`, and `codeAction` (`"Trim redundant fields"` + `"Format CUE document"`), with ready-to-use VS Code & Neovim configs in [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp).
 - **Zero-Backend Browser CueSmith Web IDE**
-  - Offline ES Module build (`cmd/studio` → `examples/web-ide`) executing inside a Module Web Worker with Live `vet` & Export, a 5-state Lattice Convergence Inspector, JSON Schema ↔ CUE conversion, and 4 adversarial guardrail stress presets.
+  - Offline 5-view ES Module build (`cmd/studio` 12 ESM exports → `examples/web-ide`) executing inside an isolated Module Web Worker (`lsp/`, `modsys/`, `trim/`, `compat/` client-side): **Multi-File `cue.mod` IDE** (live LSP 3.17 diagnostics, Markdown hover, cross-file `definition` jump, `references`, `documentSymbol`, `completion`, formatting, plus Post-Trim Unified Diff & Equivalence Proof), **Cross-Format Schema Diff & SARIF 2.1.0 Audit** (OpenAPI 3.0/3.1, CUE, JSON Schema), **Live `vet` & Export**, **5-State Lattice Convergence Inspector**, and **JSON Schema ↔ CUE + 4 Guardrail Stress Presets**.
 - **Differential Oracle Verified Against Official `cue v0.12.1`**
   - 302 structured test vectors (`279 common`, `22 cuesmith_ext`, `1 known_diff`) verified in CI against pinned `cue v0.12.1` on Linux plus 3-OS (`ubuntu-latest`, `windows-latest`, `macos-latest`) self-checks.
 
@@ -265,14 +265,14 @@ Core subcommands (see the full [CLI Reference](https://github.com/BigSaltyMan/cu
 
 ## Zero-Backend CueSmith Web IDE
 
-Build the offline static bundle into `_build/web-ide/` (compiles `cmd/studio` to a standard ES Module and assembles HTML/CSS/Worker assets with zero CDN dependencies):
+Build the offline static 5-view studio bundle into `_build/web-ide/` (compiles `cmd/studio`'s 12 JS ESM exports and assembles HTML/CSS/Worker assets with zero CDN dependencies):
 
 ```sh
 python3 scripts/build_studio.py
 python3 -m http.server 8080 --directory _build/web-ide
 ```
 
-Open `http://127.0.0.1:8080/` in any modern browser. See [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) for details and automated Node ESM verification (`python3 scripts/test_studio.py`).
+Open `http://127.0.0.1:8080/` in any modern browser to explore the Multi-File `cue.mod` IDE (LSP 3.17 & Post-Trim Diff/Equivalence Proof), Schema Diff & SARIF 2.1.0 Audit, Live `vet` & Export, 5-State Lattice Inspector, and JSON Schema ↔ CUE + Guardrail Stress Lab inside a Module Web Worker. See [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) for details and automated Node ESM verification (`python3 scripts/test_studio.py`).
 
 ---
 
@@ -286,12 +286,12 @@ Open `http://127.0.0.1:8080/` in any modern browser. See [`examples/web-ide`](ht
 - [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — Multi-package `cue.mod` module with cross-package schema/defaults imports, multi-file unification, and CLI `export`/`vet`/`def`/`export-schema` workflows.
 - [`examples/schema-compat-gate`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/schema-compat-gate) — OpenAPI 3.0.3 (`openapi-v1.yaml`/`openapi-v2.yaml`) and CUE (`schema-v1.cue`/`schema-v2.cue`) compatibility diffing & SARIF 2.1.0 CI gate (`testdata/compat/` fixtures included in [`testdata/compat`](https://github.com/BigSaltyMan/cuesmith/tree/master/testdata/compat)).
 - [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp) — VS Code and Neovim 0.10+/0.11+ editor configurations for `cuesmith lsp` (plus canonical session walkthrough in [`testdata/lsp/basic_session.json`](https://github.com/BigSaltyMan/cuesmith/blob/master/testdata/lsp/basic_session.json)).
-- [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — Zero-backend browser CueSmith Web IDE powered by `cmd/studio` in a Module Web Worker.
+- [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — Zero-backend 5-view browser CueSmith Web IDE (Multi-File `cue.mod` LSP 3.17 & Trim Proof, Schema Diff & SARIF 2.1.0, Live `vet`, Lattice Inspector, JSON Schema ↔ CUE & Stress Lab) powered by `cmd/studio`'s 12 ESM exports in a Module Web Worker.
 
 ### Reference Documentation
 
 - [Language Support Matrix & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Spec coverage, LSP 3.17 matrix, `EvalLimits` defaults, JSON Schema Draft-07/2020-12 & OpenAPI 3.0/3.1 fail-closed boundaries, `compat/` analyzer, and the 302-vector `cue v0.12.1` oracle summary.
-- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `compat` SARIF 2.1.0 engine, `lsp` 3.17 engine, and CLI layering.
+- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `compat` SARIF 2.1.0 engine, `lsp` 3.17 engine, CLI layering, and the 12-export `cmd/studio` Web Worker Web IDE.
 - [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 11 stdlib packages.
 - [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`, `lsp`), flags, exit codes, structured `vet --json` schema, and atomic writes.
 - [Changelog](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — Version history and release notes.

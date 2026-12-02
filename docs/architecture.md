@@ -21,7 +21,7 @@ flowchart TD
     root["BigSaltyMan/cuesmith\n(root facade: cuesmith.mbt)"]
     cli["cli\n(pure 3-target CLI dispatcher + CliIo / LspStdio)"]
     cmd_cli["cmd/cuesmith\n(native executable + io_native.c C11 shim)"]
-    cmd_studio["cmd/studio\n(browser JS/ESM studio bridge)"]
+    cmd_studio["cmd/studio\n(browser JS/ESM 12-export studio bridge)"]
 
     eval --> syntax
     codec --> eval
@@ -64,24 +64,28 @@ flowchart TD
     cli --> eval
     cli --> syntax
     cmd_cli --> cli
+    cmd_studio --> lsp
+    cmd_studio --> compat
+    cmd_studio --> trim
+    cmd_studio --> modsys
     cmd_studio --> root
 ```
 
 ```text
                        ┌────────────────────┐     ┌────────────────────────┐
                        │    cmd/cuesmith    │     │       cmd/studio       │
-                       │ (native + C11 I/O) │     │  (browser JS / ESM)    │
-                       └─────────┬──────────┘     └───────────┬────────────┘
-                                 │                            │
-                       ┌─────────▼──────────┐                 │
-                       │        cli         │                 │
-                       │ (pure 3-target CLI)│                 │
-                       └────┬──────────┬────┘                 │
-                            │          │                      │
-                       ┌────▼────┐ ┌───▼──────────────────────▼────────────┐
-                       │   lsp   │ │     BigSaltyMan/cuesmith (facade)     │
-                       │(LSP3.17)│ │ compat + trim + modsys + codec + ...  │
-                       └──┬─┬─┬──┘ └──┬──────┬──────┬──────────┬───────────┘
+                       │ (native + C11 I/O) │     │  (browser JS/ESM, 12)  │
+                       └─────────┬──────────┘     └──────┬──────────┬──────┘
+                                 │                       │          │
+                       ┌─────────▼──────────┐            │          │
+                       │        cli         │            │          │
+                       │ (pure 3-target CLI)│            │          │
+                       └────┬──────────┬────┘            │          │
+                            │          │                 │          │
+                       ┌────▼────┐ ┌───▼─────────────────▼──────────▼───────┐
+                       │   lsp   │◄┤     BigSaltyMan/cuesmith (facade)      │
+                       │(LSP3.17)│ │ compat + trim + modsys + codec + ...   │
+                       └──┬─┬─┬──┘ └──┬──────┬──────┬──────────┬────────────┘
                           │ │ │       │      │      │          │
                           │ │ │       │  ┌───▼──────▼───┐  ┌───▼──────┐
                           │ │ │       │  │     trim     │  │  compat  │
@@ -427,3 +431,38 @@ The `lsp` package (`BigSaltyMan/cuesmith/lsp`, `lsp/pkg.generated.mbti`) impleme
 4. **Stateful Server & Dual-Target Reuse (`lsp/server.mbt`)**:
    - `LspServer` exposes both `feed_bytes(chunk) -> Result[Array[Bytes], LspTransportError]` (used by native `cuesmith lsp` over `LspStdio` + `cuesmith_read_stdin_chunk`) and `handle_json(payload) -> Array[String]` (enabling direct in-worker JSON-RPC dispatch on `wasm-gc` / `js` for the browser Web IDE over `@modsys.MemoryFs`).
    - Enforces the JSON-RPC 2.0 / LSP 3.17 lifecycle (`initialize` -> `initialized` -> `shutdown` -> `exit`), emits standard error codes (`-32700`, `-32600`, `-32601`, `-32602`, `-32002`), tracks `should_exit()` / `exit_code()` (`0` iff `shutdown` preceded `exit`), re-publishes diagnostics across open sibling files on edits, and clears diagnostics on `didClose`.
+
+---
+
+## 14. Zero-Backend Browser Web IDE & Studio ESM Bridge (`cmd/studio`, `examples/web-ide`)
+
+`cmd/studio` (`cmd/studio/studio.mbt`, `supported_targets = "js"`, `pkgtype(kind: "foreign_library")`) compiles CueSmith's pure-MoonBit engine directly into a standalone ES Module (`cuesmith-studio.js`) executed client-side inside `examples/web-ide/worker.js` with zero backend server and zero external CDN requests.
+
+### 14.1 12 JS ESM Exports & Guardrails (`cmd/studio/studio.mbt`)
+
+Every exported function validates cumulative input UTF-8 bytes against `EvalLimits::default().max_source_bytes` (`check_sources_bytes`), bounds serialized JSON responses with `BoundedJsonWriter` against `max_output_bytes` (falling back to `OUTPUT_LIMIT_FALLBACK_JSON`), and sanitizes echoed argument previews (`sanitize_short_arg`):
+
+| Export | Underlying Packages | Purpose |
+| --- | --- | --- |
+| `eval_cue(source, expr, concrete)` | `eval`, `builtins`, `codec` | Evaluate CUE (with optional `-e` expression & concreteness check) |
+| `vet_data(schema, data, data_format, def_name)` | `cuesmith`, `codec`, `builtins` | Validate JSON / YAML / CUE data against a CUE schema (with optional `-d #Def`) |
+| `export_cue(source, out_format, indent)` | `cuesmith`, `codec` | Export concretized CUE as `json`, `yaml`, or `cue` (bounded indent `0..16`) |
+| `format_cue(source)` | `syntax`, `eval` | Comment-preserving `cue fmt` with AST node/depth caps & output-byte cap |
+| `inspect_lattice(left, right)` | `eval`, `builtins`, `syntax` | Side-by-side 5-state (`absent`/`top`/`constraint`/`concrete`/`conflict`) inspection with `ErrorPathIndex` prefix trie |
+| `import_json_schema_api(schema_json, def_name)` | `cuesmith`, `codec` | Convert JSON Schema Draft-07 / Draft 2020-12 to CUE `#Def` |
+| `export_json_schema_api(cue_source, def_name)` | `cuesmith`, `codec` | Export CUE definition/value to JSON Schema Draft 2020-12 |
+| `stress_preset(preset_name)` | `eval`, `builtins` | Run 4 adversarial guardrail presets (`disjunction_bomb`, `cycle_loop`, `deep_nesting`, `regex_redos`) |
+| `lsp_reset(files_json, root_uri)` | `lsp`, `modsys` | Load up to `MAX_STUDIO_FILES = 64` virtual files into `@modsys.MemoryFs` and reset stateful `studio_lsp_server` |
+| `lsp_handle_message(json_msg)` | `lsp` | Dispatch a JSON-RPC 2.0 / LSP 3.17 message to `studio_lsp_server.handle_json` |
+| `trim_workspace(files_json, target_path)` | `trim`, `modsys`, `syntax` | Trim redundant fields in a virtual file or `cue.mod` package with `proof_verified`, `probes_used`, `removed_paths`, and `unified_diff` |
+| `diff_schemas_api(old_source, new_source, old_format, new_format, def_name)` | `compat`, `codec`, `eval` | Compare OpenAPI 3.0/3.1, CUE, or JSON Schema compatibility and emit structured changes, Human Report, and SARIF 2.1.0 |
+
+### 14.2 5-View Web Worker IDE (`examples/web-ide/`)
+
+`examples/web-ide/app.js` manages an isolated Module Web Worker (`examples/web-ide/worker.js`) via `PlaygroundWorkerClient` (monotonic per-panel request IDs, per-editor/workspace revision guards so stale async replies are discarded, `8000 ms` watchdog timeout with auto-respawn and sibling-request interruption, and bounded `MAX_AUTO_WORKER_RETRIES = 2`) across 5 interactive views:
+
+1. **Multi-File IDE (LSP & Trim)** (`panel-ide`): In-memory `cue.mod` workspaces (`multi_pkg`, `trim_redundant`, `broken_diag`) plus dynamic **Add File**; executes `lsp_reset` + LSP 3.17 (`initialize`, `initialized`, `didOpen`, `didChange`, `publishDiagnostics`, `documentSymbol`, `hover`, cross-file `definition` tab jump, `references`, `completion`, `formatting`) and `trim_workspace` equivalence proof + guarded **Apply Trimmed** entirely in `worker.js`.
+2. **Schema Diff & SARIF** (`panel-compat`): Runs `diff_schemas_api` across OpenAPI 3.0/3.1, CUE, and JSON Schema (`Auto`, `cue`, `json-schema`, `openapi`, `-d` def), displaying severity-tagged diffs, summary counts, and a **Human Report** / **SARIF 2.1.0** toggle.
+3. **Live `vet` & Export** (`panel-vet`): Validates JSON/YAML/CUE payloads with `-d #Def`, `-e` expression extraction, comment-preserving formatting, and JSON/YAML/CUE export.
+4. **Lattice Inspector** (`panel-lattice`): Inspects `Config A` and `Config B` with independent `import`/`let` scopes across all 5 lattice states.
+5. **JSON Schema & Stress Lab** (`panel-schema`): Bidirectional JSON Schema ↔ CUE conversion with one-click **Load CUE into Live vet**, plus the 4 Web Worker guardrail stress presets.

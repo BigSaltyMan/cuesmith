@@ -4,6 +4,10 @@ import {
   "BigSaltyMan/cuesmith/codec",
   "BigSaltyMan/cuesmith/builtins",
   "BigSaltyMan/cuesmith/syntax",
+  "BigSaltyMan/cuesmith/lsp",
+  "BigSaltyMan/cuesmith/modsys",
+  "BigSaltyMan/cuesmith/trim",
+  "BigSaltyMan/cuesmith/compat",
 }
 
 supported_targets = "js"

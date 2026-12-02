@@ -4,16 +4,21 @@ An offline, zero-backend browser studio powered by CueSmith compiled directly fr
 
 ## Features
 
-1. **Live `vet` & Export Workbench**:
+1. **Multi-File `cue.mod` IDE (LSP 3.17 & Trim Proof)**:
+   - In-memory multi-file `cue.mod` workspaces (`Multi-Package cue.mod`, `Redundant Fields (Trim Proof)`, `Diagnostics & Navigation`), with **Reset Workspace** and **Add File** controls.
+   - Live LSP 3.17 session running inside the Web Worker (`initialize`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/publishDiagnostics`, `textDocument/documentSymbol`, `textDocument/hover`, `textDocument/definition` with cross-file tab navigation, `textDocument/references`, `textDocument/completion`, and `textDocument/formatting`).
+   - Workspace-wide `cuesmith trim` with **Trim Equivalence Proof** (`subsumes` equivalence verification badge + unified diff) and guarded **Apply Trimmed** write-back.
+2. **Cross-Format Schema Diff & SARIF 2.1.0 Audit**:
+   - Lattice-backed compatibility analysis (`diff_schemas_api`) across **OpenAPI 3.0/3.1**, **CUE**, and **JSON Schema** (`Auto`, `CUE`, `JSON Schema`, `OpenAPI`) with optional `-d Def` selection.
+   - Built-in presets (`OpenAPI 3.0 Breaking Change`, `CUE Schema Evolution`, `JSON Schema Draft 2020-12 Compat`), structured change severity table (`breaking`, `compatible`, `info`), and **Human Report** / **SARIF 2.1.0** toggle with one-click copy.
+3. **Live `vet` & Export Workbench**:
    - Built-in templates for **Kubernetes Deployment**, **Microservice Config**, and **API Validation**.
    - Live validation of **JSON**, **YAML**, or **CUE** data against CUE schemas (with optional `-d #Def` target and `-e` expression extraction).
    - Canonical CUE formatting (`cue fmt`-style with comment preservation) and deterministic JSON / YAML / CUE export.
-   - Structured diagnostics table displaying exact dot-paths, raw path segment arrays, error kinds, line/column spans, and messages.
-2. **Lattice Convergence Inspector**:
+4. **Lattice Convergence Inspector**:
    - Side-by-side editors for two independent CUE files (`Config A` and `Config B`), preserving each file's own `import` and `let` bindings.
    - Color-coded field-by-field convergence across all 5 lattice states (`absent`, `top`, `constraint`, `concrete`, `conflict`).
-   - Supports cross-file references where one file alone fails (`UndefinedRef`) while merged `A & B` converges cleanly.
-3. **JSON Schema ↔ CUE & Guardrail Stress Lab**:
+5. **JSON Schema ↔ CUE & Guardrail Stress Lab**:
    - Bidirectional conversion between JSON Schema (Draft-07 / Draft 2020-12) and CUE `#Definition`s, with one-click **Load CUE into Live vet**.
    - Four built-in adversarial guardrail presets (`Disjunction Bomb`, `Cycle Loop`, `Deep Nesting`, `ReDoS NFA`) executed inside the Web Worker under `EvalLimits::default()`, plus a **Cancel / Restart Worker** control.
 

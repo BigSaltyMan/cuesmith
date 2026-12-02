@@ -7,6 +7,10 @@ import {
   import_json_schema_api,
   export_json_schema_api,
   stress_preset,
+  lsp_reset,
+  lsp_handle_message,
+  trim_workspace,
+  diff_schemas_api,
 } from "./cuesmith-studio.js";
 
 function parseEnvelope(raw) {
@@ -26,6 +30,16 @@ function parseEnvelope(raw) {
       ],
     };
   }
+}
+
+function serializeFilesPayload(p) {
+  if (typeof p.filesJson === "string") {
+    return p.filesJson;
+  }
+  if (Array.isArray(p.files) || (p.files && typeof p.files === "object")) {
+    return JSON.stringify(p.files);
+  }
+  return "[]";
 }
 
 function dispatch(action, payload) {
@@ -81,6 +95,37 @@ function dispatch(action, payload) {
       );
     case "stress_preset":
       return parseEnvelope(stress_preset(String(p.preset ?? "")));
+    case "lsp_reset":
+      return parseEnvelope(
+        lsp_reset(
+          serializeFilesPayload(p),
+          String(p.rootUri ?? "file:///workspace"),
+        ),
+      );
+    case "lsp_handle_message": {
+      const jsonMsg =
+        typeof p.jsonMsg === "string"
+          ? p.jsonMsg
+          : JSON.stringify(p.message ?? {});
+      return parseEnvelope(lsp_handle_message(jsonMsg));
+    }
+    case "trim_workspace":
+      return parseEnvelope(
+        trim_workspace(
+          serializeFilesPayload(p),
+          String(p.targetPath ?? ""),
+        ),
+      );
+    case "diff_schemas":
+      return parseEnvelope(
+        diff_schemas_api(
+          String(p.oldSource ?? ""),
+          String(p.newSource ?? ""),
+          String(p.oldFormat ?? "auto"),
+          String(p.newFormat ?? "auto"),
+          String(p.defName ?? ""),
+        ),
+      );
     default:
       return {
         ok: false,

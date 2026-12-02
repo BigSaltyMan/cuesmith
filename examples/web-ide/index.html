@@ -13,7 +13,7 @@
         <div>
           <h1>CueSmith Web IDE</h1>
           <p class="brand-sub">
-            Pure MoonBit CUE Engine · Zero-Backend ES Module · Web Worker Isolated
+            Pure MoonBit CUE Engine · LSP 3.17 · Trim Proof · Schema Diff &amp; SARIF
           </p>
         </div>
       </div>
@@ -23,12 +23,34 @@
           type="button"
           class="tab-btn active"
           role="tab"
-          id="tab-vet"
+          id="tab-ide"
           aria-selected="true"
+          aria-controls="panel-ide"
+          data-view="ide"
+        >
+          1. Multi-File IDE (LSP &amp; Trim)
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          role="tab"
+          id="tab-compat"
+          aria-selected="false"
+          aria-controls="panel-compat"
+          data-view="compat"
+        >
+          2. Schema Diff &amp; SARIF
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          role="tab"
+          id="tab-vet"
+          aria-selected="false"
           aria-controls="panel-vet"
           data-view="vet"
         >
-          1. Live vet &amp; Export
+          3. Live vet &amp; Export
         </button>
         <button
           type="button"
@@ -39,7 +61,7 @@
           aria-controls="panel-lattice"
           data-view="lattice"
         >
-          2. Lattice Inspector
+          4. Lattice Inspector
         </button>
         <button
           type="button"
@@ -50,7 +72,7 @@
           aria-controls="panel-schema"
           data-view="schema"
         >
-          3. JSON Schema &amp; Stress Lab
+          5. JSON Schema &amp; Stress Lab
         </button>
       </nav>
 
@@ -71,11 +93,291 @@
 
     <main class="app-main">
       <!-- ================================================================ -->
-      <!-- VIEW 1: LIVE VET & EXPORT WORKBENCH                              -->
+      <!-- VIEW 1: MULTI-FILE CUE.MOD IDE + LSP 3.17 + TRIM PROOF           -->
+      <!-- ================================================================ -->
+      <section
+        id="panel-ide"
+        class="view-panel active"
+        role="tabpanel"
+        aria-labelledby="tab-ide"
+      >
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <label for="ide-preset" class="field-label">Workspace</label>
+            <select id="ide-preset" class="select-input">
+              <option value="multi_pkg">Multi-Package cue.mod</option>
+              <option value="trim_redundant">Redundant Fields (Trim Proof)</option>
+              <option value="broken_diag">Diagnostics &amp; Navigation</option>
+            </select>
+            <button type="button" id="btn-ide-reset" class="btn btn-ghost">
+              Reset Workspace
+            </button>
+            <button type="button" id="btn-ide-add-file" class="btn btn-secondary">
+              Add File
+            </button>
+          </div>
+
+          <div class="toolbar-group">
+            <button type="button" id="btn-ide-hover" class="btn btn-secondary btn-sm">
+              Hover
+            </button>
+            <button type="button" id="btn-ide-definition" class="btn btn-secondary btn-sm">
+              Definition
+            </button>
+            <button type="button" id="btn-ide-references" class="btn btn-secondary btn-sm">
+              References
+            </button>
+            <button type="button" id="btn-ide-complete" class="btn btn-secondary btn-sm">
+              Complete
+            </button>
+            <button type="button" id="btn-ide-format" class="btn btn-secondary btn-sm">
+              Format
+            </button>
+            <button type="button" id="btn-ide-trim" class="btn btn-primary btn-sm">
+              Trim Workspace
+            </button>
+            <button
+              type="button"
+              id="btn-ide-apply-trim"
+              class="btn btn-success btn-sm"
+              disabled
+            >
+              Apply Trimmed
+            </button>
+          </div>
+        </div>
+
+        <div class="ide-layout">
+          <div class="card ide-editor-card">
+            <div id="ide-file-tabs" class="ide-file-tabs" role="tablist" aria-label="Workspace files"></div>
+            <div class="card-header ide-editor-meta">
+              <code id="ide-active-path" class="ide-path-label">/workspace/app/main.cue</code>
+              <div class="card-actions">
+                <span id="ide-cursor-pos" class="timing-meta">Ln 1, Col 1</span>
+              </div>
+            </div>
+            <textarea
+              id="ide-editor"
+              class="code-editor ide-code-editor"
+              spellcheck="false"
+              aria-label="Multi-file CUE IDE editor"
+            ></textarea>
+          </div>
+
+          <div class="ide-inspector-col">
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">LSP Diagnostics</span>
+                <div class="card-actions">
+                  <span id="ide-status-pill" class="status-pill status-idle" aria-live="polite">
+                    Ready
+                  </span>
+                  <span id="ide-timing" class="timing-meta"></span>
+                </div>
+              </div>
+              <div class="table-scroll ide-table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>File</th>
+                      <th>Loc</th>
+                      <th>Sev</th>
+                      <th>Message</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ide-diagnostics-body"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="grid-2 ide-sub-grid">
+              <div class="card">
+                <div class="card-header">
+                  <span class="card-title">Document Symbols</span>
+                </div>
+                <div id="ide-symbols-list" class="ide-list"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <span class="card-title">Hover / References / Completions</span>
+                </div>
+                <pre id="ide-inspector-output" class="code-output ide-inspector-pre"></pre>
+                <div id="ide-completions-list" class="ide-completions-list"></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">Trim Equivalence Proof &amp; Unified Diff</span>
+                <div class="card-actions">
+                  <span id="ide-proof-badge" class="status-pill status-idle" aria-live="polite">
+                    Not trimmed
+                  </span>
+                </div>
+              </div>
+              <pre id="ide-trim-diff-pre" class="code-output ide-diff-pre"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 2: CROSS-FORMAT SCHEMA DIFF & SARIF 2.1.0 AUDIT             -->
+      <!-- ================================================================ -->
+      <section
+        id="panel-compat"
+        class="view-panel"
+        role="tabpanel"
+        aria-labelledby="tab-compat"
+      >
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <label for="compat-preset" class="field-label">Preset</label>
+            <select id="compat-preset" class="select-input">
+              <option value="openapi_breaking">OpenAPI 3.0 Breaking Change</option>
+              <option value="cue_evolution">CUE Schema Evolution</option>
+              <option value="jsonschema_compat">JSON Schema Draft 2020-12 Compat</option>
+            </select>
+
+            <label for="compat-old-format" class="field-label">Old</label>
+            <select id="compat-old-format" class="select-input">
+              <option value="auto">Auto</option>
+              <option value="cue">CUE</option>
+              <option value="json-schema">JSON Schema</option>
+              <option value="openapi">OpenAPI</option>
+            </select>
+
+            <label for="compat-new-format" class="field-label">New</label>
+            <select id="compat-new-format" class="select-input">
+              <option value="auto">Auto</option>
+              <option value="cue">CUE</option>
+              <option value="json-schema">JSON Schema</option>
+              <option value="openapi">OpenAPI</option>
+            </select>
+
+            <label for="compat-def-name" class="field-label">-d Def</label>
+            <input
+              id="compat-def-name"
+              type="text"
+              class="text-input input-sm"
+              placeholder="#Def (optional)"
+              spellcheck="false"
+            />
+          </div>
+
+          <div class="toolbar-group">
+            <button type="button" id="btn-compat-run" class="btn btn-primary">
+              Compare Schemas
+            </button>
+            <span id="compat-status-pill" class="status-pill status-idle" aria-live="polite">
+              Ready
+            </span>
+            <span id="compat-summary-counts" class="timing-meta"></span>
+            <span id="compat-timing" class="timing-meta"></span>
+          </div>
+        </div>
+
+        <div id="compat-errors-wrap" class="errors-panel card hidden">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Path</th>
+                <th>Kind</th>
+                <th>Loc</th>
+                <th>Message</th>
+              </tr>
+            </thead>
+            <tbody id="compat-errors-body"></tbody>
+          </table>
+        </div>
+
+        <div class="grid-2 compat-editors">
+          <div class="card editor-card">
+            <div class="card-header">
+              <span class="card-title">Old Schema (v1 / Baseline)</span>
+            </div>
+            <textarea
+              id="compat-old-editor"
+              class="code-editor"
+              spellcheck="false"
+              aria-label="Old schema editor"
+            ></textarea>
+          </div>
+
+          <div class="card editor-card">
+            <div class="card-header">
+              <span class="card-title">New Schema (v2 / Candidate)</span>
+            </div>
+            <textarea
+              id="compat-new-editor"
+              class="code-editor"
+              spellcheck="false"
+              aria-label="New schema editor"
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="grid-lattice-results">
+          <div class="card table-card">
+            <div class="card-header">
+              <span class="card-title">Schema Compatibility Changes</span>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Severity</th>
+                    <th>Kind</th>
+                    <th>Path</th>
+                    <th>Old → New</th>
+                    <th>Message</th>
+                  </tr>
+                </thead>
+                <tbody id="compat-changes-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card output-card">
+            <div class="card-header">
+              <span class="card-title">Report &amp; SARIF 2.1.0 Output</span>
+              <div class="card-actions">
+                <button
+                  type="button"
+                  id="btn-compat-view-text"
+                  class="btn btn-sm btn-primary"
+                >
+                  Human Report
+                </button>
+                <button
+                  type="button"
+                  id="btn-compat-view-sarif"
+                  class="btn btn-sm btn-secondary"
+                >
+                  SARIF 2.1.0
+                </button>
+                <button
+                  type="button"
+                  id="btn-compat-copy"
+                  class="btn btn-sm btn-ghost"
+                  disabled
+                >
+                  Copy
+                </button>
+              </div>
+            </div>
+            <pre id="compat-output-pre" class="code-output"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 3: LIVE VET & EXPORT WORKBENCH                              -->
       <!-- ================================================================ -->
       <section
         id="panel-vet"
-        class="view-panel active"
+        class="view-panel"
         role="tabpanel"
         aria-labelledby="tab-vet"
       >
@@ -208,7 +510,7 @@
       </section>
 
       <!-- ================================================================ -->
-      <!-- VIEW 2: LATTICE CONVERGENCE INSPECTOR                            -->
+      <!-- VIEW 4: LATTICE CONVERGENCE INSPECTOR                            -->
       <!-- ================================================================ -->
       <section
         id="panel-lattice"
@@ -329,7 +631,7 @@
       </section>
 
       <!-- ================================================================ -->
-      <!-- VIEW 3: JSON SCHEMA <-> CUE & GUARDRAIL STRESS LAB               -->
+      <!-- VIEW 5: JSON SCHEMA <-> CUE & GUARDRAIL STRESS LAB               -->
       <!-- ================================================================ -->
       <section
         id="panel-schema"

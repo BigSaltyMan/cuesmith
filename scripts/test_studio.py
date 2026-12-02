@@ -33,6 +33,10 @@ EXPECTED_EXPORTS = (
     "import_json_schema_api",
     "export_json_schema_api",
     "stress_preset",
+    "lsp_reset",
+    "lsp_handle_message",
+    "trim_workspace",
+    "diff_schemas_api",
 )
 
 
@@ -886,6 +890,8 @@ server: port: int & >=1 & <=65535
         this.id = id;
         this.value = "";
         this.disabled = false;
+        this.selectionStart = 0;
+        this.selectionEnd = 0;
         this._textContent = "";
         this._className = "";
         this.classList = new FakeClassList(this);
@@ -894,6 +900,11 @@ server: port: int & >=1 & <=65535
         this.attributes = new Map();
         this.children = [];
         this.listeners = new Map();
+      }
+      focus() {}
+      setSelectionRange(start, end) {
+        this.selectionStart = Number(start) || 0;
+        this.selectionEnd = Number(end) || 0;
       }
       get className() {
         return this._className;
@@ -934,9 +945,12 @@ server: port: int & >=1 & <=65535
       }
     }
 
-    const tabBtns = ["vet", "lattice", "schema"].map((view) => {
+    const tabBtns = ["ide", "compat", "vet", "lattice", "schema"].map((view) => {
       const btn = new FakeElement("button", `tab-${view}`);
       btn.dataset.view = view;
+      if (view === "ide") {
+        btn.classList.add("active");
+      }
       elements.set(btn.id, btn);
       return btn;
     });
@@ -966,7 +980,15 @@ server: port: int & >=1 & <=65535
       },
     };
 
-    // Pre-seed default select/input values matching index.html
+    // Pre-seed default select/input/panel classes matching index.html
+    fakeDocument.getElementById("panel-ide").classList.add("active");
+    fakeDocument.getElementById("ide-preset").value = "multi_pkg";
+    fakeDocument.getElementById("btn-ide-apply-trim").disabled = true;
+    fakeDocument.getElementById("compat-preset").value = "openapi_breaking";
+    fakeDocument.getElementById("compat-old-format").value = "openapi";
+    fakeDocument.getElementById("compat-new-format").value = "openapi";
+    fakeDocument.getElementById("compat-def-name").value = "";
+    fakeDocument.getElementById("btn-compat-copy").disabled = true;
     fakeDocument.getElementById("vet-preset").value = "k8s";
     fakeDocument.getElementById("vet-data-format").value = "json";
     fakeDocument.getElementById("vet-export-format").value = "json";
@@ -1059,6 +1081,105 @@ server: port: int & >=1 & <=65535
       rows: [],
     });
     respondLast("import_json_schema", { ok: true, cue: "#ServiceManifest: {}\n" });
+
+    const findLastPending = (action) => {
+      for (let i = postedRequests.length - 1; i >= 0; i--) {
+        const entry = postedRequests[i];
+        if (entry.msg.action === action && !entry.replied && !entry.worker.terminated) {
+          return entry;
+        }
+      }
+      return null;
+    };
+
+    const respondLastLsp = (handler) => {
+      const entry = findLastPending("lsp_handle_message");
+      assert.ok(entry, "No pending lsp_handle_message request found");
+      entry.replied = true;
+      const req = JSON.parse(entry.msg.payload.jsonMsg);
+      const msgs = handler(req);
+      const encoded = (Array.isArray(msgs) ? msgs : msgs ? [msgs] : []).map((m) =>
+        typeof m === "string" ? m : JSON.stringify(m),
+      );
+      entry.worker.emit("message", {
+        data: {
+          id: entry.msg.id,
+          action: "lsp_handle_message",
+          result: { ok: true, messages: encoded, should_exit: false, exit_code: 1 },
+          durationMs: 2,
+        },
+      });
+      return req;
+    };
+
+    const drainIdeLspBootstrap = async (diagsByUri = {}) => {
+      respondLast("lsp_reset", { ok: true, root_uri: "file:///workspace", file_count: 4 });
+      await flushMicrotasks();
+      let safety = 0;
+      while (findLastPending("lsp_handle_message")) {
+        safety += 1;
+        assert.ok(safety <= 20, "unexpected loop while draining IDE LSP bootstrap");
+        respondLastLsp((req) => {
+          if (req.method === "initialize") {
+            return { jsonrpc: "2.0", id: req.id, result: { capabilities: {} } };
+          }
+          if (req.method === "initialized") {
+            return [];
+          }
+          if (req.method === "textDocument/didOpen") {
+            const uri = req.params.textDocument.uri;
+            return {
+              jsonrpc: "2.0",
+              method: "textDocument/publishDiagnostics",
+              params: { uri, diagnostics: diagsByUri[uri] || [] },
+            };
+          }
+          if (req.method === "textDocument/documentSymbol") {
+            return {
+              jsonrpc: "2.0",
+              id: req.id,
+              result: [
+                {
+                  name: "prod",
+                  detail: "field",
+                  kind: 23,
+                  range: { start: { line: 9, character: 0 }, end: { line: 10, character: 1 } },
+                  selectionRange: { start: { line: 9, character: 0 }, end: { line: 9, character: 4 } },
+                },
+              ],
+            };
+          }
+          throw new Error(`Unexpected LSP bootstrap method: ${req.method}`);
+        });
+        await flushMicrotasks();
+      }
+    };
+
+    // Drain initial IDE LSP bootstrap + Compat initial run cleanly
+    await drainIdeLspBootstrap();
+    tabBtns[1].dispatch("click"); // switch to Compat once to verify initial diff_schemas drain
+    respondLast("diff_schemas", {
+      ok: true,
+      compatible: false,
+      breaking_count: 1,
+      compatible_count: 1,
+      info_count: 0,
+      changes: [
+        {
+          severity: "breaking",
+          kind: "RequiredFieldAdded",
+          path: ["Order", "currency"],
+          old_repr: "absent",
+          new_repr: "string",
+          message: "initial boot compat check",
+        },
+      ],
+      text: "initial compat text",
+      sarif: '{"version":"2.1.0","runs":[]}',
+    });
+    await flushMicrotasks();
+    assert.equal(fakeDocument.getElementById("compat-status-pill").textContent, "BREAKING (1)");
+    tabBtns[0].dispatch("click");
     await flushMicrotasks();
 
     // (1) Stale format_cue write-back in Live vet must be dropped when user edits before reply.
@@ -1347,11 +1468,755 @@ server: port: int & >=1 & <=65535
     assert.equal(vetCopyBtnEl.disabled, false);
     vetCopyBtnEl.dispatch("click");
     assert.equal(copiedTexts[copiedTexts.length - 1], '{"fresh":99}');
+
+    // (5) Multi-File IDE LSP flow + cross-tab definition jump + Trim Proof +
+    //     stale format/trim/diff_schemas write-back rejection.
+    const ideFileTabsEl = fakeDocument.getElementById("ide-file-tabs");
+    const ideActivePathEl = fakeDocument.getElementById("ide-active-path");
+    const ideCursorPosEl = fakeDocument.getElementById("ide-cursor-pos");
+    const ideEditorEl = fakeDocument.getElementById("ide-editor");
+    const ideStatusEl = fakeDocument.getElementById("ide-status-pill");
+    const ideDiagnosticsBodyEl = fakeDocument.getElementById("ide-diagnostics-body");
+    const ideSymbolsListEl = fakeDocument.getElementById("ide-symbols-list");
+    const ideInspectorOutputEl = fakeDocument.getElementById("ide-inspector-output");
+    const ideProofBadgeEl = fakeDocument.getElementById("ide-proof-badge");
+    const ideTrimDiffPreEl = fakeDocument.getElementById("ide-trim-diff-pre");
+    const ideApplyTrimBtnEl = fakeDocument.getElementById("btn-ide-apply-trim");
+
+    // 5a. Reset workspace on the post-restart worker -> auto-syncs LSP cleanly
+    fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+    await drainIdeLspBootstrap();
+    assert.equal(ideFileTabsEl.childElementCount, 4, "multi_pkg workspace must render 4 file tabs");
+    assert.equal(ideActivePathEl.textContent, "/workspace/app/main.cue");
+    assert.equal(ideStatusEl.textContent, "LSP Ready (0 err)");
+    assert.ok(ideSymbolsListEl.childElementCount >= 1);
+
+    // 5b. Live didChange -> publishDiagnostics marks tab & table; valid edit clears it
+    ideEditorEl.value += "\n// edited\n";
+    ideEditorEl.dispatch("input");
+    clock.advance(200);
+    await flushMicrotasks();
+    const changeReq = respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/didChange");
+      return {
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: {
+          uri: "file:///workspace/app/main.cue",
+          diagnostics: [
+            {
+              range: { start: { line: 9, character: 1 }, end: { line: 9, character: 10 } },
+              severity: 1,
+              source: "cuesmith",
+              message: "port conflict",
+            },
+          ],
+        },
+      };
+    });
+    assert.equal(changeReq.method, "textDocument/didChange");
+    await flushMicrotasks();
+    respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/documentSymbol");
+      return { jsonrpc: "2.0", id: req.id, result: [] };
+    });
+    await flushMicrotasks();
+    assert.equal(ideStatusEl.textContent, "1 Diagnostic");
+    assert.equal(ideDiagnosticsBodyEl.childElementCount, 1);
+    assert.ok(
+      ideFileTabsEl.children.some((b) => b.classList.contains("has-error")),
+      "file tab with diagnostic must get has-error class",
+    );
+
+    // 5c. Cross-tab textDocument/definition jump from app/main.cue into schema/service.cue
+    fakeDocument.getElementById("btn-ide-definition").dispatch("click");
+    await flushMicrotasks();
+    respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/definition");
+      return {
+        jsonrpc: "2.0",
+        id: req.id,
+        result: [
+          {
+            uri: "file:///workspace/schema/service.cue",
+            range: { start: { line: 5, character: 0 }, end: { line: 5, character: 8 } },
+          },
+        ],
+      };
+    });
+    await flushMicrotasks();
+    // Jumping to a new file triggers refreshActiveSymbols()
+    respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/documentSymbol");
+      assert.equal(req.params.textDocument.uri, "file:///workspace/schema/service.cue");
+      return {
+        jsonrpc: "2.0",
+        id: req.id,
+        result: [
+          {
+            name: "#Service",
+            detail: "definition",
+            kind: 23,
+            range: { start: { line: 5, character: 0 }, end: { line: 14, character: 1 } },
+            selectionRange: { start: { line: 5, character: 0 }, end: { line: 5, character: 8 } },
+          },
+        ],
+      };
+    });
+    await flushMicrotasks();
+    assert.equal(
+      ideActivePathEl.textContent,
+      "/workspace/schema/service.cue",
+      "definition jump must switch active file tab to schema/service.cue",
+    );
+    assert.match(ideEditorEl.value, /#Service:/);
+    assert.equal(ideCursorPosEl.textContent, "Ln 6, Col 1");
+    assert.ok(ideEditorEl.selectionStart > 0, "definition jump must move editor cursor offset");
+    assert.match(ideInspectorOutputEl.textContent, /\/workspace\/schema\/service\.cue:6:1/);
+
+    // 5d. Stale IDE formatting write-back rejection
+    fakeDocument.getElementById("btn-ide-format").dispatch("click");
+    await flushMicrotasks();
+    ideEditorEl.value = "package schema\n#Port: 9090 // user edit during format\n";
+    ideEditorEl.dispatch("input");
+    respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/formatting");
+      return {
+        jsonrpc: "2.0",
+        id: req.id,
+        result: [
+          {
+            range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } },
+            newText: "STALE_FORMATTED_TEXT\n",
+          },
+        ],
+      };
+    });
+    await flushMicrotasks();
+    assert.equal(
+      ideEditorEl.value,
+      "package schema\n#Port: 9090 // user edit during format\n",
+      "stale ide formatting must not overwrite newer user edit",
+    );
+    assert.equal(ideStatusEl.textContent, "Format Stale (discarded)");
+    clock.advance(200);
+    await flushMicrotasks();
+    respondLastLsp(() => []);
+    await flushMicrotasks();
+    respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
+    await flushMicrotasks();
+
+    // 5e. Stale trim_workspace write-back rejection
+    fakeDocument.getElementById("btn-ide-trim").dispatch("click");
+    assert.equal(ideProofBadgeEl.textContent, "Trimming & Proving…");
+    ideEditorEl.value = "package schema\n#Port: 9091 // user edit during trim\n";
+    ideEditorEl.dispatch("input");
+    respondLast("trim_workspace", {
+      ok: true,
+      changed: true,
+      proof_verified: true,
+      probes_used: 3,
+      files: [
+        {
+          path: "/workspace/app/main.cue",
+          changed: true,
+          proof_verified: true,
+          removed_paths: ["prod.port"],
+          trimmed: "STALE_TRIMMED\n",
+          diff: "--- stale\n+++ stale\n",
+        },
+      ],
+    });
+    await flushMicrotasks();
+    assert.equal(ideProofBadgeEl.textContent, "Stale (discarded)");
+    assert.equal(ideApplyTrimBtnEl.disabled, true);
+    assert.ok(!ideTrimDiffPreEl.textContent.includes("STALE_TRIMMED"));
+    clock.advance(200);
+    await flushMicrotasks();
+    respondLastLsp(() => []);
+    await flushMicrotasks();
+    respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
+    await flushMicrotasks();
+
+    // 5f. Non-stale Trim Proof + Apply Trimmed flow
+    fakeDocument.getElementById("btn-ide-trim").dispatch("click");
+    respondLast("trim_workspace", {
+      ok: true,
+      changed: true,
+      proof_verified: true,
+      probes_used: 4,
+      files: [
+        {
+          path: "/workspace/schema/service.cue",
+          changed: true,
+          proof_verified: true,
+          removed_paths: ["prod.proto"],
+          trimmed: "package schema\n#Port: 9091 // trimmed cleanly\n",
+          diff: "--- a//workspace/schema/service.cue\n+++ b//workspace/schema/service.cue\n-proto: \"https\"\n",
+        },
+      ],
+    });
+    await flushMicrotasks();
+    assert.equal(ideProofBadgeEl.textContent, "Equivalence Proven (4 probes)");
+    assert.match(ideTrimDiffPreEl.textContent, /Removed: prod\.proto/);
+    assert.equal(ideApplyTrimBtnEl.disabled, false);
+
+    ideApplyTrimBtnEl.dispatch("click");
+    assert.equal(ideProofBadgeEl.textContent, "Applied (1 file)");
+    assert.equal(ideApplyTrimBtnEl.disabled, true);
+    assert.equal(ideEditorEl.value, "package schema\n#Port: 9091 // trimmed cleanly\n");
+    await drainIdeLspBootstrap();
+
+    // 5g. Stale diff_schemas write-back rejection & SARIF view toggle
+    const compatStatusEl = fakeDocument.getElementById("compat-status-pill");
+    const compatNewEl = fakeDocument.getElementById("compat-new-editor");
+    const compatOutputPreEl = fakeDocument.getElementById("compat-output-pre");
+    const compatChangesBodyEl = fakeDocument.getElementById("compat-changes-body");
+    const compatCopyBtnEl = fakeDocument.getElementById("btn-compat-copy");
+
+    tabBtns[1].dispatch("click");
+    const priorCompatOutput = compatOutputPreEl.textContent;
+    fakeDocument.getElementById("btn-compat-run").dispatch("click");
+    assert.equal(compatStatusEl.textContent, "Comparing…");
+    compatNewEl.value += "\n# edited during diff\n";
+    compatNewEl.dispatch("input");
+    respondLast("diff_schemas", {
+      ok: true,
+      compatible: true,
+      breaking_count: 0,
+      compatible_count: 0,
+      info_count: 0,
+      changes: [],
+      text: "STALE_COMPAT_OUTPUT",
+      sarif: '{"stale":true}',
+    });
+    await flushMicrotasks();
+    assert.equal(compatStatusEl.textContent, "Stale (discarded)");
+    assert.equal(
+      compatOutputPreEl.textContent,
+      priorCompatOutput,
+      "stale diff_schemas must not overwrite compat output pane",
+    );
+
+    // Debounced latest diff_schemas completes cleanly & toggles Human/SARIF
+    clock.advance(200);
+    await flushMicrotasks();
+    respondLast("diff_schemas", {
+      ok: true,
+      compatible: false,
+      breaking_count: 1,
+      compatible_count: 1,
+      info_count: 0,
+      changes: [
+        {
+          severity: "breaking",
+          kind: "RequiredFieldAdded",
+          path: ["Order", "currency"],
+          old_repr: "absent",
+          new_repr: "string",
+          message: "required field added",
+        },
+      ],
+      text: "FRESH_HUMAN_REPORT",
+      sarif: '{"version":"2.1.0","runs":[]}',
+    });
+    await flushMicrotasks();
+    assert.equal(compatStatusEl.textContent, "BREAKING (1)");
+    assert.equal(compatChangesBodyEl.childElementCount, 1);
+    assert.equal(compatOutputPreEl.textContent, "FRESH_HUMAN_REPORT");
+    fakeDocument.getElementById("btn-compat-view-sarif").dispatch("click");
+    assert.equal(compatOutputPreEl.textContent, '{"version":"2.1.0","runs":[]}');
+    assert.equal(compatCopyBtnEl.disabled, false);
+    compatCopyBtnEl.dispatch("click");
+    assert.equal(copiedTexts[copiedTexts.length - 1], '{"version":"2.1.0","runs":[]}');
   }
 }
 
+// 11. lsp_reset + lsp_handle_message (multi-file cue.mod LSP 3.17 + guardrails)
+{
+  const lspFiles = [
+    {
+      path: "/workspace/cue.mod/module.cue",
+      content: 'module: "example.com/studio@v0"\nlanguage: {\n\tversion: "v0.9.0"\n}\n',
+    },
+    {
+      path: "/workspace/schema/service.cue",
+      content: [
+        "package schema",
+        "",
+        "// #Port constrains TCP port.",
+        "#Port: int & >=1 & <=65535",
+        "",
+        "// #Service defines base service contract.",
+        "#Service: {",
+        "\tname: string",
+        "\tport: *8080 | #Port",
+        "}",
+        "",
+      ].join("\n"),
+    },
+    {
+      path: "/workspace/app/main.cue",
+      content: [
+        "package app",
+        "",
+        'import "example.com/studio/schema"',
+        "",
+        "svc: schema.#Service & {",
+        '\tname: "orders-api"',
+        "\tport: 8080",
+        "}",
+        "",
+      ].join("\n"),
+    },
+  ];
+  const rReset = parse(
+    mod.lsp_reset(JSON.stringify(lspFiles), "file:///workspace"),
+    "lsp_reset multi-file cue.mod",
+  );
+  assert.equal(rReset.ok, true);
+  assert.equal(rReset.root_uri, "file:///workspace");
+  assert.equal(rReset.file_count, 3);
+
+  const rpc = (payload, label) => {
+    const env = parse(mod.lsp_handle_message(JSON.stringify(payload)), label);
+    assert.equal(env.ok, true, `${label}: envelope ok`);
+    return env.messages;
+  };
+
+  const initMsgs = rpc(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { rootUri: "file:///workspace", capabilities: {} },
+    },
+    "lsp initialize",
+  );
+  const initReply = initMsgs.find((m) => m.id === 1);
+  assert.ok(initReply && initReply.result && initReply.result.capabilities);
+  assert.equal(initReply.result.capabilities.hoverProvider, true);
+  assert.equal(initReply.result.capabilities.definitionProvider, true);
+  assert.equal(initReply.result.capabilities.referencesProvider, true);
+  assert.equal(initReply.result.capabilities.documentSymbolProvider, true);
+  assert.equal(initReply.result.capabilities.documentFormattingProvider, true);
+  assert.equal(initReply.result.capabilities.codeActionProvider, true);
+
+  const initedMsgs = rpc({ jsonrpc: "2.0", method: "initialized", params: {} }, "lsp initialized");
+  assert.equal(initedMsgs.length, 0);
+
+  for (const f of lspFiles.slice(1)) {
+    const openMsgs = rpc(
+      {
+        jsonrpc: "2.0",
+        method: "textDocument/didOpen",
+        params: {
+          textDocument: {
+            uri: `file://${f.path}`,
+            languageId: "cue",
+            version: 1,
+            text: f.content,
+          },
+        },
+      },
+      `lsp didOpen ${f.path}`,
+    );
+    const diagNotif = openMsgs.find((m) => m.method === "textDocument/publishDiagnostics");
+    assert.ok(diagNotif, `expected publishDiagnostics for ${f.path}`);
+    assert.equal(diagNotif.params.diagnostics.length, 0, `expected 0 diagnostics for ${f.path}`);
+  }
+
+  // Hover on schema.#Service
+  const hoverMsgs = rpc(
+    {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "textDocument/hover",
+      params: {
+        textDocument: { uri: "file:///workspace/app/main.cue" },
+        position: { line: 4, character: 13 },
+      },
+    },
+    "lsp hover",
+  );
+  const hoverReply = hoverMsgs.find((m) => m.id === 2);
+  assert.ok(hoverReply && hoverReply.result && hoverReply.result.contents);
+  assert.equal(hoverReply.result.contents.kind, "markdown");
+  assert.match(hoverReply.result.contents.value, /#Service/);
+  assert.match(hoverReply.result.contents.value, /defines base service contract/);
+
+  // Cross-file definition jump into schema/service.cue
+  const defMsgs = rpc(
+    {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "textDocument/definition",
+      params: {
+        textDocument: { uri: "file:///workspace/app/main.cue" },
+        position: { line: 4, character: 13 },
+      },
+    },
+    "lsp definition",
+  );
+  const defReply = defMsgs.find((m) => m.id === 3);
+  assert.ok(Array.isArray(defReply.result) && defReply.result.length >= 1);
+  assert.equal(defReply.result[0].uri, "file:///workspace/schema/service.cue");
+  assert.equal(defReply.result[0].range.start.line, 6);
+
+  // References across schema/service.cue and app/main.cue
+  const refMsgs = rpc(
+    {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "textDocument/references",
+      params: {
+        textDocument: { uri: "file:///workspace/app/main.cue" },
+        position: { line: 4, character: 13 },
+        context: { includeDeclaration: true },
+      },
+    },
+    "lsp references",
+  );
+  const refReply = refMsgs.find((m) => m.id === 4);
+  assert.ok(Array.isArray(refReply.result) && refReply.result.length >= 2);
+  const refUris = new Set(refReply.result.map((loc) => loc.uri));
+  assert.ok(refUris.has("file:///workspace/schema/service.cue"));
+  assert.ok(refUris.has("file:///workspace/app/main.cue"));
+
+  // Document symbols
+  const symMsgs = rpc(
+    {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "textDocument/documentSymbol",
+      params: { textDocument: { uri: "file:///workspace/app/main.cue" } },
+    },
+    "lsp documentSymbol",
+  );
+  const symReply = symMsgs.find((m) => m.id === 5);
+  assert.ok(Array.isArray(symReply.result) && symReply.result.length >= 1);
+  assert.equal(symReply.result[0].name, "svc");
+
+  // Completion
+  const compMsgs = rpc(
+    {
+      jsonrpc: "2.0",
+      id: 6,
+      method: "textDocument/completion",
+      params: {
+        textDocument: { uri: "file:///workspace/app/main.cue" },
+        position: { line: 5, character: 1 },
+      },
+    },
+    "lsp completion",
+  );
+  const compReply = compMsgs.find((m) => m.id === 6);
+  const compLabels = new Set(compReply.result.items.map((it) => it.label));
+  assert.ok(compLabels.has("schema"));
+  assert.ok(compLabels.has("svc"));
+
+  // didChange: inject conflict -> error diagnostic, then valid unformatted -> 0 diagnostics
+  const badChangeMsgs = rpc(
+    {
+      jsonrpc: "2.0",
+      method: "textDocument/didChange",
+      params: {
+        textDocument: { uri: "file:///workspace/app/main.cue", version: 2 },
+        contentChanges: [
+          {
+            text: 'package app\n\nimport "example.com/studio/schema"\n\nsvc:schema.#Service&{name:"orders-api",port:70000}\n',
+          },
+        ],
+      },
+    },
+    "lsp didChange invalid",
+  );
+  const badDiag = badChangeMsgs.find(
+    (m) => m.method === "textDocument/publishDiagnostics" && m.params.uri === "file:///workspace/app/main.cue",
+  );
+  assert.ok(badDiag && badDiag.params.diagnostics.length >= 1, "didChange invalid must emit diagnostic");
+
+  const unformattedText =
+    'package app\n\nimport "example.com/studio/schema"\n\nsvc:schema.#Service&{\nname:"orders-api"\nport:8080\n}\n';
+  const okChangeMsgs = rpc(
+    {
+      jsonrpc: "2.0",
+      method: "textDocument/didChange",
+      params: {
+        textDocument: { uri: "file:///workspace/app/main.cue", version: 3 },
+        contentChanges: [{ text: unformattedText }],
+      },
+    },
+    "lsp didChange valid unformatted",
+  );
+  const okDiag = okChangeMsgs.find(
+    (m) => m.method === "textDocument/publishDiagnostics" && m.params.uri === "file:///workspace/app/main.cue",
+  );
+  assert.ok(okDiag && okDiag.params.diagnostics.length === 0, "didChange valid must clear diagnostics");
+
+  // Formatting
+  const fmtMsgs = rpc(
+    {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "textDocument/formatting",
+      params: {
+        textDocument: { uri: "file:///workspace/app/main.cue" },
+        options: { tabSize: 2, insertSpaces: false },
+      },
+    },
+    "lsp formatting",
+  );
+  const fmtReply = fmtMsgs.find((m) => m.id === 7);
+  assert.ok(Array.isArray(fmtReply.result) && fmtReply.result.length === 1);
+  assert.match(fmtReply.result[0].newText, /svc: schema\.#Service & \{/);
+
+  // CodeAction (both Trim redundant fields & Format CUE document)
+  const caMsgs = rpc(
+    {
+      jsonrpc: "2.0",
+      id: 8,
+      method: "textDocument/codeAction",
+      params: {
+        textDocument: { uri: "file:///workspace/app/main.cue" },
+        range: { start: { line: 0, character: 0 }, end: { line: 8, character: 0 } },
+        context: { diagnostics: [] },
+      },
+    },
+    "lsp codeAction",
+  );
+  const caReply = caMsgs.find((m) => m.id === 8);
+  assert.ok(Array.isArray(caReply.result));
+  const trimAct = caReply.result.find((a) => a.title === "Trim redundant fields");
+  const fmtAct = caReply.result.find((a) => a.title === "Format CUE document");
+  assert.ok(trimAct, "codeAction must include Trim redundant fields");
+  assert.ok(fmtAct, "codeAction must include Format CUE document");
+
+  // Guardrails: invalid JSON, >64 files, oversized payload
+  const rBadJson = parse(mod.lsp_reset("{bad json", "file:///workspace"), "lsp_reset invalid json");
+  assert.equal(rBadJson.ok, false);
+  assert.equal(rBadJson.errors[0].kind, "InvalidArg");
+
+  const tooManyFiles = Array.from({ length: 65 }, (_, i) => ({
+    path: `/workspace/f${i}.cue`,
+    content: "a: 1\n",
+  }));
+  const rTooMany = parse(
+    mod.lsp_reset(JSON.stringify(tooManyFiles), "file:///workspace"),
+    "lsp_reset >64 files",
+  );
+  assert.equal(rTooMany.ok, false);
+  assert.equal(rTooMany.errors[0].kind, "ResourceLimit");
+
+  const rHugeRoot = parse(
+    mod.lsp_reset("[]", "file:///" + "a".repeat(1048586)),
+    "lsp_reset oversized root_uri",
+  );
+  assert.equal(rHugeRoot.ok, false);
+  assert.equal(rHugeRoot.errors[0].kind, "ResourceLimit");
+
+  const rBadRpc = parse(mod.lsp_handle_message("{not-json"), "lsp_handle_message invalid json");
+  assert.equal(rBadRpc.ok, true);
+  const badRpcErr = typeof rBadRpc.messages[0] === "string" ? JSON.parse(rBadRpc.messages[0]) : rBadRpc.messages[0];
+  assert.equal(badRpcErr.error.code, -32700);
+
+  const rHugeRpc = parse(
+    mod.lsp_handle_message(" ".repeat(1048586)),
+    "lsp_handle_message oversized payload",
+  );
+  assert.equal(rHugeRpc.ok, false);
+  assert.equal(rHugeRpc.errors[0].kind, "ResourceLimit");
+}
+
+// 12. trim_workspace (single-file + multi-file cue.mod package + guardrails)
+{
+  const singleFiles = [
+    {
+      path: "single.cue",
+      content: '#Base: {\n\thost: string\n\tport: *8080 | int\n}\nsvc: #Base & {\n\thost: "api"\n\tport: 8080\n}\n',
+    },
+  ];
+  const tSingle = parse(
+    mod.trim_workspace(JSON.stringify(singleFiles), "single.cue"),
+    "trim_workspace single file",
+  );
+  assert.equal(tSingle.ok, true);
+  assert.equal(tSingle.changed, true);
+  assert.equal(tSingle.proof_verified, true);
+  assert.ok(tSingle.probes_used >= 1);
+  assert.equal(tSingle.files.length, 1);
+  assert.equal(tSingle.files[0].changed, true);
+  assert.equal(tSingle.files[0].proof_verified, true);
+  assert.ok(tSingle.files[0].removed_paths.includes("svc.port"));
+  assert.ok(!tSingle.files[0].trimmed.includes("port: 8080"));
+  assert.ok(tSingle.files[0].diff.includes("--- a/single.cue"));
+  assert.ok(tSingle.files[0].diff.includes("+++ b/single.cue"));
+
+  const multiFiles = [
+    {
+      path: "/workspace/cue.mod/module.cue",
+      content: 'module: "example.com/studio@v0"\nlanguage: {\n\tversion: "v0.9.0"\n}\n',
+    },
+    {
+      path: "/workspace/schema/service.cue",
+      content: "package schema\n\n#Service: {\n\tname: string\n\tport: *8080 | int\n}\n",
+    },
+    {
+      path: "/workspace/app/main.cue",
+      content: 'package app\n\nimport "example.com/studio/schema"\n\nprod: schema.#Service & {\n\tname: "billing"\n\tport: 8080\n}\n',
+    },
+  ];
+  const tMulti = parse(
+    mod.trim_workspace(JSON.stringify(multiFiles), "/workspace/app"),
+    "trim_workspace cue.mod package",
+  );
+  assert.equal(tMulti.ok, true);
+  assert.equal(tMulti.changed, true);
+  assert.equal(tMulti.proof_verified, true);
+  const mainTrimmed = tMulti.files.find((f) => f.path.endsWith("/app/main.cue"));
+  assert.ok(mainTrimmed, "missing /workspace/app/main.cue in trim_workspace result");
+  assert.equal(mainTrimmed.changed, true);
+  assert.equal(mainTrimmed.proof_verified, true);
+  assert.ok(mainTrimmed.removed_paths.includes("prod.port"));
+  assert.ok(mainTrimmed.diff.includes("--- "));
+  assert.ok(mainTrimmed.diff.includes("+++ "));
+
+  // Guardrails: bad JSON, invalid target, oversized payload
+  const tBadJson = parse(mod.trim_workspace("{bad", "single.cue"), "trim_workspace bad json");
+  assert.equal(tBadJson.ok, false);
+  assert.equal(tBadJson.errors[0].kind, "InvalidArg");
+
+  const tBadTarget = parse(
+    mod.trim_workspace(JSON.stringify(singleFiles), "does_not_exist.cue"),
+    "trim_workspace invalid target",
+  );
+  assert.equal(tBadTarget.ok, false);
+  assert.equal(tBadTarget.errors[0].kind, "InvalidArg");
+
+  const tHuge = parse(
+    mod.trim_workspace("[]", "a".repeat(1048586)),
+    "trim_workspace oversized payload",
+  );
+  assert.equal(tHuge.ok, false);
+  assert.equal(tHuge.errors[0].kind, "ResourceLimit");
+}
+
+// 13. diff_schemas_api (OpenAPI 3.0 breaking + SARIF 2.1.0, CUE compat, JSON Schema -d, guardrails)
+{
+  const oaOld = [
+    'openapi: "3.0.3"',
+    "info:",
+    "  title: Order API",
+    '  version: "1.0.0"',
+    "paths: {}",
+    "components:",
+    "  schemas:",
+    "    Order:",
+    "      type: object",
+    "      additionalProperties: false",
+    "      required: [id, status]",
+    "      properties:",
+    "        id: { type: string }",
+    "        status: { type: string, enum: [PENDING, CONFIRMED] }",
+  ].join("\n");
+  const oaNew = [
+    'openapi: "3.0.3"',
+    "info:",
+    "  title: Order API",
+    '  version: "2.0.0"',
+    "paths: {}",
+    "components:",
+    "  schemas:",
+    "    Order:",
+    "      type: object",
+    "      additionalProperties: false",
+    "      required: [id, status, currency]",
+    "      properties:",
+    "        id: { type: string }",
+    "        status: { type: string, enum: [CONFIRMED] }",
+    "        currency: { type: string }",
+  ].join("\n");
+  const dOa = parse(
+    mod.diff_schemas_api(oaOld, oaNew, "openapi", "openapi", ""),
+    "diff_schemas_api openapi breaking",
+  );
+  assert.equal(dOa.ok, true);
+  assert.equal(dOa.compatible, false);
+  assert.ok(dOa.breaking_count >= 1);
+  assert.ok(dOa.changes.some((c) => c.severity === "breaking"));
+  assert.ok(typeof dOa.text === "string" && dOa.text.length > 0);
+  const sarif = JSON.parse(dOa.sarif);
+  assert.equal(sarif.version, "2.1.0");
+  assert.ok(Array.isArray(sarif.runs) && sarif.runs.length === 1);
+  assert.equal(sarif.runs[0].tool.driver.name, "CueSmith");
+  assert.ok(sarif.runs[0].results.some((r) => r.level === "error"));
+
+  // CUE compatible evolution
+  const cueOld = '#Svc: close({ name: string, port: int & >=1024 })\n';
+  const cueNew = '#Svc: close({ name: string, port: int & >=1, env?: "dev" | "prod" })\n';
+  const dCue = parse(
+    mod.diff_schemas_api(cueOld, cueNew, "cue", "cue", "#Svc"),
+    "diff_schemas_api cue compatible",
+  );
+  assert.equal(dCue.ok, true);
+  assert.equal(dCue.compatible, true);
+  assert.equal(dCue.breaking_count, 0);
+  assert.ok(dCue.compatible_count >= 1);
+
+  // JSON Schema -d diff
+  const jsOld = JSON.stringify({
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    properties: { endpoint: { $ref: "#/$defs/Endpoint" } },
+    $defs: {
+      Endpoint: {
+        type: "object",
+        additionalProperties: false,
+        required: ["host"],
+        properties: { host: { type: "string" } },
+      },
+    },
+  });
+  const jsNew = JSON.stringify({
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    properties: { endpoint: { $ref: "#/$defs/Endpoint" } },
+    $defs: {
+      Endpoint: {
+        type: "object",
+        additionalProperties: false,
+        required: ["host"],
+        properties: { host: { type: "string" }, tls: { type: "boolean" } },
+      },
+    },
+  });
+  const dJs = parse(
+    mod.diff_schemas_api(jsOld, jsNew, "json-schema", "json-schema", "#Endpoint"),
+    "diff_schemas_api json-schema -d #Endpoint",
+  );
+  assert.equal(dJs.ok, true);
+  assert.equal(dJs.compatible, true);
+  assert.ok(dJs.compatible_count >= 1);
+  assert.ok(dJs.changes.some((c) => c.path.includes("tls")));
+
+  // Guardrails: invalid format, oversized payload
+  const dBadFmt = parse(
+    mod.diff_schemas_api("a: 1", "a: 1", "graphql", "cue", ""),
+    "diff_schemas_api invalid format",
+  );
+  assert.equal(dBadFmt.ok, false);
+  assert.equal(dBadFmt.errors[0].kind, "InvalidArg");
+
+  const dHuge = parse(
+    mod.diff_schemas_api("a: 1", "a: " + "1".repeat(1048586), "cue", "cue", ""),
+    "diff_schemas_api oversized payload",
+  );
+  assert.equal(dHuge.ok, false);
+  assert.equal(dHuge.errors[0].kind, "ResourceLimit");
+}
+
 console.log(
-  `PASS: All ${expectedNames.length} ESM exports, lattice inspector, schema round-trips, input/output byte limits, format depth guards, stale write-back rejection, timeout recovery, worker retry cap, and 4 guardrail stress presets verified.`,
+  `PASS: All ${expectedNames.length} ESM exports, LSP 3.17 multi-file workspace, trim equivalence proof, schema diff & SARIF 2.1.0, lattice inspector, schema round-trips, input/output byte limits, format depth guards, stale write-back rejection, timeout recovery, worker retry cap, and 4 guardrail stress presets verified.`,
 );
 """
 

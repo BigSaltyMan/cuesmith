@@ -540,3 +540,321 @@ test "preset_matches_expected_guardrail rejects non-depth SyntaxError containing
     ]),
   )
 }
+
+///|
+test "lsp_handle_message lazily creates server and handles JSON-RPC errors" {
+  let bad_json = @studio.lsp_handle_message("{not json")
+  assert_true(bad_json.contains("\"ok\":true"))
+  assert_true(bad_json.contains("\"messages\":[{"))
+  assert_true(bad_json.contains("-32700"))
+  assert_true(bad_json.contains("\"should_exit\":false"))
+  assert_true(bad_json.contains("\"exit_code\":1"))
+}
+
+///|
+test "lsp_reset and lsp_handle_message support multi-file cue.mod LSP lifecycle" {
+  let files_arr =
+    #|[{"path":"/workspace/cue.mod/module.cue","content":"module: \"example.com/studio\"\nlanguage: version: \"v0.10.0\"\n"},
+    #| {"path":"/workspace/schema/service.cue","content":"package schema\n\n#Service: {\n  host: string\n  port: int & >=1 & <=65535\n}\n"},
+    #| {"path":"/workspace/app/main.cue","content":"package app\n\nimport \"example.com/studio/schema\"\n\nweb: schema.#Service & {\n  host: \"localhost\"\n  port: 8080\n}\n"}]
+  let reset_ok = @studio.lsp_reset(files_arr, "")
+  assert_true(reset_ok.contains("\"ok\":true"))
+  assert_true(reset_ok.contains("\"root_uri\":\"file:///workspace\""))
+  assert_true(reset_ok.contains("\"file_count\":3"))
+
+  let init_res = @studio.lsp_handle_message(
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"capabilities\":{}}}",
+  )
+  assert_true(init_res.contains("\"ok\":true"))
+  assert_true(init_res.contains("\"capabilities\""))
+  assert_true(init_res.contains("\"should_exit\":false"))
+
+  let initialized_res = @studio.lsp_handle_message(
+    "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
+  )
+  assert_true(initialized_res.contains("\"ok\":true"))
+  assert_true(initialized_res.contains("\"messages\":[]"))
+
+  let main_json = "package app\\n\\nimport \\\"example.com/studio/schema\\\"\\n\\nweb: schema.#Service & {\\n  host: \\\"localhost\\\"\\n  port: 99999\\n}"
+  let did_open_res = @studio.lsp_handle_message(
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/app/main.cue\",\"languageId\":\"cue\",\"version\":1,\"text\":\"\{main_json}\"}}}",
+  )
+  assert_true(did_open_res.contains("\"ok\":true"))
+  assert_true(did_open_res.contains("publishDiagnostics"))
+  assert_true(did_open_res.contains("file:///workspace/app/main.cue"))
+
+  let def_res = @studio.lsp_handle_message(
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/app/main.cue\"},\"position\":{\"line\":4,\"character\":13}}}",
+  )
+  assert_true(def_res.contains("\"ok\":true"))
+  assert_true(def_res.contains("file:///workspace/schema/service.cue"))
+
+  let shutdown_res = @studio.lsp_handle_message(
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}",
+  )
+  assert_true(shutdown_res.contains("\"ok\":true"))
+  assert_true(shutdown_res.contains("\"should_exit\":false"))
+
+  let exit_res = @studio.lsp_handle_message(
+    "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}",
+  )
+  assert_true(exit_res.contains("\"ok\":true"))
+  assert_true(exit_res.contains("\"should_exit\":true"))
+  assert_true(exit_res.contains("\"exit_code\":0"))
+
+  // Also test JSON object map input and custom trimmed root_uri
+  let reset_obj = @studio.lsp_reset(
+    "{\"/custom/a.cue\":\"x: 1\\n\"}", "  file:///custom  ",
+  )
+  assert_true(reset_obj.contains("\"ok\":true"))
+  assert_true(reset_obj.contains("\"root_uri\":\"file:///custom\""))
+  assert_true(reset_obj.contains("\"file_count\":1"))
+}
+
+///|
+test "lsp_reset and lsp_handle_message reject invalid inputs and enforce guardrails" {
+  let bad_json = @studio.lsp_reset("{bad", "")
+  assert_true(bad_json.contains("\"ok\":false"))
+  assert_true(bad_json.contains("\"kind\":\"InvalidArg\""))
+
+  let non_container = @studio.lsp_reset("123", "")
+  assert_true(non_container.contains("\"ok\":false"))
+  assert_true(non_container.contains("\"kind\":\"InvalidArg\""))
+
+  let missing_content = @studio.lsp_reset("[{\"path\":\"a.cue\"}]", "")
+  assert_true(missing_content.contains("\"ok\":false"))
+  assert_true(missing_content.contains("\"kind\":\"InvalidArg\""))
+
+  let non_string_val = @studio.lsp_reset("{\"a.cue\":42}", "")
+  assert_true(non_string_val.contains("\"ok\":false"))
+  assert_true(non_string_val.contains("\"kind\":\"InvalidArg\""))
+
+  let empty_path = @studio.lsp_reset(
+    "[{\"path\":\"   \",\"content\":\"a: 1\"}]", "",
+  )
+  assert_true(empty_path.contains("\"ok\":false"))
+  assert_true(empty_path.contains("\"kind\":\"InvalidArg\""))
+
+  let nul_path = @studio.lsp_reset("{\"/a\\u0000b.cue\":\"a: 1\"}", "")
+  assert_true(nul_path.contains("\"ok\":false"))
+  assert_true(nul_path.contains("\"kind\":\"InvalidArg\""))
+
+  let nul_root = @studio.lsp_reset("{}", "file:///a\u{00}b")
+  assert_true(nul_root.contains("\"ok\":false"))
+  assert_true(nul_root.contains("\"kind\":\"InvalidArg\""))
+
+  // 65 files exceeds MAX_STUDIO_FILES (64)
+  let sb_65 = StringBuilder()
+  sb_65.write_char('[')
+  for i in 0..<65 {
+    if i > 0 {
+      sb_65.write_char(',')
+    }
+    sb_65.write_string("{\"path\":\"f\{i}.cue\",\"content\":\"x: 1\"}")
+  }
+  sb_65.write_char(']')
+  let too_many = @studio.lsp_reset(sb_65.to_string(), "")
+  assert_true(too_many.contains("\"ok\":false"))
+  assert_true(too_many.contains("\"kind\":\"ResourceLimit\""))
+
+  // Exceeding max_source_bytes on root_uri and json_msg
+  let sb_huge = StringBuilder()
+  for _ in 0..<1_050_000 {
+    sb_huge.write_char('x')
+  }
+  let huge = sb_huge.to_string()
+  let r_root = @studio.lsp_reset("{}", huge)
+  assert_true(r_root.contains("\"ok\":false"))
+  assert_true(r_root.contains("\"kind\":\"ResourceLimit\""))
+
+  let r_msg = @studio.lsp_handle_message(huge)
+  assert_true(r_msg.contains("\"ok\":false"))
+  assert_true(r_msg.contains("\"kind\":\"ResourceLimit\""))
+}
+
+///|
+test "trim_workspace handles single file, multi-file package, directory target, and errors" {
+  // 1. Single standalone file (via JSON object map)
+  let single_files =
+    #|{"/workspace/solo.cue":"#S: { a: \"hi\", b: int | *1 }\nx: #S & { a: \"hi\", b: 1 }\n"}
+  let single_res = @studio.trim_workspace(single_files, "/workspace/solo.cue")
+  assert_true(single_res.contains("\"ok\":true"))
+  assert_true(single_res.contains("\"changed\":true"))
+  assert_true(single_res.contains("\"proof_verified\":true"))
+  assert_true(single_res.contains("\"probes_used\":"))
+  assert_true(single_res.contains("\"removed_paths\":"))
+  assert_true(single_res.contains("\"diff\":"))
+  assert_true(single_res.contains("--- a//workspace/solo.cue"))
+
+  // 2. Multi-file cue.mod workspace targeted by file path and by directory (with backslashes)
+  let pkg_files =
+    #|[{"path":"/workspace/cue.mod/module.cue","content":"module: \"example.com/trim\"\nlanguage: version: \"v0.10.0\"\n"},
+    #| {"path":"/workspace/schema/base.cue","content":"package schema\n\n#Cfg: {\n  name: string\n  env: \"prod\"\n  port: int | *8080\n}\n"},
+    #| {"path":"/workspace/app/prod.cue","content":"package app\n\nimport \"example.com/trim/schema\"\n\napp: schema.#Cfg & {\n  name: \"api\"\n  env: \"prod\"\n  port: 8080\n}\n"}]
+  let pkg_file_res = @studio.trim_workspace(
+    pkg_files, "/workspace/app/prod.cue",
+  )
+  assert_true(pkg_file_res.contains("\"ok\":true"))
+  assert_true(pkg_file_res.contains("\"changed\":true"))
+  assert_true(pkg_file_res.contains("\"proof_verified\":true"))
+  assert_true(pkg_file_res.contains("name: \\\"api\\\""))
+
+  let pkg_dir_res = @studio.trim_workspace(pkg_files, "\\workspace\\app\\")
+  assert_true(pkg_dir_res.contains("\"ok\":true"))
+  assert_true(pkg_dir_res.contains("\"changed\":true"))
+  assert_true(pkg_dir_res.contains("\"proof_verified\":true"))
+
+  // 2b. Sibling files in same package directory without cue.mod
+  let sibling_files =
+    #|[{"path":"pkg/a.cue","content":"package pkg\n#A: { x: 1, y: string }\n"},
+    #| {"path":"pkg/b.cue","content":"package pkg\nv: #A & { x: 1, y: \"ok\" }\n"}]
+  let sib_res = @studio.trim_workspace(sibling_files, "pkg/b.cue")
+  assert_true(sib_res.contains("\"ok\":true"))
+  assert_true(sib_res.contains("\"changed\":true"))
+  assert_true(sib_res.contains("\"proof_verified\":true"))
+
+  // 3. Error & guardrail paths
+  let empty_target = @studio.trim_workspace(single_files, "   ")
+  assert_true(empty_target.contains("\"ok\":false"))
+  assert_true(empty_target.contains("\"kind\":\"InvalidArg\""))
+
+  let nul_target = @studio.trim_workspace(single_files, "/workspace/\u{00}bad")
+  assert_true(nul_target.contains("\"ok\":false"))
+  assert_true(nul_target.contains("\"kind\":\"InvalidArg\""))
+
+  let missing_target = @studio.trim_workspace(
+    single_files, "/workspace/missing.cue",
+  )
+  assert_true(missing_target.contains("\"ok\":false"))
+  assert_true(missing_target.contains("\"kind\":\"InvalidArg\""))
+
+  let empty_ws_dot = @studio.trim_workspace("[]", ".")
+  assert_true(empty_ws_dot.contains("\"ok\":false"))
+  assert_true(empty_ws_dot.contains("\"kind\":\"InvalidArg\""))
+
+  let syntax_err_res = @studio.trim_workspace("{\"a.cue\":\"a: {\"}", "a.cue")
+  assert_true(syntax_err_res.contains("\"ok\":false"))
+  assert_true(syntax_err_res.contains("\"kind\":\"SyntaxError\""))
+}
+
+///|
+test "diff_schemas_api compares CUE, JSON Schema, OpenAPI, and enforces format/limit checks" {
+  // 1. CUE breaking + compatible changes
+  let old_cue =
+    #|#User: {
+    #|  id: int
+    #|  name: string
+    #|  role?: "admin" | "user"
+    #|}
+  let new_cue =
+    #|#User: {
+    #|  id: int
+    #|  email: string
+    #|  role?: "admin" | "user" | "guest"
+    #|}
+  let cue_diff = @studio.diff_schemas_api(
+    old_cue, new_cue, "cue", "cue", "#User",
+  )
+  assert_true(cue_diff.contains("\"ok\":true"))
+  assert_true(cue_diff.contains("\"compatible\":false"))
+  assert_true(cue_diff.contains("\"breaking_count\":"))
+  assert_true(cue_diff.contains("\"compatible_count\":"))
+  assert_true(cue_diff.contains("\"info_count\":"))
+  assert_true(cue_diff.contains("\"old_repr\":"))
+  assert_true(cue_diff.contains("\"new_repr\":"))
+  assert_true(cue_diff.contains("\"severity\":\"breaking\""))
+  assert_true(cue_diff.contains("\"text\":"))
+  assert_true(cue_diff.contains("\"sarif\":"))
+  assert_true(cue_diff.contains("2.1.0"))
+
+  // 2. JSON Schema compatible widening (empty def_name + auto/json-schema)
+  let old_js =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "object",
+    #|  "additionalProperties": false,
+    #|  "required": ["id"],
+    #|  "properties": {
+    #|    "id": { "type": "integer" }
+    #|  }
+    #|}
+  let new_js =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "object",
+    #|  "additionalProperties": false,
+    #|  "required": ["id"],
+    #|  "properties": {
+    #|    "id": { "type": "integer" },
+    #|    "nick": { "type": "string" }
+    #|  }
+    #|}
+  let js_diff = @studio.diff_schemas_api(
+    old_js, new_js, "json-schema", "auto", "",
+  )
+  assert_true(js_diff.contains("\"ok\":true"))
+  assert_true(js_diff.contains("\"compatible\":true"))
+  assert_true(js_diff.contains("\"breaking_count\":0"))
+
+  // 3. OpenAPI 3.0 breaking change
+  let old_oa =
+    #|{
+    #|  "openapi": "3.0.3",
+    #|  "info": { "title": "API", "version": "1.0.0" },
+    #|  "components": {
+    #|    "schemas": {
+    #|      "Item": {
+    #|        "type": "object",
+    #|        "required": ["id"],
+    #|        "properties": { "id": { "type": "string" } }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  let new_oa =
+    #|{
+    #|  "openapi": "3.0.3",
+    #|  "info": { "title": "API", "version": "2.0.0" },
+    #|  "components": {
+    #|    "schemas": {
+    #|      "Item": {
+    #|        "type": "object",
+    #|        "required": ["id", "tenant"],
+    #|        "properties": {
+    #|          "id": { "type": "string" },
+    #|          "tenant": { "type": "string" }
+    #|        }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  let oa_diff = @studio.diff_schemas_api(
+    old_oa, new_oa, "openapi", "openapi", "Item",
+  )
+  assert_true(oa_diff.contains("\"ok\":true"))
+  assert_true(oa_diff.contains("\"compatible\":false"))
+  assert_true(oa_diff.contains("RequiredFieldAdded"))
+
+  // 4. Invalid format & max_source_bytes guardrails
+  let bad_fmt = @studio.diff_schemas_api("a: 1", "a: 1", "toml", "cue", "")
+  assert_true(bad_fmt.contains("\"ok\":false"))
+  assert_true(bad_fmt.contains("\"kind\":\"InvalidArg\""))
+
+  let bad_new_fmt = @studio.diff_schemas_api("a: 1", "a: 1", "", "xml", "")
+  assert_true(bad_new_fmt.contains("\"ok\":false"))
+  assert_true(bad_new_fmt.contains("\"kind\":\"InvalidArg\""))
+
+  let sb_huge = StringBuilder()
+  for _ in 0..<1_050_000 {
+    sb_huge.write_char('a')
+  }
+  let r_big = @studio.diff_schemas_api(
+    "a: 1",
+    "a: 1",
+    "cue",
+    "cue",
+    sb_huge.to_string(),
+  )
+  assert_true(r_big.contains("\"ok\":false"))
+  assert_true(r_big.contains("\"kind\":\"ResourceLimit\""))
+}

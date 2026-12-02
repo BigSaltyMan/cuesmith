@@ -2165,6 +2165,692 @@ pub fn stress_preset(preset_name : String) -> String {
   w.finish()
 }
 
+// ============================================================================
+// Multi-File LSP, Workspace Trim, and Cross-Format Schema Diff APIs
+// ============================================================================
+
+///|
+/// Maximum virtual workspace files accepted by `lsp_reset` and `trim_workspace`.
+const MAX_STUDIO_FILES : Int32 = 64
+
+///|
+/// Stateful LSP server instance retained across `lsp_reset` and
+/// `lsp_handle_message` calls within the Studio WASM/JS worker.
+let studio_lsp_server : Ref[@lsp.LspServer?] = { val: None, }
+
+///|
+fn contains_nul(s : String) -> Bool {
+  for ch in s {
+    if ch == '\u{0000}' {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn is_ascii_alpha(ch : Char) -> Bool {
+  (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+}
+
+///|
+fn normalize_ws_path(path : String) -> String {
+  let slash_buf = StringBuilder()
+  for ch in path {
+    if ch == '\\' {
+      slash_buf.write_char('/')
+    } else {
+      slash_buf.write_char(ch)
+    }
+  }
+  let slash = slash_buf.to_string()
+  if slash.is_empty() {
+    return "."
+  }
+  let chars = slash.to_array()
+  let (prefix, rest_start) = if chars.length() >= 2 &&
+    is_ascii_alpha(chars[0]) &&
+    chars[1] == ':' &&
+    (chars.length() == 2 || chars[2] == '/') {
+    let p = StringBuilder()
+    p.write_char(chars[0])
+    p.write_string(":/")
+    let start = if chars.length() >= 3 { 3 } else { 2 }
+    (p.to_string(), start)
+  } else if chars[0] == '/' {
+    ("/", 1)
+  } else {
+    ("", 0)
+  }
+  let segs : Array[String] = []
+  let seg_buf = StringBuilder()
+  for i in rest_start..<chars.length() {
+    if chars[i] == '/' {
+      segs.push(seg_buf.to_string())
+      seg_buf.reset()
+    } else {
+      seg_buf.write_char(chars[i])
+    }
+  }
+  segs.push(seg_buf.to_string())
+  let stack : Array[String] = []
+  for seg in segs {
+    if seg.is_empty() || seg == "." {
+      continue
+    }
+    if seg == ".." {
+      if !stack.is_empty() && stack[stack.length() - 1] != ".." {
+        let _ = stack.pop()
+      } else if prefix.is_empty() {
+        stack.push("..")
+      }
+    } else {
+      stack.push(seg)
+    }
+  }
+  if prefix.is_empty() {
+    if stack.is_empty() {
+      "."
+    } else {
+      stack.join("/")
+    }
+  } else if stack.is_empty() {
+    prefix
+  } else {
+    let joined = stack.join("/")
+    "\{prefix}\{joined}"
+  }
+}
+
+///|
+fn parent_dir_of_norm(norm_path : String) -> String? {
+  if norm_path == "." || norm_path == "/" {
+    return None
+  }
+  let chars = norm_path.to_array()
+  if chars.length() == 3 &&
+    is_ascii_alpha(chars[0]) &&
+    chars[1] == ':' &&
+    chars[2] == '/' {
+    return None
+  }
+  let mut last_slash = -1
+  for i, ch in chars {
+    if ch == '/' {
+      last_slash = i
+    }
+  }
+  if last_slash < 0 {
+    return Some(".")
+  }
+  if last_slash == 0 {
+    return Some("/")
+  }
+  if last_slash == 2 && is_ascii_alpha(chars[0]) && chars[1] == ':' {
+    let buf = StringBuilder()
+    buf.write_char(chars[0])
+    buf.write_string(":/")
+    return Some(buf.to_string())
+  }
+  let buf = StringBuilder()
+  for i in 0..<last_slash {
+    buf.write_char(chars[i])
+  }
+  Some(buf.to_string())
+}
+
+///|
+fn join_ws_path(dir : String, child : String) -> String {
+  if dir == "." {
+    normalize_ws_path(child)
+  } else if dir.has_suffix("/") {
+    normalize_ws_path("\{dir}\{child}")
+  } else {
+    normalize_ws_path("\{dir}/\{child}")
+  }
+}
+
+///|
+fn validate_workspace_file_path(
+  path : String,
+) -> Result[Unit, Array[@eval.CueError]] {
+  if trim_ws(path).is_empty() {
+    return Err([
+      @eval.CueError::new(InvalidArg, "workspace file path must not be empty"),
+    ])
+  }
+  if contains_nul(path) {
+    return Err([
+      @eval.CueError::new(
+        InvalidArg,
+        "workspace file path must not contain NUL byte",
+      ),
+    ])
+  }
+  Ok(())
+}
+
+///|
+fn parse_workspace_files(
+  files_json : String,
+  extra_sources : Array[String],
+  limits : @eval.EvalLimits,
+) -> Result[Array[(String, String)], Array[@eval.CueError]] {
+  let parsed = match @lsp.JsonValue::parse(files_json) {
+    Ok(v) => v
+    Err(msg) =>
+      return Err([@eval.CueError::new(InvalidArg, "invalid files_json: \{msg}")])
+  }
+  let entries : Array[(String, String)] = []
+  match parsed {
+    JArray(items) => {
+      if items.length() > MAX_STUDIO_FILES {
+        return Err([
+          @eval.CueError::new(
+            ResourceLimit,
+            "workspace file count (\{items.length()}) exceeds limit (\{MAX_STUDIO_FILES})",
+          ),
+        ])
+      }
+      for item in items {
+        match item {
+          JObject(_) => {
+            let path = match item.get("path") {
+              Some(JString(p)) => p
+              _ =>
+                return Err([
+                  @eval.CueError::new(
+                    InvalidArg,
+                    "each workspace file entry must have a string \"path\" field",
+                  ),
+                ])
+            }
+            let content = match item.get("content") {
+              Some(JString(c)) => c
+              _ =>
+                return Err([
+                  @eval.CueError::new(
+                    InvalidArg,
+                    "each workspace file entry must have a string \"content\" field",
+                  ),
+                ])
+            }
+            match validate_workspace_file_path(path) {
+              Err(errs) => return Err(errs)
+              Ok(_) => ()
+            }
+            entries.push((path, content))
+          }
+          _ =>
+            return Err([
+              @eval.CueError::new(
+                InvalidArg,
+                "each workspace file entry must be a JSON object with \"path\" and \"content\"",
+              ),
+            ])
+        }
+      }
+    }
+    JObject(pairs) => {
+      if pairs.length() > MAX_STUDIO_FILES {
+        return Err([
+          @eval.CueError::new(
+            ResourceLimit,
+            "workspace file count (\{pairs.length()}) exceeds limit (\{MAX_STUDIO_FILES})",
+          ),
+        ])
+      }
+      for pair in pairs {
+        let (path, val) = pair
+        match validate_workspace_file_path(path) {
+          Err(errs) => return Err(errs)
+          Ok(_) => ()
+        }
+        match val {
+          JString(content) => entries.push((path, content))
+          _ => {
+            let preview = sanitize_short_arg(path, MAX_DIAG_ARG_CHARS)
+            return Err([
+              @eval.CueError::new(
+                InvalidArg,
+                "workspace file content for `\{preview}` must be a string",
+              ),
+            ])
+          }
+        }
+      }
+    }
+    _ =>
+      return Err([
+        @eval.CueError::new(
+          InvalidArg,
+          "files_json must be a JSON array of {path, content} objects or a JSON {path: content} object",
+        ),
+      ])
+  }
+  let all_sources : Array[String] = []
+  for s in extra_sources {
+    all_sources.push(s)
+  }
+  for entry in entries {
+    all_sources.push(entry.0)
+    all_sources.push(entry.1)
+  }
+  match check_sources_bytes(all_sources, limits) {
+    Err(errs) => return Err(errs)
+    Ok(_) => ()
+  }
+  Ok(entries)
+}
+
+///|
+/// Resets the stateful Studio `LspServer` with a virtual `MemoryFs` workspace
+/// parsed from `files_json` and `root_uri` (defaults to `"file:///workspace"`).
+#export_name("lsp_reset")
+pub fn lsp_reset(files_json : String, root_uri : String) -> String {
+  let limits = @eval.EvalLimits::default()
+  match check_sources_bytes([files_json, root_uri], limits) {
+    Err(errs) => return json_error_envelope(errs, limits)
+    Ok(_) => ()
+  }
+  if contains_nul(root_uri) {
+    return json_single_error(
+      InvalidArg,
+      "root_uri must not contain NUL byte",
+      limits,
+    )
+  }
+  let entries = match parse_workspace_files(files_json, [root_uri], limits) {
+    Ok(e) => e
+    Err(errs) => return json_error_envelope(errs, limits)
+  }
+  let trimmed_root = trim_ws(root_uri)
+  let eff_root = if trimmed_root.is_empty() {
+    "file:///workspace"
+  } else {
+    trimmed_root
+  }
+  let mem = @modsys.MemoryFs::new()
+  for entry in entries {
+    mem.add_file(entry.0, entry.1)
+  }
+  studio_lsp_server.val = Some(
+    @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri=eff_root, limits~),
+  )
+  let w = BoundedJsonWriter::new(limits)
+  w.write_raw_string("{\"ok\":true,\"root_uri\":")
+  w.write_json_string(eff_root)
+  w.write_raw_string(",\"file_count\":")
+  w.write_raw_string(entries.length().to_string())
+  w.write_raw_char('}')
+  w.finish()
+}
+
+///|
+/// Dispatches a single JSON-RPC 2.0 message string to the active Studio
+/// `LspServer` (lazily creating one if `lsp_reset` has not been called yet).
+#export_name("lsp_handle_message")
+pub fn lsp_handle_message(json_msg : String) -> String {
+  let limits = @eval.EvalLimits::default()
+  match check_sources_bytes([json_msg], limits) {
+    Err(errs) => return json_error_envelope(errs, limits)
+    Ok(_) => ()
+  }
+  let server = match studio_lsp_server.val {
+    Some(s) => s
+    None => {
+      let s = @lsp.LspServer::new(limits~)
+      studio_lsp_server.val = Some(s)
+      s
+    }
+  }
+  let msgs = server.handle_json(json_msg)
+  let w = BoundedJsonWriter::new(limits)
+  w.write_raw_string("{\"ok\":true,\"messages\":[")
+  for i, msg in msgs {
+    if w.exceeded {
+      break
+    }
+    if i > 0 {
+      w.write_raw_char(',')
+    }
+    w.write_raw_string(msg)
+  }
+  w.write_raw_string("],\"should_exit\":")
+  w.write_raw_string(if server.should_exit() { "true" } else { "false" })
+  w.write_raw_string(",\"exit_code\":")
+  w.write_raw_string(server.exit_code().to_string())
+  w.write_raw_char('}')
+  w.finish()
+}
+
+///|
+fn trim_err_to_cue(err : @trim.TrimError) -> @eval.CueError {
+  let kind : @eval.CueErrorKind = match err.kind {
+    SyntaxError => SyntaxError
+    ResourceLimit => ResourceLimit
+    EvalError | EquivalenceProofFailed => InvalidOp
+    ModuleError => InvalidArg
+  }
+  @eval.CueError::new(kind, err.format(), span?=err.span)
+}
+
+///|
+fn has_cue_mod_in_ancestors(fs : @modsys.ModuleFs, start_dir : String) -> Bool {
+  let mut cur : String? = Some(start_dir)
+  while cur is Some(dir) {
+    let cue_mod = join_ws_path(dir, "cue.mod")
+    match (fs.path_kind)(cue_mod) {
+      Ok(Dir) => return true
+      _ => ()
+    }
+    cur = parent_dir_of_norm(dir)
+  }
+  false
+}
+
+///|
+fn dir_contains_files_in_map(
+  file_map : Map[String, String],
+  norm_dir : String,
+) -> Bool {
+  if file_map.is_empty() {
+    return false
+  }
+  if norm_dir == "." {
+    for p, _ in file_map {
+      if !p.has_prefix("/") {
+        return true
+      }
+    }
+    return false
+  }
+  if norm_dir == "/" {
+    for p, _ in file_map {
+      if p.has_prefix("/") {
+        return true
+      }
+    }
+    return false
+  }
+  let prefix = if norm_dir.has_suffix("/") { norm_dir } else { "\{norm_dir}/" }
+  for p, _ in file_map {
+    if p.has_prefix(prefix) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Trims redundant fields from a virtual workspace file or package directory
+/// loaded from `files_json`, returning proof metadata and unified diffs.
+#export_name("trim_workspace")
+pub fn trim_workspace(files_json : String, target_path : String) -> String {
+  let limits = @eval.EvalLimits::default()
+  match check_sources_bytes([files_json, target_path], limits) {
+    Err(errs) => return json_error_envelope(errs, limits)
+    Ok(_) => ()
+  }
+  if contains_nul(target_path) {
+    return json_single_error(
+      InvalidArg,
+      "target_path must not contain NUL byte",
+      limits,
+    )
+  }
+  let trimmed_target = trim_ws(target_path)
+  if trimmed_target.is_empty() {
+    return json_single_error(
+      InvalidArg,
+      "target_path must not be empty",
+      limits,
+    )
+  }
+  let entries = match parse_workspace_files(files_json, [target_path], limits) {
+    Ok(e) => e
+    Err(errs) => return json_error_envelope(errs, limits)
+  }
+  let mem = @modsys.MemoryFs::new()
+  let file_map : Map[String, String] = Map([])
+  for entry in entries {
+    mem.add_file(entry.0, entry.1)
+    file_map[normalize_ws_path(entry.0)] = entry.1
+  }
+  let norm_target = normalize_ws_path(trimmed_target)
+  let fs = mem.to_module_fs()
+  let options : @trim.TrimOptions = {
+    max_probes: @trim.DEFAULT_MAX_TRIM_PROBES,
+    limits,
+  }
+  let trim_res : Result[@trim.TrimResult, Array[@trim.TrimError]] = match
+    file_map.get(norm_target) {
+    Some(content) => {
+      let parent = parent_dir_of_norm(norm_target).unwrap_or(".")
+      let (has_pkg_clause, pkg_name_opt) : (Bool, String?) = match
+        @syntax.parse_file(content) {
+        Ok(ast) =>
+          match ast.package_clause {
+            Some(pc) => (true, Some(pc.name))
+            None => (false, None)
+          }
+        Err(_) => (false, None)
+      }
+      let mut has_sibling_cue = false
+      for p, _ in file_map {
+        if p != norm_target &&
+          p.has_suffix(".cue") &&
+          parent_dir_of_norm(p).unwrap_or(".") == parent {
+          has_sibling_cue = true
+          break
+        }
+      }
+      if has_pkg_clause ||
+        has_sibling_cue ||
+        has_cue_mod_in_ancestors(fs, parent) {
+        @trim.trim_package(fs, parent, pkg_name?=pkg_name_opt, options~)
+      } else {
+        @trim.trim_sources([(norm_target, content)], options~)
+      }
+    }
+    None =>
+      match (fs.path_kind)(norm_target) {
+        Ok(Dir) if dir_contains_files_in_map(file_map, norm_target) =>
+          @trim.trim_package(fs, norm_target, options~)
+        _ => {
+          let preview = sanitize_short_arg(trimmed_target, MAX_DIAG_ARG_CHARS)
+          return json_single_error(
+            InvalidArg,
+            "target_path `\{preview}` matches no file or directory in workspace",
+            limits,
+          )
+        }
+      }
+  }
+  let res = match trim_res {
+    Ok(r) => r
+    Err(errs) => return json_error_envelope(errs.map(trim_err_to_cue), limits)
+  }
+  let w = BoundedJsonWriter::new(limits)
+  w.write_raw_string("{\"ok\":true,\"changed\":")
+  w.write_raw_string(if res.changed { "true" } else { "false" })
+  w.write_raw_string(",\"proof_verified\":")
+  w.write_raw_string(if res.proof_verified { "true" } else { "false" })
+  w.write_raw_string(",\"probes_used\":")
+  w.write_raw_string(res.probes_used.to_string())
+  w.write_raw_string(",\"files\":[")
+  for i, f in res.files {
+    if w.exceeded {
+      break
+    }
+    if i > 0 {
+      w.write_raw_char(',')
+    }
+    w.write_raw_string("{\"path\":")
+    w.write_json_string(f.path)
+    w.write_raw_string(",\"changed\":")
+    w.write_raw_string(if f.changed { "true" } else { "false" })
+    w.write_raw_string(",\"proof_verified\":")
+    w.write_raw_string(if f.proof_verified { "true" } else { "false" })
+    w.write_raw_string(",\"removed_paths\":")
+    w.write_json_string_array(f.removed_paths)
+    w.write_raw_string(",\"trimmed\":")
+    w.write_json_string(f.trimmed)
+    w.write_raw_string(",\"diff\":")
+    w.write_json_string(@trim.unified_diff(f.path, f.original, f.trimmed))
+    w.write_raw_char('}')
+  }
+  w.write_raw_string("]}")
+  w.finish()
+}
+
+///|
+fn parse_schema_format(
+  raw : String,
+  arg_name : String,
+) -> Result[@compat.SchemaFormat, Array[@eval.CueError]] {
+  let norm = ascii_lower(trim_ws(raw))
+  match norm {
+    "" | "auto" => Ok(Auto)
+    "cue" => Ok(Cue)
+    "json-schema" => Ok(JsonSchema)
+    "openapi" => Ok(OpenApi)
+    _ => {
+      let preview = sanitize_short_arg(raw, MAX_DIAG_ARG_CHARS)
+      Err([
+        @eval.CueError::new(
+          InvalidArg,
+          "unsupported \{arg_name} `\{preview}` (expected \"auto\", \"cue\", \"json-schema\", or \"openapi\")",
+        ),
+      ])
+    }
+  }
+}
+
+///|
+fn compat_severity_str(sev : @compat.ChangeSeverity) -> String {
+  match sev {
+    Breaking => "breaking"
+    Compatible => "compatible"
+    Info => "info"
+  }
+}
+
+///|
+fn compat_kind_name(kind : @compat.ChangeKind) -> String {
+  match kind {
+    RequiredFieldAdded => "RequiredFieldAdded"
+    FieldRemoved => "FieldRemoved"
+    FieldBecameRequired => "FieldBecameRequired"
+    TypeNarrowed => "TypeNarrowed"
+    EnumValueRemoved => "EnumValueRemoved"
+    BoundsTightened => "BoundsTightened"
+    RegexTightened => "RegexTightened"
+    StructClosed => "StructClosed"
+    ListLengthTightened => "ListLengthTightened"
+    ConstraintAdded => "ConstraintAdded"
+    ValueNarrowed => "ValueNarrowed"
+    OptionalFieldAdded => "OptionalFieldAdded"
+    FieldBecameOptional => "FieldBecameOptional"
+    TypeWidened => "TypeWidened"
+    EnumValueAdded => "EnumValueAdded"
+    BoundsWidened => "BoundsWidened"
+    RegexWidened => "RegexWidened"
+    StructOpened => "StructOpened"
+    ListWidened => "ListWidened"
+    DefaultChanged => "DefaultChanged"
+    ConstraintRelaxed => "ConstraintRelaxed"
+    ValueWidened => "ValueWidened"
+  }
+}
+
+///|
+/// Compares `old_source` and `new_source` across CUE, JSON Schema, or OpenAPI
+/// 3.x formats and returns semantic breaking/compatible change diagnostics,
+/// human-readable summary text, and a SARIF 2.1.0 report.
+#export_name("diff_schemas_api")
+pub fn diff_schemas_api(
+  old_source : String,
+  new_source : String,
+  old_format : String,
+  new_format : String,
+  def_name : String,
+) -> String {
+  let limits = @eval.EvalLimits::default()
+  match
+    check_sources_bytes(
+      [old_source, new_source, old_format, new_format, def_name],
+      limits,
+    ) {
+    Err(errs) => return json_error_envelope(errs, limits)
+    Ok(_) => ()
+  }
+  let ofmt = match parse_schema_format(old_format, "old_format") {
+    Ok(f) => f
+    Err(errs) => return json_error_envelope(errs, limits)
+  }
+  let nfmt = match parse_schema_format(new_format, "new_format") {
+    Ok(f) => f
+    Err(errs) => return json_error_envelope(errs, limits)
+  }
+  let trimmed_def = trim_ws(def_name)
+  let trimmed_def_opt : String? = if trimmed_def.is_empty() {
+    None
+  } else {
+    Some(trimmed_def)
+  }
+  let options : @compat.DiffOptions = {
+    ..@compat.DiffOptions::default(),
+    def_name: trimmed_def_opt,
+    old_format: ofmt,
+    new_format: nfmt,
+    limits,
+  }
+  let report = match @compat.diff_schemas(old_source, new_source, options~) {
+    Ok(r) => r
+    Err(errs) => return json_error_envelope(errs, limits)
+  }
+  let text = @compat.format_text(report)
+  let sarif = @compat.format_sarif(report, indent=2)
+  let w = BoundedJsonWriter::new(limits)
+  w.write_raw_string("{\"ok\":true,\"compatible\":")
+  w.write_raw_string(if report.compatible { "true" } else { "false" })
+  w.write_raw_string(",\"breaking_count\":")
+  w.write_raw_string(report.breaking_count.to_string())
+  w.write_raw_string(",\"compatible_count\":")
+  w.write_raw_string(report.compatible_count.to_string())
+  w.write_raw_string(",\"info_count\":")
+  w.write_raw_string(report.info_count.to_string())
+  w.write_raw_string(",\"changes\":[")
+  for i, ch in report.changes {
+    if w.exceeded {
+      break
+    }
+    if i > 0 {
+      w.write_raw_char(',')
+    }
+    w.write_raw_string("{\"severity\":")
+    w.write_json_string(compat_severity_str(ch.severity))
+    w.write_raw_string(",\"kind\":")
+    w.write_json_string(compat_kind_name(ch.kind))
+    w.write_raw_string(",\"path\":")
+    w.write_json_string_array(ch.path)
+    w.write_raw_string(",\"old_repr\":")
+    w.write_json_string(ch.old_summary)
+    w.write_raw_string(",\"new_repr\":")
+    w.write_json_string(ch.new_summary)
+    w.write_raw_string(",\"message\":")
+    w.write_json_string(ch.message)
+    w.write_raw_char('}')
+  }
+  w.write_raw_string("],\"text\":")
+  w.write_json_string(text)
+  w.write_raw_string(",\"sarif\":")
+  w.write_json_string(sarif)
+  w.write_raw_char('}')
+  w.finish()
+}
+
 ///|
 test "whitebox format_cue_with_limits aborts on nested unindented short comments exceeding small max_output_bytes" {
   let small_sb = StringBuilder()
