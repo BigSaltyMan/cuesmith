@@ -552,3 +552,69 @@ test "root facade eval_memory_module and eval_module_package evaluate cross-pack
   let fs = @modsys.MemoryFs::from_files(files).to_module_fs()
   assert_eq(@cuesmith.eval_module_package(fs, "app", expr~), Ok(Int(8080N)))
 }
+
+///|
+test "root facade subsumes checks lattice ordering, final_mode defaults, and stdlib validators" {
+  let v_schema = @cuesmith.eval("#S: { port: *8080 | int }\nx: #S").unwrap()
+  let v_concrete = @cuesmith.eval(
+    "#S: { port: *8080 | int }\nx: #S & { port: 8080 }",
+  ).unwrap()
+  assert_eq(@cuesmith.subsumes(v_schema, v_concrete), Ok(true))
+  assert_eq(@cuesmith.subsumes(v_concrete, v_schema), Ok(false))
+  assert_eq(@cuesmith.subsumes(v_concrete, v_schema, final_mode=true), Ok(true))
+
+  let v_str_schema = @cuesmith.eval(
+    "import \"strings\"\ns: strings.MinRunes(3)",
+  ).unwrap()
+  let v_str_ok = @cuesmith.eval("s: \"hello\"").unwrap()
+  let v_str_bad = @cuesmith.eval("s: \"hi\"").unwrap()
+  assert_eq(@cuesmith.subsumes(v_str_schema, v_str_ok), Ok(true))
+  assert_eq(@cuesmith.subsumes(v_str_schema, v_str_bad), Ok(false))
+}
+
+///|
+test "root facade trim and trim_against_schema verify semantic equivalence" {
+  let src =
+    #|#Service: {
+    #|  name: string
+    #|  port: *8080 | int
+    #|}
+    #|api: #Service & {
+    #|  name: "gateway"
+    #|  port: 8080
+    #|}
+    #|
+  let res = @cuesmith.trim(src, path="main.cue").unwrap()
+  assert_true(res.changed)
+  assert_true(res.proof_verified)
+  assert_eq(res.path, "main.cue")
+  assert_eq(res.removed_paths, ["api.port"])
+  assert_true(res.trimmed.contains("name: \"gateway\""))
+  assert_false(res.trimmed.contains("port: 8080"))
+  assert_eq(@cuesmith.export_json([src]), @cuesmith.export_json([res.trimmed]))
+
+  let schema =
+    #|#Endpoint: {
+    #|  host: string
+    #|  port: *443 | int
+    #|}
+    #|api: #Endpoint
+    #|
+  let data =
+    #|api: {
+    #|  host: "api.example.com"
+    #|  port: 443
+    #|}
+    #|
+  let res2 = @cuesmith.trim_against_schema(schema, data, data_path="prod.cue").unwrap()
+  assert_true(res2.changed)
+  assert_true(res2.proof_verified)
+  assert_eq(res2.path, "prod.cue")
+  assert_eq(res2.removed_paths, ["api.port"])
+  assert_true(res2.trimmed.contains("host: \"api.example.com\""))
+  assert_false(res2.trimmed.contains("port: 443"))
+  assert_eq(
+    @cuesmith.export_json([schema, data]),
+    @cuesmith.export_json([schema, res2.trimmed]),
+  )
+}

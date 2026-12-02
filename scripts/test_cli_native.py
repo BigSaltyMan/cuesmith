@@ -1340,6 +1340,241 @@ def test_modsys_packages(binary: Path, tmp: Path) -> None:
         assert b"symlink" in p_sym_mod.stderr.lower(), p_sym_mod.stderr
 
 
+def test_trim_command(binary: Path, tmp: Path) -> None:
+    trim_dir = tmp / "trim_cmds"
+    trim_dir.mkdir()
+
+    # 0. help trim -> exit 0
+    p_help = run_cli(binary, ["help", "trim"], cwd=trim_dir)
+    assert p_help.returncode == 0, p_help.stderr
+    assert b"cuesmith trim" in p_help.stdout
+    assert_lf_only(p_help.stdout, "help trim")
+
+    sample_src = (
+        b"#Service: {\n"
+        b"\tname: string\n"
+        b"\tport: *8080 | int\n"
+        b"}\n"
+        b"api: #Service & {\n"
+        b'\tname: "api"\n'
+        b"\tport: 8080\n"
+        b"}\n"
+    )
+
+    # 1. Stdin `cuesmith trim -` prints trimmed CUE (`port: 8080` removed, `name: "api"` kept, LF-only)
+    p_stdin = run_cli(binary, ["trim", "-"], stdin_bytes=sample_src, cwd=trim_dir)
+    assert p_stdin.returncode == 0, p_stdin.stderr
+    assert_lf_only(p_stdin.stdout, "trim stdin")
+    stdin_text = p_stdin.stdout.decode("utf-8")
+    assert 'name: "api"' in stdin_text, stdin_text
+    assert "port: 8080" not in stdin_text, stdin_text
+
+    # 2. Single file `cuesmith trim main.cue` prints trimmed CUE to stdout and leaves disk unchanged
+    main_cue = trim_dir / "main.cue"
+    main_cue.write_bytes(sample_src)
+    p_stdout = run_cli(binary, ["trim", str(main_cue)], cwd=trim_dir)
+    assert p_stdout.returncode == 0, p_stdout.stderr
+    assert_lf_only(p_stdout.stdout, "trim stdout")
+    stdout_text = p_stdout.stdout.decode("utf-8")
+    assert 'name: "api"' in stdout_text, stdout_text
+    assert "port: 8080" not in stdout_text, stdout_text
+    assert main_cue.read_bytes() == sample_src, "trim without --write modified disk!"
+
+    # 3. `--diff` emits unified diff (`--- `, `+++ `, `-`) and leaves disk unchanged
+    p_diff = run_cli(binary, ["trim", "--diff", str(main_cue)], cwd=trim_dir)
+    assert p_diff.returncode == 0, p_diff.stderr
+    assert_lf_only(p_diff.stdout, "trim --diff")
+    diff_text = p_diff.stdout.decode("utf-8")
+    assert "--- " in diff_text and "+++ " in diff_text and "\n-" in diff_text, diff_text
+    assert main_cue.read_bytes() == sample_src, "trim --diff modified disk!"
+
+    # 4. `--check` -> exit 1 & lists filename, disk unchanged; `--write` -> exit 0, disk updated;
+    #    `--check` again -> exit 0 & empty stdout
+    p_chk1 = run_cli(binary, ["trim", "--check", str(main_cue)], cwd=trim_dir)
+    assert p_chk1.returncode == 1, f"expected trim --check exit 1, got {p_chk1.returncode}"
+    assert_lf_only(p_chk1.stdout, "trim --check (dirty)")
+    assert str(main_cue).encode("utf-8") in p_chk1.stdout, p_chk1.stdout
+    assert main_cue.read_bytes() == sample_src, "trim --check modified disk!"
+
+    p_write = run_cli(binary, ["trim", "--write", str(main_cue)], cwd=trim_dir)
+    assert p_write.returncode == 0, p_write.stderr
+    _assert_no_cuesmith_temp_files(trim_dir, "trim --write")
+    written_bytes = main_cue.read_bytes()
+    assert_lf_only(written_bytes, "trim --write file")
+    written_text = written_bytes.decode("utf-8")
+    assert 'name: "api"' in written_text, written_text
+    assert "port: 8080" not in written_text, written_text
+
+    p_chk2 = run_cli(binary, ["trim", "--check", str(main_cue)], cwd=trim_dir)
+    assert p_chk2.returncode == 0, f"expected trim --check exit 0 after --write, got {p_chk2.returncode}: {p_chk2.stderr}"
+    assert p_chk2.stdout == b"", f"expected empty stdout on clean trim --check, got {p_chk2.stdout!r}"
+
+    # 5. Multi-file schema + data preserving duplicate concrete siblings (`a.cue` + `b.cue`),
+    #    `#Def`, `_hidden`, `?`, `!`, `@attr`, and comments (`// header`, `// inline`)
+    mf_dir = trim_dir / "multifile"
+    mf_dir.mkdir()
+    schema_cue = mf_dir / "schema.cue"
+    data_cue = mf_dir / "data.cue"
+    schema_src = (
+        b"#Service: {\n"
+        b"\tname:    string\n"
+        b"\tport:    *8080 | int\n"
+        b'\tenv:     *"prod" | string\n'
+        b'\t_hidden: "keep"\n'
+        b"\t#Inner: {\n"
+        b"\t\tv: int\n"
+        b"\t}\n"
+        b'\topt?:    "x"\n'
+        b"\treq!:    string\n"
+        b"}\n"
+    )
+    data_src = (
+        b"// header\n"
+        b"api: #Service & {\n"
+        b'\tname:    "api" // inline\n'
+        b"\tport:    8080\n"
+        b'\tenv:     "prod" @keep()\n'
+        b'\t_hidden: "keep"\n'
+        b"\t#Inner: {\n"
+        b"\t\tv: 1\n"
+        b"\t}\n"
+        b'\topt?: "x"\n'
+        b"\treq!: string\n"
+        b'\treq:  "ok"\n'
+        b"}\n"
+    )
+    schema_cue.write_bytes(schema_src)
+    data_cue.write_bytes(data_src)
+
+    p_mf_before = run_cli(binary, ["export", str(schema_cue), str(data_cue)], cwd=mf_dir)
+    assert p_mf_before.returncode == 0, p_mf_before.stderr
+    mf_json_before = json.loads(p_mf_before.stdout.decode("utf-8"))
+
+    p_mf_write = run_cli(
+        binary, ["trim", "--write", str(schema_cue), str(data_cue)], cwd=mf_dir
+    )
+    assert p_mf_write.returncode == 0, p_mf_write.stderr
+    assert schema_cue.read_bytes() == schema_src, "schema.cue should remain untouched"
+    data_trimmed = data_cue.read_bytes().decode("utf-8")
+    for preserved in (
+        "// header",
+        "// inline",
+        'name:',
+        '"api"',
+        "@keep()",
+        "_hidden:",
+        "#Inner:",
+        "opt?:",
+        "req!:",
+        'req:',
+        '"ok"',
+    ):
+        assert preserved in data_trimmed, f"missing {preserved!r} in:\n{data_trimmed}"
+    assert "port:" not in data_trimmed and "8080" not in data_trimmed, data_trimmed
+
+    p_mf_after = run_cli(binary, ["export", str(schema_cue), str(data_cue)], cwd=mf_dir)
+    assert p_mf_after.returncode == 0, p_mf_after.stderr
+    assert json.loads(p_mf_after.stdout.decode("utf-8")) == mf_json_before
+
+    sib_dir = trim_dir / "siblings"
+    sib_dir.mkdir()
+    sib_a = sib_dir / "a.cue"
+    sib_b = sib_dir / "b.cue"
+    sib_a_src = b'x: 1\na: "left"\n'
+    sib_b_src = b'x: 1\nb: "right"\n'
+    sib_a.write_bytes(sib_a_src)
+    sib_b.write_bytes(sib_b_src)
+    p_sib_chk = run_cli(binary, ["trim", "--check", str(sib_a), str(sib_b)], cwd=sib_dir)
+    assert p_sib_chk.returncode == 0, (
+        f"duplicate concrete siblings should not be trimmed, got {p_sib_chk.returncode}: {p_sib_chk.stdout}"
+    )
+    p_sib_w = run_cli(binary, ["trim", "--write", str(sib_a), str(sib_b)], cwd=sib_dir)
+    assert p_sib_w.returncode == 0, p_sib_w.stderr
+    assert sib_a.read_bytes() == sib_a_src and sib_b.read_bytes() == sib_b_src
+
+    # 6. `cue.mod` package trim: --check ./app (exit 1) -> --write ./app (exit 0) ->
+    #    export ./app JSON strictly unchanged AND trim --check ./app exits 0
+    mod_trim = trim_dir / "mod_trim"
+    (mod_trim / "cue.mod").mkdir(parents=True)
+    (mod_trim / "schema").mkdir(parents=True)
+    (mod_trim / "app").mkdir(parents=True)
+    (mod_trim / "cue.mod" / "module.cue").write_bytes(
+        b'module: "example.com/trimmod@v0"\nlanguage: {\n\tversion: "v0.9.0"\n}\n'
+    )
+    schema_pkg_src = (
+        b"package schema\n\n"
+        b"#Service: {\n"
+        b"\tname: string\n"
+        b"\tport: *8080 | int\n"
+        b"}\n"
+    )
+    (mod_trim / "schema" / "service.cue").write_bytes(schema_pkg_src)
+    app_main = mod_trim / "app" / "main.cue"
+    app_main_src = (
+        b"package app\n\n"
+        b'import "example.com/trimmod/schema"\n\n'
+        b"service: schema.#Service & {\n"
+        b'\tname: "orders"\n'
+        b"\tport: 8080\n"
+        b"}\n"
+    )
+    app_main.write_bytes(app_main_src)
+
+    p_mod_exp_before = run_cli(binary, ["export", "./app"], cwd=mod_trim)
+    assert p_mod_exp_before.returncode == 0, p_mod_exp_before.stderr
+    mod_json_before = json.loads(p_mod_exp_before.stdout.decode("utf-8"))
+    assert mod_json_before == {"service": {"name": "orders", "port": 8080}}
+
+    p_mod_chk1 = run_cli(binary, ["trim", "--check", "./app"], cwd=mod_trim)
+    assert p_mod_chk1.returncode == 1, f"expected mod trim --check exit 1, got {p_mod_chk1.returncode}"
+    assert "main.cue" in p_mod_chk1.stdout.decode("utf-8"), p_mod_chk1.stdout
+    assert app_main.read_bytes() == app_main_src, "mod trim --check modified disk!"
+
+    p_mod_write = run_cli(binary, ["trim", "--write", "./app"], cwd=mod_trim)
+    assert p_mod_write.returncode == 0, p_mod_write.stderr
+    assert (mod_trim / "schema" / "service.cue").read_bytes() == schema_pkg_src, (
+        "imported dependency package should stay read-only"
+    )
+    app_trimmed = app_main.read_bytes().decode("utf-8")
+    assert '"orders"' in app_trimmed and "8080" not in app_trimmed, app_trimmed
+
+    p_mod_exp_after = run_cli(binary, ["export", "./app"], cwd=mod_trim)
+    assert p_mod_exp_after.returncode == 0, p_mod_exp_after.stderr
+    assert json.loads(p_mod_exp_after.stdout.decode("utf-8")) == mod_json_before
+
+    p_mod_chk2 = run_cli(binary, ["trim", "--check", "./app"], cwd=mod_trim)
+    assert p_mod_chk2.returncode == 0, f"expected mod trim --check exit 0, got {p_mod_chk2.returncode}"
+    assert p_mod_chk2.stdout == b"", p_mod_chk2.stdout
+
+    # 7. Usage/error guardrails: `trim --write -` (exit 2), `trim --check --write main.cue` (exit 2),
+    #    broken file `trim --write broken.cue` (exit 1, disk unchanged!)
+    p_u_write_stdin = run_cli(
+        binary, ["trim", "--write", "-"], stdin_bytes=b"a: 1\n", cwd=trim_dir
+    )
+    assert p_u_write_stdin.returncode == 2, (
+        f"expected trim --write - exit 2, got {p_u_write_stdin.returncode}"
+    )
+    assert len(p_u_write_stdin.stderr) > 0
+
+    p_u_conflict = run_cli(
+        binary, ["trim", "--check", "--write", str(main_cue)], cwd=trim_dir
+    )
+    assert p_u_conflict.returncode == 2, (
+        f"expected trim --check --write exit 2, got {p_u_conflict.returncode}"
+    )
+    assert len(p_u_conflict.stderr) > 0
+
+    broken_cue = trim_dir / "broken.cue"
+    broken_src = b"a: 1 & 2\n"
+    broken_cue.write_bytes(broken_src)
+    p_broken = run_cli(binary, ["trim", "--write", str(broken_cue)], cwd=trim_dir)
+    assert p_broken.returncode == 1, (
+        f"expected trim --write broken.cue exit 1, got {p_broken.returncode}: {p_broken.stderr}"
+    )
+    assert len(p_broken.stderr) > 0
+    assert broken_cue.read_bytes() == broken_src, "broken.cue was modified on error!"
+
+
 def main() -> int:
     binary = build_native_cli()
     tests = [
@@ -1352,6 +1587,7 @@ def main() -> int:
         test_unicode_and_error_edges,
         test_schema_commands,
         test_modsys_packages,
+        test_trim_command,
     ]
     with tempfile.TemporaryDirectory(prefix="cuesmith_cli_e2e_") as td:
         tmp = Path(td)

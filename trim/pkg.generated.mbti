@@ -1,0 +1,72 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "BigSaltyMan/cuesmith/trim"
+
+import {
+  "BigSaltyMan/cuesmith/eval",
+  "BigSaltyMan/cuesmith/modsys",
+  "BigSaltyMan/cuesmith/syntax",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub const DEFAULT_MAX_TRIM_PROBES : Int32 = 256
+
+pub fn trim_against_schema(String, String, data_path? : String, options? : TrimOptions) -> Result[TrimFileResult, Array[TrimError]]
+
+pub fn trim_package(@modsys.ModuleFs, String, pkg_name? : String, cwd? : String, options? : TrimOptions, mod_limits? : @modsys.ModLimits) -> Result[TrimResult, Array[TrimError]]
+
+pub fn trim_source(String, path? : String, options? : TrimOptions) -> Result[TrimFileResult, Array[TrimError]]
+
+pub fn trim_sources(Array[(String, String)], readonly_sources? : Array[(String, String)], package_deps? : Array[@eval.PackageUnit], options? : TrimOptions) -> Result[TrimResult, Array[TrimError]]
+
+pub fn unified_diff(String, String, String) -> String
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct TrimError {
+  kind : TrimErrorKind
+  path : String
+  message : String
+  span : @syntax.Span?
+}
+pub fn TrimError::format(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TrimErrorKind {
+  SyntaxError
+  EvalError
+  ModuleError
+  EquivalenceProofFailed
+  ResourceLimit
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TrimFileResult {
+  path : String
+  original : String
+  trimmed : String
+  changed : Bool
+  removed_paths : Array[String]
+  proof_verified : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TrimOptions {
+  max_probes : Int32
+  limits : @eval.EvalLimits
+}
+pub fn TrimOptions::default() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TrimResult {
+  files : Array[TrimFileResult]
+  changed : Bool
+  proof_verified : Bool
+  probes_used : Int32
+}
+
+// Type aliases
+
+// Traits

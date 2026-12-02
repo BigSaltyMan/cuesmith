@@ -6,7 +6,7 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
 
 > **Release Status (`v0.1.0` — Unreleased / Ready for `mooncakes.io` Publish)**
 >
-> `BigSaltyMan/cuesmith` v0.1.0 passes the full local Clean-Source release audit (`scripts/release_audit.py`), 3-target (`wasm-gc`, `js`, `native`) strict checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests, 3-OS native CLI E2E matrix, CueSmith Web IDE ESM verification, and 274-vector differential oracle against pinned official `cue v0.12.1`. It is **prepared for `mooncakes.io` publication** and is **not yet published** as a live `mooncakes.io` release. Until published, consume it locally via a `moon.work` workspace (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)).
+> `BigSaltyMan/cuesmith` v0.1.0 passes the full local Clean-Source release audit (`scripts/release_audit.py`), 3-target (`wasm-gc`, `js`, `native`) strict checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests, 3-OS native CLI E2E matrix, CueSmith Web IDE ESM verification, and 302-vector differential oracle against pinned official `cue v0.12.1`. It is **prepared for `mooncakes.io` publication** and is **not yet published** as a live `mooncakes.io` release. Until published, consume it locally via a `moon.work` workspace (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)).
 
 ---
 
@@ -18,7 +18,10 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
   - Canonical `cue fmt`-style formatter (`@cuesmith.format`) preserving leading, inline, between-declaration, and EOF comments with verified idempotence.
 - **Value Lattice Evaluator & Closedness Engine (`eval`)**
   - Commutative, associative, idempotent unification (`&`) across `Top` (`_`), `Bottom` (`_|_`) with 14 structured `CueErrorKind` variants & exact field paths, `null`, `bool`, arbitrary-precision `BigInt` integers, normalized finite IEEE-754 `Double` floats, `string`, `bytes`, open/closed structs, open/closed lists, disjunctions (`|`) with defaults (`*`), and deferred validators.
-  - Exact numeric/string/bytes bounds simplification & contradiction detection, predeclared aliases (`uint`, `int8`..`int128`, `uint8`..`uint128`, `rune`, `float32`, `float64`), AND-of-ORs struct closedness propagation, two-phase struct & list comprehensions, outer-cycle-safe cycle detection, and bounded `EvalLimits` anti-DoS guardrails.
+  - Exact numeric/string/bytes bounds simplification & contradiction detection, predeclared aliases (`uint`, `int8`..`int128`, `uint8`..`uint128`, `rune`, `float32`, `float64`), AND-of-ORs struct closedness propagation, lattice subsumption (`subsumes` / `subsumes_with_options` / `SubsumesOptions` with `final_mode`, `ignore_closed`, discrete `Int` normalization, conservative regex checks, and closedness), two-phase struct & list comprehensions, outer-cycle-safe cycle detection, and bounded `EvalLimits` anti-DoS guardrails.
+- **Equivalence-Verified Trimming (`trim`)**
+  - Removes redundant concrete fields implied by schemas, defaults, patterns, or comprehensions across single files, schema+data pairs, multi-file sets, and `cue.mod` packages (`trim_source`, `trim_against_schema`, `trim_sources`, `trim_package`, `unified_diff`, `TrimOptions`).
+  - Enforces a Duplicate Concrete Sibling Guard, conservative `#Def`/`_hidden`/`?`/`!`/`@attr`/`& {}` preservation, comment-preserving formatting, and a mandatory fail-closed Post-Trim Equivalence Self-Proof (re-parse + re-eval + bidirectional subsumption).
 - **Linear-Time RE2 NFA Regex Engine (`UCD 16.0.0`)**
   - Pure-MoonBit Thompson NFA (`O(states * chars)`) with zero catastrophic backtracking, backed by SHA-256-verified Unicode 16.0.0 tables (`eval/regex_unicode.mbt`): Simple Case Folding (`C+S`), all 39 General Categories, all 170 Unicode Scripts, and `\p{^...}` / `\P{^...}` negation.
 - **9 Global Built-ins & 11 Standard Library Packages (`builtins`)**
@@ -29,11 +32,11 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
 - **Module System & Cross-Package Imports (`modsys`)**
   - Sandboxed `ModuleFs` & deterministic `MemoryFs` package resolution (`cue.mod/module.cue` upward discovery, directory package aggregation, `:pkg` qualifiers, ancestor directory inheritance, vendored `cue.mod/{pkg,gen,usr}/...` resolution, package-private `_hidden` stripping, `ImportCycle` diagnostics, and fail-closed symlink/traversal/resource guardrails).
 - **Pure 3-Target `cli` + Standalone Native `cuesmith` Binary**
-  - Target-agnostic CLI dispatcher (`BigSaltyMan/cuesmith/cli`, published in the library package and tested on `wasm-gc`, `js`, and `native`) plus a zero-dependency native executable (`cmd/cuesmith`) providing `eval`, `vet`, `export`, `def`, `fmt`, `import-schema`, `export-schema`, `version`, and `help` (including directory/`cue.mod` package targets such as `./app` and `./multi:alpha`).
+  - Target-agnostic CLI dispatcher (`BigSaltyMan/cuesmith/cli`, published in the library package and tested on `wasm-gc`, `js`, and `native`) plus a zero-dependency native executable (`cmd/cuesmith`) providing `eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `version`, and `help` (including directory/`cue.mod` package targets such as `./app` and `./multi:alpha`).
 - **Zero-Backend Browser CueSmith Web IDE**
   - Offline ES Module build (`cmd/studio` → `examples/web-ide`) executing inside a Module Web Worker with Live `vet` & Export, a 5-state Lattice Convergence Inspector, JSON Schema ↔ CUE conversion, and 4 adversarial guardrail stress presets.
 - **Differential Oracle Verified Against Official `cue v0.12.1`**
-  - 274 structured test vectors (`259 common`, `14 cuesmith_ext`, `1 known_diff`) verified in CI against pinned `cue v0.12.1` on Linux plus 3-OS (`ubuntu-latest`, `windows-latest`, `macos-latest`) self-checks.
+  - 302 structured test vectors (`279 common`, `22 cuesmith_ext`, `1 known_diff`) verified in CI against pinned `cue v0.12.1` on Linux plus 3-OS (`ubuntu-latest`, `windows-latest`, `macos-latest`) self-checks.
 
 ---
 
@@ -54,7 +57,7 @@ import {
 }
 ```
 
-The published package includes the pure 3-target library (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `modsys`, `builtins`, `codec`, `cli`) and excludes native/JS host entrypoints under `cmd/` so downstream `wasm-gc`, `js`, and `native` consumers build cleanly without target-specific stubs.
+The published package includes all 8 pure 3-target library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `modsys`, `trim`, `builtins`, `codec`, `cli`, each with a locked `.mbti` interface) and excludes native/JS host entrypoints under `cmd/` so downstream `wasm-gc`, `js`, and `native` consumers build cleanly without target-specific stubs.
 
 ---
 
@@ -187,6 +190,9 @@ fn demo_format_and_schema() -> Unit {
 | `@cuesmith.eval(source, limits?)` / `@cuesmith.eval_all(sources, limits?)` | Evaluate single or multi-file CUE into `@eval.Value` with full stdlib support |
 | `@cuesmith.eval_module_package(fs, target_dir, pkg_name?, expr?, cwd~, limits?)` | Resolve and evaluate a `cue.mod` package against a sandboxed `@modsys.ModuleFs` |
 | `@cuesmith.eval_memory_module(files, target_dir~, pkg_name?, expr?, limits?)` | Resolve and evaluate a multi-package `cue.mod` graph from in-memory `(path, source)` pairs |
+| `@cuesmith.subsumes(a, b, limits?, final_mode~, ignore_closed~)` | Check CUE lattice subsumption `b ⊑ a` (`a` subsumes `b`) with stdlib validators |
+| `@cuesmith.trim(source, path?, options?)` | Trim redundant concrete fields from a CUE source with post-trim equivalence self-proof |
+| `@cuesmith.trim_against_schema(schema, data, data_path?, options?)` | Trim redundant concrete fields from `data` against a read-only `schema` |
 | `@cuesmith.vet(schema, data, def_name?, limits?)` | Validate CUE data against a CUE schema and verify concreteness |
 | `@cuesmith.vet_json(schema, json_data, def_name?, limits?)` | Validate strict RFC 8259 JSON data against a CUE schema |
 | `@cuesmith.vet_yaml(schema, yaml_data, def_name?, limits?)` | Validate YAML 1.2 Core Schema data against a CUE schema |
@@ -230,6 +236,9 @@ Core subcommands (see the full [CLI Reference](https://github.com/BigSaltyMan/cu
 # Format CUE files with comment preservation (--check for CI, -w for atomic in-place write)
 "$BIN" fmt --check examples/basic-vet/schema.cue
 
+# Trim redundant concrete fields (--diff to preview, --check for CI, -w for atomic in-place write)
+"$BIN" trim --diff examples/k8s-template/base.cue examples/k8s-template/prod.cue
+
 # Bidirectional JSON Schema <-> CUE conversion
 "$BIN" import-schema examples/json-schema-import/service.schema.json -d "#Service" -o /tmp/service.cue
 "$BIN" vet -d "#Service" /tmp/service.cue examples/json-schema-import/valid.json
@@ -263,8 +272,8 @@ Open `http://127.0.0.1:8080/` in any modern browser. See [`examples/web-ide`](ht
 
 ### Reference Documentation
 
-- [Language Support Matrix & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Spec coverage, `EvalLimits` defaults, JSON Schema Draft-07/2020-12 fail-closed boundaries, and the 274-vector `cue v0.12.1` oracle summary.
-- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — Package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, and CLI layering.
+- [Language Support Matrix & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Spec coverage, `EvalLimits` defaults, JSON Schema Draft-07/2020-12 fail-closed boundaries, and the 302-vector `cue v0.12.1` oracle summary.
+- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — Package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, and CLI layering.
 - [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 11 stdlib packages.
 - [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands, flags, exit codes, structured `vet --json` schema, and atomic symlink-safe `fmt`.
 - [Changelog](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — Version history and release notes.
@@ -285,7 +294,7 @@ moon check --frozen --deny-warn --target wasm-gc && moon test --target wasm-gc
 moon check --frozen --deny-warn --target js      && moon test --target js
 moon check --frozen --deny-warn --target native  && moon test --target native
 
-# 3. Native CLI build, real-subprocess E2E tests, and 274-vector differential oracle
+# 3. Native CLI build, real-subprocess E2E tests, and 302-vector differential oracle
 python3 scripts/build_cli.py --self-test
 python3 scripts/build_cli.py
 python3 scripts/test_cli_native.py

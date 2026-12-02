@@ -194,3 +194,52 @@ pub fn eval_memory_module(
   let fs = @modsys.MemoryFs::from_files(files).to_module_fs()
   @modsys.eval_package(fs, target_dir, pkg_name?, expr?, limits?)
 }
+
+///|
+/// Checks CUE lattice subsumption `b ⊑ a` ("`a` subsumes `b`") with the
+/// unified standard library validator attached.
+pub fn subsumes(
+  a : @eval.Value,
+  b : @eval.Value,
+  limits? : @eval.EvalLimits,
+  final_mode~ : Bool = false,
+  ignore_closed~ : Bool = false,
+) -> Result[Bool, @eval.CueError] {
+  let cfg = @builtins.default_eval_config(limits?)
+  let budget = @eval.EvalBudget::new(cfg.limits)
+  let opts : @eval.SubsumesOptions = { final_mode, ignore_closed, }
+  @eval.subsumes_with_options(
+    a,
+    b,
+    budget,
+    options=opts,
+    validator?=cfg.validator_resolver,
+  )
+}
+
+///|
+/// Trims redundant concrete fields from a single CUE source string while
+/// verifying semantic equivalence before and after re-parsing.
+pub fn trim(
+  source : String,
+  path? : String,
+  options? : @trim.TrimOptions,
+) -> Result[@trim.TrimFileResult, Array[@trim.TrimError]] {
+  let eff_path = path.unwrap_or("<input>")
+  let eff_opts = options.unwrap_or(@trim.TrimOptions::default())
+  @trim.trim_source(source, path=eff_path, options=eff_opts)
+}
+
+///|
+/// Trims redundant concrete fields from `data` against a read-only `schema`
+/// while verifying semantic equivalence before and after re-parsing.
+pub fn trim_against_schema(
+  schema : String,
+  data : String,
+  data_path? : String,
+  options? : @trim.TrimOptions,
+) -> Result[@trim.TrimFileResult, Array[@trim.TrimError]] {
+  let eff_path = data_path.unwrap_or("<data>")
+  let eff_opts = options.unwrap_or(@trim.TrimOptions::default())
+  @trim.trim_against_schema(schema, data, data_path=eff_path, options=eff_opts)
+}

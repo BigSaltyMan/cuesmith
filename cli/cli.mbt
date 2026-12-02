@@ -783,6 +783,7 @@ fn main_help_text() -> String {
     #|  export         Export unified CUE/JSON/YAML data or packages as JSON, YAML, or CUE
     #|  def            Print evaluated CUE definitions and constraints
     #|  fmt            Format CUE source files or stdin
+    #|  trim           Remove redundant concrete fields from CUE files or packages
     #|  import-schema  Import a JSON Schema document into a CUE definition
     #|  export-schema  Export CUE definitions or packages as JSON Schema Draft 2020-12
     #|  version        Print version information
@@ -826,6 +827,13 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
       Some(
         (
           #|Usage: cuesmith fmt [--check] [-w|--write] [files...]
+          #|
+        ),
+      )
+    "trim" =>
+      Some(
+        (
+          #|Usage: cuesmith trim [--diff] [--check] [-w|--write] [files|dir...]
           #|
         ),
       )
@@ -2263,6 +2271,239 @@ fn run_fmt(
 }
 
 ///|
+fn write_trim_errors_stderr(io : CliIo, errs : Array[@trim.TrimError]) -> Bool {
+  let mut ok = true
+  for err in errs {
+    if !write_stderr_line(io, err.format()) {
+      ok = false
+    }
+  }
+  ok
+}
+
+///|
+fn write_trim_diffs_stdout(
+  io : CliIo,
+  files : Array[@trim.TrimFileResult],
+) -> Int32 {
+  let buf = StringBuilder()
+  for f in files {
+    if f.changed {
+      buf.write_string(@trim.unified_diff(f.path, f.original, f.trimmed))
+    }
+  }
+  let diff_text = buf.to_string()
+  if diff_text.is_empty() {
+    0
+  } else {
+    write_stdout_checked(io, diff_text)
+  }
+}
+
+///|
+fn run_trim(
+  args : Array[String],
+  io : CliIo,
+  limits : @eval.EvalLimits,
+  fs : @modsys.ModuleFs?,
+  cwd : String,
+) -> Int32 {
+  let mut mode_diff = false
+  let mut mode_check = false
+  let mut mode_write = false
+  let raw_files : Array[String] = []
+  let mut end_flags = false
+  for arg in args {
+    if !end_flags && arg == "--" {
+      end_flags = true
+      continue
+    }
+    if !end_flags && arg.length() > 1 && arg.has_prefix("-") {
+      let (flag, inline_val) = split_flag_eq(arg)
+      match flag {
+        "-h" | "--help" => {
+          if inline_val is Some(_) {
+            let _ = write_stderr_line(
+              io,
+              "flag '\{flag}' does not take a value",
+            )
+            return 2
+          }
+          return write_stdout_checked(io, subcommand_help_text("trim"))
+        }
+        "--diff" => {
+          if inline_val is Some(_) {
+            let _ = write_stderr_line(io, "flag '--diff' does not take a value")
+            return 2
+          }
+          mode_diff = true
+        }
+        "--check" => {
+          if inline_val is Some(_) {
+            let _ = write_stderr_line(
+              io, "flag '--check' does not take a value",
+            )
+            return 2
+          }
+          mode_check = true
+        }
+        "-w" | "--write" => {
+          if inline_val is Some(_) {
+            let _ = write_stderr_line(
+              io,
+              "flag '\{flag}' does not take a value",
+            )
+            return 2
+          }
+          mode_write = true
+        }
+        _ => {
+          let _ = write_stderr_line(io, "unknown flag '\{flag}' for trim")
+          return 2
+        }
+      }
+    } else {
+      raw_files.push(arg)
+    }
+  }
+  let mode_count = (if mode_diff { 1 } else { 0 }) +
+    (if mode_check { 1 } else { 0 }) +
+    (if mode_write { 1 } else { 0 })
+  if mode_count > 1 {
+    let _ = write_stderr_line(io, "cannot combine --check, --write, and --diff")
+    return 2
+  }
+  let effective_raw = if raw_files.is_empty() { ["-"] } else { raw_files }
+  let classified = match
+    validate_and_classify_cli_inputs(effective_raw, false, "trim", fs, cwd) {
+    Ok(c) => c
+    Err((code, msg)) => return exit_with_stderr(io, msg, code)
+  }
+  if mode_write {
+    for spec in classified.file_specs {
+      if spec.is_stdin {
+        return exit_with_stderr(io, "cannot use --write with stdin", 2)
+      }
+    }
+  }
+  let byte_budget = ByteBudget::new(limits.max_source_bytes)
+  let trim_opts : @trim.TrimOptions = {
+    ..@trim.TrimOptions::default(),
+    limits,
+  }
+  let trim_res : Result[@trim.TrimResult, Array[@trim.TrimError]] = match
+    (classified.pkg_target, fs) {
+    (Some(pkg), Some(mfs)) => {
+      match check_target_dir_ready(mfs, pkg, cwd) {
+        Err(msg) => return exit_with_stderr(io, msg, 2)
+        Ok(_) => ()
+      }
+      @trim.trim_package(
+        mfs,
+        pkg.dir_part,
+        pkg_name?=pkg.pkg_qual,
+        cwd~,
+        options=trim_opts,
+        mod_limits=remaining_mod_limits(limits, byte_budget),
+      )
+    }
+    _ => {
+      let loaded = match
+        load_all_inputs(classified.file_specs, io, byte_budget) {
+        Ok(items) => items
+        Err((code, disp, io_err)) =>
+          return exit_with_stderr(io, format_io_error(disp, io_err), code)
+      }
+      let parsed_files : Array[@syntax.File] = []
+      let parse_errs : Array[TaggedError] = []
+      for item in loaded {
+        match parse_cue_loaded(item) {
+          Ok(f) => parsed_files.push(f)
+          Err(te) => parse_errs.push(te)
+        }
+      }
+      if !parse_errs.is_empty() {
+        return if write_cue_errors_stderr(io, parse_errs) { 1 } else { 2 }
+      }
+      let non_stdin_paths : Array[String] = []
+      let non_stdin_files : Array[@syntax.File] = []
+      for i, item in loaded {
+        if !item.spec.is_stdin {
+          non_stdin_paths.push(item.spec.path)
+          non_stdin_files.push(parsed_files[i])
+        }
+      }
+      let deps = match fs {
+        Some(mfs) if !non_stdin_paths.is_empty() =>
+          match
+            @modsys.resolve_files_imports(
+              mfs,
+              non_stdin_paths,
+              non_stdin_files,
+              cwd~,
+              limits=remaining_mod_limits(limits, byte_budget),
+            ) {
+            Ok(d) => d
+            Err(errs) =>
+              return if write_mod_errors_stderr(io, errs) {
+                mod_errors_exit_code(errs)
+              } else {
+                2
+              }
+          }
+        _ => []
+      }
+      let sources = loaded.map(fn(item) { (item.spec.display, item.content) })
+      @trim.trim_sources(sources, package_deps=deps, options=trim_opts)
+    }
+  }
+  let result = match trim_res {
+    Ok(r) => r
+    Err(errs) => return if write_trim_errors_stderr(io, errs) { 1 } else { 2 }
+  }
+  if !result.proof_verified {
+    return exit_with_stderr(io, "trim equivalence proof failed", 1)
+  }
+  if mode_write {
+    for f in result.files {
+      if f.changed {
+        match (io.write_file_atomic)(f.path, f.trimmed) {
+          Ok(_) => ()
+          Err(io_err) =>
+            return exit_with_stderr(io, format_io_error(f.path, io_err), 2)
+        }
+      }
+    }
+    return 0
+  }
+  if mode_check {
+    if result.changed {
+      let buf = StringBuilder()
+      for f in result.files {
+        if f.changed {
+          buf.write_string(f.path)
+          buf.write_char('\n')
+        }
+      }
+      let code = write_stdout_checked(io, buf.to_string())
+      if code != 0 {
+        return code
+      }
+      return 1
+    }
+    return 0
+  }
+  if mode_diff {
+    return write_trim_diffs_stdout(io, result.files)
+  }
+  if result.files.length() == 1 {
+    write_stdout_checked(io, result.files[0].trimmed)
+  } else {
+    write_trim_diffs_stdout(io, result.files)
+  }
+}
+
+///|
 fn write_output_file_or_stdout(
   io : CliIo,
   out_path_opt : String?,
@@ -2671,6 +2912,7 @@ pub fn run_cli(
     "export" => run_export(rest, io, eff_limits, fs, cwd)
     "vet" => run_vet(rest, io, eff_limits, fs, cwd)
     "fmt" => run_fmt(rest, io, eff_limits)
+    "trim" => run_trim(rest, io, eff_limits, fs, cwd)
     "import-schema" => run_import_schema(rest, io, eff_limits)
     "export-schema" => run_export_schema(rest, io, eff_limits, fs, cwd)
     "version" | "--version" | "-V" =>

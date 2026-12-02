@@ -1,6 +1,6 @@
 # CueSmith Architecture Guide
 
-This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, bidirectional JSON Schema translation, and the sandboxed `cue.mod` module system (`modsys/`).
+This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, bidirectional JSON Schema translation, the sandboxed `cue.mod` module system (`modsys/`), and lattice subsumption + equivalence-verified trimming (`eval/subsumes.mbt`, `trim/`).
 
 ---
 
@@ -11,10 +11,11 @@ CueSmith is structured as a strict, acyclic dependency DAG with **zero external 
 ```mermaid
 flowchart TD
     syntax["syntax\n(lexer, AST, parser, comment-preserving fmt)"]
-    eval["eval\n(lattice Value, bounds, unify, disjunction,\ncomprehensions, RE2 NFA + UCD 16.0.0, limits)"]
+    eval["eval\n(lattice Value, bounds, unify, disjunction,\nsubsumes, comprehensions, RE2 NFA + UCD 16.0.0, limits)"]
     codec["codec\n(concreteness, strict JSON, YAML 1.2,\nJSON Schema Draft-07/2020-12, format_value)"]
     builtins["builtins\n(unified registry + 11 stdlib packages)"]
     modsys["modsys\n(ModuleFs, MemoryFs, cue.mod discovery,\nDFS package graph, cycle & symlink guards)"]
+    trim["trim\n(subsumes-backed redundant field pruning,\nequivalence self-proof, unified_diff)"]
     root["BigSaltyMan/cuesmith\n(root facade: cuesmith.mbt)"]
     cli["cli\n(pure 3-target CLI dispatcher + CliIo interface)"]
     cmd_cli["cmd/cuesmith\n(native executable + io_native.c C11 shim)"]
@@ -29,12 +30,19 @@ flowchart TD
     modsys --> builtins
     modsys --> eval
     modsys --> syntax
+    trim --> modsys
+    trim --> builtins
+    trim --> eval
+    trim --> syntax
+    root --> trim
     root --> modsys
     root --> syntax
     root --> eval
     root --> codec
     root --> builtins
     cli --> root
+    cli --> trim
+    cli --> modsys
     cli --> builtins
     cli --> codec
     cli --> eval
@@ -56,30 +64,34 @@ flowchart TD
                                  │                            │
                        ┌─────────▼────────────────────────────▼────────────┐
                        │        BigSaltyMan/cuesmith (cuesmith.mbt)        │
-                       │  Root facade wiring builtins + modsys + codecs    │
-                       └────┬────────┬───────────┬─────────────┬───────────┘
-                            │        │           │             │
-                            │  ┌─────▼──────┐    │             │
-                            │  │   modsys   │    │             │
-                            │  │ (cue.mod)  │    │             │
-                            │  └──┬───┬───┬─┘    │             │
-                            │     │   │   │      │             │
-                            │     │   │ ┌─▼──────▼───┐         │
-                            │     │   │ │  builtins  │         │
-                            │     │   │ │(11 stdlib) │         │
-                            │     │   │ └─┬──┬───┬───┘         │
-                            │     │   │   │  │   │             │
-                            │     │   │   │ ┌▼───▼─────────┐   │
-                            │     │   │   │ │    codec     │   │
-                            │     │   │   │ │JSON/YAML/JSch│   │
-                            │     │   │   │ └─┬─────────┬──┘   │
-                            │     │   │   │   │         │      │
-                            │     │ ┌─▼───▼───▼──┐      │      │
-                            │     │ │    eval    │      │      │
-                            │     │ │  lattice   │      │      │
-                            │     │ └─────┬──────┘      │      │
-                            │     │       │             │      │
-                       ┌────▼─────▼───────▼─────────────▼──────▼───────────┐
+                       │ Root facade wiring trim + modsys + builtins + etc │
+                       └──┬──────┬──────┬──────────┬────────────┬──────────┘
+                          │      │      │          │            │
+                          │  ┌───▼──────▼───┐      │            │
+                          │  │     trim     │      │            │
+                          │  │ (self-proof) │      │            │
+                          │  └───┬───┬──────┘      │            │
+                          │      │   │             │            │
+                          │      │ ┌─▼──────────┐  │            │
+                          │      │ │   modsys   │  │            │
+                          │      │ │ (cue.mod)  │  │            │
+                          │      │ └──┬───┬───┬─┘  │            │
+                          │      │    │   │   │    │            │
+                          │      │    │   │ ┌─▼────▼─────┐      │
+                          │      │    │   │ │  builtins  │      │
+                          │      │    │   │ │(11 stdlib) │      │
+                          │      │    │   │ └─┬──┬───┬───┘      │
+                          │      │    │   │   │  │   │          │
+                          │      │    │   │   │ ┌▼───▼────────┐ │
+                          │      │    │   │   │ │    codec    │ │
+                          │      │    │   │   │ │JSON/YAML/JSc│ │
+                          │      │    │   │   │ └─┬─────────┬─┘ │
+                          │      │    │ ┌─▼───▼───▼──┐      │   │
+                          │      │    │ │    eval    │      │   │
+                          │      │    │ │lattice+sub │      │   │
+                          │      │    │ └─────┬──────┘      │   │
+                          │      │    │       │             │   │
+                       ┌──▼──────▼────▼───────▼─────────────▼───▼──────────┐
                        │                      syntax                       │
                        │     lexer · token · ast · parser · formatter      │
                        └───────────────────────────────────────────────────┘
@@ -310,3 +322,42 @@ CueSmith implements multi-file package aggregation, `cue.mod/module.cue` module 
 5. **Fail-Closed Path & Resource Guardrails (`ModLimits`)**:
    - Rejects NUL bytes, whitespace/backslashes in import paths, relative imports (`./...`), `..` traversal (`PathEscape`), imports escaping into `cue.mod`, and symlinks/reparse points (`SymlinkRejected`).
    - Enforces `ModLimits::default()`: `max_files = 256` (`DEFAULT_MAX_MOD_FILES`), `max_packages = 64` (`DEFAULT_MAX_PACKAGES`), `max_import_depth = 32` (`DEFAULT_MAX_IMPORT_DEPTH`), `max_dir_entries = 4096` (`DEFAULT_MAX_DIR_ENTRIES`), plus cumulative `EvalLimits::default().max_source_bytes` (`1 MiB`) and `max_ast_nodes` (`100,000`).
+
+---
+
+## 11. Lattice Subsumption & Equivalence-Verified Trimming (`eval/subsumes.mbt`, `trim/`)
+
+### 11.1 Lattice Subsumption (`eval.subsumes`, `eval.subsumes_with_options`, `@cuesmith.subsumes`)
+
+`eval/subsumes.mbt` decides the CUE lattice partial order $b \sqsubseteq a$ ("$a$ subsumes $b$", i.e., every concrete instance permitted by $b$ is also permitted by $a$) under an `EvalBudget`:
+
+- **`SubsumesOptions`**:
+  - `final_mode : Bool` (default `false`): when `true`, resolves disjunction defaults via `resolve_default` and collapses non-optional `Bottom`s (`collapse_bottoms_for_final`) on both `a` and `b` before checking subsumption.
+  - `ignore_closed : Bool` (default `false`): when `true`, skips requiring `b` to carry matching closedness rules (`AllowedSet`) when `a` is closed, while still checking that every regular field present in `b` is permitted by `a`.
+- **Discrete `Int` Normalization & Interval Coverage**:
+  - `int_subsumes_num_bounds`, `num_bounds_subsumes`, and `disjunction_covers_int_bounds` normalize discrete `int` bounds (`normalize_int_bounds`, folding strict bounds `< 5` $\to$ `<= 4` and tightening floating bounds on `int`), allowing exact checks such as `(1 | 2 | 3) ⊒ (int & >=1 & <=3)` and `>=5 ⊒ (>4 & int)` while keeping continuous `float`/`number` intervals distinct.
+- **Regex Conservatism (`string_kind_subsumes`)**:
+  - Rather than attempting undecidable/exponential NFA language-inclusion between arbitrary regexes, `StringKind(sa, ra) ⊒ StringKind(sb, rb)` conservatively requires every positive regex in `ra.positive` to appear in `rb.positive` and every negative regex in `ra.negative` to appear in `rb.negative` (while matching concrete `String(y)` directly via `regex_constraints_match_with_budget` and checking excluded string values against `rb`).
+- **Closedness & Pattern Subsumption (`subsumes_structs`)**:
+  - Verifies regular/required/optional fields, pattern constraints (`[pat]: T`, including `extract_finite_string_keys` expansion and `struct_pattern_covers_closed_rule`), and `AllowedSet` subsumption (`allowed_set_subsumes`) over AND-of-ORs `closed_rules`, plus bounded `Constrained` validator checks.
+
+### 11.2 Semantic-Equivalence-Verified Trimming (`trim/trim.mbt`, `@cuesmith.trim`, `@cuesmith.trim_against_schema`)
+
+The `trim` package removes redundant concrete fields from CUE sources while guaranteeing semantic equivalence on every accepted edit:
+
+- **Public APIs (`trim/pkg.generated.mbti`)**:
+  - `trim_source(source, path~, options~) -> Result[TrimFileResult, Array[TrimError]]`
+  - `trim_against_schema(schema, data, data_path~, options~) -> Result[TrimFileResult, Array[TrimError]]`
+  - `trim_sources(sources, readonly_sources~, package_deps~, options~) -> Result[TrimResult, Array[TrimError]]`
+  - `trim_package(fs, target_dir, pkg_name?, cwd~, options~, mod_limits?) -> Result[TrimResult, Array[TrimError]]` (treats target-directory files as writable and ancestor-inherited files + imported dependencies as read-only context)
+  - `unified_diff(path, original, trimmed) -> String` (deterministic `--- a/<path>` / `+++ b/<path>` unified diff)
+  - `TrimOptions { max_probes : Int32, limits : @eval.EvalLimits }` (`DEFAULT_MAX_TRIM_PROBES = 256`), `TrimError` / `TrimErrorKind`, `TrimFileResult`, `TrimResult`, plus root facade wrappers `@cuesmith.trim` and `@cuesmith.trim_against_schema`.
+- **Fail-Closed Parse, Initial Eval & Probe Loop**:
+  - Lexes (`@syntax.tokenize_with_comments`) and parses all writable and readonly inputs, checks cumulative UTF-8 bytes against `options.limits.max_source_bytes`, and evaluates the initial package with `validate_determined_constraints`. Any syntax or initial `Bottom` error aborts immediately.
+  - Iterates AST candidate fields up to `options.max_probes`, probing each candidate removal with `values_semantically_equivalent` (requiring zero errors on the trial value, raw subsumption `trial_val ⊑ orig_val`, and bidirectional `final_mode: true` equivalence `orig_val ≡_final trial_val`).
+- **Conservative Preservation Rules & Duplicate Concrete Sibling Guard**:
+  - Never prunes `#Def`, `_hidden`, `_#HiddenDef`, optional (`?`), required (`!`), `@attr(...)`-annotated, aliased, dynamic, or pattern fields, `let` bindings, embeddings, ellipsis, comprehensions, standalone attributes, or non-plain-concrete schema expressions (`int`, `#Def`, `*8080 | int`, `>0`, `[...T]`, `lhs & {}` wrappers).
+  - `SchemaContributors` builds exact/prefix contributor maps across readonly and non-plain-concrete AST nodes so **duplicate concrete siblings** across writable peer files (e.g., `x: 1` in both `a.cue` and `b.cue` with no schema contributor) are never arbitrarily deleted.
+- **Comment-Preserving Formatting & Mandatory Post-Trim Self-Proof**:
+  - Untouched files stay byte-for-byte identical. Modified files strip only comments exclusively owned by removed spans (`filter_comments_for_removed_spans`: inside removed span, inline trailing before any kept non-comma token, or contiguous doc comments directly above) and format via `@syntax.format_file_with_comments_bounded`.
+  - Before returning `Ok`, `trim_sources` **re-parses** every trimmed string, **re-evaluates** the entire package, and verifies `values_semantically_equivalent(orig_val, proof_val)` — failing closed with `EquivalenceProofFailed` if any divergence occurs.

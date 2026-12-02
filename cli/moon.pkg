@@ -5,4 +5,5 @@ import {
   "BigSaltyMan/cuesmith/eval",
   "BigSaltyMan/cuesmith/modsys",
   "BigSaltyMan/cuesmith/syntax",
+  "BigSaltyMan/cuesmith/trim",
 }

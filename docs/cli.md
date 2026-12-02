@@ -43,13 +43,14 @@ All subcommands accept `-h` / `--help`, `--flag=value` syntax, and `--` to termi
 
 ### Directory & Module Package Targets (`cue.mod`)
 
-`eval`, `vet`, `export`, `def`, and `export-schema` accept CUE directory/package targets in addition to individual files and stdin:
+`eval`, `vet`, `export`, `def`, `export-schema`, and `trim` accept CUE directory/package targets in addition to individual files and stdin:
 
 - `cuesmith export ./app` — discovers `cue.mod/module.cue` upward, unifies all `package app` `.cue` files in `./app` (plus matching-package ancestor files within the module), and resolves cross-package local and vendored (`cue.mod/pkg/...`) imports.
 - `cuesmith eval ./multi:alpha`, `cuesmith export ./multi:beta` — selects a specific package when a directory contains multiple CUE packages.
 - `cuesmith export app/main.cue` — explicit `.cue` file arguments also resolve `cue.mod/module.cue` upward when they contain non-stdlib imports.
 - `cuesmith vet ./schema data.json` / `cuesmith vet -d "#Service" ./schema data.json` — validates JSON/YAML data inputs against a module package schema.
 - `cuesmith def ./schema` / `cuesmith export-schema -d "#Service" ./schema` — emits normalized definitions or JSON Schema Draft 2020-12 from a module package.
+- `cuesmith trim --check ./app` / `cuesmith trim --write ./app` — removes redundant concrete fields in `./app` while keeping ancestor-inherited files and imported dependencies read-only.
 
 ### `cuesmith eval`
 
@@ -113,6 +114,20 @@ cuesmith fmt [--check] [-w|--write] [FILES...]
 - `-w`, `--write`: write formatted changes in-place (default behavior for file arguments; accepted for flag compatibility).
 - `FILES...`: CUE inputs only (`cue:<path>` and `cue:-` prefixes are accepted; `json:` and `yaml:` prefixes are rejected with exit code `2`). Defaults to `-` (stdin), which writes formatted CUE to stdout. File arguments are formatted in-place atomically; already-canonical files are skipped without rewriting or changing mtime.
 
+### `cuesmith trim`
+
+Remove redundant concrete fields implied by schemas, defaults, patterns, or comprehensions while preserving comments and verifying semantic equivalence before and after re-parsing.
+
+```text
+cuesmith trim [--diff] [--check] [-w|--write] [INPUTS...]
+```
+
+- Default mode (no `--diff`, `--check`, or `-w`/`--write`): writes trimmed CUE to **stdout** without modifying files on disk.
+- `--diff`: prints deterministic unified diffs (`--- a/...`, `+++ b/...`) to stdout without modifying files on disk.
+- `--check`: does not modify files; prints each trimmable file path to stdout (one per line) and exits `1` if any file has redundant fields (`0` with empty stdout if already minimal).
+- `-w`, `--write`: atomically updates modified CUE files in-place (skipping unchanged files); incompatible with stdin (`-`, `cue:-`), `--check`, and `--diff` (rejected with exit code `2`).
+- `INPUTS...`: CUE files (`<path>.cue`, `cue:<path>`), stdin (`-`, `cue:-`; defaults to `-` when omitted), or a `cue.mod` package target (`./app`, `./multi:alpha`). For package targets, only files in the target directory are writable while ancestor files and imported dependencies remain read-only. Broken/conflicting files fail with exit code `1` and leave disk untouched.
+
 ### `cuesmith import-schema`
 
 Import a JSON Schema (Draft-07 or Draft 2020-12) document into a canonical, self-contained CUE definition. Fails closed with exit code `1` on unknown dialects, unsupported validation keywords, external/dangling `$ref`s, or malformed JSON.
@@ -173,9 +188,9 @@ cuesmith export-schema --indent 0 - < schema.cue
 
 | Exit Code | Meaning |
 | --- | --- |
-| `0` | Success (`vet` passed, `eval`/`export`/`def`/`import-schema`/`export-schema` produced output, `fmt` formatted or `--check` found no drift, `version`/`help`). |
-| `1` | Language, data, module-eval, schema-translation, or limit error: CUE/JSON/YAML syntax error, evaluation/unification/bounds/regex/closedness conflict, incomplete concrete check, cross-package `ImportCycle` / hidden-field / manifest / missing-import / ambiguous-package diagnostic, fail-closed `import-schema`/`export-schema` diagnostic (unsupported keyword/construct, unknown dialect, missing `-d` definition, invalid definition name), `ResourceLimit` (source bytes, AST nodes, eval steps, depth, disjunction branches, output bytes, `> MAX_CLI_FILES`, or `ModLimits`), `InvalidUtf8` input bytes, or `fmt --check` detecting unformatted input(s). |
-| `2` | CLI usage or host I/O error: missing subcommand, unknown command/flag, missing or invalid flag value, invalid `:pkg` qualifier (`app:`), unsupported file extension, non-CUE input to `eval`/`def`/`fmt`/`export-schema`, non-JSON input or wrong input count to `import-schema`, missing inputs to `vet`/`export-schema`, duplicate stdin (`-`), embedded NUL byte in path, missing file or directory (`NotFound`), path traversal (`../escape`), directory passed to `fmt` or file-only position, symlink / Windows reparse point rejection, or OS read/write/atomic-rename `IoFailure`. |
+| `0` | Success (`vet` passed, `eval`/`export`/`def`/`import-schema`/`export-schema` produced output, `fmt`/`trim` succeeded or `--check` found no drift, `version`/`help`). |
+| `1` | Language, data, module-eval, schema-translation, trim-proof, or limit error: CUE/JSON/YAML syntax error, evaluation/unification/bounds/regex/closedness conflict, incomplete concrete check, cross-package `ImportCycle` / hidden-field / manifest / missing-import / ambiguous-package diagnostic, fail-closed `import-schema`/`export-schema` diagnostic (unsupported keyword/construct, unknown dialect, missing `-d` definition, invalid definition name), `trim` initial-eval/equivalence-proof failure, `ResourceLimit` (source bytes, AST nodes, eval steps, depth, disjunction branches, output bytes, `> MAX_CLI_FILES`, `DEFAULT_MAX_TRIM_PROBES`, or `ModLimits`), `InvalidUtf8` input bytes, or `fmt --check` / `trim --check` detecting drift. |
+| `2` | CLI usage or host I/O error: missing subcommand, unknown command/flag, conflicting flags (e.g. `trim --check --write`), `trim --write -`, missing or invalid flag value, invalid `:pkg` qualifier (`app:`), unsupported file extension, non-CUE input to `eval`/`def`/`fmt`/`trim`/`export-schema`, non-JSON input or wrong input count to `import-schema`, missing inputs to `vet`/`export-schema`, duplicate stdin (`-`), embedded NUL byte in path, missing file or directory (`NotFound`), path traversal (`../escape`), directory passed to `fmt` or file-only position, symlink / Windows reparse point rejection, or OS read/write/atomic-rename `IoFailure`. |
 
 ---
 
@@ -237,9 +252,9 @@ Stdin (`-`, `cue:-`, `json:-`, or `yaml:-`) may be specified at most once per CL
 
 When multiple JSON or YAML data files are passed to `cuesmith vet`, each data file is validated **independently** against the CUE schema (or `-d` expression). Data files are never unified with one another, so a valid field in `data1.json` cannot mask a missing or conflicting field in `data2.json`.
 
-### Comment-Preserving Atomic `fmt`
+### Comment-Preserving Atomic `fmt` & `trim --write`
 
-- Preserves leading, inline, between-declaration, nested/empty-struct, list, and EOF `//` comments idempotently.
+- Preserves leading, inline, between-declaration, nested/empty-struct, list, and EOF `//` comments idempotently (`trim` removes only comments exclusively attached to pruned declarations).
 - Skips rewriting files whose formatted content already matches disk bytes (preserving mtime).
 - Writes atomically via a uniquely named temporary file in the target's parent directory:
   - **POSIX**: opens the target parent directory fd, creates the temporary file with `openat(..., O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`, preserves existing permission bits with `fchmod`, and atomically replaces the target with `renameat`.
@@ -259,7 +274,7 @@ When multiple JSON or YAML data files are passed to `cuesmith vet`, each data fi
 
 ### Native CLI End-to-End Tests
 
-Builds a fresh release binary and executes all 9 real-subprocess E2E suites (meta/usage, `eval`, `vet`, `export`, `def` validator round-trip, `fmt` comments/idempotence/symlink safety, Unicode/UTF-8/oversized/error edges, `import-schema`/`export-schema` round-trip & atomic write safety, and `cue.mod` multi-package module resolution & symlink rejection):
+Builds a fresh release binary and executes all 10 real-subprocess E2E suites (meta/usage, `eval`, `vet`, `export`, `def` validator round-trip, `fmt` comments/idempotence/symlink safety, Unicode/UTF-8/oversized/error edges, `import-schema`/`export-schema` round-trip & atomic write safety, `cue.mod` multi-package module resolution & symlink rejection, and `trim` stdout/`--diff`/`--check`/`--write`/multi-file/`cue.mod`/guardrails):
 
 ```sh
 python3 scripts/test_cli_native.py
@@ -267,7 +282,7 @@ python3 scripts/test_cli_native.py
 
 ### Differential Oracle (`scripts/differential_oracle.py`)
 
-Runs the **274** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `09_modsys_packages.json`) covering scalars/bounds, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, builtins/stdlib, `vet`/JSON/YAML, comment-preserving `fmt` idempotence & semantic invariance, and `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows:
+Runs the **302** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `10_trim.json`: `279 common`, `22 cuesmith_ext`, `1 known_diff`) covering scalars/bounds, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, builtins/stdlib, `vet`/JSON/YAML, comment-preserving `fmt` idempotence & semantic invariance, `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows, and `trim` semantic-equivalence verification:
 
 ```sh
 # Offline self-check (no Go or official `cue` binary required;

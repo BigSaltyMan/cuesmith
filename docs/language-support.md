@@ -35,6 +35,7 @@ This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.0)** feature-by-f
 | Predeclared scalar types | Supported | `null`, `bool`, `number`, `int`, `float`, `string`, `bytes`. |
 | Predeclared numeric bound aliases | Supported | `uint`, `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `rune`, `int64`, `uint64`, `int128`, `uint128`, `float32`, `float64` (`eval/bounds.mbt`). |
 | Unification (`&`) | Supported | Commutative, associative, idempotent deep recursive lattice meet across scalars, bounds, regexes, structs, lists, disjunctions, and constrained values. |
+| Lattice subsumption (`eval.subsumes`) | Supported | Partial-order check $b \sqsubseteq a$ (`subsumes`, `subsumes_with_options`, `SubsumesOptions { final_mode, ignore_closed }`, `@cuesmith.subsumes`) with discrete `int` interval normalization & disjunction coverage, conservative NFA regex-subset checks, closedness/`AllowedSet` checks, and `Constrained` validation. |
 | Numeric bounds (`<`, `<=`, `>`, `>=`, `!=`) | Supported | Exact `BigInt` / finite `Double` comparison (`compare_num`), interval tightening, integer bound rounding (e.g. `int & >1.2 & <1.8 -> _|_`), and excluded-value tracking (`!=`). |
 | String & bytes bounds (`<`, `<=`, `>`, `>=`, `!=`) | Supported | Lexicographic UTF-8 / byte-order interval simplification and contradiction detection. |
 | Regex constraints (`=~`, `!~`) | Supported | Pure-MoonBit RE2-compatible Thompson NFA (`eval/regex.mbt`) with Unicode 16.0.0 tables (`eval/regex_unicode.mbt`): Simple Case Folding (`C+S`), all 39 General Categories (`\p{L}`, `\p{Lu}`, etc.), all 170 Unicode Scripts (`\p{Greek}`, etc.), `\p{^...}` / `\P{^...}` negation, inline flags `(?i)`, `(?m)`, `(?s)`, POSIX classes `[:...:]`, `\b`/`\B`, `\A`/`\z`. Backreferences and lookarounds are rejected to guarantee linear-time ReDoS safety. |
@@ -70,7 +71,8 @@ This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.0)** feature-by-f
 | Remote modules (OCI registries) | Out of Scope | Local `cue.mod/module.cue` and vendored `cue.mod/pkg/...` packages are supported offline; network registry fetches remain out of scope. |
 | Tooling / Workflow layer (`cue cmd`, `tool/*`) | Out of Scope | Pure deterministic evaluation only; zero ambient filesystem/network/exec side effects in the evaluator. |
 | YAML 1.2 codec (`vet_yaml`, `export_yaml`, `encoding/yaml`) | Partial | Single-document YAML 1.2 Core Schema with string mapping keys (`codec/yaml.mbt`). Multi-document streams (`---`/`...`), anchors/aliases (`&`/`*`), merge keys (`<<`), and non-string mapping keys are out of scope and fail closed. |
-| Native CLI (`cuesmith`) | Supported | `eval`, `vet` (with `-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving atomic `fmt` (with `--check`), `import-schema`, `export-schema`, `version`, `help`, plus directory/`cue.mod` package targets (`./app`, `./multi:alpha`) — see [`docs/cli.md`](./cli.md). |
+| Native CLI (`cuesmith`) | Supported | `eval`, `vet` (with `-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving atomic `fmt` (with `--check`), semantic-equivalence-verified `trim` (with `--diff`, `--check`, `-w`/`--write`), `import-schema`, `export-schema`, `version`, `help`, plus directory/`cue.mod` package targets (`./app`, `./multi:alpha`) — see [`docs/cli.md`](./cli.md). |
+| Redundant field trimming (`trim/`) | Supported | `trim_source`, `trim_against_schema`, `trim_sources`, `trim_package`, `unified_diff`, `@cuesmith.trim`, `@cuesmith.trim_against_schema`: subsumes-verified pruning, duplicate concrete sibling guard, conservative `#Def`/`_hidden`/`?`/`!`/`@attr`/`& {}` preservation, comment-preserving formatting, and mandatory fail-closed post-trim re-parse + re-eval equivalence self-proof. |
 
 ---
 
@@ -105,6 +107,7 @@ CueSmith enforces deterministic resource budgets everywhere to prevent DoS attac
 | Module loaded package cap | `DEFAULT_MAX_PACKAGES` | `64` | `modsys/modsys.mbt` |
 | Module import DFS depth cap | `DEFAULT_MAX_IMPORT_DEPTH` | `32` | `modsys/modsys.mbt` |
 | Directory listing entry cap | `DEFAULT_MAX_DIR_ENTRIES` | `4096` | `modsys/modsys.mbt` |
+| Trim equivalence probe cap | `DEFAULT_MAX_TRIM_PROBES` | `256` | `trim/trim.mbt` |
 
 ---
 
@@ -161,14 +164,14 @@ Exports evaluated CUE values/definitions to deterministic **JSON Schema Draft 20
 
 ## 4. Differential Oracle & Known Version Diffs (`testdata/oracle/`)
 
-CueSmith's differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/01_scalars_bounds.json` through `09_modsys_packages.json`) contains **274** structured test vectors verified against pinned official **`cue v0.12.1`**:
+CueSmith's differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/01_scalars_bounds.json` through `10_trim.json`) contains **302** structured test vectors verified against pinned official **`cue v0.12.1`**:
 
 | Scope | Count | Purpose |
 | --- | ---: | --- |
-| `common` | 259 | Direct semantic equivalence against `cue v0.12.1` (`export` JSON equality, `vet` error path parity, `fmt` idempotence & comment/semantic preservation, and `cue.mod` multi-package workflows). |
-| `cuesmith_ext` | 14 | CueSmith-specific CLI and module contracts (`vet --json` raw segment path arrays, `fmt --check`, strict exit code `2` flag/stdin/missing-file checks, vendored `cue.mod/pkg` & fail-closed module diagnostics). |
+| `common` | 279 | Direct semantic equivalence against `cue v0.12.1` (`export` JSON equality, `vet` error path parity, `fmt` idempotence & comment/semantic preservation, `cue.mod` multi-package workflows, and `trim` equivalence & sibling/annotation/comment preservation). |
+| `cuesmith_ext` | 22 | CueSmith-specific CLI and module contracts (`vet --json` raw segment path arrays, `fmt --check`, `trim --check`/`--diff`/stdin/error guardrails, strict exit code `2` flag/stdin/missing-file checks, vendored `cue.mod/pkg` & fail-closed module diagnostics). |
 | `known_diff` | 1 | Explicitly tracked, intentional behavioral difference vs `cue v0.12.1`. |
-| **Total** | **274** | All 274 vectors pass in CI (`--mode self` across Linux/macOS/Windows and `--mode oracle` vs `cue v0.12.1` on Linux). |
+| **Total** | **302** | All 302 vectors pass in CI (`--mode self` across Linux/macOS/Windows and `--mode oracle` vs `cue v0.12.1` on Linux). |
 
 ### Documented Known Version Diffs
 

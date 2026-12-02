@@ -922,7 +922,41 @@ def validate_input_args(base_dir: Path, inputs: list[str]) -> None:
 
 
 FMT_ZERO_ARG_FLAGS = frozenset({"--check", "-w", "--write"})
+TRIM_ZERO_ARG_FLAGS = frozenset({"--write", "-w", "--check", "--diff"})
 EXPORT_OUT_FORMATS = frozenset({"json", "yaml", "cue"})
+
+
+def _validate_zero_arg_cli_flags(
+    args: list[str], *, cmd_name: str, allowed_flags: frozenset[str]
+) -> None:
+    """Validate cuesmith_args/cue_args allowing ONLY known zero-arg options."""
+    if not isinstance(args, list):
+        raise ValueError(f"{cmd_name} args must be a list, got {type(args).__name__}")
+    for tok in args:
+        if not isinstance(tok, str) or not tok:
+            raise ValueError(f"invalid {cmd_name} arg: {tok!r}")
+        if "\x00" in tok:
+            raise ValueError(f"NUL byte in {cmd_name} arg: {tok!r}")
+        if tok == "--":
+            raise ValueError(
+                f"{cmd_name} flag separator '--' is not allowed in cuesmith_args/cue_args; "
+                "specify target files via 'input_order' / 'files'"
+            )
+        if len(tok) > 1 and tok.startswith("-"):
+            if "=" in tok:
+                flag, _val = tok.split("=", 1)
+                raise ValueError(
+                    f"{cmd_name} flag {flag!r} does not accept an inline value: {tok!r}"
+                )
+            if tok not in allowed_flags:
+                raise ValueError(
+                    f"disallowed or unknown {cmd_name} flag in vector: {tok!r}"
+                )
+            continue
+        raise ValueError(
+            f"positional argument {tok!r} is not allowed in {cmd_name} cuesmith_args/cue_args; "
+            f"specify target files via 'input_order' / 'files'"
+        )
 
 
 def validate_fmt_args(args: list[str]) -> None:
@@ -932,31 +966,21 @@ def validate_fmt_args(args: list[str]) -> None:
     come strictly from 'input_order' / 'files' so formatting and verification
     always operate on the exact same validated file list.
     """
-    if not isinstance(args, list):
-        raise ValueError(f"fmt args must be a list, got {type(args).__name__}")
-    for tok in args:
-        if not isinstance(tok, str) or not tok:
-            raise ValueError(f"invalid fmt arg: {tok!r}")
-        if "\x00" in tok:
-            raise ValueError(f"NUL byte in fmt arg: {tok!r}")
-        if tok == "--":
-            raise ValueError(
-                "fmt flag separator '--' is not allowed in cuesmith_args/cue_args; "
-                "specify target files via 'input_order' / 'files'"
-            )
-        if len(tok) > 1 and tok.startswith("-"):
-            if "=" in tok:
-                flag, _val = tok.split("=", 1)
-                raise ValueError(
-                    f"fmt flag {flag!r} does not accept an inline value: {tok!r}"
-                )
-            if tok not in FMT_ZERO_ARG_FLAGS:
-                raise ValueError(f"disallowed or unknown fmt flag in vector: {tok!r}")
-            continue
-        raise ValueError(
-            f"positional argument {tok!r} is not allowed in fmt cuesmith_args/cue_args; "
-            f"specify target files via 'input_order' / 'files'"
-        )
+    _validate_zero_arg_cli_flags(
+        args, cmd_name="fmt", allowed_flags=FMT_ZERO_ARG_FLAGS
+    )
+
+
+def validate_trim_args(args: list[str]) -> None:
+    """Validate trim cuesmith_args/cue_args: allow ONLY known zero-arg trim options.
+
+    Positional file arguments and '--' are rejected here; all target files must
+    come strictly from 'input_order' / 'files' so trimming and verification
+    always operate on the exact same validated file/package list.
+    """
+    _validate_zero_arg_cli_flags(
+        args, cmd_name="trim", allowed_flags=TRIM_ZERO_ARG_FLAGS
+    )
 
 
 def validate_export_args(args: list[str]) -> None:
@@ -1790,7 +1814,7 @@ def load_vectors(suite_dir: Path) -> list[dict[str, Any]]:
             if scope not in ("common", "cuesmith_ext", "known_diff"):
                 raise SystemExit(f"{vid}: invalid scope {scope!r}")
             kind = item.get("kind")
-            if kind not in ("export", "vet", "fmt"):
+            if kind not in ("export", "vet", "fmt", "trim"):
                 raise SystemExit(f"{vid}: invalid kind {kind!r}")
             expect = item.get("expect")
             if expect not in ("ok", "error"):
@@ -1813,6 +1837,17 @@ def load_vectors(suite_dir: Path) -> list[dict[str, Any]]:
             ):
                 raise SystemExit(
                     f"{vid}: 'fmt --check' cannot run under scope {scope!r}; must use 'cuesmith_ext'"
+                )
+            if (
+                kind == "trim"
+                and (
+                    _args_have_flag([*mc_args, *raw_inputs], "--check")
+                    or _args_have_flag([*mc_args, *raw_inputs], "--diff")
+                )
+                and scope != "cuesmith_ext"
+            ):
+                raise SystemExit(
+                    f"{vid}: 'trim --check/--diff' cannot run under scope {scope!r}; must use 'cuesmith_ext'"
                 )
 
             item = dict(item)
@@ -2815,6 +2850,482 @@ def run_fmt_case(
         return VectorOutcome(True, "", did_official_compare=did_compare)
 
 
+def _read_utf8_case_file(
+    base_dir: Path, rel: str, *, label: str
+) -> tuple[str | None, str | None, bool]:
+    """Read a validated relative file as strict UTF-8; returns (text, err, is_fault)."""
+    target, _ = safe_rel_path(base_dir, rel)
+    if not target.is_file():
+        return None, f"{label}: expected file {rel!r} does not exist", False
+    raw = target.read_bytes()
+    try:
+        return raw.decode("utf-8", errors="strict"), None, False
+    except UnicodeDecodeError as exc:
+        return None, f"{label}: file {rel!r} contains invalid UTF-8: {exc}", True
+
+
+def _verify_dir_unchanged(
+    base_dir: Path, snapshot: dict[str, bytes], *, label: str
+) -> str | None:
+    """Verify every file in snapshot is byte-identical and no extra files exist."""
+    for norm, orig_bytes in snapshot.items():
+        path = base_dir / norm
+        if not path.is_file():
+            return f"{label}: expected file {norm!r} to remain unchanged, but it was removed"
+        cur_bytes = path.read_bytes()
+        if cur_bytes != orig_bytes:
+            return (
+                f"{label}: expected file {norm!r} to remain unchanged, "
+                f"but it was modified (before={orig_bytes!r}, after={cur_bytes!r})"
+            )
+    actual_rels = {
+        p.relative_to(base_dir).as_posix()
+        for p in base_dir.rglob("*")
+        if p.is_file()
+    }
+    extra = sorted(actual_rels - set(snapshot.keys()))
+    if extra:
+        return f"{label}: unexpected extra files written on disk: {extra!r}"
+    return None
+
+
+def _run_export_json(
+    cmd: list[str], *, cwd: Path, timeout: float, label: str
+) -> tuple[Any, str | None, bool]:
+    """Run an export --out json command and strictly parse its stdout."""
+    res = run_tool(cmd, cwd=cwd, timeout=timeout)
+    err, fault = classify_ok_failure(res, label)
+    if err:
+        return None, err, fault
+    try:
+        return parse_json_strict(res.stdout), None, False
+    except Exception as exc:
+        return None, f"{label} produced invalid JSON: {exc}\nstdout={res.stdout!r}", True
+
+
+def _verify_trim_file_assertions(
+    base_dir: Path,
+    stdout: str,
+    *,
+    expected_stdout_substrings: list[str],
+    expected_trimmed_files: dict[str, str],
+    expected_file_substrings: dict[str, list[str]],
+    forbidden_file_substrings: dict[str, list[str]],
+) -> tuple[str | None, bool]:
+    """Verify stdout and on-disk file content assertions after trim."""
+    for sub in expected_stdout_substrings:
+        if sub not in stdout:
+            return (
+                f"cuesmith trim: expected stdout substring {sub!r} not found "
+                f"(stdout={stdout!r})",
+                False,
+            )
+
+    for rel, exp_text in expected_trimmed_files.items():
+        actual, err, fault = _read_utf8_case_file(
+            base_dir, rel, label="cuesmith trim expected_trimmed_files"
+        )
+        if err is not None:
+            return err, fault
+        assert actual is not None
+        if actual.replace("\r\n", "\n") != exp_text.replace("\r\n", "\n"):
+            return (
+                f"cuesmith trim: file {rel!r} content mismatch:\n"
+                f"actual={actual!r}\nexpected={exp_text!r}",
+                False,
+            )
+
+    for rel, subs in expected_file_substrings.items():
+        actual, err, fault = _read_utf8_case_file(
+            base_dir, rel, label="cuesmith trim expected_file_substrings"
+        )
+        if err is not None:
+            return err, fault
+        assert actual is not None
+        for sub in subs:
+            if sub not in actual:
+                return (
+                    f"cuesmith trim: file {rel!r} missing expected substring {sub!r} "
+                    f"(content={actual!r})",
+                    False,
+                )
+
+    for rel, subs in forbidden_file_substrings.items():
+        actual, err, fault = _read_utf8_case_file(
+            base_dir, rel, label="cuesmith trim forbidden_file_substrings"
+        )
+        if err is not None:
+            return err, fault
+        assert actual is not None
+        for sub in subs:
+            if sub in actual:
+                return (
+                    f"cuesmith trim: file {rel!r} contains forbidden substring {sub!r} "
+                    f"(content={actual!r})",
+                    False,
+                )
+
+    return None, False
+
+
+def _validate_trim_dict_str(val: Any, field_name: str) -> dict[str, str]:
+    if val is None:
+        return {}
+    if not isinstance(val, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in val.items()
+    ):
+        raise ValueError(f"{field_name} must be a dict[str, str]")
+    return dict(val)
+
+
+def _validate_trim_dict_str_list(val: Any, field_name: str) -> dict[str, list[str]]:
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise ValueError(f"{field_name} must be a dict[str, list[str]]")
+    out: dict[str, list[str]] = {}
+    for k, v in val.items():
+        if not isinstance(k, str) or not isinstance(v, list) or not all(
+            isinstance(s, str) for s in v
+        ):
+            raise ValueError(f"{field_name}[{k!r}] must be a list[str]")
+        out[k] = list(v)
+    return out
+
+
+def _validate_trim_str_list(val: Any, field_name: str) -> list[str]:
+    if val is None:
+        return []
+    if not isinstance(val, list) or not all(isinstance(s, str) for s in val):
+        raise ValueError(f"{field_name} must be a list[str]")
+    return list(val)
+
+
+def run_trim_case(
+    vec: dict[str, Any],
+    *,
+    cuesmith_bin: Path,
+    cue_bin: str | None,
+    run_oracle: bool,
+    timeout: float,
+) -> VectorOutcome:
+    scope = vec["scope"]
+    expect = vec["expect"]
+    files: dict[str, str] = vec["files"]
+    inputs: list[str] = list(vec.get("input_order", list(files.keys())))
+    export_inputs: list[str] = list(vec.get("export_inputs", inputs))
+    stdin_text: str | None = vec.get("stdin")
+
+    raw_mc_args = vec.get("cuesmith_args")
+    mc_args: list[str] = ["--write"] if raw_mc_args is None else list(raw_mc_args)
+    raw_cue_args = vec.get("cue_args")
+    cue_args: list[str] = [] if raw_cue_args is None else list(raw_cue_args)
+
+    exp_exit: int | None = vec.get("expected_exit_code")
+    exp_trimmed_files = _validate_trim_dict_str(
+        vec.get("expected_trimmed_files"), "expected_trimmed_files"
+    )
+    exp_file_subs = _validate_trim_dict_str_list(
+        vec.get("expected_file_substrings"), "expected_file_substrings"
+    )
+    forb_file_subs = _validate_trim_dict_str_list(
+        vec.get("forbidden_file_substrings"), "forbidden_file_substrings"
+    )
+    exp_stdout_subs = _validate_trim_str_list(
+        vec.get("expected_stdout_substrings"), "expected_stdout_substrings"
+    )
+    exp_err_subs = _validate_trim_str_list(
+        vec.get("expected_error_substrings"), "expected_error_substrings"
+    )
+    exp_err_paths = _validate_trim_str_list(
+        vec.get("expected_error_paths"), "expected_error_paths"
+    )
+    has_exp_json = "expected_json" in vec
+    exp_json = vec.get("expected_json")
+
+    has_check = _args_have_flag([*mc_args, *inputs], "--check")
+    has_diff = _args_have_flag([*mc_args, *inputs], "--diff")
+    mutates = _args_have_flag(mc_args, "--write") or _args_have_flag(mc_args, "-w")
+    has_stdin_input = any(arg == "-" or arg == "cue:-" for arg in inputs)
+
+    if (has_check or has_diff) and scope != "cuesmith_ext":
+        return VectorOutcome(
+            False,
+            f"trim --check/--diff cannot run under scope {scope!r}; must use 'cuesmith_ext'",
+            runtime_fault=True,
+            did_official_compare=False,
+        )
+
+    verify_export_equiv = (
+        bool(vec["verify_export_equiv"])
+        if "verify_export_equiv" in vec
+        else (
+            expect == "ok"
+            and mutates
+            and not has_stdin_input
+            and not has_check
+            and not has_diff
+        )
+    )
+    verify_idempotent = (
+        bool(vec["verify_idempotent"])
+        if "verify_idempotent" in vec
+        else (expect == "ok" and mutates and not has_check and not has_diff)
+    )
+    verify_unchanged = (
+        bool(vec["verify_unchanged"])
+        if "verify_unchanged" in vec
+        else (not mutates or expect == "error")
+    )
+
+    with tempfile.TemporaryDirectory(prefix="mc_oracle_trim_") as td:
+        tmp = Path(td)
+        written_files = write_case_files(tmp, files)
+        for arg in [*inputs, *export_inputs]:
+            if arg != "-" and arg.startswith("-"):
+                raise ValueError(f"flag-like entry {arg!r} is not allowed in trim inputs")
+        validate_input_args(tmp, inputs)
+        validate_input_args(tmp, export_inputs)
+        validate_trim_args(mc_args)
+        if cue_args:
+            validate_trim_args(cue_args)
+        known_sources = build_known_sources(files.keys(), inputs)
+
+        snapshot: dict[str, bytes] = {
+            norm: (tmp / norm).read_bytes() for norm in written_files
+        }
+
+        orig_json: Any = None
+        if (
+            expect == "ok"
+            and (verify_export_equiv or (has_exp_json and not mutates))
+            and not has_stdin_input
+            and not (exp_exit is not None and exp_exit != 0)
+        ):
+            orig_json, pre_err, pre_fault = _run_export_json(
+                [str(cuesmith_bin), "export", "--out", "json", *export_inputs],
+                cwd=tmp,
+                timeout=timeout,
+                label="cuesmith pre-trim export",
+            )
+            if pre_err:
+                return VectorOutcome(False, pre_err, runtime_fault=pre_fault)
+
+        mc_res = run_tool(
+            [str(cuesmith_bin), "trim", *mc_args, *inputs],
+            cwd=tmp,
+            timeout=timeout,
+            stdin_text=stdin_text,
+        )
+
+        if expect == "error":
+            err, is_fault = validate_semantic_error(
+                mc_res,
+                label="cuesmith trim",
+                is_cuesmith=True,
+                expected_exit_code=exp_exit,
+                expected_error_paths=exp_err_paths,
+                expected_json_paths=[],
+                expected_json=None,
+                has_expected_json=False,
+                expected_error_substrings=exp_err_subs,
+                known_sources=known_sources,
+            )
+            if err:
+                return VectorOutcome(
+                    False, err, runtime_fault=is_fault, did_official_compare=False
+                )
+            for sub in exp_stdout_subs:
+                if sub not in mc_res.stdout:
+                    return VectorOutcome(
+                        False,
+                        f"cuesmith trim: expected stdout substring {sub!r} not found "
+                        f"(stdout={mc_res.stdout!r})",
+                        did_official_compare=False,
+                    )
+            if verify_unchanged:
+                unch_err = _verify_dir_unchanged(
+                    tmp, snapshot, label="cuesmith trim (error)"
+                )
+                if unch_err:
+                    return VectorOutcome(
+                        False, unch_err, did_official_compare=False
+                    )
+            return VectorOutcome(True, "", did_official_compare=False)
+
+        # expect == "ok"
+        if exp_exit is not None and exp_exit != 0:
+            crash = check_not_crashed(mc_res, "cuesmith trim")
+            if crash:
+                return VectorOutcome(False, crash, runtime_fault=True)
+            utf8_err = check_output_utf8(mc_res, "cuesmith trim")
+            if utf8_err:
+                return VectorOutcome(False, utf8_err, runtime_fault=True)
+            marker = looks_like_usage_or_io_error(mc_res.stderr)
+            if marker is not None and exp_exit != 2:
+                return VectorOutcome(
+                    False,
+                    f"cuesmith trim: anti-false-green failure: stderr matched usage/IO marker "
+                    f"{marker!r}: {mc_res.stderr.strip()!r}",
+                    runtime_fault=True,
+                )
+            if mc_res.returncode != exp_exit:
+                return VectorOutcome(
+                    False,
+                    f"cuesmith trim: expected exit code {exp_exit}, got {mc_res.returncode} "
+                    f"(stderr={mc_res.stderr.strip()!r}, stdout={mc_res.stdout.strip()!r})",
+                    runtime_fault=mc_res.returncode == 2,
+                )
+        else:
+            mc_err, mc_fault = classify_ok_failure(mc_res, "cuesmith trim")
+            if mc_err:
+                return VectorOutcome(False, mc_err, runtime_fault=mc_fault)
+
+        if verify_unchanged:
+            unch_err = _verify_dir_unchanged(tmp, snapshot, label="cuesmith trim")
+            if unch_err:
+                return VectorOutcome(False, unch_err)
+
+        assert_err, assert_fault = _verify_trim_file_assertions(
+            tmp,
+            mc_res.stdout,
+            expected_stdout_substrings=exp_stdout_subs,
+            expected_trimmed_files=exp_trimmed_files,
+            expected_file_substrings=exp_file_subs,
+            forbidden_file_substrings=forb_file_subs,
+        )
+        if assert_err:
+            return VectorOutcome(False, assert_err, runtime_fault=assert_fault)
+
+        trimmed_json: Any = None
+        if mutates and not has_stdin_input:
+            if verify_export_equiv or has_exp_json or (run_oracle and cue_bin is not None):
+                trimmed_json, post_err, post_fault = _run_export_json(
+                    [str(cuesmith_bin), "export", "--out", "json", *export_inputs],
+                    cwd=tmp,
+                    timeout=timeout,
+                    label="cuesmith post-trim export",
+                )
+                if post_err:
+                    return VectorOutcome(False, post_err, runtime_fault=post_fault)
+                if verify_export_equiv and not json_equal_strict(orig_json, trimmed_json):
+                    return VectorOutcome(
+                        False,
+                        f"cuesmith trim altered export semantics: "
+                        f"{explain_json_diff(orig_json, trimmed_json)}",
+                    )
+                if has_exp_json and not json_equal_strict(trimmed_json, exp_json):
+                    return VectorOutcome(
+                        False,
+                        f"post-trim export JSON != expected_json: "
+                        f"{explain_json_diff(trimmed_json, exp_json)}",
+                    )
+        elif not mutates and has_exp_json and not has_stdin_input:
+            if orig_json is None:
+                orig_json, post_err, post_fault = _run_export_json(
+                    [str(cuesmith_bin), "export", "--out", "json", *export_inputs],
+                    cwd=tmp,
+                    timeout=timeout,
+                    label="cuesmith export",
+                )
+                if post_err:
+                    return VectorOutcome(False, post_err, runtime_fault=post_fault)
+            trimmed_json = orig_json
+            if not json_equal_strict(trimmed_json, exp_json):
+                return VectorOutcome(
+                    False,
+                    f"export JSON != expected_json: "
+                    f"{explain_json_diff(trimmed_json, exp_json)}",
+                )
+
+        if mutates and verify_idempotent:
+            pass1_snapshot: dict[str, bytes] = {
+                norm: (tmp / norm).read_bytes()
+                for norm in written_files
+                if (tmp / norm).is_file()
+            }
+            chk_res = run_tool(
+                [str(cuesmith_bin), "trim", "--check", *inputs],
+                cwd=tmp,
+                timeout=timeout,
+            )
+            chk_err, chk_fault = classify_ok_failure(
+                chk_res, "cuesmith trim --check (idempotence)"
+            )
+            if chk_err:
+                return VectorOutcome(
+                    False,
+                    f"cuesmith trim not idempotent (--check failed after --write): {chk_err}",
+                    runtime_fault=chk_fault,
+                )
+            chk_unch_err = _verify_dir_unchanged(
+                tmp, pass1_snapshot, label="cuesmith trim --check (idempotence)"
+            )
+            if chk_unch_err:
+                return VectorOutcome(False, chk_unch_err)
+
+        if run_oracle and cue_bin is not None and not has_check and not has_diff:
+            with tempfile.TemporaryDirectory(prefix="mc_oracle_trim_cue_") as cue_td:
+                tmp_cue = Path(cue_td)
+                write_case_files(tmp_cue, files)
+                cue_trim_res = run_tool(
+                    [cue_bin, "trim", *cue_args, *inputs],
+                    cwd=tmp_cue,
+                    timeout=timeout,
+                    stdin_text=stdin_text,
+                )
+                cue_err, cue_fault = classify_ok_failure(cue_trim_res, "official cue trim")
+                if cue_err:
+                    return VectorOutcome(
+                        False,
+                        cue_err,
+                        semantic_diff=not cue_fault,
+                        runtime_fault=cue_fault,
+                        did_official_compare=True,
+                    )
+                if not has_stdin_input:
+                    if trimmed_json is None:
+                        trimmed_json, mc_exp_err, mc_exp_fault = _run_export_json(
+                            [str(cuesmith_bin), "export", "--out", "json", *export_inputs],
+                            cwd=tmp,
+                            timeout=timeout,
+                            label="cuesmith post-trim export",
+                        )
+                        if mc_exp_err:
+                            return VectorOutcome(
+                                False,
+                                mc_exp_err,
+                                runtime_fault=mc_exp_fault,
+                                did_official_compare=True,
+                            )
+                    cue_json, cue_exp_err, cue_exp_fault = _run_export_json(
+                        [cue_bin, "export", "--out", "json", *export_inputs],
+                        cwd=tmp_cue,
+                        timeout=timeout,
+                        label="official cue post-trim export",
+                    )
+                    if cue_exp_err:
+                        return VectorOutcome(
+                            False,
+                            cue_exp_err,
+                            semantic_diff=not cue_exp_fault,
+                            runtime_fault=cue_exp_fault,
+                            did_official_compare=True,
+                        )
+                    if not json_equal_strict(trimmed_json, cue_json):
+                        return VectorOutcome(
+                            False,
+                            f"oracle mismatch (cuesmith vs cue after trim): "
+                            f"{explain_json_diff(trimmed_json, cue_json)}",
+                            semantic_diff=True,
+                            runtime_fault=False,
+                            did_official_compare=True,
+                        )
+            return VectorOutcome(True, "", did_official_compare=True)
+
+        return VectorOutcome(True, "", did_official_compare=False)
+
+
 def apply_known_diff_policy(scope: str, outcome: VectorOutcome) -> VectorOutcome:
     """Only downgrade clean semantic diffs under scope=='known_diff'; never mask runtime faults."""
     if (
@@ -2864,6 +3375,14 @@ def run_vector(
             )
         elif kind == "fmt":
             outcome = run_fmt_case(
+                vec,
+                cuesmith_bin=cuesmith_bin,
+                cue_bin=cue_bin,
+                run_oracle=run_oracle,
+                timeout=timeout,
+            )
+        elif kind == "trim":
+            outcome = run_trim_case(
                 vec,
                 cuesmith_bin=cuesmith_bin,
                 cue_bin=cue_bin,
@@ -4340,6 +4859,276 @@ sys.exit(2)
             "extract_diagnostic_paths_strips_true_filename_prefix",
             prefixed_file_paths == [["port"]],
             f"got={prefixed_file_paths!r}",
+        )
+
+        # 6) Trim harness validation and run_trim_case self-tests
+        for bad_trim_args in (
+            ["extra.cue"],
+            ["--", "main.cue"],
+            ["--unknown-flag"],
+            ["--write=true"],
+            ["--check=true"],
+            ["bad\x00.cue"],
+            ["-"],
+        ):
+            threw = False
+            try:
+                validate_trim_args(bad_trim_args)
+            except ValueError:
+                threw = True
+            check(f"reject_unsafe_trim_args_{bad_trim_args!r}", threw)
+
+        for ok_trim_args in (
+            [],
+            ["--write"],
+            ["-w"],
+            ["--check"],
+            ["--diff"],
+        ):
+            ok_args = True
+            try:
+                validate_trim_args(ok_trim_args)
+            except ValueError:
+                ok_args = False
+            check(f"accept_safe_trim_args_{ok_trim_args!r}", ok_args)
+
+        # 6a. Passing trim --write + semantic equivalence + idempotence + oracle compare
+        fake_mc_trim_ok = _make_fake_cli(
+            bins_dir,
+            "mc_trim_ok",
+            """import sys
+from pathlib import Path
+cmd = sys.argv[1]
+if cmd == "export":
+    txt = Path("main.cue").read_text(encoding="utf-8")
+    if "port: 8080" in txt or "name: \\"api\\"" in txt:
+        print('{"api":{"name":"api","port":8080}}')
+        sys.exit(0)
+    sys.exit(1)
+if cmd == "trim":
+    args = sys.argv[2:]
+    if "--check" in args:
+        txt = Path("main.cue").read_text(encoding="utf-8")
+        sys.exit(1 if "port: 8080" in txt else 0)
+    if "--write" in args or "-w" in args:
+        Path("main.cue").write_bytes(b'#Svc: {\\n\\tname: string\\n\\tport: *8080 | int\\n}\\napi: #Svc & {\\n\\tname: "api"\\n}\\n')
+        sys.exit(0)
+sys.exit(2)
+""",
+        )
+        fake_cue_trim_ok = _make_fake_cli(
+            bins_dir,
+            "cue_trim_ok",
+            """import sys
+from pathlib import Path
+cmd = sys.argv[1]
+if cmd == "export":
+    print('{"api":{"name":"api","port":8080}}')
+    sys.exit(0)
+if cmd == "trim":
+    Path("main.cue").write_bytes(b'#Svc: {\\n\\tname: string\\n\\tport: *8080 | int\\n}\\napi: #Svc & {\\n\\tname: "api"\\n}\\n')
+    sys.exit(0)
+sys.exit(2)
+""",
+        )
+        trim_src = '#Svc: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Svc & {\n\tname: "api"\n\tport: 8080\n}\n'
+        trim_exp = '#Svc: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Svc & {\n\tname: "api"\n}\n'
+        out_trim_ok = run_vector(
+            {
+                "id": "st_trim_ok",
+                "scope": "common",
+                "kind": "trim",
+                "expect": "ok",
+                "files": {"main.cue": trim_src},
+                "expected_trimmed_files": {"main.cue": trim_exp},
+                "expected_json": {"api": {"name": "api", "port": 8080}},
+            },
+            mode="oracle",
+            cuesmith_bin=fake_mc_trim_ok,
+            cue_bin=str(fake_cue_trim_ok),
+            timeout=10.0,
+        )
+        check(
+            "trim_write_idempotent_equiv_and_oracle_pass",
+            out_trim_ok.passed and out_trim_ok.did_official_compare,
+            f"got={out_trim_ok!r}",
+        )
+
+        # 6b. Catching semantic equivalence drift after trim --write
+        fake_mc_trim_drift = _make_fake_cli(
+            bins_dir,
+            "mc_trim_drift",
+            """import sys
+from pathlib import Path
+cmd = sys.argv[1]
+if cmd == "export":
+    txt = Path("main.cue").read_text(encoding="utf-8")
+    if "port: 9090" in txt:
+        print('{"api":{"name":"api","port":9090}}')
+    else:
+        print('{"api":{"name":"api","port":8080}}')
+    sys.exit(0)
+if cmd == "trim":
+    args = sys.argv[2:]
+    if "--check" in args:
+        sys.exit(0)
+    Path("main.cue").write_bytes(b'#Svc: {\\n\\tname: string\\n\\tport: *8080 | int\\n}\\napi: #Svc & {\\n\\tname: "api"\\n}\\n')
+    sys.exit(0)
+sys.exit(2)
+""",
+        )
+        out_trim_drift = run_trim_case(
+            {
+                "id": "st_trim_drift",
+                "scope": "common",
+                "kind": "trim",
+                "expect": "ok",
+                "files": {
+                    "main.cue": '#Svc: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Svc & {\n\tname: "api"\n\tport: 9090\n}\n'
+                },
+            },
+            cuesmith_bin=fake_mc_trim_drift,
+            cue_bin=None,
+            run_oracle=False,
+            timeout=10.0,
+        )
+        check(
+            "trim_catches_semantic_equivalence_drift",
+            not out_trim_drift.passed
+            and not out_trim_drift.runtime_fault
+            and "altered export semantics" in out_trim_drift.detail,
+            f"got={out_trim_drift!r}",
+        )
+
+        # 6c. Catching non-idempotence (--check exits 1 after --write)
+        fake_mc_trim_nonidemp = _make_fake_cli(
+            bins_dir,
+            "mc_trim_nonidemp",
+            """import sys
+from pathlib import Path
+cmd = sys.argv[1]
+if cmd == "export":
+    print('{"api":{"name":"api","port":8080}}')
+    sys.exit(0)
+if cmd == "trim":
+    args = sys.argv[2:]
+    if "--check" in args:
+        print("main.cue")
+        sys.exit(1)
+    Path("main.cue").write_bytes(b'#Svc: {\\n\\tname: string\\n\\tport: *8080 | int\\n}\\napi: #Svc & {\\n\\tname: "api"\\n}\\n')
+    sys.exit(0)
+sys.exit(2)
+""",
+        )
+        out_trim_nonidemp = run_trim_case(
+            {
+                "id": "st_trim_nonidemp",
+                "scope": "common",
+                "kind": "trim",
+                "expect": "ok",
+                "files": {"main.cue": trim_src},
+            },
+            cuesmith_bin=fake_mc_trim_nonidemp,
+            cue_bin=None,
+            run_oracle=False,
+            timeout=10.0,
+        )
+        check(
+            "trim_catches_non_idempotence",
+            not out_trim_nonidemp.passed
+            and "not idempotent" in out_trim_nonidemp.detail,
+            f"got={out_trim_nonidemp!r}",
+        )
+
+        # 6d. trim --check leaves files unchanged (and catches buggy mutation)
+        fake_mc_trim_check_clean = _make_fake_cli(
+            bins_dir,
+            "mc_trim_check_clean",
+            """import sys
+if sys.argv[1] == "trim" and "--check" in sys.argv[2:]:
+    print("main.cue")
+    sys.exit(1)
+sys.exit(2)
+""",
+        )
+        out_trim_check_err = run_trim_case(
+            {
+                "id": "st_trim_check_err",
+                "scope": "cuesmith_ext",
+                "kind": "trim",
+                "expect": "error",
+                "expected_exit_code": 1,
+                "cuesmith_args": ["--check"],
+                "expected_stdout_substrings": ["main.cue"],
+                "verify_unchanged": True,
+                "files": {"main.cue": trim_src},
+            },
+            cuesmith_bin=fake_mc_trim_check_clean,
+            cue_bin=None,
+            run_oracle=False,
+            timeout=10.0,
+        )
+        check(
+            "trim_check_error_passes_when_files_unchanged",
+            out_trim_check_err.passed,
+            f"got={out_trim_check_err!r}",
+        )
+
+        out_trim_check_ok_rc1 = run_trim_case(
+            {
+                "id": "st_trim_check_ok_rc1",
+                "scope": "cuesmith_ext",
+                "kind": "trim",
+                "expect": "ok",
+                "expected_exit_code": 1,
+                "cuesmith_args": ["--check"],
+                "expected_stdout_substrings": ["main.cue"],
+                "files": {"main.cue": trim_src},
+            },
+            cuesmith_bin=fake_mc_trim_check_clean,
+            cue_bin=None,
+            run_oracle=False,
+            timeout=10.0,
+        )
+        check(
+            "trim_check_ok_rc1_passes_when_files_unchanged",
+            out_trim_check_ok_rc1.passed,
+            f"got={out_trim_check_ok_rc1!r}",
+        )
+
+        fake_mc_trim_check_mutates = _make_fake_cli(
+            bins_dir,
+            "mc_trim_check_mutates",
+            """import sys
+from pathlib import Path
+if sys.argv[1] == "trim" and "--check" in sys.argv[2:]:
+    Path("main.cue").write_bytes(b"corrupted: 1\\n")
+    print("main.cue")
+    sys.exit(1)
+sys.exit(2)
+""",
+        )
+        out_trim_check_mut = run_trim_case(
+            {
+                "id": "st_trim_check_mut",
+                "scope": "cuesmith_ext",
+                "kind": "trim",
+                "expect": "error",
+                "expected_exit_code": 1,
+                "cuesmith_args": ["--check"],
+                "verify_unchanged": True,
+                "files": {"main.cue": trim_src},
+            },
+            cuesmith_bin=fake_mc_trim_check_mutates,
+            cue_bin=None,
+            run_oracle=False,
+            timeout=10.0,
+        )
+        check(
+            "trim_check_catches_unexpected_disk_mutation",
+            not out_trim_check_mut.passed
+            and "remain unchanged" in out_trim_check_mut.detail,
+            f"got={out_trim_check_mut!r}",
         )
 
     if failures:

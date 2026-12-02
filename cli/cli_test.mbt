@@ -1593,3 +1593,343 @@ test "cli modsys errors: exit 1 for semantic/module errors, exit 2 for usage/mis
   )
   assert_true(env_io2.stdout.to_string().contains("\"kind\":\"IoError\""))
 }
+
+///|
+test "cli trim: stdin, single file stdout, multi-file --diff, --check, --write, and comments" {
+  let schema_and_api =
+    #|// Service schema
+    #|#Service: {
+    #|	name: string
+    #|	port: *8080 | int
+    #|}
+    #|
+    #|// Production API
+    #|api: #Service & {
+    #|	name: "api" // keep inline comment
+    #|	port: 8080
+    #|}
+    #|
+  // 1. Stdin (explicit '-' and implicit default) prints trimmed CUE with comments preserved
+  let env_stdin1 = MockEnv::new(stdin=schema_and_api)
+  assert_eq(@cli.run_cli(["trim", "-"], env_stdin1.io()), 0)
+  let stdin_out1 = env_stdin1.stdout.to_string()
+  assert_true(stdin_out1.contains("// Service schema"))
+  assert_true(stdin_out1.contains("// Production API"))
+  assert_true(stdin_out1.contains("name: \"api\" // keep inline comment"))
+  assert_false(stdin_out1.contains("port: 8080"))
+
+  let env_stdin2 = MockEnv::new(stdin=schema_and_api)
+  assert_eq(@cli.run_cli(["trim"], env_stdin2.io()), 0)
+  assert_eq(env_stdin2.stdout.to_string(), stdin_out1)
+
+  // 2. Single file stdout (default no mode flag) does NOT write to disk
+  let env_single = MockEnv::new(files=[("main.cue", schema_and_api)])
+  assert_eq(@cli.run_cli(["trim", "main.cue"], env_single.io()), 0)
+  assert_eq(env_single.stdout.to_string(), stdin_out1)
+  assert_eq(env_single.writes.length(), 0)
+  assert_eq(env_single.files.get("main.cue"), Some(schema_and_api))
+
+  // 3. Multi-file --diff and default multi-file emit unified diff without writing
+  let schema_src = "#Svc: {\n\tname: string\n\tport: *8080 | int\n}\n"
+  let data_src = "api: #Svc & {\n\tname: \"gw\"\n\tport: 8080\n}\n"
+  let env_diff = MockEnv::new(files=[
+    ("schema.cue", schema_src),
+    ("data.cue", data_src),
+  ])
+  assert_eq(
+    @cli.run_cli(["trim", "--diff", "schema.cue", "data.cue"], env_diff.io()),
+    0,
+  )
+  let diff_out = env_diff.stdout.to_string()
+  assert_true(diff_out.contains("--- a/data.cue"))
+  assert_true(diff_out.contains("+++ b/data.cue"))
+  assert_true(diff_out.contains("-\tport: 8080"))
+  assert_false(diff_out.contains("schema.cue"))
+  assert_eq(env_diff.writes.length(), 0)
+
+  let env_multi_default = MockEnv::new(files=[
+    ("schema.cue", schema_src),
+    ("data.cue", data_src),
+  ])
+  assert_eq(
+    @cli.run_cli(["trim", "schema.cue", "data.cue"], env_multi_default.io()),
+    0,
+  )
+  assert_eq(env_multi_default.stdout.to_string(), diff_out)
+  assert_eq(env_multi_default.writes.length(), 0)
+
+  // 4. --check (exit 1) -> --write (exit 0) -> --check (exit 0) lifecycle
+  let env_cycle = MockEnv::new(files=[
+    ("schema.cue", schema_src),
+    ("data.cue", data_src),
+  ])
+  assert_eq(
+    @cli.run_cli(["trim", "--check", "schema.cue", "data.cue"], env_cycle.io()),
+    1,
+  )
+  assert_eq(env_cycle.stdout.to_string(), "data.cue\n")
+  assert_eq(env_cycle.writes.length(), 0)
+
+  let env_write = MockEnv::new(files=[
+    ("schema.cue", schema_src),
+    ("data.cue", data_src),
+  ])
+  assert_eq(
+    @cli.run_cli(["trim", "--write", "schema.cue", "data.cue"], env_write.io()),
+    0,
+  )
+  assert_eq(env_write.writes.length(), 1)
+  assert_eq(env_write.writes[0].0, "data.cue")
+  assert_false(env_write.writes[0].1.contains("port: 8080"))
+  assert_true(env_write.writes[0].1.contains("name: \"gw\""))
+  assert_eq(env_write.files.get("schema.cue"), Some(schema_src))
+
+  // Re-check on the updated files must exit 0 with empty stdout and no writes
+  let env_recheck = MockEnv::new(files=[
+    ("schema.cue", env_write.files.get("schema.cue").unwrap()),
+    ("data.cue", env_write.files.get("data.cue").unwrap()),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["trim", "--check", "schema.cue", "data.cue"],
+      env_recheck.io(),
+    ),
+    0,
+  )
+  assert_eq(env_recheck.stdout.to_string(), "")
+  assert_eq(env_recheck.writes.length(), 0)
+}
+
+///|
+test "cli trim modsys: ./app, ., explicit cross-pkg file, and non-default cwd" {
+  // 1. Package directory ./app with cue.mod cross-package import
+  let mod_files : Array[(String, String)] = [
+    (
+      "cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    (
+      "schema/service.cue", "package schema\n\n#Service: {\n\tname: string\n\tport: *8080 | int\n}\n",
+    ),
+    (
+      "app/main.cue", "package app\n\nimport \"example.com/app/schema\"\n\nweb: schema.#Service & {\n\tname: \"frontend\"\n\tport: 8080\n}\n",
+    ),
+  ]
+  let (env_app, mfs_app) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["trim", "--write", "./app"],
+      env_app.io(),
+      fs=mfs_app.to_module_fs(),
+    ),
+    0,
+  )
+  assert_eq(env_app.writes.length(), 1)
+  assert_eq(env_app.writes[0].0, "app/main.cue")
+  assert_false(env_app.writes[0].1.contains("port: 8080"))
+  assert_true(env_app.writes[0].1.contains("name: \"frontend\""))
+  // Verify exported JSON semantics remain identical after trim --write
+  let (env_exp_before, mfs_exp_before) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["export", "--indent", "0", "./app"],
+      env_exp_before.io(),
+      fs=mfs_exp_before.to_module_fs(),
+    ),
+    0,
+  )
+  let updated_app_files : Array[(String, String)] = [
+    mod_files[0],
+    mod_files[1],
+    ("app/main.cue", env_app.files.get("app/main.cue").unwrap()),
+  ]
+  let (env_exp_after, mfs_exp_after) = make_mem_env(updated_app_files)
+  assert_eq(
+    @cli.run_cli(
+      ["export", "--indent", "0", "./app"],
+      env_exp_after.io(),
+      fs=mfs_exp_after.to_module_fs(),
+    ),
+    0,
+  )
+  assert_eq(env_exp_after.stdout.to_string(), env_exp_before.stdout.to_string())
+
+  // 2. Root package "."
+  let dot_files : Array[(String, String)] = [
+    (
+      "cue.mod/module.cue", "module: \"example.com/root@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    (
+      "schema.cue", "package app\n\n#Endpoint: {\n\thost: string\n\tport: *443 | int\n}\n",
+    ),
+    (
+      "prod.cue", "package app\n\napi: #Endpoint & {\n\thost: \"api.example.com\"\n\tport: 443\n}\n",
+    ),
+  ]
+  let (env_dot, mfs_dot) = make_mem_env(dot_files)
+  assert_eq(
+    @cli.run_cli(["trim", "-w", "."], env_dot.io(), fs=mfs_dot.to_module_fs()),
+    0,
+  )
+  assert_eq(env_dot.writes.length(), 1)
+  assert_eq(env_dot.writes[0].0, "prod.cue")
+  assert_false(env_dot.writes[0].1.contains("port: 443"))
+  assert_true(env_dot.writes[0].1.contains("host: \"api.example.com\""))
+
+  // 3. Explicit CUE file path app/main.cue inside cue.mod module
+  let (env_file, mfs_file) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["trim", "--write", "app/main.cue"],
+      env_file.io(),
+      fs=mfs_file.to_module_fs(),
+    ),
+    0,
+  )
+  assert_eq(env_file.writes.length(), 1)
+  assert_eq(env_file.writes[0].0, "app/main.cue")
+  assert_false(env_file.writes[0].1.contains("port: 8080"))
+
+  // 4. Non-default cwd (/work/repo + ./app and .)
+  let (env_cwd, mfs_cwd) = make_mem_env([
+    (
+      "/work/repo/cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    (
+      "/work/repo/schema/s.cue", "package schema\n\n#Svc: {\n\tname: string\n\tport: *8080 | int\n}\n",
+    ),
+    (
+      "/work/repo/app/main.cue", "package app\n\nimport \"example.com/app/schema\"\n\napi: schema.#Svc & {\n\tname: \"svc\"\n\tport: 8080\n}\n",
+    ),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["trim", "--write", "./app"],
+      env_cwd.io(),
+      fs=mfs_cwd.to_module_fs(),
+      cwd="/work/repo",
+    ),
+    0,
+  )
+  assert_eq(env_cwd.writes.length(), 1)
+  assert_eq(env_cwd.writes[0].0, "/work/repo/app/main.cue")
+  assert_false(env_cwd.writes[0].1.contains("port: 8080"))
+}
+
+///|
+test "cli trim errors, usage guardrails, and help" {
+  // Help & main help listing
+  let env_h = MockEnv::new()
+  assert_eq(@cli.run_cli(["help"], env_h.io()), 0)
+  assert_true(env_h.stdout.to_string().contains("trim"))
+  let env_th = MockEnv::new()
+  assert_eq(@cli.run_cli(["trim", "--help"], env_th.io()), 0)
+  assert_true(env_th.stdout.to_string().contains("cuesmith trim"))
+
+  // Conflicting mode flags -> exit 2
+  for
+    args in [
+      ["trim", "--check", "--write", "a.cue"],
+      ["trim", "--check", "--diff", "a.cue"],
+      ["trim", "--write", "--diff", "a.cue"],
+      ["trim", "-w", "--check", "a.cue"],
+    ] {
+    let env = MockEnv::new(files=[("a.cue", "a: 1\n")])
+    assert_eq(@cli.run_cli(args, env.io()), 2)
+    assert_eq(env.writes.length(), 0)
+  }
+
+  // Unknown flags & inline flag values -> exit 2
+  for
+    args in [
+      ["trim", "--bogus", "a.cue"],
+      ["trim", "--check=true", "a.cue"],
+      ["trim", "--write=true", "a.cue"],
+      ["trim", "--diff=1", "a.cue"],
+      ["trim", "--help=1"],
+    ] {
+    let env = MockEnv::new(files=[("a.cue", "a: 1\n")])
+    assert_eq(@cli.run_cli(args, env.io()), 2)
+  }
+
+  // --write with stdin ('-', 'cue:-', or implicit default) -> exit 2
+  for
+    args in [
+      ["trim", "--write", "-"],
+      ["trim", "-w", "cue:-"],
+      ["trim", "--write"],
+    ] {
+    let env = MockEnv::new(stdin="a: 1\n")
+    assert_eq(@cli.run_cli(args, env.io()), 2)
+    assert_true(env.stderr.to_string().contains("stdin"))
+  }
+
+  // Reject non-CUE inputs -> exit 2
+  let env_json = MockEnv::new(files=[("a.json", "{\"a\": 1}")])
+  assert_eq(@cli.run_cli(["trim", "a.json"], env_json.io()), 2)
+  assert_true(env_json.stderr.to_string().contains("only accepts CUE inputs"))
+
+  // Disallow mixing package target + file or multiple package targets -> exit 2
+  let (env_mix, mfs_mix) = make_mem_env([
+    ("a/a.cue", "package a\nx: 1\n"),
+    ("b/b.cue", "package b\ny: 2\n"),
+    ("extra.cue", "z: 3\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["trim", "./a", "extra.cue"],
+      env_mix.io(),
+      fs=mfs_mix.to_module_fs(),
+    ),
+    2,
+  )
+  assert_eq(
+    @cli.run_cli(
+      ["trim", "./a", "./b"],
+      env_mix.io(),
+      fs=mfs_mix.to_module_fs(),
+    ),
+    2,
+  )
+
+  // Missing or symlink target dir -> exit 2
+  let mfs_sym = @modsys.MemoryFs::from_files([("a/a.cue", "package a\nx: 1\n")])
+  mfs_sym.add_symlink("symdir")
+  let env_nope = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(["trim", "./nope"], env_nope.io(), fs=mfs_sym.to_module_fs()),
+    2,
+  )
+  let env_sym = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(["trim", "./symdir"], env_sym.io(), fs=mfs_sym.to_module_fs()),
+    2,
+  )
+
+  // Eval error & syntax error -> exit 1 with disk unchanged
+  let env_eval_err = MockEnv::new(files=[("broken.cue", "a: 1 & 2\n")])
+  assert_eq(
+    @cli.run_cli(["trim", "--write", "broken.cue"], env_eval_err.io()),
+    1,
+  )
+  assert_eq(env_eval_err.writes.length(), 0)
+  assert_eq(env_eval_err.files.get("broken.cue"), Some("a: 1 & 2\n"))
+  assert_true(env_eval_err.stderr.to_string().contains("broken.cue:"))
+
+  let env_syn_err = MockEnv::new(files=[("bad.cue", "a: {\n")])
+  assert_eq(@cli.run_cli(["trim", "--write", "bad.cue"], env_syn_err.io()), 1)
+  assert_eq(env_syn_err.writes.length(), 0)
+  assert_eq(env_syn_err.files.get("bad.cue"), Some("a: {\n"))
+  assert_true(env_syn_err.stderr.to_string().contains("bad.cue:"))
+
+  // write_file_atomic failure -> exit 2
+  let base_env = MockEnv::new(files=[
+    ("main.cue", "#S: { p: *80 | int }\nx: #S & { p: 80 }\n"),
+  ])
+  let base_io = base_env.io()
+  let fail_write_io : @cli.CliIo = {
+    ..base_io,
+    write_file_atomic: fn(_, _) { Err(IoFailure("read-only fs")) },
+  }
+  assert_eq(@cli.run_cli(["trim", "--write", "main.cue"], fail_write_io), 2)
+  assert_true(base_env.stderr.to_string().contains("read-only fs"))
+}

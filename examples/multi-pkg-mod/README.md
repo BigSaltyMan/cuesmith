@@ -33,4 +33,8 @@ cuesmith def ./schema
 
 # Export #Service as JSON Schema Draft 2020-12
 cuesmith export-schema -d "#Service" ./schema
+
+# Check or preview redundant concrete fields in ./app (deps remain read-only)
+cuesmith trim --check ./app
+cuesmith trim --diff ./app
 ```

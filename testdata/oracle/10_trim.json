@@ -1,0 +1,489 @@
+[
+  {
+    "id": "s10_trim_single_file_service_defaults",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Service: {\n\tname:  string\n\tport:  *8080 | int\n\tproto: *\"http\" | string\n}\napi: #Service & {\n\tname:  \"api\"\n\tport:  8080\n\tproto: \"http\"\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["name: \"api\""]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["port:  8080", "port: 8080", "proto: \"http\""]
+    },
+    "expected_json": {
+      "api": {"name": "api", "port": 8080, "proto": "http"}
+    }
+  },
+  {
+    "id": "s10_trim_single_file_all_rhs_removed",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Service: {\n\tport:  *8080 | int\n\tproto: *\"http\" | string\n}\napi: #Service & {\n\tport:  8080\n\tproto: \"http\"\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["api: #Service & {}"]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["port:  8080", "port: 8080", "proto: \"http\""]
+    },
+    "expected_json": {
+      "api": {"port": 8080, "proto": "http"}
+    }
+  },
+  {
+    "id": "s10_trim_multi_file_schema_and_data",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "input_order": ["schema.cue", "data.cue"],
+    "files": {
+      "schema.cue": "#Service: {\n\tname: string\n\tport: *8080 | int\n\ttls:  *false | bool\n}\n",
+      "data.cue": "api: #Service & {\n\tname: \"gateway\"\n\tport: 8080\n\ttls:  false\n}\n"
+    },
+    "expected_file_substrings": {
+      "schema.cue": ["#Service:"],
+      "data.cue": ["name: \"gateway\""]
+    },
+    "forbidden_file_substrings": {
+      "data.cue": ["port: 8080", "tls:  false", "tls: false"]
+    },
+    "expected_json": {
+      "api": {"name": "gateway", "port": 8080, "tls": false}
+    }
+  },
+  {
+    "id": "s10_trim_nested_config_defaults",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Config: {\n\tapp: {\n\t\tname: string\n\t\thttp: {\n\t\t\thost: *\"0.0.0.0\" | string\n\t\t\tport: *8080 | int\n\t\t}\n\t\tlog: {\n\t\t\tlevel: *\"info\" | \"debug\" | \"warn\"\n\t\t\tjson:  *true | bool\n\t\t}\n\t}\n}\nprod: #Config & {\n\tapp: {\n\t\tname: \"billing\"\n\t\thttp: {\n\t\t\thost: \"0.0.0.0\"\n\t\t\tport: 8080\n\t\t}\n\t\tlog: {\n\t\t\tlevel: \"debug\"\n\t\t\tjson:  true\n\t\t}\n\t}\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["name: \"billing\"", "level: \"debug\""]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["host: \"0.0.0.0\"", "port: 8080", "json:  true", "json: true"]
+    },
+    "expected_json": {
+      "prod": {
+        "app": {
+          "name": "billing",
+          "http": {"host": "0.0.0.0", "port": 8080},
+          "log": {"level": "debug", "json": true}
+        }
+      }
+    }
+  },
+  {
+    "id": "s10_trim_pattern_constraint_map",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "services: [string]: {\n\tkind:    *\"svc\" | string\n\tenabled: true\n}\nservices: auth: {\n\tkind:    \"svc\"\n\tenabled: true\n\tport:    8080\n}\nservices: worker: {\n\tkind:    \"batch\"\n\tenabled: true\n\tport:    9090\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["port:", "8080", "kind:", "\"batch\"", "9090"]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["kind:    \"svc\"", "kind: \"svc\""]
+    },
+    "expected_json": {
+      "services": {
+        "auth": {"kind": "svc", "enabled": true, "port": 8080},
+        "worker": {"kind": "batch", "enabled": true, "port": 9090}
+      }
+    }
+  },
+  {
+    "id": "s10_trim_aliased_pattern_constraint",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "endpoints: [Name=string]: {\n\tname: Name\n\tport: *80 | int\n\thost: string\n}\nendpoints: web: {\n\tname: \"web\"\n\tport: 80\n\thost: \"web.internal\"\n}\nendpoints: admin: {\n\tname: \"admin\"\n\tport: 8443\n\thost: \"admin.internal\"\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["host: \"web.internal\"", "port: 8443", "host: \"admin.internal\""]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["name: \"web\"", "name: \"admin\"", "port: 80"]
+    },
+    "expected_json": {
+      "endpoints": {
+        "web": {"name": "web", "port": 80, "host": "web.internal"},
+        "admin": {"name": "admin", "port": 8443, "host": "admin.internal"}
+      }
+    }
+  },
+  {
+    "id": "s10_trim_comprehension_implied_fields",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "base: {\n\talpha: 1\n\tbeta:  2\n}\nderived: {\n\tfor k, v in base {\n\t\t(k): v * 10\n\t}\n}\nderived: {\n\talpha: 10\n\tbeta:  20\n\tgamma: 30\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["gamma: 30"]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["alpha: 10", "beta:  20", "beta: 20"]
+    },
+    "expected_json": {
+      "base": {"alpha": 1, "beta": 2},
+      "derived": {"alpha": 10, "beta": 20, "gamma": 30}
+    }
+  },
+  {
+    "id": "s10_trim_preserve_non_default_override",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Service: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Service & {\n\tname: \"api\"\n\tport: 9090\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["name: \"api\"", "port: 9090"]
+    },
+    "expected_json": {
+      "api": {"name": "api", "port": 9090}
+    }
+  },
+  {
+    "id": "s10_trim_preserve_def_hidden_let_optional_required",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Base: {\n\tport: *8080 | int\n\t_h:   \"same\"\n\t#Inner: {\n\t\ta: 1\n\t}\n\topt?: \"x\"\n\treq!: string\n\tval:  int\n}\napp: #Base & {\n\tlet local = 42\n\t_h: \"same\"\n\t#Inner: {\n\t\ta: 1\n\t}\n\topt?: \"x\"\n\treq!: string\n\treq:  \"ok\"\n\tport: 8080\n\tval:  local\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["let local", "_h:", "#Inner:", "opt?:", "req!:", "req:", "val:"]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["port: 8080"]
+    },
+    "expected_json": {
+      "app": {"port": 8080, "req": "ok", "val": 42}
+    }
+  },
+  {
+    "id": "s10_trim_preserve_duplicate_concrete_siblings",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "input_order": ["a.cue", "b.cue"],
+    "files": {
+      "a.cue": "x: 1\na: \"left\"\n",
+      "b.cue": "x: 1\nb: \"right\"\n"
+    },
+    "expected_file_substrings": {
+      "a.cue": ["x: 1", "a: \"left\""],
+      "b.cue": ["x: 1", "b: \"right\""]
+    },
+    "expected_json": {
+      "x": 1,
+      "a": "left",
+      "b": "right"
+    }
+  },
+  {
+    "id": "s10_trim_preserve_field_with_attribute",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Service: {\n\tname: string\n\tport: *8080 | int\n\tenv:  *\"prod\" | string\n}\napi: #Service & {\n\tname: \"api\"\n\tport: 8080 @keep()\n\tenv:  \"prod\"\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["name: \"api\"", "port: 8080", "@keep()"]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["env:  \"prod\"", "env: \"prod\""]
+    },
+    "expected_json": {
+      "api": {"name": "api", "port": 8080, "env": "prod"}
+    }
+  },
+  {
+    "id": "s10_trim_preserve_comments",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "// Service configuration schema\n#Service: {\n\tname: string\n\tport: *8080 | int\n}\n\n// Production API instance\napi: #Service & {\n\t// Keep service name comment\n\tname: \"api\" // inline name comment\n\tport: 8080\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": [
+        "// Service configuration schema",
+        "// Production API instance",
+        "// Keep service name comment",
+        "// inline name comment",
+        "name: \"api\""
+      ]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["port: 8080"]
+    },
+    "expected_json": {
+      "api": {"name": "api", "port": 8080}
+    }
+  },
+  {
+    "id": "s10_trim_list_default_and_non_matching",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Config: {\n\tports:  *[80, 443] | [...int]\n\tfixed:  [\"core\" & string]\n\tcustom: *[1] | [...int]\n}\ncfg: #Config & {\n\tports:  [80, 443]\n\tfixed:  [\"core\"]\n\tcustom: [9000, 9001]\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["custom: [9000, 9001]"]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["ports:  [80, 443]", "ports: [80, 443]", "fixed:  [\"core\"]", "fixed: [\"core\"]"]
+    },
+    "expected_json": {
+      "cfg": {"ports": [80, 443], "fixed": ["core"], "custom": [9000, 9001]}
+    }
+  },
+  {
+    "id": "s10_trim_cue_mod_multi_package",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n#Service: {\n\tname: string\n\tport: *8080 | int\n}\n",
+      "defaults/net.cue": "package defaults\n\n#Net: {\n\tbind:      *\"0.0.0.0\" | string\n\ttimeoutMs: *5000 | int\n}\n",
+      "app/main.cue": "package app\n\nimport (\n\t\"example.com/app/schema\"\n\t\"example.com/app/defaults\"\n)\n\nservice: schema.#Service & {\n\tname: \"orders\"\n\tport: 8080\n}\nnet: defaults.#Net & {\n\tbind:      \"0.0.0.0\"\n\ttimeoutMs: 3000\n}\n"
+    },
+    "expected_file_substrings": {
+      "app/main.cue": ["name:", "\"orders\"", "timeoutMs: 3000"]
+    },
+    "forbidden_file_substrings": {
+      "app/main.cue": ["port:", "8080", "bind:", "\"0.0.0.0\""]
+    },
+    "expected_json": {
+      "service": {"name": "orders", "port": 8080},
+      "net": {"bind": "0.0.0.0", "timeoutMs": 3000}
+    }
+  },
+  {
+    "id": "s10_trim_chained_field_labels",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Spec: a: b: {\n\tc: *1 | int\n\td: string\n}\nx: #Spec & {\n\ta: b: c: 1\n\ta: b: d: \"keep\"\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["d: \"keep\""]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["c: 1"]
+    },
+    "expected_json": {
+      "x": {"a": {"b": {"c": 1, "d": "keep"}}}
+    }
+  },
+  {
+    "id": "s10_trim_already_minimal_unchanged",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Service: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Service & {\n\tname: \"minimal\"\n}\n"
+    },
+    "expected_trimmed_files": {
+      "main.cue": "#Service: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Service & {\n\tname: \"minimal\"\n}\n"
+    },
+    "expected_json": {
+      "api": {"name": "minimal", "port": 8080}
+    }
+  },
+  {
+    "id": "s10_trim_computed_expr_matching_default",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Service: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Service & {\n\tname: \"calc\"\n\tport: 8000 + 80\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["name: \"calc\""]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["8000 + 80"]
+    },
+    "expected_json": {
+      "api": {"name": "calc", "port": 8080}
+    }
+  },
+  {
+    "id": "s10_trim_nested_closed_optional_struct",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Sub: {\n\tenv:    *\"prod\" | string\n\tregion: string\n}\n#App: {\n\tsub?: #Sub\n}\napp: #App & {\n\tsub: {\n\t\tenv:    \"prod\"\n\t\tregion: \"us-east-1\"\n\t}\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["sub:", "region: \"us-east-1\""]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["env:    \"prod\"", "env: \"prod\""]
+    },
+    "expected_json": {
+      "app": {"sub": {"env": "prod", "region": "us-east-1"}}
+    }
+  },
+  {
+    "id": "s10_trim_multiple_instances_selective",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "files": {
+      "main.cue": "#Svc: {\n\tname: string\n\tport: *8080 | int\n\ttls:  *false | bool\n}\nsvcA: #Svc & {\n\tname: \"a\"\n\tport: 8080\n\ttls:  false\n}\nsvcB: #Svc & {\n\tname: \"b\"\n\tport: 9090\n\ttls:  false\n}\n"
+    },
+    "expected_file_substrings": {
+      "main.cue": ["name: \"a\"", "name: \"b\"", "port: 9090"]
+    },
+    "forbidden_file_substrings": {
+      "main.cue": ["port: 8080", "tls:  false", "tls: false"]
+    },
+    "expected_json": {
+      "svcA": {"name": "a", "port": 8080, "tls": false},
+      "svcB": {"name": "b", "port": 9090, "tls": false}
+    }
+  },
+  {
+    "id": "s10_trim_cue_mod_dot_package",
+    "scope": "common",
+    "kind": "trim",
+    "expect": "ok",
+    "input_order": ["."],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema.cue": "package app\n\n#Endpoint: {\n\thost: string\n\tport: *443 | int\n}\n",
+      "prod.cue": "package app\n\napi: #Endpoint & {\n\thost: \"api.example.com\"\n\tport: 443\n}\n"
+    },
+    "expected_file_substrings": {
+      "prod.cue": ["host: \"api.example.com\""]
+    },
+    "forbidden_file_substrings": {
+      "prod.cue": ["port: 443"]
+    },
+    "expected_json": {
+      "api": {"host": "api.example.com", "port": 443}
+    }
+  },
+  {
+    "id": "s10_ext_trim_check_trimmable",
+    "scope": "cuesmith_ext",
+    "kind": "trim",
+    "expect": "error",
+    "expected_exit_code": 1,
+    "cuesmith_args": ["--check"],
+    "input_order": ["main.cue"],
+    "expected_stdout_substrings": ["main.cue"],
+    "verify_unchanged": true,
+    "files": {
+      "main.cue": "#Service: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Service & {\n\tname: \"api\"\n\tport: 8080\n}\n"
+    }
+  },
+  {
+    "id": "s10_ext_trim_check_minimal",
+    "scope": "cuesmith_ext",
+    "kind": "trim",
+    "expect": "ok",
+    "cuesmith_args": ["--check"],
+    "input_order": ["main.cue"],
+    "verify_unchanged": true,
+    "files": {
+      "main.cue": "#Service: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Service & {\n\tname: \"api\"\n}\n"
+    }
+  },
+  {
+    "id": "s10_ext_trim_diff_trimmable",
+    "scope": "cuesmith_ext",
+    "kind": "trim",
+    "expect": "ok",
+    "cuesmith_args": ["--diff"],
+    "input_order": ["main.cue"],
+    "expected_stdout_substrings": ["--- ", "+++ ", "-"],
+    "verify_unchanged": true,
+    "files": {
+      "main.cue": "#Service: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Service & {\n\tname: \"api\"\n\tport: 8080\n}\n"
+    }
+  },
+  {
+    "id": "s10_ext_trim_stdin",
+    "scope": "cuesmith_ext",
+    "kind": "trim",
+    "expect": "ok",
+    "cuesmith_args": [],
+    "input_order": ["-"],
+    "stdin": "#Service: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Service & {\n\tname: \"api\"\n\tport: 8080\n}\n",
+    "expected_stdout_substrings": ["name: \"api\""],
+    "files": {}
+  },
+  {
+    "id": "s10_ext_trim_stdout_no_write",
+    "scope": "cuesmith_ext",
+    "kind": "trim",
+    "expect": "ok",
+    "cuesmith_args": [],
+    "input_order": ["main.cue"],
+    "expected_stdout_substrings": ["name: \"api\""],
+    "verify_unchanged": true,
+    "files": {
+      "main.cue": "#Service: {\n\tname: string\n\tport: *8080 | int\n}\napi: #Service & {\n\tname: \"api\"\n\tport: 8080\n}\n"
+    }
+  },
+  {
+    "id": "s10_ext_trim_write_stdin_usage_err",
+    "scope": "cuesmith_ext",
+    "kind": "trim",
+    "expect": "error",
+    "expected_exit_code": 2,
+    "cuesmith_args": ["--write"],
+    "input_order": ["-"],
+    "stdin": "a: 1\n",
+    "files": {}
+  },
+  {
+    "id": "s10_ext_trim_check_write_conflict_usage_err",
+    "scope": "cuesmith_ext",
+    "kind": "trim",
+    "expect": "error",
+    "expected_exit_code": 2,
+    "cuesmith_args": ["--check", "--write"],
+    "input_order": ["main.cue"],
+    "verify_unchanged": true,
+    "files": {
+      "main.cue": "a: 1\n"
+    }
+  },
+  {
+    "id": "s10_ext_trim_write_broken_error_unchanged",
+    "scope": "cuesmith_ext",
+    "kind": "trim",
+    "expect": "error",
+    "expected_exit_code": 1,
+    "cuesmith_args": ["--write"],
+    "input_order": ["broken.cue"],
+    "verify_unchanged": true,
+    "files": {
+      "broken.cue": "a: 1 & 2\n"
+    }
+  }
+]

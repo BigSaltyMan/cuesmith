@@ -106,6 +106,10 @@ pub fn scan_constraints_resource_limit(Array[ValidatorConstraint], Int32, Int32)
 
 pub fn scan_resource_limit(Value, Int32, Int32) -> ResourceScanResult
 
+pub fn subsumes(Value, Value, EvalBudget) -> Result[Bool, CueError]
+
+pub fn subsumes_with_options(Value, Value, EvalBudget, options? : SubsumesOptions, validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> Result[Bool, CueError]
+
 pub fn unify(Value, Value, EvalBudget) -> Value
 
 pub fn unify_disjunction(Value, Value, EvalBudget) -> Value
@@ -366,6 +370,13 @@ pub(all) struct StructValue {
 }
 pub fn StructValue::allowed_set_from_literal(Self) -> AllowedSet
 pub fn StructValue::normalized(Array[StructField], Array[PatternConstraint], Array[AllowedSet], Bool, deferred_ids? : Array[Int32]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SubsumesOptions {
+  final_mode : Bool
+  ignore_closed : Bool
+}
+pub fn SubsumesOptions::default() -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) enum ValidatorConstraint {
