@@ -1,0 +1,500 @@
+[
+  {
+    "id": "s09_single_file_dot_dir_export",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["."],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "main.cue": "package app\n\nservice: \"auth\"\nport: 8080\n"
+    },
+    "expected_json": {"service": "auth", "port": 8080}
+  },
+  {
+    "id": "s09_multi_file_dir_unify_def_hidden",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["."],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema.cue": "package app\n\n_defaultPort: 8080\n#Endpoint: {\n\thost: string\n\tport: int | *_defaultPort\n}\n",
+      "prod.cue": "package app\n\napi: #Endpoint & {\n\thost: \"api.example.com\"\n}\n"
+    },
+    "expected_json": {"api": {"host": "api.example.com", "port": 8080}}
+  },
+  {
+    "id": "s09_anon_file_ignored_in_dir_load",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["."],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "app.cue": "package app\n\nname: \"gateway\"\nport: 443\n",
+      "anon.cue": "name: \"conflict\"\nbad: 1 & 2\n"
+    },
+    "expected_json": {"name": "gateway", "port": 443}
+  },
+  {
+    "id": "s09_explicit_pkg_qualifier_alpha",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./multi:alpha"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "multi/a.cue": "package alpha\n\nrole: \"alpha\"\nreplicas: 2\n",
+      "multi/b.cue": "package beta\n\nrole: \"beta\"\nreplicas: 5\n"
+    },
+    "expected_json": {"role": "alpha", "replicas": 2}
+  },
+  {
+    "id": "s09_explicit_pkg_qualifier_beta",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./multi:beta"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "multi/a.cue": "package alpha\n\nrole: \"alpha\"\nreplicas: 2\n",
+      "multi/b.cue": "package beta\n\nrole: \"beta\"\nreplicas: 5\n"
+    },
+    "expected_json": {"role": "beta", "replicas": 5}
+  },
+  {
+    "id": "s09_dir_basename_disambiguates_multi_pkg",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./alpha"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "alpha/primary.cue": "package alpha\n\nselected: \"alpha\"\n",
+      "alpha/extra.cue": "package beta\n\nselected: \"beta\"\n"
+    },
+    "expected_json": {"selected": "alpha"}
+  },
+  {
+    "id": "s09_ancestor_dir_package_inheritance",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./sub"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "base.cue": "package app\n\n#Base: {\n\torg: \"acme\"\n\tport: int | *8080\n\tname: string\n}\n",
+      "sub/leaf.cue": "package app\n\nsvc: #Base & {\n\tname: \"billing\"\n}\n"
+    },
+    "expected_json": {"svc": {"org": "acme", "port": 8080, "name": "billing"}}
+  },
+  {
+    "id": "s09_cross_pkg_schema_def_import",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n#Service: {\n\tname: string\n\tport: int & >=1 & <=65535\n}\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nweb: schema.#Service & {\n\tname: \"frontend\"\n\tport: 8443\n}\n"
+    },
+    "expected_json": {"web": {"name": "frontend", "port": 8443}}
+  },
+  {
+    "id": "s09_cross_pkg_explicit_import_alias",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n#Cfg: {\n\tregion: string | *\"us-east-1\"\n}\n",
+      "app/main.cue": "package app\n\nimport s \"example.com/app/schema\"\n\ncfg: s.#Cfg & {}\n"
+    },
+    "expected_json": {"cfg": {"region": "us-east-1"}}
+  },
+  {
+    "id": "s09_cross_pkg_regular_and_quoted_selector",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/meta.cue": "package schema\n\ndefaultPort: 9000\n\"api-version\": \"v1\"\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nport: schema.defaultPort\nver: schema.\"api-version\"\n"
+    },
+    "expected_json": {"port": 9000, "ver": "v1"}
+  },
+  {
+    "id": "s09_cross_pkg_deferred_optional_and_aliased_pattern",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n#Service: {\n\tname: string\n\ttls?: {\n\t\tenabled: bool\n\t\tcert: string\n\t}\n\troutes?: [Name=string]: {\n\t\tname: Name\n\t\tpath: string\n\t}\n}\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nsvc: schema.#Service & {\n\tname: \"edge\"\n\ttls: {\n\t\tenabled: true\n\t\tcert: \"/etc/tls.crt\"\n\t}\n\troutes: health: {\n\t\tpath: \"/healthz\"\n\t}\n}\n"
+    },
+    "expected_json": {
+      "svc": {
+        "name": "edge",
+        "tls": {"enabled": true, "cert": "/etc/tls.crt"},
+        "routes": {"health": {"name": "health", "path": "/healthz"}}
+      }
+    }
+  },
+  {
+    "id": "s09_cross_pkg_combined_with_stdlib",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/types.cue": "package schema\n\n#Item: {\n\tid: string\n\tweight: int & >=1\n}\n",
+      "app/main.cue": "package app\n\nimport (\n\t\"list\"\n\t\"math\"\n\t\"strings\"\n\t\"example.com/app/schema\"\n)\n\nitem: schema.#Item & {\n\tid: strings.ToLower(\"SVC-01\")\n\tweight: math.Floor(3.9)\n}\ncount: len(list.Sort([3, 1, 2], list.Ascending))\n"
+    },
+    "expected_json": {"item": {"id": "svc-01", "weight": 3}, "count": 3}
+  },
+  {
+    "id": "s09_transitive_3level_chain",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "base/base.cue": "package base\n\n#Port: int & >=1 & <=65535\n",
+      "mid/mid.cue": "package mid\n\nimport \"example.com/app/base\"\n\n#Server: {\n\tport: base.#Port\n\tmode: \"prod\"\n}\n",
+      "app/app.cue": "package app\n\nimport \"example.com/app/mid\"\n\nsrv: mid.#Server & {\n\tport: 8080\n}\n"
+    },
+    "expected_json": {"srv": {"port": 8080, "mode": "prod"}}
+  },
+  {
+    "id": "s09_diamond_dag_imports",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "common/common.cue": "package common\n\n#Meta: {\n\tenv: string\n\ttier: string\n}\n",
+      "a/a.cue": "package a\n\nimport \"example.com/app/common\"\n\n#Left: common.#Meta & {\n\tenv: \"prod\"\n}\n",
+      "b/b.cue": "package b\n\nimport \"example.com/app/common\"\n\n#Right: common.#Meta & {\n\ttier: \"web\"\n}\n",
+      "app/app.cue": "package app\n\nimport (\n\t\"example.com/app/a\"\n\t\"example.com/app/b\"\n)\n\nmerged: a.#Left & b.#Right\n"
+    },
+    "expected_json": {"merged": {"env": "prod", "tier": "web"}}
+  },
+  {
+    "id": "s09_qualified_pkg_import_unaliased",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "v2/api.cue": "package api\n\n#Spec: {\n\tversion: 2\n}\n",
+      "v2/internal.cue": "package internal\n\nsecret: true\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/v2:api\"\n\nspec: api.#Spec & {}\n"
+    },
+    "expected_json": {"spec": {"version": 2}}
+  },
+  {
+    "id": "s09_qualified_pkg_import_aliased",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "v2/api.cue": "package api\n\n#Spec: {\n\tversion: 2\n}\n",
+      "v2/internal.cue": "package internal\n\nsecret: true\n",
+      "app/main.cue": "package app\n\nimport a \"example.com/app/v2:api\"\n\nspec: a.#Spec & {}\n"
+    },
+    "expected_json": {"spec": {"version": 2}}
+  },
+  {
+    "id": "s09_explicit_cue_file_arg_imports_local_pkg",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["app/main.cue"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/cfg.cue": "package schema\n\n#Config: {\n\treplicas: int | *3\n}\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\ncfg: schema.#Config & {}\n"
+    },
+    "expected_json": {"cfg": {"replicas": 3}}
+  },
+  {
+    "id": "s09_ext_vendored_cue_mod_pkg_import",
+    "scope": "cuesmith_ext",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "cue.mod/pkg/vendor.example.com/lib/lib.cue": "package lib\n\n#Tag: {\n\tkey: string\n\tval: string\n}\n",
+      "app/main.cue": "package app\n\nimport \"vendor.example.com/lib\"\n\ntag: lib.#Tag & {\n\tkey: \"owner\"\n\tval: \"platform\"\n}\n"
+    },
+    "expected_json": {"tag": {"key": "owner", "val": "platform"}}
+  },
+  {
+    "id": "s09_export_out_yaml_pkg",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "cuesmith_args": ["--out", "yaml"],
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n#Service: {\n\tname: string\n\tport: int\n}\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nservices: api: schema.#Service & {\n\tname: \"api\"\n\tport: 8080\n}\n"
+    },
+    "expected_substrings": ["services:", "name: api", "port: 8080"],
+    "expected_json": {"services": {"api": {"name": "api", "port": 8080}}}
+  },
+  {
+    "id": "s09_export_expr_flag_pkg",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "cuesmith_args": ["--out", "json", "-e", "services.api"],
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n#Service: {\n\tname: string\n\tport: int\n}\n",
+      "app/api.cue": "package app\n\nimport \"example.com/app/schema\"\n\nservices: api: schema.#Service & {\n\tname: \"api\"\n\tport: 8443\n}\n",
+      "app/worker.cue": "package app\n\nimport \"example.com/app/schema\"\n\nservices: worker: schema.#Service & {\n\tname: \"worker\"\n\tport: 9090\n}\n"
+    },
+    "expected_json": {"name": "api", "port": 8443}
+  },
+  {
+    "id": "s09_vet_pkg_ok",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "ok",
+    "cuesmith_args": [],
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n#Service: {\n\tname: string\n\tport: int & >=1 & <=65535\n}\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nsvc: schema.#Service & {\n\tname: \"orders\"\n\tport: 8080\n}\n"
+    }
+  },
+  {
+    "id": "s09_vet_pkg_fail",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "cuesmith_args": [],
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n#Service: {\n\tname: string\n\tport: int & >=1 & <=65535\n}\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nsvc: schema.#Service & {\n\tname: \"orders\"\n\tport: 70000\n}\n"
+    },
+    "expected_error_paths": ["svc.port"]
+  },
+  {
+    "id": "s09_vet_def_pkg_plus_data_ok",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "ok",
+    "cuesmith_args": ["-d", "#Service"],
+    "input_order": ["./schema", "data.json"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n#Service: {\n\tname: string\n\tport: int & >=1 & <=65535\n}\n",
+      "data.json": "{\"name\": \"orders\", \"port\": 8080}\n"
+    }
+  },
+  {
+    "id": "s09_vet_def_pkg_plus_data_fail",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "cuesmith_args": ["-d", "#Service"],
+    "input_order": ["./schema", "data.json"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n#Service: {\n\tname: string\n\tport: int & >=1 & <=65535\n}\n",
+      "data.json": "{\"name\": \"orders\", \"port\": 0}\n"
+    },
+    "expected_error_paths": ["port"]
+  },
+  {
+    "id": "s09_err_cross_pkg_hidden_field",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n_secret: \"token\"\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nx: schema._secret\n"
+    },
+    "expected_error_paths": ["x"]
+  },
+  {
+    "id": "s09_err_cross_pkg_hidden_def",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\n_#Priv: {\n\tid: int\n}\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nx: schema._#Priv & {id: 1}\n"
+    },
+    "expected_error_paths": ["x"]
+  },
+  {
+    "id": "s09_err_cross_pkg_nested_hidden",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\nnested: {\n\t_h: 42\n\tpub: 1\n}\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nx: schema.nested._h\n"
+    },
+    "expected_error_paths": ["x"]
+  },
+  {
+    "id": "s09_err_bare_pkg_ref_as_value",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\nport: 8080\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nx: schema\n"
+    },
+    "expected_error_paths": ["x"]
+  },
+  {
+    "id": "s09_err_call_pkg_field_as_func",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\nport: 8080\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nx: schema.port(1)\n"
+    },
+    "expected_error_paths": ["x"]
+  },
+  {
+    "id": "s09_err_direct_import_cycle",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./a"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "a/a.cue": "package a\n\nimport \"example.com/app/b\"\n\nx: b.y\n",
+      "b/b.cue": "package b\n\nimport \"example.com/app/a\"\n\ny: a.x\n"
+    }
+  },
+  {
+    "id": "s09_err_self_import_cycle",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./a"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "a/a.cue": "package a\n\nimport \"example.com/app/a\"\n\nx: a.x\n"
+    }
+  },
+  {
+    "id": "s09_err_three_node_import_cycle",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./a"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "a/a.cue": "package a\n\nimport \"example.com/app/b\"\n\nx: b.y\n",
+      "b/b.cue": "package b\n\nimport \"example.com/app/c\"\n\ny: c.z\n",
+      "c/c.cue": "package c\n\nimport \"example.com/app/a\"\n\nz: a.x\n"
+    }
+  },
+  {
+    "id": "s09_err_unused_import_cycle",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./a"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "a/a.cue": "package a\n\nimport \"example.com/app/b\"\n\nx: 1\n",
+      "b/b.cue": "package b\n\nimport \"example.com/app/a\"\n\ny: 2\n"
+    }
+  },
+  {
+    "id": "s09_ext_err_missing_local_import",
+    "scope": "cuesmith_ext",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "app/main.cue": "package app\n\nimport \"example.com/app/missing\"\n\nx: missing.val\n"
+    }
+  },
+  {
+    "id": "s09_ext_err_relative_import",
+    "scope": "cuesmith_ext",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "schema/service.cue": "package schema\n\nport: 8080\n",
+      "app/main.cue": "package app\n\nimport \"./schema\"\n\nx: schema.port\n"
+    }
+  },
+  {
+    "id": "s09_err_ambiguous_multi_pkg_dir",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./multi"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "multi/a.cue": "package alpha\n\na: 1\n",
+      "multi/b.cue": "package beta\n\nb: 2\n"
+    }
+  },
+  {
+    "id": "s09_ext_err_empty_dir_no_pkg",
+    "scope": "cuesmith_ext",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./empty"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "empty/notes.txt": "not a cue file\n"
+    }
+  },
+  {
+    "id": "s09_ext_err_malformed_module_cue",
+    "scope": "cuesmith_ext",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: [\n",
+      "app/main.cue": "package app\n\nx: 1\n"
+    }
+  }
+]

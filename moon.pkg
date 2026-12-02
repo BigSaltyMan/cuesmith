@@ -3,4 +3,5 @@ import {
   "BigSaltyMan/cuesmith/eval",
   "BigSaltyMan/cuesmith/codec",
   "BigSaltyMan/cuesmith/builtins",
+  "BigSaltyMan/cuesmith/modsys",
 }

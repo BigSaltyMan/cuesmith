@@ -501,3 +501,54 @@ test "root facade export_json_schema recursive #Def and fail-closed diagnostics"
     @cuesmith.vet_json(dot_cue, "\"\\u2028\"", def_name="#Schema") is Err(_),
   )
 }
+
+///|
+test "root facade eval_memory_module and eval_module_package evaluate cross-package modules" {
+  let files : Array[(String, String)] = [
+    ("cue.mod/module.cue", "module: \"example.com/rootdemo@v1\"\n"),
+    (
+      "schema/schema.cue",
+      (
+        #|package schema
+        #|import "strings"
+        #|#Service: {
+        #|  name: strings.MinRunes(2)
+        #|  port: int & >=1 & <=65535
+        #|  _internal: "secret"
+        #|}
+      ),
+    ),
+    (
+      "app/main.cue",
+      (
+        #|package app
+        #|import (
+        #|  "example.com/rootdemo/schema"
+        #|  "strings"
+        #|)
+        #|svc: schema.#Service & {
+        #|  name: strings.ToLower("GATEWAY")
+        #|  port: 8080
+        #|}
+      ),
+    ),
+  ]
+  match @cuesmith.eval_memory_module(files, target_dir="app") {
+    Ok(val) =>
+      assert_eq(
+        @codec.export_json_value(val, validator=@builtins.validate_builtin),
+        Ok("{\"svc\":{\"name\":\"gateway\",\"port\":8080}}"),
+      )
+    Err(errs) =>
+      fail("unexpected eval_memory_module error: \{errs[0].format()}")
+  }
+
+  let expr = @cuesmith.parse_expr("svc.port").unwrap()
+  assert_eq(
+    @cuesmith.eval_memory_module(files, target_dir="app", expr~),
+    Ok(Int(8080N)),
+  )
+
+  let fs = @modsys.MemoryFs::from_files(files).to_module_fs()
+  assert_eq(@cuesmith.eval_module_package(fs, "app", expr~), Ok(Int(8080N)))
+}

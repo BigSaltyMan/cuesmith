@@ -843,8 +843,67 @@ def safe_rel_path(base_dir: Path, rel: str) -> tuple[Path, str]:
     return target, rel_out.as_posix()
 
 
+_PKG_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def safe_input_arg_path(base_dir: Path, arg: str) -> tuple[Path, str]:
+    """Validate and resolve a CLI input argument (file, directory, or dir:pkg) inside base_dir.
+
+    Unlike safe_rel_path (used for writing files), this allows '.' / './' and optional
+    ':pkg' qualifiers for package targets while still rejecting empty strings, NUL bytes,
+    absolute paths, Windows drive letters, '..' traversal, paths escaping base_dir, and
+    empty or invalid ':pkg' identifiers.
+    """
+    if not isinstance(arg, str) or not arg:
+        raise ValueError(f"unsafe input argument in test vector: {arg!r}")
+    if "\x00" in arg:
+        raise ValueError(f"NUL byte in input argument: {arg!r}")
+    if arg.startswith(("/", "\\")):
+        raise ValueError(f"absolute path not allowed in input argument: {arg!r}")
+    if re.match(r"^[A-Za-z]:", arg):
+        raise ValueError(f"drive-letter path not allowed in input argument: {arg!r}")
+
+    if ":" in arg:
+        path_part, pkg_part = arg.split(":", 1)
+        if not path_part:
+            raise ValueError(
+                f"empty directory path before ':pkg' in input argument: {arg!r}"
+            )
+        if not pkg_part or not _PKG_IDENT_RE.fullmatch(pkg_part):
+            raise ValueError(f"invalid ':pkg' identifier in input argument: {arg!r}")
+    else:
+        path_part = arg
+
+    if path_part.startswith(("/", "\\")):
+        raise ValueError(f"absolute path not allowed in input argument: {arg!r}")
+    if re.match(r"^[A-Za-z]:", path_part):
+        raise ValueError(f"drive-letter path not allowed in input argument: {arg!r}")
+    win_p = PureWindowsPath(path_part)
+    posix_p = PurePosixPath(path_part)
+    if win_p.is_absolute() or posix_p.is_absolute() or win_p.drive:
+        raise ValueError(f"absolute/drive path not allowed in input argument: {arg!r}")
+    raw_parts = re.split(r"[/\\]+", path_part)
+    if any(part == ".." for part in raw_parts):
+        raise ValueError(
+            f"parent traversal ('..') not allowed in input argument: {arg!r}"
+        )
+
+    clean_parts = [p for p in raw_parts if p and p != "."]
+    resolved_base = base_dir.resolve()
+    target = (
+        (resolved_base / Path(*clean_parts)).resolve()
+        if clean_parts
+        else resolved_base
+    )
+    try:
+        rel_out = target.relative_to(resolved_base)
+    except ValueError as exc:
+        raise ValueError(f"input argument path escapes temp dir: {arg!r}") from exc
+    return target, rel_out.as_posix()
+
+
 def validate_input_args(base_dir: Path, inputs: list[str]) -> None:
-    """Validate every non-stdin input_order argument through safe_rel_path."""
+    """Validate every non-stdin input_order argument through safe_input_arg_path."""
     for arg in inputs:
         if not isinstance(arg, str) or not arg:
             raise ValueError(f"invalid input_order entry: {arg!r}")
@@ -859,7 +918,7 @@ def validate_input_args(base_dir: Path, inputs: list[str]) -> None:
                 break
         if stripped == "-":
             continue
-        safe_rel_path(base_dir, stripped)
+        safe_input_arg_path(base_dir, stripped)
 
 
 FMT_ZERO_ARG_FLAGS = frozenset({"--check", "-w", "--write"})
@@ -3649,6 +3708,57 @@ def run_self_test() -> int:
             except ValueError:
                 threw = True
             check(f"reject_unsafe_path_{bad_path!r}", threw)
+
+        write_dot_threw = False
+        try:
+            write_case_files(tmp, {".": "a: 1\n"})
+        except ValueError:
+            write_dot_threw = True
+        check("write_case_files_still_rejects_dot", write_dot_threw)
+
+        for ok_input in (
+            ".",
+            "./",
+            ".:alpha",
+            "./app",
+            "./app:custom",
+            "schema",
+            "app:worker",
+            "cue:main.cue",
+            "-",
+            "json:-",
+        ):
+            ok_arg = True
+            try:
+                validate_input_args(tmp, [ok_input])
+            except ValueError:
+                ok_arg = False
+            check(f"accept_safe_input_arg_{ok_input!r}", ok_arg)
+
+        for bad_input in (
+            "",
+            "bad\x00name",
+            "/etc/passwd",
+            "\\windows\\win.ini",
+            "C:\\temp\\x.cue",
+            "C:rel.cue",
+            "C:alpha",
+            "../escape",
+            "app/../../escape",
+            "./../escape:pkg",
+            "app:",
+            ":alpha",
+            "app:bad/name",
+            "app:123",
+            "app:a:b",
+            "cue:../escape.cue",
+        ):
+            threw = False
+            try:
+                validate_input_args(tmp, [bad_input])
+            except ValueError:
+                threw = True
+            check(f"reject_unsafe_input_arg_{bad_input!r}", threw)
 
         for bad_fmt_args in (
             ["extra.cue"],

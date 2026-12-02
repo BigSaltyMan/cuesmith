@@ -3,13 +3,14 @@ package "BigSaltyMan/cuesmith/cli"
 
 import {
   "BigSaltyMan/cuesmith/eval",
+  "BigSaltyMan/cuesmith/modsys",
   "moonbitlang/core/debug",
 }
 
 // Values
 pub const MAX_CLI_FILES : Int32 = 256
 
-pub fn run_cli(Array[String], CliIo, limits? : @eval.EvalLimits) -> Int32
+pub fn run_cli(Array[String], CliIo, limits? : @eval.EvalLimits, fs? : @modsys.ModuleFs, cwd? : String) -> Int32
 
 // Errors
 

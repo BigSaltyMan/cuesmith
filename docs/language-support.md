@@ -66,11 +66,11 @@ This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.0)** feature-by-f
 | All 7 binary precedence levels | Supported | `\|`, `&`, `\|\|`, `&&`, `== != < <= > >= =~ !~`, `+ -`, `* / div mod quo rem`. `+` supports arithmetic and string/bytes/closed-list concatenation; `*` supports arithmetic and string/bytes/list repetition. |
 | Global built-ins (9) | Supported | `len`, `close`, `and`, `or`, `div`, `mod`, `quo`, `rem`, `matchN` — see [`docs/builtins.md`](./builtins.md). |
 | Standard library packages (11) | Partial | Curated high-frequency functions/validators in `strings`, `list`, `math`, `struct`, `regexp`, `encoding/json`, `encoding/yaml`, `encoding/base64`, `encoding/hex`, `net`, `time` — see [`docs/builtins.md`](./builtins.md). Custom `list.Sort` comparator structs and non-`null` `encoding/base64` encodings return `InvalidArg`. Other CUE packages (`crypto/*`, `encoding/protobuf`, `encoding/csv`, `encoding/toml`, `html`, `path`, `strconv`, `uuid`, `tool/*`) are out of scope. |
-| `package` & multi-file evaluation | Partial | `package` clauses are parsed and formatted; multi-file evaluation (`eval_all` / CLI multi-file commands) unifies passed files in one package scope with per-file isolated `import` and `let` scopes. Automatic directory/workspace package discovery is out of scope. |
-| Remote modules (`cue mod`, OCI registries) | Out of Scope | No network or module cache resolution. |
+| `package`, `cue.mod`, & multi-package imports | Supported | `modsys/` implements `cue.mod/module.cue` upward discovery, directory package aggregation (`./app`, `./multi:alpha`), `_tool.cue` exclusion, ancestor directory package inheritance, cross-package imports (including explicit aliases, quoted labels, deferred optionals, and aliased patterns), vendored `cue.mod/{pkg,gen,usr}/...` resolution, package-private `_hidden` / `_#HiddenDef` stripping, and import cycle detection (`ImportCycle`). |
+| Remote modules (OCI registries) | Out of Scope | Local `cue.mod/module.cue` and vendored `cue.mod/pkg/...` packages are supported offline; network registry fetches remain out of scope. |
 | Tooling / Workflow layer (`cue cmd`, `tool/*`) | Out of Scope | Pure deterministic evaluation only; zero ambient filesystem/network/exec side effects in the evaluator. |
 | YAML 1.2 codec (`vet_yaml`, `export_yaml`, `encoding/yaml`) | Partial | Single-document YAML 1.2 Core Schema with string mapping keys (`codec/yaml.mbt`). Multi-document streams (`---`/`...`), anchors/aliases (`&`/`*`), merge keys (`<<`), and non-string mapping keys are out of scope and fail closed. |
-| Native CLI (`cuesmith`) | Supported | `eval`, `vet` (with `-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving atomic `fmt` (with `--check`), `import-schema`, `export-schema`, `version`, `help` — see [`docs/cli.md`](./cli.md). |
+| Native CLI (`cuesmith`) | Supported | `eval`, `vet` (with `-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving atomic `fmt` (with `--check`), `import-schema`, `export-schema`, `version`, `help`, plus directory/`cue.mod` package targets (`./app`, `./multi:alpha`) — see [`docs/cli.md`](./cli.md). |
 
 ---
 
@@ -101,6 +101,10 @@ CueSmith enforces deterministic resource budgets everywhere to prevent DoS attac
 | Regex compile work units | `MAX_COMPILE_OPS` | `16384` | `eval/regex.mbt` |
 | CLI max inputs per invocation | `MAX_CLI_FILES` | `256` | `cli/cli.mbt` |
 | Native C11 read chunk size | `CUESMITH_CHUNK_SIZE` | `8192` bytes | `cmd/cuesmith/io_native.c` |
+| Module loaded file cap | `DEFAULT_MAX_MOD_FILES` | `256` | `modsys/modsys.mbt` |
+| Module loaded package cap | `DEFAULT_MAX_PACKAGES` | `64` | `modsys/modsys.mbt` |
+| Module import DFS depth cap | `DEFAULT_MAX_IMPORT_DEPTH` | `32` | `modsys/modsys.mbt` |
+| Directory listing entry cap | `DEFAULT_MAX_DIR_ENTRIES` | `4096` | `modsys/modsys.mbt` |
 
 ---
 
@@ -157,14 +161,14 @@ Exports evaluated CUE values/definitions to deterministic **JSON Schema Draft 20
 
 ## 4. Differential Oracle & Known Version Diffs (`testdata/oracle/`)
 
-CueSmith's differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/01_scalars_bounds.json` through `08_fmt_idempotence.json`) contains **236** structured test vectors verified against pinned official **`cue v0.12.1`**:
+CueSmith's differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/01_scalars_bounds.json` through `09_modsys_packages.json`) contains **274** structured test vectors verified against pinned official **`cue v0.12.1`**:
 
 | Scope | Count | Purpose |
 | --- | ---: | --- |
-| `common` | 226 | Direct semantic equivalence against `cue v0.12.1` (`export` JSON equality, `vet` error path parity, `fmt` idempotence & comment/semantic preservation). |
-| `cuesmith_ext` | 9 | CueSmith-specific CLI contracts (`vet --json` raw segment path arrays, `fmt --check`, strict exit code `2` flag/stdin/missing-file checks). |
+| `common` | 259 | Direct semantic equivalence against `cue v0.12.1` (`export` JSON equality, `vet` error path parity, `fmt` idempotence & comment/semantic preservation, and `cue.mod` multi-package workflows). |
+| `cuesmith_ext` | 14 | CueSmith-specific CLI and module contracts (`vet --json` raw segment path arrays, `fmt --check`, strict exit code `2` flag/stdin/missing-file checks, vendored `cue.mod/pkg` & fail-closed module diagnostics). |
 | `known_diff` | 1 | Explicitly tracked, intentional behavioral difference vs `cue v0.12.1`. |
-| **Total** | **236** | All 236 vectors pass in CI (`--mode self` across Linux/macOS/Windows and `--mode oracle` vs `cue v0.12.1` on Linux). |
+| **Total** | **274** | All 274 vectors pass in CI (`--mode self` across Linux/macOS/Windows and `--mode oracle` vs `cue v0.12.1` on Linux). |
 
 ### Documented Known Version Diffs
 

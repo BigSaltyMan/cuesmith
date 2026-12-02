@@ -6,7 +6,7 @@
 
 > **发布状态（`v0.1.0` — Unreleased / 已就绪待发布至 `mooncakes.io`）**
 >
-> `BigSaltyMan/cuesmith` v0.1.0 已在本地通过完整的 Clean-Source 双产物发布审计（`scripts/release_audit.py`）、三端（`wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`，`--frozen --deny-warn`）与测试、三平台原生 CLI 端到端测试、CueSmith Web IDE ESM 验收测试，以及基于固定官方版本 `cue v0.12.1` 的 236 条差分预言机校验。当前版本已**准备好发布至 `mooncakes.io`**，但**尚未正式上架**。发布前可通过 `moon.work` 本地工作区引用（参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）。
+> `BigSaltyMan/cuesmith` v0.1.0 已在本地通过完整的 Clean-Source 双产物发布审计（`scripts/release_audit.py`）、三端（`wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`，`--frozen --deny-warn`）与测试、三平台原生 CLI 端到端测试、CueSmith Web IDE ESM 验收测试，以及基于固定官方版本 `cue v0.12.1` 的 274 条差分预言机校验。当前版本已**准备好发布至 `mooncakes.io`**，但**尚未正式上架**。发布前可通过 `moon.work` 本地工作区引用（参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）。
 
 ---
 
@@ -26,12 +26,14 @@
   - 标准库包：`strings`、`list`、`math`、`struct`、`regexp`、`encoding/json`、`encoding/yaml`、`encoding/base64`、`encoding/hex`、`net`、`time`。
 - **校验、编解码器与双向 JSON Schema（`codec`）**
   - 严格 RFC 8259 JSON（`vet_json`、`export_json`）、单文档 YAML 1.2 Core Schema（`vet_yaml`、`export_yaml`）、具体性检查（`check_concrete`）、规范值渲染（`format_value`），以及严格 fail-closed 的双向 **JSON Schema Draft-07 / Draft 2020-12 ↔ CUE** 转换（`import_json_schema`、`export_json_schema`）。
+- **模块系统与跨包导入（`modsys`）**
+  - 沙箱化 `ModuleFs` 与确定性 `MemoryFs` 包解析：支持向上查找 `cue.mod/module.cue`、目录级包聚合、`:pkg` 限定符、祖先目录包继承、`cue.mod/{pkg,gen,usr}/...` vendored 依赖解析、包私有 `_hidden` 剥离、`ImportCycle` 诊断，以及 fail-closed 符号链接/路径穿越/资源护栏。
 - **纯三端 `cli` 分发器与独立原生 `cuesmith` 可执行文件**
-  - 与目标平台无关的 CLI 分发包（`BigSaltyMan/cuesmith/cli`，随库发布并在 `wasm-gc`/`js`/`native` 三端测试）+ 零外部运行时依赖的原生 CLI（`cmd/cuesmith`），提供 `eval`、`vet`、`export`、`def`、`fmt`、`import-schema`、`export-schema`、`version` 与 `help`。
+  - 与目标平台无关的 CLI 分发包（`BigSaltyMan/cuesmith/cli`，随库发布并在 `wasm-gc`/`js`/`native` 三端测试）+ 零外部运行时依赖的原生 CLI（`cmd/cuesmith`），提供 `eval`、`vet`、`export`、`def`、`fmt`、`import-schema`、`export-schema`、`version` 与 `help`（支持 `./app`、`./multi:alpha` 等目录与 `cue.mod` 包目标）。
 - **零后端浏览器 CueSmith Web IDE**
   - 离线 ES Module 构建产物（`cmd/studio` → `examples/web-ide`），在 Module Web Worker 中隔离运行，内置实时 `vet` 与导出工作台、5 状态值格收敛检视器、JSON Schema ↔ CUE 互转以及 4 个对抗性护栏压测预设。
 - **基于官方 `cue v0.12.1` 的差分预言机验证**
-  - 236 条结构化差分向量（`226 common`、`9 cuesmith_ext`、`1 known_diff`），在 CI 中与固定版本官方 `cue v0.12.1` 逐项比对，并在 Linux / Windows / macOS 三平台执行自检。
+  - 274 条结构化差分向量（`259 common`、`14 cuesmith_ext`、`1 known_diff`），在 CI 中与固定版本官方 `cue v0.12.1` 逐项比对，并在 Linux / Windows / macOS 三平台执行自检。
 
 ---
 
@@ -52,7 +54,7 @@ import {
 }
 ```
 
-Mooncakes 发布包仅包含纯三端库代码（`BigSaltyMan/cuesmith`、`syntax`、`eval`、`builtins`、`codec`、`cli`），排除了 `cmd/` 下的原生 C stub 与浏览器 JS 入口，确保下游 `wasm-gc`、`js` 和 `native` 消费方均能零障碍编译通过。
+Mooncakes 发布包仅包含纯三端库代码（`BigSaltyMan/cuesmith`、`syntax`、`eval`、`modsys`、`builtins`、`codec`、`cli`），排除了 `cmd/` 下的原生 C stub 与浏览器 JS 入口，确保下游 `wasm-gc`、`js` 和 `native` 消费方均能零障碍编译通过。
 
 ---
 
@@ -183,6 +185,8 @@ fn demo_format_and_schema() -> Unit {
 | `@cuesmith.parse(source)` / `@cuesmith.parse_expr(source)` | 解析完整 CUE 文件（`@syntax.File`）或独立表达式（`@syntax.Expr`） |
 | `@cuesmith.format(source)` | 保留注释的规范 CUE 源码格式化 |
 | `@cuesmith.eval(source, limits?)` / `@cuesmith.eval_all(sources, limits?)` | 在完整标准库环境下求值单文件或多文件 CUE |
+| `@cuesmith.eval_module_package(fs, target_dir, pkg_name?, expr?, cwd~, limits?)` | 基于沙箱化 `@modsys.ModuleFs` 解析并求值 `cue.mod` 包 |
+| `@cuesmith.eval_memory_module(files, target_dir~, pkg_name?, expr?, limits?)` | 从内存 `(path, source)` 列表解析并求值多包 `cue.mod` 模块图 |
 | `@cuesmith.vet(schema, data, def_name?, limits?)` | 按 CUE Schema 校验 CUE 数据并检查具体性 |
 | `@cuesmith.vet_json(schema, json_data, def_name?, limits?)` | 按 CUE Schema 校验严格 RFC 8259 JSON 数据 |
 | `@cuesmith.vet_yaml(schema, yaml_data, def_name?, limits?)` | 按 CUE Schema 校验 YAML 1.2 Core Schema 数据 |
@@ -254,11 +258,12 @@ python3 -m http.server 8080 --directory _build/web-ide
 - [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) — CLI `vet` 校验流程 + 在三端调用 `@cuesmith.vet_json` / `@cuesmith.export_json` 的独立 MoonBit 消费项目。
 - [`examples/k8s-template`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/k8s-template) — 多环境 Kubernetes `Deployment` 基础 Schema 与 `staging`/`prod` 覆盖层统一导出示例。
 - [`examples/json-schema-import`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/json-schema-import) — Draft 2020-12 JSON Schema（含 `$defs`/`$ref`）导入 CUE `#Schema` 并配合 `vet` 校验的完整流程。
+- [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — 多包 `cue.mod` 模块示例，展示跨包 Schema/默认值导入、同包多文件统一以及 CLI `export`/`vet`/`def`/`export-schema` 工作流。
 - [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — 基于 `cmd/studio` 与 Module Web Worker 的零后端浏览器 CueSmith Web IDE。
 
 ### 参考文档
 
-- [语言支持矩阵与安全护栏](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — CUE 规范覆盖度、`EvalLimits` 默认值、JSON Schema Draft-07/2020-12 fail-closed 边界与 236 条 `cue v0.12.1` 差分预言机统计。
+- [语言支持矩阵与安全护栏](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — CUE 规范覆盖度、`EvalLimits` 默认值、JSON Schema Draft-07/2020-12 fail-closed 边界与 274 条 `cue v0.12.1` 差分预言机统计。
 - [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎及 CLI 分层架构。
 - [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 11 个标准库包的精确签名与边界语义。
 - [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令、选项、退出码、`vet --json` 输出格式与符号链接安全的原子 `fmt`。
@@ -280,7 +285,7 @@ moon check --frozen --deny-warn --target wasm-gc && moon test --target wasm-gc
 moon check --frozen --deny-warn --target js      && moon test --target js
 moon check --frozen --deny-warn --target native  && moon test --target native
 
-# 3. 原生 CLI 构建、真实子进程 E2E 测试与 236 条差分预言机自检
+# 3. 原生 CLI 构建、真实子进程 E2E 测试与 274 条差分预言机自检
 python3 scripts/build_cli.py --self-test
 python3 scripts/build_cli.py
 python3 scripts/test_cli_native.py

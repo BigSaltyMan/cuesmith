@@ -1056,6 +1056,290 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
         )
 
 
+def test_modsys_packages(binary: Path, tmp: Path) -> None:
+    # 1. examples/multi-pkg-mod/ end-to-end workflow
+    multi_ex = repo_root() / "examples" / "multi-pkg-mod"
+    p_ex_exp = run_cli(binary, ["export", "./app"], cwd=multi_ex)
+    assert p_ex_exp.returncode == 0, p_ex_exp.stderr
+    assert_lf_only(p_ex_exp.stdout, "multi-pkg-mod export ./app")
+    ex_data = json.loads(p_ex_exp.stdout.decode("utf-8"))
+    assert ex_data == {
+        "services": {
+            "api": {
+                "name": "gateway-api",
+                "port": 8443,
+                "replicas": 3,
+                "timeout": "30s",
+                "tls": {"enabled": True, "cert": "/etc/certs/api.pem"},
+                "labels": {"env": "prod", "tier": "edge"},
+            },
+            "worker": {
+                "name": "billing-worker",
+                "port": 9090,
+                "replicas": 4,
+                "timeout": "30s",
+                "labels": {"env": "prod", "tier": "async"},
+            },
+        }
+    }, ex_data
+
+    p_ex_vet = run_cli(binary, ["vet", "./app"], cwd=multi_ex)
+    assert p_ex_vet.returncode == 0, p_ex_vet.stderr
+    assert p_ex_vet.stdout == b"", p_ex_vet.stdout
+
+    p_ex_def = run_cli(binary, ["def", "./schema"], cwd=multi_ex)
+    assert p_ex_def.returncode == 0, p_ex_def.stderr
+    assert_lf_only(p_ex_def.stdout, "multi-pkg-mod def ./schema")
+    def_text = p_ex_def.stdout.decode("utf-8")
+    assert "#Service:" in def_text and "#Port:" in def_text, def_text
+
+    p_ex_schema = run_cli(
+        binary, ["export-schema", "-d", "#Service", "./schema"], cwd=multi_ex
+    )
+    assert p_ex_schema.returncode == 0, p_ex_schema.stderr
+    assert_lf_only(p_ex_schema.stdout, "multi-pkg-mod export-schema ./schema")
+    svc_schema = json.loads(p_ex_schema.stdout.decode("utf-8"))
+    assert svc_schema["$schema"] == "https://json-schema.org/draft/2020-12/schema", (
+        svc_schema
+    )
+    assert svc_schema["type"] == "object", svc_schema
+    assert set(svc_schema["required"]) >= {"name", "port", "replicas", "timeout"}, (
+        svc_schema
+    )
+
+    # 2. Temp workspace cue.mod suite
+    mod_ws = tmp / "modsys_ws"
+    (mod_ws / "cue.mod" / "pkg" / "example.com" / "lib").mkdir(parents=True)
+    (mod_ws / "multi").mkdir(parents=True)
+    (mod_ws / "schema").mkdir(parents=True)
+    (mod_ws / "app").mkdir(parents=True)
+    (mod_ws / "bad_hidden").mkdir(parents=True)
+
+    (mod_ws / "cue.mod" / "module.cue").write_bytes(
+        b'module: "example.com/ws@v0"\nlanguage: {\n\tversion: "v0.9.0"\n}\n'
+    )
+
+    # Multi-file root package `.` unification + package-local `_hidden`
+    (mod_ws / "root_a.cue").write_bytes(
+        b"package ws\n\n_secretPort: 8443\n#Endpoint: {\n\thost: string\n\tport: int | *_secretPort\n}\n"
+    )
+    (mod_ws / "root_b.cue").write_bytes(
+        b'package ws\n\napi: #Endpoint & {\n\thost: "api.internal"\n}\n'
+    )
+    p_dot = run_cli(binary, ["export", "."], cwd=mod_ws)
+    assert p_dot.returncode == 0, p_dot.stderr
+    assert_lf_only(p_dot.stdout, "export .")
+    assert json.loads(p_dot.stdout.decode("utf-8")) == {
+        "api": {"host": "api.internal", "port": 8443}
+    }
+
+    # Explicit `:pkg` qualifier (`./multi:alpha` vs `./multi:beta`)
+    (mod_ws / "multi" / "a.cue").write_bytes(
+        b'package alpha\n\nrole: "alpha"\nreplicas: 2\n'
+    )
+    (mod_ws / "multi" / "b.cue").write_bytes(
+        b'package beta\n\nrole: "beta"\nreplicas: 5\n'
+    )
+    p_alpha = run_cli(binary, ["export", "./multi:alpha"], cwd=mod_ws)
+    assert p_alpha.returncode == 0, p_alpha.stderr
+    assert json.loads(p_alpha.stdout.decode("utf-8")) == {
+        "role": "alpha",
+        "replicas": 2,
+    }
+    p_beta = run_cli(binary, ["export", "./multi:beta"], cwd=mod_ws)
+    assert p_beta.returncode == 0, p_beta.stderr
+    assert json.loads(p_beta.stdout.decode("utf-8")) == {
+        "role": "beta",
+        "replicas": 5,
+    }
+
+    # Cross-pkg import + explicit alias + quoted field + deferred optional + aliased pattern
+    # + vendored cue.mod/pkg/example.com/lib import
+    (mod_ws / "schema" / "svc.cue").write_bytes(
+        b'package schema\n\n'
+        b'_hiddenSecret: "must-stay-private"\n'
+        b'"api-version": "v2"\n'
+        b"#Service: {\n"
+        b"\tname: string\n"
+        b"\ttls?: {\n"
+        b"\t\tenabled: bool\n"
+        b"\t\tcert: string\n"
+        b"\t}\n"
+        b"\troutes?: [Name=string]: {\n"
+        b"\t\tname: Name\n"
+        b"\t\tpath: string\n"
+        b"\t}\n"
+        b"}\n"
+    )
+    (mod_ws / "cue.mod" / "pkg" / "example.com" / "lib" / "lib.cue").write_bytes(
+        b"package lib\n\n#Tag: {\n\tkey: string\n\tval: string\n}\n"
+    )
+    (mod_ws / "app" / "main.cue").write_bytes(
+        b'package app\n\n'
+        b'import (\n'
+        b'\ts "example.com/ws/schema"\n'
+        b'\t"example.com/lib"\n'
+        b')\n\n'
+        b'ver: s."api-version"\n'
+        b'svc: s.#Service & {\n'
+        b'\tname: "edge"\n'
+        b"\ttls: {\n"
+        b"\t\tenabled: true\n"
+        b'\t\tcert: "/etc/tls.crt"\n'
+        b"\t}\n"
+        b"\troutes: health: {\n"
+        b'\t\tpath: "/healthz"\n'
+        b"\t}\n"
+        b"}\n"
+        b'tag: lib.#Tag & {\n\tkey: "env"\n\tval: "prod"\n}\n'
+    )
+    expected_app = {
+        "ver": "v2",
+        "svc": {
+            "name": "edge",
+            "tls": {"enabled": True, "cert": "/etc/tls.crt"},
+            "routes": {"health": {"name": "health", "path": "/healthz"}},
+        },
+        "tag": {"key": "env", "val": "prod"},
+    }
+    p_app = run_cli(binary, ["export", "./app"], cwd=mod_ws)
+    assert p_app.returncode == 0, p_app.stderr
+    assert_lf_only(p_app.stdout, "export ./app")
+    assert json.loads(p_app.stdout.decode("utf-8")) == expected_app
+
+    # Explicit `.cue` file arg (`app/main.cue`) resolving `cue.mod` upward
+    p_file_arg = run_cli(binary, ["export", "app/main.cue"], cwd=mod_ws)
+    assert p_file_arg.returncode == 0, p_file_arg.stderr
+    assert_lf_only(p_file_arg.stdout, "export app/main.cue")
+    assert json.loads(p_file_arg.stdout.decode("utf-8")) == expected_app
+
+    # Hidden cross-pkg reference -> exit 1
+    (mod_ws / "bad_hidden" / "main.cue").write_bytes(
+        b'package bad_hidden\n\nimport "example.com/ws/schema"\n\nleak: schema._hiddenSecret\n'
+    )
+    p_hidden = run_cli(binary, ["export", "./bad_hidden"], cwd=mod_ws)
+    assert p_hidden.returncode == 1, (
+        f"expected hidden cross-pkg ref exit 1, got {p_hidden.returncode}: {p_hidden.stderr}"
+    )
+    assert len(p_hidden.stderr) > 0
+
+    # Import cycle (`a -> b -> a`) -> exit 1 with "cycle" in stderr
+    cyc_ws = tmp / "modsys_cycle_ws"
+    (cyc_ws / "cue.mod").mkdir(parents=True)
+    (cyc_ws / "a").mkdir(parents=True)
+    (cyc_ws / "b").mkdir(parents=True)
+    (cyc_ws / "cue.mod" / "module.cue").write_bytes(
+        b'module: "example.com/cyc@v0"\nlanguage: {\n\tversion: "v0.9.0"\n}\n'
+    )
+    (cyc_ws / "a" / "a.cue").write_bytes(
+        b'package a\n\nimport "example.com/cyc/b"\n\nx: b.y\n'
+    )
+    (cyc_ws / "b" / "b.cue").write_bytes(
+        b'package b\n\nimport "example.com/cyc/a"\n\ny: a.x\n'
+    )
+    p_cyc = run_cli(binary, ["export", "./a"], cwd=cyc_ws)
+    assert p_cyc.returncode == 1, (
+        f"expected import cycle exit 1, got {p_cyc.returncode}: {p_cyc.stderr}"
+    )
+    assert b"cycle" in p_cyc.stderr.lower(), p_cyc.stderr
+
+    # Missing target dir `./nonexistent` -> exit 2
+    p_missing = run_cli(binary, ["export", "./nonexistent"], cwd=mod_ws)
+    assert p_missing.returncode == 2, (
+        f"expected missing target dir exit 2, got {p_missing.returncode}: {p_missing.stderr}"
+    )
+    assert len(p_missing.stderr) > 0
+
+    # Traversal / invalid `:pkg` arg (`../escape`, `app:`) -> exit 2
+    p_trav = run_cli(binary, ["export", "../escape"], cwd=mod_ws)
+    assert p_trav.returncode == 2, (
+        f"expected traversal arg exit 2, got {p_trav.returncode}: {p_trav.stderr}"
+    )
+    assert len(p_trav.stderr) > 0
+
+    p_bad_pkg = run_cli(binary, ["export", "app:"], cwd=mod_ws)
+    assert p_bad_pkg.returncode == 2, (
+        f"expected invalid :pkg arg exit 2, got {p_bad_pkg.returncode}: {p_bad_pkg.stderr}"
+    )
+    assert len(p_bad_pkg.stderr) > 0
+
+    # OS symlink rejection: symlink dir -> exit 2; symlink .cue / symlink cue.mod -> non-zero ("symlink")
+    sym_ws = tmp / "modsys_symlink_ws"
+    (sym_ws / "dir_case" / "cue.mod").mkdir(parents=True)
+    (sym_ws / "dir_case" / "real_pkg").mkdir(parents=True)
+    (sym_ws / "dir_case" / "cue.mod" / "module.cue").write_bytes(
+        b'module: "example.com/sym@v0"\n'
+    )
+    (sym_ws / "dir_case" / "real_pkg" / "main.cue").write_bytes(
+        b"package real_pkg\n\nx: 1\n"
+    )
+    link_dir = sym_ws / "dir_case" / "link_pkg"
+
+    (sym_ws / "file_case" / "cue.mod").mkdir(parents=True)
+    (sym_ws / "file_case" / "app").mkdir(parents=True)
+    (sym_ws / "file_case" / "cue.mod" / "module.cue").write_bytes(
+        b'module: "example.com/symfile@v0"\n'
+    )
+    outside_cue = sym_ws / "file_case" / "outside.cue"
+    outside_cue.write_bytes(b"package app\n\nx: 1\n")
+    link_cue = sym_ws / "file_case" / "app" / "link.cue"
+
+    (sym_ws / "cuemod_case" / "real_cuemod").mkdir(parents=True)
+    (sym_ws / "cuemod_case" / "app").mkdir(parents=True)
+    (sym_ws / "cuemod_case" / "schema").mkdir(parents=True)
+    (sym_ws / "cuemod_case" / "real_cuemod" / "module.cue").write_bytes(
+        b'module: "example.com/symmod@v0"\n'
+    )
+    (sym_ws / "cuemod_case" / "schema" / "s.cue").write_bytes(
+        b"package schema\n\nval: 1\n"
+    )
+    (sym_ws / "cuemod_case" / "app" / "main.cue").write_bytes(
+        b'package app\n\nimport "example.com/symmod/schema"\n\nout: schema.val\n'
+    )
+    link_cuemod = sym_ws / "cuemod_case" / "cue.mod"
+
+    symlink_created = False
+    try:
+        os.symlink(
+            sym_ws / "dir_case" / "real_pkg", link_dir, target_is_directory=True
+        )
+        os.symlink(outside_cue, link_cue)
+        os.symlink(
+            sym_ws / "cuemod_case" / "real_cuemod",
+            link_cuemod,
+            target_is_directory=True,
+        )
+        symlink_created = True
+    except OSError as exc:
+        if os.name == "nt" and (
+            getattr(exc, "winerror", None) == 1314 or isinstance(exc, PermissionError)
+        ):
+            print(
+                "NOTE: Windows symlink privilege unavailable; skipping modsys symlink checks"
+            )
+        else:
+            raise
+
+    if symlink_created:
+        p_sym_dir = run_cli(binary, ["export", "./link_pkg"], cwd=sym_ws / "dir_case")
+        assert p_sym_dir.returncode == 2, (
+            f"expected symlink dir export exit 2, got {p_sym_dir.returncode}: {p_sym_dir.stderr}"
+        )
+        assert b"symlink" in p_sym_dir.stderr.lower(), p_sym_dir.stderr
+
+        p_sym_file = run_cli(binary, ["export", "./app"], cwd=sym_ws / "file_case")
+        assert p_sym_file.returncode != 0, (
+            f"expected symlink .cue file inside package to fail, got 0: {p_sym_file.stdout}"
+        )
+        assert b"symlink" in p_sym_file.stderr.lower(), p_sym_file.stderr
+
+        p_sym_mod = run_cli(binary, ["export", "./app"], cwd=sym_ws / "cuemod_case")
+        assert p_sym_mod.returncode != 0, (
+            f"expected symlink cue.mod inside module to fail, got 0: {p_sym_mod.stdout}"
+        )
+        assert b"symlink" in p_sym_mod.stderr.lower(), p_sym_mod.stderr
+
+
 def main() -> int:
     binary = build_native_cli()
     tests = [
@@ -1067,6 +1351,7 @@ def main() -> int:
         test_fmt,
         test_unicode_and_error_edges,
         test_schema_commands,
+        test_modsys_packages,
     ]
     with tempfile.TemporaryDirectory(prefix="cuesmith_cli_e2e_") as td:
         tmp = Path(td)

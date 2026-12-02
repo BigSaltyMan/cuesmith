@@ -166,3 +166,31 @@ pub fn export_json_schema(
   let cfg = @builtins.default_eval_config(limits?)
   @codec.export_json_schema_with_config(cue_source, cfg, def_name?, indent?)
 }
+
+///|
+/// Resolves and evaluates a CUE package against a sandboxed `@modsys.ModuleFs`.
+pub fn eval_module_package(
+  fs : @modsys.ModuleFs,
+  target_dir : String,
+  pkg_name? : String,
+  expr? : @syntax.Expr,
+  cwd~ : String = ".",
+  limits? : @modsys.ModLimits,
+) -> Result[@eval.Value, Array[@modsys.ModError]] {
+  @modsys.eval_package(fs, target_dir, pkg_name?, expr?, cwd~, limits?)
+}
+
+///|
+/// Resolves and evaluates a CUE package from an in-memory `(path, source)`
+/// file list, supporting `cue.mod/module.cue`, cross-package imports, and
+/// stdlib packages.
+pub fn eval_memory_module(
+  files : Array[(String, String)],
+  target_dir~ : String = ".",
+  pkg_name? : String,
+  expr? : @syntax.Expr,
+  limits? : @modsys.ModLimits,
+) -> Result[@eval.Value, Array[@modsys.ModError]] {
+  let fs = @modsys.MemoryFs::from_files(files).to_module_fs()
+  @modsys.eval_package(fs, target_dir, pkg_name?, expr?, limits?)
+}

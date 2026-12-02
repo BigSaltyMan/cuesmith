@@ -1236,3 +1236,360 @@ test "cli export-schema & help: errors, cumulative budget, stderr escalation, an
   assert_eq(@cli.run_cli(["export-schema", "--help"], env_h5.io()), 0)
   assert_true(env_h5.stdout.to_string().contains("cuesmith export-schema"))
 }
+
+///|
+fn make_mem_env(files : Array[(String, String)]) -> (MockEnv, @modsys.MemoryFs) {
+  (MockEnv::new(files~), @modsys.MemoryFs::from_files(files))
+}
+
+///|
+test "cli modsys: export, eval, def, vet, export-schema on package dirs and :pkg qualifiers" {
+  let mod_files : Array[(String, String)] = [
+    (
+      "cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    (
+      "schema/service.cue", "package schema\n\n#Service: {\n\tname: string\n\tport: int & >=1 & <=65535\n}\n",
+    ),
+    (
+      "app/main.cue", "package app\n\nimport \"example.com/app/schema\"\n\nweb: schema.#Service & {\n\tname: \"frontend\"\n\tport: 8443\n}\n",
+    ),
+    ("multi/a.cue", "package alpha\n\nrole: \"alpha\"\nreplicas: 2\n"),
+    ("multi/b.cue", "package beta\n\nrole: \"beta\"\nreplicas: 5\n"),
+    ("extra.yaml", "env: prod\n"),
+    ("good.json", "{\"name\": \"orders\", \"port\": 8080}"),
+    ("bad.json", "{\"name\": \"orders\", \"port\": 0}"),
+    ("notes.txt", "plain text\n"),
+  ]
+  // 1. export ./app
+  let (env1, mfs1) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["export", "--indent", "0", "./app"],
+      env1.io(),
+      fs=mfs1.to_module_fs(),
+    ),
+    0,
+  )
+  assert_eq(
+    env1.stdout.to_string(),
+    "{\"web\":{\"name\":\"frontend\",\"port\":8443}}\n",
+  )
+
+  // 2. export ./app extra.yaml (package dir + YAML data file)
+  let (env2, mfs2) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["export", "--indent", "0", "./app", "extra.yaml"],
+      env2.io(),
+      fs=mfs2.to_module_fs(),
+    ),
+    0,
+  )
+  assert_eq(
+    env2.stdout.to_string(),
+    "{\"env\":\"prod\",\"web\":{\"name\":\"frontend\",\"port\":8443}}\n",
+  )
+
+  // 3. eval . at root package
+  let (env3, mfs3) = make_mem_env([
+    (
+      "cue.mod/module.cue", "module: \"example.com/root@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    ("main.cue", "package root\n\nx: 10\ny: x + 32\n"),
+  ])
+  assert_eq(@cli.run_cli(["eval", "."], env3.io(), fs=mfs3.to_module_fs()), 0)
+  assert_true(env3.stdout.to_string().contains("y: 42"))
+
+  // 4. def ./schema
+  let (env4, mfs4) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(["def", "./schema"], env4.io(), fs=mfs4.to_module_fs()),
+    0,
+  )
+  assert_true(env4.stdout.to_string().contains("#Service:"))
+
+  // 5. vet ./app (pass) and vet ./app with invalid concrete value (fail)
+  let (env5, mfs5) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(["vet", "./app"], env5.io(), fs=mfs5.to_module_fs()),
+    0,
+  )
+  let (env5_bad, mfs5_bad) = make_mem_env([
+    (
+      "cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    (
+      "schema/service.cue", "package schema\n\n#Service: {\n\tname: string\n\tport: int & >=1 & <=65535\n}\n",
+    ),
+    (
+      "app/main.cue", "package app\n\nimport \"example.com/app/schema\"\n\nweb: schema.#Service & {\n\tname: \"frontend\"\n\tport: 70000\n}\n",
+    ),
+  ])
+  assert_eq(
+    @cli.run_cli(["vet", "./app"], env5_bad.io(), fs=mfs5_bad.to_module_fs()),
+    1,
+  )
+
+  // 6. vet -d "#Service" ./schema good.json / bad.json
+  let (env6_ok, mfs6_ok) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "-d", "#Service", "./schema", "good.json"],
+      env6_ok.io(),
+      fs=mfs6_ok.to_module_fs(),
+    ),
+    0,
+  )
+  let (env6_bad, mfs6_bad) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "-d", "#Service", "--json", "./schema", "bad.json"],
+      env6_bad.io(),
+      fs=mfs6_bad.to_module_fs(),
+    ),
+    1,
+  )
+  assert_true(env6_bad.stdout.to_string().contains("\"file\":\"bad.json\""))
+  assert_true(env6_bad.stdout.to_string().contains("\"path\":[\"port\"]"))
+
+  // 7. export-schema -d "#Service" ./schema
+  let (env7, mfs7) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["export-schema", "-d", "#Service", "./schema"],
+      env7.io(),
+      fs=mfs7.to_module_fs(),
+    ),
+    0,
+  )
+  assert_true(
+    env7.stdout
+    .to_string()
+    .contains("\"https://json-schema.org/draft/2020-12/schema\""),
+  )
+  assert_true(env7.stdout.to_string().contains("\"port\""))
+
+  // 8. :pkg qualifier ./multi:alpha and ./multi:beta
+  let (env8a, mfs8a) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["export", "--indent", "0", "./multi:alpha"],
+      env8a.io(),
+      fs=mfs8a.to_module_fs(),
+    ),
+    0,
+  )
+  assert_eq(env8a.stdout.to_string(), "{\"replicas\":2,\"role\":\"alpha\"}\n")
+  let (env8b, mfs8b) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["export", "--indent", "0", "./multi:beta"],
+      env8b.io(),
+      fs=mfs8b.to_module_fs(),
+    ),
+    0,
+  )
+  assert_eq(env8b.stdout.to_string(), "{\"replicas\":5,\"role\":\"beta\"}\n")
+
+  // 9. Explicit app/main.cue importing sibling package
+  let (env9, mfs9) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["export", "--indent", "0", "app/main.cue"],
+      env9.io(),
+      fs=mfs9.to_module_fs(),
+    ),
+    0,
+  )
+  assert_eq(
+    env9.stdout.to_string(),
+    "{\"web\":{\"name\":\"frontend\",\"port\":8443}}\n",
+  )
+
+  // 10. Non-default cwd resolution (/work/repo + ./app)
+  let (env10, mfs10) = make_mem_env([
+    (
+      "/work/repo/cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    ("/work/repo/schema/s.cue", "package schema\n\n#Val: int & >0\n"),
+    (
+      "/work/repo/app/main.cue", "package app\n\nimport \"example.com/app/schema\"\n\nv: schema.#Val & 7\n",
+    ),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["export", "--indent", "0", "./app"],
+      env10.io(),
+      fs=mfs10.to_module_fs(),
+      cwd="/work/repo",
+    ),
+    0,
+  )
+  assert_eq(env10.stdout.to_string(), "{\"v\":7}\n")
+}
+
+///|
+test "cli modsys errors: exit 1 for semantic/module errors, exit 2 for usage/missing-target/symlinks" {
+  // 1. Import cycle -> exit 1
+  let (env_cyc, mfs_cyc) = make_mem_env([
+    (
+      "cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    ("a/a.cue", "package a\n\nimport \"example.com/app/b\"\n\nx: b.y\n"),
+    ("b/b.cue", "package b\n\nimport \"example.com/app/a\"\n\ny: a.x\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(["export", "./a"], env_cyc.io(), fs=mfs_cyc.to_module_fs()),
+    1,
+  )
+  assert_true(env_cyc.stderr.to_string().contains("cycle"))
+
+  // 2. Hidden field cross-pkg -> exit 1
+  let (env_hid, mfs_hid) = make_mem_env([
+    (
+      "cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    ("schema/s.cue", "package schema\n\n_secret: \"tok\"\n"),
+    (
+      "app/main.cue", "package app\n\nimport \"example.com/app/schema\"\n\nx: schema._secret\n",
+    ),
+  ])
+  assert_eq(
+    @cli.run_cli(["export", "./app"], env_hid.io(), fs=mfs_hid.to_module_fs()),
+    1,
+  )
+
+  // 3. Missing imported pkg -> exit 1
+  let (env_imp, mfs_imp) = make_mem_env([
+    (
+      "cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    (
+      "app/main.cue", "package app\n\nimport \"example.com/app/missing\"\n\nx: missing.val\n",
+    ),
+  ])
+  assert_eq(
+    @cli.run_cli(["export", "./app"], env_imp.io(), fs=mfs_imp.to_module_fs()),
+    1,
+  )
+
+  // 4. Missing target dir ./nope -> exit 2 (and vet --json ./nope -> IoError exit 2)
+  let (env_nope, mfs_nope) = make_mem_env([("app/main.cue", "a: 1\n")])
+  assert_eq(
+    @cli.run_cli(
+      ["export", "./nope"],
+      env_nope.io(),
+      fs=mfs_nope.to_module_fs(),
+    ),
+    2,
+  )
+  let (env_vet_nope, mfs_vet_nope) = make_mem_env([("app/main.cue", "a: 1\n")])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--json", "./nope"],
+      env_vet_nope.io(),
+      fs=mfs_vet_nope.to_module_fs(),
+    ),
+    2,
+  )
+  assert_true(env_vet_nope.stdout.to_string().contains("\"kind\":\"IoError\""))
+
+  // 5. foo.txt regression -> exit 2 with unsupported file extension
+  let (env_txt, mfs_txt) = make_mem_env([("foo.txt", "hello\n")])
+  assert_eq(
+    @cli.run_cli(["export", "foo.txt"], env_txt.io(), fs=mfs_txt.to_module_fs()),
+    2,
+  )
+  assert_true(env_txt.stderr.to_string().contains("unsupported file extension"))
+
+  // 6. Multiple package dirs or mixing pkg dir + .cue file -> exit 2
+  let (env_mix, mfs_mix) = make_mem_env([
+    ("a/a.cue", "package a\nx: 1\n"),
+    ("b/b.cue", "package b\ny: 2\n"),
+    ("extra.cue", "z: 3\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["export", "./a", "./b"],
+      env_mix.io(),
+      fs=mfs_mix.to_module_fs(),
+    ),
+    2,
+  )
+  assert_eq(
+    @cli.run_cli(
+      ["export", "./a", "extra.cue"],
+      env_mix.io(),
+      fs=mfs_mix.to_module_fs(),
+    ),
+    2,
+  )
+  assert_eq(
+    @cli.run_cli(
+      ["export", "./multi:bad pkg"],
+      env_mix.io(),
+      fs=mfs_mix.to_module_fs(),
+    ),
+    2,
+  )
+
+  // 7. Symlink target dir -> exit 2; symlink file inside module traversal -> exit 1
+  let mfs_sym_target = @modsys.MemoryFs::from_files([
+    ("app/a.cue", "package a\nx: 1\n"),
+  ])
+  mfs_sym_target.add_symlink("symdir")
+  let env_sym_target = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(
+      ["export", "./symdir"],
+      env_sym_target.io(),
+      fs=mfs_sym_target.to_module_fs(),
+    ),
+    2,
+  )
+  let env_vet_sym = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--json", "./symdir"],
+      env_vet_sym.io(),
+      fs=mfs_sym_target.to_module_fs(),
+    ),
+    2,
+  )
+  assert_true(env_vet_sym.stdout.to_string().contains("\"kind\":\"IoError\""))
+
+  let mfs_sym_file = @modsys.MemoryFs::from_files([
+    (
+      "cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    ("app/a.cue", "package app\nx: 1\n"),
+  ])
+  mfs_sym_file.add_symlink("app/sym.cue")
+  let env_sym_file = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(
+      ["export", "./app"],
+      env_sym_file.io(),
+      fs=mfs_sym_file.to_module_fs(),
+    ),
+    1,
+  )
+
+  // 8. Direct OS IoError inside module traversal -> exit 2 (and vet --json IoError -> exit 2)
+  let base_mfs = @modsys.MemoryFs::from_files([
+    ("app/a.cue", "package app\nx: 1\n"),
+  ]).to_module_fs()
+  let io_err_mfs : @modsys.ModuleFs = {
+    ..base_mfs,
+    list_dir: fn(_, _) { Err(IoFailure("permission denied")) },
+  }
+  let env_io1 = MockEnv::new()
+  assert_eq(@cli.run_cli(["export", "./app"], env_io1.io(), fs=io_err_mfs), 2)
+  let env_io2 = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(["vet", "--json", "./app"], env_io2.io(), fs=io_err_mfs),
+    2,
+  )
+  assert_true(env_io2.stdout.to_string().contains("\"kind\":\"IoError\""))
+}

@@ -54,6 +54,8 @@ pub fn eval_files_with_config(Array[@syntax.File], EvalConfig) -> Value
 
 pub fn eval_files_with_options(Array[@syntax.File], EvalOptions) -> Value
 
+pub fn eval_package_graph_with_config(Array[PackageUnit], Array[@syntax.File], EvalConfig, expr? : @syntax.Expr) -> Value
+
 pub fn eval_source(String, limits? : EvalLimits) -> Value
 
 pub fn eval_source_with_config(String, EvalConfig) -> Value
@@ -226,10 +228,12 @@ pub(all) struct EvalConfig {
   pkg_resolver : ((String, String, Array[Value], EvalBudget) -> Value?)?
   pkg_value_resolver : ((String, String, EvalBudget) -> Value?)?
   validator_resolver : ((String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult)?
+  package_deps : Array[PackageUnit]
 }
 pub fn EvalConfig::default() -> Self
 pub fn EvalConfig::from_options(EvalOptions) -> Self
-pub fn EvalConfig::new(limits? : EvalLimits, pkg_resolver? : (String, String, Array[Value], EvalBudget) -> Value?, pkg_value_resolver? : (String, String, EvalBudget) -> Value?, validator_resolver? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> Self
+pub fn EvalConfig::new(limits? : EvalLimits, pkg_resolver? : (String, String, Array[Value], EvalBudget) -> Value?, pkg_value_resolver? : (String, String, EvalBudget) -> Value?, validator_resolver? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult, package_deps? : Array[PackageUnit]) -> Self
+pub fn EvalConfig::with_package_deps(Self, Array[PackageUnit]) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) struct EvalLimits {
@@ -297,6 +301,13 @@ pub fn NumValue::format(Self) -> String
 pub fn NumValue::int(@bigint.BigInt) -> Self
 pub fn NumValue::kind(Self) -> NumKind
 pub impl Eq for NumValue
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PackageUnit {
+  import_path : String
+  pkg_name : String
+  files : Array[@syntax.File]
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) struct PatternConstraint {

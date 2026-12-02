@@ -24,6 +24,48 @@ extern "C" fn cuesmith_write_stderr(data : Bytes) -> Int32 = "cuesmith_write_std
 extern "C" fn cuesmith_exit(code : Int32) -> Unit = "cuesmith_exit"
 
 ///|
+#borrow(path)
+extern "C" fn cuesmith_path_kind(path : Bytes) -> Int32 = "cuesmith_path_kind"
+
+///|
+#borrow(path)
+extern "C" fn cuesmith_list_dir(path : Bytes, max_entries : Int32) -> Bytes = "cuesmith_list_dir"
+
+///|
+extern "C" fn cuesmith_getcwd() -> Bytes = "cuesmith_getcwd"
+
+///|
+#borrow(path)
+extern "C" fn cuesmith_read_file_nofollow(
+  path : Bytes,
+  max_bytes : Int32,
+) -> Bytes = "cuesmith_read_file_nofollow"
+
+///|
+fn has_nul_byte(s : String) -> Bool {
+  for ch in s {
+    if ch == '\u{0000}' {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn ascii_lower(s : String) -> String {
+  let buf = StringBuilder()
+  for ch in s {
+    let c = ch.to_int()
+    if c >= 65 && c <= 90 {
+      buf.write_char((c + 32).to_char().unwrap())
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  buf.to_string()
+}
+
+///|
 fn encode_utf8(s : String) -> Bytes {
   let out : Array[Byte] = []
   for ch in s {
@@ -78,17 +120,20 @@ fn byte_to_hex_lower(b : Int32) -> String {
 }
 
 ///|
-fn decode_utf8_strict(bytes : Bytes, start : Int32) -> Result[String, String] {
-  let len = bytes.length()
+fn decode_utf8_strict_range(
+  bytes : Bytes,
+  start : Int32,
+  end : Int32,
+) -> Result[String, String] {
   let buf = StringBuilder()
   let mut i = start
-  while i < len {
+  while i < end {
     let b0 = bytes[i].to_int()
     if b0 < 0x80 {
       buf.write_char(b0.to_char().unwrap())
       i += 1
     } else if b0 >= 0xC2 && b0 <= 0xDF {
-      if i + 1 >= len {
+      if i + 1 >= end {
         return Err("truncated 2-byte UTF-8 sequence at offset \{i - start}")
       }
       let b1 = bytes[i + 1].to_int()
@@ -99,7 +144,7 @@ fn decode_utf8_strict(bytes : Bytes, start : Int32) -> Result[String, String] {
       buf.write_char(cp.to_char().unwrap())
       i += 2
     } else if b0 >= 0xE0 && b0 <= 0xEF {
-      if i + 2 >= len {
+      if i + 2 >= end {
         return Err("truncated 3-byte UTF-8 sequence at offset \{i - start}")
       }
       let b1 = bytes[i + 1].to_int()
@@ -117,7 +162,7 @@ fn decode_utf8_strict(bytes : Bytes, start : Int32) -> Result[String, String] {
       buf.write_char(cp.to_char().unwrap())
       i += 3
     } else if b0 >= 0xF0 && b0 <= 0xF4 {
-      if i + 3 >= len {
+      if i + 3 >= end {
         return Err("truncated 4-byte UTF-8 sequence at offset \{i - start}")
       }
       let b1 = bytes[i + 1].to_int()
@@ -144,6 +189,11 @@ fn decode_utf8_strict(bytes : Bytes, start : Int32) -> Result[String, String] {
     }
   }
   Ok(buf.to_string())
+}
+
+///|
+fn decode_utf8_strict(bytes : Bytes, start : Int32) -> Result[String, String] {
+  decode_utf8_strict_range(bytes, start, bytes.length())
 }
 
 ///|
@@ -230,6 +280,140 @@ fn native_cli_io() -> @cli.CliIo {
 }
 
 ///|
+fn map_fs_io_failure(msg : String) -> @modsys.FsError {
+  let lower = ascii_lower(msg)
+  if lower.contains("symlink") || lower.contains("reparse") {
+    SymlinkRejected(msg)
+  } else {
+    IoFailure(msg)
+  }
+}
+
+///|
+fn map_too_large(max_limit : Int32) -> @modsys.FsError {
+  let actual = if max_limit < 0 {
+    0
+  } else if max_limit < 2147483647 {
+    max_limit + 1
+  } else {
+    max_limit
+  }
+  TooLarge(actual, max_limit)
+}
+
+///|
+fn decode_dir_entries(raw : Bytes) -> Result[Array[String], @modsys.FsError] {
+  let out : Array[String] = []
+  if raw.length() <= 1 {
+    return Ok(out)
+  }
+  let mut start = 1
+  let mut i = 1
+  while i < raw.length() {
+    if raw[i] == b'\x00' {
+      if i == start {
+        return Err(IoFailure("empty directory entry in native listing"))
+      }
+      match decode_utf8_strict_range(raw, start, i) {
+        Ok(name) => out.push(name)
+        Err(msg) => return Err(InvalidUtf8(msg))
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  if start >= raw.length() {
+    return Err(IoFailure("unexpected trailing NUL byte in directory listing"))
+  }
+  match decode_utf8_strict_range(raw, start, raw.length()) {
+    Ok(name) => out.push(name)
+    Err(msg) => return Err(InvalidUtf8(msg))
+  }
+  Ok(out)
+}
+
+///|
+fn handle_mod_read_result(
+  raw : Bytes,
+  max_bytes : Int32,
+) -> Result[String, @modsys.FsError] {
+  if raw.length() == 0 {
+    return Err(IoFailure("empty native I/O response"))
+  }
+  match raw[0].to_int() {
+    0 =>
+      match decode_utf8_strict(raw, 1) {
+        Ok(text) => Ok(text)
+        Err(msg) => Err(InvalidUtf8(msg))
+      }
+    1 => Err(NotFound(decode_error_msg(raw)))
+    2 => Err(map_too_large(max_bytes))
+    _ => Err(map_fs_io_failure(decode_error_msg(raw)))
+  }
+}
+
+///|
+fn handle_mod_list_dir_result(
+  raw : Bytes,
+  max_entries : Int32,
+) -> Result[Array[String], @modsys.FsError] {
+  if raw.length() == 0 {
+    return Err(IoFailure("empty native I/O response"))
+  }
+  match raw[0].to_int() {
+    0 => decode_dir_entries(raw)
+    1 => Err(NotFound(decode_error_msg(raw)))
+    2 => Err(map_too_large(max_entries))
+    _ => Err(map_fs_io_failure(decode_error_msg(raw)))
+  }
+}
+
+///|
+fn native_cwd() -> String {
+  let raw = cuesmith_getcwd()
+  if raw.length() > 1 && raw[0].to_int() == 0 {
+    match decode_utf8_strict(raw, 1) {
+      Ok(path) => if path.is_empty() { "." } else { path }
+      Err(_) => "."
+    }
+  } else {
+    "."
+  }
+}
+
+///|
+fn native_module_fs() -> @modsys.ModuleFs {
+  {
+    read_file: fn(path, max_bytes) {
+      if has_nul_byte(path) {
+        return Err(PathEscape("path contains NUL byte"))
+      }
+      let raw = cuesmith_read_file_nofollow(encode_utf8(path), max_bytes)
+      handle_mod_read_result(raw, max_bytes)
+    },
+    list_dir: fn(path, max_entries) {
+      if has_nul_byte(path) {
+        return Err(PathEscape("path contains NUL byte"))
+      }
+      let raw = cuesmith_list_dir(encode_utf8(path), max_entries)
+      handle_mod_list_dir_result(raw, max_entries)
+    },
+    path_kind: fn(path) {
+      if has_nul_byte(path) {
+        return Err(PathEscape("path contains NUL byte"))
+      }
+      match cuesmith_path_kind(encode_utf8(path)) {
+        0 => Ok(Missing)
+        1 => Ok(File)
+        2 => Ok(Dir)
+        3 => Ok(SymlinkOrSpecial)
+        _ => Err(IoFailure("failed to stat path '\{path}'"))
+      }
+    },
+  }
+}
+
+///|
 fn main {
   cuesmith_init_stdio()
   let all_args = @env.args()
@@ -237,6 +421,11 @@ fn main {
   for i in 1..<all_args.length() {
     sub_args.push(all_args[i])
   }
-  let code = @cli.run_cli(sub_args, native_cli_io())
+  let code = @cli.run_cli(
+    sub_args,
+    native_cli_io(),
+    fs=native_module_fs(),
+    cwd=native_cwd(),
+  )
   cuesmith_exit(code)
 }

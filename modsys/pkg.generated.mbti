@@ -1,0 +1,145 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "BigSaltyMan/cuesmith/modsys"
+
+import {
+  "BigSaltyMan/cuesmith/eval",
+  "BigSaltyMan/cuesmith/syntax",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub const DEFAULT_MAX_DIR_ENTRIES : Int32 = 4096
+
+pub const DEFAULT_MAX_IMPORT_DEPTH : Int32 = 32
+
+pub const DEFAULT_MAX_MOD_FILES : Int32 = 256
+
+pub const DEFAULT_MAX_PACKAGES : Int32 = 64
+
+pub fn eval_package(ModuleFs, String, pkg_name? : String, expr? : @syntax.Expr, cwd? : String, limits? : ModLimits) -> Result[@eval.Value, Array[ModError]]
+
+pub fn eval_package_with_config(ModuleFs, String, @eval.EvalConfig, pkg_name? : String, expr? : @syntax.Expr, cwd? : String, limits? : ModLimits) -> Result[@eval.Value, Array[ModError]]
+
+pub fn find_module_root(ModuleFs, String) -> Result[String?, ModError]
+
+pub fn is_stdlib_import(String) -> Bool
+
+pub fn load_module_manifest(ModuleFs, String, limits? : ModLimits) -> Result[ModuleManifest?, ModError]
+
+pub fn parse_module_manifest(String, root_dir? : String, limits? : @eval.EvalLimits) -> Result[ModuleManifest, ModError]
+
+pub fn parse_package_target(String) -> Result[(String, String?), ModError]
+
+pub fn resolve_files_imports(ModuleFs, Array[String], Array[@syntax.File], cwd? : String, limits? : ModLimits) -> Result[Array[@eval.PackageUnit], Array[ModError]]
+
+pub fn resolve_package(ModuleFs, String, pkg_name? : String, cwd? : String, limits? : ModLimits) -> Result[ResolvedPackageGraph, Array[ModError]]
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum FsError {
+  NotFound(String)
+  TooLarge(Int32, Int32)
+  InvalidUtf8(String)
+  SymlinkRejected(String)
+  PathEscape(String)
+  IoFailure(String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum FsPathKind {
+  Missing
+  File
+  Dir
+  SymlinkOrSpecial
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LoadedFile {
+  path : String
+  source : String
+  ast : @syntax.File
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LoadedPackage {
+  import_path : String?
+  dir : String
+  pkg_name : String
+  files : Array[LoadedFile]
+}
+
+pub struct MemoryFs {
+  // private fields
+}
+pub fn MemoryFs::add_dir(Self, String) -> Unit
+pub fn MemoryFs::add_file(Self, String, String) -> Unit
+pub fn MemoryFs::add_symlink(Self, String) -> Unit
+pub fn MemoryFs::from_files(Array[(String, String)]) -> Self
+pub fn MemoryFs::new() -> Self
+pub fn MemoryFs::to_module_fs(Self) -> ModuleFs
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ModError {
+  kind : ModErrorKind
+  path : String
+  message : String
+  span : @syntax.Span?
+}
+pub fn ModError::format(Self) -> String
+pub fn ModError::to_cue_error(Self) -> @eval.CueError
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ModErrorKind {
+  InvalidPath
+  PathEscape
+  SymlinkRejected
+  InvalidManifest
+  PackageNotFound
+  AmbiguousPackage
+  EmptyPackage
+  PackageMismatch
+  InvalidImport
+  ImportCycle
+  ParseError
+  EvalError
+  ResourceLimit
+  IoError
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ModLimits {
+  max_files : Int32
+  max_packages : Int32
+  max_import_depth : Int32
+  max_dir_entries : Int32
+  eval_limits : @eval.EvalLimits
+}
+pub fn ModLimits::default() -> Self
+
+pub(all) struct ModuleFs {
+  read_file : (String, Int32) -> Result[String, FsError]
+  list_dir : (String, Int32) -> Result[Array[String], FsError]
+  path_kind : (String) -> Result[FsPathKind, FsError]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ModuleManifest {
+  root_dir : String
+  raw_module : String
+  import_prefix : String
+  major_version : String?
+  language_version : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ResolvedPackageGraph {
+  manifest : ModuleManifest?
+  root : LoadedPackage
+  deps : Array[@eval.PackageUnit]
+}
+
+// Type aliases
+
+// Traits

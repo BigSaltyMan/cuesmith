@@ -36,60 +36,70 @@ Stdio streams are initialized in binary mode on Windows (`_O_BINARY`), ensuring 
 General synopsis:
 
 ```text
-cuesmith <command> [flags] [files...]
+cuesmith <command> [flags] [inputs...]
 ```
 
-All subcommands accept `-h` / `--help`, `--flag=value` syntax, and `--` to terminate flag parsing before positional file paths.
+All subcommands accept `-h` / `--help`, `--flag=value` syntax, and `--` to terminate flag parsing before positional file or package paths.
+
+### Directory & Module Package Targets (`cue.mod`)
+
+`eval`, `vet`, `export`, `def`, and `export-schema` accept CUE directory/package targets in addition to individual files and stdin:
+
+- `cuesmith export ./app` — discovers `cue.mod/module.cue` upward, unifies all `package app` `.cue` files in `./app` (plus matching-package ancestor files within the module), and resolves cross-package local and vendored (`cue.mod/pkg/...`) imports.
+- `cuesmith eval ./multi:alpha`, `cuesmith export ./multi:beta` — selects a specific package when a directory contains multiple CUE packages.
+- `cuesmith export app/main.cue` — explicit `.cue` file arguments also resolve `cue.mod/module.cue` upward when they contain non-stdlib imports.
+- `cuesmith vet ./schema data.json` / `cuesmith vet -d "#Service" ./schema data.json` — validates JSON/YAML data inputs against a module package schema.
+- `cuesmith def ./schema` / `cuesmith export-schema -d "#Service" ./schema` — emits normalized definitions or JSON Schema Draft 2020-12 from a module package.
 
 ### `cuesmith eval`
 
-Evaluate one or more CUE files (or stdin) in a unified package scope.
+Evaluate CUE files, a module package directory (e.g. `./app`, `./multi:alpha`), or stdin in a unified package scope.
 
 ```text
-cuesmith eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--indent N] [FILES...]
+cuesmith eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--indent N] [INPUTS...]
 ```
 
 - `-c`, `--concrete`: require the evaluated result to be fully concrete (fails with exit code `1` on incomplete values).
-- `-e`, `--expression EXPR`: evaluate a specific CUE expression against the loaded files (e.g. `-e "a + b"`, `-e "#Server"`).
+- `-e`, `--expression EXPR`: evaluate a specific CUE expression against the loaded package/files (e.g. `-e "a + b"`, `-e "#Server"`).
 - `--out cue|json|yaml`: output format (default: `cue`). Choosing `json` or `yaml` implicitly requires concreteness.
 - `--indent N`: non-negative integer indentation width; applies only to `--out json` (default: `2`; `0` produces compact single-line JSON; rejected with exit code `2` for `--out cue` or `--out yaml`).
-- `FILES...`: CUE inputs only; defaults to `-` (stdin) when omitted.
+- `INPUTS...`: CUE files or a directory/package target (`./app`, `./multi:alpha`); defaults to `-` (stdin) when omitted.
 
 ### `cuesmith vet`
 
-Validate CUE, JSON, or YAML data inputs against CUE schemas and check concreteness.
+Validate CUE, JSON, or YAML data inputs against CUE schemas or module package targets and check concreteness.
 
 ```text
-cuesmith vet [-d|--schema EXPR] [--json] [FILES...]
+cuesmith vet [-d|--schema EXPR] [--json] [INPUTS...]
 ```
 
 - `-d`, `--schema EXPR`: validate data inputs against a specific schema/definition expression (e.g. `-d "#Server"`).
 - `--json`: emit structured validation results as JSON on stdout (see [Structured `--json` Error Schema](#structured---json-error-schema)).
-- `FILES...`: at least one file or `-` is required (missing inputs exit `2`). On success without `--json`, stdout and stderr are silent and exit code is `0`.
+- `INPUTS...`: at least one file, directory/package target, or `-` is required (missing inputs exit `2`). On success without `--json`, stdout and stderr are silent and exit code is `0`.
 
 ### `cuesmith export`
 
-Unify CUE, JSON, and YAML inputs and export concrete data.
+Unify CUE packages/files, JSON, and YAML inputs and export concrete data.
 
 ```text
-cuesmith export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [FILES...]
+cuesmith export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [INPUTS...]
 ```
 
 - `-e`, `--expression EXPR`: extract and export a specific CUE expression.
 - `--out json|yaml|cue`: output format (default: `json`). Always enforces concreteness.
 - `--indent N`: non-negative integer indentation width; applies only to `--out json` (default: `2`; `0` emits compact single-line JSON; rejected with exit code `2` for `--out cue` or `--out yaml`).
-- `FILES...`: CUE, JSON, and/or YAML inputs; defaults to `-` (stdin) when omitted.
+- `INPUTS...`: CUE directory/package target or CUE/JSON/YAML files; defaults to `-` (stdin) when omitted.
 
 ### `cuesmith def`
 
-Evaluate CUE files and print normalized definitions and constraints with deterministic self-contained stdlib `import` headers so emitted definitions can be re-evaluated standalone.
+Evaluate CUE files or a module package directory and print normalized definitions and constraints with deterministic self-contained stdlib `import` headers so emitted definitions can be re-evaluated standalone.
 
 ```text
-cuesmith def [-e|--expression EXPR] [FILES...]
+cuesmith def [-e|--expression EXPR] [INPUTS...]
 ```
 
 - `-e`, `--expression EXPR`: extract a specific definition or expression.
-- `FILES...`: CUE inputs only; defaults to `-` (stdin) when omitted.
+- `INPUTS...`: CUE files or a directory/package target (`./schema`); defaults to `-` (stdin) when omitted.
 
 ### `cuesmith fmt`
 
@@ -128,22 +138,25 @@ cat schema.json | cuesmith import-schema -
 
 ### `cuesmith export-schema`
 
-Evaluate one or more CUE files (or stdin) in a unified package scope and export a deterministic **JSON Schema Draft 2020-12** document. Each CUE input file is parsed individually so per-file `import` aliases and `let` bindings remain strictly scoped to their own file. Fails closed with exit code `1` on CUE constructs without a sound JSON Schema equivalent (such as `bytes`, `net.IPv4`, or non-JSON-Schema string bounds).
+Evaluate CUE files, a module package directory (e.g. `./schema`), or stdin in a unified package scope and export a deterministic **JSON Schema Draft 2020-12** document. Each CUE input file is parsed individually so per-file `import` aliases and `let` bindings remain strictly scoped to their own file. Fails closed with exit code `1` on CUE constructs without a sound JSON Schema equivalent (such as `bytes`, `net.IPv4`, or non-JSON-Schema string bounds).
 
 ```text
-cuesmith export-schema [-d|--def NAME] [--indent N] [-o|--out FILE] <FILES...>
+cuesmith export-schema [-d|--def NAME] [--indent N] [-o|--out FILE] <INPUTS...>
 ```
 
 - `-d`, `--def NAME`: optional CUE definition name (e.g. `-d "#Server"`) to export from the unified package. When omitted, exports the package root value.
 - `--indent N`: non-negative integer JSON indentation width (default: `2`; `0` emits compact single-line JSON; negative or non-integer values exit `2`).
 - `-o`, `--out FILE`: write the generated JSON Schema atomically to `FILE` only after conversion succeeds (leaving any existing file at `FILE` completely untouched on error). When omitted, writes to stdout.
-- `<FILES...>`: requires `1..MAX_CLI_FILES` CUE inputs (`<path>.cue`, `cue:<path>`, `-`, or `cue:-`; `json:` and `yaml:` inputs exit `2`).
+- `<INPUTS...>`: requires `1..MAX_CLI_FILES` CUE inputs (`<path>.cue`, `cue:<path>`, `-`, `cue:-`, or a directory/package target such as `./schema` or `./multi:alpha`; `json:` and `yaml:` inputs exit `2`).
 
 Examples:
 
 ```sh
 # Export a #Server definition across multiple CUE files to a formatted JSON Schema file
 cuesmith export-schema -d "#Server" --indent 2 -o server.schema.json base.cue limits.cue
+
+# Export #Service from a multi-package module directory
+cuesmith export-schema -d "#Service" ./schema
 
 # Export compact single-line JSON Schema from stdin
 cuesmith export-schema --indent 0 - < schema.cue
@@ -161,8 +174,8 @@ cuesmith export-schema --indent 0 - < schema.cue
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Success (`vet` passed, `eval`/`export`/`def`/`import-schema`/`export-schema` produced output, `fmt` formatted or `--check` found no drift, `version`/`help`). |
-| `1` | Language, data, schema-translation, or limit error: CUE/JSON/YAML syntax error, evaluation/unification/bounds/regex/closedness conflict, incomplete concrete check, fail-closed `import-schema`/`export-schema` diagnostic (unsupported keyword/construct, unknown dialect, missing `-d` definition, invalid definition name), `ResourceLimit` (source bytes, AST nodes, eval steps, depth, disjunction branches, output bytes, or `> MAX_CLI_FILES`), `InvalidUtf8` input bytes, or `fmt --check` detecting unformatted input(s). |
-| `2` | CLI usage or host I/O error: missing subcommand, unknown command/flag, missing or invalid flag value, unsupported file extension, non-CUE input to `eval`/`def`/`fmt`/`export-schema`, non-JSON input or wrong input count to `import-schema`, missing inputs to `vet`/`export-schema`, duplicate stdin (`-`), embedded NUL byte in path, missing file (`NotFound`), directory passed as file, symlink overwrite refusal, or OS read/write/atomic-rename `IoFailure`. |
+| `1` | Language, data, module-eval, schema-translation, or limit error: CUE/JSON/YAML syntax error, evaluation/unification/bounds/regex/closedness conflict, incomplete concrete check, cross-package `ImportCycle` / hidden-field / manifest / missing-import / ambiguous-package diagnostic, fail-closed `import-schema`/`export-schema` diagnostic (unsupported keyword/construct, unknown dialect, missing `-d` definition, invalid definition name), `ResourceLimit` (source bytes, AST nodes, eval steps, depth, disjunction branches, output bytes, `> MAX_CLI_FILES`, or `ModLimits`), `InvalidUtf8` input bytes, or `fmt --check` detecting unformatted input(s). |
+| `2` | CLI usage or host I/O error: missing subcommand, unknown command/flag, missing or invalid flag value, invalid `:pkg` qualifier (`app:`), unsupported file extension, non-CUE input to `eval`/`def`/`fmt`/`export-schema`, non-JSON input or wrong input count to `import-schema`, missing inputs to `vet`/`export-schema`, duplicate stdin (`-`), embedded NUL byte in path, missing file or directory (`NotFound`), path traversal (`../escape`), directory passed to `fmt` or file-only position, symlink / Windows reparse point rejection, or OS read/write/atomic-rename `IoFailure`. |
 
 ---
 
@@ -246,7 +259,7 @@ When multiple JSON or YAML data files are passed to `cuesmith vet`, each data fi
 
 ### Native CLI End-to-End Tests
 
-Builds a fresh release binary and executes all 8 real-subprocess E2E suites (meta/usage, `eval`, `vet`, `export`, `def` validator round-trip, `fmt` comments/idempotence/symlink safety, Unicode/UTF-8/oversized/error edges, and `import-schema`/`export-schema` round-trip & atomic write safety):
+Builds a fresh release binary and executes all 9 real-subprocess E2E suites (meta/usage, `eval`, `vet`, `export`, `def` validator round-trip, `fmt` comments/idempotence/symlink safety, Unicode/UTF-8/oversized/error edges, `import-schema`/`export-schema` round-trip & atomic write safety, and `cue.mod` multi-package module resolution & symlink rejection):
 
 ```sh
 python3 scripts/test_cli_native.py
@@ -254,7 +267,7 @@ python3 scripts/test_cli_native.py
 
 ### Differential Oracle (`scripts/differential_oracle.py`)
 
-Runs the 200+ structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `08_fmt_idempotence.json`) covering scalars/bounds, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, builtins/stdlib, `vet`/JSON/YAML, and comment-preserving `fmt` idempotence & semantic invariance:
+Runs the **274** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `09_modsys_packages.json`) covering scalars/bounds, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, builtins/stdlib, `vet`/JSON/YAML, comment-preserving `fmt` idempotence & semantic invariance, and `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows:
 
 ```sh
 # Offline self-check (no Go or official `cue` binary required;

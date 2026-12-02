@@ -2125,3 +2125,436 @@ test "eval_source_with_config: UTF-8 byte limit counts exact bytes with Int64 ea
   assert_true(neg_v.is_bottom())
   assert_eq(neg_v.errors()[0].kind, ResourceLimit)
 }
+
+///|
+test "eval_package_graph_with_config: cross-package defs, selectors, deferred patterns, hidden stripping, and budgets" {
+  let base_file = @syntax.parse_file(
+    (
+      #|package base
+      #|_secret: "shh"
+      #|_#Internal: { token: string }
+      #|prefix: "svc"
+      #|"quoted-key": 99
+      #|#Config: {
+      #|  name: string
+      #|  kind?: string
+      #|  _hidden_in_def: 123
+      #|  opt?: {
+      #|    port: int & >0
+      #|  }
+      #|  items: {
+      #|    [K=string]: {
+      #|      label: K
+      #|    }
+      #|  }
+      #|}
+      #|nested: {
+      #|  ok: true
+      #|  _priv: "nope"
+      #|  _#PrivSub: { v: 1 }
+      #|}
+    ),
+  ).unwrap()
+  let mid_file = @syntax.parse_file(
+    (
+      #|package api
+      #|import "example.com/base"
+      #|#Service: base.#Config & {
+      #|  kind: base.prefix
+      #|}
+    ),
+  ).unwrap()
+  let root_file = @syntax.parse_file(
+    (
+      #|package app
+      #|import (
+      #|  "example.com/base"
+      #|  "example.com/v2:api"
+      #|  a2 "example.com/v2:api"
+      #|)
+      #|q: base."quoted-key"
+      #|ok: base.nested.ok
+      #|svc1: api.#Service & {
+      #|  name: "auth"
+      #|  opt: { port: 8080 }
+      #|  items: {
+      #|    primary: {}
+      #|  }
+      #|}
+      #|svc2: a2.#Service & {
+      #|  name: "edge"
+      #|  items: {
+      #|    fallback: {}
+      #|  }
+      #|}
+    ),
+  ).unwrap()
+  let deps : Array[@eval.PackageUnit] = [
+    { import_path: "example.com/base", pkg_name: "base", files: [base_file], },
+    { import_path: "example.com/v2", pkg_name: "api", files: [mid_file], },
+  ]
+  let cfg = @eval.EvalConfig::default()
+  let res = @eval.eval_package_graph_with_config(deps, [root_file], cfg)
+  assert_eq(res.errors(), [])
+  assert_eq(lookup_regular_field(res, "q"), Some(Int(99N)))
+  assert_eq(lookup_regular_field(res, "ok"), Some(Bool(true)))
+  let svc1 = lookup_regular_field(res, "svc1").unwrap()
+  assert_eq(lookup_regular_field(svc1, "kind"), Some(String("svc")))
+  assert_eq(
+    lookup_regular_field(lookup_regular_field(svc1, "opt").unwrap(), "port"),
+    Some(Int(8080N)),
+  )
+  let items1 = lookup_regular_field(svc1, "items").unwrap()
+  let primary = lookup_regular_field(items1, "primary").unwrap()
+  assert_eq(lookup_regular_field(primary, "label"), Some(String("primary")))
+  let svc2 = lookup_regular_field(res, "svc2").unwrap()
+  let items2 = lookup_regular_field(svc2, "items").unwrap()
+  let fallback = lookup_regular_field(items2, "fallback").unwrap()
+  assert_eq(lookup_regular_field(fallback, "label"), Some(String("fallback")))
+
+  // Top-level & nested hidden fields/defs must be blocked
+  let hid_top = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file("import \"example.com/base\"\nx: base._secret").unwrap(),
+    ],
+    cfg,
+  )
+  assert_true(hid_top.is_bottom())
+  assert_eq(hid_top.errors()[0].kind, UndefinedRef)
+  let hid_def = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file("import \"example.com/base\"\nx: base._#Internal").unwrap(),
+    ],
+    cfg,
+  )
+  assert_true(hid_def.is_bottom())
+  assert_eq(hid_def.errors()[0].kind, UndefinedRef)
+  let hid_nested = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file("import \"example.com/base\"\nx: base.nested._priv").unwrap(),
+    ],
+    cfg,
+  )
+  assert_true(hid_nested.is_bottom())
+  assert_eq(hid_nested.errors()[0].kind, UndefinedRef)
+  let hid_nested_def = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file(
+        "import \"example.com/base\"\nx: base.nested._#PrivSub",
+      ).unwrap(),
+    ],
+    cfg,
+  )
+  assert_true(hid_nested_def.is_bottom())
+  assert_eq(hid_nested_def.errors()[0].kind, UndefinedRef)
+  let hid_in_def = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file(
+        "import \"example.com/base\"\nx: base.#Config._hidden_in_def",
+      ).unwrap(),
+    ],
+    cfg,
+  )
+  assert_true(hid_in_def.is_bottom())
+  assert_eq(hid_in_def.errors()[0].kind, UndefinedRef)
+
+  // Bare imported package error & calling package member error
+  let bare_err = @eval.eval_package_graph_with_config(
+    deps,
+    [@syntax.parse_file("import \"example.com/base\"\nx: base").unwrap()],
+    cfg,
+  )
+  assert_true(bare_err.is_bottom())
+  assert_eq(bare_err.errors()[0].kind, InvalidOp)
+  let call_err = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file("import \"example.com/base\"\nx: base.prefix(1)").unwrap(),
+    ],
+    cfg,
+  )
+  assert_true(call_err.is_bottom())
+  assert_eq(call_err.errors()[0].kind, InvalidOp)
+  assert_true(call_err.errors()[0].message.contains("cannot call member"))
+
+  // Cumulative AST budget across deps + root_files
+  let tight_ast = @eval.EvalConfig::new(limits={
+    ..@eval.EvalLimits::default(),
+    max_ast_nodes: 12,
+  })
+  let ast_boom = @eval.eval_package_graph_with_config(
+    deps,
+    [root_file],
+    tight_ast,
+  )
+  assert_true(ast_boom.is_bottom())
+  assert_eq(ast_boom.errors()[0].kind, ResourceLimit)
+
+  // Step budget exhaustion across deps + root
+  let tight_steps = @eval.EvalConfig::new(limits={
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 5,
+  })
+  let step_boom = @eval.eval_package_graph_with_config(
+    deps,
+    [root_file],
+    tight_steps,
+  )
+  assert_true(step_boom.is_bottom())
+  assert_eq(step_boom.errors()[0].kind, ResourceLimit)
+
+  // Expression evaluation against package graph
+  let expr = @syntax.parse_expr("svc1.name + \":\" + svc2.name").unwrap()
+  assert_eq(
+    @eval.eval_package_graph_with_config(deps, [root_file], cfg, expr~),
+    String("auth:edge"),
+  )
+
+  // Missing and optional fields on imported package -> UndefinedRef
+  let missing_v = @eval.eval_package_graph_with_config(
+    deps,
+    [@syntax.parse_file("import \"example.com/base\"\nx: base.nope").unwrap()],
+    cfg,
+  )
+  assert_true(missing_v.is_bottom())
+  assert_eq(missing_v.errors()[0].kind, UndefinedRef)
+
+  let dep_with_opt = @eval.PackageUnit::{
+    import_path: "example.com/optpkg",
+    pkg_name: "optpkg",
+    files: [@syntax.parse_file("package optpkg\nopt?: 1\nreq: 2").unwrap()],
+  }
+  let opt_err = @eval.eval_package_graph_with_config(
+    [dep_with_opt],
+    [
+      @syntax.parse_file("import \"example.com/optpkg\"\nx: optpkg.opt").unwrap(),
+    ],
+    cfg,
+  )
+  assert_true(opt_err.is_bottom())
+  assert_eq(opt_err.errors()[0].kind, UndefinedRef)
+
+  // Non-regular labels on stdlib import -> InvalidOp
+  let stdlib_def_err = @eval.eval_source(
+    "import \"strings\"\nx: strings.#NoSuch",
+  )
+  assert_true(stdlib_def_err.is_bottom())
+  assert_eq(stdlib_def_err.errors()[0].kind, InvalidOp)
+  let stdlib_str_err = @eval.eval_source(
+    "import \"strings\"\nx: strings.\"NoSuch\"",
+  )
+  assert_true(stdlib_str_err.is_bottom())
+  assert_eq(stdlib_str_err.errors()[0].kind, InvalidOp)
+
+  // Dependency with failing determined constraint fails preload
+  let validator_cfg = @eval.EvalConfig::new(
+    pkg_resolver=fn(pkg, name, args, budget) {
+      if pkg == "strings" && name == "MinRunes" {
+        Some(
+          @eval.make_constrained(
+            StringKind(
+              @eval.StringBounds::any(),
+              @eval.RegexConstraints::empty(),
+            ),
+            [@eval.ValidatorConstraint::Builtin("strings", "MinRunes", args)],
+            budget,
+          ),
+        )
+      } else {
+        None
+      }
+    },
+    validator_resolver=fn(pkg, name, args, candidate, _budget) {
+      match (pkg, name, args, candidate) {
+        ("strings", "MinRunes", [Int(n)], String(s)) =>
+          if BigInt::from_int(s.to_array().length()) >= n {
+            Pass
+          } else {
+            Fail([@eval.CueError::new(BoundsConflict, "too short")])
+          }
+        _ => Unknown
+      }
+    },
+  )
+  let bad_dep : @eval.PackageUnit = {
+    import_path: "example.com/bad",
+    pkg_name: "bad",
+    files: [
+      @syntax.parse_file(
+        "package bad\nimport \"strings\"\ns: strings.MinRunes(5) & \"hi\"",
+      ).unwrap(),
+    ],
+  }
+  let dep_fail = @eval.eval_package_graph_with_config(
+    [bad_dep],
+    [@syntax.parse_file("import \"example.com/bad\"\nx: bad.s").unwrap()],
+    validator_cfg,
+  )
+  assert_true(dep_fail.is_bottom())
+  assert_eq(dep_fail.errors()[0].kind, BoundsConflict)
+}
+
+///|
+test "eval_package_graph_with_config: blocks hidden fields in patterns, aliased patterns, and deferred optionals" {
+  let dep_file = @syntax.parse_file(
+    (
+      #|package dep
+      #|m: [string]: {
+      #|  a: 1
+      #|  _priv: "secret"
+      #|  pub: _priv
+      #|}
+      #|am: [K=string]: {
+      #|  _priv: K
+      #|  pub: _priv
+      #|}
+      #|#Cfg: {
+      #|  _opt?: int
+      #|  opt?: {
+      #|    _priv: "secret"
+      #|    out: _priv
+      #|    mine?: string
+      #|  }
+      #|}
+      #|#Node: {
+      #|  val: int
+      #|  _hid?: int
+      #|  next?: #Node
+      #|  detail?: {
+      #|    _inner: "hidden_node"
+      #|    pub: _inner
+      #|  }
+      #|}
+    ),
+  ).unwrap()
+  let deps : Array[@eval.PackageUnit] = [
+    { import_path: "example.com/dep", pkg_name: "dep", files: [dep_file], },
+  ]
+  let cfg = @eval.EvalConfig::default()
+
+  // 1. Non-aliased pattern: pub resolves via dep's _priv, direct access fails
+  let ok_non_alias = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file(
+        "package app\nimport \"example.com/dep\"\nx: dep.m & { foo: {} }\n",
+      ).unwrap(),
+    ],
+    cfg,
+  )
+  assert_eq(ok_non_alias.errors(), [])
+  let foo_v = lookup_regular_field(
+    lookup_regular_field(ok_non_alias, "x").unwrap(),
+    "foo",
+  ).unwrap()
+  assert_eq(lookup_regular_field(foo_v, "pub"), Some(String("secret")))
+
+  let leak_non_alias = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file(
+        "package app\nimport \"example.com/dep\"\nx: dep.m & { foo: {} }\ny: x.foo._priv\n",
+      ).unwrap(),
+    ],
+    cfg,
+  )
+  assert_true(leak_non_alias.is_bottom())
+  assert_eq(leak_non_alias.errors()[0].kind, UndefinedRef)
+
+  // 2. Aliased pattern: [K=string] computes pub from K without exposing _priv
+  let ok_alias = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file(
+        "package app\nimport \"example.com/dep\"\nx: dep.am & { bar: {} }\n",
+      ).unwrap(),
+    ],
+    cfg,
+  )
+  assert_eq(ok_alias.errors(), [])
+  let bar_v = lookup_regular_field(
+    lookup_regular_field(ok_alias, "x").unwrap(),
+    "bar",
+  ).unwrap()
+  assert_eq(lookup_regular_field(bar_v, "pub"), Some(String("bar")))
+
+  let leak_alias = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file(
+        "package app\nimport \"example.com/dep\"\nx: dep.am & { bar: {} }\ny: x.bar._priv\n",
+      ).unwrap(),
+    ],
+    cfg,
+  )
+  assert_true(leak_alias.is_bottom())
+  assert_eq(leak_alias.errors()[0].kind, UndefinedRef)
+
+  // 3. Optional struct in #Def & recursive #Node: no cross-pkg collision or leak
+  let ok_opt = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file(
+        (
+          #|package app
+          #|import "example.com/dep"
+          #|_opt: "local_str"
+          #|c: dep.#Cfg & {
+          #|  _opt: "still_local"
+          #|  opt: {
+          #|    _priv: "local"
+          #|    mine: _priv
+          #|  }
+          #|}
+          #|n: dep.#Node & {
+          #|  val: 1
+          #|  _hid: "not_int"
+          #|  detail: {}
+          #|}
+        ),
+      ).unwrap(),
+    ],
+    cfg,
+  )
+  assert_eq(ok_opt.errors(), [])
+  let c_opt = lookup_regular_field(
+    lookup_regular_field(ok_opt, "c").unwrap(),
+    "opt",
+  ).unwrap()
+  assert_eq(lookup_regular_field(c_opt, "out"), Some(String("secret")))
+  assert_eq(lookup_regular_field(c_opt, "mine"), Some(String("local")))
+  let n_det = lookup_regular_field(
+    lookup_regular_field(ok_opt, "n").unwrap(),
+    "detail",
+  ).unwrap()
+  assert_eq(lookup_regular_field(n_det, "pub"), Some(String("hidden_node")))
+
+  let leak_opt = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file(
+        "package app\nimport \"example.com/dep\"\nc: dep.#Cfg & { opt: {} }\ny: c.opt._priv\n",
+      ).unwrap(),
+    ],
+    cfg,
+  )
+  assert_true(leak_opt.is_bottom())
+  assert_eq(leak_opt.errors()[0].kind, UndefinedRef)
+
+  let leak_rec = @eval.eval_package_graph_with_config(
+    deps,
+    [
+      @syntax.parse_file(
+        "package app\nimport \"example.com/dep\"\nn: dep.#Node & { val: 1, detail: {} }\ny: n.detail._inner\n",
+      ).unwrap(),
+    ],
+    cfg,
+  )
+  assert_true(leak_rec.is_bottom())
+  assert_eq(leak_rec.errors()[0].kind, UndefinedRef)
+}

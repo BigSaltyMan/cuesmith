@@ -50,6 +50,25 @@ priv struct InputSpec {
 }
 
 ///|
+priv struct PackageTarget {
+  raw : String
+  dir_part : String
+  pkg_qual : String?
+}
+
+///|
+priv struct ClassifiedInputs {
+  pkg_target : PackageTarget?
+  file_specs : Array[InputSpec]
+}
+
+///|
+priv enum ModFailKind {
+  DirectTargetIo(String)
+  ModuleErrors(Array[@modsys.ModError], Int32)
+}
+
+///|
 priv struct LoadedInput {
   spec : InputSpec
   content : String
@@ -177,6 +196,218 @@ fn ascii_lower(s : String) -> String {
     }
   }
   buf.to_string()
+}
+
+///|
+fn is_ascii_alpha(ch : Char) -> Bool {
+  (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+}
+
+///|
+fn split_slash_segments(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  for ch in s {
+    if ch == '/' {
+      out.push(buf.to_string())
+      buf.reset()
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  out.push(buf.to_string())
+  out
+}
+
+///|
+fn normalize_slashes(path : String) -> String {
+  let buf = StringBuilder()
+  for ch in path {
+    if ch == '\\' {
+      buf.write_char('/')
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn is_absolute_path(path : String) -> Bool {
+  let chars = path.to_array()
+  if chars.is_empty() {
+    return false
+  }
+  if chars[0] == '/' || chars[0] == '\\' {
+    return true
+  }
+  chars.length() >= 3 &&
+  is_ascii_alpha(chars[0]) &&
+  chars[1] == ':' &&
+  (chars[2] == '/' || chars[2] == '\\')
+}
+
+///|
+fn normalize_path(path : String) -> String {
+  let slash = normalize_slashes(path)
+  if slash.is_empty() {
+    return "."
+  }
+  let chars = slash.to_array()
+  let (prefix, rest_start) = if chars.length() >= 2 &&
+    is_ascii_alpha(chars[0]) &&
+    chars[1] == ':' &&
+    (chars.length() == 2 || chars[2] == '/') {
+    let p = StringBuilder()
+    p.write_char(chars[0])
+    p.write_string(":/")
+    let start = if chars.length() >= 3 { 3 } else { 2 }
+    (p.to_string(), start)
+  } else if chars[0] == '/' {
+    ("/", 1)
+  } else {
+    ("", 0)
+  }
+  let rest_buf = StringBuilder()
+  for i in rest_start..<chars.length() {
+    rest_buf.write_char(chars[i])
+  }
+  let raw_segs = split_slash_segments(rest_buf.to_string())
+  let stack : Array[String] = []
+  for seg in raw_segs {
+    if seg.is_empty() || seg == "." {
+      continue
+    }
+    if seg == ".." {
+      if !stack.is_empty() && stack[stack.length() - 1] != ".." {
+        let _ = stack.pop()
+      } else if prefix.is_empty() {
+        stack.push("..")
+      }
+    } else {
+      stack.push(seg)
+    }
+  }
+  if prefix.is_empty() {
+    if stack.is_empty() {
+      "."
+    } else {
+      stack.join("/")
+    }
+  } else if stack.is_empty() {
+    prefix
+  } else {
+    let joined = stack.join("/")
+    "\{prefix}\{joined}"
+  }
+}
+
+///|
+fn join_path(base : String, child : String) -> String {
+  let nb = normalize_path(base)
+  let nc = normalize_slashes(child)
+  if nc.is_empty() || nc == "." {
+    return nb
+  }
+  if nb == "." {
+    normalize_path(nc)
+  } else if nb.has_suffix("/") {
+    normalize_path("\{nb}\{nc}")
+  } else {
+    normalize_path("\{nb}/\{nc}")
+  }
+}
+
+///|
+fn path_starts_with_dotdot(norm_path : String) -> Bool {
+  norm_path == ".." || norm_path.has_prefix("../")
+}
+
+///|
+fn resolve_against_cwd(cwd : String, dir_part : String) -> String {
+  if is_absolute_path(dir_part) {
+    normalize_path(dir_part)
+  } else {
+    join_path(cwd, dir_part)
+  }
+}
+
+///|
+fn format_fs_error(target : String, err : @modsys.FsError) -> String {
+  match err {
+    NotFound(msg) => "\{target}: file not found: \{msg}"
+    TooLarge(actual, limit) =>
+      "\{target}: " +
+      @eval.LimitError::SourceBytesExceeded(actual, limit).message()
+    InvalidUtf8(msg) => "\{target}: invalid UTF-8: \{msg}"
+    SymlinkRejected(msg) => "\{target}: symlink rejected: \{msg}"
+    PathEscape(msg) => "\{target}: path escape: \{msg}"
+    IoFailure(msg) => "\{target}: IO error: \{msg}"
+  }
+}
+
+///|
+fn mod_error_kind_name(kind : @modsys.ModErrorKind) -> String {
+  match kind {
+    IoError => "IoError"
+    ParseError => "SyntaxError"
+    ResourceLimit => "ResourceLimit"
+    PackageNotFound => "UndefinedRef"
+    ImportCycle => "CycleError"
+    InvalidPath => "InvalidPath"
+    PathEscape => "PathEscape"
+    SymlinkRejected => "SymlinkRejected"
+    InvalidManifest => "InvalidManifest"
+    AmbiguousPackage => "AmbiguousPackage"
+    EmptyPackage => "EmptyPackage"
+    PackageMismatch => "PackageMismatch"
+    InvalidImport => "InvalidImport"
+    EvalError => "InvalidOp"
+  }
+}
+
+///|
+fn vet_error_from_mod(err : @modsys.ModError) -> VetError {
+  {
+    file: err.path,
+    path: [],
+    kind: mod_error_kind_name(err.kind),
+    message: err.message,
+    span: err.span,
+    text_line: err.format(),
+  }
+}
+
+///|
+fn write_mod_errors_stderr(io : CliIo, errs : Array[@modsys.ModError]) -> Bool {
+  let mut ok = true
+  for err in errs {
+    if !write_stderr_line(io, err.format()) {
+      ok = false
+    }
+  }
+  ok
+}
+
+///|
+fn mod_errors_exit_code(errs : Array[@modsys.ModError]) -> Int32 {
+  for err in errs {
+    if err.kind == IoError {
+      return 2
+    }
+  }
+  1
+}
+
+///|
+fn remaining_mod_limits(
+  limits : @eval.EvalLimits,
+  budget : ByteBudget,
+) -> @modsys.ModLimits {
+  {
+    ..@modsys.ModLimits::default(),
+    eval_limits: { ..limits, max_source_bytes: budget.remaining_int(), },
+  }
 }
 
 ///|
@@ -544,12 +775,12 @@ fn split_flag_eq(arg : String) -> (String, String?) {
 ///|
 fn main_help_text() -> String {
   let help =
-    #|Usage: cuesmith <command> [flags] [files...]
+    #|Usage: cuesmith <command> [flags] [files|dir...]
     #|
     #|Commands:
-    #|  eval           Evaluate CUE files or stdin
+    #|  eval           Evaluate CUE files, packages, or stdin
     #|  vet            Validate CUE, JSON, or YAML inputs against schemas
-    #|  export         Export unified CUE/JSON/YAML data as JSON, YAML, or CUE
+    #|  export         Export unified CUE/JSON/YAML data or packages as JSON, YAML, or CUE
     #|  def            Print evaluated CUE definitions and constraints
     #|  fmt            Format CUE source files or stdin
     #|  import-schema  Import a JSON Schema document into a CUE definition
@@ -566,28 +797,28 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
     "eval" =>
       Some(
         (
-          #|Usage: cuesmith eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--indent N] [files...]
+          #|Usage: cuesmith eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--indent N] [files|dir...]
           #|
         ),
       )
     "vet" =>
       Some(
         (
-          #|Usage: cuesmith vet [-d|--schema EXPR] [--json] [files...]
+          #|Usage: cuesmith vet [-d|--schema EXPR] [--json] [files|dir...]
           #|
         ),
       )
     "export" =>
       Some(
         (
-          #|Usage: cuesmith export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [files...]
+          #|Usage: cuesmith export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [files|dir...]
           #|
         ),
       )
     "def" =>
       Some(
         (
-          #|Usage: cuesmith def [-e|--expression EXPR] [files...]
+          #|Usage: cuesmith def [-e|--expression EXPR] [files|dir...]
           #|
         ),
       )
@@ -608,7 +839,7 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
     "export-schema" =>
       Some(
         (
-          #|Usage: cuesmith export-schema [-d|--def NAME] [--indent N] [-o|--out FILE] <FILES...>
+          #|Usage: cuesmith export-schema [-d|--def NAME] [--indent N] [-o|--out FILE] <FILES|DIR...>
           #|
         ),
       )
@@ -654,11 +885,66 @@ fn expr_to_file(expr : @syntax.Expr) -> @syntax.File {
 }
 
 ///|
-fn validate_and_classify_inputs(
+fn has_explicit_rel_dir_prefix(dir_part : String) -> Bool {
+  dir_part == "." ||
+  dir_part == "./" ||
+  dir_part == ".\\" ||
+  dir_part.has_prefix("./") ||
+  dir_part.has_prefix("../") ||
+  dir_part.has_prefix(".\\") ||
+  dir_part.has_prefix("..\\")
+}
+
+///|
+fn parse_package_arg_opt(
+  raw : String,
+  fs : @modsys.ModuleFs?,
+  cwd : String,
+) -> Result[PackageTarget?, (Int32, String)] {
+  let mfs = match fs {
+    Some(f) => f
+    None => return Ok(None)
+  }
+  if raw.is_empty() || has_nul_byte(raw) {
+    return Ok(None)
+  }
+  let (prefix_kind, _) = strip_known_prefix(raw)
+  if prefix_kind is Some(_) || raw == "-" {
+    return Ok(None)
+  }
+  let lower = ascii_lower(raw)
+  if lower.has_suffix(".cue") ||
+    lower.has_suffix(".json") ||
+    lower.has_suffix(".yaml") ||
+    lower.has_suffix(".yml") {
+    return Ok(None)
+  }
+  let (dir_part, pkg_qual) = match @modsys.parse_package_target(raw) {
+    Ok(pair) => pair
+    Err(err) => return Err((2, err.format()))
+  }
+  if has_explicit_rel_dir_prefix(dir_part) || pkg_qual is Some(_) {
+    return Ok(Some({ raw, dir_part, pkg_qual, }))
+  }
+  if has_nul_byte(cwd) {
+    return Err((2, "cwd contains NUL byte"))
+  }
+  let resolved = resolve_against_cwd(cwd, dir_part)
+  match (mfs.path_kind)(resolved) {
+    Ok(Dir) | Ok(SymlinkOrSpecial) => Ok(Some({ raw, dir_part, pkg_qual, }))
+    Ok(File) | Ok(Missing) => Ok(None)
+    Err(fs_err) => Err((2, format_fs_error(raw, fs_err)))
+  }
+}
+
+///|
+fn validate_and_classify_cli_inputs(
   raw_files : Array[String],
   allow_non_cue : Bool,
   cmd_name : String,
-) -> Result[Array[InputSpec], (Int32, String)] {
+  fs : @modsys.ModuleFs?,
+  cwd : String,
+) -> Result[ClassifiedInputs, (Int32, String)] {
   if raw_files.length() > MAX_CLI_FILES {
     return Err(
       (
@@ -668,8 +954,22 @@ fn validate_and_classify_inputs(
     )
   }
   let specs : Array[InputSpec] = []
+  let mut pkg_target : PackageTarget? = None
   let mut seen_stdin = false
   for raw in raw_files {
+    match parse_package_arg_opt(raw, fs, cwd) {
+      Err((code, msg)) => return Err((code, msg))
+      Ok(Some(pkg)) => {
+        if pkg_target is Some(_) {
+          return Err(
+            (2, "at most one package directory target can be specified"),
+          )
+        }
+        pkg_target = Some(pkg)
+        continue
+      }
+      Ok(None) => ()
+    }
     let spec = match classify_input(raw) {
       Ok(s) => s
       Err(msg) => return Err((2, msg))
@@ -685,7 +985,96 @@ fn validate_and_classify_inputs(
     }
     specs.push(spec)
   }
-  Ok(specs)
+  if pkg_target is Some(_) {
+    for spec in specs {
+      if spec.kind == Cue {
+        return Err(
+          (
+            2,
+            "cannot mix a package directory target with CUE file or stdin input '\{spec.display}'",
+          ),
+        )
+      }
+    }
+  }
+  Ok({ pkg_target, file_specs: specs, })
+}
+
+///|
+fn check_target_dir_ready(
+  mfs : @modsys.ModuleFs,
+  target : PackageTarget,
+  cwd : String,
+) -> Result[Unit, String] {
+  if has_nul_byte(cwd) {
+    return Err("cwd contains NUL byte")
+  }
+  let norm_cwd = normalize_path(cwd)
+  if path_starts_with_dotdot(norm_cwd) {
+    return Err("cwd '\{cwd}' escapes working directory")
+  }
+  let resolved_dir = resolve_against_cwd(norm_cwd, target.dir_part)
+  if path_starts_with_dotdot(resolved_dir) {
+    return Err(
+      format_io_error(
+        target.raw,
+        NotFound(
+          "package directory '\{target.dir_part}' escapes working directory",
+        ),
+      ),
+    )
+  }
+  match (mfs.path_kind)(resolved_dir) {
+    Ok(Dir) => Ok(())
+    Ok(Missing) =>
+      Err(
+        format_io_error(
+          target.raw,
+          NotFound("package directory '\{resolved_dir}' does not exist"),
+        ),
+      )
+    Ok(File) =>
+      Err(
+        format_io_error(
+          target.raw,
+          IoFailure(
+            "target path '\{resolved_dir}' is a file, expected directory",
+          ),
+        ),
+      )
+    Ok(SymlinkOrSpecial) =>
+      Err(
+        format_io_error(
+          target.raw,
+          IoFailure("symlink or special file rejected at '\{resolved_dir}'"),
+        ),
+      )
+    Err(fs_err) => Err(format_fs_error(target.raw, fs_err))
+  }
+}
+
+///|
+fn resolve_cli_package(
+  mfs : @modsys.ModuleFs,
+  target : PackageTarget,
+  cwd : String,
+  mod_limits : @modsys.ModLimits,
+) -> Result[@modsys.ResolvedPackageGraph, ModFailKind] {
+  match check_target_dir_ready(mfs, target, cwd) {
+    Err(msg) => return Err(DirectTargetIo(msg))
+    Ok(_) => ()
+  }
+  match
+    @modsys.resolve_package(
+      mfs,
+      target.dir_part,
+      pkg_name?=target.pkg_qual,
+      cwd~,
+      limits=mod_limits,
+    ) {
+    Ok(graph) => Ok(graph)
+    Err(errs) => Err(ModuleErrors(errs, mod_errors_exit_code(errs)))
+  }
 }
 
 ///|
@@ -843,10 +1232,52 @@ fn take_flag_value(
 }
 
 ///|
+fn exit_mod_fail(io : CliIo, fail : ModFailKind) -> Int32 {
+  match fail {
+    DirectTargetIo(msg) => exit_with_stderr(io, msg, 2)
+    ModuleErrors(errs, code) =>
+      if write_mod_errors_stderr(io, errs) {
+        code
+      } else {
+        2
+      }
+  }
+}
+
+///|
+fn resolve_explicit_cue_deps(
+  fs : @modsys.ModuleFs?,
+  cue_loaded : Array[LoadedInput],
+  cue_files : Array[@syntax.File],
+  cwd : String,
+  limits : @eval.EvalLimits,
+  byte_budget : ByteBudget,
+) -> Result[Array[@eval.PackageUnit], Array[@modsys.ModError]] {
+  match fs {
+    None => Ok([])
+    Some(mfs) =>
+      if cue_files.is_empty() {
+        Ok([])
+      } else {
+        let cue_paths = cue_loaded.map(fn(item) { item.spec.path })
+        @modsys.resolve_files_imports(
+          mfs,
+          cue_paths,
+          cue_files,
+          cwd~,
+          limits=remaining_mod_limits(limits, byte_budget),
+        )
+      }
+  }
+}
+
+///|
 fn run_eval_or_def(
   args : Array[String],
   io : CliIo,
   limits : @eval.EvalLimits,
+  fs : @modsys.ModuleFs?,
+  cwd : String,
   is_def : Bool,
 ) -> Int32 {
   let cmd_name = if is_def { "def" } else { "eval" }
@@ -945,9 +1376,9 @@ fn run_eval_or_def(
     return 2
   }
   let effective_raw = if raw_files.is_empty() { ["-"] } else { raw_files }
-  let specs = match
-    validate_and_classify_inputs(effective_raw, false, cmd_name) {
-    Ok(s) => s
+  let classified = match
+    validate_and_classify_cli_inputs(effective_raw, false, cmd_name, fs, cwd) {
+    Ok(c) => c
     Err((code, msg)) => return exit_with_stderr(io, msg, code)
   }
   let byte_budget = ByteBudget::new(limits.max_source_bytes)
@@ -964,17 +1395,58 @@ fn run_eval_or_def(
       }
     None => ()
   }
-  let loaded = match load_all_inputs(specs, io, byte_budget) {
-    Ok(items) => items
-    Err((code, disp, io_err)) =>
-      return exit_with_stderr(io, format_io_error(disp, io_err), code)
-  }
   let files : Array[@syntax.File] = []
+  let mut deps : Array[@eval.PackageUnit] = []
+  let mut default_file = ""
   let parse_errs : Array[TaggedError] = []
-  for item in loaded {
-    match parse_cue_loaded(item) {
-      Ok(f) => files.push(f)
-      Err(te) => parse_errs.push(te)
+  match (classified.pkg_target, fs) {
+    (Some(pkg), Some(mfs)) => {
+      let graph = match
+        resolve_cli_package(
+          mfs,
+          pkg,
+          cwd,
+          remaining_mod_limits(limits, byte_budget),
+        ) {
+        Ok(g) => g
+        Err(fail) => return exit_mod_fail(io, fail)
+      }
+      for lf in graph.root.files {
+        files.push(lf.ast)
+      }
+      deps = graph.deps
+      if graph.root.files.length() == 1 {
+        default_file = graph.root.files[0].path
+      }
+    }
+    _ => {
+      let loaded = match
+        load_all_inputs(classified.file_specs, io, byte_budget) {
+        Ok(items) => items
+        Err((code, disp, io_err)) =>
+          return exit_with_stderr(io, format_io_error(disp, io_err), code)
+      }
+      for item in loaded {
+        match parse_cue_loaded(item) {
+          Ok(f) => files.push(f)
+          Err(te) => parse_errs.push(te)
+        }
+      }
+      if loaded.length() == 1 {
+        default_file = loaded[0].spec.display
+      }
+      if parse_errs.is_empty() {
+        match
+          resolve_explicit_cue_deps(fs, loaded, files, cwd, limits, byte_budget) {
+          Ok(d) => deps = d
+          Err(errs) =>
+            return if write_mod_errors_stderr(io, errs) {
+              mod_errors_exit_code(errs)
+            } else {
+              2
+            }
+        }
+      }
     }
   }
   let parsed_expr : @syntax.Expr? = match expr_opt {
@@ -998,15 +1470,10 @@ fn run_eval_or_def(
   if !parse_errs.is_empty() {
     return if write_cue_errors_stderr(io, parse_errs) { 1 } else { 2 }
   }
-  let cfg = @builtins.default_eval_config(limits~)
+  let cfg = @builtins.default_eval_config(limits~).with_package_deps(deps)
   let val = match parsed_expr {
     Some(expr) => @eval.eval_files_expr_with_config(files, expr, cfg)
     None => @eval.eval_files_with_config(files, cfg)
-  }
-  let default_file = if loaded.length() == 1 {
-    loaded[0].spec.display
-  } else {
-    ""
   }
   emit_formatted_value(val, out_fmt, concrete, indent, cfg, io, default_file)
 }
@@ -1016,6 +1483,8 @@ fn run_export(
   args : Array[String],
   io : CliIo,
   limits : @eval.EvalLimits,
+  fs : @modsys.ModuleFs?,
+  cwd : String,
 ) -> Int32 {
   let mut expr_opt : String? = None
   let mut out_fmt : OutputFormat = OutJson
@@ -1098,9 +1567,9 @@ fn run_export(
     return 2
   }
   let effective_raw = if raw_files.is_empty() { ["-"] } else { raw_files }
-  let specs = match
-    validate_and_classify_inputs(effective_raw, true, "export") {
-    Ok(s) => s
+  let classified = match
+    validate_and_classify_cli_inputs(effective_raw, true, "export", fs, cwd) {
+    Ok(c) => c
     Err((code, msg)) => return exit_with_stderr(io, msg, code)
   }
   let byte_budget = ByteBudget::new(limits.max_source_bytes)
@@ -1117,22 +1586,46 @@ fn run_export(
       }
     None => ()
   }
-  let loaded = match load_all_inputs(specs, io, byte_budget) {
+  match (classified.pkg_target, fs) {
+    (Some(pkg), Some(mfs)) =>
+      match check_target_dir_ready(mfs, pkg, cwd) {
+        Err(msg) => return exit_with_stderr(io, msg, 2)
+        Ok(_) => ()
+      }
+    _ => ()
+  }
+  let loaded = match load_all_inputs(classified.file_specs, io, byte_budget) {
     Ok(items) => items
     Err((code, disp, io_err)) =>
       return exit_with_stderr(io, format_io_error(disp, io_err), code)
   }
   let parse_budget = @eval.EvalBudget::new(limits)
   let files : Array[@syntax.File] = []
+  let cue_loaded : Array[LoadedInput] = []
+  let cue_files : Array[@syntax.File] = []
   let parse_errs : Array[TaggedError] = []
-  for item in loaded {
-    match item.spec.kind {
-      Cue =>
-        match parse_cue_loaded(item) {
-          Ok(f) => files.push(f)
-          Err(te) => parse_errs.push(te)
-        }
-      Json | Yaml =>
+  let mut deps : Array[@eval.PackageUnit] = []
+  let mut default_file = ""
+  match (classified.pkg_target, fs) {
+    (Some(pkg), Some(mfs)) => {
+      let graph = match
+        resolve_cli_package(
+          mfs,
+          pkg,
+          cwd,
+          remaining_mod_limits(limits, byte_budget),
+        ) {
+        Ok(g) => g
+        Err(fail) => return exit_mod_fail(io, fail)
+      }
+      for lf in graph.root.files {
+        files.push(lf.ast)
+      }
+      deps = graph.deps
+      if graph.root.files.length() == 1 && loaded.is_empty() {
+        default_file = graph.root.files[0].path
+      }
+      for item in loaded {
         match parse_data_loaded(item, parse_budget) {
           Ok(expr) => files.push(expr_to_file(expr))
           Err(tes) =>
@@ -1140,6 +1633,47 @@ fn run_export(
               parse_errs.push(te)
             }
         }
+      }
+    }
+    _ => {
+      for item in loaded {
+        match item.spec.kind {
+          Cue =>
+            match parse_cue_loaded(item) {
+              Ok(f) => {
+                files.push(f)
+                cue_loaded.push(item)
+                cue_files.push(f)
+              }
+              Err(te) => parse_errs.push(te)
+            }
+          Json | Yaml =>
+            match parse_data_loaded(item, parse_budget) {
+              Ok(expr) => files.push(expr_to_file(expr))
+              Err(tes) =>
+                for te in tes {
+                  parse_errs.push(te)
+                }
+            }
+        }
+      }
+      if loaded.length() == 1 {
+        default_file = loaded[0].spec.display
+      }
+      if parse_errs.is_empty() {
+        match
+          resolve_explicit_cue_deps(
+            fs, cue_loaded, cue_files, cwd, limits, byte_budget,
+          ) {
+          Ok(d) => deps = d
+          Err(errs) =>
+            return if write_mod_errors_stderr(io, errs) {
+              mod_errors_exit_code(errs)
+            } else {
+              2
+            }
+        }
+      }
     }
   }
   let parsed_expr : @syntax.Expr? = match expr_opt {
@@ -1163,15 +1697,10 @@ fn run_export(
   if !parse_errs.is_empty() {
     return if write_cue_errors_stderr(io, parse_errs) { 1 } else { 2 }
   }
-  let cfg = @builtins.default_eval_config(limits~)
+  let cfg = @builtins.default_eval_config(limits~).with_package_deps(deps)
   let val = match parsed_expr {
     Some(expr) => @eval.eval_files_expr_with_config(files, expr, cfg)
     None => @eval.eval_files_with_config(files, cfg)
-  }
-  let default_file = if loaded.length() == 1 {
-    loaded[0].spec.display
-  } else {
-    ""
   }
   emit_formatted_value(val, out_fmt, true, indent, cfg, io, default_file)
 }
@@ -1211,6 +1740,8 @@ fn run_vet(
   args : Array[String],
   io : CliIo,
   limits : @eval.EvalLimits,
+  fs : @modsys.ModuleFs?,
+  cwd : String,
 ) -> Int32 {
   let mut schema_expr_opt : String? = None
   let mut json_out = false
@@ -1258,8 +1789,9 @@ fn run_vet(
     let _ = write_stderr_line(io, "vet requires at least one input file or '-'")
     return 2
   }
-  let specs = match validate_and_classify_inputs(raw_files, true, "vet") {
-    Ok(s) => s
+  let classified = match
+    validate_and_classify_cli_inputs(raw_files, true, "vet", fs, cwd) {
+    Ok(c) => c
     Err((code, msg)) => {
       if code == 1 && json_out {
         return finish_vet(
@@ -1292,13 +1824,31 @@ fn run_vet(
       }
     None => ()
   }
+  let all_errs : Array[VetError] = []
+  let mut has_io_err = false
+  match (classified.pkg_target, fs) {
+    (Some(pkg), Some(mfs)) =>
+      match check_target_dir_ready(mfs, pkg, cwd) {
+        Err(msg) => {
+          all_errs.push({
+            file: pkg.raw,
+            path: [],
+            kind: "IoError",
+            message: msg,
+            span: None,
+            text_line: msg,
+          })
+          return finish_vet(io, json_out, all_errs, true)
+        }
+        Ok(_) => ()
+      }
+    _ => ()
+  }
   let cue_loaded : Array[LoadedInput] = []
   let data_loaded : Array[LoadedInput] = []
-  let all_errs : Array[VetError] = []
   let mut has_data_spec = false
-  let mut has_io_err = false
   let mut cue_load_failed = false
-  for spec in specs {
+  for spec in classified.file_specs {
     if spec.kind != Cue {
       has_data_spec = true
     }
@@ -1352,20 +1902,82 @@ fn run_vet(
     None => None
   }
   let eval_budget = @eval.EvalBudget::new(limits)
+  let mut deps : Array[@eval.PackageUnit] = []
+  let mut single_cue_tag = if cue_loaded.length() == 1 {
+    cue_loaded[0].spec.display
+  } else {
+    ""
+  }
+  match (classified.pkg_target, fs) {
+    (Some(pkg), Some(mfs)) =>
+      match
+        resolve_cli_package(
+          mfs,
+          pkg,
+          cwd,
+          remaining_mod_limits(limits, byte_budget),
+        ) {
+        Ok(graph) => {
+          for lf in graph.root.files {
+            cue_files.push(lf.ast)
+          }
+          deps = graph.deps
+          if graph.root.files.length() == 1 {
+            single_cue_tag = graph.root.files[0].path
+          }
+        }
+        Err(DirectTargetIo(msg)) => {
+          all_errs.push({
+            file: pkg.raw,
+            path: [],
+            kind: "IoError",
+            message: msg,
+            span: None,
+            text_line: msg,
+          })
+          collect_data_parse_errors(data_loaded, eval_budget, all_errs)
+          return finish_vet(io, json_out, all_errs, true)
+        }
+        Err(ModuleErrors(errs, code)) => {
+          for e in errs {
+            all_errs.push(vet_error_from_mod(e))
+          }
+          if code == 2 {
+            has_io_err = true
+          }
+          collect_data_parse_errors(data_loaded, eval_budget, all_errs)
+          return finish_vet(io, json_out, all_errs, has_io_err)
+        }
+      }
+    _ => ()
+  }
   if cue_load_failed || cue_parse_failed {
     collect_data_parse_errors(data_loaded, eval_budget, all_errs)
     return finish_vet(io, json_out, all_errs, has_io_err)
   }
-  let cfg = @builtins.default_eval_config(limits~)
+  if classified.pkg_target is None {
+    match
+      resolve_explicit_cue_deps(
+        fs, cue_loaded, cue_files, cwd, limits, byte_budget,
+      ) {
+      Ok(d) => deps = d
+      Err(errs) => {
+        for e in errs {
+          all_errs.push(vet_error_from_mod(e))
+        }
+        if mod_errors_exit_code(errs) == 2 {
+          has_io_err = true
+        }
+        collect_data_parse_errors(data_loaded, eval_budget, all_errs)
+        return finish_vet(io, json_out, all_errs, has_io_err)
+      }
+    }
+  }
+  let cfg = @builtins.default_eval_config(limits~).with_package_deps(deps)
   if !has_data_spec {
     let val = match schema_expr {
       Some(expr) => @eval.eval_files_expr_with_config(cue_files, expr, cfg)
       None => @eval.eval_files_with_config(cue_files, cfg)
-    }
-    let file_tag = if cue_loaded.length() == 1 {
-      cue_loaded[0].spec.display
-    } else {
-      ""
     }
     match
       @codec.check_concrete_with_budget(
@@ -1376,7 +1988,9 @@ fn run_vet(
       Ok(_) => ()
       Err(errs) =>
         for e in errs {
-          all_errs.push(vet_error_from_tagged({ file: file_tag, err: e, }))
+          all_errs.push(
+            vet_error_from_tagged({ file: single_cue_tag, err: e, }),
+          )
         }
     }
     return finish_vet(io, json_out, all_errs, has_io_err)
@@ -1400,6 +2014,7 @@ fn run_vet(
         collect_data_parse_errors(data_loaded, eval_budget, all_errs)
         return finish_vet(io, json_out, all_errs, has_io_err)
       }
+      let data_cfg = { ..cfg, package_deps: [], }
       for item in data_loaded {
         let data_expr = match parse_data_loaded(item, eval_budget) {
           Ok(e) => e
@@ -1410,7 +2025,7 @@ fn run_vet(
             continue
           }
         }
-        let data_val = @eval.eval_expr_with_config(data_expr, cfg)
+        let data_val = @eval.eval_expr_with_config(data_expr, data_cfg)
         let unified = @eval.unify(checked_schema, data_val, eval_budget)
         match
           @codec.check_concrete_with_budget(
@@ -1839,6 +2454,8 @@ fn run_export_schema(
   args : Array[String],
   io : CliIo,
   limits : @eval.EvalLimits,
+  fs : @modsys.ModuleFs?,
+  cwd : String,
 ) -> Int32 {
   let mut def_name_opt : String? = None
   let mut indent : Int32 = 2
@@ -1934,34 +2551,70 @@ fn run_export_schema(
     )
     return 2
   }
-  let specs = match
-    validate_and_classify_inputs(raw_files, false, "export-schema") {
-    Ok(s) => s
+  let classified = match
+    validate_and_classify_cli_inputs(raw_files, false, "export-schema", fs, cwd) {
+    Ok(c) => c
     Err((code, msg)) => return exit_with_stderr(io, msg, code)
   }
   let byte_budget = ByteBudget::new(limits.max_source_bytes)
-  let loaded = match load_all_inputs(specs, io, byte_budget) {
-    Ok(items) => items
-    Err((code, disp, io_err)) =>
-      return exit_with_stderr(io, format_io_error(disp, io_err), code)
-  }
   let cue_files : Array[@syntax.File] = []
-  let parse_errs : Array[TaggedError] = []
-  for item in loaded {
-    match parse_cue_loaded(item) {
-      Ok(f) => cue_files.push(f)
-      Err(te) => parse_errs.push(te)
+  let mut deps : Array[@eval.PackageUnit] = []
+  let mut default_file = ""
+  match (classified.pkg_target, fs) {
+    (Some(pkg), Some(mfs)) => {
+      let graph = match
+        resolve_cli_package(
+          mfs,
+          pkg,
+          cwd,
+          remaining_mod_limits(limits, byte_budget),
+        ) {
+        Ok(g) => g
+        Err(fail) => return exit_mod_fail(io, fail)
+      }
+      for lf in graph.root.files {
+        cue_files.push(lf.ast)
+      }
+      deps = graph.deps
+      if graph.root.files.length() == 1 {
+        default_file = graph.root.files[0].path
+      }
+    }
+    _ => {
+      let loaded = match
+        load_all_inputs(classified.file_specs, io, byte_budget) {
+        Ok(items) => items
+        Err((code, disp, io_err)) =>
+          return exit_with_stderr(io, format_io_error(disp, io_err), code)
+      }
+      let parse_errs : Array[TaggedError] = []
+      for item in loaded {
+        match parse_cue_loaded(item) {
+          Ok(f) => cue_files.push(f)
+          Err(te) => parse_errs.push(te)
+        }
+      }
+      if !parse_errs.is_empty() {
+        return if write_cue_errors_stderr(io, parse_errs) { 1 } else { 2 }
+      }
+      if loaded.length() == 1 {
+        default_file = loaded[0].spec.display
+      }
+      match
+        resolve_explicit_cue_deps(
+          fs, loaded, cue_files, cwd, limits, byte_budget,
+        ) {
+        Ok(d) => deps = d
+        Err(errs) =>
+          return if write_mod_errors_stderr(io, errs) {
+            mod_errors_exit_code(errs)
+          } else {
+            2
+          }
+      }
     }
   }
-  if !parse_errs.is_empty() {
-    return if write_cue_errors_stderr(io, parse_errs) { 1 } else { 2 }
-  }
-  let cfg = @builtins.default_eval_config(limits~)
-  let default_file = if loaded.length() == 1 {
-    loaded[0].spec.display
-  } else {
-    ""
-  }
+  let cfg = @builtins.default_eval_config(limits~).with_package_deps(deps)
   match
     @codec.export_json_schema_files_with_config(
       cue_files,
@@ -1999,6 +2652,8 @@ pub fn run_cli(
   args : Array[String],
   io : CliIo,
   limits? : @eval.EvalLimits,
+  fs? : @modsys.ModuleFs,
+  cwd~ : String = ".",
 ) -> Int32 {
   let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
   if args.is_empty() {
@@ -2011,13 +2666,13 @@ pub fn run_cli(
     rest.push(args[i])
   }
   match subcmd {
-    "eval" => run_eval_or_def(rest, io, eff_limits, false)
-    "def" => run_eval_or_def(rest, io, eff_limits, true)
-    "export" => run_export(rest, io, eff_limits)
-    "vet" => run_vet(rest, io, eff_limits)
+    "eval" => run_eval_or_def(rest, io, eff_limits, fs, cwd, false)
+    "def" => run_eval_or_def(rest, io, eff_limits, fs, cwd, true)
+    "export" => run_export(rest, io, eff_limits, fs, cwd)
+    "vet" => run_vet(rest, io, eff_limits, fs, cwd)
     "fmt" => run_fmt(rest, io, eff_limits)
     "import-schema" => run_import_schema(rest, io, eff_limits)
-    "export-schema" => run_export_schema(rest, io, eff_limits)
+    "export-schema" => run_export_schema(rest, io, eff_limits, fs, cwd)
     "version" | "--version" | "-V" =>
       if !rest.is_empty() {
         let _ = write_stderr_line(

@@ -1,6 +1,6 @@
 # CueSmith Architecture Guide
 
-This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, and bidirectional JSON Schema translation.
+This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, bidirectional JSON Schema translation, and the sandboxed `cue.mod` module system (`modsys/`).
 
 ---
 
@@ -14,6 +14,7 @@ flowchart TD
     eval["eval\n(lattice Value, bounds, unify, disjunction,\ncomprehensions, RE2 NFA + UCD 16.0.0, limits)"]
     codec["codec\n(concreteness, strict JSON, YAML 1.2,\nJSON Schema Draft-07/2020-12, format_value)"]
     builtins["builtins\n(unified registry + 11 stdlib packages)"]
+    modsys["modsys\n(ModuleFs, MemoryFs, cue.mod discovery,\nDFS package graph, cycle & symlink guards)"]
     root["BigSaltyMan/cuesmith\n(root facade: cuesmith.mbt)"]
     cli["cli\n(pure 3-target CLI dispatcher + CliIo interface)"]
     cmd_cli["cmd/cuesmith\n(native executable + io_native.c C11 shim)"]
@@ -25,6 +26,10 @@ flowchart TD
     builtins --> eval
     builtins --> codec
     builtins --> syntax
+    modsys --> builtins
+    modsys --> eval
+    modsys --> syntax
+    root --> modsys
     root --> syntax
     root --> eval
     root --> codec
@@ -51,25 +56,30 @@ flowchart TD
                                  │                            │
                        ┌─────────▼────────────────────────────▼────────────┐
                        │        BigSaltyMan/cuesmith (cuesmith.mbt)        │
-                       │    Root facade wiring @builtins.default_eval_cfg  │
-                       └─────┬──────────┬──────────┬──────────────┬────────┘
-                             │          │          │              │
-                             │   ┌──────▼──────┐   │              │
-                             │   │  builtins   │   │              │
-                             │   │ (11 stdlib) │   │              │
-                             │   └──┬───┬───┬──┘   │              │
-                             │      │   │   │      │              │
-                             │      │ ┌─▼───▼──────▼──┐           │
-                             │      │ │     codec     │           │
-                             │      │ │ JSON/YAML/JSch│           │
-                             │      │ └─┬──────────┬──┘           │
-                             │      │   │          │              │
-                             │   ┌──▼───▼──┐       │              │
-                             │   │  eval   │       │              │
-                             │   │ lattice │       │              │
-                             │   └────┬────┘       │              │
-                             │        │            │              │
-                       ┌─────▼────────▼────────────▼──────────────▼────────┐
+                       │  Root facade wiring builtins + modsys + codecs    │
+                       └────┬────────┬───────────┬─────────────┬───────────┘
+                            │        │           │             │
+                            │  ┌─────▼──────┐    │             │
+                            │  │   modsys   │    │             │
+                            │  │ (cue.mod)  │    │             │
+                            │  └──┬───┬───┬─┘    │             │
+                            │     │   │   │      │             │
+                            │     │   │ ┌─▼──────▼───┐         │
+                            │     │   │ │  builtins  │         │
+                            │     │   │ │(11 stdlib) │         │
+                            │     │   │ └─┬──┬───┬───┘         │
+                            │     │   │   │  │   │             │
+                            │     │   │   │ ┌▼───▼─────────┐   │
+                            │     │   │   │ │    codec     │   │
+                            │     │   │   │ │JSON/YAML/JSch│   │
+                            │     │   │   │ └─┬─────────┬──┘   │
+                            │     │   │   │   │         │      │
+                            │     │ ┌─▼───▼───▼──┐      │      │
+                            │     │ │    eval    │      │      │
+                            │     │ │  lattice   │      │      │
+                            │     │ └─────┬──────┘      │      │
+                            │     │       │             │      │
+                       ┌────▼─────▼───────▼─────────────▼──────▼───────────┐
                        │                      syntax                       │
                        │     lexer · token · ast · parser · formatter      │
                        └───────────────────────────────────────────────────┘
@@ -254,11 +264,12 @@ To keep 100% of CLI argument parsing, command orchestration, formatting, and err
    - Implements input format inference (`.cue`, `.json`, `.yaml`/`.yml`) and explicit prefixes (`cue:`, `json:`, `yaml:`) while preserving Windows drive letters (`C:\...`).
    - Enforces independent per-file validation in multi-data `vet`, raw path-segment arrays in `vet --json`, and deterministic `def` self-contained import synthesis.
 2. **Native Entrypoint & Strict UTF-8 Bridge (`cmd/cuesmith/main.mbt`)**:
-   - Implements `CliIo` over 7 minimal `extern "C"` FFI functions using a 1-byte tagged `Bytes` response protocol (`0 = OK`, `1 = NotFound`, `2 = TooLarge`, `3 = IoFailure`).
+   - Implements `CliIo` and `@modsys.ModuleFs` over minimal `extern "C"` FFI functions using a 1-byte tagged `Bytes` response protocol (`0 = OK`, `1 = NotFound`, `2 = TooLarge`, `3 = IoFailure`).
    - Decodes raw OS bytes with a strict UTF-8 validator rejecting invalid leading/continuation bytes, overlong sequences, UTF-16 surrogates, and out-of-range code points.
 3. **Portable C11 OS Shim (`cmd/cuesmith/io_native.c`)**:
    - **Windows binary stdio**: `cuesmith_init_stdio` sets `_O_BINARY` on stdin/stdout/stderr so output LF (`\n`) endings match Linux and macOS byte-for-byte.
    - **Streaming bounded reads**: Reads in `8192`-byte chunks (`CUESMITH_CHUNK_SIZE`) and aborts with `CUESMITH_TAG_TOO_LARGE` at `max_bytes + 1` before allocating oversized buffers; rejects directories and symlinks/reparse points cleanly.
+   - **Module filesystem & directory FFI**: Provides `cuesmith_path_kind` (`0 = Missing`, `1 = File`, `2 = Dir`, `3 = SymlinkOrSpecial`, `4 = Error` via `lstat` / `GetFileAttributesW` without following symlinks), `cuesmith_list_dir` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` on POSIX / `FindFirstFileW` with reparse-point check on Windows, bounded by `max_entries`), `cuesmith_getcwd`, and `cuesmith_read_file_nofollow` (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`).
    - **Symlink-safe atomic `fmt` writes**:
      - *POSIX*: opens parent directory fd, creates unique temp file via `openat(..., O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`, copies permissions via `fchmod`, and replaces target with `renameat`.
      - *Windows*: creates temp file via `CreateFileW(..., CREATE_NEW)` preserving target DACL, flushes via `FlushFileBuffers`, and swaps via `ReplaceFileW` with a same-directory backup and structured rollback/recovery diagnostics (new targets use `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`).
@@ -276,3 +287,26 @@ To keep 100% of CLI argument parsing, command orchestration, formatting, and err
    - Evaluates single or multi-file `@syntax.File` inputs via `@eval.eval_files_with_config`, preserving per-file imports and `let` scopes.
    - Combines evaluated `@eval.Value` inspection with AST-assisted `#Def` tracking so definitions (including recursive definitions) emit clean `"$defs"` + `"$ref": "#/$defs/..."` structures.
    - Distinguishes explicit conflict `_|_` (exported as `false`) from runtime/syntax/cycle/limit errors (returned as `Err`), and fails closed with exact CUE field-path `InvalidArg` on any non-lossless CUE construct (`Bytes`, string inequality bounds, unmapped validators, or `matchN` with count not `0`/`1`).
+
+---
+
+## 10. Module System & Cross-Package Resolution (`modsys/`, `eval/eval.mbt`, `cuesmith.mbt`)
+
+CueSmith implements multi-file package aggregation, `cue.mod/module.cue` module discovery, cross-package imports, and vendored `cue.mod/pkg` dependency resolution in pure 3-target MoonBit with **zero ambient OS side effects** inside core packages:
+
+1. **Abstract Sandboxed Filesystem (`modsys/modsys.mbt`)**:
+   - `ModuleFs { read_file, list_dir, path_kind }` decouples package discovery from OS APIs, allowing identical resolution across native CLI (`cmd/cuesmith`) and deterministic in-memory evaluation (`MemoryFs::new`, `MemoryFs::from_files`, `add_dir`, `add_file`, `add_symlink`, `to_module_fs`).
+   - Root facade helpers `@cuesmith.eval_module_package(fs, target_dir, pkg_name?, expr?, cwd~, limits?)` and `@cuesmith.eval_memory_module(files, target_dir~, pkg_name?, expr?, limits?)` wire `@builtins.default_eval_config` and `@modsys.eval_package` directly.
+2. **Module Manifest & Upward Discovery**:
+   - `find_module_root` walks ancestor directories from the target directory (or explicit `.cue` file parent) to locate `cue.mod/module.cue`, checking every directory and `cue.mod` entry with `path_kind` so symlinks fail closed immediately.
+   - `parse_module_manifest` parses `cue.mod/module.cue` via `@syntax.parse_file` + `@eval.eval_file_with_config`, validating `module` (with optional `@vN` major version suffix) and optional `language.version`.
+3. **Directory Package Discovery, `:pkg` Qualifiers & Ancestor Inheritance**:
+   - `resolve_package` aggregates non-dot `.cue` files in `target_dir` (excluding `*_tool.cue` files), filters by matching `package <name>` clause, and respects explicit `:pkg` qualifiers (`./multi:alpha`, `./multi:beta`, parsed via `parse_package_target`). When multiple packages coexist in one directory without `:pkg`, CueSmith selects a package matching the directory basename (or module suffix for `.`) if present, or fails with `AmbiguousPackage`.
+   - For subdirectories inside a module root, `load_package_from_dir` collects matching-package `.cue` files from ancestor directories down to `target_dir` in parent-to-child order while verifying every intermediate segment against symlinks.
+4. **Topological DFS Dependency Graph & Cross-Package Isolation**:
+   - `DfsResolver` (used by `resolve_package` and `resolve_files_imports`) resolves non-stdlib imports first against local packages under `manifest.import_prefix` and then against vendored directories under `cue.mod/{pkg,gen,usr}/<import_path>`, producing topologically ordered `Array[@eval.PackageUnit]`.
+   - Import cycles (self-imports, 2-node `a -> b -> a`, N-node, or unused cyclic imports) are detected on the active DFS stack and reported as `ModErrorKind::ImportCycle` with the exact cycle chain (`a -> b -> a`).
+   - Inside `eval/eval.mbt`, `Evaluator::preload_package_deps` evaluates each `PackageUnit` in topological order, enforces cumulative AST node budgets across all dependencies + root files, runs `validate_determined_constraints`, and strips package-private `_hidden` and `_#HiddenDef` fields (`strip_hidden_fields`) so cross-package hidden references fail cleanly.
+5. **Fail-Closed Path & Resource Guardrails (`ModLimits`)**:
+   - Rejects NUL bytes, whitespace/backslashes in import paths, relative imports (`./...`), `..` traversal (`PathEscape`), imports escaping into `cue.mod`, and symlinks/reparse points (`SymlinkRejected`).
+   - Enforces `ModLimits::default()`: `max_files = 256` (`DEFAULT_MAX_MOD_FILES`), `max_packages = 64` (`DEFAULT_MAX_PACKAGES`), `max_import_depth = 32` (`DEFAULT_MAX_IMPORT_DEPTH`), `max_dir_entries = 4096` (`DEFAULT_MAX_DIR_ENTRIES`), plus cumulative `EvalLimits::default().max_source_bytes` (`1 MiB`) and `max_ast_nodes` (`100,000`).

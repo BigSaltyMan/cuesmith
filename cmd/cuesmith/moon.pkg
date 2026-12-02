@@ -1,5 +1,6 @@
 import {
   "BigSaltyMan/cuesmith/cli",
+  "BigSaltyMan/cuesmith/modsys",
   "moonbitlang/core/env",
 }
 

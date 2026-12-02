@@ -57,13 +57,24 @@ pub fn EvalOptions::default() -> EvalOptions {
 }
 
 ///|
+/// A pre-parsed CUE package unit for cross-package import resolution.
+#derive(Eq, Debug)
+pub(all) struct PackageUnit {
+  import_path : String
+  pkg_name : String
+  files : Array[@syntax.File]
+}
+
+///|
 /// Full evaluation configuration supporting resource limits, stdlib function
-/// resolver, stdlib constant/member value resolver, and builtin validator resolver.
+/// resolver, stdlib constant/member value resolver, builtin validator resolver,
+/// and pre-parsed package dependencies.
 pub(all) struct EvalConfig {
   limits : EvalLimits
   pkg_resolver : ((String, String, Array[Value], EvalBudget) -> Value?)?
   pkg_value_resolver : ((String, String, EvalBudget) -> Value?)?
   validator_resolver : ((String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult)?
+  package_deps : Array[PackageUnit]
 }
 
 ///|
@@ -74,18 +85,27 @@ pub fn EvalConfig::default() -> EvalConfig {
     pkg_resolver: None,
     pkg_value_resolver: None,
     validator_resolver: None,
+    package_deps: [],
   }
 }
 
 ///|
-/// Constructs an `EvalConfig` with optional limits and resolver callbacks.
+/// Constructs an `EvalConfig` with optional limits, resolver callbacks, and
+/// pre-parsed package dependencies.
 pub fn EvalConfig::new(
   limits~ : EvalLimits = EvalLimits::default(),
   pkg_resolver? : (String, String, Array[Value], EvalBudget) -> Value?,
   pkg_value_resolver? : (String, String, EvalBudget) -> Value?,
   validator_resolver? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
+  package_deps~ : Array[PackageUnit] = [],
 ) -> EvalConfig {
-  { limits, pkg_resolver, pkg_value_resolver, validator_resolver, }
+  {
+    limits,
+    pkg_resolver,
+    pkg_value_resolver,
+    validator_resolver,
+    package_deps,
+  }
 }
 
 ///|
@@ -96,7 +116,17 @@ pub fn EvalConfig::from_options(options : EvalOptions) -> EvalConfig {
     pkg_resolver: options.pkg_resolver,
     pkg_value_resolver: None,
     validator_resolver: None,
+    package_deps: [],
   }
+}
+
+///|
+/// Returns a copy of `self` with `package_deps` replaced.
+pub fn EvalConfig::with_package_deps(
+  self : EvalConfig,
+  package_deps : Array[PackageUnit],
+) -> EvalConfig {
+  { ..self, package_deps, }
 }
 
 ///|
@@ -124,6 +154,7 @@ priv struct DeferredOptField {
   name : String
   kind : @syntax.IdentKind
   entries : Array[FieldEntry]
+  owner_pkg_id : Int32
 }
 
 ///|
@@ -132,6 +163,8 @@ priv struct Evaluator {
   pkg_resolver : ((String, String, Array[Value], EvalBudget) -> Value?)?
   pkg_value_resolver : ((String, String, EvalBudget) -> Value?)?
   validator_resolver : ((String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult)?
+  imported_packages : Map[String, Value]
+  mut current_pkg_id : Int32
   mut next_scope_id : Int32
   mut next_template_id : Int32
   active_keys : Array[(Int32, String)]
@@ -147,6 +180,8 @@ fn Evaluator::new_with_config(config : EvalConfig) -> Evaluator {
     pkg_resolver: config.pkg_resolver,
     pkg_value_resolver: config.pkg_value_resolver,
     validator_resolver: config.validator_resolver,
+    imported_packages: Map([]),
+    current_pkg_id: 0,
     next_scope_id: 1,
     next_template_id: 1,
     active_keys: [],
@@ -400,6 +435,8 @@ fn Evaluator::instantiate_aliased_pattern(
   rp : RawPattern,
   field_name : String,
 ) -> Value {
+  let prev_pkg_id = self.current_pkg_id
+  self.current_pkg_id = rp.owner_pkg_id
   let child = self.new_scope(Some(rp.decl_scope))
   match rp.alias_name {
     Some(alias_name) =>
@@ -410,9 +447,18 @@ fn Evaluator::instantiate_aliased_pattern(
       })
     None => ()
   }
-  let inst_val = self.eval_expr_in_scope(child, rp.value_expr)
-  if rp.is_closed && !inst_val.is_bottom() {
-    self.close_value_with_deferred(inst_val)
+  let raw_val = self.eval_expr_in_scope(child, rp.value_expr)
+  self.current_pkg_id = prev_pkg_id
+  let inst_val = if rp.is_closed && !raw_val.is_bottom() {
+    self.close_value_with_deferred(raw_val)
+  } else {
+    raw_val
+  }
+  if rp.owner_pkg_id != prev_pkg_id {
+    match strip_hidden_fields(inst_val, self.budget) {
+      Ok(stripped) => stripped
+      Err(ev) => ev
+    }
   } else {
     inst_val
   }
@@ -562,6 +608,13 @@ fn Evaluator::expand_deferred_on_struct(
   let mut errs : Array[CueError] = []
   let mut expanded_any = false
   for df in deferred {
+    if df.owner_pkg_id != self.current_pkg_id &&
+      (
+        df.kind == @syntax.IdentKind::Hidden ||
+        df.kind == @syntax.IdentKind::HiddenDef
+      ) {
+      continue
+    }
     match find_field_index(fields, df.kind, df.name) {
       Some(fidx) if fields[fidx].constraint != Optional => {
         expanded_any = true
@@ -573,16 +626,29 @@ fn Evaluator::expand_deferred_on_struct(
           Err(e) => return bottom_err(ResourceLimit, e.message())
           Ok(_) => ()
         }
+        let prev_pkg_id = self.current_pkg_id
+        self.current_pkg_id = df.owner_pkg_id
         let mut cval : Value = Top
         for entry in df.entries {
           let ev = self.eval_expr_in_scope(entry.scope, entry.expr)
           cval = self.unify_with_deferred(cval, ev)
           match cval {
             Bottom(cerrs) if has_resource_limit_error(cerrs) => {
+              self.current_pkg_id = prev_pkg_id
               self.budget.leave_depth()
               return Bottom(cerrs)
             }
             _ => ()
+          }
+        }
+        self.current_pkg_id = prev_pkg_id
+        if df.owner_pkg_id != prev_pkg_id {
+          match strip_hidden_fields(cval, self.budget) {
+            Err(ev) => {
+              self.budget.leave_depth()
+              return ev
+            }
+            Ok(stripped) => cval = stripped
           }
         }
         let expanded = self.unify_with_deferred(fields[fidx].value, cval)
@@ -1218,13 +1284,249 @@ fn import_alias_name(spec : @syntax.ImportSpec) -> String {
 }
 
 ///|
+fn last_path_segment(import_path : String) -> String {
+  let chars = import_path.to_array()
+  let mut last_slash = -1
+  for i, ch in chars {
+    if ch == '/' {
+      last_slash = i
+    }
+  }
+  let buf = StringBuilder()
+  for i in (last_slash + 1)..<chars.length() {
+    buf.write_char(chars[i])
+  }
+  buf.to_string()
+}
+
+///|
+fn check_package_ast_budget(
+  deps : Array[PackageUnit],
+  files : Array[@syntax.File],
+  expr : @syntax.Expr?,
+  max_nodes : Int32,
+) -> Result[Unit, Value] {
+  let mut total_nodes = 0
+  let count_file = fn(file : @syntax.File) -> Result[Unit, Value] {
+    let remaining = max_nodes - total_nodes
+    match count_file_ast_nodes(file, remaining) {
+      Err(_) =>
+        Err(
+          bottom_err(
+            ResourceLimit,
+            LimitError::AstNodesExceeded(max_nodes + 1, max_nodes).message(),
+          ),
+        )
+      Ok(n) => {
+        total_nodes += n
+        Ok(())
+      }
+    }
+  }
+  for dep in deps {
+    for file in dep.files {
+      match count_file(file) {
+        Err(v) => return Err(v)
+        Ok(_) => ()
+      }
+    }
+  }
+  for file in files {
+    match count_file(file) {
+      Err(v) => return Err(v)
+      Ok(_) => ()
+    }
+  }
+  match expr {
+    Some(e) => {
+      let remaining = max_nodes - total_nodes
+      match count_expr_ast_nodes(e, remaining) {
+        Err(_) =>
+          return Err(
+            bottom_err(
+              ResourceLimit,
+              LimitError::AstNodesExceeded(max_nodes + 1, max_nodes).message(),
+            ),
+          )
+        Ok(_) => ()
+      }
+    }
+    None => ()
+  }
+  Ok(())
+}
+
+///|
+fn strip_hidden_fields(
+  val : Value,
+  budget : EvalBudget,
+) -> Result[Value, Value] {
+  match budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let res : Result[Value, Value] = match val {
+    Struct(s) => {
+      let new_fields : Array[StructField] = []
+      let new_patterns : Array[PatternConstraint] = []
+      let mut err_v : Value? = None
+      for f in s.fields {
+        if f.kind == @syntax.IdentKind::Hidden ||
+          f.kind == @syntax.IdentKind::HiddenDef {
+          continue
+        }
+        match strip_hidden_fields(f.value, budget) {
+          Err(ev) => {
+            err_v = Some(ev)
+            break
+          }
+          Ok(nv) => new_fields.push({ ..f, value: nv, })
+        }
+      }
+      if err_v is None {
+        for pat in s.patterns {
+          let new_kc = match strip_hidden_fields(pat.key_constraint, budget) {
+            Err(ev) => {
+              err_v = Some(ev)
+              break
+            }
+            Ok(nk) => nk
+          }
+          let new_vc = match strip_hidden_fields(pat.value_constraint, budget) {
+            Err(ev) => {
+              err_v = Some(ev)
+              break
+            }
+            Ok(nv) => nv
+          }
+          new_patterns.push({
+            ..pat,
+            key_constraint: new_kc,
+            value_constraint: new_vc,
+          })
+        }
+      }
+      match err_v {
+        Some(ev) => Err(ev)
+        None => Ok(Struct({ ..s, fields: new_fields, patterns: new_patterns, }))
+      }
+    }
+    List(l) => {
+      let new_elems : Array[Value] = []
+      let mut err_v : Value? = None
+      for elem in l.elems {
+        match strip_hidden_fields(elem, budget) {
+          Err(ev) => {
+            err_v = Some(ev)
+            break
+          }
+          Ok(nv) => new_elems.push(nv)
+        }
+      }
+      match err_v {
+        Some(ev) => Err(ev)
+        None =>
+          match l.tail {
+            None => Ok(List({ elems: new_elems, tail: None, }))
+            Some(t) =>
+              match strip_hidden_fields(t, budget) {
+                Err(ev) => Err(ev)
+                Ok(nt) => Ok(List({ elems: new_elems, tail: Some(nt), }))
+              }
+          }
+      }
+    }
+    Disjunction(d) => {
+      let new_items : Array[Disjunct] = []
+      let mut err_v : Value? = None
+      for item in d.items {
+        match strip_hidden_fields(item.value, budget) {
+          Err(ev) => {
+            err_v = Some(ev)
+            break
+          }
+          Ok(nv) => new_items.push({ ..item, value: nv, })
+        }
+      }
+      match err_v {
+        Some(ev) => Err(ev)
+        None => Ok(Disjunction({ ..d, items: new_items, }))
+      }
+    }
+    Constrained(inner, cs) =>
+      match strip_hidden_fields(inner, budget) {
+        Err(ev) => Err(ev)
+        Ok(new_inner) => Ok(Constrained(new_inner, cs))
+      }
+    _ => Ok(val)
+  }
+  budget.leave_depth()
+  res
+}
+
+///|
+fn Evaluator::preload_package_deps(
+  self : Evaluator,
+  deps : Array[PackageUnit],
+) -> Result[Unit, Value] {
+  for i, dep in deps {
+    self.current_pkg_id = i + 1
+    let raw_val = if dep.files.is_empty() {
+      Struct(StructValue::normalized([], [], [], false))
+    } else {
+      self.eval_files_impl(dep.files)
+    }
+    let checked = validate_determined_constraints(
+      raw_val,
+      self.budget,
+      validator?=self.validator_resolver,
+    )
+    let errs = collect_errors(checked)
+    if !errs.is_empty() {
+      self.current_pkg_id = 0
+      return Err(Bottom(errs))
+    }
+    let stripped = match strip_hidden_fields(checked, self.budget) {
+      Err(ev) => {
+        self.current_pkg_id = 0
+        return Err(ev)
+      }
+      Ok(sv) => sv
+    }
+    let canon_key = "\{dep.import_path}:\{dep.pkg_name}"
+    self.imported_packages.set(canon_key, stripped)
+    if !dep.import_path.contains(":") &&
+      !dep.import_path.is_empty() &&
+      dep.pkg_name == last_path_segment(dep.import_path) {
+      self.imported_packages.set(dep.import_path, stripped)
+    }
+  }
+  self.current_pkg_id = 0
+  Ok(())
+}
+
+///|
 /// Evaluates a parsed `@syntax.File` AST into a CUE `Value` using `config`.
 pub fn eval_file_with_config(file : @syntax.File, config : EvalConfig) -> Value {
-  match count_file_ast_nodes(file, config.limits.max_ast_nodes) {
-    Err(e) => return bottom_err(ResourceLimit, e.message())
+  match
+    check_package_ast_budget(
+      config.package_deps,
+      [file],
+      None,
+      config.limits.max_ast_nodes,
+    ) {
+    Err(v) => return v
     Ok(_) => ()
   }
   let ev = Evaluator::new_with_config(config)
+  match ev.preload_package_deps(config.package_deps) {
+    Err(v) => return v
+    Ok(_) => ()
+  }
   let scope = ev.new_scope(None)
   match ev.register_file_imports(scope, file) {
     Err(v) => return v
@@ -1255,27 +1557,25 @@ pub fn eval_files_with_config(
   files : Array[@syntax.File],
   config : EvalConfig,
 ) -> Value {
-  let eff_limits = config.limits
-  let mut total_nodes = 0
-  for file in files {
-    let remaining = eff_limits.max_ast_nodes - total_nodes
-    match count_file_ast_nodes(file, remaining) {
-      Err(_) =>
-        return bottom_err(
-          ResourceLimit,
-          LimitError::AstNodesExceeded(
-            eff_limits.max_ast_nodes + 1,
-            eff_limits.max_ast_nodes,
-          ).message(),
-        )
-      Ok(n) => total_nodes += n
-    }
+  match
+    check_package_ast_budget(
+      config.package_deps,
+      files,
+      None,
+      config.limits.max_ast_nodes,
+    ) {
+    Err(v) => return v
+    Ok(_) => ()
+  }
+  let ev = Evaluator::new_with_config(config)
+  match ev.preload_package_deps(config.package_deps) {
+    Err(v) => return v
+    Ok(_) => ()
   }
   if files.is_empty() {
     return Struct(StructValue::normalized([], [], [], false))
   }
   if files.length() == 1 {
-    let ev = Evaluator::new_with_config(config)
     let scope = ev.new_scope(None)
     match ev.register_file_imports(scope, files[0]) {
       Err(v) => return v
@@ -1283,7 +1583,6 @@ pub fn eval_files_with_config(
     }
     return ev.eval_struct_decls_in_scope(scope, files[0].decls, None)
   }
-  let ev = Evaluator::new_with_config(config)
   ev.eval_files_impl(files)
 }
 
@@ -1319,36 +1618,38 @@ pub fn eval_files_expr_with_config(
   expr : @syntax.Expr,
   config : EvalConfig,
 ) -> Value {
-  let eff_limits = config.limits
-  let mut total_nodes = 0
-  for file in files {
-    let remaining = eff_limits.max_ast_nodes - total_nodes
-    match count_file_ast_nodes(file, remaining) {
-      Err(_) =>
-        return bottom_err(
-          ResourceLimit,
-          LimitError::AstNodesExceeded(
-            eff_limits.max_ast_nodes + 1,
-            eff_limits.max_ast_nodes,
-          ).message(),
-        )
-      Ok(n) => total_nodes += n
-    }
-  }
-  let remaining = eff_limits.max_ast_nodes - total_nodes
-  match count_expr_ast_nodes(expr, remaining) {
-    Err(_) =>
-      return bottom_err(
-        ResourceLimit,
-        LimitError::AstNodesExceeded(
-          eff_limits.max_ast_nodes + 1,
-          eff_limits.max_ast_nodes,
-        ).message(),
-      )
+  match
+    check_package_ast_budget(
+      config.package_deps,
+      files,
+      Some(expr),
+      config.limits.max_ast_nodes,
+    ) {
+    Err(v) => return v
     Ok(_) => ()
   }
   let ev = Evaluator::new_with_config(config)
+  match ev.preload_package_deps(config.package_deps) {
+    Err(v) => return v
+    Ok(_) => ()
+  }
   ev.eval_files_expr_impl(files, expr)
+}
+
+///|
+/// Evaluates a root package `root_files` (or optional `expr`) with topological
+/// dependency packages `deps` preloaded into `config`.
+pub fn eval_package_graph_with_config(
+  deps : Array[PackageUnit],
+  root_files : Array[@syntax.File],
+  config : EvalConfig,
+  expr? : @syntax.Expr,
+) -> Value {
+  let cfg = config.with_package_deps(deps)
+  match expr {
+    Some(e) => eval_files_expr_with_config(root_files, e, cfg)
+    None => eval_files_with_config(root_files, cfg)
+  }
 }
 
 ///|
@@ -2113,6 +2414,7 @@ priv struct RawPattern {
   value_expr : @syntax.Expr
   decl_scope : Scope
   is_closed : Bool
+  owner_pkg_id : Int32
 }
 
 ///|
@@ -3275,7 +3577,12 @@ fn Evaluator::eval_struct_decls_raw(
                   Some(fg) => fg.entries.copy()
                   None => [{ scope: dscope, expr: rhs, }]
                 }
-                local_deferred.push({ name, kind, entries, })
+                local_deferred.push({
+                  name,
+                  kind,
+                  entries,
+                  owner_pkg_id: self.current_pkg_id,
+                })
                 local_fields.push({ name, kind, constraint, value: Top, })
               }
               _ => local_fields.push({ name, kind, constraint, value: v, })
@@ -3421,6 +3728,7 @@ fn Evaluator::eval_struct_decls_raw(
             value_expr: rhs,
             decl_scope: dscope,
             is_closed: false,
+            owner_pkg_id: self.current_pkg_id,
           })
         }
       }
@@ -4208,74 +4516,12 @@ fn find_self_struct_alias(scope : Scope, name : String) -> Scope? {
 }
 
 ///|
-fn Evaluator::eval_selector(
+fn Evaluator::select_from_value(
   self : Evaluator,
-  scope : Scope,
-  target_expr : @syntax.Expr,
+  raw_target : Value,
   label : @syntax.SelectorLabel,
   span : @syntax.Span,
 ) -> Value {
-  match target_expr {
-    Ident(aname, Regular, _) => {
-      match find_self_struct_alias(scope, aname) {
-        Some(target_scope) => {
-          let (kind, name) = match label {
-            Ident(n, k) => (k, n)
-            StringLit(n) => (@syntax.IdentKind::Regular, n)
-          }
-          match
-            self.lookup_field_in_single_scope(
-              target_scope, kind, name, span, true,
-            ) {
-            Err(limit_v) => return limit_v
-            Ok((true, _, acc)) => return acc
-            Ok((false, true, _)) =>
-              return bottom_err(
-                UndefinedRef,
-                "optional field `\{name}` is not present",
-                span~,
-              )
-            Ok((false, false, _)) =>
-              return bottom_err(
-                UndefinedRef,
-                "field `\{name}` not found",
-                span~,
-              )
-          }
-        }
-        None => ()
-      }
-      match label {
-        Ident(member_name, Regular) =>
-          match self.resolve_import_for_call(scope, aname, span) {
-            Err(limit_v) => return limit_v
-            Ok(Some(full_path)) =>
-              match self.pkg_value_resolver {
-                Some(resolver) =>
-                  match resolver(full_path, member_name, self.budget) {
-                    Some(v) => return v
-                    None =>
-                      return bottom_err(
-                        InvalidOp,
-                        "unknown stdlib member `\{full_path}.\{member_name}`",
-                        span~,
-                      )
-                  }
-                None =>
-                  return bottom_err(
-                    InvalidOp,
-                    "stdlib member `\{full_path}.\{member_name}` requires a package value resolver",
-                    span~,
-                  )
-              }
-            Ok(None) => ()
-          }
-        _ => ()
-      }
-    }
-    _ => ()
-  }
-  let raw_target = self.eval_expr_in_scope(scope, target_expr)
   let target = self.resolve_for_op(raw_target)
   match target {
     Bottom(errs) => Bottom(errs)
@@ -4315,6 +4561,108 @@ fn Evaluator::eval_selector(
         )
       }
   }
+}
+
+///|
+fn Evaluator::eval_selector(
+  self : Evaluator,
+  scope : Scope,
+  target_expr : @syntax.Expr,
+  label : @syntax.SelectorLabel,
+  span : @syntax.Span,
+) -> Value {
+  match target_expr {
+    Ident(aname, Regular, _) => {
+      match find_self_struct_alias(scope, aname) {
+        Some(target_scope) => {
+          let (kind, name) = match label {
+            Ident(n, k) => (k, n)
+            StringLit(n) => (@syntax.IdentKind::Regular, n)
+          }
+          match
+            self.lookup_field_in_single_scope(
+              target_scope, kind, name, span, true,
+            ) {
+            Err(limit_v) => return limit_v
+            Ok((true, _, acc)) => return acc
+            Ok((false, true, _)) =>
+              return bottom_err(
+                UndefinedRef,
+                "optional field `\{name}` is not present",
+                span~,
+              )
+            Ok((false, false, _)) =>
+              return bottom_err(
+                UndefinedRef,
+                "field `\{name}` not found",
+                span~,
+              )
+          }
+        }
+        None => ()
+      }
+      match self.resolve_import_for_call(scope, aname, span) {
+        Err(limit_v) => return limit_v
+        Ok(Some(full_path)) =>
+          match self.imported_packages.get(full_path) {
+            Some(pkg_val) =>
+              match label {
+                Ident(member_name, Hidden) | Ident(member_name, HiddenDef) =>
+                  return bottom_err(
+                    UndefinedRef,
+                    "cannot reference hidden identifier `\{member_name}` from imported package `\{full_path}`",
+                    span~,
+                  )
+                _ => return self.select_from_value(pkg_val, label, span)
+              }
+            None =>
+              match label {
+                Ident(member_name, Regular) =>
+                  match self.pkg_value_resolver {
+                    Some(resolver) =>
+                      match resolver(full_path, member_name, self.budget) {
+                        Some(v) => return v
+                        None =>
+                          return bottom_err(
+                            InvalidOp,
+                            "unknown stdlib member `\{full_path}.\{member_name}`",
+                            span~,
+                          )
+                      }
+                    None =>
+                      return bottom_err(
+                        InvalidOp,
+                        "stdlib member `\{full_path}.\{member_name}` requires a package value resolver",
+                        span~,
+                      )
+                  }
+                Ident(member_name, Def) =>
+                  return bottom_err(
+                    InvalidOp,
+                    "unknown stdlib member `\{full_path}.#\{member_name}`",
+                    span~,
+                  )
+                Ident(member_name, Hidden) | Ident(member_name, HiddenDef) =>
+                  return bottom_err(
+                    InvalidOp,
+                    "unknown stdlib member `\{full_path}.\{member_name}`",
+                    span~,
+                  )
+                StringLit(member_name) =>
+                  return bottom_err(
+                    InvalidOp,
+                    "unknown stdlib member `\{full_path}.\"\{member_name}\"`",
+                    span~,
+                  )
+              }
+          }
+        Ok(None) => ()
+      }
+    }
+    _ => ()
+  }
+  let raw_target = self.eval_expr_in_scope(scope, target_expr)
+  self.select_from_value(raw_target, label, span)
 }
 
 ///|
@@ -4779,6 +5127,13 @@ fn Evaluator::eval_call(
       match self.resolve_import_for_call(scope, alias_name, span) {
         Err(limit_v) => return limit_v
         Ok(Some(full_path)) => {
+          if self.imported_packages.contains(full_path) {
+            return bottom_err(
+              InvalidOp,
+              "cannot call member `\{fn_name}` of imported package `\{full_path}`",
+              span~,
+            )
+          }
           let eval_args : Array[Value] = []
           let mut arg_errs : Array[CueError] = []
           for arg in args {

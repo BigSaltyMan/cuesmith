@@ -25,6 +25,7 @@
 #pragma comment(lib, "advapi32.lib")
 #endif
 #else
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -103,6 +104,30 @@ static wchar_t *utf8_to_wide(const uint8_t *src, int32_t len) {
   }
   wbuf[wlen] = L'\0';
   return wbuf;
+}
+
+static char *wide_to_utf8_strict(const wchar_t *wsrc, size_t *out_len) {
+  if (wsrc == NULL) {
+    return NULL;
+  }
+  int ulen = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wsrc, -1, NULL,
+                                 0, NULL, NULL);
+  if (ulen <= 0) {
+    return NULL;
+  }
+  char *buf = (char *)malloc((size_t)ulen);
+  if (buf == NULL) {
+    return NULL;
+  }
+  if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wsrc, -1, buf, ulen,
+                          NULL, NULL) != ulen) {
+    free(buf);
+    return NULL;
+  }
+  if (out_len != NULL) {
+    *out_len = (size_t)(ulen - 1);
+  }
+  return buf;
 }
 
 static char *wide_to_utf8(const wchar_t *wsrc) {
@@ -494,6 +519,65 @@ static moonbit_bytes_t make_win_replace_error(const wchar_t *wbak,
   return res;
 }
 #else
+static int is_valid_utf8(const uint8_t *src, int32_t len) {
+  if (src == NULL || len < 0) {
+    return 0;
+  }
+  int32_t i = 0;
+  while (i < len) {
+    uint8_t b0 = src[i];
+    if (b0 < 0x80) {
+      i += 1;
+    } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+      if (i + 1 >= len) {
+        return 0;
+      }
+      uint8_t b1 = src[i + 1];
+      if ((b1 & 0xC0) != 0x80) {
+        return 0;
+      }
+      i += 2;
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+      if (i + 2 >= len) {
+        return 0;
+      }
+      uint8_t b1 = src[i + 1];
+      uint8_t b2 = src[i + 2];
+      if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) {
+        return 0;
+      }
+      if (b0 == 0xE0 && b1 < 0xA0) {
+        return 0;
+      }
+      if (b0 == 0xED && b1 >= 0xA0) {
+        return 0;
+      }
+      i += 3;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+      if (i + 3 >= len) {
+        return 0;
+      }
+      uint8_t b1 = src[i + 1];
+      uint8_t b2 = src[i + 2];
+      uint8_t b3 = src[i + 3];
+      if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 ||
+          (b3 & 0xC0) != 0x80) {
+        return 0;
+      }
+      if (b0 == 0xF0 && b1 < 0x90) {
+        return 0;
+      }
+      if (b0 == 0xF4 && b1 > 0x8F) {
+        return 0;
+      }
+      i += 4;
+    } else {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static char *utf8_to_cstr(const uint8_t *src, int32_t len) {
   if (len <= 0) {
     return NULL;
@@ -1095,6 +1179,567 @@ void cuesmith_exit(int32_t code) {
   (void)fflush(stdout);
   (void)fflush(stderr);
   exit((int)code);
+}
+
+#define CUESMITH_MAX_DIR_BYTES (4u * 1024u * 1024u)
+
+static int append_dir_entry(uint8_t **buf, size_t *total, size_t *cap,
+                            int32_t *count, int32_t max_entries,
+                            const char *name, size_t name_len) {
+  if (*count >= max_entries) {
+    return CUESMITH_TAG_TOO_LARGE;
+  }
+  size_t sep = (*count > 0) ? 1u : 0u;
+  if (name_len > CUESMITH_MAX_DIR_BYTES ||
+      sep + name_len > CUESMITH_MAX_DIR_BYTES - *total) {
+    return CUESMITH_TAG_TOO_LARGE;
+  }
+  size_t need = *total + sep + name_len;
+  if (need > *cap) {
+    size_t new_cap = (*cap == 0) ? 1024u : *cap;
+    while (new_cap < need) {
+      if (new_cap >= CUESMITH_MAX_DIR_BYTES / 2u) {
+        new_cap = CUESMITH_MAX_DIR_BYTES;
+        break;
+      }
+      new_cap *= 2u;
+    }
+    if (new_cap < need) {
+      new_cap = need;
+    }
+    uint8_t *nbuf = (uint8_t *)realloc(*buf, new_cap);
+    if (nbuf == NULL) {
+      return CUESMITH_TAG_IO_FAILURE;
+    }
+    *buf = nbuf;
+    *cap = new_cap;
+  }
+  if (sep != 0u) {
+    (*buf)[(*total)++] = 0;
+  }
+  if (name_len > 0) {
+    memcpy(*buf + *total, name, name_len);
+    *total += name_len;
+  }
+  (*count)++;
+  return CUESMITH_TAG_OK;
+}
+
+#ifdef _WIN32
+static moonbit_bytes_t read_win_handle_bounded(HANDLE h, int32_t max_bytes,
+                                               int *read_ok_out) {
+  if (read_ok_out != NULL) {
+    *read_ok_out = 0;
+  }
+  if (max_bytes < 0) {
+    return make_tagged_bytes(CUESMITH_TAG_TOO_LARGE, NULL, 0);
+  }
+  size_t max_sz = (size_t)max_bytes;
+  size_t limit = max_sz + 1;
+  size_t cap = 0;
+  size_t total = 0;
+  uint8_t *buf = NULL;
+  uint8_t chunk[CUESMITH_CHUNK_SIZE];
+
+  while (total < limit) {
+    size_t want = limit - total;
+    if (want > sizeof(chunk)) {
+      want = sizeof(chunk);
+    }
+    DWORD nread = 0;
+    if (!ReadFile(h, chunk, (DWORD)want, &nread, NULL)) {
+      DWORD rerr = GetLastError();
+      if (rerr == ERROR_BROKEN_PIPE) {
+        break;
+      }
+      free(buf);
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "file read error");
+    }
+    if (nread == 0) {
+      break;
+    }
+    if (total + (size_t)nread > max_sz) {
+      free(buf);
+      return make_tagged_bytes(CUESMITH_TAG_TOO_LARGE, NULL, 0);
+    }
+    if (total + (size_t)nread > cap) {
+      size_t new_cap = cap == 0 ? CUESMITH_CHUNK_SIZE : cap * 2;
+      while (new_cap < total + (size_t)nread) {
+        if (new_cap > max_sz / 2) {
+          new_cap = max_sz;
+          break;
+        }
+        new_cap *= 2;
+      }
+      if (new_cap > max_sz) {
+        new_cap = max_sz;
+      }
+      uint8_t *nbuf = (uint8_t *)realloc(buf, new_cap);
+      if (nbuf == NULL) {
+        free(buf);
+        return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "out of memory");
+      }
+      buf = nbuf;
+      cap = new_cap;
+    }
+    memcpy(buf + total, chunk, (size_t)nread);
+    total += (size_t)nread;
+  }
+
+  moonbit_bytes_t res = make_tagged_bytes(CUESMITH_TAG_OK, buf, total);
+  free(buf);
+  if (read_ok_out != NULL) {
+    *read_ok_out = 1;
+  }
+  return res;
+}
+#endif
+
+int32_t cuesmith_path_kind(moonbit_bytes_t path) {
+  int32_t path_len = Moonbit_array_length(path);
+  if (path_len <= 0 || memchr(path, 0, (size_t)path_len) != NULL) {
+    return 4;
+  }
+#ifdef _WIN32
+  wchar_t *wpath = utf8_to_wide(path, path_len);
+  if (wpath == NULL) {
+    return 4;
+  }
+  DWORD attr = GetFileAttributesW(wpath);
+  DWORD werr = (attr == INVALID_FILE_ATTRIBUTES) ? GetLastError() : ERROR_SUCCESS;
+  free(wpath);
+  if (attr == INVALID_FILE_ATTRIBUTES) {
+    if (werr == ERROR_FILE_NOT_FOUND || werr == ERROR_PATH_NOT_FOUND) {
+      return 0;
+    }
+    return 4;
+  }
+  if ((attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) != 0) {
+    return 3;
+  }
+  if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return 2;
+  }
+  return 1;
+#else
+  if (!is_valid_utf8(path, path_len)) {
+    return 4;
+  }
+  char *cpath = utf8_to_cstr(path, path_len);
+  if (cpath == NULL) {
+    return 4;
+  }
+  struct stat st;
+  int rc = lstat(cpath, &st);
+  int err = errno;
+  free(cpath);
+  if (rc != 0) {
+    if (err == ENOENT || err == ENOTDIR) {
+      return 0;
+    }
+    return 4;
+  }
+  if (S_ISLNK(st.st_mode)) {
+    return 3;
+  }
+  if (S_ISDIR(st.st_mode)) {
+    return 2;
+  }
+  if (S_ISREG(st.st_mode)) {
+    return 1;
+  }
+  return 3;
+#endif
+}
+
+moonbit_bytes_t cuesmith_list_dir(moonbit_bytes_t path, int32_t max_entries) {
+  int32_t path_len = Moonbit_array_length(path);
+  if (path_len <= 0) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "empty directory path");
+  }
+  if (memchr(path, 0, (size_t)path_len) != NULL) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                           "path contains embedded NUL byte");
+  }
+  if (max_entries <= 0) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "invalid max_entries");
+  }
+
+#ifdef _WIN32
+  wchar_t *wpath = utf8_to_wide(path, path_len);
+  if (wpath == NULL) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "invalid UTF-8 path");
+  }
+  DWORD attr = GetFileAttributesW(wpath);
+  if (attr == INVALID_FILE_ATTRIBUTES) {
+    DWORD werr = GetLastError();
+    free(wpath);
+    if (werr == ERROR_FILE_NOT_FOUND || werr == ERROR_PATH_NOT_FOUND) {
+      return make_tagged_str(CUESMITH_TAG_NOT_FOUND, "no such directory");
+    }
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "failed to stat directory");
+  }
+  if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    free(wpath);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "symlink not allowed");
+  }
+  if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (attr & FILE_ATTRIBUTE_DEVICE) != 0) {
+    free(wpath);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "path is not a directory");
+  }
+
+  size_t wlen = wcslen(wpath);
+  int has_sep = (wlen > 0 && (wpath[wlen - 1] == L'\\' || wpath[wlen - 1] == L'/'));
+  size_t pat_len = wlen + (has_sep ? 1u : 2u);
+  wchar_t *wpat = (wchar_t *)malloc((pat_len + 1u) * sizeof(wchar_t));
+  if (wpat == NULL) {
+    free(wpath);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "out of memory");
+  }
+  memcpy(wpat, wpath, wlen * sizeof(wchar_t));
+  if (has_sep) {
+    wpat[wlen] = L'*';
+    wpat[wlen + 1u] = L'\0';
+  } else {
+    wpat[wlen] = L'\\';
+    wpat[wlen + 1u] = L'*';
+    wpat[wlen + 2u] = L'\0';
+  }
+  free(wpath);
+
+  WIN32_FIND_DATAW ffd;
+  HANDLE h_find = FindFirstFileW(wpat, &ffd);
+  free(wpat);
+  if (h_find == INVALID_HANDLE_VALUE) {
+    DWORD ferr = GetLastError();
+    if (ferr == ERROR_FILE_NOT_FOUND) {
+      return make_tagged_bytes(CUESMITH_TAG_OK, NULL, 0);
+    }
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "failed to list directory");
+  }
+
+  uint8_t *buf = NULL;
+  size_t total = 0;
+  size_t cap = 0;
+  int32_t count = 0;
+  moonbit_bytes_t early_err = NULL;
+
+  do {
+    if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) {
+      continue;
+    }
+    size_t name_len = 0;
+    char *utf8_name = wide_to_utf8_strict(ffd.cFileName, &name_len);
+    if (utf8_name == NULL) {
+      early_err = make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                                  "invalid UTF-8 directory entry");
+      break;
+    }
+    int status = append_dir_entry(&buf, &total, &cap, &count, max_entries,
+                                  utf8_name, name_len);
+    free(utf8_name);
+    if (status == CUESMITH_TAG_TOO_LARGE) {
+      early_err = make_tagged_bytes(CUESMITH_TAG_TOO_LARGE, NULL, 0);
+      break;
+    }
+    if (status != CUESMITH_TAG_OK) {
+      early_err = make_tagged_str(CUESMITH_TAG_IO_FAILURE, "out of memory");
+      break;
+    }
+  } while (FindNextFileW(h_find, &ffd));
+
+  DWORD next_err = (early_err == NULL) ? GetLastError() : ERROR_NO_MORE_FILES;
+  BOOL closed = FindClose(h_find);
+
+  if (early_err != NULL) {
+    free(buf);
+    return early_err;
+  }
+  if (next_err != ERROR_NO_MORE_FILES) {
+    free(buf);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                           "failed to read directory entry");
+  }
+  if (!closed) {
+    free(buf);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                           "failed to close directory handle");
+  }
+  moonbit_bytes_t res = make_tagged_bytes(CUESMITH_TAG_OK, buf, total);
+  free(buf);
+  return res;
+#else
+  if (!is_valid_utf8(path, path_len)) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "invalid UTF-8 path");
+  }
+  char *cpath = utf8_to_cstr(path, path_len);
+  if (cpath == NULL) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "out of memory");
+  }
+  int fd = open(cpath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  int open_err = errno;
+  if (fd < 0) {
+    if (open_err == ELOOP) {
+      free(cpath);
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "symlink not allowed");
+    }
+    if (open_err == ENOTDIR) {
+      struct stat st;
+      int lrc = lstat(cpath, &st);
+      free(cpath);
+      if (lrc == 0 && !S_ISDIR(st.st_mode)) {
+        return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                               "path is not a directory");
+      }
+      return make_tagged_str(CUESMITH_TAG_NOT_FOUND, "no such directory");
+    }
+    free(cpath);
+    if (open_err == ENOENT) {
+      return make_tagged_str(CUESMITH_TAG_NOT_FOUND, "no such directory");
+    }
+    return make_errno_error(CUESMITH_TAG_IO_FAILURE, open_err);
+  }
+  free(cpath);
+
+  DIR *dir = fdopendir(fd);
+  if (dir == NULL) {
+    int err = errno;
+    close(fd);
+    return make_errno_error(CUESMITH_TAG_IO_FAILURE, err);
+  }
+
+  uint8_t *buf = NULL;
+  size_t total = 0;
+  size_t cap = 0;
+  int32_t count = 0;
+  moonbit_bytes_t early_err = NULL;
+
+  for (;;) {
+    errno = 0;
+    struct dirent *ent = readdir(dir);
+    if (ent == NULL) {
+      int rerr = errno;
+      if (rerr != 0) {
+        early_err = make_errno_error(CUESMITH_TAG_IO_FAILURE, rerr);
+      }
+      break;
+    }
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+      continue;
+    }
+    size_t name_len = strlen(ent->d_name);
+    if (name_len > (size_t)INT32_MAX ||
+        !is_valid_utf8((const uint8_t *)ent->d_name, (int32_t)name_len)) {
+      early_err = make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                                  "invalid UTF-8 directory entry");
+      break;
+    }
+    int status = append_dir_entry(&buf, &total, &cap, &count, max_entries,
+                                  ent->d_name, name_len);
+    if (status == CUESMITH_TAG_TOO_LARGE) {
+      early_err = make_tagged_bytes(CUESMITH_TAG_TOO_LARGE, NULL, 0);
+      break;
+    }
+    if (status != CUESMITH_TAG_OK) {
+      early_err = make_tagged_str(CUESMITH_TAG_IO_FAILURE, "out of memory");
+      break;
+    }
+  }
+
+  if (closedir(dir) != 0 && early_err == NULL) {
+    int cerr = errno;
+    free(buf);
+    return make_errno_error(CUESMITH_TAG_IO_FAILURE, cerr);
+  }
+  if (early_err != NULL) {
+    free(buf);
+    return early_err;
+  }
+  moonbit_bytes_t res = make_tagged_bytes(CUESMITH_TAG_OK, buf, total);
+  free(buf);
+  return res;
+#endif
+}
+
+moonbit_bytes_t cuesmith_getcwd(void) {
+#ifdef _WIN32
+  DWORD cap = GetCurrentDirectoryW(0, NULL);
+  if (cap == 0) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                           "failed to get current directory");
+  }
+  wchar_t *wbuf = NULL;
+  for (int attempt = 0; attempt < 4; attempt++) {
+    wchar_t *nbuf = (wchar_t *)realloc(wbuf, (size_t)cap * sizeof(wchar_t));
+    if (nbuf == NULL) {
+      free(wbuf);
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "out of memory");
+    }
+    wbuf = nbuf;
+    DWORD got = GetCurrentDirectoryW(cap, wbuf);
+    if (got == 0) {
+      free(wbuf);
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                             "failed to get current directory");
+    }
+    if (got < cap) {
+      size_t ulen = 0;
+      char *utf8 = wide_to_utf8_strict(wbuf, &ulen);
+      free(wbuf);
+      if (utf8 == NULL) {
+        return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                               "invalid UTF-8 current directory");
+      }
+      moonbit_bytes_t res = make_tagged_bytes(CUESMITH_TAG_OK, utf8, ulen);
+      free(utf8);
+      return res;
+    }
+    cap = got;
+  }
+  free(wbuf);
+  return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                         "failed to get current directory");
+#else
+  size_t cap = 4096;
+  char *buf = NULL;
+  while (cap <= 65536) {
+    char *nbuf = (char *)realloc(buf, cap);
+    if (nbuf == NULL) {
+      free(buf);
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "out of memory");
+    }
+    buf = nbuf;
+    if (getcwd(buf, cap) != NULL) {
+      size_t len = strlen(buf);
+      if (len > (size_t)INT32_MAX ||
+          !is_valid_utf8((const uint8_t *)buf, (int32_t)len)) {
+        free(buf);
+        return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                               "invalid UTF-8 current directory");
+      }
+      moonbit_bytes_t res = make_tagged_bytes(CUESMITH_TAG_OK, buf, len);
+      free(buf);
+      return res;
+    }
+    int err = errno;
+    if (err != ERANGE) {
+      free(buf);
+      return make_errno_error(CUESMITH_TAG_IO_FAILURE, err);
+    }
+    if (cap == 65536) {
+      break;
+    }
+    cap *= 2;
+  }
+  free(buf);
+  return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                         "current directory path too long");
+#endif
+}
+
+moonbit_bytes_t cuesmith_read_file_nofollow(moonbit_bytes_t path,
+                                            int32_t max_bytes) {
+  int32_t path_len = Moonbit_array_length(path);
+  if (path_len <= 0) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "empty file path");
+  }
+  if (memchr(path, 0, (size_t)path_len) != NULL) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                           "path contains embedded NUL byte");
+  }
+  if (max_bytes < 0) {
+    return make_tagged_bytes(CUESMITH_TAG_TOO_LARGE, NULL, 0);
+  }
+
+#ifdef _WIN32
+  wchar_t *wpath = utf8_to_wide(path, path_len);
+  if (wpath == NULL) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "invalid UTF-8 path");
+  }
+  HANDLE h = CreateFileW(
+      wpath, GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  DWORD open_err = (h == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
+  free(wpath);
+  if (h == INVALID_HANDLE_VALUE) {
+    if (open_err == ERROR_FILE_NOT_FOUND || open_err == ERROR_PATH_NOT_FOUND) {
+      return make_tagged_str(CUESMITH_TAG_NOT_FOUND, "no such file");
+    }
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "failed to open file");
+  }
+
+  BY_HANDLE_FILE_INFORMATION fi;
+  if (!GetFileInformationByHandle(h, &fi)) {
+    (void)CloseHandle(h);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "failed to stat file");
+  }
+  if ((fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    (void)CloseHandle(h);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "symlink not allowed");
+  }
+  if ((fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    (void)CloseHandle(h);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "path is a directory");
+  }
+  if ((fi.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) != 0) {
+    (void)CloseHandle(h);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "special file not allowed");
+  }
+
+  int read_ok = 0;
+  moonbit_bytes_t res = read_win_handle_bounded(h, max_bytes, &read_ok);
+  BOOL closed = CloseHandle(h);
+  if (read_ok && !closed) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "failed to close file");
+  }
+  return res;
+#else
+  if (!is_valid_utf8(path, path_len)) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "invalid UTF-8 path");
+  }
+  char *cpath = utf8_to_cstr(path, path_len);
+  if (cpath == NULL) {
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "out of memory");
+  }
+  int fd = open(cpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  int open_err = errno;
+  free(cpath);
+  if (fd < 0) {
+    if (open_err == ELOOP) {
+      return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "symlink not allowed");
+    }
+    if (open_err == ENOENT || open_err == ENOTDIR) {
+      return make_tagged_str(CUESMITH_TAG_NOT_FOUND, "no such file");
+    }
+    return make_errno_error(CUESMITH_TAG_IO_FAILURE, open_err);
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int err = errno;
+    close(fd);
+    return make_errno_error(CUESMITH_TAG_IO_FAILURE, err);
+  }
+  if (S_ISDIR(st.st_mode)) {
+    close(fd);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE, "path is a directory");
+  }
+  if (!S_ISREG(st.st_mode)) {
+    close(fd);
+    return make_tagged_str(CUESMITH_TAG_IO_FAILURE,
+                           "path is not a regular file");
+  }
+  FILE *f = fdopen(fd, "rb");
+  if (f == NULL) {
+    int err = errno;
+    close(fd);
+    return make_errno_error(CUESMITH_TAG_IO_FAILURE, err);
+  }
+  moonbit_bytes_t res = read_stream_bounded(f, max_bytes);
+  fclose(f);
+  return res;
+#endif
 }
 
 #ifdef _WIN32

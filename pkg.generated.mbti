@@ -3,6 +3,7 @@ package "BigSaltyMan/cuesmith"
 
 import {
   "BigSaltyMan/cuesmith/eval",
+  "BigSaltyMan/cuesmith/modsys",
   "BigSaltyMan/cuesmith/syntax",
 }
 
@@ -10,6 +11,10 @@ import {
 pub fn eval(String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
 
 pub fn eval_all(Array[String], limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn eval_memory_module(Array[(String, String)], target_dir? : String, pkg_name? : String, expr? : @syntax.Expr, limits? : @modsys.ModLimits) -> Result[@eval.Value, Array[@modsys.ModError]]
+
+pub fn eval_module_package(@modsys.ModuleFs, String, pkg_name? : String, expr? : @syntax.Expr, cwd? : String, limits? : @modsys.ModLimits) -> Result[@eval.Value, Array[@modsys.ModError]]
 
 pub fn export_json(Array[String], limits? : @eval.EvalLimits, indent? : Int32) -> Result[String, Array[@eval.CueError]]
 
