@@ -1,0 +1,66 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Auth Service API",
+    "version": "2.0.0"
+  },
+  "paths": {},
+  "components": {
+    "schemas": {
+      "User": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "role",
+          "email"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 10
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "editor"
+            ]
+          },
+          "bio": {
+            "type": "string",
+            "nullable": false
+          },
+          "score": {
+            "type": "number",
+            "minimum": 1,
+            "exclusiveMinimum": false
+          },
+          "email": {
+            "type": "string"
+          }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "token",
+          "user"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "minLength": 16
+          },
+          "ttlSeconds": {
+            "type": "integer",
+            "minimum": 120
+          },
+          "user": {
+            "$ref": "#/components/schemas/User"
+          }
+        }
+      }
+    }
+  }
+}

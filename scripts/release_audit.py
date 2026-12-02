@@ -51,6 +51,8 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "examples/k8s-template/base.cue",
     "examples/json-schema-import/service.schema.json",
     "examples/multi-pkg-mod/cue.mod/module.cue",
+    "examples/schema-compat-gate/openapi-v1.yaml",
+    "examples/schema-compat-gate/openapi-v2.yaml",
     "examples/web-ide/index.html",
     "scripts/build_cli.py",
     "scripts/build_studio.py",
@@ -60,6 +62,8 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "scripts/release_audit.py",
     "modsys/modsys.mbt",
     "trim/trim.mbt",
+    "compat/compat.mbt",
+    "codec/openapi.mbt",
     "cmd/cuesmith/main.mbt",
     "cmd/cuesmith/io_native.c",
     "cmd/studio/studio.mbt",
@@ -83,8 +87,10 @@ REQUIRED_PKG_FILES = (
     "eval/regex_unicode.mbt",
     "modsys/modsys.mbt",
     "trim/trim.mbt",
+    "compat/compat.mbt",
     "cli/cli.mbt",
     "codec/json_schema.mbt",
+    "codec/openapi.mbt",
     "pkg.generated.mbti",
     "syntax/pkg.generated.mbti",
     "eval/pkg.generated.mbti",
@@ -92,6 +98,7 @@ REQUIRED_PKG_FILES = (
     "trim/pkg.generated.mbti",
     "codec/pkg.generated.mbti",
     "builtins/pkg.generated.mbti",
+    "compat/pkg.generated.mbti",
     "cli/pkg.generated.mbti",
 )
 
@@ -120,6 +127,7 @@ EXPECTED_MBTI_FILES = (
     "trim/pkg.generated.mbti",
     "codec/pkg.generated.mbti",
     "builtins/pkg.generated.mbti",
+    "compat/pkg.generated.mbti",
     "cli/pkg.generated.mbti",
 )
 

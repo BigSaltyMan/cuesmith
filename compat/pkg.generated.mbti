@@ -1,0 +1,102 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "BigSaltyMan/cuesmith/compat"
+
+import {
+  "BigSaltyMan/cuesmith/eval",
+  "BigSaltyMan/cuesmith/modsys",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn diff_packages(@modsys.ModuleFs, String, String, def_name? : String, old_pkg? : String, new_pkg? : String, cwd? : String, limits? : @modsys.ModLimits) -> Result[CompatReport, Array[@eval.CueError]]
+
+pub fn diff_schemas(String, String, options? : DiffOptions) -> Result[CompatReport, Array[@eval.CueError]]
+
+pub fn diff_values(@eval.Value, @eval.Value, old_label? : String, new_label? : String, limits? : @eval.EvalLimits) -> Result[CompatReport, Array[@eval.CueError]]
+
+pub fn format_json(CompatReport, indent? : Int32) -> String
+
+pub fn format_sarif(CompatReport, indent? : Int32) -> String
+
+pub fn format_text(CompatReport) -> String
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum ChangeKind {
+  RequiredFieldAdded
+  FieldRemoved
+  FieldBecameRequired
+  TypeNarrowed
+  EnumValueRemoved
+  BoundsTightened
+  RegexTightened
+  StructClosed
+  ListLengthTightened
+  ConstraintAdded
+  ValueNarrowed
+  OptionalFieldAdded
+  FieldBecameOptional
+  TypeWidened
+  EnumValueAdded
+  BoundsWidened
+  RegexWidened
+  StructOpened
+  ListWidened
+  DefaultChanged
+  ConstraintRelaxed
+  ValueWidened
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ChangeSeverity {
+  Breaking
+  Compatible
+  Info
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CompatReport {
+  compatible : Bool
+  breaking_count : Int32
+  compatible_count : Int32
+  info_count : Int32
+  old_source : String
+  new_source : String
+  changes : Array[SchemaChange]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DiffOptions {
+  old_format : SchemaFormat
+  new_format : SchemaFormat
+  def_name : String?
+  old_label : String
+  new_label : String
+  limits : @eval.EvalLimits
+}
+pub fn DiffOptions::default() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SchemaChange {
+  path : Array[String]
+  severity : ChangeSeverity
+  kind : ChangeKind
+  rule_id : String
+  message : String
+  old_summary : String
+  new_summary : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SchemaFormat {
+  Auto
+  Cue
+  JsonSchema
+  OpenApi
+}
+
+// Type aliases
+
+// Traits

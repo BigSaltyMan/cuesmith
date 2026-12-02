@@ -42,6 +42,14 @@ priv enum OutputFormat {
 }
 
 ///|
+#derive(Eq)
+priv enum DiffReportFormat {
+  DiffText
+  DiffJson
+  DiffSarif
+}
+
+///|
 priv struct InputSpec {
   kind : InputKind
   path : String
@@ -754,6 +762,27 @@ fn parse_output_format(s : String) -> OutputFormat? {
 }
 
 ///|
+fn parse_diff_report_format(s : String) -> DiffReportFormat? {
+  match s {
+    "text" => Some(DiffText)
+    "json" => Some(DiffJson)
+    "sarif" => Some(DiffSarif)
+    _ => None
+  }
+}
+
+///|
+fn parse_diff_schema_format(s : String) -> @compat.SchemaFormat? {
+  match s {
+    "auto" => Some(Auto)
+    "cue" => Some(Cue)
+    "json-schema" => Some(JsonSchema)
+    "openapi" => Some(OpenApi)
+    _ => None
+  }
+}
+
+///|
 fn split_flag_eq(arg : String) -> (String, String?) {
   let chars = arg.to_array()
   for i, ch in chars {
@@ -786,6 +815,7 @@ fn main_help_text() -> String {
     #|  trim           Remove redundant concrete fields from CUE files or packages
     #|  import-schema  Import a JSON Schema document into a CUE definition
     #|  export-schema  Export CUE definitions or packages as JSON Schema Draft 2020-12
+    #|  diff-schema    Compare two schemas (CUE, JSON Schema, OpenAPI) for compatibility
     #|  version        Print version information
     #|  help           Show help information
     #|
@@ -848,6 +878,13 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
       Some(
         (
           #|Usage: cuesmith export-schema [-d|--def NAME] [--indent N] [-o|--out FILE] <FILES|DIR...>
+          #|
+        ),
+      )
+    "diff-schema" =>
+      Some(
+        (
+          #|Usage: cuesmith diff-schema [-d|--def NAME] [--format text|json|sarif] [--old-format auto|cue|json-schema|openapi] [--new-format auto|cue|json-schema|openapi] [--fail-on-breaking] [--indent N] [-o|--out FILE] <OLD> <NEW>
           #|
         ),
       )
@@ -2880,6 +2917,1022 @@ fn run_export_schema(
 }
 
 ///|
+priv enum DiffSideErr {
+  DiffModFail(ModFailKind)
+  DiffCueErrors(Array[TaggedError])
+}
+
+///|
+fn exit_diff_side_err(io : CliIo, err : DiffSideErr) -> Int32 {
+  match err {
+    DiffModFail(fail) => exit_mod_fail(io, fail)
+    DiffCueErrors(errs) => if write_cue_errors_stderr(io, errs) { 1 } else { 2 }
+  }
+}
+
+///|
+fn tag_cue_errors(
+  file : String,
+  errs : Array[@eval.CueError],
+) -> Array[TaggedError] {
+  let out : Array[TaggedError] = []
+  for e in errs {
+    out.push({ file, err: e, })
+  }
+  out
+}
+
+///|
+fn strip_hash_prefix_cli(name : String) -> String {
+  if !name.has_prefix("#") {
+    return name
+  }
+  let chars = name.to_array()
+  let buf = StringBuilder()
+  for i in 1..<chars.length() {
+    buf.write_char(chars[i])
+  }
+  buf.to_string()
+}
+
+///|
+fn lookup_field_flexible_cli(
+  s : @eval.StructValue,
+  raw_name : String,
+) -> @eval.Value? {
+  let pref : @syntax.IdentKind = if raw_name.has_prefix("_#") {
+    HiddenDef
+  } else if raw_name.has_prefix("#") {
+    Def
+  } else if raw_name.has_prefix("_") {
+    Hidden
+  } else {
+    Regular
+  }
+  for f in s.fields {
+    if f.name == raw_name && f.kind == pref {
+      return Some(f.value)
+    }
+  }
+  if !raw_name.has_prefix("#") && !raw_name.has_prefix("_") {
+    let def_name = "#" + raw_name
+    for f in s.fields {
+      if f.name == def_name && f.kind == Def {
+        return Some(f.value)
+      }
+    }
+  } else if raw_name.has_prefix("#") {
+    let reg_name = strip_hash_prefix_cli(raw_name)
+    for f in s.fields {
+      if f.name == reg_name && f.kind == Regular {
+        return Some(f.value)
+      }
+    }
+  }
+  None
+}
+
+///|
+fn select_single_cue_value(
+  val : @eval.Value,
+  def_name_opt : String?,
+) -> Result[@eval.Value, @eval.CueError] {
+  match def_name_opt {
+    Some(name) =>
+      match val {
+        Struct(s) =>
+          match lookup_field_flexible_cli(s, name) {
+            Some(v) => Ok(v)
+            None =>
+              Err(
+                @eval.CueError::new(
+                  UndefinedRef,
+                  "definition `\{name}` not found in schema",
+                ),
+              )
+          }
+        _ =>
+          Err(
+            @eval.CueError::new(
+              UndefinedRef,
+              "definition `\{name}` not found in schema",
+            ),
+          )
+      }
+    None =>
+      match val {
+        Struct(s) => {
+          let mut regular_count = 0
+          let defs : Array[@eval.Value] = []
+          for f in s.fields {
+            if f.kind == Regular {
+              regular_count += 1
+            } else if f.kind == Def {
+              defs.push(f.value)
+            }
+          }
+          if regular_count == 0 && defs.length() == 1 {
+            Ok(defs[0])
+          } else if regular_count == 0 && defs.length() > 1 {
+            Err(
+              @eval.CueError::new(
+                InvalidArg,
+                "multiple definitions found in schema; specify -d <name> to select which definition to compare",
+              ),
+            )
+          } else {
+            Ok(val)
+          }
+        }
+        _ => Ok(val)
+      }
+  }
+}
+
+///|
+fn validate_cue_value(
+  raw : @eval.Value,
+  cfg : @eval.EvalConfig,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  let budget = @eval.EvalBudget::new(cfg.limits)
+  let checked = @eval.validate_determined_constraints(
+    raw,
+    budget,
+    validator?=cfg.validator_resolver,
+  )
+  let errs = @eval.collect_errors(checked)
+  if errs.is_empty() {
+    Ok(checked)
+  } else {
+    Err(errs)
+  }
+}
+
+///|
+fn cue_source_has_non_stdlib_import(content : String) -> Bool {
+  match @syntax.parse_file(content) {
+    Ok(ast) => {
+      for imp in ast.imports {
+        for spec in imp.specs {
+          if !@modsys.is_stdlib_import(spec.path) {
+            return true
+          }
+        }
+      }
+      false
+    }
+    Err(_) => false
+  }
+}
+
+///|
+fn classify_diff_input(
+  raw : String,
+  explicit_fmt : @compat.SchemaFormat,
+) -> Result[(InputSpec, @compat.SchemaFormat), String] {
+  if has_nul_byte(raw) {
+    return Err("invalid path containing NUL byte")
+  }
+  let (prefix_kind, path) = strip_known_prefix(raw)
+  if path.is_empty() {
+    return Err("empty file path in argument '\{raw}'")
+  }
+  match prefix_kind {
+    Some(kind) => {
+      let is_stdin = path == "-"
+      let display = if is_stdin { raw } else { path }
+      let eff_fmt : @compat.SchemaFormat = match explicit_fmt {
+        Auto =>
+          match kind {
+            Cue => Cue
+            Json | Yaml => Auto
+          }
+        other => other
+      }
+      Ok(({ kind, path, is_stdin, display, }, eff_fmt))
+    }
+    None =>
+      if path == "-" {
+        let kind : InputKind = match explicit_fmt {
+          JsonSchema => Json
+          OpenApi => Yaml
+          Auto | Cue => Cue
+        }
+        Ok(
+          (
+            { kind, path: "-", is_stdin: true, display: "<stdin>", },
+            explicit_fmt,
+          ),
+        )
+      } else {
+        let lower = ascii_lower(path)
+        if lower.has_suffix(".cue") {
+          Ok(
+            ({ kind: Cue, path, is_stdin: false, display: path, }, explicit_fmt),
+          )
+        } else if lower.has_suffix(".json") {
+          Ok(
+            (
+              { kind: Json, path, is_stdin: false, display: path, },
+              explicit_fmt,
+            ),
+          )
+        } else if lower.has_suffix(".yaml") || lower.has_suffix(".yml") {
+          Ok(
+            (
+              { kind: Yaml, path, is_stdin: false, display: path, },
+              explicit_fmt,
+            ),
+          )
+        } else {
+          match explicit_fmt {
+            Auto => Err("unsupported file extension for '\{raw}'")
+            Cue =>
+              Ok(({ kind: Cue, path, is_stdin: false, display: path, }, Cue))
+            JsonSchema =>
+              Ok(
+                (
+                  { kind: Json, path, is_stdin: false, display: path, },
+                  JsonSchema,
+                ),
+              )
+            OpenApi =>
+              Ok(
+                ({ kind: Yaml, path, is_stdin: false, display: path, }, OpenApi),
+              )
+          }
+        }
+      }
+  }
+}
+
+///|
+fn eval_diff_pkg_to_value(
+  mfs : @modsys.ModuleFs,
+  pkg : PackageTarget,
+  def_name_opt : String?,
+  cwd : String,
+  limits : @eval.EvalLimits,
+  byte_budget : ByteBudget,
+) -> Result[@eval.Value, DiffSideErr] {
+  let graph = match
+    resolve_cli_package(
+      mfs,
+      pkg,
+      cwd,
+      remaining_mod_limits(limits, byte_budget),
+    ) {
+    Ok(g) => g
+    Err(fail) => return Err(DiffModFail(fail))
+  }
+  let cue_files : Array[@syntax.File] = []
+  for lf in graph.root.files {
+    cue_files.push(lf.ast)
+  }
+  let cfg = @builtins.default_eval_config(limits~).with_package_deps(graph.deps)
+  let raw = @eval.eval_files_with_config(cue_files, cfg)
+  let checked = match validate_cue_value(raw, cfg) {
+    Ok(v) => v
+    Err(errs) => return Err(DiffCueErrors(tag_cue_errors(pkg.raw, errs)))
+  }
+  match select_single_cue_value(checked, def_name_opt) {
+    Ok(v) => Ok(v)
+    Err(err) => Err(DiffCueErrors([{ file: pkg.raw, err, }]))
+  }
+}
+
+///|
+fn eval_compiled_schema_cue_text(
+  cue_src : String,
+  display : String,
+  def_name_opt : String?,
+  fallback_to_schema_def : Bool,
+  limits : @eval.EvalLimits,
+) -> Result[@eval.Value, DiffSideErr] {
+  let cfg = @builtins.default_eval_config(limits~)
+  let raw = @eval.eval_source_with_config(cue_src, cfg)
+  let checked = match validate_cue_value(raw, cfg) {
+    Ok(v) => v
+    Err(errs) => return Err(DiffCueErrors(tag_cue_errors(display, errs)))
+  }
+  match checked {
+    Struct(s) =>
+      match def_name_opt {
+        Some(name) =>
+          match lookup_field_flexible_cli(s, name) {
+            Some(v) => Ok(v)
+            None =>
+              if fallback_to_schema_def {
+                match lookup_field_flexible_cli(s, "#Schema") {
+                  Some(v) => Ok(v)
+                  None =>
+                    Err(
+                      DiffCueErrors([
+                        {
+                          file: display,
+                          err: @eval.CueError::new(
+                            UndefinedRef,
+                            "definition `#Schema` not found in compiled schema",
+                          ),
+                        },
+                      ]),
+                    )
+                }
+              } else {
+                Err(
+                  DiffCueErrors([
+                    {
+                      file: display,
+                      err: @eval.CueError::new(
+                        UndefinedRef,
+                        "definition `\{name}` not found in schema",
+                      ),
+                    },
+                  ]),
+                )
+              }
+          }
+        None =>
+          match lookup_field_flexible_cli(s, "#Schema") {
+            Some(v) => Ok(v)
+            None =>
+              Err(
+                DiffCueErrors([
+                  {
+                    file: display,
+                    err: @eval.CueError::new(
+                      UndefinedRef,
+                      "definition `#Schema` not found in compiled schema",
+                    ),
+                  },
+                ]),
+              )
+          }
+      }
+    _ =>
+      Err(
+        DiffCueErrors([
+          {
+            file: display,
+            err: @eval.CueError::new(
+              InvalidArg,
+              "compiled schema did not evaluate to a struct",
+            ),
+          },
+        ]),
+      )
+  }
+}
+
+///|
+fn eval_diff_loaded_to_value(
+  loaded : LoadedInput,
+  eff_fmt : @compat.SchemaFormat,
+  def_name_opt : String?,
+  fs : @modsys.ModuleFs?,
+  cwd : String,
+  limits : @eval.EvalLimits,
+  byte_budget : ByteBudget,
+) -> Result[@eval.Value, DiffSideErr] {
+  let resolved_fmt : @compat.SchemaFormat = match eff_fmt {
+    Auto =>
+      if @codec.is_openapi_document(loaded.content, limits~) {
+        OpenApi
+      } else {
+        match loaded.spec.kind {
+          Cue => Cue
+          Json | Yaml => JsonSchema
+        }
+      }
+    explicit => explicit
+  }
+  match resolved_fmt {
+    OpenApi =>
+      match def_name_opt {
+        Some(raw_name) => {
+          let stripped = strip_hash_prefix_cli(raw_name)
+          match @codec.import_openapi_schema_map(loaded.content, limits~) {
+            Ok(pairs) => {
+              let mut found_src : String? = None
+              for pair in pairs {
+                if pair.0 == stripped || pair.0 == raw_name {
+                  found_src = Some(pair.1)
+                  break
+                }
+              }
+              match found_src {
+                Some(cue_src) =>
+                  eval_compiled_schema_cue_text(
+                    cue_src,
+                    loaded.spec.display,
+                    None,
+                    true,
+                    limits,
+                  )
+                None =>
+                  Err(
+                    DiffCueErrors([
+                      {
+                        file: loaded.spec.display,
+                        err: @eval.CueError::new(
+                          UndefinedRef,
+                          "schema `\{stripped}` not found in OpenAPI components.schemas",
+                        ),
+                      },
+                    ]),
+                  )
+              }
+            }
+            Err(errs) =>
+              Err(DiffCueErrors(tag_cue_errors(loaded.spec.display, errs)))
+          }
+        }
+        None =>
+          match @codec.import_openapi_schema_map(loaded.content, limits~) {
+            Ok(pairs) =>
+              if pairs.length() == 1 {
+                eval_compiled_schema_cue_text(
+                  pairs[0].1,
+                  loaded.spec.display,
+                  None,
+                  true,
+                  limits,
+                )
+              } else if pairs.is_empty() {
+                Err(
+                  DiffCueErrors([
+                    {
+                      file: loaded.spec.display,
+                      err: @eval.CueError::new(
+                        InvalidArg,
+                        "no schemas found in OpenAPI document",
+                      ),
+                    },
+                  ]),
+                )
+              } else {
+                Err(
+                  DiffCueErrors([
+                    {
+                      file: loaded.spec.display,
+                      err: @eval.CueError::new(
+                        InvalidArg,
+                        "multiple OpenAPI schemas found; specify -d <name> to select which schema to compare",
+                      ),
+                    },
+                  ]),
+                )
+              }
+            Err(errs) =>
+              Err(DiffCueErrors(tag_cue_errors(loaded.spec.display, errs)))
+          }
+      }
+    JsonSchema => {
+      let json_text = match
+        @codec.validate_strict_json(loaded.content, limits~) {
+        Ok(_) => loaded.content
+        Err(_) =>
+          match @codec.parse_yaml_value(loaded.content, limits~) {
+            Ok(val) =>
+              match @codec.export_json_value(val, limits~) {
+                Ok(j) => j
+                Err(errs) =>
+                  return Err(
+                    DiffCueErrors(tag_cue_errors(loaded.spec.display, errs)),
+                  )
+              }
+            Err(_) => loaded.content
+          }
+      }
+      match @codec.import_json_schema(json_text, limits~) {
+        Ok(cue_src) =>
+          eval_compiled_schema_cue_text(
+            cue_src,
+            loaded.spec.display,
+            def_name_opt,
+            true,
+            limits,
+          )
+        Err(errs) =>
+          Err(DiffCueErrors(tag_cue_errors(loaded.spec.display, errs)))
+      }
+    }
+    Auto | Cue => {
+      let ast = match parse_cue_loaded(loaded) {
+        Ok(f) => f
+        Err(te) => return Err(DiffCueErrors([te]))
+      }
+      let deps = if loaded.spec.is_stdin {
+        []
+      } else {
+        match
+          resolve_explicit_cue_deps(
+            fs,
+            [loaded],
+            [ast],
+            cwd,
+            limits,
+            byte_budget,
+          ) {
+          Ok(d) => d
+          Err(errs) =>
+            return Err(
+              DiffModFail(ModuleErrors(errs, mod_errors_exit_code(errs))),
+            )
+        }
+      }
+      let cfg = @builtins.default_eval_config(limits~).with_package_deps(deps)
+      let raw = @eval.eval_files_with_config([ast], cfg)
+      let checked = match validate_cue_value(raw, cfg) {
+        Ok(v) => v
+        Err(errs) =>
+          return Err(DiffCueErrors(tag_cue_errors(loaded.spec.display, errs)))
+      }
+      match select_single_cue_value(checked, def_name_opt) {
+        Ok(v) => Ok(v)
+        Err(err) => Err(DiffCueErrors([{ file: loaded.spec.display, err, }]))
+      }
+    }
+  }
+}
+
+///|
+fn check_pkg_diff_format(
+  raw : String,
+  flag_name : String,
+  fmt : @compat.SchemaFormat,
+) -> String? {
+  match fmt {
+    Auto | Cue => None
+    JsonSchema =>
+      Some(
+        "\{flag_name} 'json-schema' cannot be used with CUE package directory target '\{raw}'",
+      )
+    OpenApi =>
+      Some(
+        "\{flag_name} 'openapi' cannot be used with CUE package directory target '\{raw}'",
+      )
+  }
+}
+
+///|
+fn eval_mixed_pkg_and_file(
+  mfs : @modsys.ModuleFs,
+  pkg : PackageTarget,
+  pkg_raw : String,
+  pkg_flag_name : String,
+  pkg_fmt : @compat.SchemaFormat,
+  file_raw : String,
+  file_fmt : @compat.SchemaFormat,
+  pkg_is_old : Bool,
+  def_name_opt : String?,
+  io : CliIo,
+  cwd : String,
+  limits : @eval.EvalLimits,
+  byte_budget : ByteBudget,
+) -> Result[@compat.CompatReport, Int32] {
+  match check_pkg_diff_format(pkg_raw, pkg_flag_name, pkg_fmt) {
+    Some(msg) => return Err(exit_with_stderr(io, msg, 2))
+    None => ()
+  }
+  match check_target_dir_ready(mfs, pkg, cwd) {
+    Err(msg) => return Err(exit_with_stderr(io, msg, 2))
+    Ok(_) => ()
+  }
+  let (file_spec, file_eff_fmt) = match
+    classify_diff_input(file_raw, file_fmt) {
+    Ok(pair) => pair
+    Err(msg) => return Err(exit_with_stderr(io, msg, 2))
+  }
+  let file_loaded = match read_input_with_budget(file_spec, io, byte_budget) {
+    Ok(item) => item
+    Err((code, io_err)) =>
+      return Err(
+        exit_with_stderr(io, format_io_error(file_spec.display, io_err), code),
+      )
+  }
+  let pkg_val = match
+    eval_diff_pkg_to_value(mfs, pkg, def_name_opt, cwd, limits, byte_budget) {
+    Ok(v) => v
+    Err(err) => return Err(exit_diff_side_err(io, err))
+  }
+  let file_val = match
+    eval_diff_loaded_to_value(
+      file_loaded,
+      file_eff_fmt,
+      def_name_opt,
+      Some(mfs),
+      cwd,
+      limits,
+      byte_budget,
+    ) {
+    Ok(v) => v
+    Err(err) => return Err(exit_diff_side_err(io, err))
+  }
+  let (old_val, new_val, old_label, new_label) = if pkg_is_old {
+    (pkg_val, file_val, pkg.dir_part, file_spec.display)
+  } else {
+    (file_val, pkg_val, file_spec.display, pkg.dir_part)
+  }
+  match @compat.diff_values(old_val, new_val, old_label~, new_label~, limits~) {
+    Ok(r) => Ok(r)
+    Err(errs) =>
+      Err(
+        if write_cue_errors_stderr(io, tag_cue_errors("", errs)) {
+          1
+        } else {
+          2
+        },
+      )
+  }
+}
+
+///|
+fn run_diff_schema(
+  args : Array[String],
+  io : CliIo,
+  limits : @eval.EvalLimits,
+  fs : @modsys.ModuleFs?,
+  cwd : String,
+) -> Int32 {
+  let mut def_name_opt : String? = None
+  let mut report_format : DiffReportFormat = DiffText
+  let mut old_format : @compat.SchemaFormat = Auto
+  let mut new_format : @compat.SchemaFormat = Auto
+  let mut fail_on_breaking = false
+  let mut indent : Int32 = 2
+  let mut indent_explicit = false
+  let mut out_path_opt : String? = None
+  let raw_files : Array[String] = []
+  let mut end_flags = false
+  let idx : Ref[Int32] = { val: 0, }
+  while idx.val < args.length() {
+    let arg = args[idx.val]
+    if !end_flags && arg == "--" {
+      end_flags = true
+      idx.val += 1
+      continue
+    }
+    if !end_flags && arg.length() > 1 && arg.has_prefix("-") {
+      let (flag, inline_val) = split_flag_eq(arg)
+      match flag {
+        "-h" | "--help" => {
+          if inline_val is Some(_) {
+            let _ = write_stderr_line(
+              io,
+              "flag '\{flag}' does not take a value",
+            )
+            return 2
+          }
+          return write_stdout_checked(io, subcommand_help_text("diff-schema"))
+        }
+        "-d" | "--def" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              if v == "--" {
+                let _ = write_stderr_line(
+                  io,
+                  "missing argument for flag '\{flag}'",
+                )
+                return 2
+              } else if v.is_empty() {
+                let _ = write_stderr_line(
+                  io,
+                  "empty definition name for flag '\{flag}'",
+                )
+                return 2
+              } else if has_nul_byte(v) {
+                let _ = write_stderr_line(
+                  io, "invalid definition name containing NUL byte",
+                )
+                return 2
+              } else {
+                def_name_opt = Some(v)
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--format" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_diff_report_format(v) {
+                Some(fmt) => report_format = fmt
+                None => {
+                  let _ = write_stderr_line(
+                    io,
+                    "invalid --format '\{v}' (expected text, json, or sarif)",
+                  )
+                  return 2
+                }
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--old-format" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_diff_schema_format(v) {
+                Some(fmt) => old_format = fmt
+                None => {
+                  let _ = write_stderr_line(
+                    io,
+                    "invalid --old-format '\{v}' (expected auto, cue, json-schema, or openapi)",
+                  )
+                  return 2
+                }
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--new-format" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_diff_schema_format(v) {
+                Some(fmt) => new_format = fmt
+                None => {
+                  let _ = write_stderr_line(
+                    io,
+                    "invalid --new-format '\{v}' (expected auto, cue, json-schema, or openapi)",
+                  )
+                  return 2
+                }
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--fail-on-breaking" => {
+          if inline_val is Some(_) {
+            let _ = write_stderr_line(
+              io, "flag '--fail-on-breaking' does not take a value",
+            )
+            return 2
+          }
+          fail_on_breaking = true
+        }
+        "--indent" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_nonneg_int(v) {
+                Some(n) => {
+                  indent = n
+                  indent_explicit = true
+                }
+                None => {
+                  let _ = write_stderr_line(
+                    io,
+                    "invalid --indent value '\{v}' (expected non-negative integer)",
+                  )
+                  return 2
+                }
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "-o" | "--out" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              if v == "--" {
+                let _ = write_stderr_line(
+                  io,
+                  "missing argument for flag '\{flag}'",
+                )
+                return 2
+              } else if v.is_empty() {
+                let _ = write_stderr_line(
+                  io,
+                  "empty output path for flag '\{flag}'",
+                )
+                return 2
+              } else if has_nul_byte(v) {
+                let _ = write_stderr_line(
+                  io, "invalid output path containing NUL byte",
+                )
+                return 2
+              } else {
+                out_path_opt = Some(v)
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        _ => {
+          let _ = write_stderr_line(
+            io,
+            "unknown flag '\{flag}' for diff-schema",
+          )
+          return 2
+        }
+      }
+    } else {
+      raw_files.push(arg)
+    }
+    idx.val += 1
+  }
+  if indent_explicit && report_format == DiffText {
+    let _ = write_stderr_line(
+      io, "--indent is only supported with --format json or --format sarif",
+    )
+    return 2
+  }
+  if raw_files.length() != 2 {
+    let _ = write_stderr_line(
+      io,
+      "diff-schema requires exactly 2 schema arguments (<OLD> <NEW>), got \{raw_files.length()}",
+    )
+    return 2
+  }
+  let old_raw = raw_files[0]
+  let new_raw = raw_files[1]
+  if has_nul_byte(old_raw) || has_nul_byte(new_raw) {
+    let _ = write_stderr_line(io, "invalid path containing NUL byte")
+    return 2
+  }
+  if has_nul_byte(cwd) {
+    let _ = write_stderr_line(io, "cwd contains NUL byte")
+    return 2
+  }
+  let old_pkg_opt = match parse_package_arg_opt(old_raw, fs, cwd) {
+    Ok(p) => p
+    Err((code, msg)) => return exit_with_stderr(io, msg, code)
+  }
+  let new_pkg_opt = match parse_package_arg_opt(new_raw, fs, cwd) {
+    Ok(p) => p
+    Err((code, msg)) => return exit_with_stderr(io, msg, code)
+  }
+  let byte_budget = ByteBudget::new(limits.max_source_bytes)
+  let report_res : Result[@compat.CompatReport, Array[@eval.CueError]] = match
+    (old_pkg_opt, new_pkg_opt, fs) {
+    (Some(old_pkg), Some(new_pkg), Some(mfs)) => {
+      match check_pkg_diff_format(old_raw, "--old-format", old_format) {
+        Some(msg) => return exit_with_stderr(io, msg, 2)
+        None => ()
+      }
+      match check_pkg_diff_format(new_raw, "--new-format", new_format) {
+        Some(msg) => return exit_with_stderr(io, msg, 2)
+        None => ()
+      }
+      match check_target_dir_ready(mfs, old_pkg, cwd) {
+        Err(msg) => return exit_with_stderr(io, msg, 2)
+        Ok(_) => ()
+      }
+      match check_target_dir_ready(mfs, new_pkg, cwd) {
+        Err(msg) => return exit_with_stderr(io, msg, 2)
+        Ok(_) => ()
+      }
+      @compat.diff_packages(
+        mfs,
+        old_pkg.dir_part,
+        new_pkg.dir_part,
+        def_name?=def_name_opt,
+        old_pkg?=old_pkg.pkg_qual,
+        new_pkg?=new_pkg.pkg_qual,
+        cwd~,
+        limits=remaining_mod_limits(limits, byte_budget),
+      )
+    }
+    (None, None, _) => {
+      let (old_spec, old_eff_fmt) = match
+        classify_diff_input(old_raw, old_format) {
+        Ok(pair) => pair
+        Err(msg) => return exit_with_stderr(io, msg, 2)
+      }
+      let (new_spec, new_eff_fmt) = match
+        classify_diff_input(new_raw, new_format) {
+        Ok(pair) => pair
+        Err(msg) => return exit_with_stderr(io, msg, 2)
+      }
+      if old_spec.is_stdin && new_spec.is_stdin {
+        return exit_with_stderr(
+          io, "stdin cannot be specified more than once", 2,
+        )
+      }
+      let old_loaded = match read_input_with_budget(old_spec, io, byte_budget) {
+        Ok(item) => item
+        Err((code, io_err)) =>
+          return exit_with_stderr(
+            io,
+            format_io_error(old_spec.display, io_err),
+            code,
+          )
+      }
+      let new_loaded = match read_input_with_budget(new_spec, io, byte_budget) {
+        Ok(item) => item
+        Err((code, io_err)) =>
+          return exit_with_stderr(
+            io,
+            format_io_error(new_spec.display, io_err),
+            code,
+          )
+      }
+      let old_uses_modsys = fs is Some(_) &&
+        !old_spec.is_stdin &&
+        (old_eff_fmt == Cue || (old_eff_fmt == Auto && old_spec.kind == Cue)) &&
+        cue_source_has_non_stdlib_import(old_loaded.content)
+      let new_uses_modsys = fs is Some(_) &&
+        !new_spec.is_stdin &&
+        (new_eff_fmt == Cue || (new_eff_fmt == Auto && new_spec.kind == Cue)) &&
+        cue_source_has_non_stdlib_import(new_loaded.content)
+      if old_uses_modsys || new_uses_modsys {
+        let old_val = match
+          eval_diff_loaded_to_value(
+            old_loaded, old_eff_fmt, def_name_opt, fs, cwd, limits, byte_budget,
+          ) {
+          Ok(v) => v
+          Err(err) => return exit_diff_side_err(io, err)
+        }
+        let new_val = match
+          eval_diff_loaded_to_value(
+            new_loaded, new_eff_fmt, def_name_opt, fs, cwd, limits, byte_budget,
+          ) {
+          Ok(v) => v
+          Err(err) => return exit_diff_side_err(io, err)
+        }
+        @compat.diff_values(
+          old_val,
+          new_val,
+          old_label=old_spec.display,
+          new_label=new_spec.display,
+          limits~,
+        )
+      } else {
+        let opts : @compat.DiffOptions = {
+          old_format: old_eff_fmt,
+          new_format: new_eff_fmt,
+          def_name: def_name_opt,
+          old_label: old_spec.display,
+          new_label: new_spec.display,
+          limits,
+        }
+        @compat.diff_schemas(
+          old_loaded.content,
+          new_loaded.content,
+          options=opts,
+        )
+      }
+    }
+    (Some(old_pkg), None, Some(mfs)) =>
+      match
+        eval_mixed_pkg_and_file(
+          mfs, old_pkg, old_raw, "--old-format", old_format, new_raw, new_format,
+          true, def_name_opt, io, cwd, limits, byte_budget,
+        ) {
+        Ok(r) => Ok(r)
+        Err(code) => return code
+      }
+    (None, Some(new_pkg), Some(mfs)) =>
+      match
+        eval_mixed_pkg_and_file(
+          mfs, new_pkg, new_raw, "--new-format", new_format, old_raw, old_format,
+          false, def_name_opt, io, cwd, limits, byte_budget,
+        ) {
+        Ok(r) => Ok(r)
+        Err(code) => return code
+      }
+    (_, _, None) =>
+      return exit_with_stderr(
+        io, "package directory targets require a filesystem", 2,
+      )
+  }
+  let report = match report_res {
+    Ok(r) => r
+    Err(errs) => {
+      let tagged = tag_cue_errors("", errs)
+      return if write_cue_errors_stderr(io, tagged) { 1 } else { 2 }
+    }
+  }
+  let raw_rendered = match report_format {
+    DiffText => @compat.format_text(report)
+    DiffJson => @compat.format_json(report, indent~)
+    DiffSarif => @compat.format_sarif(report, indent~)
+  }
+  let rendered = if raw_rendered.has_suffix("\n") {
+    raw_rendered
+  } else {
+    raw_rendered + "\n"
+  }
+  let write_code = write_output_file_or_stdout(io, out_path_opt, rendered)
+  if write_code != 0 {
+    return write_code
+  }
+  if fail_on_breaking && !report.compatible {
+    1
+  } else {
+    0
+  }
+}
+
+///|
 /// Runs the pure CueSmith CLI command dispatcher on `args` (subcommand + flags
 /// + paths, with `argv[0]` stripped by the caller) using `io` callbacks.
 ///
@@ -2915,6 +3968,7 @@ pub fn run_cli(
     "trim" => run_trim(rest, io, eff_limits, fs, cwd)
     "import-schema" => run_import_schema(rest, io, eff_limits)
     "export-schema" => run_export_schema(rest, io, eff_limits, fs, cwd)
+    "diff-schema" => run_diff_schema(rest, io, eff_limits, fs, cwd)
     "version" | "--version" | "-V" =>
       if !rest.is_empty() {
         let _ = write_stderr_line(

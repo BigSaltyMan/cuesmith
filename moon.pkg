@@ -5,4 +5,5 @@ import {
   "BigSaltyMan/cuesmith/builtins",
   "BigSaltyMan/cuesmith/modsys",
   "BigSaltyMan/cuesmith/trim",
+  "BigSaltyMan/cuesmith/compat",
 }

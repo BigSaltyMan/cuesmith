@@ -1,0 +1,123 @@
+openapi: "3.0.3"
+info:
+  title: Order Service API
+  version: "2.0.0"
+x-owner: commerce-platform
+paths:
+  /orders:
+    post:
+      summary: Create an order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Order"
+      responses:
+        "201":
+          description: Created order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+components:
+  schemas:
+    Money:
+      type: object
+      additionalProperties: false
+      x-owner: commerce-platform
+      required:
+        - amount
+        - currency
+      properties:
+        amount:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+          example: 49.95
+        currency:
+          type: string
+          enum:
+            - USD
+            - EUR
+            - GBP
+          example: GBP
+    LineItem:
+      type: object
+      additionalProperties: false
+      required:
+        - sku
+        - quantity
+        - unitPrice
+      properties:
+        sku:
+          type: string
+          pattern: "^[A-Z0-9-]+$"
+          minLength: 3
+          maxLength: 32
+          example: "SKU-1042"
+        quantity:
+          type: integer
+          minimum: 2
+          maximum: 1000
+          example: 2
+        unitPrice:
+          $ref: "#/components/schemas/Money"
+    Order:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - status
+        - currency
+        - items
+        - total
+      properties:
+        id:
+          type: string
+          pattern: "^ord-[a-z0-9]{6,24}$"
+          example: "ord-a1b2c3d4"
+        status:
+          type: string
+          enum:
+            - CONFIRMED
+            - SHIPPED
+          example: CONFIRMED
+        currency:
+          type: string
+          enum:
+            - USD
+            - EUR
+            - GBP
+          example: USD
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/LineItem"
+        total:
+          $ref: "#/components/schemas/Money"
+        cancelReason:
+          type: string
+          nullable: false
+        notes:
+          type: string
+          maxLength: 500
+          example: "Leave at front desk"
+    AuditMeta:
+      type: object
+      additionalProperties: false
+      x-audit-tier: standard
+      required:
+        - createdBy
+        - createdAt
+      properties:
+        createdBy:
+          type: string
+          minLength: 1
+        createdAt:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        traceId:
+          type: string
+          nullable: true

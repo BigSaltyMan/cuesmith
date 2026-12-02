@@ -43,7 +43,7 @@ All subcommands accept `-h` / `--help`, `--flag=value` syntax, and `--` to termi
 
 ### Directory & Module Package Targets (`cue.mod`)
 
-`eval`, `vet`, `export`, `def`, `export-schema`, and `trim` accept CUE directory/package targets in addition to individual files and stdin:
+`eval`, `vet`, `export`, `def`, `export-schema`, `trim`, and `diff-schema` accept CUE directory/package targets in addition to individual files and stdin:
 
 - `cuesmith export ./app` — discovers `cue.mod/module.cue` upward, unifies all `package app` `.cue` files in `./app` (plus matching-package ancestor files within the module), and resolves cross-package local and vendored (`cue.mod/pkg/...`) imports.
 - `cuesmith eval ./multi:alpha`, `cuesmith export ./multi:beta` — selects a specific package when a directory contains multiple CUE packages.
@@ -51,6 +51,7 @@ All subcommands accept `-h` / `--help`, `--flag=value` syntax, and `--` to termi
 - `cuesmith vet ./schema data.json` / `cuesmith vet -d "#Service" ./schema data.json` — validates JSON/YAML data inputs against a module package schema.
 - `cuesmith def ./schema` / `cuesmith export-schema -d "#Service" ./schema` — emits normalized definitions or JSON Schema Draft 2020-12 from a module package.
 - `cuesmith trim --check ./app` / `cuesmith trim --write ./app` — removes redundant concrete fields in `./app` while keeping ancestor-inherited files and imported dependencies read-only.
+- `cuesmith diff-schema --fail-on-breaking ./v1 ./v2` — evaluates two `cue.mod` package directories and reports backward-compatibility changes.
 
 ### `cuesmith eval`
 
@@ -177,6 +178,41 @@ cuesmith export-schema -d "#Service" ./schema
 cuesmith export-schema --indent 0 - < schema.cue
 ```
 
+### `cuesmith diff-schema`
+
+Compare two schemas (**CUE**, **JSON Schema Draft-07 / 2020-12**, **OpenAPI 3.0 / 3.1 JSON & YAML**, or two `cue.mod` package directories) for backward compatibility using CueSmith's lattice subsumption engine (`@eval.subsumes`) and emit human-readable text, structured JSON, or **SARIF 2.1.0** for CI code-scanning gates.
+
+```text
+cuesmith diff-schema [-d|--def NAME] [--format text|json|sarif] [--old-format auto|cue|json-schema|openapi] [--new-format auto|cue|json-schema|openapi] [--fail-on-breaking] [--indent N] [-o|--out FILE] <OLD> <NEW>
+```
+
+- `-d`, `--def NAME`: target CUE definition (e.g. `-d "#Service"`) or OpenAPI schema name (leading `#` is stripped when matching `components.schemas`). Required when comparing a multi-schema OpenAPI document against a single CUE or JSON Schema target.
+- `--format text|json|sarif`: report output format (default: `text`).
+- `--old-format auto|cue|json-schema|openapi`: override input format detection for `<OLD>` (default: `auto`). Directory package targets reject explicit non-`auto`/non-`cue` overrides with exit code `2`.
+- `--new-format auto|cue|json-schema|openapi`: override input format detection for `<NEW>` (default: `auto`).
+- `--fail-on-breaking`: exit with code `1` whenever any breaking change is detected (`!report.compatible`). Report output (stdout or `-o`) is written **before** returning exit code `1` so CI pipelines retain the full JSON/SARIF report alongside the non-zero gate status.
+- `--indent N`: non-negative integer JSON indentation width (default: `2`); valid only with `--format json` or `--format sarif` (rejected with `--format text` -> exit `2`).
+- `-o`, `--out FILE`: atomically write the report to `FILE` after analysis succeeds (leaving any existing file untouched on failure).
+- `<OLD> <NEW>`: requires **exactly two** positional targets (`.cue`, `.json`, `.yaml`/`.yml`, `cue:`/`json:`/`yaml:` prefixes, at most one `-` stdin, or two `cue.mod` package targets such as `./v1 ./v2`). Fewer or more than 2 positional args, duplicate stdin, invalid formats, or missing/symlink targets exit `2`.
+
+Examples:
+
+```sh
+# Human-readable OpenAPI 3.0.3 compatibility report
+cuesmith diff-schema examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
+
+# Structured JSON report
+cuesmith diff-schema --format json examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
+
+# SARIF 2.1.0 CI gate writing report.sarif atomically and exiting 1 on breaking changes
+cuesmith diff-schema --format sarif --fail-on-breaking -o report.sarif \
+  examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
+
+# Cross-format CUE vs JSON Schema and cue.mod directory package diffs
+cuesmith diff-schema --fail-on-breaking testdata/compat/cue_v1.cue testdata/compat/jsonschema_v2_compat.json
+cuesmith diff-schema --fail-on-breaking ./v1 ./v2
+```
+
 ### `cuesmith version` and `cuesmith help`
 
 - `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith 0.1.0` to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
@@ -188,9 +224,9 @@ cuesmith export-schema --indent 0 - < schema.cue
 
 | Exit Code | Meaning |
 | --- | --- |
-| `0` | Success (`vet` passed, `eval`/`export`/`def`/`import-schema`/`export-schema` produced output, `fmt`/`trim` succeeded or `--check` found no drift, `version`/`help`). |
-| `1` | Language, data, module-eval, schema-translation, trim-proof, or limit error: CUE/JSON/YAML syntax error, evaluation/unification/bounds/regex/closedness conflict, incomplete concrete check, cross-package `ImportCycle` / hidden-field / manifest / missing-import / ambiguous-package diagnostic, fail-closed `import-schema`/`export-schema` diagnostic (unsupported keyword/construct, unknown dialect, missing `-d` definition, invalid definition name), `trim` initial-eval/equivalence-proof failure, `ResourceLimit` (source bytes, AST nodes, eval steps, depth, disjunction branches, output bytes, `> MAX_CLI_FILES`, `DEFAULT_MAX_TRIM_PROBES`, or `ModLimits`), `InvalidUtf8` input bytes, or `fmt --check` / `trim --check` detecting drift. |
-| `2` | CLI usage or host I/O error: missing subcommand, unknown command/flag, conflicting flags (e.g. `trim --check --write`), `trim --write -`, missing or invalid flag value, invalid `:pkg` qualifier (`app:`), unsupported file extension, non-CUE input to `eval`/`def`/`fmt`/`trim`/`export-schema`, non-JSON input or wrong input count to `import-schema`, missing inputs to `vet`/`export-schema`, duplicate stdin (`-`), embedded NUL byte in path, missing file or directory (`NotFound`), path traversal (`../escape`), directory passed to `fmt` or file-only position, symlink / Windows reparse point rejection, or OS read/write/atomic-rename `IoFailure`. |
+| `0` | Success (`vet` passed, `eval`/`export`/`def`/`import-schema`/`export-schema` produced output, `diff-schema` completed without `--fail-on-breaking` or with zero breaking changes, `fmt`/`trim` succeeded or `--check` found no drift, `version`/`help`). |
+| `1` | Language, data, module-eval, schema-translation, schema-compatibility, trim-proof, or limit error: CUE/JSON/YAML syntax error, evaluation/unification/bounds/regex/closedness conflict, incomplete concrete check, cross-package `ImportCycle` / hidden-field / manifest / missing-import / ambiguous-package diagnostic, fail-closed `import-schema`/`export-schema`/`diff-schema` schema error (unsupported keyword/construct, unknown dialect, missing `-d` definition, invalid definition name, external `$ref` or unguarded `$ref` cycle), `diff-schema --fail-on-breaking` when any breaking change is detected, `trim` initial-eval/equivalence-proof failure, `ResourceLimit` (source bytes, AST nodes, eval steps, depth, disjunction branches, output bytes, `> MAX_CLI_FILES`, `DEFAULT_MAX_TRIM_PROBES`, or `ModLimits`), `InvalidUtf8` input bytes, or `fmt --check` / `trim --check` detecting drift. |
+| `2` | CLI usage or host I/O error: missing subcommand, unknown command/flag, conflicting flags (e.g. `trim --check --write`), `trim --write -`, `diff-schema` with `!= 2` positional arguments or `--indent` combined with `--format text`, invalid `--format`/`--old-format`/`--new-format`, missing or invalid flag value, invalid `:pkg` qualifier (`app:`), unsupported file extension, non-CUE input to `eval`/`def`/`fmt`/`trim`/`export-schema`, non-JSON input or wrong input count to `import-schema`, missing inputs to `vet`/`export-schema`, duplicate stdin (`-`), embedded NUL byte in path, missing file or directory (`NotFound`), path traversal (`../escape`), directory passed to `fmt` or file-only position, symlink / Windows reparse point rejection, or OS read/write/atomic-rename `IoFailure`. |
 
 ---
 
@@ -274,7 +310,7 @@ When multiple JSON or YAML data files are passed to `cuesmith vet`, each data fi
 
 ### Native CLI End-to-End Tests
 
-Builds a fresh release binary and executes all 10 real-subprocess E2E suites (meta/usage, `eval`, `vet`, `export`, `def` validator round-trip, `fmt` comments/idempotence/symlink safety, Unicode/UTF-8/oversized/error edges, `import-schema`/`export-schema` round-trip & atomic write safety, `cue.mod` multi-package module resolution & symlink rejection, and `trim` stdout/`--diff`/`--check`/`--write`/multi-file/`cue.mod`/guardrails):
+Builds a fresh release binary and executes all **11** real-subprocess E2E suites (meta/usage, `eval`, `vet`, `export`, `def` validator round-trip, `fmt` comments/idempotence/symlink safety, Unicode/UTF-8/oversized/error edges, `import-schema`/`export-schema` round-trip & atomic write safety, `cue.mod` multi-package module resolution & symlink rejection, `trim` stdout/`--diff`/`--check`/`--write`/multi-file/`cue.mod`/guardrails, and `diff-schema` OpenAPI/CUE/JSON Schema/mixed/package/SARIF 2.1.0 & atomic `-o` gate):
 
 ```sh
 python3 scripts/test_cli_native.py

@@ -1,0 +1,775 @@
+///|
+fn eval_compat_val(src : String) -> @eval.Value raise {
+  let cfg = @builtins.default_eval_config()
+  let v = @eval.eval_source_with_config(src, cfg)
+  let errs = @eval.collect_errors(v)
+  if !errs.is_empty() {
+    fail("unexpected eval error: \{errs[0].format()}")
+  }
+  v
+}
+
+///|
+fn assert_subsumes_invariant(
+  old_val : @eval.Value,
+  new_val : @eval.Value,
+  report : @compat.CompatReport,
+) -> Unit raise {
+  let cfg = @builtins.default_eval_config()
+  let budget = @eval.EvalBudget::new(cfg.limits)
+  let sub = @eval.subsumes_with_options(
+    new_val,
+    old_val,
+    budget,
+    validator?=cfg.validator_resolver,
+  ).unwrap()
+  assert_eq(report.compatible, sub)
+  assert_eq(report.compatible, report.breaking_count == 0)
+  let mut b_count : Int32 = 0
+  let mut c_count : Int32 = 0
+  let mut i_count : Int32 = 0
+  for ch in report.changes {
+    match ch.severity {
+      Breaking => b_count += 1
+      Compatible => c_count += 1
+      Info => i_count += 1
+    }
+  }
+  assert_eq(report.breaking_count, b_count)
+  assert_eq(report.compatible_count, c_count)
+  assert_eq(report.info_count, i_count)
+}
+
+///|
+fn has_change_at(
+  report : @compat.CompatReport,
+  path : Array[String],
+  kind : @compat.ChangeKind,
+) -> Bool {
+  for ch in report.changes {
+    if ch.path == path && ch.kind == kind {
+      return true
+    }
+  }
+  false
+}
+
+///|
+test "diff_values verifies backward-compatibility invariant across struct, list, bounds, regex, and defaults" {
+  let old_v = eval_compat_val(
+    (
+      #|close({
+      #|  req_keep: int & >=1 & <=10
+      #|  opt_to_req?: string
+      #|  req_to_opt: bool
+      #|  removed: string
+      #|  code: string & =~"^[a-z]+$"
+      #|  status: "a" | "b"
+      #|  timeout: *30 | int & >=1 & <=300
+      #|  items: [string, ...string]
+      #|})
+    ),
+  )
+  let new_v = eval_compat_val(
+    (
+      #|close({
+      #|  req_keep: int & >=2 & <=10
+      #|  opt_to_req: string
+      #|  req_to_opt?: bool
+      #|  added_req: int
+      #|  added_opt?: int
+      #|  code: string & =~"^[a-z]{3}$"
+      #|  status: "b" | "c"
+      #|  timeout: *60 | int & >=1 & <=300
+      #|  items: [string, string, ...string]
+      #|})
+    ),
+  )
+  let report = @compat.diff_values(old_v, new_v, old_label="v1", new_label="v2").unwrap()
+  assert_subsumes_invariant(old_v, new_v, report)
+  assert_false(report.compatible)
+  assert_true(has_change_at(report, ["req_keep"], BoundsTightened))
+  assert_true(has_change_at(report, ["opt_to_req"], FieldBecameRequired))
+  assert_true(has_change_at(report, ["req_to_opt"], FieldBecameOptional))
+  assert_true(has_change_at(report, ["removed"], FieldRemoved))
+  assert_true(has_change_at(report, ["added_req"], RequiredFieldAdded))
+  assert_true(has_change_at(report, ["added_opt"], OptionalFieldAdded))
+  assert_true(has_change_at(report, ["code"], RegexTightened))
+  assert_true(has_change_at(report, ["status"], EnumValueRemoved))
+  assert_true(has_change_at(report, ["status"], EnumValueAdded))
+  assert_true(has_change_at(report, ["timeout"], DefaultChanged))
+  assert_true(has_change_at(report, ["items"], ListLengthTightened))
+}
+
+///|
+test "diff_values compatible widening cases match subsumes" {
+  let old_v = eval_compat_val(
+    (
+      #|close({
+      #|  count: int & >=5 & <=20
+      #|  kind: int
+      #|  tag: "v1" | "v2"
+      #|  msg: *"hello" | string
+      #|  raw: bytes & >='a'
+      #|  tuple: [int, string]
+      #|})
+    ),
+  )
+  let new_v = eval_compat_val(
+    (
+      #|{
+      #|  count: int & >=0 & <=100
+      #|  kind: number
+      #|  tag: string
+      #|  msg: *"world" | string
+      #|  raw: bytes
+      #|  tuple: [int, ...string | int]
+      #|  extra?: bool
+      #|}
+    ),
+  )
+  let report = @compat.diff_values(old_v, new_v).unwrap()
+  assert_subsumes_invariant(old_v, new_v, report)
+  assert_true(report.compatible)
+  assert_eq(report.breaking_count, 0)
+  assert_true(has_change_at(report, [], StructOpened))
+  assert_true(has_change_at(report, ["count"], BoundsWidened))
+  assert_true(has_change_at(report, ["kind"], TypeWidened))
+  assert_true(has_change_at(report, ["tag"], TypeWidened))
+  assert_true(has_change_at(report, ["msg"], DefaultChanged))
+  assert_true(has_change_at(report, ["raw"], BoundsWidened))
+  assert_true(has_change_at(report, ["tuple"], ListWidened))
+  assert_true(has_change_at(report, ["extra"], OptionalFieldAdded))
+}
+
+///|
+test "diff_values handles identical values, struct closing, nullable pairs, and open-struct optional constraints" {
+  let same = eval_compat_val("{ a: string, b?: int }")
+  let same_report = @compat.diff_values(same, same).unwrap()
+  assert_subsumes_invariant(same, same, same_report)
+  assert_true(same_report.compatible)
+  assert_eq(same_report.changes, [])
+
+  let open_s = eval_compat_val("{ a: string }")
+  let closed_s = eval_compat_val("close({ a: string })")
+  let close_report = @compat.diff_values(open_s, closed_s).unwrap()
+  assert_subsumes_invariant(open_s, closed_s, close_report)
+  assert_false(close_report.compatible)
+  assert_true(has_change_at(close_report, [], StructClosed))
+
+  // Adding optional typed field to an open struct restricts previously unconstrained field
+  let open_opt = eval_compat_val("{ a: string, b?: int }")
+  let open_opt_report = @compat.diff_values(open_s, open_opt).unwrap()
+  assert_subsumes_invariant(open_s, open_opt, open_opt_report)
+  assert_false(open_opt_report.compatible)
+  assert_true(has_change_at(open_opt_report, ["b"], ConstraintAdded))
+
+  // Nullable bounds tightening
+  let null_old = eval_compat_val("{ n: (int & >=1) | null }")
+  let null_new = eval_compat_val("{ n: (int & >=10) | null }")
+  let null_report = @compat.diff_values(null_old, null_new).unwrap()
+  assert_subsumes_invariant(null_old, null_new, null_report)
+  assert_false(null_report.compatible)
+  assert_true(has_change_at(null_report, ["n"], BoundsTightened))
+
+  // Pattern constraints
+  let pat_old = eval_compat_val("{ [string]: int }")
+  let pat_new = eval_compat_val("{ [string]: int & >0 }")
+  let pat_report = @compat.diff_values(pat_old, pat_new).unwrap()
+  assert_subsumes_invariant(pat_old, pat_new, pat_report)
+  assert_false(pat_report.compatible)
+}
+
+///|
+test "diff_schemas handles examples/schema-compat-gate CUE Deployment fixture" {
+  let v1 =
+    #|#Deployment: close({
+    #|	name: string & =~"^[a-z][a-z0-9-]{1,62}$"
+    #|	replicas: int & >=1 & <=50
+    #|	region: "us-east-1" | "eu-west-1"
+    #|	timeout: *30 | int & >=1 & <=300
+    #|})
+  let v2 =
+    #|#Deployment: close({
+    #|	name: string & =~"^[a-z][a-z0-9-]{1,62}$"
+    #|	replicas: int & >=2 & <=50
+    #|	region: "us-east-1" | "eu-west-1" | "ap-southeast-1"
+    #|	timeout: *60 | int & >=1 & <=300
+    #|	owner: string
+    #|	dryRun?: bool
+    #|})
+  let opts : @compat.DiffOptions = {
+    ..@compat.DiffOptions::default(),
+    old_label: "examples/schema-compat-gate/schema-v1.cue",
+    new_label: "examples/schema-compat-gate/schema-v2.cue",
+  }
+  let report = @compat.diff_schemas(v1, v2, options=opts).unwrap()
+  assert_false(report.compatible)
+  assert_eq(report.breaking_count, 2)
+  assert_eq(report.compatible_count, 3)
+  assert_true(has_change_at(report, ["replicas"], BoundsTightened))
+  assert_true(has_change_at(report, ["owner"], RequiredFieldAdded))
+  assert_true(has_change_at(report, ["region"], EnumValueAdded))
+  assert_true(has_change_at(report, ["dryRun"], OptionalFieldAdded))
+  assert_true(has_change_at(report, ["timeout"], DefaultChanged))
+
+  let sarif = @compat.format_sarif(report)
+  assert_true(@codec.validate_strict_json(sarif) is Ok(_))
+  assert_true(sarif.contains("\"version\": \"2.1.0\""))
+  assert_true(sarif.contains("\"name\": \"CueSmith\""))
+  assert_true(sarif.contains("\"fullyQualifiedName\": \"replicas\""))
+  assert_true(sarif.contains("\"fullyQualifiedName\": \"owner\""))
+}
+
+///|
+test "diff_schemas handles testdata/compat CUE and JSON Schema fixtures and cross-format equivalence" {
+  let cue_v1 =
+    #|import (
+    #|	"math"
+    #|	"strings"
+    #|)
+    #|
+    #|#Schema: close({
+    #|	id: number & math.MultipleOf(1) & >=1
+    #|	name: string & strings.MinRunes(1) & strings.MaxRunes(64)
+    #|	tier?: "free" | "pro"
+    #|})
+  let cue_v2_breaking =
+    #|import (
+    #|	"math"
+    #|	"strings"
+    #|)
+    #|
+    #|#Schema: close({
+    #|	id: number & math.MultipleOf(1) & >=10
+    #|	name: string & strings.MinRunes(1) & strings.MaxRunes(32)
+    #|	tier?: "pro"
+    #|	email: string
+    #|})
+  let cue_v2_compat =
+    #|import (
+    #|	"math"
+    #|	"strings"
+    #|)
+    #|
+    #|#Schema: close({
+    #|	id: number & math.MultipleOf(1) & >=0
+    #|	name: string & strings.MinRunes(1)
+    #|	tier?: "free" | "pro" | "enterprise"
+    #|	note?: string
+    #|})
+
+  let js_v1 =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "title": "Account",
+    #|  "type": "object",
+    #|  "additionalProperties": false,
+    #|  "required": ["id", "name"],
+    #|  "properties": {
+    #|    "id": { "type": "integer", "minimum": 1 },
+    #|    "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+    #|    "tier": { "type": "string", "enum": ["free", "pro"] }
+    #|  }
+    #|}
+  let js_v2_breaking =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "title": "Account",
+    #|  "type": "object",
+    #|  "additionalProperties": false,
+    #|  "required": ["id", "name", "email"],
+    #|  "properties": {
+    #|    "id": { "type": "integer", "minimum": 10 },
+    #|    "name": { "type": "string", "minLength": 1, "maxLength": 32 },
+    #|    "tier": { "type": "string", "enum": ["pro"] },
+    #|    "email": { "type": "string" }
+    #|  }
+    #|}
+  let js_v2_compat =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "title": "Account",
+    #|  "type": "object",
+    #|  "additionalProperties": false,
+    #|  "required": ["id", "name"],
+    #|  "properties": {
+    #|    "id": { "type": "integer", "minimum": 0 },
+    #|    "name": { "type": "string", "minLength": 1 },
+    #|    "tier": { "type": "string", "enum": ["free", "pro", "enterprise"] },
+    #|    "note": { "type": "string" }
+    #|  }
+    #|}
+
+  let r_cue_brk = @compat.diff_schemas(cue_v1, cue_v2_breaking).unwrap()
+  assert_false(r_cue_brk.compatible)
+  assert_true(has_change_at(r_cue_brk, ["id"], BoundsTightened))
+  assert_true(has_change_at(r_cue_brk, ["name"], BoundsTightened))
+  assert_true(has_change_at(r_cue_brk, ["tier"], EnumValueRemoved))
+  assert_true(has_change_at(r_cue_brk, ["email"], RequiredFieldAdded))
+
+  let r_cue_ok = @compat.diff_schemas(cue_v1, cue_v2_compat).unwrap()
+  assert_true(r_cue_ok.compatible)
+  assert_eq(r_cue_ok.breaking_count, 0)
+  assert_true(has_change_at(r_cue_ok, ["id"], BoundsWidened))
+  assert_true(has_change_at(r_cue_ok, ["name"], ConstraintRelaxed))
+  assert_true(has_change_at(r_cue_ok, ["tier"], EnumValueAdded))
+  assert_true(has_change_at(r_cue_ok, ["note"], OptionalFieldAdded))
+
+  let r_js_brk = @compat.diff_schemas(js_v1, js_v2_breaking).unwrap()
+  assert_false(r_js_brk.compatible)
+  assert_true(has_change_at(r_js_brk, ["id"], BoundsTightened))
+  assert_true(has_change_at(r_js_brk, ["name"], BoundsTightened))
+  assert_true(has_change_at(r_js_brk, ["tier"], EnumValueRemoved))
+  assert_true(has_change_at(r_js_brk, ["email"], RequiredFieldAdded))
+
+  let r_js_ok = @compat.diff_schemas(js_v1, js_v2_compat).unwrap()
+  assert_true(r_js_ok.compatible)
+  assert_eq(r_js_ok.breaking_count, 0)
+
+  // Cross-format: JSON Schema v1 vs equivalent CUE v1
+  let r_cross_eq = @compat.diff_schemas(js_v1, cue_v1).unwrap()
+  assert_true(r_cross_eq.compatible)
+  assert_eq(r_cross_eq.changes, [])
+}
+
+///|
+test "diff_schemas handles OpenAPI 3.0 JSON and 3.1 YAML fixtures and mixed def_name selection" {
+  let oa_v1 =
+    #|{
+    #|  "openapi": "3.0.3",
+    #|  "info": { "title": "Auth Service API", "version": "1.0.0" },
+    #|  "paths": {},
+    #|  "components": {
+    #|    "schemas": {
+    #|      "User": {
+    #|        "type": "object",
+    #|        "additionalProperties": false,
+    #|        "required": ["id", "role"],
+    #|        "properties": {
+    #|          "id": { "type": "integer", "minimum": 1 },
+    #|          "role": { "type": "string", "enum": ["viewer", "editor"] },
+    #|          "bio": { "type": "string", "nullable": true },
+    #|          "score": { "type": "number", "minimum": 0, "exclusiveMinimum": true }
+    #|        }
+    #|      },
+    #|      "Session": {
+    #|        "type": "object",
+    #|        "additionalProperties": false,
+    #|        "required": ["token", "user"],
+    #|        "properties": {
+    #|          "token": { "type": "string", "minLength": 16 },
+    #|          "ttlSeconds": { "type": "integer", "minimum": 60 },
+    #|          "user": { "$ref": "#/components/schemas/User" }
+    #|        }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  let oa_v2_brk =
+    #|{
+    #|  "openapi": "3.0.3",
+    #|  "info": { "title": "Auth Service API", "version": "2.0.0" },
+    #|  "paths": {},
+    #|  "components": {
+    #|    "schemas": {
+    #|      "User": {
+    #|        "type": "object",
+    #|        "additionalProperties": false,
+    #|        "required": ["id", "role", "email"],
+    #|        "properties": {
+    #|          "id": { "type": "integer", "minimum": 10 },
+    #|          "role": { "type": "string", "enum": ["editor"] },
+    #|          "bio": { "type": "string", "nullable": false },
+    #|          "score": { "type": "number", "minimum": 1, "exclusiveMinimum": false },
+    #|          "email": { "type": "string" }
+    #|        }
+    #|      },
+    #|      "Session": {
+    #|        "type": "object",
+    #|        "additionalProperties": false,
+    #|        "required": ["token", "user"],
+    #|        "properties": {
+    #|          "token": { "type": "string", "minLength": 16 },
+    #|          "ttlSeconds": { "type": "integer", "minimum": 120 },
+    #|          "user": { "$ref": "#/components/schemas/User" }
+    #|        }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  let oa_v2_ok =
+    #|openapi: "3.1.0"
+    #|info:
+    #|  title: Auth Service API
+    #|  version: "1.1.0"
+    #|paths: {}
+    #|components:
+    #|  schemas:
+    #|    User:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required:
+    #|        - id
+    #|        - role
+    #|      properties:
+    #|        id:
+    #|          type: integer
+    #|          minimum: 0
+    #|        role:
+    #|          type: string
+    #|          enum:
+    #|            - viewer
+    #|            - editor
+    #|            - admin
+    #|        bio:
+    #|          type:
+    #|            - string
+    #|            - "null"
+    #|        score:
+    #|          type: number
+    #|          minimum: 0
+    #|        nickname:
+    #|          type: string
+    #|    Session:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required:
+    #|        - token
+    #|        - user
+    #|      properties:
+    #|        token:
+    #|          type: string
+    #|        ttlSeconds:
+    #|          type: integer
+    #|          minimum: 30
+    #|        user:
+    #|          $ref: "#/components/schemas/User"
+    #|        scopes:
+    #|          type: array
+    #|          items:
+    #|            type: string
+    #|    AuditInfo:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required:
+    #|        - actor
+    #|      properties:
+    #|        actor:
+    #|          type: string
+    #|
+
+  let r_oa_brk = @compat.diff_schemas(oa_v1, oa_v2_brk).unwrap()
+  assert_false(r_oa_brk.compatible)
+  assert_true(has_change_at(r_oa_brk, ["User", "id"], BoundsTightened))
+  assert_true(has_change_at(r_oa_brk, ["User", "role"], EnumValueRemoved))
+  assert_true(has_change_at(r_oa_brk, ["User", "bio"], TypeNarrowed))
+  assert_true(has_change_at(r_oa_brk, ["User", "score"], BoundsTightened))
+  assert_true(has_change_at(r_oa_brk, ["User", "email"], RequiredFieldAdded))
+  assert_true(
+    has_change_at(r_oa_brk, ["Session", "ttlSeconds"], BoundsTightened),
+  )
+
+  let r_oa_ok = @compat.diff_schemas(oa_v1, oa_v2_ok).unwrap()
+  assert_true(r_oa_ok.compatible)
+  assert_eq(r_oa_ok.breaking_count, 0)
+  assert_true(has_change_at(r_oa_ok, ["AuditInfo"], OptionalFieldAdded))
+  assert_true(has_change_at(r_oa_ok, ["User", "id"], BoundsWidened))
+  assert_true(has_change_at(r_oa_ok, ["User", "role"], EnumValueAdded))
+  assert_true(has_change_at(r_oa_ok, ["User", "nickname"], OptionalFieldAdded))
+  assert_true(has_change_at(r_oa_ok, ["Session", "token"], ConstraintRelaxed))
+  assert_true(has_change_at(r_oa_ok, ["Session", "scopes"], OptionalFieldAdded))
+
+  // Mixed OpenAPI (>1 schemas) vs CUE without def_name returns InvalidArg
+  let cue_user =
+    #|import "math"
+    #|#User: close({
+    #|  id: number & math.MultipleOf(1) & >=1
+    #|  role: "viewer" | "editor"
+    #|  bio?: string | null
+    #|  score?: number & >0
+    #|})
+  let err_mixed = @compat.diff_schemas(oa_v1, cue_user)
+  match err_mixed {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) =>
+      fail("expected InvalidArg for multi-schema OpenAPI without def_name")
+  }
+
+  // With def_name="#User", OpenAPI strips '#' and matches User vs #User cleanly
+  let opts_user : @compat.DiffOptions = {
+    ..@compat.DiffOptions::default(),
+    def_name: Some("#User"),
+  }
+  let r_mixed_ok = @compat.diff_schemas(oa_v1, cue_user, options=opts_user).unwrap()
+  assert_true(r_mixed_ok.compatible)
+
+  // Missing def_name returns UndefinedRef
+  let opts_missing : @compat.DiffOptions = {
+    ..@compat.DiffOptions::default(),
+    def_name: Some("MissingSchema"),
+  }
+  match @compat.diff_schemas(oa_v1, oa_v2_brk, options=opts_missing) {
+    Err(errs) => assert_eq(errs[0].kind, UndefinedRef)
+    Ok(_) => fail("expected UndefinedRef for missing OpenAPI schema")
+  }
+}
+
+///|
+test "diff_schemas handles examples/schema-compat-gate OpenAPI v1 vs v2" {
+  let oa1 =
+    #|openapi: "3.0.3"
+    #|info:
+    #|  title: Order Service API
+    #|  version: "1.0.0"
+    #|components:
+    #|  schemas:
+    #|    Money:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [amount, currency]
+    #|      properties:
+    #|        amount:
+    #|          type: number
+    #|          minimum: 0
+    #|          exclusiveMinimum: true
+    #|        currency:
+    #|          type: string
+    #|          enum: [USD, EUR]
+    #|    LineItem:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [sku, quantity, unitPrice]
+    #|      properties:
+    #|        sku:
+    #|          type: string
+    #|          minLength: 3
+    #|          maxLength: 32
+    #|        quantity:
+    #|          type: integer
+    #|          minimum: 1
+    #|          maximum: 1000
+    #|        unitPrice:
+    #|          $ref: "#/components/schemas/Money"
+    #|    Order:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [id, status, items, total]
+    #|      properties:
+    #|        id:
+    #|          type: string
+    #|        status:
+    #|          type: string
+    #|          enum: [PENDING, CONFIRMED, SHIPPED]
+    #|        items:
+    #|          type: array
+    #|          minItems: 1
+    #|          items:
+    #|            $ref: "#/components/schemas/LineItem"
+    #|        total:
+    #|          $ref: "#/components/schemas/Money"
+    #|        cancelReason:
+    #|          type: string
+    #|          nullable: true
+    #|        legacyId:
+    #|          type: string
+    #|
+  let oa2 =
+    #|openapi: "3.0.3"
+    #|info:
+    #|  title: Order Service API
+    #|  version: "2.0.0"
+    #|components:
+    #|  schemas:
+    #|    Money:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [amount, currency]
+    #|      properties:
+    #|        amount:
+    #|          type: number
+    #|          minimum: 0
+    #|          exclusiveMinimum: true
+    #|        currency:
+    #|          type: string
+    #|          enum: [USD, EUR, GBP]
+    #|    LineItem:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [sku, quantity, unitPrice]
+    #|      properties:
+    #|        sku:
+    #|          type: string
+    #|          minLength: 3
+    #|          maxLength: 32
+    #|        quantity:
+    #|          type: integer
+    #|          minimum: 2
+    #|          maximum: 1000
+    #|        unitPrice:
+    #|          $ref: "#/components/schemas/Money"
+    #|    Order:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [id, status, currency, items, total]
+    #|      properties:
+    #|        id:
+    #|          type: string
+    #|        status:
+    #|          type: string
+    #|          enum: [CONFIRMED, SHIPPED]
+    #|        currency:
+    #|          type: string
+    #|          enum: [USD, EUR, GBP]
+    #|        items:
+    #|          type: array
+    #|          minItems: 1
+    #|          items:
+    #|            $ref: "#/components/schemas/LineItem"
+    #|        total:
+    #|          $ref: "#/components/schemas/Money"
+    #|        cancelReason:
+    #|          type: string
+    #|          nullable: false
+    #|        notes:
+    #|          type: string
+    #|          maxLength: 500
+    #|    AuditMeta:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [createdBy]
+    #|      properties:
+    #|        createdBy:
+    #|          type: string
+    #|
+  let report = @compat.diff_schemas(oa1, oa2).unwrap()
+  assert_false(report.compatible)
+  assert_true(has_change_at(report, ["AuditMeta"], OptionalFieldAdded))
+  assert_true(has_change_at(report, ["Money", "currency"], EnumValueAdded))
+  assert_true(has_change_at(report, ["LineItem", "quantity"], BoundsTightened))
+  assert_true(has_change_at(report, ["Order", "currency"], RequiredFieldAdded))
+  assert_true(has_change_at(report, ["Order", "status"], EnumValueRemoved))
+  assert_true(has_change_at(report, ["Order", "legacyId"], FieldRemoved))
+  assert_true(has_change_at(report, ["Order", "cancelReason"], TypeNarrowed))
+  assert_true(has_change_at(report, ["Order", "notes"], OptionalFieldAdded))
+}
+
+///|
+test "diff_schemas format detection handles plain JSON {}, YAML JSON Schema, and CUE brace structs" {
+  // Plain JSON {} parses as JSON Schema (Top) vs empty object JSON Schema
+  let r_empty = @compat.diff_schemas("{}", "{\"type\":\"object\"}").unwrap()
+  assert_false(r_empty.compatible)
+  assert_true(has_change_at(r_empty, [], TypeNarrowed))
+
+  let r_empty_same = @compat.diff_schemas("{}", "{}").unwrap()
+  assert_true(r_empty_same.compatible)
+  assert_eq(r_empty_same.changes, [])
+
+  // YAML JSON Schema vs JSON Schema
+  let yaml_js =
+    #|type: object
+    #|additionalProperties: false
+    #|required:
+    #|  - id
+    #|properties:
+    #|  id:
+    #|    type: integer
+    #|    minimum: 1
+    #|
+  let json_js =
+    #|{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":1}}}
+  let r_yaml = @compat.diff_schemas(yaml_js, json_js).unwrap()
+  assert_true(r_yaml.compatible)
+  assert_eq(r_yaml.changes, [])
+
+  // CUE brace struct is NOT misdetected as JSON Schema
+  let cue_brace_1 = "{ a: string, b: int & >=1 }"
+  let cue_brace_2 = "{ a: string, b: int & >=5 }"
+  let r_brace = @compat.diff_schemas(cue_brace_1, cue_brace_2).unwrap()
+  assert_false(r_brace.compatible)
+  assert_true(has_change_at(r_brace, ["b"], BoundsTightened))
+}
+
+///|
+test "diff_packages compares CUE modules via MemoryFs" {
+  let mem = @modsys.MemoryFs::from_files([
+    ("cue.mod/module.cue", "module: \"example.com/app\"\n"),
+    ("common/types.cue", "package common\n#Port: int & >=1 & <=65535\n"),
+    (
+      "v1/service.cue", "package v1\nimport \"example.com/app/common\"\n#Service: close({\n  port: common.#Port\n  mode: \"http\" | \"https\"\n})\n",
+    ),
+    (
+      "v2/service.cue", "package v2\nimport \"example.com/app/common\"\n#Service: close({\n  port: common.#Port & >=1024\n  mode: \"http\" | \"https\" | \"grpc\"\n  tls?: bool\n})\n",
+    ),
+  ])
+  let fs = mem.to_module_fs()
+  let report = @compat.diff_packages(fs, "./v1", "./v2", def_name="#Service").unwrap()
+  assert_false(report.compatible)
+  assert_true(has_change_at(report, ["port"], BoundsTightened))
+  assert_true(has_change_at(report, ["mode"], EnumValueAdded))
+  assert_true(has_change_at(report, ["tls"], OptionalFieldAdded))
+
+  // Also test without def_name (single #Service def auto-selected)
+  let report_auto = @compat.diff_packages(fs, "./v1", "./v2").unwrap()
+  assert_eq(report_auto.changes, report.changes)
+}
+
+///|
+test "format_text, format_json, and format_sarif emit valid deterministic outputs" {
+  let report = @compat.diff_schemas(
+    "#S: close({ a: int & >=1 })",
+    "#S: close({ a: int & >=5, b: string })",
+    options={
+      ..@compat.DiffOptions::default(),
+      old_label: "old.cue",
+      new_label: "new.cue",
+    },
+  ).unwrap()
+  let text = @compat.format_text(report)
+  assert_true(text.contains("Compatibility: BREAKING"))
+  assert_true(text.contains("[BREAKING] (CS006) a:"))
+  assert_true(text.contains("[BREAKING] (CS001) b:"))
+
+  let json_indented = @compat.format_json(report, indent=2)
+  let json_compact = @compat.format_json(report, indent=0)
+  assert_true(@codec.validate_strict_json(json_indented) is Ok(_))
+  assert_true(@codec.validate_strict_json(json_compact) is Ok(_))
+  assert_false(json_compact.contains("\n"))
+  assert_true(json_indented.contains("\"compatible\": false"))
+  assert_true(json_indented.contains("\"breaking_count\": 2"))
+
+  let sarif_indented = @compat.format_sarif(report, indent=2)
+  let sarif_compact = @compat.format_sarif(report, indent=0)
+  assert_true(@codec.validate_strict_json(sarif_indented) is Ok(_))
+  assert_true(@codec.validate_strict_json(sarif_compact) is Ok(_))
+  assert_true(
+    sarif_indented.contains(
+      "\"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\"",
+    ),
+  )
+  assert_true(sarif_indented.contains("\"uri\": \"new.cue\""))
+  assert_true(sarif_indented.contains("\"ruleId\": \"CS001\""))
+  assert_true(sarif_indented.contains("\"ruleId\": \"CS006\""))
+
+  // Empty changes text check
+  let eq_report = @compat.diff_schemas("{ a: int }", "{ a: int }").unwrap()
+  let eq_text = @compat.format_text(eq_report)
+  assert_true(eq_text.contains("Compatibility: COMPATIBLE"))
+  assert_true(eq_text.contains("No schema changes detected."))
+}
+
+///|
+test "diff_schemas enforces EvalLimits budget" {
+  let tight : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 2,
+  }
+  let opts : @compat.DiffOptions = {
+    ..@compat.DiffOptions::default(),
+    limits: tight,
+  }
+  match @compat.diff_schemas("{ a: 1, b: 2 }", "{ a: 1, b: 3 }", options=opts) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit under tiny max_eval_steps")
+  }
+}

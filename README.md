@@ -27,12 +27,14 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
 - **9 Global Built-ins & 11 Standard Library Packages (`builtins`)**
   - Global built-ins: `len`, `close`, `and`, `or`, `div`, `mod`, `quo`, `rem`, `matchN`.
   - Standard library: `strings`, `list`, `math`, `struct`, `regexp`, `encoding/json`, `encoding/yaml`, `encoding/base64`, `encoding/hex`, `net`, and `time`.
-- **Validation, Codecs & Bidirectional JSON Schema (`codec`)**
-  - Strict RFC 8259 JSON (`vet_json`, `export_json`), single-document YAML 1.2 Core Schema (`vet_yaml`, `export_yaml`), concreteness checking (`check_concrete`), canonical evaluated-value formatting (`format_value`), and fail-closed bidirectional **JSON Schema Draft-07 / Draft 2020-12 ↔ CUE** (`import_json_schema`, `export_json_schema`).
+- **Validation, Codecs, JSON Schema & OpenAPI 3.0/3.1 (`codec`)**
+  - Strict RFC 8259 JSON (`vet_json`, `export_json`), single-document YAML 1.2 Core Schema (`vet_yaml`, `export_yaml`), concreteness checking (`check_concrete`), canonical evaluated-value formatting (`format_value`), fail-closed bidirectional **JSON Schema Draft-07 / Draft 2020-12 ↔ CUE** (`import_json_schema`, `export_json_schema`), and fail-closed **OpenAPI 3.0 / 3.1 JSON & YAML** `components.schemas` compilation (`codec/openapi.mbt`: `is_openapi_document`, `import_openapi_schemas`, `import_openapi_schema_map`, normalizing `nullable`, boolean `exclusiveMinimum`/`exclusiveMaximum`, and `#/components/schemas/...` `$ref`s).
+- **Schema Compatibility & SARIF 2.1.0 Gate (`compat`)**
+  - Subsumes-backed backward-compatibility analyzer (`diff_schemas`, `diff_values`, `diff_packages`, `format_text`, `format_json`, `format_sarif` SARIF 2.1.0, `SchemaFormat`, `ChangeSeverity`, `ChangeKind` `CS001`–`CS022`) across CUE, JSON Schema, OpenAPI 3.0/3.1, and `cue.mod` package directories, enforcing the soundness invariant tied to `@eval.subsumes`.
 - **Module System & Cross-Package Imports (`modsys`)**
   - Sandboxed `ModuleFs` & deterministic `MemoryFs` package resolution (`cue.mod/module.cue` upward discovery, directory package aggregation, `:pkg` qualifiers, ancestor directory inheritance, vendored `cue.mod/{pkg,gen,usr}/...` resolution, package-private `_hidden` stripping, `ImportCycle` diagnostics, and fail-closed symlink/traversal/resource guardrails).
 - **Pure 3-Target `cli` + Standalone Native `cuesmith` Binary**
-  - Target-agnostic CLI dispatcher (`BigSaltyMan/cuesmith/cli`, published in the library package and tested on `wasm-gc`, `js`, and `native`) plus a zero-dependency native executable (`cmd/cuesmith`) providing `eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `version`, and `help` (including directory/`cue.mod` package targets such as `./app` and `./multi:alpha`).
+  - Target-agnostic CLI dispatcher (`BigSaltyMan/cuesmith/cli`, published in the library package and tested on `wasm-gc`, `js`, and `native`) plus a zero-dependency native executable (`cmd/cuesmith`) providing `eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema` (`text|json|sarif`, `--fail-on-breaking`, `--old-format`, `--new-format`, `-d`, `--indent`, `-o`), `version`, and `help` (including directory/`cue.mod` package targets such as `./app` and `./multi:alpha`).
 - **Zero-Backend Browser CueSmith Web IDE**
   - Offline ES Module build (`cmd/studio` → `examples/web-ide`) executing inside a Module Web Worker with Live `vet` & Export, a 5-state Lattice Convergence Inspector, JSON Schema ↔ CUE conversion, and 4 adversarial guardrail stress presets.
 - **Differential Oracle Verified Against Official `cue v0.12.1`**
@@ -57,7 +59,7 @@ import {
 }
 ```
 
-The published package includes all 8 pure 3-target library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `modsys`, `trim`, `builtins`, `codec`, `cli`, each with a locked `.mbti` interface) and excludes native/JS host entrypoints under `cmd/` so downstream `wasm-gc`, `js`, and `native` consumers build cleanly without target-specific stubs.
+The published package includes all **9** pure 3-target library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `modsys`, `trim`, `codec`, `builtins`, `compat`, `cli`, each with a locked `.mbti` interface) and excludes native/JS host entrypoints under `cmd/` so downstream `wasm-gc`, `js`, and `native` consumers build cleanly without target-specific stubs.
 
 ---
 
@@ -199,7 +201,10 @@ fn demo_format_and_schema() -> Unit {
 | `@cuesmith.export_json(sources, limits?, indent?)` | Unify CUE sources and emit deterministic RFC 8259 JSON |
 | `@cuesmith.export_yaml(sources, limits?)` | Unify CUE sources and emit deterministic YAML 1.2 Core Schema |
 | `@cuesmith.import_json_schema(schema_json, def_name?, limits?)` | Import JSON Schema Draft-07 / Draft 2020-12 into self-contained CUE |
+| `@cuesmith.import_openapi_schemas(source, schema_name?, limits?)` | Import OpenAPI 3.0 / 3.1 JSON or YAML `components.schemas` into CUE definitions |
 | `@cuesmith.export_json_schema(cue_source, def_name?, limits?, indent?)` | Export CUE definitions/values to JSON Schema Draft 2020-12 |
+| `@cuesmith.diff_schema(old_source, new_source, options?)` | Compare two CUE, JSON Schema, or OpenAPI 3.0/3.1 schemas for backward compatibility (`@compat.CompatReport`) |
+| `@cuesmith.diff_schema_values(old_val, new_val, old_label?, new_label?, limits?)` | Compare two evaluated `@eval.Value` schemas for backward compatibility (`@compat.CompatReport`) |
 | `@cuesmith.format_value(val)` | Render an evaluated `@eval.Value` as canonical CUE text |
 
 ---
@@ -243,6 +248,11 @@ Core subcommands (see the full [CLI Reference](https://github.com/BigSaltyMan/cu
 "$BIN" import-schema examples/json-schema-import/service.schema.json -d "#Service" -o /tmp/service.cue
 "$BIN" vet -d "#Service" /tmp/service.cue examples/json-schema-import/valid.json
 "$BIN" export-schema -d "#Service" /tmp/service.cue
+
+# Schema compatibility & SARIF 2.1.0 CI gate (OpenAPI, CUE, JSON Schema, cue.mod)
+"$BIN" diff-schema examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
+"$BIN" diff-schema --format sarif --fail-on-breaking -o /tmp/compat.sarif \
+  examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
 ```
 
 ---
@@ -268,14 +278,15 @@ Open `http://127.0.0.1:8080/` in any modern browser. See [`examples/web-ide`](ht
 - [`examples/k8s-template`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/k8s-template) — Multi-environment Kubernetes `Deployment` base schema + `staging`/`prod` overlays exported to YAML/JSON.
 - [`examples/json-schema-import`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/json-schema-import) — Draft 2020-12 JSON Schema `$defs`/`$ref` import into CUE `#Schema` followed by `vet` validation.
 - [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — Multi-package `cue.mod` module with cross-package schema/defaults imports, multi-file unification, and CLI `export`/`vet`/`def`/`export-schema` workflows.
+- [`examples/schema-compat-gate`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/schema-compat-gate) — OpenAPI 3.0.3 (`openapi-v1.yaml`/`openapi-v2.yaml`) and CUE (`schema-v1.cue`/`schema-v2.cue`) compatibility diffing & SARIF 2.1.0 CI gate (`testdata/compat/` fixtures included in [`testdata/compat`](https://github.com/BigSaltyMan/cuesmith/tree/master/testdata/compat)).
 - [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — Zero-backend browser CueSmith Web IDE powered by `cmd/studio` in a Module Web Worker.
 
 ### Reference Documentation
 
-- [Language Support Matrix & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Spec coverage, `EvalLimits` defaults, JSON Schema Draft-07/2020-12 fail-closed boundaries, and the 302-vector `cue v0.12.1` oracle summary.
-- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — Package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, and CLI layering.
+- [Language Support Matrix & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Spec coverage, `EvalLimits` defaults, JSON Schema Draft-07/2020-12 & OpenAPI 3.0/3.1 fail-closed boundaries, `compat/` analyzer, and the 302-vector `cue v0.12.1` oracle summary.
+- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 9-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `compat` SARIF 2.1.0 engine, and CLI layering.
 - [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 11 stdlib packages.
-- [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands, flags, exit codes, structured `vet --json` schema, and atomic symlink-safe `fmt`.
+- [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`), flags, exit codes, structured `vet --json` schema, and atomic writes.
 - [Changelog](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — Version history and release notes.
 
 ---

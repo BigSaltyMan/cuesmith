@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Account",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "name",
+    "email"
+  ],
+  "properties": {
+    "id": {
+      "type": "integer",
+      "minimum": 10
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32
+    },
+    "tier": {
+      "type": "string",
+      "enum": [
+        "pro"
+      ]
+    },
+    "email": {
+      "type": "string"
+    }
+  }
+}

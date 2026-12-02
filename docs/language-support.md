@@ -1,6 +1,6 @@
 # CueSmith Language Support Matrix
 
-This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.0)** feature-by-feature against the official [CUE Language Specification](https://cuelang.org/docs/reference/spec/), records all exact runtime/parser/regex guardrails, details bidirectional JSON Schema Draft-07 / Draft 2020-12 coverage, and documents every known behavioral difference observed against the pinned official `cue v0.12.1` differential oracle.
+This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.0)** feature-by-feature against the official [CUE Language Specification](https://cuelang.org/docs/reference/spec/), records all exact runtime/parser/regex guardrails, details bidirectional JSON Schema Draft-07 / Draft 2020-12, OpenAPI 3.0/3.1 schema import, and lattice-backed schema compatibility diffing (`compat/`) coverage, and documents every known behavioral difference observed against the pinned official `cue v0.12.1` differential oracle.
 
 **Status Legend**
 
@@ -71,8 +71,9 @@ This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.0)** feature-by-f
 | Remote modules (OCI registries) | Out of Scope | Local `cue.mod/module.cue` and vendored `cue.mod/pkg/...` packages are supported offline; network registry fetches remain out of scope. |
 | Tooling / Workflow layer (`cue cmd`, `tool/*`) | Out of Scope | Pure deterministic evaluation only; zero ambient filesystem/network/exec side effects in the evaluator. |
 | YAML 1.2 codec (`vet_yaml`, `export_yaml`, `encoding/yaml`) | Partial | Single-document YAML 1.2 Core Schema with string mapping keys (`codec/yaml.mbt`). Multi-document streams (`---`/`...`), anchors/aliases (`&`/`*`), merge keys (`<<`), and non-string mapping keys are out of scope and fail closed. |
-| Native CLI (`cuesmith`) | Supported | `eval`, `vet` (with `-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving atomic `fmt` (with `--check`), semantic-equivalence-verified `trim` (with `--diff`, `--check`, `-w`/`--write`), `import-schema`, `export-schema`, `version`, `help`, plus directory/`cue.mod` package targets (`./app`, `./multi:alpha`) — see [`docs/cli.md`](./cli.md). |
+| Native CLI (`cuesmith`) | Supported | `eval`, `vet` (with `-d`, multi-data isolation, `--json`), `export`, `def`, comment-preserving atomic `fmt` (with `--check`), semantic-equivalence-verified `trim` (with `--diff`, `--check`, `-w`/`--write`), `import-schema`, `export-schema`, `diff-schema` (`text`/`json`/`sarif`, `--fail-on-breaking`, `--old-format`/`--new-format`, `-d`, `--indent`, `-o`), `version`, `help`, plus directory/`cue.mod` package targets (`./app`, `./multi:alpha`) — see [`docs/cli.md`](./cli.md). |
 | Redundant field trimming (`trim/`) | Supported | `trim_source`, `trim_against_schema`, `trim_sources`, `trim_package`, `unified_diff`, `@cuesmith.trim`, `@cuesmith.trim_against_schema`: subsumes-verified pruning, duplicate concrete sibling guard, conservative `#Def`/`_hidden`/`?`/`!`/`@attr`/`& {}` preservation, comment-preserving formatting, and mandatory fail-closed post-trim re-parse + re-eval equivalence self-proof. |
+| Schema compatibility & SARIF (`compat/`) | Supported | `diff_schemas`, `diff_values`, `diff_packages`, `format_text`, `format_json`, `format_sarif` (SARIF 2.1.0), `SchemaFormat`, `ChangeSeverity`, `ChangeKind` (`CS001`–`CS022`), `@cuesmith.diff_schema`, `@cuesmith.diff_schema_values`: backward-compatibility invariant enforced via `@eval.subsumes_with_options` across CUE, JSON Schema, and OpenAPI 3.0/3.1 (`testdata/compat/`, `examples/schema-compat-gate/`). |
 
 ---
 
@@ -159,6 +160,20 @@ Exports evaluated CUE values/definitions to deterministic **JSON Schema Draft 20
 - **Fail-closed export boundaries**:
   - Evaluation/runtime errors (`SyntaxError`, `UndefinedRef`, `CycleError`, `ResourceLimit`, `InvalidArg`, `InvalidOp`) always return `Err(errs)`, never `false`.
   - Non-lossless CUE constructs fail closed with `InvalidArg` and exact CUE field path: `Bytes`/`BytesKind`, lexicographic string inequality bounds (`<`/`<=`/`>`/`>=`), unmapped stdlib validators (such as `net.IPv4` or `time.Duration`), `matchN` with count other than `0` or `1`, and non-translatable pattern key constraints or multi-clause closedness rules.
+
+### 3.3 OpenAPI 3.0 / 3.1 Schema Import (`codec/openapi.mbt`)
+
+CueSmith imports `components.schemas` from OpenAPI 3.0.x (mapped to Draft-07) and 3.1.x (mapped to Draft 2020-12) JSON or YAML documents via `is_openapi_document`, `import_openapi_schemas` (`@cuesmith.import_openapi_schemas`), and `import_openapi_schema_map`:
+
+- **Supported features**:
+  - JSON (`parse_strict_json_schema`) and single-document YAML 1.2 (`parse_yaml_node_with_budget`) inputs under `EvalBudget` (duplicate keys, non-string YAML map keys, and `NaN`/`±Inf` floats fail closed).
+  - OpenAPI 3.0 `nullable` (`false` stripped, `true` normalized to `anyOf: [<schema>, {"type": "null"}]`) and OpenAPI 3.0 boolean `exclusiveMinimum` / `exclusiveMaximum` (`true` + `minimum`/`maximum` normalized to numeric Draft 2020-12 bounds; `false` stripped; `true` without base bound fails closed with `InvalidArg`).
+  - Local `#/components/schemas/<Name>` `$ref` resolution (including guarded recursive definitions) and safe stripping of OpenAPI schema annotations (`example`, `xml`, `externalDocs`, `discriminator`, `x-*`).
+- **Fail-closed boundaries**: Swagger `2.0` or missing/unsupported `"openapi"` version, missing `components.schemas`, external/remote/dangling `$ref`, unguarded `$ref` cycles, and all fail-closed JSON Schema boundaries above.
+
+### 3.4 Schema Compatibility Analysis (`compat/`)
+
+`compat/` (`diff_schemas`, `diff_values`, `diff_packages`, `format_text`, `format_json`, `format_sarif`, plus `@cuesmith.diff_schema` / `@cuesmith.diff_schema_values`) classifies evolution changes across `SchemaFormat` (`Auto`, `Cue`, `JsonSchema`, `OpenApi`) into `ChangeSeverity` (`Breaking`, `Compatible`, `Info`) and 22 `ChangeKind` variants (`CS001`–`CS022`), preserving the soundness invariant that `report.compatible` (`report.breaking_count == 0`) holds iff `@eval.subsumes_with_options(new_val, old_val, ...)` returns `Ok(true)`. See `testdata/compat/` and [`examples/schema-compat-gate/`](../examples/schema-compat-gate/README.md).
 
 ---
 

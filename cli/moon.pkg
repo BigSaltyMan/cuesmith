@@ -2,6 +2,7 @@ import {
   "BigSaltyMan/cuesmith",
   "BigSaltyMan/cuesmith/builtins",
   "BigSaltyMan/cuesmith/codec",
+  "BigSaltyMan/cuesmith/compat",
   "BigSaltyMan/cuesmith/eval",
   "BigSaltyMan/cuesmith/modsys",
   "BigSaltyMan/cuesmith/syntax",

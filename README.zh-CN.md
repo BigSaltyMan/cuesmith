@@ -27,12 +27,14 @@
 - **9 个全局内置函数与 11 个标准库包（`builtins`）**
   - 全局内置函数：`len`、`close`、`and`、`or`、`div`、`mod`、`quo`、`rem`、`matchN`。
   - 标准库包：`strings`、`list`、`math`、`struct`、`regexp`、`encoding/json`、`encoding/yaml`、`encoding/base64`、`encoding/hex`、`net`、`time`。
-- **校验、编解码器与双向 JSON Schema（`codec`）**
-  - 严格 RFC 8259 JSON（`vet_json`、`export_json`）、单文档 YAML 1.2 Core Schema（`vet_yaml`、`export_yaml`）、具体性检查（`check_concrete`）、规范值渲染（`format_value`），以及严格 fail-closed 的双向 **JSON Schema Draft-07 / Draft 2020-12 ↔ CUE** 转换（`import_json_schema`、`export_json_schema`）。
+- **校验、编解码器、JSON Schema 与 OpenAPI 3.0/3.1（`codec`）**
+  - 严格 RFC 8259 JSON（`vet_json`、`export_json`）、单文档 YAML 1.2 Core Schema（`vet_yaml`、`export_yaml`）、具体性检查（`check_concrete`）、规范值渲染（`format_value`）、严格 fail-closed 的双向 **JSON Schema Draft-07 / Draft 2020-12 ↔ CUE** 转换（`import_json_schema`、`export_json_schema`），以及 fail-closed 的 **OpenAPI 3.0 / 3.1 JSON 与 YAML** `components.schemas` 编译器（`codec/openapi.mbt`：`is_openapi_document`、`import_openapi_schemas`、`import_openapi_schema_map`，规范化 `nullable`、布尔型 `exclusiveMinimum`/`exclusiveMaximum` 与 `#/components/schemas/...` `$ref`）。
+- **Schema 兼容性分析与 SARIF 2.1.0 门禁（`compat`）**
+  - 基于 `@eval.subsumes` 不变量的向后兼容性分析引擎（`diff_schemas`、`diff_values`、`diff_packages`、`format_text`、`format_json`、`format_sarif` SARIF 2.1.0、`SchemaFormat`、`ChangeSeverity`、`ChangeKind` `CS001`–`CS022`），统一覆盖 CUE、JSON Schema、OpenAPI 3.0/3.1 与 `cue.mod` 多包目录。
 - **模块系统与跨包导入（`modsys`）**
   - 沙箱化 `ModuleFs` 与确定性 `MemoryFs` 包解析：支持向上查找 `cue.mod/module.cue`、目录级包聚合、`:pkg` 限定符、祖先目录包继承、`cue.mod/{pkg,gen,usr}/...` vendored 依赖解析、包私有 `_hidden` 剥离、`ImportCycle` 诊断，以及 fail-closed 符号链接/路径穿越/资源护栏。
 - **纯三端 `cli` 分发器与独立原生 `cuesmith` 可执行文件**
-  - 与目标平台无关的 CLI 分发包（`BigSaltyMan/cuesmith/cli`，随库发布并在 `wasm-gc`/`js`/`native` 三端测试）+ 零外部运行时依赖的原生 CLI（`cmd/cuesmith`），提供 `eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`version` 与 `help`（支持 `./app`、`./multi:alpha` 等目录与 `cue.mod` 包目标）。
+  - 与目标平台无关的 CLI 分发包（`BigSaltyMan/cuesmith/cli`，随库发布并在 `wasm-gc`/`js`/`native` 三端测试）+ 零外部运行时依赖的原生 CLI（`cmd/cuesmith`），提供 `eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`（`text|json|sarif`、`--fail-on-breaking`、`--old-format`、`--new-format`、`-d`、`--indent`、`-o`）、`version` 与 `help`（支持 `./app`、`./multi:alpha` 等目录与 `cue.mod` 包目标）。
 - **零后端浏览器 CueSmith Web IDE**
   - 离线 ES Module 构建产物（`cmd/studio` → `examples/web-ide`），在 Module Web Worker 中隔离运行，内置实时 `vet` 与导出工作台、5 状态值格收敛检视器、JSON Schema ↔ CUE 互转以及 4 个对抗性护栏压测预设。
 - **基于官方 `cue v0.12.1` 的差分预言机验证**
@@ -57,7 +59,7 @@ import {
 }
 ```
 
-Mooncakes 发布包完整包含 8 个纯三端库包（`BigSaltyMan/cuesmith`、`syntax`、`eval`、`modsys`、`trim`、`builtins`、`codec`、`cli`，均锁定 `.mbti` 公共接口），并排除了 `cmd/` 下的原生 C stub 与浏览器 JS 入口，确保下游 `wasm-gc`、`js` 和 `native` 消费方均能零障碍编译通过。
+Mooncakes 发布包完整包含 **9** 个纯三端库包（`BigSaltyMan/cuesmith`、`syntax`、`eval`、`modsys`、`trim`、`codec`、`builtins`、`compat`、`cli`，均锁定 `.mbti` 公共接口），并排除了 `cmd/` 下的原生 C stub 与浏览器 JS 入口，确保下游 `wasm-gc`、`js` 和 `native` 消费方均能零障碍编译通过。
 
 ---
 
@@ -199,7 +201,10 @@ fn demo_format_and_schema() -> Unit {
 | `@cuesmith.export_json(sources, limits?, indent?)` | 统一多个 CUE 源码并导出确定性 RFC 8259 JSON |
 | `@cuesmith.export_yaml(sources, limits?)` | 统一多个 CUE 源码并导出确定性 YAML 1.2 Core Schema |
 | `@cuesmith.import_json_schema(schema_json, def_name?, limits?)` | 将 JSON Schema Draft-07 / Draft 2020-12 导入为自包含 CUE |
+| `@cuesmith.import_openapi_schemas(source, schema_name?, limits?)` | 将 OpenAPI 3.0 / 3.1 JSON 或 YAML `components.schemas` 编译为 CUE 定义 |
 | `@cuesmith.export_json_schema(cue_source, def_name?, limits?, indent?)` | 将 CUE 定义或值导出为 JSON Schema Draft 2020-12 |
+| `@cuesmith.diff_schema(old_source, new_source, options?)` | 跨 CUE / JSON Schema / OpenAPI 3.0/3.1 比对向后兼容性并返回 `@compat.CompatReport` |
+| `@cuesmith.diff_schema_values(old_val, new_val, old_label?, new_label?, limits?)` | 比对两个已求值的 `@eval.Value` Schema 并返回 `@compat.CompatReport` |
 | `@cuesmith.format_value(val)` | 将求值结果 `@eval.Value` 渲染为规范 CUE 文本 |
 
 ---
@@ -243,6 +248,11 @@ $BIN = (python scripts/build_cli.py).Trim()
 "$BIN" import-schema examples/json-schema-import/service.schema.json -d "#Service" -o /tmp/service.cue
 "$BIN" vet -d "#Service" /tmp/service.cue examples/json-schema-import/valid.json
 "$BIN" export-schema -d "#Service" /tmp/service.cue
+
+# Schema 兼容性检查与 SARIF 2.1.0 CI 门禁（支持 OpenAPI / CUE / JSON Schema / cue.mod）
+"$BIN" diff-schema examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
+"$BIN" diff-schema --format sarif --fail-on-breaking -o /tmp/compat.sarif \
+  examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
 ```
 
 ---
@@ -268,14 +278,15 @@ python3 -m http.server 8080 --directory _build/web-ide
 - [`examples/k8s-template`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/k8s-template) — 多环境 Kubernetes `Deployment` 基础 Schema 与 `staging`/`prod` 覆盖层统一导出示例。
 - [`examples/json-schema-import`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/json-schema-import) — Draft 2020-12 JSON Schema（含 `$defs`/`$ref`）导入 CUE `#Schema` 并配合 `vet` 校验的完整流程。
 - [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — 多包 `cue.mod` 模块示例，展示跨包 Schema/默认值导入、同包多文件统一以及 CLI `export`/`vet`/`def`/`export-schema` 工作流。
+- [`examples/schema-compat-gate`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/schema-compat-gate) — OpenAPI 3.0.3（`openapi-v1.yaml`/`openapi-v2.yaml`）与 CUE（`schema-v1.cue`/`schema-v2.cue`）兼容性 diff 及 SARIF 2.1.0 CI 门禁示例（配套跨格式测试夹具位于 [`testdata/compat`](https://github.com/BigSaltyMan/cuesmith/tree/master/testdata/compat)）。
 - [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — 基于 `cmd/studio` 与 Module Web Worker 的零后端浏览器 CueSmith Web IDE。
 
 ### 参考文档
 
-- [语言支持矩阵与安全护栏](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — CUE 规范覆盖度、`EvalLimits` 默认值、JSON Schema Draft-07/2020-12 fail-closed 边界与 302 条 `cue v0.12.1` 差分预言机统计。
-- [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证及 CLI 分层架构。
+- [语言支持矩阵与安全护栏](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — CUE 规范覆盖度、`EvalLimits` 默认值、JSON Schema Draft-07/2020-12 与 OpenAPI 3.0/3.1 fail-closed 边界、`compat/` 分析器，以及 302 条 `cue v0.12.1` 差分预言机统计。
+- [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 9 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`compat` SARIF 2.1.0 引擎及 CLI 分层架构。
 - [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 11 个标准库包的精确签名与边界语义。
-- [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令、选项、退出码、`vet --json` 输出格式与符号链接安全的原子 `fmt`。
+- [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令（`eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`）、选项、退出码、`vet --json` 输出格式与原子写回。
 - [变更日志（CHANGELOG）](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — 版本历史与发布说明。
 
 ---

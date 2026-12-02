@@ -1,0 +1,58 @@
+openapi: "3.1.0"
+info:
+  title: Auth Service API
+  version: "1.1.0"
+paths: {}
+components:
+  schemas:
+    User:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - role
+      properties:
+        id:
+          type: integer
+          minimum: 0
+        role:
+          type: string
+          enum:
+            - viewer
+            - editor
+            - admin
+        bio:
+          type:
+            - string
+            - "null"
+        score:
+          type: number
+          minimum: 0
+        nickname:
+          type: string
+    Session:
+      type: object
+      additionalProperties: false
+      required:
+        - token
+        - user
+      properties:
+        token:
+          type: string
+        ttlSeconds:
+          type: integer
+          minimum: 30
+        user:
+          $ref: "#/components/schemas/User"
+        scopes:
+          type: array
+          items:
+            type: string
+    AuditInfo:
+      type: object
+      additionalProperties: false
+      required:
+        - actor
+      properties:
+        actor:
+          type: string

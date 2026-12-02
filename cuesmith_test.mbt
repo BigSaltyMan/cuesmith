@@ -618,3 +618,73 @@ test "root facade trim and trim_against_schema verify semantic equivalence" {
     @cuesmith.export_json([schema, res2.trimmed]),
   )
 }
+
+///|
+test "root facade import_openapi_schemas, diff_schema, and diff_schema_values" {
+  let oa_v1 =
+    #|openapi: "3.0.3"
+    #|info:
+    #|  title: Service
+    #|  version: "1.0.0"
+    #|components:
+    #|  schemas:
+    #|    Item:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [id]
+    #|      properties:
+    #|        id:
+    #|          type: integer
+    #|          minimum: 1
+    #|        tag:
+    #|          type: string
+    #|          enum: [alpha, beta]
+    #|
+  let oa_v2 =
+    #|openapi: "3.0.3"
+    #|info:
+    #|  title: Service
+    #|  version: "2.0.0"
+    #|components:
+    #|  schemas:
+    #|    Item:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [id, name]
+    #|      properties:
+    #|        id:
+    #|          type: integer
+    #|          minimum: 5
+    #|        name:
+    #|          type: string
+    #|        tag:
+    #|          type: string
+    #|          enum: [alpha, beta, gamma]
+    #|
+  let imported = @cuesmith.import_openapi_schemas(oa_v1, schema_name="Item").unwrap()
+  assert_true(imported.contains("#Item:"))
+  assert_true(imported.contains("id!:"))
+  match @cuesmith.import_openapi_schemas(oa_v1, schema_name="Missing") {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) => fail("expected InvalidArg for missing OpenAPI schema")
+  }
+
+  let report = @cuesmith.diff_schema(oa_v1, oa_v2).unwrap()
+  assert_false(report.compatible)
+  assert_eq(report.breaking_count, 2)
+  assert_eq(report.compatible_count, 1)
+  let sarif = @compat.format_sarif(report)
+  assert_true(@codec.validate_strict_json(sarif) is Ok(_))
+
+  let v_old = @cuesmith.eval("{ port: int & >=1 }").unwrap()
+  let v_new = @cuesmith.eval("{ port: int & >=0, tls?: bool }").unwrap()
+  let v_report = @cuesmith.diff_schema_values(
+    v_old,
+    v_new,
+    old_label="v1.cue",
+    new_label="v2.cue",
+  ).unwrap()
+  assert_false(v_report.compatible)
+  assert_eq(v_report.old_source, "v1.cue")
+  assert_eq(v_report.new_source, "v2.cue")
+}

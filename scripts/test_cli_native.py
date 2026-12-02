@@ -1575,6 +1575,303 @@ def test_trim_command(binary: Path, tmp: Path) -> None:
     assert broken_cue.read_bytes() == broken_src, "broken.cue was modified on error!"
 
 
+def test_diff_schema_command(binary: Path, tmp: Path) -> None:
+    diff_dir = tmp / "diff_schema_cmds"
+    diff_dir.mkdir()
+    root = repo_root()
+
+    # 0. help diff-schema -> exit 0
+    p_help = run_cli(binary, ["help", "diff-schema"], cwd=diff_dir)
+    assert p_help.returncode == 0, p_help.stderr
+    assert b"cuesmith diff-schema" in p_help.stdout
+    assert_lf_only(p_help.stdout, "help diff-schema")
+
+    # 1. examples/schema-compat-gate/openapi-v1.yaml vs openapi-v2.yaml
+    gate_dir = root / "examples" / "schema-compat-gate"
+    oa_v1 = gate_dir / "openapi-v1.yaml"
+    oa_v2 = gate_dir / "openapi-v2.yaml"
+
+    p_oa_text = run_cli(
+        binary,
+        ["diff-schema", "--format", "text", str(oa_v1), str(oa_v2)],
+        cwd=diff_dir,
+    )
+    assert p_oa_text.returncode == 0, p_oa_text.stderr
+    assert_lf_only(p_oa_text.stdout, "diff-schema openapi text")
+    oa_text = p_oa_text.stdout.decode("utf-8")
+    assert "BREAKING" in oa_text and "COMPATIBLE" in oa_text, oa_text
+    for sym in ("Order", "LineItem", "Money", "AuditMeta"):
+        assert sym in oa_text, f"missing {sym!r} in text diff:\n{oa_text}"
+
+    p_oa_json = run_cli(
+        binary,
+        ["diff-schema", "--format", "json", str(oa_v1), str(oa_v2)],
+        cwd=diff_dir,
+    )
+    assert p_oa_json.returncode == 0, p_oa_json.stderr
+    assert_lf_only(p_oa_json.stdout, "diff-schema openapi json")
+    oa_json = json.loads(p_oa_json.stdout.decode("utf-8"))
+    assert oa_json["compatible"] is False, oa_json
+    assert oa_json["breaking_count"] >= 4, oa_json
+    assert oa_json["compatible_count"] >= 2, oa_json
+
+    p_oa_sarif = run_cli(
+        binary,
+        [
+            "diff-schema",
+            "--format",
+            "sarif",
+            "--fail-on-breaking",
+            str(oa_v1),
+            str(oa_v2),
+        ],
+        cwd=diff_dir,
+    )
+    assert p_oa_sarif.returncode == 1, (
+        f"expected sarif --fail-on-breaking exit 1, got {p_oa_sarif.returncode}: {p_oa_sarif.stderr}"
+    )
+    assert_lf_only(p_oa_sarif.stdout, "diff-schema openapi sarif")
+    sarif = json.loads(p_oa_sarif.stdout.decode("utf-8"))
+    assert sarif["version"] == "2.1.0", sarif
+    assert sarif["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json", sarif
+    driver = sarif["runs"][0]["tool"]["driver"]
+    assert driver["name"] == "CueSmith", driver
+    assert len(driver["rules"]) > 0, driver
+    results = sarif["runs"][0]["results"]
+    assert len(results) > 0, sarif
+    assert any(r.get("level") == "error" for r in results), results
+
+    # 2. examples/schema-compat-gate/schema-v1.cue vs schema-v2.cue with --fail-on-breaking
+    #    and -o report.sarif writes valid SARIF atomically while still returning exit 1
+    cue_gate_v1 = gate_dir / "schema-v1.cue"
+    cue_gate_v2 = gate_dir / "schema-v2.cue"
+    report_sarif = diff_dir / "report.sarif"
+    p_cue_sarif = run_cli(
+        binary,
+        [
+            "diff-schema",
+            "--format",
+            "sarif",
+            "--fail-on-breaking",
+            "-o",
+            str(report_sarif),
+            str(cue_gate_v1),
+            str(cue_gate_v2),
+        ],
+        cwd=diff_dir,
+    )
+    assert p_cue_sarif.returncode == 1, (
+        f"expected cue -o report.sarif --fail-on-breaking exit 1, got {p_cue_sarif.returncode}: {p_cue_sarif.stderr}"
+    )
+    assert p_cue_sarif.stdout == b"", p_cue_sarif.stdout
+    assert report_sarif.is_file(), "diff-schema -o report.sarif did not create output file"
+    _assert_no_cuesmith_temp_files(diff_dir, "diff-schema -o report.sarif")
+    sarif_bytes = report_sarif.read_bytes()
+    assert_lf_only(sarif_bytes, "diff-schema -o report.sarif")
+    cue_sarif = json.loads(sarif_bytes.decode("utf-8"))
+    assert cue_sarif["version"] == "2.1.0", cue_sarif
+    assert cue_sarif["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json", cue_sarif
+    assert cue_sarif["runs"][0]["tool"]["driver"]["name"] == "CueSmith", cue_sarif
+    assert len(cue_sarif["runs"][0]["tool"]["driver"]["rules"]) > 0, cue_sarif
+    assert any(
+        r.get("level") == "error" for r in cue_sarif["runs"][0]["results"]
+    ), cue_sarif
+
+    # 3. testdata/compat/ JSON Schema compatible vs breaking
+    compat_dir = root / "testdata" / "compat"
+    js_v1 = compat_dir / "jsonschema_v1.json"
+    js_v2_compat = compat_dir / "jsonschema_v2_compat.json"
+    js_v2_breaking = compat_dir / "jsonschema_v2_breaking.json"
+
+    p_js_ok = run_cli(
+        binary,
+        [
+            "diff-schema",
+            "--format",
+            "json",
+            "--fail-on-breaking",
+            str(js_v1),
+            str(js_v2_compat),
+        ],
+        cwd=diff_dir,
+    )
+    assert p_js_ok.returncode == 0, p_js_ok.stderr
+    assert_lf_only(p_js_ok.stdout, "diff-schema jsonschema compat")
+    js_ok_payload = json.loads(p_js_ok.stdout.decode("utf-8"))
+    assert js_ok_payload["compatible"] is True, js_ok_payload
+
+    p_js_brk = run_cli(
+        binary,
+        [
+            "diff-schema",
+            "--format",
+            "json",
+            "--fail-on-breaking",
+            str(js_v1),
+            str(js_v2_breaking),
+        ],
+        cwd=diff_dir,
+    )
+    assert p_js_brk.returncode == 1, (
+        f"expected jsonschema breaking exit 1, got {p_js_brk.returncode}: {p_js_brk.stderr}"
+    )
+    js_brk_payload = json.loads(p_js_brk.stdout.decode("utf-8"))
+    assert js_brk_payload["compatible"] is False, js_brk_payload
+
+    # 4. testdata/compat/ OpenAPI JSON vs YAML
+    td_oa_v1 = compat_dir / "openapi_v1.json"
+    td_oa_v2_ok = compat_dir / "openapi_v2_compat.yaml"
+    td_oa_v2_brk = compat_dir / "openapi_v2_breaking.json"
+
+    p_td_oa_ok = run_cli(
+        binary,
+        [
+            "diff-schema",
+            "--format",
+            "json",
+            "--fail-on-breaking",
+            str(td_oa_v1),
+            str(td_oa_v2_ok),
+        ],
+        cwd=diff_dir,
+    )
+    assert p_td_oa_ok.returncode == 0, p_td_oa_ok.stderr
+    assert json.loads(p_td_oa_ok.stdout.decode("utf-8"))["compatible"] is True
+
+    p_td_oa_brk = run_cli(
+        binary,
+        [
+            "diff-schema",
+            "--format",
+            "json",
+            "--fail-on-breaking",
+            str(td_oa_v1),
+            str(td_oa_v2_brk),
+        ],
+        cwd=diff_dir,
+    )
+    assert p_td_oa_brk.returncode == 1, (
+        f"expected openapi breaking exit 1, got {p_td_oa_brk.returncode}: {p_td_oa_brk.stderr}"
+    )
+    assert json.loads(p_td_oa_brk.stdout.decode("utf-8"))["compatible"] is False
+
+    # 5. Mixed CUE vs JSON Schema
+    cue_v1 = compat_dir / "cue_v1.cue"
+    p_mix_ok = run_cli(
+        binary,
+        [
+            "diff-schema",
+            "--format",
+            "json",
+            "--fail-on-breaking",
+            str(cue_v1),
+            str(js_v2_compat),
+        ],
+        cwd=diff_dir,
+    )
+    assert p_mix_ok.returncode == 0, p_mix_ok.stderr
+    assert json.loads(p_mix_ok.stdout.decode("utf-8"))["compatible"] is True
+
+    p_mix_brk = run_cli(
+        binary,
+        [
+            "diff-schema",
+            "--format",
+            "json",
+            "--fail-on-breaking",
+            str(cue_v1),
+            str(js_v2_breaking),
+        ],
+        cwd=diff_dir,
+    )
+    assert p_mix_brk.returncode == 1, (
+        f"expected mixed CUE vs JSON Schema breaking exit 1, got {p_mix_brk.returncode}: {p_mix_brk.stderr}"
+    )
+    assert json.loads(p_mix_brk.stdout.decode("utf-8"))["compatible"] is False
+
+    # 6. CUE directory package diff inside temp cue.mod (./v1 ./v2)
+    mod_diff = diff_dir / "mod_diff"
+    (mod_diff / "cue.mod").mkdir(parents=True)
+    (mod_diff / "common").mkdir(parents=True)
+    (mod_diff / "v1").mkdir(parents=True)
+    (mod_diff / "v2").mkdir(parents=True)
+    (mod_diff / "cue.mod" / "module.cue").write_bytes(
+        b'module: "example.com/diffmod@v0"\nlanguage: {\n\tversion: "v0.9.0"\n}\n'
+    )
+    (mod_diff / "common" / "types.cue").write_bytes(
+        b"package common\n\n#Port: int & >=1 & <=65535\n"
+    )
+    (mod_diff / "v1" / "service.cue").write_bytes(
+        b'package v1\n\nimport "example.com/diffmod/common"\n\n'
+        b'#Service: close({\n\tport: common.#Port\n\tmode: "http" | "https"\n})\n'
+    )
+    v2_service = mod_diff / "v2" / "service.cue"
+    v2_service.write_bytes(
+        b'package v2\n\nimport "example.com/diffmod/common"\n\n'
+        b'#Service: close({\n\tport: common.#Port\n\tmode: "http" | "https" | "grpc"\n\ttls?: bool\n})\n'
+    )
+    p_pkg_ok = run_cli(
+        binary,
+        ["diff-schema", "--fail-on-breaking", "./v1", "./v2"],
+        cwd=mod_diff,
+    )
+    assert p_pkg_ok.returncode == 0, p_pkg_ok.stderr
+
+    v2_service.write_bytes(
+        b'package v2\n\nimport "example.com/diffmod/common"\n\n'
+        b'#Service: close({\n\tport: common.#Port & >=1024\n\tmode: "https"\n\tregion: string\n})\n'
+    )
+    p_pkg_brk = run_cli(
+        binary,
+        ["diff-schema", "--fail-on-breaking", "./v1", "./v2"],
+        cwd=mod_diff,
+    )
+    assert p_pkg_brk.returncode == 1, (
+        f"expected package breaking diff exit 1, got {p_pkg_brk.returncode}: {p_pkg_brk.stderr}"
+    )
+
+    # 7. Usage / IO guardrails -> exit 2
+    p_one_arg = run_cli(binary, ["diff-schema", str(cue_gate_v1)], cwd=diff_dir)
+    assert p_one_arg.returncode == 2, (
+        f"expected 1-arg diff-schema exit 2, got {p_one_arg.returncode}"
+    )
+
+    p_bad_fmt = run_cli(
+        binary,
+        ["diff-schema", "--format", "xml", str(cue_gate_v1), str(cue_gate_v2)],
+        cwd=diff_dir,
+    )
+    assert p_bad_fmt.returncode == 2, (
+        f"expected --format xml exit 2, got {p_bad_fmt.returncode}"
+    )
+
+    p_bad_indent = run_cli(
+        binary,
+        [
+            "diff-schema",
+            "--indent",
+            "4",
+            "--format",
+            "text",
+            str(cue_gate_v1),
+            str(cue_gate_v2),
+        ],
+        cwd=diff_dir,
+    )
+    assert p_bad_indent.returncode == 2, (
+        f"expected --indent 4 --format text exit 2, got {p_bad_indent.returncode}"
+    )
+
+    p_missing = run_cli(
+        binary,
+        ["diff-schema", str(diff_dir / "missing_v1.cue"), str(cue_gate_v2)],
+        cwd=diff_dir,
+    )
+    assert p_missing.returncode == 2, (
+        f"expected missing file exit 2, got {p_missing.returncode}"
+    )
+
+
 def main() -> int:
     binary = build_native_cli()
     tests = [
@@ -1588,6 +1885,7 @@ def main() -> int:
         test_schema_commands,
         test_modsys_packages,
         test_trim_command,
+        test_diff_schema_command,
     ]
     with tempfile.TemporaryDirectory(prefix="cuesmith_cli_e2e_") as td:
         tmp = Path(td)

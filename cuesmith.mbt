@@ -243,3 +243,48 @@ pub fn trim_against_schema(
   let eff_opts = options.unwrap_or(@trim.TrimOptions::default())
   @trim.trim_against_schema(schema, data, data_path=eff_path, options=eff_opts)
 }
+
+///|
+/// Imports `components.schemas` from an OpenAPI 3.0 or 3.1 JSON/YAML document
+/// into formatted CUE definitions (`#<Name>: ...`), or a single named schema
+/// when `schema_name` is `Some`.
+pub fn import_openapi_schemas(
+  source : String,
+  schema_name? : String,
+  limits? : @eval.EvalLimits,
+) -> Result[String, Array[@eval.CueError]] {
+  @codec.import_openapi_schemas(source, schema_name?, limits?)
+}
+
+///|
+/// Compares two schema sources (`CUE`, `JSON Schema`, or `OpenAPI 3.0/3.1`)
+/// for backward compatibility and returns a detailed `@compat.CompatReport`.
+pub fn diff_schema(
+  old_source : String,
+  new_source : String,
+  options? : @compat.DiffOptions,
+) -> Result[@compat.CompatReport, Array[@eval.CueError]] {
+  let eff_opts = options.unwrap_or(@compat.DiffOptions::default())
+  @compat.diff_schemas(old_source, new_source, options=eff_opts)
+}
+
+///|
+/// Compares two evaluated `@eval.Value` schemas for backward compatibility and
+/// returns a detailed `@compat.CompatReport`.
+pub fn diff_schema_values(
+  old_val : @eval.Value,
+  new_val : @eval.Value,
+  old_label? : String,
+  new_label? : String,
+  limits? : @eval.EvalLimits,
+) -> Result[@compat.CompatReport, Array[@eval.CueError]] {
+  let eff_old = old_label.unwrap_or("<old>")
+  let eff_new = new_label.unwrap_or("<new>")
+  @compat.diff_values(
+    old_val,
+    new_val,
+    old_label=eff_old,
+    new_label=eff_new,
+    limits?,
+  )
+}

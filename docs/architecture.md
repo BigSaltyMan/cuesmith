@@ -1,21 +1,22 @@
 # CueSmith Architecture Guide
 
-This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, bidirectional JSON Schema translation, the sandboxed `cue.mod` module system (`modsys/`), and lattice subsumption + equivalence-verified trimming (`eval/subsumes.mbt`, `trim/`).
+This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, bidirectional JSON Schema + OpenAPI 3.0/3.1 translation (`codec/`), the sandboxed `cue.mod` module system (`modsys/`), lattice subsumption + equivalence-verified trimming (`eval/subsumes.mbt`, `trim/`), and lattice-backed schema compatibility & SARIF 2.1.0 analysis (`compat/`).
 
 ---
 
 ## 1. Repository Package Layering
 
-CueSmith is structured as a strict, acyclic dependency DAG with **zero external library dependencies** beyond `moonbitlang/core`. All core packages compile and pass identical test suites across `wasm-gc`, `js`, and `native`.
+CueSmith is structured as a strict, acyclic dependency DAG with **zero external library dependencies** beyond `moonbitlang/core`. All **9** core library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `codec`, `builtins`, `modsys`, `trim`, `compat`, `cli`) expose locked `.mbti` interfaces and compile and pass identical test suites across `wasm-gc`, `js`, and `native`.
 
 ```mermaid
 flowchart TD
     syntax["syntax\n(lexer, AST, parser, comment-preserving fmt)"]
     eval["eval\n(lattice Value, bounds, unify, disjunction,\nsubsumes, comprehensions, RE2 NFA + UCD 16.0.0, limits)"]
-    codec["codec\n(concreteness, strict JSON, YAML 1.2,\nJSON Schema Draft-07/2020-12, format_value)"]
+    codec["codec\n(concreteness, strict JSON, YAML 1.2,\nJSON Schema Draft-07/2020-12, OpenAPI 3.0/3.1, format_value)"]
     builtins["builtins\n(unified registry + 11 stdlib packages)"]
     modsys["modsys\n(ModuleFs, MemoryFs, cue.mod discovery,\nDFS package graph, cycle & symlink guards)"]
     trim["trim\n(subsumes-backed redundant field pruning,\nequivalence self-proof, unified_diff)"]
+    compat["compat\n(subsumes-backed schema diff,\nCUE / JSON Schema / OpenAPI, text/JSON/SARIF 2.1.0)"]
     root["BigSaltyMan/cuesmith\n(root facade: cuesmith.mbt)"]
     cli["cli\n(pure 3-target CLI dispatcher + CliIo interface)"]
     cmd_cli["cmd/cuesmith\n(native executable + io_native.c C11 shim)"]
@@ -34,12 +35,19 @@ flowchart TD
     trim --> builtins
     trim --> eval
     trim --> syntax
+    compat --> modsys
+    compat --> codec
+    compat --> builtins
+    compat --> eval
+    compat --> syntax
+    root --> compat
     root --> trim
     root --> modsys
     root --> syntax
     root --> eval
     root --> codec
     root --> builtins
+    cli --> compat
     cli --> root
     cli --> trim
     cli --> modsys
@@ -64,27 +72,27 @@ flowchart TD
                                  │                            │
                        ┌─────────▼────────────────────────────▼────────────┐
                        │        BigSaltyMan/cuesmith (cuesmith.mbt)        │
-                       │ Root facade wiring trim + modsys + builtins + etc │
+                       │ Root facade: compat + trim + modsys + codec + ... │
                        └──┬──────┬──────┬──────────┬────────────┬──────────┘
                           │      │      │          │            │
-                          │  ┌───▼──────▼───┐      │            │
-                          │  │     trim     │      │            │
-                          │  │ (self-proof) │      │            │
-                          │  └───┬───┬──────┘      │            │
-                          │      │   │             │            │
-                          │      │ ┌─▼──────────┐  │            │
-                          │      │ │   modsys   │  │            │
-                          │      │ │ (cue.mod)  │  │            │
-                          │      │ └──┬───┬───┬─┘  │            │
-                          │      │    │   │   │    │            │
-                          │      │    │   │ ┌─▼────▼─────┐      │
+                          │  ┌───▼──────▼───┐  ┌───▼──────┐     │
+                          │  │     trim     │  │  compat  │     │
+                          │  │ (self-proof) │  │ (SARIF)  │     │
+                          │  └───┬───┬──────┘  └─┬───┬────┘     │
+                          │      │   │           │   │          │
+                          │      │ ┌─▼───────────▼─┐ │          │
+                          │      │ │    modsys     │ │          │
+                          │      │ │  (cue.mod)    │ │          │
+                          │      │ └──┬───┬───┬────┘ │          │
+                          │      │    │   │   │      │          │
+                          │      │    │   │ ┌─▼──────▼───┐      │
                           │      │    │   │ │  builtins  │      │
                           │      │    │   │ │(11 stdlib) │      │
                           │      │    │   │ └─┬──┬───┬───┘      │
                           │      │    │   │   │  │   │          │
                           │      │    │   │   │ ┌▼───▼────────┐ │
                           │      │    │   │   │ │    codec    │ │
-                          │      │    │   │   │ │JSON/YAML/JSc│ │
+                          │      │    │   │   │ │JSON/YAML/OA │ │
                           │      │    │   │   │ └─┬─────────┬─┘ │
                           │      │    │ ┌─▼───▼───▼──┐      │   │
                           │      │    │ │    eval    │      │   │
@@ -288,7 +296,7 @@ To keep 100% of CLI argument parsing, command orchestration, formatting, and err
 
 ---
 
-## 9. Bidirectional JSON Schema Translation (`codec/json_schema.mbt`)
+## 9. Bidirectional JSON Schema & OpenAPI 3.0/3.1 Translation (`codec/json_schema.mbt`, `codec/openapi.mbt`)
 
 1. **JSON Schema -> CUE (`import_json_schema`)**:
    - Runs a dedicated strict RFC 8259 parser inside `codec/json_schema.mbt` enforcing `EvalBudget`, preserving exact decimal lexemes, and rejecting duplicate object keys with JSON Pointer paths.
@@ -299,6 +307,12 @@ To keep 100% of CLI argument parsing, command orchestration, formatting, and err
    - Evaluates single or multi-file `@syntax.File` inputs via `@eval.eval_files_with_config`, preserving per-file imports and `let` scopes.
    - Combines evaluated `@eval.Value` inspection with AST-assisted `#Def` tracking so definitions (including recursive definitions) emit clean `"$defs"` + `"$ref": "#/$defs/..."` structures.
    - Distinguishes explicit conflict `_|_` (exported as `false`) from runtime/syntax/cycle/limit errors (returned as `Err`), and fails closed with exact CUE field-path `InvalidArg` on any non-lossless CUE construct (`Bytes`, string inequality bounds, unmapped validators, or `matchN` with count not `0`/`1`).
+3. **OpenAPI 3.0 / 3.1 `components.schemas` Compiler (`codec/openapi.mbt`, `@cuesmith.import_openapi_schemas`)**:
+   - Exposes `is_openapi_document(source, limits?)`, `import_openapi_schemas(source, schema_name?, limits?)`, and `import_openapi_schema_map(source, limits?)` (returning sorted `(name, standalone_cue)` pairs defining `#Schema`), re-exported via `@cuesmith.import_openapi_schemas`.
+   - Reuses `codec/json_schema.mbt`'s strict JSON parser (`parse_strict_json_schema`) and `codec/yaml.mbt`'s YAML 1.2 parser (`parse_yaml_node_with_budget`) under `EvalBudget` while rejecting duplicate YAML/JSON keys, non-string map keys, and non-finite `NaN`/`±Inf` floats.
+   - Validates `"openapi"` (`3.0.x` mapped to `Draft07`, `3.1.x` mapped to `Draft2020_12`; Swagger `2.0` and missing `"openapi"` fail closed with `InvalidArg`) and extracts `components.schemas`.
+   - Normalizes OpenAPI 3.0 extensions before delegating to `SchemaImporter`: `nullable: false` is stripped, `nullable: true` is wrapped in `{"anyOf": [<schema>, {"type": "null"}]}`, boolean `exclusiveMinimum`/`exclusiveMaximum` pairs (`true` + `minimum`/`maximum`) are normalized to numeric Draft 2020-12 bounds (`false` stripped; `true` without base bound fails closed with `InvalidArg`), and OpenAPI schema annotations (`example`, `xml`, `externalDocs`, `discriminator`, `x-*`) are stripped cleanly without touching property names or `default`/`enum`/`const`/`examples` values.
+   - Preserves normalized `components.schemas` so `#/components/schemas/<Name>` `$ref`s resolve cleanly (supporting guarded recursive types) while failing closed on external/file `$ref`, dangling pointers, and unguarded cycles.
 
 ---
 
@@ -361,3 +375,25 @@ The `trim` package removes redundant concrete fields from CUE sources while guar
 - **Comment-Preserving Formatting & Mandatory Post-Trim Self-Proof**:
   - Untouched files stay byte-for-byte identical. Modified files strip only comments exclusively owned by removed spans (`filter_comments_for_removed_spans`: inside removed span, inline trailing before any kept non-comma token, or contiguous doc comments directly above) and format via `@syntax.format_file_with_comments_bounded`.
   - Before returning `Ok`, `trim_sources` **re-parses** every trimmed string, **re-evaluates** the entire package, and verifies `values_semantically_equivalent(orig_val, proof_val)` — failing closed with `EquivalenceProofFailed` if any divergence occurs.
+
+---
+
+## 12. Schema Compatibility & SARIF 2.1.0 Analysis (`compat/`, `cuesmith.mbt`)
+
+The `compat` package (`compat/compat.mbt`, `compat/pkg.generated.mbti`) implements cross-format backward-compatibility checking across **CUE**, **JSON Schema**, and **OpenAPI 3.0/3.1** (plus root facade wrappers `@cuesmith.diff_schema` and `@cuesmith.diff_schema_values`):
+
+- **Public Types & Entrypoints**:
+  - `SchemaFormat` (`Auto`, `Cue`, `JsonSchema`, `OpenApi`), `ChangeSeverity` (`Breaking`, `Compatible`, `Info`), `ChangeKind` (22 fine-grained variants mapped deterministically to rule IDs `CS001`–`CS022`: `RequiredFieldAdded`..`ValueNarrowed` as `Breaking`, `OptionalFieldAdded`..`ValueWidened` as `Compatible`), `SchemaChange`, `CompatReport`, `DiffOptions` (`DiffOptions::default()`).
+  - `diff_schemas(old_source, new_source, options~) -> Result[CompatReport, Array[@eval.CueError]]`
+  - `diff_values(old_val, new_val, old_label~, new_label~, limits?) -> Result[CompatReport, Array[@eval.CueError]]`
+  - `diff_packages(fs, old_dir, new_dir, def_name?, old_pkg?, new_pkg?, cwd~, limits?) -> Result[CompatReport, Array[@eval.CueError]]`
+  - `format_text(report)`, `format_json(report, indent~)`, and `format_sarif(report, indent~)`.
+- **Backward-Compatibility Soundness Invariant (`@eval.subsumes`)**:
+  - At every compared schema node and at the root, `new_val` is backward-compatible with `old_val` iff `@eval.subsumes_with_options(new_val, old_val, budget, validator?)` returns `Ok(true)` (meaning every instance valid under `old_val` remains valid under `new_val`).
+  - Recursively classifies structural differences across `Struct` (required/optional fields, `StructClosed`/`StructOpened`, pattern constraints), `List` (`ListLengthTightened`, `ListWidened`, elementwise diffs), `Disjunction` (`EnumValueRemoved`, `EnumValueAdded`, nullable pairs, `DefaultChanged`), `NumKind`/`StringKind`/`BytesKind` bounds & regexes, and `Constrained` validators.
+  - **Per-Node Soundness Fallback**: If `@eval.subsumes_with_options` returns `Ok(false)` at any node and the recursive walk emitted zero `Breaking` changes beneath it, `compat` emits a `Breaking` `ValueNarrowed` (`CS011`) diagnostic at that path, guaranteeing `report.compatible == (report.breaking_count == 0)`.
+- **Auto Format Detection, `#Def` Selection & Multi-Schema OpenAPI Comparison**:
+  - `detect_format` classifies OpenAPI 3.0/3.1 (`@codec.is_openapi_document`), JSON/YAML JSON Schema (including plain `{}`), and CUE (preserving CUE `{ a: string }` literals).
+  - Supports `-d`/`def_name` targeting (`#` automatically stripped when matching OpenAPI `components.schemas`), auto-selecting a single `#Def` (or `#Schema` when paired with JSON Schema), and diffing the sorted union of `components.schemas` across two OpenAPI documents (`OptionalFieldAdded` for new schemas, `FieldRemoved` for deleted schemas).
+- **SARIF 2.1.0 CI Output (`format_sarif`)**:
+  - Emits schema-valid **SARIF 2.1.0** (`"$schema": "https://json.schemastore.org/sarif-2.1.0.json"`, `"version": "2.1.0"`) under driver `"CueSmith"` with deduplicated `rules` (`CS001`–`CS022`), `results` mapping `Breaking -> "error"` and `Compatible`/`Info -> "note"`, `physicalLocation.artifactLocation.uri` (`report.new_source`), `logicalLocations[].fullyQualifiedName`, and `properties` (`severity`, `old`, `new`).

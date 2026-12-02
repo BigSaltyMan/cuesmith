@@ -1933,3 +1933,681 @@ test "cli trim errors, usage guardrails, and help" {
   assert_eq(@cli.run_cli(["trim", "--write", "main.cue"], fail_write_io), 2)
   assert_true(base_env.stderr.to_string().contains("read-only fs"))
 }
+
+///|
+test "cli diff-schema: CUE vs CUE (text, json, sarif, -d, --fail-on-breaking, -o)" {
+  let cue_v1 =
+    #|#Deployment: close({
+    #|	name: string
+    #|	replicas: int & >=1 & <=50
+    #|	region: "us-east-1" | "eu-west-1"
+    #|	timeout: *30 | int & >=1 & <=300
+    #|})
+    #|
+  let cue_v2_compat =
+    #|#Deployment: close({
+    #|	name: string
+    #|	replicas: int & >=1 & <=50
+    #|	region: "us-east-1" | "eu-west-1" | "ap-southeast-1"
+    #|	timeout: *60 | int & >=1 & <=300
+    #|	dryRun?: bool
+    #|})
+    #|
+  let cue_v2_break =
+    #|#Deployment: close({
+    #|	name: string
+    #|	replicas: int & >=2 & <=50
+    #|	region: "us-east-1" | "eu-west-1" | "ap-southeast-1"
+    #|	timeout: *60 | int & >=1 & <=300
+    #|	owner: string
+    #|	dryRun?: bool
+    #|})
+    #|
+  // Compatible CUE diff in text format with --fail-on-breaking -> exit 0
+  let env_ok = MockEnv::new(files=[
+    ("v1.cue", cue_v1),
+    ("v2.cue", cue_v2_compat),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "--fail-on-breaking", "v1.cue", "v2.cue"],
+      env_ok.io(),
+    ),
+    0,
+  )
+  let ok_out = env_ok.stdout.to_string()
+  assert_true(ok_out.contains("Compatibility: COMPATIBLE"))
+  assert_true(ok_out.contains("0 breaking"))
+
+  // Breaking CUE diff without --fail-on-breaking -> exit 0, text report
+  let env_brk_0 = MockEnv::new(files=[
+    ("v1.cue", cue_v1),
+    ("v2.cue", cue_v2_break),
+  ])
+  assert_eq(
+    @cli.run_cli(["diff-schema", "v1.cue", "v2.cue"], env_brk_0.io()),
+    0,
+  )
+  let brk_txt = env_brk_0.stdout.to_string()
+  assert_true(brk_txt.contains("Compatibility: BREAKING"))
+  assert_true(brk_txt.contains("[BREAKING]"))
+
+  // Breaking CUE diff in JSON format (--indent 0) with --fail-on-breaking -> exit 1
+  let env_json = MockEnv::new(files=[
+    ("v1.cue", cue_v1),
+    ("v2.cue", cue_v2_break),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "-d", "#Deployment", "--format", "json", "--indent", "0",
+        "--fail-on-breaking", "v1.cue", "v2.cue",
+      ],
+      env_json.io(),
+    ),
+    1,
+  )
+  let json_out = env_json.stdout.to_string()
+  assert_true(json_out.has_suffix("\n"))
+  assert_true(json_out.contains("\"compatible\":false"))
+  assert_true(json_out.contains("\"breaking_count\":"))
+  assert_false(json_out.contains("\n  "))
+
+  // Breaking CUE diff in SARIF format written atomically to -o out.sarif + exit 1
+  let env_sarif = MockEnv::new(files=[
+    ("v1.cue", cue_v1),
+    ("v2.cue", cue_v2_break),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--format=sarif", "--indent=2", "--fail-on-breaking", "-o",
+        "out.sarif", "v1.cue", "v2.cue",
+      ],
+      env_sarif.io(),
+    ),
+    1,
+  )
+  assert_eq(env_sarif.stdout.to_string(), "")
+  assert_eq(env_sarif.writes.length(), 1)
+  assert_eq(env_sarif.writes[0].0, "out.sarif")
+  let sarif_out = env_sarif.writes[0].1
+  assert_true(sarif_out.has_suffix("\n"))
+  assert_true(sarif_out.contains("\"version\": \"2.1.0\""))
+  assert_true(sarif_out.contains("\"artifactLocation\""))
+  assert_true(sarif_out.contains("\"uri\": \"v2.cue\""))
+}
+
+///|
+test "cli diff-schema: JSON Schema, OpenAPI, mixed formats, and stdin" {
+  // JSON Schema vs JSON Schema: compatible -> exit 0, breaking -> exit 1
+  let js_v1 =
+    #|{
+    #|  "type": "object",
+    #|  "additionalProperties": false,
+    #|  "required": ["id"],
+    #|  "properties": {
+    #|    "id": {"type": "string"},
+    #|    "role": {"type": "string", "enum": ["user", "admin"]}
+    #|  }
+    #|}
+    #|
+  let js_v2_compat =
+    #|{
+    #|  "type": "object",
+    #|  "additionalProperties": false,
+    #|  "required": ["id"],
+    #|  "properties": {
+    #|    "id": {"type": "string"},
+    #|    "role": {"type": "string", "enum": ["user", "admin", "guest"]},
+    #|    "nick": {"type": "string"}
+    #|  }
+    #|}
+    #|
+  let js_v2_break =
+    #|{
+    #|  "type": "object",
+    #|  "additionalProperties": false,
+    #|  "required": ["id", "email"],
+    #|  "properties": {
+    #|    "id": {"type": "string"},
+    #|    "email": {"type": "string"}
+    #|  }
+    #|}
+    #|
+  let env_js_ok = MockEnv::new(files=[
+    ("old.schema.json", js_v1),
+    ("new.schema.json", js_v2_compat),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--fail-on-breaking", "old.schema.json", "new.schema.json",
+      ],
+      env_js_ok.io(),
+    ),
+    0,
+  )
+  assert_true(
+    env_js_ok.stdout.to_string().contains("Compatibility: COMPATIBLE"),
+  )
+
+  // Explicit --old-format/--new-format allows arbitrary file extension
+  let env_js_brk = MockEnv::new(files=[
+    ("old.txt", js_v1),
+    ("new.txt", js_v2_break),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--old-format", "json-schema", "--new-format=json-schema",
+        "--fail-on-breaking", "old.txt", "new.txt",
+      ],
+      env_js_brk.io(),
+    ),
+    1,
+  )
+  assert_true(env_js_brk.stdout.to_string().contains("Compatibility: BREAKING"))
+
+  // OpenAPI YAML diff (examples-style multi-schema + -d Order)
+  let oapi_v1 =
+    #|openapi: "3.0.3"
+    #|info:
+    #|  title: Order API
+    #|  version: "1.0.0"
+    #|components:
+    #|  schemas:
+    #|    Money:
+    #|      type: object
+    #|      required: [amount]
+    #|      properties:
+    #|        amount:
+    #|          type: number
+    #|          minimum: 0
+    #|    Order:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [id, status]
+    #|      properties:
+    #|        id:
+    #|          type: string
+    #|        status:
+    #|          type: string
+    #|          enum: [PENDING, CONFIRMED]
+    #|
+  let oapi_v2 =
+    #|openapi: "3.0.3"
+    #|info:
+    #|  title: Order API
+    #|  version: "2.0.0"
+    #|components:
+    #|  schemas:
+    #|    Money:
+    #|      type: object
+    #|      required: [amount]
+    #|      properties:
+    #|        amount:
+    #|          type: number
+    #|          minimum: 0
+    #|    Order:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [id, status, currency]
+    #|      properties:
+    #|        id:
+    #|          type: string
+    #|        status:
+    #|          type: string
+    #|          enum: [CONFIRMED]
+    #|        currency:
+    #|          type: string
+    #|    AuditMeta:
+    #|      type: object
+    #|      properties:
+    #|        actor:
+    #|          type: string
+    #|
+  let env_oapi_all = MockEnv::new(files=[
+    ("openapi-v1.yaml", oapi_v1),
+    ("openapi-v2.yaml", oapi_v2),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--format", "json", "--fail-on-breaking", "openapi-v1.yaml",
+        "openapi-v2.yaml",
+      ],
+      env_oapi_all.io(),
+    ),
+    1,
+  )
+  let oapi_json = env_oapi_all.stdout.to_string()
+  assert_true(oapi_json.contains("\"AuditMeta\""))
+  assert_true(oapi_json.contains("\"CS001\""))
+  assert_true(oapi_json.contains("\"CS005\""))
+
+  let env_oapi_def = MockEnv::new(files=[
+    ("openapi-v1.yaml", oapi_v1),
+    ("openapi-v2.yaml", oapi_v2),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "-d", "Money", "--fail-on-breaking", "openapi-v1.yaml", "openapi-v2.yaml",
+      ],
+      env_oapi_def.io(),
+    ),
+    0,
+  )
+  assert_true(
+    env_oapi_def.stdout.to_string().contains("Compatibility: COMPATIBLE"),
+  )
+
+  // Mixed CUE (via stdin '-') vs JSON Schema
+  let cue_user =
+    #|#User: close({
+    #|	id: string
+    #|	role: "user" | "admin"
+    #|})
+    #|
+  let env_mixed = MockEnv::new(
+    files=[("user.json", js_v2_compat)],
+    stdin=cue_user,
+  )
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--old-format", "cue", "--fail-on-breaking", "-", "user.json",
+      ],
+      env_mixed.io(),
+    ),
+    0,
+  )
+  assert_true(
+    env_mixed.stdout.to_string().contains("Compatibility: COMPATIBLE"),
+  )
+
+  // Mixed CUE file vs JSON Schema stdin (`json:-`)
+  let env_mixed_stdin = MockEnv::new(
+    files=[("user.cue", cue_user)],
+    stdin=js_v2_break,
+  )
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "--fail-on-breaking", "user.cue", "json:-"],
+      env_mixed_stdin.io(),
+    ),
+    1,
+  )
+  assert_true(
+    env_mixed_stdin.stdout.to_string().contains("Compatibility: BREAKING"),
+  )
+}
+
+///|
+test "cli diff-schema modsys: package dirs, cue.mod imports, and mixed dir+file" {
+  let mod_files : Array[(String, String)] = [
+    (
+      "cue.mod/module.cue", "module: \"example.com/apis@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    ("common/types.cue", "package common\n\n#Id: string & =~\"^[a-z0-9-]+$\"\n"),
+    (
+      "v1/order.cue", "package order\n\nimport \"example.com/apis/common\"\n\n#Order: close({\n\tid: common.#Id\n\tqty: int & >=1\n})\n",
+    ),
+    (
+      "v2/order.cue", "package order\n\nimport \"example.com/apis/common\"\n\n#Order: close({\n\tid: common.#Id\n\tqty: int & >=2\n\tnote?: string\n})\n",
+    ),
+    (
+      "v2compat/order.cue", "package order\n\nimport \"example.com/apis/common\"\n\n#Order: close({\n\tid: common.#Id\n\tqty: int & >=1\n\tnote?: string\n})\n",
+    ),
+    (
+      "standalone.cue", "#Order: close({\n\tid: string & =~\"^[a-z0-9-]+$\"\n\tqty: int & >=1\n\tnote?: string\n})\n",
+    ),
+  ]
+  // Two package dirs (compatible -> 0, breaking -> 1)
+  let (env_pkg_ok, mfs_pkg_ok) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "--fail-on-breaking", "./v1", "./v2compat"],
+      env_pkg_ok.io(),
+      fs=mfs_pkg_ok.to_module_fs(),
+    ),
+    0,
+  )
+  assert_true(
+    env_pkg_ok.stdout.to_string().contains("Compatibility: COMPATIBLE"),
+  )
+
+  let (env_pkg_brk, mfs_pkg_brk) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "--format", "sarif", "--fail-on-breaking", "./v1", "./v2"],
+      env_pkg_brk.io(),
+      fs=mfs_pkg_brk.to_module_fs(),
+    ),
+    1,
+  )
+  let pkg_sarif = env_pkg_brk.stdout.to_string()
+  assert_true(pkg_sarif.contains("\"CS006\""))
+  assert_true(pkg_sarif.contains("\"CS012\""))
+
+  // Explicit cue.mod-backed .cue files
+  let (env_files, mfs_files) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "--fail-on-breaking", "v1/order.cue", "v2/order.cue"],
+      env_files.io(),
+      fs=mfs_files.to_module_fs(),
+    ),
+    1,
+  )
+  assert_true(env_files.stdout.to_string().contains("Compatibility: BREAKING"))
+
+  // Mixed dir package + standalone file
+  let (env_mix, mfs_mix) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "--fail-on-breaking", "./v1", "standalone.cue"],
+      env_mix.io(),
+      fs=mfs_mix.to_module_fs(),
+    ),
+    0,
+  )
+  assert_true(env_mix.stdout.to_string().contains("Compatibility: COMPATIBLE"))
+}
+
+///|
+test "cli diff-schema errors: usage, help, IO, missing/symlink dirs, and broken schemas" {
+  // Help and main help listing
+  let env_h = MockEnv::new()
+  assert_eq(@cli.run_cli(["help"], env_h.io()), 0)
+  assert_true(env_h.stdout.to_string().contains("diff-schema"))
+  let env_dh1 = MockEnv::new()
+  assert_eq(@cli.run_cli(["help", "diff-schema"], env_dh1.io()), 0)
+  assert_true(env_dh1.stdout.to_string().contains("cuesmith diff-schema"))
+  let env_dh2 = MockEnv::new()
+  assert_eq(@cli.run_cli(["diff-schema", "-h"], env_dh2.io()), 0)
+  assert_true(env_dh2.stdout.to_string().contains("cuesmith diff-schema"))
+
+  // Arity < 2 and > 2 -> exit 2
+  for
+    args in [
+      ["diff-schema"],
+      ["diff-schema", "a.cue"],
+      ["diff-schema", "a.cue", "b.cue", "c.cue"],
+    ] {
+    let env = MockEnv::new(files=[
+      ("a.cue", "x: int\n"),
+      ("b.cue", "x: int\n"),
+      ("c.cue", "x: int\n"),
+    ])
+    assert_eq(@cli.run_cli(args, env.io()), 2)
+  }
+
+  // Flag validation errors -> exit 2
+  for
+    args in [
+      ["diff-schema", "--indent", "2", "a.cue", "b.cue"],
+      ["diff-schema", "--format", "json", "--indent", "-1", "a.cue", "b.cue"],
+      ["diff-schema", "--format", "json", "--indent=abc", "a.cue", "b.cue"],
+      ["diff-schema", "--format", "xml", "a.cue", "b.cue"],
+      ["diff-schema", "--old-format", "toml", "a.cue", "b.cue"],
+      ["diff-schema", "--new-format", "toml", "a.cue", "b.cue"],
+      ["diff-schema", "--fail-on-breaking=true", "a.cue", "b.cue"],
+      ["diff-schema", "--help=1"],
+      ["diff-schema", "--bogus", "a.cue", "b.cue"],
+      ["diff-schema", "-d", "--", "a.cue", "b.cue"],
+      ["diff-schema", "-d=--", "a.cue", "b.cue"],
+      ["diff-schema", "-o=", "a.cue", "b.cue"],
+      ["diff-schema", "-o", "--", "a.cue", "b.cue"],
+      ["diff-schema", "a.txt", "b.cue"],
+      ["diff-schema", "-", "-"],
+      ["diff-schema", "-", "json:-"],
+      ["diff-schema", "a\u{0000}.cue", "b.cue"],
+    ] {
+    let env = MockEnv::new(
+      files=[("a.cue", "x: int\n"), ("b.cue", "x: int\n")],
+      stdin="x: int\n",
+    )
+    assert_eq(@cli.run_cli(args, env.io()), 2)
+  }
+
+  // Missing dir, symlink dir, and incompatible --old-format on dir -> exit 2
+  let mfs_sym = @modsys.MemoryFs::from_files([
+    ("v1/a.cue", "package v1\nx: int\n"),
+    ("v2/a.cue", "package v2\nx: int\n"),
+  ])
+  mfs_sym.add_symlink("symdir")
+  let env_miss_dir = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "./v1", "./nope"],
+      env_miss_dir.io(),
+      fs=mfs_sym.to_module_fs(),
+    ),
+    2,
+  )
+  let env_sym_dir = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "./symdir", "./v2"],
+      env_sym_dir.io(),
+      fs=mfs_sym.to_module_fs(),
+    ),
+    2,
+  )
+  let env_bad_dir_fmt = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "--old-format", "json-schema", "./v1", "./v2"],
+      env_bad_dir_fmt.io(),
+      fs=mfs_sym.to_module_fs(),
+    ),
+    2,
+  )
+
+  // Missing file (NotFound) -> exit 2; TooLarge / InvalidUtf8 -> exit 1
+  let env_not_found = MockEnv::new(files=[("a.cue", "x: int\n")])
+  assert_eq(
+    @cli.run_cli(["diff-schema", "a.cue", "missing.cue"], env_not_found.io()),
+    2,
+  )
+  let tiny : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_source_bytes: 8,
+  }
+  let env_big = MockEnv::new(files=[
+    ("a.cue", "x: int\n"),
+    ("b.cue", "longfield: string\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(["diff-schema", "a.cue", "b.cue"], env_big.io(), limits=tiny),
+    1,
+  )
+  let env_utf8 = MockEnv::new(files=[("a.cue", "x: int\n")])
+  env_utf8.bad_utf8["b.cue"] = "invalid utf8"
+  assert_eq(@cli.run_cli(["diff-schema", "a.cue", "b.cue"], env_utf8.io()), 1)
+
+  // Broken schema / syntax error / missing -d def -> exit 1 without touching -o
+  let env_broken = MockEnv::new(files=[
+    ("a.cue", "x: int\n"),
+    ("bad.cue", "x: {\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "-o", "out.json", "--format", "json", "a.cue", "bad.cue"],
+      env_broken.io(),
+    ),
+    1,
+  )
+  assert_eq(env_broken.writes.length(), 0)
+
+  let env_undef = MockEnv::new(files=[
+    ("a.cue", "#A: { x: int }\n"),
+    ("b.cue", "#A: { x: int }\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "-d", "#Missing", "a.cue", "b.cue"],
+      env_undef.io(),
+    ),
+    1,
+  )
+
+  // write_file_atomic failure -> exit 2
+  let base_env = MockEnv::new(files=[
+    ("a.cue", "x: int\n"),
+    ("b.cue", "x: int\n"),
+  ])
+  let base_io = base_env.io()
+  let fail_write_io : @cli.CliIo = {
+    ..base_io,
+    write_file_atomic: fn(_, _) { Err(IoFailure("disk full")) },
+  }
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "-o", "out.txt", "a.cue", "b.cue"],
+      fail_write_io,
+    ),
+    2,
+  )
+  assert_true(base_env.stderr.to_string().contains("disk full"))
+}
+
+///|
+test "run_cli: diff-schema -d <Name> mixes OpenAPI with cue.mod package and modsys-imported CUE" {
+  let openapi_src =
+    #|openapi: "3.0.3"
+    #|info:
+    #|  title: API
+    #|  version: "1.0"
+    #|components:
+    #|  schemas:
+    #|    User:
+    #|      type: object
+    #|      additionalProperties: false
+    #|      required: [id]
+    #|      properties:
+    #|        id:
+    #|          type: string
+    #|    Meta:
+    #|      type: object
+    #|      properties:
+    #|        tag:
+    #|          type: string
+  let fs = @modsys.MemoryFs::from_files([
+    ("cue.mod/module.cue", "module: \"example.com/app@v0\"\n"),
+    ("api.yaml", openapi_src),
+    (
+      "base/base.cue",
+      (
+        #|package base
+        #|#UserBase: {
+        #|  id: string
+        #|  ...
+        #|}
+      ),
+    ),
+    (
+      "svc_compat/main.cue",
+      (
+        #|package svc_compat
+        #|import "example.com/app/base"
+        #|#User: base.#UserBase & {
+        #|  note?: string
+        #|}
+      ),
+    ),
+    (
+      "svc_break/main.cue",
+      (
+        #|package svc_break
+        #|import "example.com/app/base"
+        #|#User: base.#UserBase & {
+        #|  email: string
+        #|}
+      ),
+    ),
+  ]).to_module_fs()
+  let env = MockEnv::new(files=[
+    ("api.yaml", openapi_src),
+    (
+      "svc_compat/main.cue",
+      (
+        #|package svc_compat
+        #|import "example.com/app/base"
+        #|#User: base.#UserBase & {
+        #|  note?: string
+        #|}
+      ),
+    ),
+    (
+      "svc_break/main.cue",
+      (
+        #|package svc_break
+        #|import "example.com/app/base"
+        #|#User: base.#UserBase & {
+        #|  email: string
+        #|}
+      ),
+    ),
+  ])
+
+  // OpenAPI vs CUE directory package with -d User
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "-d", "User", "--fail-on-breaking", "api.yaml", "./svc_compat",
+      ],
+      env.io(),
+      fs~,
+    ),
+    0,
+  )
+  env.stdout.reset()
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "-d", "User", "--fail-on-breaking", "api.yaml", "./svc_break",
+      ],
+      env.io(),
+      fs~,
+    ),
+    1,
+  )
+  assert_true(env.stdout.to_string().contains("BREAKING"))
+
+  // OpenAPI vs modsys-imported explicit .cue file with -d #User
+  env.stdout.reset()
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "-d", "#User", "--fail-on-breaking", "api.yaml", "svc_compat/main.cue",
+      ],
+      env.io(),
+      fs~,
+    ),
+    0,
+  )
+  env.stdout.reset()
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "-d", "#User", "--fail-on-breaking", "api.yaml", "svc_break/main.cue",
+      ],
+      env.io(),
+      fs~,
+    ),
+    1,
+  )
+
+  // Missing -d schema in OpenAPI -> exit 1
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "-d", "Missing", "api.yaml", "./svc_compat"],
+      env.io(),
+      fs~,
+    ),
+    1,
+  )
+}
