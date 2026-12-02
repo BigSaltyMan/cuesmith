@@ -1,0 +1,256 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package-cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-latest
+          - platform: linux-x86_64
+            os: ubuntu-latest
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: macos-arm64
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MoonBit (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Install MoonBit (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.moon\bin"
+
+      - name: Show toolchain versions (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          moon version --all
+          python3 --version
+
+      - name: Show toolchain versions (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          moon version --all
+          python --version
+
+      - name: Build native CLI (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          BIN="$(python3 scripts/build_cli.py)"
+          echo "CUESMITH_BIN=$BIN" >> "$GITHUB_ENV"
+
+      - name: Build native CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = (python scripts/build_cli.py).Trim()
+          Add-Content -Path $env:GITHUB_ENV -Value "CUESMITH_BIN=$bin"
+
+      - name: Run native CLI E2E tests (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 scripts/test_cli_native.py
+
+      - name: Run native CLI E2E tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/test_cli_native.py
+
+      - name: Run LSP E2E tests (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 scripts/test_lsp_e2e.py --cuesmith-bin "$CUESMITH_BIN"
+
+      - name: Run LSP E2E tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/test_lsp_e2e.py --cuesmith-bin "$env:CUESMITH_BIN"
+
+      - name: Package release archive (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          python3 scripts/package_release.py \
+            --platform "${{ matrix.platform }}" \
+            --binary "$CUESMITH_BIN" \
+            --out-dir dist
+          mv dist/SHA256SUMS "dist/SHA256SUMS-${{ matrix.platform }}"
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python scripts/package_release.py `
+            --platform "${{ matrix.platform }}" `
+            --binary "$env:CUESMITH_BIN" `
+            --out-dir dist
+          Move-Item -Force dist/SHA256SUMS "dist/SHA256SUMS-${{ matrix.platform }}"
+
+      - name: Upload CLI release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuesmith-cli-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  package-web-ide:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain versions
+        run: |
+          moon version --all
+          node --version
+          python3 --version
+
+      - name: Build Web IDE static bundle
+        run: python3 scripts/build_studio.py --out-dir _build/web-ide
+
+      - name: Verify Web IDE bundle & Node ESM tests
+        run: python3 scripts/test_studio.py --bundle-dir _build/web-ide
+
+      - name: Package Web IDE archive & checksums
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import re; print(re.search(r"^\s*version\s*=\s*\"([^\"]+)\"", open("moon.mod", encoding="utf-8").read(), re.M).group(1))')"
+          ROOT_DIR="cuesmith-v${VER}-web-ide"
+          STAGE_DIR="_build/web-ide-stage/${ROOT_DIR}"
+          rm -rf "_build/web-ide-stage" dist
+          mkdir -p "${STAGE_DIR}" dist
+          cp -r _build/web-ide/. "${STAGE_DIR}/"
+          cp LICENSE "${STAGE_DIR}/LICENSE"
+          tar --sort=name --mtime='UTC 2026-12-01' --owner=0 --group=0 --numeric-owner \
+            -C _build/web-ide-stage -cf - "${ROOT_DIR}" | gzip -n -9 > "dist/cuesmith-v${VER}-web-ide.tar.gz"
+          (cd dist && sha256sum "cuesmith-v${VER}-web-ide.tar.gz" > SHA256SUMS-web-ide)
+
+      - name: Upload Web IDE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuesmith-web-ide
+          path: dist/*
+          if-no-files-found: error
+
+  release-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain versions
+        run: |
+          moon version --all
+          node --version
+          cc --version
+          python3 --version
+
+      - name: Run release audit self-tests
+        run: python3 scripts/release_audit.py --self-test
+
+      - name: Run full dual-artifact release audit
+        run: python3 scripts/release_audit.py
+
+  publish-release:
+    needs: [package-cli, package-web-ide, release-audit]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Merge & verify release artifacts
+        run: python3 scripts/package_release.py --merge-dir dist --verify-dir dist
+
+      - name: Verify tag matches moon.mod version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import re; print(re.search(r"^\s*version\s*=\s*\"([^\"]+)\"", open("moon.mod", encoding="utf-8").read(), re.M).group(1))')"
+          EXPECTED_TAG="v${VER}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match moon.mod version ${EXPECTED_TAG}" >&2
+            exit 1
+          fi
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" --clobber \
+              dist/cuesmith-v* \
+              dist/SHA256SUMS \
+              dist/build-info.json
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "CueSmith ${GITHUB_REF_NAME}" \
+              --generate-notes \
+              --verify-tag \
+              dist/cuesmith-v* \
+              dist/SHA256SUMS \
+              dist/build-info.json
+          fi

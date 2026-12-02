@@ -36,6 +36,7 @@ CONSUMER_TARGETS = ("wasm-gc", "js", "native")
 
 REQUIRED_GIT_ARCHIVE_FILES = (
     ".gitattributes",
+    ".github/workflows/release.yml",
     "LICENSE",
     "README.md",
     "README.zh-CN.md",
@@ -47,6 +48,7 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "docs/builtins.md",
     "docs/cli.md",
     "docs/language-support.md",
+    "docs/release-checklist.md",
     "examples/basic-vet/main.mbt",
     "examples/k8s-template/base.cue",
     "examples/json-schema-import/service.schema.json",
@@ -61,6 +63,7 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "scripts/test_lsp_e2e.py",
     "scripts/test_studio.py",
     "scripts/differential_oracle.py",
+    "scripts/package_release.py",
     "scripts/release_audit.py",
     "modsys/modsys.mbt",
     "trim/trim.mbt",

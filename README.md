@@ -40,8 +40,10 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
   - Supports UTF-16 surrogate-pair positions, incremental `didChange`, multi-file `cue.mod` in-memory overlays, and all 7 core LSP capabilities: live `publishDiagnostics` (including sibling re-publishing), Markdown `hover` (lattice value, disjunction defaults, `//` doc comments), cross-package `definition` & `references`, hierarchical `documentSymbol`, stdlib/package/schema `completion`, comment-preserving `formatting`, and `codeAction` (`"Trim redundant fields"` + `"Format CUE document"`), with ready-to-use VS Code & Neovim configs in [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp).
 - **Zero-Backend Browser CueSmith Web IDE**
   - Offline 5-view ES Module build (`cmd/studio` 12 ESM exports → `examples/web-ide`) executing inside an isolated Module Web Worker (`lsp/`, `modsys/`, `trim/`, `compat/` client-side): **Multi-File `cue.mod` IDE** (live LSP 3.17 diagnostics, Markdown hover, cross-file `definition` jump, `references`, `documentSymbol`, `completion`, formatting, plus Post-Trim Unified Diff & Equivalence Proof), **Cross-Format Schema Diff & SARIF 2.1.0 Audit** (OpenAPI 3.0/3.1, CUE, JSON Schema), **Live `vet` & Export**, **5-State Lattice Convergence Inspector**, and **JSON Schema ↔ CUE + 4 Guardrail Stress Presets**.
-- **Differential Oracle Verified Against Official `cue v0.12.1`**
+- **Differential Oracle, Red-Team Hardening & Release Automation**
   - 302 structured test vectors (`279 common`, `22 cuesmith_ext`, `1 known_diff`) verified in CI against pinned `cue v0.12.1` on Linux plus 3-OS (`ubuntu-latest`, `windows-latest`, `macos-latest`) self-checks.
+  - Dedicated adversarial red-team test suites covering [`modsys/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/modsys/redteam_test.mbt) (symlink escape, traversal/NUL-byte, case-collision/drive normalization, `ModLimits` bombs), [`lsp/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/lsp/redteam_test.mbt) (malformed framing, JSON depth/surrogate `-32700`, edit burst churn, adversarial CUE recovery, overlay symlink rejection), [`trim/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/trim/redteam_test.mbt) (24-case equivalence/idempotence suite, multi-file `cue.mod` trimming, tight budgets, combinatorial CRLF fuzz matrix), and [`compat/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/compat/redteam_test.mbt) (fail-closed OpenAPI 3.0/3.1 negative suite, 18 `subsumes_with_options` soundness pairs, strict JSON/SARIF 2.1.0 escaping).
+  - Deterministic 4-platform release packaging via [`scripts/package_release.py`](https://github.com/BigSaltyMan/cuesmith/blob/master/scripts/package_release.py) (`windows-x86_64`, `linux-x86_64`, `linux-arm64`, `macos-arm64` archives with `SHA256SUMS` & `build-info.json`), tag-triggered [`.github/workflows/release.yml`](https://github.com/BigSaltyMan/cuesmith/blob/master/.github/workflows/release.yml), and [`docs/release-checklist.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md).
 
 ---
 
@@ -294,6 +296,7 @@ Open `http://127.0.0.1:8080/` in any modern browser to explore the Multi-File `c
 - [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `compat` SARIF 2.1.0 engine, `lsp` 3.17 engine, CLI layering, and the 12-export `cmd/studio` Web Worker Web IDE.
 - [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 11 stdlib packages.
 - [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`, `lsp`), flags, exit codes, structured `vet --json` schema, and atomic writes.
+- [Release Checklist](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — Pre-flight checks, `release_audit.py` & `package_release.py` verification, `mooncakes.io` publish, and 4-platform `v0.1.0` GitHub Release workflow.
 - [Changelog](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — Version history and release notes.
 
 ---
@@ -324,7 +327,8 @@ python3 scripts/differential_oracle.py --mode self
 python3 scripts/build_studio.py
 python3 scripts/test_studio.py
 
-# 5. Full dual-artifact Clean-Source & Mooncakes package release audit
+# 5. Release packager self-tests and full dual-artifact Clean-Source & Mooncakes package release audit
+python3 scripts/package_release.py --self-test
 python3 scripts/release_audit.py --self-test
 python3 scripts/release_audit.py
 ```

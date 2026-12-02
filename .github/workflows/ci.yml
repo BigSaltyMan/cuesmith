@@ -49,6 +49,9 @@ jobs:
       - name: Run differential oracle harness self-tests
         run: python3 scripts/differential_oracle.py --self-test
 
+      - name: Run release packager self-tests
+        run: python3 scripts/package_release.py --self-test
+
       - name: Check packages (wasm-gc)
         run: moon check --frozen --deny-warn --target wasm-gc
 
@@ -149,6 +152,68 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: python scripts/test_cli_native.py
+
+      - name: Run LSP E2E tests (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 scripts/test_lsp_e2e.py --cuesmith-bin "$CUESMITH_BIN"
+
+      - name: Run LSP E2E tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/test_lsp_e2e.py --cuesmith-bin "$env:CUESMITH_BIN"
+
+      - name: Smoke check examples/multi-pkg-mod (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd examples/multi-pkg-mod
+          "$CUESMITH_BIN" export ./app >/dev/null
+          "$CUESMITH_BIN" vet ./app
+          "$CUESMITH_BIN" trim --check ./app
+
+      - name: Smoke check examples/multi-pkg-mod (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Push-Location examples/multi-pkg-mod
+          try {
+            & $env:CUESMITH_BIN export ./app | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $env:CUESMITH_BIN vet ./app
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $env:CUESMITH_BIN trim --check ./app
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Smoke check examples/schema-compat-gate (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$CUESMITH_BIN" diff-schema \
+            examples/schema-compat-gate/openapi-v1.yaml \
+            examples/schema-compat-gate/openapi-v2.yaml >/dev/null
+          "$CUESMITH_BIN" diff-schema --format json \
+            examples/schema-compat-gate/openapi-v1.yaml \
+            examples/schema-compat-gate/openapi-v2.yaml >/dev/null
+          "$CUESMITH_BIN" diff-schema --format sarif \
+            examples/schema-compat-gate/schema-v1.cue \
+            examples/schema-compat-gate/schema-v2.cue >/dev/null
+
+      - name: Smoke check examples/schema-compat-gate (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & $env:CUESMITH_BIN diff-schema examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:CUESMITH_BIN diff-schema --format json examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:CUESMITH_BIN diff-schema --format sarif examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run differential oracle self-check (Linux / macOS)
         if: runner.os != 'Windows'

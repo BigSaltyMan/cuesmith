@@ -40,8 +40,10 @@
   - 支持 UTF-16 代理对偏移、增量 `didChange`、多文件 `cue.mod` 内存覆盖层以及全部 7 项核心 LSP 能力：实时 `publishDiagnostics`（含同包兄弟文件联动刷新）、Markdown `hover`（值格求值结果、析取默认值与 `//` 文档注释）、跨包 `definition` 与 `references`、层级化 `documentSymbol`、标准库/导入包/Schema 字段 `completion`、保留注释 `formatting`，以及 `codeAction`（`"Trim redundant fields"` 与 `"Format CUE document"`），配套 VS Code 与 Neovim 配置见 [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp)。
 - **零后端浏览器 CueSmith Web IDE**
   - 离线 5 视图 ES Module 工作室（`cmd/studio` 12 个 ESM 导出 → `examples/web-ide`），在隔离的 Module Web Worker 中纯客户端运行 `lsp/`、`modsys/`、`trim/` 与 `compat/`：涵盖 **多文件 `cue.mod` IDE**（实时 LSP 3.17 诊断、Markdown 悬停、跨文件 `definition` 跳转、`references`、`documentSymbol`、`completion`、格式化，以及裁剪后统一 Diff 与等价自证）、**跨格式 Schema Diff 与 SARIF 2.1.0 审计**（OpenAPI 3.0/3.1、CUE、JSON Schema）、**实时 `vet` 与导出**、**5 状态值格收敛检视器**，以及 **JSON Schema ↔ CUE 互转与 4 个对抗性护栏压测预设**。
-- **基于官方 `cue v0.12.1` 的差分预言机验证**
+- **差分预言机、红队安全加固与多平台发布自动化**
   - 302 条结构化差分向量（`279 common`、`22 cuesmith_ext`、`1 known_diff`），在 CI 中与固定版本官方 `cue v0.12.1` 逐项比对，并在 Linux / Windows / macOS 三平台执行自检。
+  - 专用对抗性红队测试套件：[`modsys/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/modsys/redteam_test.mbt)（符号链接逃逸零解引用、路径穿越/NUL 字节、大小写碰撞与 Windows 盘符规范化、`ModLimits` 资源炸弹）、[`lsp/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/lsp/redteam_test.mbt)（畸形分帧攻击、JSON 深嵌套/代理对 `-32700`、高频增量编辑与恢复、覆盖层符号链接拒绝）、[`trim/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/trim/redteam_test.mbt)（24 组语义等价与幂等属性套件、`cue.mod` 跨包裁剪、紧缩预算与 CRLF 组合模糊测试），以及 [`compat/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/compat/redteam_test.mbt)（fail-closed OpenAPI 3.0/3.1 负向压测、18 组 `subsumes_with_options` 健全性对偶与严格 JSON/SARIF 2.1.0 转义校验）。
+  - 确定性 4 平台发布打包与工作流：[`scripts/package_release.py`](https://github.com/BigSaltyMan/cuesmith/blob/master/scripts/package_release.py)（支持 `windows-x86_64`、`linux-x86_64`、`linux-arm64`、`macos-arm64` 归档及 `SHA256SUMS`、`build-info.json` 生成与合并校验）、基于标签触发的 [`.github/workflows/release.yml`](https://github.com/BigSaltyMan/cuesmith/blob/master/.github/workflows/release.yml) 以及 [`docs/release-checklist.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md)。
 
 ---
 
@@ -294,6 +296,7 @@ python3 -m http.server 8080 --directory _build/web-ide
 - [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`compat` SARIF 2.1.0 引擎、`lsp` 3.17 引擎、CLI 分层架构以及 12 导出 `cmd/studio` Web Worker Web IDE。
 - [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 11 个标准库包的精确签名与边界语义。
 - [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令（`eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`、`lsp`）、选项、退出码、`vet --json` 输出格式与原子写回。
+- [发布检查清单](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — `v0.1.0` 发布前基线检查、`release_audit.py` / `package_release.py` 自检、`mooncakes.io` 发布与 4 平台 GitHub Release 流程。
 - [变更日志（CHANGELOG）](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — 版本历史与发布说明。
 
 ---
@@ -324,7 +327,8 @@ python3 scripts/differential_oracle.py --mode self
 python3 scripts/build_studio.py
 python3 scripts/test_studio.py
 
-# 5. 双产物 Clean-Source 与 Mooncakes 发布包全量审计
+# 5. 发布打包器自检与双产物 Clean-Source / Mooncakes 发布包全量审计
+python3 scripts/package_release.py --self-test
 python3 scripts/release_audit.py --self-test
 python3 scripts/release_audit.py
 ```
