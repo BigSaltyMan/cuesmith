@@ -1,6 +1,6 @@
 # CueSmith Architecture Guide
 
-This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, bidirectional JSON Schema + OpenAPI 3.0/3.1 translation (`codec/`), the sandboxed `cue.mod` module system (`modsys/`), lattice subsumption + equivalence-verified trimming (`eval/subsumes.mbt`, `trim/`), lattice-backed schema compatibility & SARIF 2.1.0 analysis (`compat/`), and the pure 3-target LSP 3.17 language server (`lsp/`).
+This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, bidirectional JSON Schema + OpenAPI 3.0/3.1 translation (`codec/`), the sandboxed `cue.mod` module system & dependency graph (`modsys/`), lattice subsumption + equivalence-verified trimming (`eval/subsumes.mbt`, `trim/`), lattice-backed schema compatibility, Markdown PR summary & SARIF 2.1.0 analysis (`compat/`), and the pure 3-target LSP 3.17 language server (`lsp/`).
 
 ---
 
@@ -14,9 +14,9 @@ flowchart TD
     eval["eval\n(lattice Value, bounds, unify, disjunction,\nsubsumes, comprehensions, RE2 NFA + UCD 16.0.0, limits)"]
     codec["codec\n(concreteness, strict JSON, YAML 1.2,\nJSON Schema Draft-07/2020-12, OpenAPI 3.0/3.1, format_value)"]
     builtins["builtins\n(unified registry + 11 stdlib packages)"]
-    modsys["modsys\n(ModuleFs, MemoryFs, cue.mod discovery,\nDFS package graph, cycle & symlink guards)"]
+    modsys["modsys\n(ModuleFs, MemoryFs, cue.mod discovery,\nDFS package graph, dep graph Mermaid/DOT/JSON, symlink guards)"]
     trim["trim\n(subsumes-backed redundant field pruning,\nequivalence self-proof, unified_diff)"]
-    compat["compat\n(subsumes-backed schema diff,\nCUE / JSON Schema / OpenAPI, text/JSON/SARIF 2.1.0)"]
+    compat["compat\n(subsumes-backed schema diff,\nCUE / JSON Schema / OpenAPI, text/JSON/Markdown/SARIF 2.1.0)"]
     lsp["lsp\n(pure 3-target LSP 3.17 engine:\nposition, jsonrpc, analysis, server)"]
     root["BigSaltyMan/cuesmith\n(root facade: cuesmith.mbt)"]
     cli["cli\n(pure 3-target CLI dispatcher + CliIo / LspStdio)"]
@@ -348,6 +348,10 @@ CueSmith implements multi-file package aggregation, `cue.mod/module.cue` module 
 5. **Fail-Closed Path & Resource Guardrails (`ModLimits`)**:
    - Rejects NUL bytes, whitespace/backslashes in import paths, relative imports (`./...`), `..` traversal (`PathEscape`), imports escaping into `cue.mod`, and symlinks/reparse points (`SymlinkRejected`).
    - Enforces `ModLimits::default()`: `max_files = 256` (`DEFAULT_MAX_MOD_FILES`), `max_packages = 64` (`DEFAULT_MAX_PACKAGES`), `max_import_depth = 32` (`DEFAULT_MAX_IMPORT_DEPTH`), `max_dir_entries = 4096` (`DEFAULT_MAX_DIR_ENTRIES`), plus cumulative `EvalLimits::default().max_source_bytes` (`1 MiB`) and `max_ast_nodes` (`100,000`).
+6. **Package Dependency Graph Builder & Formatters (`modsys/graph.mbt`)**:
+   - Exposes `PackageGraphNode`, `PackageGraphEdge`, `PackageDepGraph`, `build_dep_graph(graph : ResolvedPackageGraph, include_stdlib? : Bool = false) -> PackageDepGraph`, `format_graph_mermaid(graph)`, `format_graph_dot(graph)`, and `format_graph_json(graph, indent? : Int32 = 2)`.
+   - `build_dep_graph` resolves `:pkg` and default-package import targets across `graph.root` and `graph.deps`, optionally includes stdlib edges/nodes (`is_stdlib: true`) when `include_stdlib=true`, deduplicates nodes/edges, and sorts deterministically (root node first, remaining nodes sorted lexicographically by `id`, edges sorted by `(from, to)`).
+   - `format_graph_mermaid` emits a `graph TD` flowchart with escaped labels, solid arrows (`-->`) for package imports, dashed arrows (`-.->`) for stdlib imports, and `root` / `stdlib` `classDef` styles; `format_graph_dot` emits a Graphviz `digraph cuesmith_deps` (`rankdir=LR;`); `format_graph_json` emits strict RFC 8259 JSON (`module`, `root`, `nodes`, `edges`) with indentation clamped to `[0, 16]`.
 
 ---
 
@@ -390,7 +394,7 @@ The `trim` package removes redundant concrete fields from CUE sources while guar
 
 ---
 
-## 12. Schema Compatibility & SARIF 2.1.0 Analysis (`compat/`, `cuesmith.mbt`)
+## 12. Schema Compatibility, Markdown PR Summary & SARIF 2.1.0 Analysis (`compat/`, `cuesmith.mbt`)
 
 The `compat` package (`compat/compat.mbt`, `compat/pkg.generated.mbti`) implements cross-format backward-compatibility checking across **CUE**, **JSON Schema**, and **OpenAPI 3.0/3.1** (plus root facade wrappers `@cuesmith.diff_schema` and `@cuesmith.diff_schema_values`):
 
@@ -399,7 +403,7 @@ The `compat` package (`compat/compat.mbt`, `compat/pkg.generated.mbti`) implemen
   - `diff_schemas(old_source, new_source, options~) -> Result[CompatReport, Array[@eval.CueError]]`
   - `diff_values(old_val, new_val, old_label~, new_label~, limits?) -> Result[CompatReport, Array[@eval.CueError]]`
   - `diff_packages(fs, old_dir, new_dir, def_name?, old_pkg?, new_pkg?, cwd~, limits?) -> Result[CompatReport, Array[@eval.CueError]]`
-  - `format_text(report)`, `format_json(report, indent~)`, and `format_sarif(report, indent~)`.
+  - `format_text(report)`, `format_json(report, indent~)`, `format_markdown(report)`, and `format_sarif(report, indent~)`.
 - **Backward-Compatibility Soundness Invariant (`@eval.subsumes`)**:
   - At every compared schema node and at the root, `new_val` is backward-compatible with `old_val` iff `@eval.subsumes_with_options(new_val, old_val, budget, validator?)` returns `Ok(true)` (meaning every instance valid under `old_val` remains valid under `new_val`).
   - Recursively classifies structural differences across `Struct` (required/optional fields, `StructClosed`/`StructOpened`, pattern constraints), `List` (`ListLengthTightened`, `ListWidened`, elementwise diffs), `Disjunction` (`EnumValueRemoved`, `EnumValueAdded`, nullable pairs, `DefaultChanged`), `NumKind`/`StringKind`/`BytesKind` bounds & regexes, and `Constrained` validators.
@@ -407,6 +411,8 @@ The `compat` package (`compat/compat.mbt`, `compat/pkg.generated.mbti`) implemen
 - **Auto Format Detection, `#Def` Selection & Multi-Schema OpenAPI Comparison**:
   - `detect_format` classifies OpenAPI 3.0/3.1 (`@codec.is_openapi_document`), JSON/YAML JSON Schema (including plain `{}`), and CUE (preserving CUE `{ a: string }` literals).
   - Supports `-d`/`def_name` targeting (`#` automatically stripped when matching OpenAPI `components.schemas`), auto-selecting a single `#Def` (or `#Schema` when paired with JSON Schema), and diffing the sorted union of `components.schemas` across two OpenAPI documents (`OptionalFieldAdded` for new schemas, `FieldRemoved` for deleted schemas).
+- **Markdown PR Summary (`format_markdown`)**:
+  - Emits GitHub-Flavored Markdown (`## CueSmith Schema Compatibility Report`) suitable for `$GITHUB_STEP_SUMMARY` or PR comments, displaying `**Status:**` (`✅ COMPATIBLE` / `❌ BREAKING`), escaped `**Schemas:**`, `**Summary:**` counts, and either `_No schema changes detected._` or a GFM table (`🔴 BREAKING` / `🟢 COMPATIBLE` / `ℹ️ INFO`, `` `<rule_id>` ``, `` `<dot_joined_path>` `` / `` `(root)` ``, `Old`, `New`, `Details`) with strict escaping of `|`, `\`, `` ` ``, `<`, `>`, and `\r`/`\n`.
 - **SARIF 2.1.0 CI Output (`format_sarif`)**:
   - Emits schema-valid **SARIF 2.1.0** (`"$schema": "https://json.schemastore.org/sarif-2.1.0.json"`, `"version": "2.1.0"`) under driver `"CueSmith"` with deduplicated `rules` (`CS001`–`CS022`), `results` mapping `Breaking -> "error"` and `Compatible`/`Info -> "note"`, `physicalLocation.artifactLocation.uri` (`report.new_source`), `logicalLocations[].fullyQualifiedName`, and `properties` (`severity`, `old`, `new`).
 
@@ -455,14 +461,14 @@ Every exported function validates cumulative input UTF-8 bytes against `EvalLimi
 | `lsp_reset(files_json, root_uri)` | `lsp`, `modsys` | Load up to `MAX_STUDIO_FILES = 64` virtual files into `@modsys.MemoryFs` and reset stateful `studio_lsp_server` |
 | `lsp_handle_message(json_msg)` | `lsp` | Dispatch a JSON-RPC 2.0 / LSP 3.17 message to `studio_lsp_server.handle_json` |
 | `trim_workspace(files_json, target_path)` | `trim`, `modsys`, `syntax` | Trim redundant fields in a virtual file or `cue.mod` package with `proof_verified`, `probes_used`, `removed_paths`, and `unified_diff` |
-| `diff_schemas_api(old_source, new_source, old_format, new_format, def_name)` | `compat`, `codec`, `eval` | Compare OpenAPI 3.0/3.1, CUE, or JSON Schema compatibility and emit structured changes, Human Report, and SARIF 2.1.0 |
+| `diff_schemas_api(old_source, new_source, old_format, new_format, def_name)` | `compat`, `codec`, `eval` | Compare OpenAPI 3.0/3.1, CUE, or JSON Schema compatibility and emit structured changes, Human Report, Markdown PR Summary, and SARIF 2.1.0 |
 
 ### 14.2 5-View Web Worker IDE (`examples/web-ide/`)
 
 `examples/web-ide/app.js` manages an isolated Module Web Worker (`examples/web-ide/worker.js`) via `PlaygroundWorkerClient` (monotonic per-panel request IDs, per-editor/workspace revision guards so stale async replies are discarded, `8000 ms` watchdog timeout with auto-respawn and sibling-request interruption, and bounded `MAX_AUTO_WORKER_RETRIES = 2`) across 5 interactive views:
 
 1. **Multi-File IDE (LSP & Trim)** (`panel-ide`): In-memory `cue.mod` workspaces (`multi_pkg`, `trim_redundant`, `broken_diag`) plus dynamic **Add File**; executes `lsp_reset` + LSP 3.17 (`initialize`, `initialized`, `didOpen`, `didChange`, `publishDiagnostics`, `documentSymbol`, `hover`, cross-file `definition` tab jump, `references`, `completion`, `formatting`) and `trim_workspace` equivalence proof + guarded **Apply Trimmed** entirely in `worker.js`.
-2. **Schema Diff & SARIF** (`panel-compat`): Runs `diff_schemas_api` across OpenAPI 3.0/3.1, CUE, and JSON Schema (`Auto`, `cue`, `json-schema`, `openapi`, `-d` def), displaying severity-tagged diffs, summary counts, and a **Human Report** / **SARIF 2.1.0** toggle.
+2. **Schema Diff & SARIF** (`panel-compat`): Runs `diff_schemas_api` across OpenAPI 3.0/3.1, CUE, and JSON Schema (`Auto`, `cue`, `json-schema`, `openapi`, `-d` def), displaying severity-tagged diffs, summary counts, and a **Human Report** / **Markdown PR** (`#btn-compat-view-markdown`) / **SARIF 2.1.0** toggle.
 3. **Live `vet` & Export** (`panel-vet`): Validates JSON/YAML/CUE payloads with `-d #Def`, `-e` expression extraction, comment-preserving formatting, and JSON/YAML/CUE export.
 4. **Lattice Inspector** (`panel-lattice`): Inspects `Config A` and `Config B` with independent `import`/`let` scopes across all 5 lattice states.
 5. **JSON Schema & Stress Lab** (`panel-schema`): Bidirectional JSON Schema ↔ CUE conversion with one-click **Load CUE into Live vet**, plus the 4 Web Worker guardrail stress presets.

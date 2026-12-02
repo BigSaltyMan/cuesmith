@@ -2767,7 +2767,8 @@ fn compat_kind_name(kind : @compat.ChangeKind) -> String {
 ///|
 /// Compares `old_source` and `new_source` across CUE, JSON Schema, or OpenAPI
 /// 3.x formats and returns semantic breaking/compatible change diagnostics,
-/// human-readable summary text, and a SARIF 2.1.0 report.
+/// human-readable summary text, GitHub-Flavored Markdown PR summary, and a
+/// SARIF 2.1.0 report.
 #export_name("diff_schemas_api")
 pub fn diff_schemas_api(
   old_source : String,
@@ -2811,6 +2812,7 @@ pub fn diff_schemas_api(
     Err(errs) => return json_error_envelope(errs, limits)
   }
   let text = @compat.format_text(report)
+  let markdown = @compat.format_markdown(report)
   let sarif = @compat.format_sarif(report, indent=2)
   let w = BoundedJsonWriter::new(limits)
   w.write_raw_string("{\"ok\":true,\"compatible\":")
@@ -2845,6 +2847,8 @@ pub fn diff_schemas_api(
   }
   w.write_raw_string("],\"text\":")
   w.write_json_string(text)
+  w.write_raw_string(",\"markdown\":")
+  w.write_json_string(markdown)
   w.write_raw_string(",\"sarif\":")
   w.write_json_string(sarif)
   w.write_raw_char('}')

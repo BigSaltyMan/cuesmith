@@ -37,4 +37,10 @@ cuesmith export-schema -d "#Service" ./schema
 # Check or preview redundant concrete fields in ./app (deps remain read-only)
 cuesmith trim --check ./app
 cuesmith trim --diff ./app
+
+# Visualize the module package dependency graph (./app -> ./defaults -> ./schema)
+cuesmith graph --format mermaid ./app
+cuesmith graph --format dot ./app
+cuesmith graph --format json ./app
+cuesmith graph --format mermaid --include-stdlib ./app
 ```

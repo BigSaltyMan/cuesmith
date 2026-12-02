@@ -10,6 +10,48 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
 
 ---
 
+## Why CueSmith?
+
+| Capability | Single-File CUE Port | Official Go `cue` CLI | CueSmith (`BigSaltyMan/cuesmith`) |
+| --- | --- | --- | --- |
+| **Runtime & Build Targets** | Single-target script / toy parser | Go runtime binary only (no MoonBit / `wasm-gc` / JS embedding) | **Pure 3-target MoonBit (`wasm-gc` / `js` / `native`)** — zero C runtime across all 10 library packages (only `moonbitlang/core`) |
+| **Modules & Dependency Graph** | Single-file only; no `cue.mod` | Full `cue.mod` evaluation (no built-in Mermaid/DOT/JSON graph output) | **Sandboxed `cue.mod` + `:pkg` imports + `cuesmith graph`** (`mermaid` / `dot` / `json` + `--include-stdlib`) |
+| **Equivalence-Verified `trim`** | Not supported | `cue trim` (Go-only; no MoonBit library API) | **`cuesmith trim` with Post-Trim Equivalence Self-Proof** (re-parse + re-eval + bidirectional subsumption) |
+| **Cross-Format Schema Diff & CI Gates** | Not supported | Separate `vet`/`export`; no built-in cross-format `diff-schema` CI gate | **OpenAPI 3.0/3.1 + JSON Schema + CUE `diff-schema`** emitting **SARIF 2.1.0 & Markdown PR Summary** CI gates (`--fail-on-breaking`) |
+| **LSP 3.17 & Zero-Backend IDE** | None | Go `cue lsp` (native only; no browser Web Worker IDE) | **Single pure-MoonBit LSP 3.17 core** powering BOTH native `cuesmith lsp` (VS Code / Neovim) AND zero-backend Web Worker **[CueSmith Web IDE](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)** |
+| **Regex & Differential Oracle** | Host regex / ad-hoc tests | Reference implementation (`cue v0.12.1`) | **Linear-time RE2 Thompson NFA + UCD 16.0.0** (zero ReDoS) + **302-vector differential oracle** against `cue v0.12.1` |
+
+### 30-Second Flagship CLI Showcase
+
+```sh
+# 1. Cross-format OpenAPI / CUE / JSON Schema compatibility gate (Markdown PR Summary + SARIF 2.1.0)
+cuesmith diff-schema --format markdown examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
+cuesmith diff-schema --format sarif --fail-on-breaking -o compat.sarif examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
+
+# 2. Equivalence-self-proved trimming of redundant concrete fields
+cuesmith trim --diff examples/k8s-template/base.cue examples/k8s-template/prod.cue
+
+# 3. Module dependency graph visualization (Mermaid / Graphviz DOT / RFC 8259 JSON)
+cuesmith graph --format mermaid examples/multi-pkg-mod/app
+
+# 4. Pure-MoonBit LSP 3.17 language server over stdio (VS Code / Neovim)
+cuesmith lsp
+```
+
+### 10-Package Layered Architecture
+
+```text
+  syntax ─► eval ─┬─► codec    ─┬─► compat ──┐
+                  ├─► builtins ─┼─► modsys ──┼─► trim ──► lsp ──► cli ──┬─► cmd/cuesmith (native + C11 I/O)
+                  └─────────────┴────────────┴──────────────────────────┴─► cmd/studio   (browser JS ESM)
+                                   ▲
+                    BigSaltyMan/cuesmith (root facade: cuesmith.mbt)
+```
+
+All **10** library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `codec`, `builtins`, `modsys`, `trim`, `compat`, `lsp`, `cli`) expose locked `.mbti` interfaces and compile cleanly on `wasm-gc`, `js`, and `native`. Host OS/browser glue lives strictly in `cmd/cuesmith` and `cmd/studio` (see [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md)).
+
+---
+
 ## Highlights
 
 - **Complete CUE Frontend & Comment-Preserving Formatter (`syntax`)**
@@ -29,17 +71,18 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
   - Standard library: `strings`, `list`, `math`, `struct`, `regexp`, `encoding/json`, `encoding/yaml`, `encoding/base64`, `encoding/hex`, `net`, and `time`.
 - **Validation, Codecs, JSON Schema & OpenAPI 3.0/3.1 (`codec`)**
   - Strict RFC 8259 JSON (`vet_json`, `export_json`), single-document YAML 1.2 Core Schema (`vet_yaml`, `export_yaml`), concreteness checking (`check_concrete`), canonical evaluated-value formatting (`format_value`), fail-closed bidirectional **JSON Schema Draft-07 / Draft 2020-12 ↔ CUE** (`import_json_schema`, `export_json_schema`), and fail-closed **OpenAPI 3.0 / 3.1 JSON & YAML** `components.schemas` compilation (`codec/openapi.mbt`: `is_openapi_document`, `import_openapi_schemas`, `import_openapi_schema_map`, normalizing `nullable`, boolean `exclusiveMinimum`/`exclusiveMaximum`, and `#/components/schemas/...` `$ref`s).
-- **Schema Compatibility & SARIF 2.1.0 Gate (`compat`)**
-  - Subsumes-backed backward-compatibility analyzer (`diff_schemas`, `diff_values`, `diff_packages`, `format_text`, `format_json`, `format_sarif` SARIF 2.1.0, `SchemaFormat`, `ChangeSeverity`, `ChangeKind` `CS001`–`CS022`) across CUE, JSON Schema, OpenAPI 3.0/3.1, and `cue.mod` package directories, enforcing the soundness invariant tied to `@eval.subsumes`.
-- **Module System & Cross-Package Imports (`modsys`)**
+- **Schema Compatibility, Markdown PR Summary & SARIF 2.1.0 Gate (`compat`)**
+  - Subsumes-backed backward-compatibility analyzer (`diff_schemas`, `diff_values`, `diff_packages`, `format_text`, `format_json`, `format_markdown` GFM PR summary, `format_sarif` SARIF 2.1.0, `SchemaFormat`, `ChangeSeverity`, `ChangeKind` `CS001`–`CS022`) across CUE, JSON Schema, OpenAPI 3.0/3.1, and `cue.mod` package directories, enforcing the soundness invariant tied to `@eval.subsumes`.
+- **Module System, Cross-Package Imports & Dependency Graph (`modsys`)**
   - Sandboxed `ModuleFs` & deterministic `MemoryFs` package resolution (`cue.mod/module.cue` upward discovery, directory package aggregation, `:pkg` qualifiers, ancestor directory inheritance, vendored `cue.mod/{pkg,gen,usr}/...` resolution, package-private `_hidden` stripping, `ImportCycle` diagnostics, and fail-closed symlink/traversal/resource guardrails).
+  - Deterministic package dependency graph builder and formatters (`build_dep_graph`, `PackageDepGraph`, `format_graph_mermaid`, `format_graph_dot`, `format_graph_json`) with optional stdlib edge visibility (`include_stdlib`).
 - **Pure 3-Target `cli` + Standalone Native `cuesmith` Binary**
-  - Target-agnostic CLI dispatcher (`BigSaltyMan/cuesmith/cli`, published in the library package and tested on `wasm-gc`, `js`, and `native`) plus a zero-dependency native executable (`cmd/cuesmith`) providing `eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema` (`text|json|sarif`, `--fail-on-breaking`, `--old-format`, `--new-format`, `-d`, `--indent`, `-o`), `lsp`, `version`, and `help` (including directory/`cue.mod` package targets such as `./app` and `./multi:alpha`).
+  - Target-agnostic CLI dispatcher (`BigSaltyMan/cuesmith/cli`, published in the library package and tested on `wasm-gc`, `js`, and `native`) plus a zero-dependency native executable (`cmd/cuesmith`) providing `eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema` (`text|json|markdown|sarif`, `--fail-on-breaking`, `--old-format`, `--new-format`, `-d`, `--indent`, `-o`), `graph` (`mermaid|dot|json`, `--include-stdlib`, `--indent`, `-o`), `lsp`, `version`, and `help` (including directory/`cue.mod` package targets such as `./app` and `./multi:alpha`).
 - **Pure MoonBit LSP 3.17 Language Server (`lsp`, `cuesmith lsp`)**
   - Zero-dependency LSP 3.17 / JSON-RPC 2.0 engine (`BigSaltyMan/cuesmith/lsp`, `lsp/server.mbt`) compiling on `wasm-gc`, `js`, and `native`, powering both `cuesmith lsp` over `stdio` (with unbuffered `cuesmith_read_stdin_chunk` pipe reads) and browser IDE integrations.
   - Supports UTF-16 surrogate-pair positions, incremental `didChange`, multi-file `cue.mod` in-memory overlays, and all 7 core LSP capabilities: live `publishDiagnostics` (including sibling re-publishing), Markdown `hover` (lattice value, disjunction defaults, `//` doc comments), cross-package `definition` & `references`, hierarchical `documentSymbol`, stdlib/package/schema `completion`, comment-preserving `formatting`, and `codeAction` (`"Trim redundant fields"` + `"Format CUE document"`), with ready-to-use VS Code & Neovim configs in [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp).
 - **Zero-Backend Browser CueSmith Web IDE**
-  - Offline 5-view ES Module build (`cmd/studio` 12 ESM exports → `examples/web-ide`) executing inside an isolated Module Web Worker (`lsp/`, `modsys/`, `trim/`, `compat/` client-side): **Multi-File `cue.mod` IDE** (live LSP 3.17 diagnostics, Markdown hover, cross-file `definition` jump, `references`, `documentSymbol`, `completion`, formatting, plus Post-Trim Unified Diff & Equivalence Proof), **Cross-Format Schema Diff & SARIF 2.1.0 Audit** (OpenAPI 3.0/3.1, CUE, JSON Schema), **Live `vet` & Export**, **5-State Lattice Convergence Inspector**, and **JSON Schema ↔ CUE + 4 Guardrail Stress Presets**.
+  - Offline 5-view ES Module build (`cmd/studio` 12 ESM exports → `examples/web-ide`) executing inside an isolated Module Web Worker (`lsp/`, `modsys/`, `trim/`, `compat/` client-side): **Multi-File `cue.mod` IDE** (live LSP 3.17 diagnostics, Markdown hover, cross-file `definition` jump, `references`, `documentSymbol`, `completion`, formatting, plus Post-Trim Unified Diff & Equivalence Proof), **Cross-Format Schema Diff (Human Report / Markdown PR / SARIF 2.1.0 Audit)** (OpenAPI 3.0/3.1, CUE, JSON Schema), **Live `vet` & Export**, **5-State Lattice Convergence Inspector**, and **JSON Schema ↔ CUE + 4 Guardrail Stress Presets**.
 - **Differential Oracle, Red-Team Hardening & Release Automation**
   - 302 structured test vectors (`279 common`, `22 cuesmith_ext`, `1 known_diff`) verified in CI against pinned `cue v0.12.1` on Linux plus 3-OS (`ubuntu-latest`, `windows-latest`, `macos-latest`) self-checks.
   - Dedicated adversarial red-team test suites covering [`modsys/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/modsys/redteam_test.mbt) (symlink escape, traversal/NUL-byte, case-collision/drive normalization, `ModLimits` bombs), [`lsp/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/lsp/redteam_test.mbt) (malformed framing, JSON depth/surrogate `-32700`, edit burst churn, adversarial CUE recovery, overlay symlink rejection), [`trim/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/trim/redteam_test.mbt) (24-case equivalence/idempotence suite, multi-file `cue.mod` trimming, tight budgets, combinatorial CRLF fuzz matrix), and [`compat/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/compat/redteam_test.mbt) (fail-closed OpenAPI 3.0/3.1 negative suite, 18 `subsumes_with_options` soundness pairs, strict JSON/SARIF 2.1.0 escaping).
@@ -254,10 +297,15 @@ Core subcommands (see the full [CLI Reference](https://github.com/BigSaltyMan/cu
 "$BIN" vet -d "#Service" /tmp/service.cue examples/json-schema-import/valid.json
 "$BIN" export-schema -d "#Service" /tmp/service.cue
 
-# Schema compatibility & SARIF 2.1.0 CI gate (OpenAPI, CUE, JSON Schema, cue.mod)
+# Schema compatibility, Markdown PR summary, and SARIF 2.1.0 CI gate (OpenAPI, CUE, JSON Schema, cue.mod)
 "$BIN" diff-schema examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
+"$BIN" diff-schema --format markdown examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
 "$BIN" diff-schema --format sarif --fail-on-breaking -o /tmp/compat.sarif \
   examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
+
+# Visualize cue.mod package dependency graph (Mermaid, Graphviz DOT, or JSON)
+"$BIN" graph --format mermaid examples/multi-pkg-mod/app
+"$BIN" graph --format json --include-stdlib examples/multi-pkg-mod/app
 
 # Start the built-in LSP 3.17 language server over stdio (for VS Code, Neovim, etc.)
 "$BIN" lsp
@@ -274,7 +322,7 @@ python3 scripts/build_studio.py
 python3 -m http.server 8080 --directory _build/web-ide
 ```
 
-Open `http://127.0.0.1:8080/` in any modern browser to explore the Multi-File `cue.mod` IDE (LSP 3.17 & Post-Trim Diff/Equivalence Proof), Schema Diff & SARIF 2.1.0 Audit, Live `vet` & Export, 5-State Lattice Inspector, and JSON Schema ↔ CUE + Guardrail Stress Lab inside a Module Web Worker. See [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) for details and automated Node ESM verification (`python3 scripts/test_studio.py`).
+Open `http://127.0.0.1:8080/` in any modern browser to explore the Multi-File `cue.mod` IDE (LSP 3.17 & Post-Trim Diff/Equivalence Proof), Schema Diff (Human Report / Markdown PR / SARIF 2.1.0 Audit), Live `vet` & Export, 5-State Lattice Inspector, and JSON Schema ↔ CUE + Guardrail Stress Lab inside a Module Web Worker. See [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) for details and automated Node ESM verification (`python3 scripts/test_studio.py`).
 
 ---
 
@@ -285,17 +333,17 @@ Open `http://127.0.0.1:8080/` in any modern browser to explore the Multi-File `c
 - [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) — CLI `vet` workflow + standalone MoonBit library consumer calling `@cuesmith.vet_json` and `@cuesmith.export_json` across all 3 targets.
 - [`examples/k8s-template`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/k8s-template) — Multi-environment Kubernetes `Deployment` base schema + `staging`/`prod` overlays exported to YAML/JSON.
 - [`examples/json-schema-import`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/json-schema-import) — Draft 2020-12 JSON Schema `$defs`/`$ref` import into CUE `#Schema` followed by `vet` validation.
-- [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — Multi-package `cue.mod` module with cross-package schema/defaults imports, multi-file unification, and CLI `export`/`vet`/`def`/`export-schema` workflows.
-- [`examples/schema-compat-gate`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/schema-compat-gate) — OpenAPI 3.0.3 (`openapi-v1.yaml`/`openapi-v2.yaml`) and CUE (`schema-v1.cue`/`schema-v2.cue`) compatibility diffing & SARIF 2.1.0 CI gate (`testdata/compat/` fixtures included in [`testdata/compat`](https://github.com/BigSaltyMan/cuesmith/tree/master/testdata/compat)).
+- [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — Multi-package `cue.mod` module with cross-package schema/defaults imports, multi-file unification, and CLI `export`/`vet`/`def`/`export-schema`/`trim`/`graph` workflows.
+- [`examples/schema-compat-gate`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/schema-compat-gate) — OpenAPI 3.0.3 (`openapi-v1.yaml`/`openapi-v2.yaml`) and CUE (`schema-v1.cue`/`schema-v2.cue`) compatibility diffing with Markdown PR summaries & SARIF 2.1.0 CI gate (`testdata/compat/` fixtures included in [`testdata/compat`](https://github.com/BigSaltyMan/cuesmith/tree/master/testdata/compat)).
 - [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp) — VS Code and Neovim 0.10+/0.11+ editor configurations for `cuesmith lsp` (plus canonical session walkthrough in [`testdata/lsp/basic_session.json`](https://github.com/BigSaltyMan/cuesmith/blob/master/testdata/lsp/basic_session.json)).
-- [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — Zero-backend 5-view browser CueSmith Web IDE (Multi-File `cue.mod` LSP 3.17 & Trim Proof, Schema Diff & SARIF 2.1.0, Live `vet`, Lattice Inspector, JSON Schema ↔ CUE & Stress Lab) powered by `cmd/studio`'s 12 ESM exports in a Module Web Worker.
+- [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — Zero-backend 5-view browser CueSmith Web IDE (Multi-File `cue.mod` LSP 3.17 & Trim Proof, Schema Diff with Human Report / Markdown PR / SARIF 2.1.0, Live `vet`, Lattice Inspector, JSON Schema ↔ CUE & Stress Lab) powered by `cmd/studio`'s 12 ESM exports in a Module Web Worker.
 
 ### Reference Documentation
 
 - [Language Support Matrix & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Spec coverage, LSP 3.17 matrix, `EvalLimits` defaults, JSON Schema Draft-07/2020-12 & OpenAPI 3.0/3.1 fail-closed boundaries, `compat/` analyzer, and the 302-vector `cue v0.12.1` oracle summary.
-- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `compat` SARIF 2.1.0 engine, `lsp` 3.17 engine, CLI layering, and the 12-export `cmd/studio` Web Worker Web IDE.
+- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `modsys` graph builder, `compat` Markdown/SARIF 2.1.0 engine, `lsp` 3.17 engine, CLI layering, and the 12-export `cmd/studio` Web Worker Web IDE.
 - [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 11 stdlib packages.
-- [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`, `lsp`), flags, exit codes, structured `vet --json` schema, and atomic writes.
+- [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`, `graph`, `lsp`), flags, exit codes, structured `vet --json` schema, and atomic writes.
 - [Release Checklist](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — Pre-flight checks, `release_audit.py` & `package_release.py` verification, `mooncakes.io` publish, and 4-platform `v0.1.0` GitHub Release workflow.
 - [Changelog](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — Version history and release notes.
 

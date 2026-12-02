@@ -92,7 +92,7 @@ fn format_cue_errors(errs : Array[@eval.CueError]) -> String {
 }
 
 ///|
-test "root facade vet_json validates PLAN.md Server example" {
+test "root facade vet_json validates Server example" {
   let schema =
     #|#Server: {
     #|  host: string | *"127.0.0.1"

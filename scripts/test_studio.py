@@ -1175,6 +1175,7 @@ server: port: int & >=1 & <=65535
         },
       ],
       text: "initial compat text",
+      markdown: "## CueSmith Schema Compatibility Report\n\n**Status:** ❌ BREAKING\n",
       sarif: '{"version":"2.1.0","runs":[]}',
     });
     await flushMicrotasks();
@@ -1638,8 +1639,13 @@ server: port: int & >=1 & <=65535
     respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
     await flushMicrotasks();
 
-    // 5f. Non-stale Trim Proof + Apply Trimmed flow
+    // 5f. Non-stale Trim Proof + Apply Trimmed flow (verify exact targetPath)
     fakeDocument.getElementById("btn-ide-trim").dispatch("click");
+    const lastTrimReq = [...postedRequests].reverse().find(
+      (r) => r.msg.action === "trim_workspace" && !r.replied,
+    );
+    assert.ok(lastTrimReq, "expected trim_workspace request");
+    assert.equal(lastTrimReq.msg.payload.targetPath, "/workspace/schema/service.cue");
     respondLast("trim_workspace", {
       ok: true,
       changed: true,
@@ -1667,6 +1673,34 @@ server: port: int & >=1 & <=65535
     assert.equal(ideEditorEl.value, "package schema\n#Port: 9091 // trimmed cleanly\n");
     await drainIdeLspBootstrap();
 
+    // 5f-2. Selecting cue.mod/module.cue falls back to preset defaultPath for trim_workspace
+    const moduleTabBtn = fakeDocument
+      .getElementById("ide-file-tabs")
+      .children.find((b) => String(b.textContent || "").startsWith("cue.mod/module.cue"));
+    assert.ok(moduleTabBtn, "expected cue.mod/module.cue file tab");
+    moduleTabBtn.dispatch("click");
+    await flushMicrotasks();
+    respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/documentSymbol");
+      assert.equal(req.params.textDocument.uri, "file:///workspace/cue.mod/module.cue");
+      return { jsonrpc: "2.0", id: req.id, result: [] };
+    });
+    await flushMicrotasks();
+    fakeDocument.getElementById("btn-ide-trim").dispatch("click");
+    const modTrimReq = [...postedRequests].reverse().find(
+      (r) => r.msg.action === "trim_workspace" && !r.replied,
+    );
+    assert.ok(modTrimReq, "expected trim_workspace request when cue.mod/module.cue is active");
+    assert.equal(modTrimReq.msg.payload.targetPath, "/workspace/app/main.cue");
+    respondLast("trim_workspace", {
+      ok: true,
+      changed: false,
+      proof_verified: true,
+      probes_used: 2,
+      files: [],
+    });
+    await flushMicrotasks();
+
     // 5g. Stale diff_schemas write-back rejection & SARIF view toggle
     const compatStatusEl = fakeDocument.getElementById("compat-status-pill");
     const compatNewEl = fakeDocument.getElementById("compat-new-editor");
@@ -1688,6 +1722,7 @@ server: port: int & >=1 & <=65535
       info_count: 0,
       changes: [],
       text: "STALE_COMPAT_OUTPUT",
+      markdown: "STALE_MARKDOWN_OUTPUT",
       sarif: '{"stale":true}',
     });
     await flushMicrotasks();
@@ -1698,9 +1733,11 @@ server: port: int & >=1 & <=65535
       "stale diff_schemas must not overwrite compat output pane",
     );
 
-    // Debounced latest diff_schemas completes cleanly & toggles Human/SARIF
+    // Debounced latest diff_schemas completes cleanly & toggles Human/Markdown/SARIF
     clock.advance(200);
     await flushMicrotasks();
+    const freshMarkdown =
+      "## CueSmith Schema Compatibility Report\n\n**Status:** ❌ BREAKING\n";
     respondLast("diff_schemas", {
       ok: true,
       compatible: false,
@@ -1718,17 +1755,64 @@ server: port: int & >=1 & <=65535
         },
       ],
       text: "FRESH_HUMAN_REPORT",
+      markdown: freshMarkdown,
       sarif: '{"version":"2.1.0","runs":[]}',
     });
     await flushMicrotasks();
     assert.equal(compatStatusEl.textContent, "BREAKING (1)");
     assert.equal(compatChangesBodyEl.childElementCount, 1);
     assert.equal(compatOutputPreEl.textContent, "FRESH_HUMAN_REPORT");
-    fakeDocument.getElementById("btn-compat-view-sarif").dispatch("click");
+    const compatTextBtnEl = fakeDocument.getElementById("btn-compat-view-text");
+    const compatMdBtnEl = fakeDocument.getElementById("btn-compat-view-markdown");
+    const compatSarifBtnEl = fakeDocument.getElementById("btn-compat-view-sarif");
+
+    compatMdBtnEl.dispatch("click");
+    assert.equal(compatOutputPreEl.textContent, freshMarkdown);
+    assert.equal(compatMdBtnEl.className, "btn btn-sm btn-primary");
+    assert.equal(compatTextBtnEl.className, "btn btn-sm btn-secondary");
+    assert.equal(compatSarifBtnEl.className, "btn btn-sm btn-secondary");
+    assert.equal(compatCopyBtnEl.disabled, false);
+    compatCopyBtnEl.dispatch("click");
+    assert.equal(copiedTexts[copiedTexts.length - 1], freshMarkdown);
+
+    compatSarifBtnEl.dispatch("click");
     assert.equal(compatOutputPreEl.textContent, '{"version":"2.1.0","runs":[]}');
+    assert.equal(compatSarifBtnEl.className, "btn btn-sm btn-primary");
+    assert.equal(compatMdBtnEl.className, "btn btn-sm btn-secondary");
     assert.equal(compatCopyBtnEl.disabled, false);
     compatCopyBtnEl.dispatch("click");
     assert.equal(copiedTexts[copiedTexts.length - 1], '{"version":"2.1.0","runs":[]}');
+
+    compatTextBtnEl.dispatch("click");
+    assert.equal(compatOutputPreEl.textContent, "FRESH_HUMAN_REPORT");
+    assert.equal(compatTextBtnEl.className, "btn btn-sm btn-primary");
+    assert.equal(compatSarifBtnEl.className, "btn btn-sm btn-secondary");
+
+    // 6b. Editing Schema immediately disables stale copy during debounce and in-flight run
+    const copyCountBeforeEdit = copiedTexts.length;
+    compatNewEl.value = "#S: close({ a: int & >=100 })";
+    compatNewEl.dispatch("input");
+    assert.equal(compatCopyBtnEl.disabled, true, "copy must be disabled right after editing");
+    compatCopyBtnEl.dispatch("click");
+    assert.equal(copiedTexts.length, copyCountBeforeEdit, "stale copy click must be ignored during debounce");
+    clock.advance(200);
+    await flushMicrotasks();
+    assert.equal(compatCopyBtnEl.disabled, true, "copy must stay disabled while diff_schemas is in flight");
+    respondLast("diff_schemas", {
+      ok: true,
+      compatible: false,
+      breaking_count: 1,
+      compatible_count: 0,
+      info_count: 0,
+      changes: [],
+      text: "NEW_AFTER_EDIT",
+      markdown: "## Updated\n",
+      sarif: "{}",
+    });
+    await flushMicrotasks();
+    assert.equal(compatCopyBtnEl.disabled, false);
+    compatCopyBtnEl.dispatch("click");
+    assert.equal(copiedTexts[copiedTexts.length - 1], "NEW_AFTER_EDIT");
   }
 }
 
@@ -2145,6 +2229,11 @@ server: port: int & >=1 & <=65535
   assert.ok(dOa.breaking_count >= 1);
   assert.ok(dOa.changes.some((c) => c.severity === "breaking"));
   assert.ok(typeof dOa.text === "string" && dOa.text.length > 0);
+  assert.ok(
+    typeof dOa.markdown === "string" &&
+      dOa.markdown.includes("## CueSmith Schema Compatibility Report") &&
+      dOa.markdown.includes("BREAKING"),
+  );
   const sarif = JSON.parse(dOa.sarif);
   assert.equal(sarif.version, "2.1.0");
   assert.ok(Array.isArray(sarif.runs) && sarif.runs.length === 1);
@@ -2162,6 +2251,11 @@ server: port: int & >=1 & <=65535
   assert.equal(dCue.compatible, true);
   assert.equal(dCue.breaking_count, 0);
   assert.ok(dCue.compatible_count >= 1);
+  assert.ok(
+    typeof dCue.markdown === "string" &&
+      dCue.markdown.includes("## CueSmith Schema Compatibility Report") &&
+      dCue.markdown.includes("COMPATIBLE"),
+  );
 
   // JSON Schema -d diff
   const jsOld = JSON.stringify({
@@ -2198,6 +2292,11 @@ server: port: int & >=1 & <=65535
   assert.equal(dJs.compatible, true);
   assert.ok(dJs.compatible_count >= 1);
   assert.ok(dJs.changes.some((c) => c.path.includes("tls")));
+  assert.ok(
+    typeof dJs.markdown === "string" &&
+      dJs.markdown.includes("## CueSmith Schema Compatibility Report") &&
+      dJs.markdown.includes("COMPATIBLE"),
+  );
 
   // Guardrails: invalid format, oversized payload
   const dBadFmt = parse(

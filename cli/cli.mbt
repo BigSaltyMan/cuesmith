@@ -54,6 +54,15 @@ priv enum DiffReportFormat {
   DiffText
   DiffJson
   DiffSarif
+  DiffMarkdown
+}
+
+///|
+#derive(Eq)
+priv enum GraphFormat {
+  GraphMermaid
+  GraphDot
+  GraphJson
 }
 
 ///|
@@ -774,6 +783,17 @@ fn parse_diff_report_format(s : String) -> DiffReportFormat? {
     "text" => Some(DiffText)
     "json" => Some(DiffJson)
     "sarif" => Some(DiffSarif)
+    "markdown" => Some(DiffMarkdown)
+    _ => None
+  }
+}
+
+///|
+fn parse_graph_format(s : String) -> GraphFormat? {
+  match s {
+    "mermaid" => Some(GraphMermaid)
+    "dot" => Some(GraphDot)
+    "json" => Some(GraphJson)
     _ => None
   }
 }
@@ -823,6 +843,7 @@ fn main_help_text() -> String {
     #|  import-schema  Import a JSON Schema document into a CUE definition
     #|  export-schema  Export CUE definitions or packages as JSON Schema Draft 2020-12
     #|  diff-schema    Compare two schemas (CUE, JSON Schema, OpenAPI) for compatibility
+    #|  graph          Render package dependency graph as Mermaid, DOT, or JSON
     #|  lsp            Run the CUE Language Server over stdio
     #|  version        Print version information
     #|  help           Show help information
@@ -892,7 +913,14 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
     "diff-schema" =>
       Some(
         (
-          #|Usage: cuesmith diff-schema [-d|--def NAME] [--format text|json|sarif] [--old-format auto|cue|json-schema|openapi] [--new-format auto|cue|json-schema|openapi] [--fail-on-breaking] [--indent N] [-o|--out FILE] <OLD> <NEW>
+          #|Usage: cuesmith diff-schema [-d|--def NAME] [--format text|json|sarif|markdown] [--old-format auto|cue|json-schema|openapi] [--new-format auto|cue|json-schema|openapi] [--fail-on-breaking] [--indent N] [-o|--out FILE] <OLD> <NEW>
+          #|
+        ),
+      )
+    "graph" =>
+      Some(
+        (
+          #|Usage: cuesmith graph [--format mermaid|dot|json] [--include-stdlib] [--indent N] [-o|--out FILE] <DIR[:PKG]>
           #|
         ),
       )
@@ -2556,6 +2584,37 @@ fn run_trim(
 }
 
 ///|
+fn ensure_trailing_newline(text : String) -> String {
+  if text.has_suffix("\n") {
+    text
+  } else {
+    text + "\n"
+  }
+}
+
+///|
+fn parse_out_path_flag(
+  args : Array[String],
+  idx : Ref[Int32],
+  inline_val : String?,
+  flag : String,
+) -> Result[String, String] {
+  match take_flag_value(args, idx, inline_val, flag) {
+    Ok(v) =>
+      if v == "--" {
+        Err("missing argument for flag '\{flag}'")
+      } else if v.is_empty() {
+        Err("empty output path for flag '\{flag}'")
+      } else if has_nul_byte(v) {
+        Err("invalid output path containing NUL byte")
+      } else {
+        Ok(v)
+      }
+    Err(msg) => Err(msg)
+  }
+}
+
+///|
 fn write_output_file_or_stdout(
   io : CliIo,
   out_path_opt : String?,
@@ -2572,6 +2631,30 @@ fn write_output_file_or_stdout(
       }
     None => write_stdout_checked(io, content)
   }
+}
+
+///|
+fn write_bounded_output(
+  io : CliIo,
+  limits : @eval.EvalLimits,
+  out_path_opt : String?,
+  content : String,
+) -> Int32 {
+  let out_bytes = utf8_byte_len(content)
+  let max_out = limits.max_output_bytes
+  if max_out < 0 || out_bytes > max_out.to_int64() {
+    let reported_actual = if out_bytes > 2147483647L {
+      2147483647
+    } else {
+      out_bytes.to_int()
+    }
+    let err = @eval.CueError::new(
+      ResourceLimit,
+      @eval.LimitError::OutputBytesExceeded(reported_actual, max_out).message(),
+    )
+    return exit_with_stderr(io, err.format(), 1)
+  }
+  write_output_file_or_stdout(io, out_path_opt, content)
 }
 
 ///|
@@ -3637,7 +3720,7 @@ fn run_diff_schema(
                 None => {
                   let _ = write_stderr_line(
                     io,
-                    "invalid --format '\{v}' (expected text, json, or sarif)",
+                    "invalid --format '\{v}' (expected text, json, sarif, or markdown)",
                   )
                   return 2
                 }
@@ -3714,32 +3797,9 @@ fn run_diff_schema(
             }
           }
         "-o" | "--out" =>
-          match take_flag_value(args, idx, inline_val, flag) {
-            Ok(v) =>
-              if v == "--" {
-                let _ = write_stderr_line(
-                  io,
-                  "missing argument for flag '\{flag}'",
-                )
-                return 2
-              } else if v.is_empty() {
-                let _ = write_stderr_line(
-                  io,
-                  "empty output path for flag '\{flag}'",
-                )
-                return 2
-              } else if has_nul_byte(v) {
-                let _ = write_stderr_line(
-                  io, "invalid output path containing NUL byte",
-                )
-                return 2
-              } else {
-                out_path_opt = Some(v)
-              }
-            Err(msg) => {
-              let _ = write_stderr_line(io, msg)
-              return 2
-            }
+          match parse_out_path_flag(args, idx, inline_val, flag) {
+            Ok(v) => out_path_opt = Some(v)
+            Err(msg) => return exit_with_stderr(io, msg, 2)
           }
         _ => {
           let _ = write_stderr_line(
@@ -3754,7 +3814,8 @@ fn run_diff_schema(
     }
     idx.val += 1
   }
-  if indent_explicit && report_format == DiffText {
+  if indent_explicit &&
+    (report_format == DiffText || report_format == DiffMarkdown) {
     let _ = write_stderr_line(
       io, "--indent is only supported with --format json or --format sarif",
     )
@@ -3926,17 +3987,24 @@ fn run_diff_schema(
       return if write_cue_errors_stderr(io, tagged) { 1 } else { 2 }
     }
   }
-  let raw_rendered = match report_format {
-    DiffText => @compat.format_text(report)
-    DiffJson => @compat.format_json(report, indent~)
-    DiffSarif => @compat.format_sarif(report, indent~)
+  let raw_rendered_res = match report_format {
+    DiffText => @compat.format_text_bounded(report, limits.max_output_bytes)
+    DiffJson =>
+      @compat.format_json_bounded(report, limits.max_output_bytes, indent~)
+    DiffSarif =>
+      @compat.format_sarif_bounded(report, limits.max_output_bytes, indent~)
+    DiffMarkdown =>
+      @compat.format_markdown_bounded(report, limits.max_output_bytes)
   }
-  let rendered = if raw_rendered.has_suffix("\n") {
-    raw_rendered
-  } else {
-    raw_rendered + "\n"
+  let raw_rendered = match raw_rendered_res {
+    Ok(s) => s
+    Err(limit_err) => {
+      let err = @eval.CueError::new(ResourceLimit, limit_err.message())
+      return exit_with_stderr(io, err.format(), 1)
+    }
   }
-  let write_code = write_output_file_or_stdout(io, out_path_opt, rendered)
+  let rendered = ensure_trailing_newline(raw_rendered)
+  let write_code = write_bounded_output(io, limits, out_path_opt, rendered)
   if write_code != 0 {
     return write_code
   }
@@ -3945,6 +4013,159 @@ fn run_diff_schema(
   } else {
     0
   }
+}
+
+///|
+fn run_graph(
+  args : Array[String],
+  io : CliIo,
+  limits : @eval.EvalLimits,
+  fs : @modsys.ModuleFs?,
+  cwd : String,
+) -> Int32 {
+  let mut graph_format : GraphFormat = GraphMermaid
+  let mut include_stdlib = false
+  let mut indent : Int32 = 2
+  let mut indent_explicit = false
+  let mut out_path_opt : String? = None
+  let raw_targets : Array[String] = []
+  let mut end_flags = false
+  let idx : Ref[Int32] = { val: 0, }
+  while idx.val < args.length() {
+    let arg = args[idx.val]
+    if !end_flags && arg == "--" {
+      end_flags = true
+      idx.val += 1
+      continue
+    }
+    if !end_flags && arg.length() > 1 && arg.has_prefix("-") {
+      let (flag, inline_val) = split_flag_eq(arg)
+      match flag {
+        "-h" | "--help" => {
+          if inline_val is Some(_) {
+            return exit_with_stderr(
+              io,
+              "flag '\{flag}' does not take a value",
+              2,
+            )
+          }
+          return write_stdout_checked(io, subcommand_help_text("graph"))
+        }
+        "--format" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_graph_format(v) {
+                Some(fmt) => graph_format = fmt
+                None =>
+                  return exit_with_stderr(
+                    io,
+                    "invalid --format '\{v}' (expected mermaid, dot, or json)",
+                    2,
+                  )
+              }
+            Err(msg) => return exit_with_stderr(io, msg, 2)
+          }
+        "--include-stdlib" => {
+          if inline_val is Some(_) {
+            return exit_with_stderr(
+              io, "flag '--include-stdlib' does not take a value", 2,
+            )
+          }
+          include_stdlib = true
+        }
+        "--indent" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_nonneg_int(v) {
+                Some(n) => {
+                  indent = n
+                  indent_explicit = true
+                }
+                None =>
+                  return exit_with_stderr(
+                    io,
+                    "invalid --indent value '\{v}' (expected non-negative integer)",
+                    2,
+                  )
+              }
+            Err(msg) => return exit_with_stderr(io, msg, 2)
+          }
+        "-o" | "--out" =>
+          match parse_out_path_flag(args, idx, inline_val, flag) {
+            Ok(v) => out_path_opt = Some(v)
+            Err(msg) => return exit_with_stderr(io, msg, 2)
+          }
+        _ => return exit_with_stderr(io, "unknown flag '\{flag}' for graph", 2)
+      }
+    } else {
+      raw_targets.push(arg)
+    }
+    idx.val += 1
+  }
+  if indent_explicit && graph_format != GraphJson {
+    return exit_with_stderr(
+      io, "--indent is only supported with --format json", 2,
+    )
+  }
+  if raw_targets.length() != 1 {
+    return exit_with_stderr(
+      io,
+      "graph requires exactly 1 package directory target (<DIR[:PKG]>), got \{raw_targets.length()}",
+      2,
+    )
+  }
+  let target_raw = raw_targets[0]
+  if target_raw.is_empty() {
+    return exit_with_stderr(io, "empty package target", 2)
+  }
+  if has_nul_byte(target_raw) {
+    return exit_with_stderr(io, "invalid path containing NUL byte", 2)
+  }
+  if has_nul_byte(cwd) {
+    return exit_with_stderr(io, "cwd contains NUL byte", 2)
+  }
+  let mfs = match fs {
+    Some(f) => f
+    None =>
+      return exit_with_stderr(
+        io, "package directory targets require a filesystem", 2,
+      )
+  }
+  let (dir_part, pkg_qual) = match @modsys.parse_package_target(target_raw) {
+    Ok(pair) => pair
+    Err(err) => return exit_with_stderr(io, err.format(), 2)
+  }
+  let pkg_target : PackageTarget = { raw: target_raw, dir_part, pkg_qual, }
+  let mod_limits = remaining_mod_limits(
+    limits,
+    ByteBudget::new(limits.max_source_bytes),
+  )
+  let resolved = match resolve_cli_package(mfs, pkg_target, cwd, mod_limits) {
+    Ok(g) => g
+    Err(fail) => return exit_mod_fail(io, fail)
+  }
+  let dep_graph = @modsys.build_dep_graph(resolved, include_stdlib~)
+  let raw_rendered_res = match graph_format {
+    GraphMermaid =>
+      @modsys.format_graph_mermaid_bounded(dep_graph, limits.max_output_bytes)
+    GraphDot =>
+      @modsys.format_graph_dot_bounded(dep_graph, limits.max_output_bytes)
+    GraphJson =>
+      @modsys.format_graph_json_bounded(
+        dep_graph,
+        limits.max_output_bytes,
+        indent~,
+      )
+  }
+  let raw_rendered = match raw_rendered_res {
+    Ok(s) => s
+    Err(limit_err) => {
+      let err = @eval.CueError::new(ResourceLimit, limit_err.message())
+      return exit_with_stderr(io, err.format(), 1)
+    }
+  }
+  let rendered = ensure_trailing_newline(raw_rendered)
+  write_bounded_output(io, limits, out_path_opt, rendered)
 }
 
 ///|
@@ -4064,6 +4285,7 @@ pub fn run_cli(
     "import-schema" => run_import_schema(rest, io, eff_limits)
     "export-schema" => run_export_schema(rest, io, eff_limits, fs, cwd)
     "diff-schema" => run_diff_schema(rest, io, eff_limits, fs, cwd)
+    "graph" => run_graph(rest, io, eff_limits, fs, cwd)
     "lsp" => run_lsp(rest, io, eff_limits, fs, cwd, lsp_stdio)
     "version" | "--version" | "-V" =>
       if !rest.is_empty() {

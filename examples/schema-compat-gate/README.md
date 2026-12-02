@@ -36,7 +36,16 @@ python3 scripts/build_cli.py
   examples/schema-compat-gate/openapi-v2.yaml
 ```
 
-3. **SARIF 2.1.0 CI gate** (exits `1` when any breaking change is detected):
+3. **Markdown PR summary tables**:
+
+```sh
+./_build/native/release/build/cmd/cuesmith/cuesmith diff-schema \
+  --format markdown \
+  examples/schema-compat-gate/openapi-v1.yaml \
+  examples/schema-compat-gate/openapi-v2.yaml
+```
+
+4. **SARIF 2.1.0 CI gate** (exits `1` when any breaking change is detected):
 
 ```sh
 ./_build/native/release/build/cmd/cuesmith/cuesmith diff-schema \
@@ -46,10 +55,15 @@ python3 scripts/build_cli.py
   examples/schema-compat-gate/openapi-v2.yaml
 ```
 
-4. **Pure CUE vs CUE compatibility check**:
+5. **Pure CUE vs CUE compatibility check**:
 
 ```sh
 ./_build/native/release/build/cmd/cuesmith/cuesmith diff-schema \
+  examples/schema-compat-gate/schema-v1.cue \
+  examples/schema-compat-gate/schema-v2.cue
+
+./_build/native/release/build/cmd/cuesmith/cuesmith diff-schema \
+  --format markdown \
   examples/schema-compat-gate/schema-v1.cue \
   examples/schema-compat-gate/schema-v2.cue
 
@@ -58,4 +72,49 @@ python3 scripts/build_cli.py
   --fail-on-breaking \
   examples/schema-compat-gate/schema-v1.cue \
   examples/schema-compat-gate/schema-v2.cue
+```
+
+## GitHub Actions PR Gate Workflow
+
+Copy this workflow snippet into `.github/workflows/schema-compat.yml` to publish compatibility summary tables to `$GITHUB_STEP_SUMMARY` and upload SARIF 2.1.0 findings to GitHub Code Scanning on pull requests:
+
+```yaml
+name: Schema Compatibility Gate
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  schema-compat:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Write schema compatibility summary
+        run: |
+          cuesmith diff-schema \
+            --format markdown \
+            examples/schema-compat-gate/openapi-v1.yaml \
+            examples/schema-compat-gate/openapi-v2.yaml >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run SARIF compatibility gate
+        run: |
+          cuesmith diff-schema \
+            --format sarif \
+            --fail-on-breaking \
+            -o schema-compat.sarif \
+            examples/schema-compat-gate/openapi-v1.yaml \
+            examples/schema-compat-gate/openapi-v2.yaml
+
+      - name: Upload SARIF report
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: schema-compat.sarif
+          category: cuesmith-schema-compat
 ```

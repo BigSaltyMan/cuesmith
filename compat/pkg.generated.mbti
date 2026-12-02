@@ -16,9 +16,19 @@ pub fn diff_values(@eval.Value, @eval.Value, old_label? : String, new_label? : S
 
 pub fn format_json(CompatReport, indent? : Int32) -> String
 
+pub fn format_json_bounded(CompatReport, Int32, indent? : Int32) -> Result[String, @eval.LimitError]
+
+pub fn format_markdown(CompatReport) -> String
+
+pub fn format_markdown_bounded(CompatReport, Int32) -> Result[String, @eval.LimitError]
+
 pub fn format_sarif(CompatReport, indent? : Int32) -> String
 
+pub fn format_sarif_bounded(CompatReport, Int32, indent? : Int32) -> Result[String, @eval.LimitError]
+
 pub fn format_text(CompatReport) -> String
+
+pub fn format_text_bounded(CompatReport, Int32) -> Result[String, @eval.LimitError]
 
 // Errors
 

@@ -1641,6 +1641,29 @@ def test_diff_schema_command(binary: Path, tmp: Path) -> None:
     assert len(results) > 0, sarif
     assert any(r.get("level") == "error" for r in results), results
 
+    p_oa_md = run_cli(
+        binary,
+        [
+            "diff-schema",
+            "--format",
+            "markdown",
+            "--fail-on-breaking",
+            str(oa_v1),
+            str(oa_v2),
+        ],
+        cwd=diff_dir,
+    )
+    assert p_oa_md.returncode == 1, (
+        f"expected markdown --fail-on-breaking exit 1, got {p_oa_md.returncode}: {p_oa_md.stderr}"
+    )
+    assert_lf_only(p_oa_md.stdout, "diff-schema openapi markdown")
+    oa_md = p_oa_md.stdout.decode("utf-8")
+    assert "## CueSmith Schema Compatibility Report" in oa_md, oa_md
+    assert "BREAKING" in oa_md, oa_md
+    assert "| Severity | Rule | Path | Old | New | Details |" in oa_md, oa_md
+    for sym in ("Order", "LineItem", "Money"):
+        assert sym in oa_md, f"missing {sym!r} in markdown diff:\n{oa_md}"
+
     # 2. examples/schema-compat-gate/schema-v1.cue vs schema-v2.cue with --fail-on-breaking
     #    and -o report.sarif writes valid SARIF atomically while still returning exit 1
     cue_gate_v1 = gate_dir / "schema-v1.cue"
@@ -1862,6 +1885,23 @@ def test_diff_schema_command(binary: Path, tmp: Path) -> None:
         f"expected --indent 4 --format text exit 2, got {p_bad_indent.returncode}"
     )
 
+    p_bad_indent_md = run_cli(
+        binary,
+        [
+            "diff-schema",
+            "--indent",
+            "2",
+            "--format",
+            "markdown",
+            str(cue_gate_v1),
+            str(cue_gate_v2),
+        ],
+        cwd=diff_dir,
+    )
+    assert p_bad_indent_md.returncode == 2, (
+        f"expected --indent 2 --format markdown exit 2, got {p_bad_indent_md.returncode}"
+    )
+
     p_missing = run_cli(
         binary,
         ["diff-schema", str(diff_dir / "missing_v1.cue"), str(cue_gate_v2)],
@@ -1869,6 +1909,109 @@ def test_diff_schema_command(binary: Path, tmp: Path) -> None:
     )
     assert p_missing.returncode == 2, (
         f"expected missing file exit 2, got {p_missing.returncode}"
+    )
+
+
+def test_graph_command(binary: Path, tmp: Path) -> None:
+    graph_dir = tmp / "graph_cmds"
+    graph_dir.mkdir()
+    mod_dir = repo_root() / "examples" / "multi-pkg-mod"
+
+    # 0. help graph -> exit 0
+    p_help = run_cli(binary, ["help", "graph"], cwd=graph_dir)
+    assert p_help.returncode == 0, p_help.stderr
+    assert b"cuesmith graph" in p_help.stdout
+    assert_lf_only(p_help.stdout, "help graph")
+
+    # 1. Default mermaid on examples/multi-pkg-mod/app (without stdlib)
+    p_mmd = run_cli(binary, ["graph", "./app"], cwd=mod_dir)
+    assert p_mmd.returncode == 0, p_mmd.stderr
+    assert_lf_only(p_mmd.stdout, "graph mermaid")
+    mmd_out = p_mmd.stdout.decode("utf-8")
+    assert mmd_out.startswith("graph TD\n"), mmd_out
+    for expected in (
+        "example.com/platform/app",
+        "example.com/platform/defaults",
+        "example.com/platform/schema",
+        " --> ",
+    ):
+        assert expected in mmd_out, f"missing {expected!r} in mermaid:\n{mmd_out}"
+    assert "strings" not in mmd_out, mmd_out
+
+    # 2. Mermaid with --include-stdlib
+    p_mmd_std = run_cli(
+        binary, ["graph", "--include-stdlib", "./app"], cwd=mod_dir
+    )
+    assert p_mmd_std.returncode == 0, p_mmd_std.stderr
+    assert_lf_only(p_mmd_std.stdout, "graph mermaid --include-stdlib")
+    mmd_std_out = p_mmd_std.stdout.decode("utf-8")
+    assert "strings" in mmd_std_out and "-.->" in mmd_std_out, mmd_std_out
+
+    # 3. DOT with --include-stdlib
+    p_dot = run_cli(
+        binary,
+        ["graph", "--format", "dot", "--include-stdlib", "./app"],
+        cwd=mod_dir,
+    )
+    assert p_dot.returncode == 0, p_dot.stderr
+    assert_lf_only(p_dot.stdout, "graph dot --include-stdlib")
+    dot_out = p_dot.stdout.decode("utf-8")
+    assert dot_out.startswith("digraph cuesmith_deps {\n"), dot_out
+    assert '"example.com/platform/app"' in dot_out, dot_out
+    assert '"strings"' in dot_out and "[style=dashed]" in dot_out, dot_out
+
+    # 4. JSON with --include-stdlib (and -o atomic write check)
+    out_json = graph_dir / "deps.json"
+    p_json = run_cli(
+        binary,
+        [
+            "graph",
+            "--format",
+            "json",
+            "--include-stdlib",
+            "--indent",
+            "2",
+            "-o",
+            str(out_json),
+            str(mod_dir / "app"),
+        ],
+        cwd=graph_dir,
+    )
+    assert p_json.returncode == 0, p_json.stderr
+    assert p_json.stdout == b"", p_json.stdout
+    assert out_json.is_file(), "graph -o deps.json did not create output file"
+    _assert_no_cuesmith_temp_files(graph_dir, "graph -o deps.json")
+    json_bytes = out_json.read_bytes()
+    assert_lf_only(json_bytes, "graph -o deps.json")
+    payload = json.loads(json_bytes.decode("utf-8"))
+    assert payload["module"] == "example.com/platform@v0", payload
+    assert payload["root"] == "example.com/platform/app", payload
+    node_ids = {n["id"]: n for n in payload["nodes"]}
+    assert "example.com/platform/app" in node_ids, node_ids
+    assert "example.com/platform/defaults" in node_ids, node_ids
+    assert "example.com/platform/schema" in node_ids, node_ids
+    assert "strings" in node_ids and node_ids["strings"]["is_stdlib"] is True, node_ids
+    edges = {(e["from"], e["to"], e["is_stdlib"]) for e in payload["edges"]}
+    assert ("example.com/platform/app", "example.com/platform/defaults", False) in edges, edges
+    assert ("example.com/platform/defaults", "example.com/platform/schema", False) in edges, edges
+    assert ("example.com/platform/app", "strings", True) in edges, edges
+
+    # 5. Usage / missing target guardrails -> exit 2
+    p_bad_indent = run_cli(
+        binary, ["graph", "--indent", "4", "./app"], cwd=mod_dir
+    )
+    assert p_bad_indent.returncode == 2, (
+        f"expected graph --indent 4 on mermaid exit 2, got {p_bad_indent.returncode}"
+    )
+
+    p_missing = run_cli(binary, ["graph", "./missing_pkg"], cwd=mod_dir)
+    assert p_missing.returncode == 2, (
+        f"expected graph missing dir exit 2, got {p_missing.returncode}"
+    )
+
+    p_extra = run_cli(binary, ["graph", "./app", "./defaults"], cwd=mod_dir)
+    assert p_extra.returncode == 2, (
+        f"expected graph extra arg exit 2, got {p_extra.returncode}"
     )
 
 
@@ -1886,6 +2029,7 @@ def main() -> int:
         test_modsys_packages,
         test_trim_command,
         test_diff_schema_command,
+        test_graph_command,
     ]
     with tempfile.TemporaryDirectory(prefix="cuesmith_cli_e2e_") as td:
         tmp = Path(td)

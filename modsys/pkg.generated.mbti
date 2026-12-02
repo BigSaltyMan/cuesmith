@@ -16,11 +16,25 @@ pub const DEFAULT_MAX_MOD_FILES : Int32 = 256
 
 pub const DEFAULT_MAX_PACKAGES : Int32 = 64
 
+pub fn build_dep_graph(ResolvedPackageGraph, include_stdlib? : Bool) -> PackageDepGraph
+
 pub fn eval_package(ModuleFs, String, pkg_name? : String, expr? : @syntax.Expr, cwd? : String, limits? : ModLimits) -> Result[@eval.Value, Array[ModError]]
 
 pub fn eval_package_with_config(ModuleFs, String, @eval.EvalConfig, pkg_name? : String, expr? : @syntax.Expr, cwd? : String, limits? : ModLimits) -> Result[@eval.Value, Array[ModError]]
 
 pub fn find_module_root(ModuleFs, String) -> Result[String?, ModError]
+
+pub fn format_graph_dot(PackageDepGraph) -> String
+
+pub fn format_graph_dot_bounded(PackageDepGraph, Int32) -> Result[String, @eval.LimitError]
+
+pub fn format_graph_json(PackageDepGraph, indent? : Int32) -> String
+
+pub fn format_graph_json_bounded(PackageDepGraph, Int32, indent? : Int32) -> Result[String, @eval.LimitError]
+
+pub fn format_graph_mermaid(PackageDepGraph) -> String
+
+pub fn format_graph_mermaid_bounded(PackageDepGraph, Int32) -> Result[String, @eval.LimitError]
 
 pub fn is_stdlib_import(String) -> Bool
 
@@ -131,6 +145,31 @@ pub(all) struct ModuleManifest {
   import_prefix : String
   major_version : String?
   language_version : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PackageDepGraph {
+  module_name : String?
+  root_id : String
+  nodes : Array[PackageGraphNode]
+  edges : Array[PackageGraphEdge]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PackageGraphEdge {
+  from : String
+  to : String
+  is_stdlib : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PackageGraphNode {
+  id : String
+  label : String
+  pkg_name : String
+  is_root : Bool
+  is_stdlib : Bool
+  file_count : Int32
 }
 
 #derive(Eq, @debug.Debug)

@@ -2891,3 +2891,404 @@ test "cli lsp: exit without shutdown, malformed Content-Length, and IO failures"
   assert_eq(env3.stdout.to_string(), "")
   assert_true(env3.stderr.to_string().contains("stdin broken"))
 }
+
+///|
+test "cli diff-schema: markdown format (--fail-on-breaking, -o, --indent rejection)" {
+  let cue_v1 =
+    #|#Deployment: close({
+    #|	name: string
+    #|	replicas: int & >=1 & <=50
+    #|})
+    #|
+  let cue_v2_compat =
+    #|#Deployment: close({
+    #|	name: string
+    #|	replicas: int & >=1 & <=50
+    #|	dryRun?: bool
+    #|})
+    #|
+  let cue_v2_break =
+    #|#Deployment: close({
+    #|	name: string
+    #|	replicas: int & >=2 & <=50
+    #|	owner: string
+    #|})
+    #|
+
+  // help diff-schema mentions markdown
+  let env_help = MockEnv::new()
+  assert_eq(@cli.run_cli(["help", "diff-schema"], env_help.io()), 0)
+  assert_true(env_help.stdout.to_string().contains("markdown"))
+
+  // Compatible diff in markdown -> exit 0
+  let env_ok = MockEnv::new(files=[
+    ("v1.cue", cue_v1),
+    ("v2.cue", cue_v2_compat),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--format", "markdown", "--fail-on-breaking", "v1.cue", "v2.cue",
+      ],
+      env_ok.io(),
+    ),
+    0,
+  )
+  let ok_md = env_ok.stdout.to_string()
+  assert_true(ok_md.has_suffix("\n"))
+  assert_true(ok_md.contains("## CueSmith Schema Compatibility Report"))
+  assert_true(ok_md.contains("COMPATIBLE"))
+  assert_true(
+    ok_md.contains("| Severity | Rule | Path | Old | New | Details |"),
+  )
+
+  // Breaking diff in markdown with --fail-on-breaking -> exit 1
+  let env_brk = MockEnv::new(files=[
+    ("v1.cue", cue_v1),
+    ("v2.cue", cue_v2_break),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--format", "markdown", "--fail-on-breaking", "v1.cue", "v2.cue",
+      ],
+      env_brk.io(),
+    ),
+    1,
+  )
+  let brk_md = env_brk.stdout.to_string()
+  assert_true(brk_md.has_suffix("\n"))
+  assert_true(brk_md.contains("BREAKING"))
+  assert_true(brk_md.contains("v1.cue"))
+  assert_true(brk_md.contains("v2.cue"))
+
+  // -o report.md writes atomically and exits 1 with --fail-on-breaking
+  let env_out = MockEnv::new(files=[
+    ("v1.cue", cue_v1),
+    ("v2.cue", cue_v2_break),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--format=markdown", "--fail-on-breaking", "-o", "report.md",
+        "v1.cue", "v2.cue",
+      ],
+      env_out.io(),
+    ),
+    1,
+  )
+  assert_eq(env_out.stdout.to_string(), "")
+  assert_eq(env_out.writes.length(), 1)
+  assert_eq(env_out.writes[0].0, "report.md")
+  assert_true(env_out.writes[0].1.has_suffix("\n"))
+  assert_true(
+    env_out.writes[0].1.contains("## CueSmith Schema Compatibility Report"),
+  )
+
+  // --indent with --format markdown -> exit 2
+  let env_ind = MockEnv::new(files=[
+    ("v1.cue", cue_v1),
+    ("v2.cue", cue_v2_compat),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--format", "markdown", "--indent", "2", "v1.cue", "v2.cue",
+      ],
+      env_ind.io(),
+    ),
+    2,
+  )
+  assert_true(env_ind.stderr.to_string().contains("--indent"))
+}
+
+///|
+test "cli graph: mermaid, dot, json, --include-stdlib, -o, :pkg, and help" {
+  // Help and main help listing
+  let env_main = MockEnv::new()
+  assert_eq(@cli.run_cli(["--help"], env_main.io()), 0)
+  assert_true(env_main.stdout.to_string().contains("graph"))
+
+  for args in [["help", "graph"], ["graph", "--help"], ["graph", "-h"]] {
+    let env_h = MockEnv::new()
+    assert_eq(@cli.run_cli(args, env_h.io()), 0)
+    assert_true(env_h.stdout.to_string().contains("cuesmith graph"))
+  }
+
+  let mod_files : Array[(String, String)] = [
+    (
+      "cue.mod/module.cue", "module: \"example.com/platform@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    ("schema/service.cue", "package schema\n\n#Service: {\n\tname: string\n}\n"),
+    (
+      "defaults/prod.cue", "package defaults\n\nimport \"example.com/platform/schema\"\n\n#Prod: schema.#Service & {\n\treplicas: *3 | int\n}\n",
+    ),
+    (
+      "app/main.cue", "package app\n\nimport (\n\t\"strings\"\n\t\"example.com/platform/defaults\"\n)\n\napi: defaults.#Prod & {\n\tname: strings.ToLower(\"API\")\n}\n",
+    ),
+    ("multi/a.cue", "package alpha\n\nx: 1\n"),
+    ("multi/b.cue", "package beta\n\ny: 2\n"),
+  ]
+
+  // Default format (mermaid), without stdlib
+  let (env_mmd, mfs_mmd) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(["graph", "./app"], env_mmd.io(), fs=mfs_mmd.to_module_fs()),
+    0,
+  )
+  let mmd_out = env_mmd.stdout.to_string()
+  assert_true(mmd_out.has_suffix("\n"))
+  assert_true(mmd_out.has_prefix("graph TD\n"))
+  assert_true(mmd_out.contains("example.com/platform/app"))
+  assert_true(mmd_out.contains("example.com/platform/defaults"))
+  assert_true(mmd_out.contains("example.com/platform/schema"))
+  assert_false(mmd_out.contains("strings"))
+
+  // Mermaid with --include-stdlib
+  let (env_mmd_std, mfs_mmd_std) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["graph", "--include-stdlib", "./app"],
+      env_mmd_std.io(),
+      fs=mfs_mmd_std.to_module_fs(),
+    ),
+    0,
+  )
+  let mmd_std_out = env_mmd_std.stdout.to_string()
+  assert_true(mmd_std_out.contains("strings"))
+  assert_true(mmd_std_out.contains("-.->"))
+
+  // DOT format with --include-stdlib
+  let (env_dot, mfs_dot) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["graph", "--format", "dot", "--include-stdlib", "./app"],
+      env_dot.io(),
+      fs=mfs_dot.to_module_fs(),
+    ),
+    0,
+  )
+  let dot_out = env_dot.stdout.to_string()
+  assert_true(dot_out.has_suffix("\n"))
+  assert_true(dot_out.has_prefix("digraph cuesmith_deps {\n"))
+  assert_true(dot_out.contains("\"example.com/platform/app\""))
+  assert_true(dot_out.contains("\"strings\""))
+  assert_true(dot_out.contains("[style=dashed]"))
+
+  // JSON format with --indent 0 and -o
+  let (env_json, mfs_json) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "graph", "--format=json", "--indent", "0", "--include-stdlib", "-o", "graph.json",
+        "./app",
+      ],
+      env_json.io(),
+      fs=mfs_json.to_module_fs(),
+    ),
+    0,
+  )
+  assert_eq(env_json.stdout.to_string(), "")
+  assert_eq(env_json.writes.length(), 1)
+  assert_eq(env_json.writes[0].0, "graph.json")
+  let json_out = env_json.writes[0].1
+  assert_true(json_out.has_suffix("\n"))
+  assert_false(json_out.contains("\n  "))
+  assert_true(json_out.contains("\"module\":\"example.com/platform@v0\""))
+  assert_true(json_out.contains("\"id\":\"strings\""))
+  assert_true(json_out.contains("\"is_stdlib\":true"))
+
+  // :pkg qualifier target
+  let (env_qual, mfs_qual) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["graph", "--format", "json", "./multi:alpha"],
+      env_qual.io(),
+      fs=mfs_qual.to_module_fs(),
+    ),
+    0,
+  )
+  assert_true(env_qual.stdout.to_string().contains("\"pkg_name\": \"alpha\""))
+}
+
+///|
+test "cli graph errors: usage, missing/symlink/file targets, module errors, and IO failure" {
+  let mod_files : Array[(String, String)] = [
+    ("cue.mod/module.cue", "module: \"example.com/app@v0\"\n"),
+    ("app/main.cue", "package app\n\nx: 1\n"),
+  ]
+
+  // Missing fs -> exit 2
+  let env_nofs = MockEnv::new(files=mod_files)
+  assert_eq(@cli.run_cli(["graph", "./app"], env_nofs.io()), 2)
+  assert_true(env_nofs.stderr.to_string().contains("filesystem"))
+
+  // Usage errors -> exit 2
+  for
+    args in [
+      ["graph"],
+      ["graph", "./app", "./app"],
+      ["graph", "--format", "xml", "./app"],
+      ["graph", "--indent", "4", "./app"],
+      ["graph", "--format", "dot", "--indent", "4", "./app"],
+      ["graph", "--format", "json", "--indent", "-1", "./app"],
+      ["graph", "--format", "json", "--indent=abc", "./app"],
+      ["graph", "--include-stdlib=true", "./app"],
+      ["graph", "--help=1"],
+      ["graph", "--bogus", "./app"],
+      ["graph", "-o", "", "./app"],
+      ["graph", "-o", "--", "./app"],
+      ["graph", "-o", "bad\u{0000}out", "./app"],
+      ["graph", ""],
+      ["graph", "app\u{0000}dir"],
+      ["graph", "./missing"],
+      ["graph", "app/main.cue"],
+      ["graph", "./app:"],
+      ["graph", "./app:bad pkg"],
+    ] {
+    let (env, mfs) = make_mem_env(mod_files)
+    assert_eq(@cli.run_cli(args, env.io(), fs=mfs.to_module_fs()), 2)
+    assert_true(env.stderr.to_string().length() > 0)
+  }
+
+  // Symlink target dir -> exit 2
+  let mfs_sym = @modsys.MemoryFs::from_files(mod_files)
+  mfs_sym.add_symlink("symapp")
+  let env_sym = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(["graph", "./symapp"], env_sym.io(), fs=mfs_sym.to_module_fs()),
+    2,
+  )
+  assert_true(env_sym.stderr.to_string().contains("symlink"))
+
+  // Import cycle -> module error exit 1
+  let (env_cyc, mfs_cyc) = make_mem_env([
+    ("cue.mod/module.cue", "module: \"example.com/cyc@v0\"\n"),
+    ("a/a.cue", "package a\n\nimport \"example.com/cyc/b\"\n\nx: b.y\n"),
+    ("b/b.cue", "package b\n\nimport \"example.com/cyc/a\"\n\ny: a.x\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(["graph", "./a"], env_cyc.io(), fs=mfs_cyc.to_module_fs()),
+    1,
+  )
+  assert_true(env_cyc.stderr.to_string().contains("cycle"))
+
+  // Write failure on -o -> exit 2
+  let (env_wfail, mfs_wfail) = make_mem_env(mod_files)
+  let base_io = env_wfail.io()
+  let fail_io : @cli.CliIo = {
+    ..base_io,
+    write_file_atomic: fn(_p, _c) { Err(IoFailure("disk full")) },
+  }
+  assert_eq(
+    @cli.run_cli(
+      ["graph", "-o", "out.mmd", "./app"],
+      fail_io,
+      fs=mfs_wfail.to_module_fs(),
+    ),
+    2,
+  )
+  assert_true(env_wfail.stderr.to_string().contains("disk full"))
+
+  // max_output_bytes enforcement on graph --format json and diff-schema --format markdown
+  let tight_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 16,
+  }
+  let (env_g_lim_std, mfs_g_lim_std) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["graph", "--format", "json", "./app"],
+      env_g_lim_std.io(),
+      limits=tight_limits,
+      fs=mfs_g_lim_std.to_module_fs(),
+    ),
+    1,
+  )
+  assert_eq(env_g_lim_std.stdout.to_string(), "")
+  assert_true(env_g_lim_std.stderr.to_string().contains("output size"))
+
+  let (env_g_lim_out, mfs_g_lim_out) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["graph", "--format", "json", "-o", "deps.json", "./app"],
+      env_g_lim_out.io(),
+      limits=tight_limits,
+      fs=mfs_g_lim_out.to_module_fs(),
+    ),
+    1,
+  )
+  assert_eq(env_g_lim_out.stdout.to_string(), "")
+  assert_eq(env_g_lim_out.writes.length(), 0)
+  assert_true(env_g_lim_out.stderr.to_string().contains("output size"))
+
+  let env_d_lim = MockEnv::new(files=[
+    ("old.cue", "a: int"),
+    ("new.cue", "a: int & >=1"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--format", "markdown", "-o", "diff.md", "old.cue", "new.cue",
+      ],
+      env_d_lim.io(),
+      limits=tight_limits,
+    ),
+    1,
+  )
+  assert_eq(env_d_lim.stdout.to_string(), "")
+  assert_eq(env_d_lim.writes.length(), 0)
+  assert_true(env_d_lim.stderr.to_string().contains("output size"))
+
+  // Huge --indent must abort before allocating indent spaces when max_output_bytes is tight
+  let env_d_ind_json = MockEnv::new(files=[
+    ("old.cue", "a: int"),
+    ("new.cue", "a: int"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--format", "json", "--indent", "100000", "old.cue", "new.cue",
+      ],
+      env_d_ind_json.io(),
+      limits=tight_limits,
+    ),
+    1,
+  )
+  assert_eq(env_d_ind_json.stdout.to_string(), "")
+  assert_eq(env_d_ind_json.writes.length(), 0)
+  assert_true(env_d_ind_json.stderr.to_string().contains("output size"))
+
+  let env_d_ind_sarif = MockEnv::new(files=[
+    ("old.cue", "a: int"),
+    ("new.cue", "a: int"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "diff-schema", "--format", "sarif", "--indent", "1000000000", "old.cue",
+        "new.cue",
+      ],
+      env_d_ind_sarif.io(),
+      limits=tight_limits,
+    ),
+    1,
+  )
+  assert_eq(env_d_ind_sarif.stdout.to_string(), "")
+  assert_eq(env_d_ind_sarif.writes.length(), 0)
+  assert_true(env_d_ind_sarif.stderr.to_string().contains("output size"))
+
+  let (env_g_ind_json, mfs_g_ind_json) = make_mem_env(mod_files)
+  assert_eq(
+    @cli.run_cli(
+      ["graph", "--format", "json", "--indent", "100000", "./app"],
+      env_g_ind_json.io(),
+      limits=tight_limits,
+      fs=mfs_g_ind_json.to_module_fs(),
+    ),
+    1,
+  )
+  assert_eq(env_g_ind_json.stdout.to_string(), "")
+  assert_eq(env_g_ind_json.writes.length(), 0)
+  assert_true(env_g_ind_json.stderr.to_string().contains("output size"))
+}

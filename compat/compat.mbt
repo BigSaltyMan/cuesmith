@@ -278,22 +278,6 @@ fn push_path(path : Array[String], seg : String) -> Array[String] {
 }
 
 ///|
-fn format_path_str(path : Array[String]) -> String {
-  if path.is_empty() {
-    "<root>"
-  } else {
-    let buf = StringBuilder()
-    for i, seg in path {
-      if i > 0 {
-        buf.write_char('.')
-      }
-      buf.write_string(seg)
-    }
-    buf.to_string()
-  }
-}
-
-///|
 fn summarize_value(val : @eval.Value) -> String {
   let raw = @codec.format_value(val)
   let buf = StringBuilder()
@@ -2174,55 +2158,258 @@ pub fn diff_packages(
 }
 
 ///|
-/// Formats a `CompatReport` as a human-readable text report.
-pub fn format_text(report : CompatReport) -> String {
-  let buf = StringBuilder()
-  let status = if report.compatible { "COMPATIBLE" } else { "BREAKING" }
-  buf.write_string("Compatibility: \{status}\n")
-  buf.write_string("Old: \{report.old_source}\n")
-  buf.write_string("New: \{report.new_source}\n")
-  buf.write_string(
-    "Summary: \{report.breaking_count} breaking, \{report.compatible_count} compatible, \{report.info_count} info\n",
-  )
-  if report.changes.is_empty() {
-    buf.write_string("No schema changes detected.\n")
-    return buf.to_string()
+fn utf8_char_len(ch : Char) -> Int64 {
+  let code = ch.to_int()
+  if code < 0x80 {
+    1L
+  } else if code < 0x800 {
+    2L
+  } else if code < 0x10000 {
+    3L
+  } else {
+    4L
   }
-  for ch in report.changes {
-    let sev = severity_upper(ch.severity)
-    let path_s = format_path_str(ch.path)
-    buf.write_string("[\{sev}] (\{ch.rule_id}) \{path_s}: \{ch.message}\n")
-  }
-  buf.to_string()
 }
 
 ///|
-fn write_json_string(buf : StringBuilder, s : String) -> Unit {
-  buf.write_char('"')
+priv struct BoundedWriter {
+  buf : StringBuilder
+  max_bytes : Int64?
+  mut used_bytes : Int64
+  mut exceeded : Bool
+}
+
+///|
+fn BoundedWriter::new(max_bytes : Int64?) -> BoundedWriter {
+  let exceeded = match max_bytes {
+    Some(limit) => limit < 0L
+    None => false
+  }
+  { buf: StringBuilder(), max_bytes, used_bytes: 0L, exceeded, }
+}
+
+///|
+fn BoundedWriter::write_char(self : BoundedWriter, ch : Char) -> Unit {
+  if self.exceeded {
+    return
+  }
+  self.used_bytes += utf8_char_len(ch)
+  match self.max_bytes {
+    Some(limit) =>
+      if self.used_bytes > limit {
+        self.exceeded = true
+        return
+      }
+    None => ()
+  }
+  self.buf.write_char(ch)
+}
+
+///|
+fn BoundedWriter::write_string(self : BoundedWriter, s : String) -> Unit {
+  if self.exceeded {
+    return
+  }
+  match self.max_bytes {
+    Some(limit) => {
+      for ch in s {
+        self.used_bytes += utf8_char_len(ch)
+        if self.used_bytes > limit {
+          self.exceeded = true
+          return
+        }
+      }
+      self.buf.write_string(s)
+    }
+    None => self.buf.write_string(s)
+  }
+}
+
+///|
+fn BoundedWriter::write_spaces(
+  self : BoundedWriter,
+  indent : Int32,
+  depth : Int32,
+) -> Unit {
+  if self.exceeded || indent <= 0 || depth <= 0 {
+    return
+  }
+  let spaces = indent.to_int64() * depth.to_int64()
+  self.used_bytes += spaces
+  match self.max_bytes {
+    Some(limit) =>
+      if self.used_bytes > limit {
+        self.exceeded = true
+        return
+      }
+    None => ()
+  }
+  let mut rem = spaces
+  while rem > 0L {
+    self.buf.write_char(' ')
+    rem -= 1L
+  }
+}
+
+///|
+fn BoundedWriter::finish(
+  self : BoundedWriter,
+  limit_bytes : Int32,
+) -> Result[String, @eval.LimitError] {
+  if self.exceeded {
+    let reported = if self.used_bytes > 2_147_483_647L {
+      2_147_483_647
+    } else {
+      self.used_bytes.to_int()
+    }
+    Err(@eval.LimitError::OutputBytesExceeded(reported, limit_bytes))
+  } else {
+    Ok(self.buf.to_string())
+  }
+}
+
+///|
+fn write_path_str(w : BoundedWriter, path : Array[String]) -> Unit {
+  if w.exceeded {
+    return
+  }
+  if path.is_empty() {
+    w.write_string("<root>")
+    return
+  }
+  for i, seg in path {
+    if w.exceeded {
+      return
+    }
+    if i > 0 {
+      w.write_char('.')
+    }
+    w.write_string(seg)
+  }
+}
+
+///|
+fn format_text_impl(w : BoundedWriter, report : CompatReport) -> Unit {
+  let status = if report.compatible { "COMPATIBLE" } else { "BREAKING" }
+  w.write_string("Compatibility: ")
+  w.write_string(status)
+  w.write_char('\n')
+  w.write_string("Old: ")
+  w.write_string(report.old_source)
+  w.write_char('\n')
+  w.write_string("New: ")
+  w.write_string(report.new_source)
+  w.write_char('\n')
+  w.write_string(
+    "Summary: \{report.breaking_count} breaking, \{report.compatible_count} compatible, \{report.info_count} info\n",
+  )
+  if w.exceeded {
+    return
+  }
+  if report.changes.is_empty() {
+    w.write_string("No schema changes detected.\n")
+    return
+  }
+  for ch in report.changes {
+    if w.exceeded {
+      return
+    }
+    let sev = severity_upper(ch.severity)
+    w.write_char('[')
+    w.write_string(sev)
+    w.write_string("] (")
+    w.write_string(ch.rule_id)
+    w.write_string(") ")
+    write_path_str(w, ch.path)
+    w.write_string(": ")
+    w.write_string(ch.message)
+    w.write_char('\n')
+  }
+}
+
+///|
+/// Formats a `CompatReport` as a human-readable text report.
+pub fn format_text(report : CompatReport) -> String {
+  let w = BoundedWriter::new(None)
+  format_text_impl(w, report)
+  w.buf.to_string()
+}
+
+///|
+/// Formats a `CompatReport` as a human-readable text report while enforcing
+/// `max_output_bytes` during output generation.
+pub fn format_text_bounded(
+  report : CompatReport,
+  max_output_bytes : Int32,
+) -> Result[String, @eval.LimitError] {
+  let w = BoundedWriter::new(Some(max_output_bytes.to_int64()))
+  format_text_impl(w, report)
+  w.finish(max_output_bytes)
+}
+
+///|
+fn write_json_string_content(w : BoundedWriter, s : String) -> Unit {
+  if w.exceeded {
+    return
+  }
   for ch in s {
+    if w.exceeded {
+      return
+    }
     match ch {
-      '"' => buf.write_string("\\\"")
-      '\\' => buf.write_string("\\\\")
-      '\b' => buf.write_string("\\b")
-      '\u{0C}' => buf.write_string("\\f")
-      '\n' => buf.write_string("\\n")
-      '\r' => buf.write_string("\\r")
-      '\t' => buf.write_string("\\t")
+      '"' => w.write_string("\\\"")
+      '\\' => w.write_string("\\\\")
+      '\b' => w.write_string("\\b")
+      '\u{0C}' => w.write_string("\\f")
+      '\n' => w.write_string("\\n")
+      '\r' => w.write_string("\\r")
+      '\t' => w.write_string("\\t")
       _ => {
         let code = ch.to_int()
         if code < 0x20 {
           let hi = (code >> 4) & 0xF
           let lo = code & 0xF
-          buf.write_string("\\u00")
-          buf.write_char(hex_digit(hi))
-          buf.write_char(hex_digit(lo))
+          w.write_string("\\u00")
+          w.write_char(hex_digit(hi))
+          w.write_char(hex_digit(lo))
         } else {
-          buf.write_char(ch)
+          w.write_char(ch)
         }
       }
     }
   }
-  buf.write_char('"')
+}
+
+///|
+fn write_json_string(w : BoundedWriter, s : String) -> Unit {
+  if w.exceeded {
+    return
+  }
+  w.write_char('"')
+  write_json_string_content(w, s)
+  w.write_char('"')
+}
+
+///|
+fn write_json_path_string(w : BoundedWriter, path : Array[String]) -> Unit {
+  if w.exceeded {
+    return
+  }
+  w.write_char('"')
+  if path.is_empty() {
+    w.write_string("<root>")
+  } else {
+    for i, seg in path {
+      if w.exceeded {
+        return
+      }
+      if i > 0 {
+        w.write_char('.')
+      }
+      write_json_string_content(w, seg)
+    }
+  }
+  w.write_char('"')
 }
 
 ///|
@@ -2235,169 +2422,194 @@ fn hex_digit(n : Int32) -> Char {
 }
 
 ///|
-fn write_indent(buf : StringBuilder, indent : Int32, depth : Int32) -> Unit {
-  if indent <= 0 {
+fn write_indent(w : BoundedWriter, indent : Int32, depth : Int32) -> Unit {
+  w.write_spaces(indent, depth)
+}
+
+///|
+fn write_nl(w : BoundedWriter, indent : Int32) -> Unit {
+  if indent > 0 {
+    w.write_char('\n')
+  }
+}
+
+///|
+fn write_colon(w : BoundedWriter, indent : Int32) -> Unit {
+  if indent > 0 {
+    w.write_string(": ")
+  } else {
+    w.write_char(':')
+  }
+}
+
+///|
+fn write_json_string_array(w : BoundedWriter, items : Array[String]) -> Unit {
+  w.write_char('[')
+  for i, item in items {
+    if w.exceeded {
+      return
+    }
+    if i > 0 {
+      w.write_char(',')
+    }
+    write_json_string(w, item)
+  }
+  w.write_char(']')
+}
+
+///|
+fn format_json_impl(
+  w : BoundedWriter,
+  report : CompatReport,
+  indent : Int32,
+) -> Unit {
+  let eff_indent = if indent > 0 { indent } else { 0 }
+  w.write_char('{')
+  write_nl(w, eff_indent)
+
+  write_indent(w, eff_indent, 1)
+  write_json_string(w, "compatible")
+  write_colon(w, eff_indent)
+  w.write_string(if report.compatible { "true" } else { "false" })
+  w.write_char(',')
+  write_nl(w, eff_indent)
+
+  write_indent(w, eff_indent, 1)
+  write_json_string(w, "breaking_count")
+  write_colon(w, eff_indent)
+  w.write_string(report.breaking_count.to_string())
+  w.write_char(',')
+  write_nl(w, eff_indent)
+
+  write_indent(w, eff_indent, 1)
+  write_json_string(w, "compatible_count")
+  write_colon(w, eff_indent)
+  w.write_string(report.compatible_count.to_string())
+  w.write_char(',')
+  write_nl(w, eff_indent)
+
+  write_indent(w, eff_indent, 1)
+  write_json_string(w, "info_count")
+  write_colon(w, eff_indent)
+  w.write_string(report.info_count.to_string())
+  w.write_char(',')
+  write_nl(w, eff_indent)
+
+  write_indent(w, eff_indent, 1)
+  write_json_string(w, "old_source")
+  write_colon(w, eff_indent)
+  write_json_string(w, report.old_source)
+  w.write_char(',')
+  write_nl(w, eff_indent)
+
+  write_indent(w, eff_indent, 1)
+  write_json_string(w, "new_source")
+  write_colon(w, eff_indent)
+  write_json_string(w, report.new_source)
+  w.write_char(',')
+  write_nl(w, eff_indent)
+
+  write_indent(w, eff_indent, 1)
+  write_json_string(w, "changes")
+  write_colon(w, eff_indent)
+  if w.exceeded {
     return
   }
-  let spaces = indent * depth
-  for _ in 0..<spaces {
-    buf.write_char(' ')
-  }
-}
-
-///|
-fn write_nl(buf : StringBuilder, indent : Int32) -> Unit {
-  if indent > 0 {
-    buf.write_char('\n')
-  }
-}
-
-///|
-fn write_colon(buf : StringBuilder, indent : Int32) -> Unit {
-  if indent > 0 {
-    buf.write_string(": ")
+  if report.changes.is_empty() {
+    w.write_string("[]")
   } else {
-    buf.write_char(':')
-  }
-}
+    w.write_char('[')
+    write_nl(w, eff_indent)
+    for i, ch in report.changes {
+      if w.exceeded {
+        return
+      }
+      if i > 0 {
+        w.write_char(',')
+        write_nl(w, eff_indent)
+      }
+      write_indent(w, eff_indent, 2)
+      w.write_char('{')
+      write_nl(w, eff_indent)
 
-///|
-fn write_json_string_array(buf : StringBuilder, items : Array[String]) -> Unit {
-  buf.write_char('[')
-  for i, item in items {
-    if i > 0 {
-      buf.write_char(',')
+      write_indent(w, eff_indent, 3)
+      write_json_string(w, "path")
+      write_colon(w, eff_indent)
+      write_json_string_array(w, ch.path)
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 3)
+      write_json_string(w, "severity")
+      write_colon(w, eff_indent)
+      write_json_string(w, severity_str(ch.severity))
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 3)
+      write_json_string(w, "kind")
+      write_colon(w, eff_indent)
+      write_json_string(w, kind_name(ch.kind))
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 3)
+      write_json_string(w, "rule_id")
+      write_colon(w, eff_indent)
+      write_json_string(w, ch.rule_id)
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 3)
+      write_json_string(w, "message")
+      write_colon(w, eff_indent)
+      write_json_string(w, ch.message)
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 3)
+      write_json_string(w, "old_summary")
+      write_colon(w, eff_indent)
+      write_json_string(w, ch.old_summary)
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 3)
+      write_json_string(w, "new_summary")
+      write_colon(w, eff_indent)
+      write_json_string(w, ch.new_summary)
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 2)
+      w.write_char('}')
     }
-    write_json_string(buf, item)
+    write_nl(w, eff_indent)
+    write_indent(w, eff_indent, 1)
+    w.write_char(']')
   }
-  buf.write_char(']')
+  write_nl(w, eff_indent)
+  w.write_char('}')
 }
 
 ///|
 /// Formats a `CompatReport` as deterministic RFC 8259 JSON.
 pub fn format_json(report : CompatReport, indent~ : Int32 = 2) -> String {
-  let eff_indent = if indent > 0 { indent } else { 0 }
-  let buf = StringBuilder()
-  buf.write_char('{')
-  write_nl(buf, eff_indent)
+  let w = BoundedWriter::new(None)
+  format_json_impl(w, report, indent)
+  w.buf.to_string()
+}
 
-  write_indent(buf, eff_indent, 1)
-  write_json_string(buf, "compatible")
-  write_colon(buf, eff_indent)
-  buf.write_string(if report.compatible { "true" } else { "false" })
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
-
-  write_indent(buf, eff_indent, 1)
-  write_json_string(buf, "breaking_count")
-  write_colon(buf, eff_indent)
-  buf.write_string(report.breaking_count.to_string())
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
-
-  write_indent(buf, eff_indent, 1)
-  write_json_string(buf, "compatible_count")
-  write_colon(buf, eff_indent)
-  buf.write_string(report.compatible_count.to_string())
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
-
-  write_indent(buf, eff_indent, 1)
-  write_json_string(buf, "info_count")
-  write_colon(buf, eff_indent)
-  buf.write_string(report.info_count.to_string())
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
-
-  write_indent(buf, eff_indent, 1)
-  write_json_string(buf, "old_source")
-  write_colon(buf, eff_indent)
-  write_json_string(buf, report.old_source)
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
-
-  write_indent(buf, eff_indent, 1)
-  write_json_string(buf, "new_source")
-  write_colon(buf, eff_indent)
-  write_json_string(buf, report.new_source)
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
-
-  write_indent(buf, eff_indent, 1)
-  write_json_string(buf, "changes")
-  write_colon(buf, eff_indent)
-  if report.changes.is_empty() {
-    buf.write_string("[]")
-  } else {
-    buf.write_char('[')
-    write_nl(buf, eff_indent)
-    for i, ch in report.changes {
-      if i > 0 {
-        buf.write_char(',')
-        write_nl(buf, eff_indent)
-      }
-      write_indent(buf, eff_indent, 2)
-      buf.write_char('{')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 3)
-      write_json_string(buf, "path")
-      write_colon(buf, eff_indent)
-      write_json_string_array(buf, ch.path)
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 3)
-      write_json_string(buf, "severity")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, severity_str(ch.severity))
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 3)
-      write_json_string(buf, "kind")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, kind_name(ch.kind))
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 3)
-      write_json_string(buf, "rule_id")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, ch.rule_id)
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 3)
-      write_json_string(buf, "message")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, ch.message)
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 3)
-      write_json_string(buf, "old_summary")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, ch.old_summary)
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 3)
-      write_json_string(buf, "new_summary")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, ch.new_summary)
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 2)
-      buf.write_char('}')
-    }
-    write_nl(buf, eff_indent)
-    write_indent(buf, eff_indent, 1)
-    buf.write_char(']')
-  }
-  write_nl(buf, eff_indent)
-  buf.write_char('}')
-  buf.to_string()
+///|
+/// Formats a `CompatReport` as deterministic RFC 8259 JSON while enforcing
+/// `max_output_bytes` before/during indentation and text writes.
+pub fn format_json_bounded(
+  report : CompatReport,
+  max_output_bytes : Int32,
+  indent~ : Int32 = 2,
+) -> Result[String, @eval.LimitError] {
+  let w = BoundedWriter::new(Some(max_output_bytes.to_int64()))
+  format_json_impl(w, report, indent)
+  w.finish(max_output_bytes)
 }
 
 ///|
@@ -2417,302 +2629,605 @@ fn collect_unique_rules(
 }
 
 ///|
-/// Formats a `CompatReport` as SARIF 2.1.0 JSON suitable for CI code-scanning gates.
-pub fn format_sarif(report : CompatReport, indent~ : Int32 = 2) -> String {
+fn format_sarif_impl(
+  w : BoundedWriter,
+  report : CompatReport,
+  indent : Int32,
+) -> Unit {
+  if w.exceeded {
+    return
+  }
   let eff_indent = if indent > 0 { indent } else { 0 }
   let rules = collect_unique_rules(report.changes)
-  let buf = StringBuilder()
-  buf.write_char('{')
-  write_nl(buf, eff_indent)
+  w.write_char('{')
+  write_nl(w, eff_indent)
 
-  write_indent(buf, eff_indent, 1)
-  write_json_string(buf, "$schema")
-  write_colon(buf, eff_indent)
-  write_json_string(buf, "https://json.schemastore.org/sarif-2.1.0.json")
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
+  write_indent(w, eff_indent, 1)
+  write_json_string(w, "$schema")
+  write_colon(w, eff_indent)
+  write_json_string(w, "https://json.schemastore.org/sarif-2.1.0.json")
+  w.write_char(',')
+  write_nl(w, eff_indent)
 
-  write_indent(buf, eff_indent, 1)
-  write_json_string(buf, "version")
-  write_colon(buf, eff_indent)
-  write_json_string(buf, "2.1.0")
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
+  write_indent(w, eff_indent, 1)
+  write_json_string(w, "version")
+  write_colon(w, eff_indent)
+  write_json_string(w, "2.1.0")
+  w.write_char(',')
+  write_nl(w, eff_indent)
 
-  write_indent(buf, eff_indent, 1)
-  write_json_string(buf, "runs")
-  write_colon(buf, eff_indent)
-  buf.write_char('[')
-  write_nl(buf, eff_indent)
+  write_indent(w, eff_indent, 1)
+  write_json_string(w, "runs")
+  write_colon(w, eff_indent)
+  w.write_char('[')
+  write_nl(w, eff_indent)
 
-  write_indent(buf, eff_indent, 2)
-  buf.write_char('{')
-  write_nl(buf, eff_indent)
+  write_indent(w, eff_indent, 2)
+  w.write_char('{')
+  write_nl(w, eff_indent)
 
   // tool
-  write_indent(buf, eff_indent, 3)
-  write_json_string(buf, "tool")
-  write_colon(buf, eff_indent)
-  buf.write_char('{')
-  write_nl(buf, eff_indent)
+  write_indent(w, eff_indent, 3)
+  write_json_string(w, "tool")
+  write_colon(w, eff_indent)
+  w.write_char('{')
+  write_nl(w, eff_indent)
 
-  write_indent(buf, eff_indent, 4)
-  write_json_string(buf, "driver")
-  write_colon(buf, eff_indent)
-  buf.write_char('{')
-  write_nl(buf, eff_indent)
+  write_indent(w, eff_indent, 4)
+  write_json_string(w, "driver")
+  write_colon(w, eff_indent)
+  w.write_char('{')
+  write_nl(w, eff_indent)
 
-  write_indent(buf, eff_indent, 5)
-  write_json_string(buf, "name")
-  write_colon(buf, eff_indent)
-  write_json_string(buf, "CueSmith")
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
+  write_indent(w, eff_indent, 5)
+  write_json_string(w, "name")
+  write_colon(w, eff_indent)
+  write_json_string(w, "CueSmith")
+  w.write_char(',')
+  write_nl(w, eff_indent)
 
-  write_indent(buf, eff_indent, 5)
-  write_json_string(buf, "version")
-  write_colon(buf, eff_indent)
-  write_json_string(buf, "0.1.0")
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
+  write_indent(w, eff_indent, 5)
+  write_json_string(w, "version")
+  write_colon(w, eff_indent)
+  write_json_string(w, "0.1.0")
+  w.write_char(',')
+  write_nl(w, eff_indent)
 
-  write_indent(buf, eff_indent, 5)
-  write_json_string(buf, "informationUri")
-  write_colon(buf, eff_indent)
-  write_json_string(buf, "https://github.com/BigSaltyMan/cuesmith")
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
+  write_indent(w, eff_indent, 5)
+  write_json_string(w, "informationUri")
+  write_colon(w, eff_indent)
+  write_json_string(w, "https://github.com/BigSaltyMan/cuesmith")
+  w.write_char(',')
+  write_nl(w, eff_indent)
 
-  write_indent(buf, eff_indent, 5)
-  write_json_string(buf, "rules")
-  write_colon(buf, eff_indent)
+  write_indent(w, eff_indent, 5)
+  write_json_string(w, "rules")
+  write_colon(w, eff_indent)
+  if w.exceeded {
+    return
+  }
   if rules.is_empty() {
-    buf.write_string("[]")
+    w.write_string("[]")
   } else {
-    buf.write_char('[')
-    write_nl(buf, eff_indent)
+    w.write_char('[')
+    write_nl(w, eff_indent)
     for i, rule in rules {
+      if w.exceeded {
+        return
+      }
       let (rid, rkind, rsev) = rule
       if i > 0 {
-        buf.write_char(',')
-        write_nl(buf, eff_indent)
+        w.write_char(',')
+        write_nl(w, eff_indent)
       }
-      write_indent(buf, eff_indent, 6)
-      buf.write_char('{')
-      write_nl(buf, eff_indent)
+      write_indent(w, eff_indent, 6)
+      w.write_char('{')
+      write_nl(w, eff_indent)
 
-      write_indent(buf, eff_indent, 7)
-      write_json_string(buf, "id")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, rid)
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
+      write_indent(w, eff_indent, 7)
+      write_json_string(w, "id")
+      write_colon(w, eff_indent)
+      write_json_string(w, rid)
+      w.write_char(',')
+      write_nl(w, eff_indent)
 
-      write_indent(buf, eff_indent, 7)
-      write_json_string(buf, "name")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, kind_name(rkind))
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
+      write_indent(w, eff_indent, 7)
+      write_json_string(w, "name")
+      write_colon(w, eff_indent)
+      write_json_string(w, kind_name(rkind))
+      w.write_char(',')
+      write_nl(w, eff_indent)
 
-      write_indent(buf, eff_indent, 7)
-      write_json_string(buf, "shortDescription")
-      write_colon(buf, eff_indent)
-      buf.write_char('{')
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 8)
-      write_json_string(buf, "text")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, rule_description(rkind))
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 7)
-      buf.write_char('}')
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
+      write_indent(w, eff_indent, 7)
+      write_json_string(w, "shortDescription")
+      write_colon(w, eff_indent)
+      w.write_char('{')
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 8)
+      write_json_string(w, "text")
+      write_colon(w, eff_indent)
+      write_json_string(w, rule_description(rkind))
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 7)
+      w.write_char('}')
+      w.write_char(',')
+      write_nl(w, eff_indent)
 
-      write_indent(buf, eff_indent, 7)
-      write_json_string(buf, "defaultConfiguration")
-      write_colon(buf, eff_indent)
-      buf.write_char('{')
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 8)
-      write_json_string(buf, "level")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, sarif_level(rsev))
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 7)
-      buf.write_char('}')
-      write_nl(buf, eff_indent)
+      write_indent(w, eff_indent, 7)
+      write_json_string(w, "defaultConfiguration")
+      write_colon(w, eff_indent)
+      w.write_char('{')
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 8)
+      write_json_string(w, "level")
+      write_colon(w, eff_indent)
+      write_json_string(w, sarif_level(rsev))
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 7)
+      w.write_char('}')
+      write_nl(w, eff_indent)
 
-      write_indent(buf, eff_indent, 6)
-      buf.write_char('}')
+      write_indent(w, eff_indent, 6)
+      w.write_char('}')
     }
-    write_nl(buf, eff_indent)
-    write_indent(buf, eff_indent, 5)
-    buf.write_char(']')
+    write_nl(w, eff_indent)
+    write_indent(w, eff_indent, 5)
+    w.write_char(']')
   }
-  write_nl(buf, eff_indent)
-  write_indent(buf, eff_indent, 4)
-  buf.write_char('}')
-  write_nl(buf, eff_indent)
-  write_indent(buf, eff_indent, 3)
-  buf.write_char('}')
-  buf.write_char(',')
-  write_nl(buf, eff_indent)
+  write_nl(w, eff_indent)
+  write_indent(w, eff_indent, 4)
+  w.write_char('}')
+  write_nl(w, eff_indent)
+  write_indent(w, eff_indent, 3)
+  w.write_char('}')
+  w.write_char(',')
+  write_nl(w, eff_indent)
 
   // results
-  write_indent(buf, eff_indent, 3)
-  write_json_string(buf, "results")
-  write_colon(buf, eff_indent)
-  if report.changes.is_empty() {
-    buf.write_string("[]")
-  } else {
-    buf.write_char('[')
-    write_nl(buf, eff_indent)
-    for i, ch in report.changes {
-      if i > 0 {
-        buf.write_char(',')
-        write_nl(buf, eff_indent)
-      }
-      write_indent(buf, eff_indent, 4)
-      buf.write_char('{')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 5)
-      write_json_string(buf, "ruleId")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, ch.rule_id)
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 5)
-      write_json_string(buf, "level")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, sarif_level(ch.severity))
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 5)
-      write_json_string(buf, "message")
-      write_colon(buf, eff_indent)
-      buf.write_char('{')
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 6)
-      write_json_string(buf, "text")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, ch.message)
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 5)
-      buf.write_char('}')
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 5)
-      write_json_string(buf, "locations")
-      write_colon(buf, eff_indent)
-      buf.write_char('[')
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 6)
-      buf.write_char('{')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 7)
-      write_json_string(buf, "physicalLocation")
-      write_colon(buf, eff_indent)
-      buf.write_char('{')
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 8)
-      write_json_string(buf, "artifactLocation")
-      write_colon(buf, eff_indent)
-      buf.write_char('{')
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 9)
-      write_json_string(buf, "uri")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, report.new_source)
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 8)
-      buf.write_char('}')
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 7)
-      buf.write_char('}')
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 7)
-      write_json_string(buf, "logicalLocations")
-      write_colon(buf, eff_indent)
-      buf.write_char('[')
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 8)
-      buf.write_char('{')
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 9)
-      write_json_string(buf, "fullyQualifiedName")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, format_path_str(ch.path))
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 8)
-      buf.write_char('}')
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 7)
-      buf.write_char(']')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 6)
-      buf.write_char('}')
-      write_nl(buf, eff_indent)
-      write_indent(buf, eff_indent, 5)
-      buf.write_char(']')
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 5)
-      write_json_string(buf, "properties")
-      write_colon(buf, eff_indent)
-      buf.write_char('{')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 6)
-      write_json_string(buf, "severity")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, severity_str(ch.severity))
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 6)
-      write_json_string(buf, "old")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, ch.old_summary)
-      buf.write_char(',')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 6)
-      write_json_string(buf, "new")
-      write_colon(buf, eff_indent)
-      write_json_string(buf, ch.new_summary)
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 5)
-      buf.write_char('}')
-      write_nl(buf, eff_indent)
-
-      write_indent(buf, eff_indent, 4)
-      buf.write_char('}')
-    }
-    write_nl(buf, eff_indent)
-    write_indent(buf, eff_indent, 3)
-    buf.write_char(']')
+  write_indent(w, eff_indent, 3)
+  write_json_string(w, "results")
+  write_colon(w, eff_indent)
+  if w.exceeded {
+    return
   }
-  write_nl(buf, eff_indent)
+  if report.changes.is_empty() {
+    w.write_string("[]")
+  } else {
+    w.write_char('[')
+    write_nl(w, eff_indent)
+    for i, ch in report.changes {
+      if w.exceeded {
+        return
+      }
+      if i > 0 {
+        w.write_char(',')
+        write_nl(w, eff_indent)
+      }
+      write_indent(w, eff_indent, 4)
+      w.write_char('{')
+      write_nl(w, eff_indent)
 
-  write_indent(buf, eff_indent, 2)
-  buf.write_char('}')
-  write_nl(buf, eff_indent)
+      write_indent(w, eff_indent, 5)
+      write_json_string(w, "ruleId")
+      write_colon(w, eff_indent)
+      write_json_string(w, ch.rule_id)
+      w.write_char(',')
+      write_nl(w, eff_indent)
 
-  write_indent(buf, eff_indent, 1)
-  buf.write_char(']')
-  write_nl(buf, eff_indent)
-  buf.write_char('}')
-  buf.to_string()
+      write_indent(w, eff_indent, 5)
+      write_json_string(w, "level")
+      write_colon(w, eff_indent)
+      write_json_string(w, sarif_level(ch.severity))
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 5)
+      write_json_string(w, "message")
+      write_colon(w, eff_indent)
+      w.write_char('{')
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 6)
+      write_json_string(w, "text")
+      write_colon(w, eff_indent)
+      write_json_string(w, ch.message)
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 5)
+      w.write_char('}')
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 5)
+      write_json_string(w, "locations")
+      write_colon(w, eff_indent)
+      w.write_char('[')
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 6)
+      w.write_char('{')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 7)
+      write_json_string(w, "physicalLocation")
+      write_colon(w, eff_indent)
+      w.write_char('{')
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 8)
+      write_json_string(w, "artifactLocation")
+      write_colon(w, eff_indent)
+      w.write_char('{')
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 9)
+      write_json_string(w, "uri")
+      write_colon(w, eff_indent)
+      write_json_string(w, report.new_source)
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 8)
+      w.write_char('}')
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 7)
+      w.write_char('}')
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 7)
+      write_json_string(w, "logicalLocations")
+      write_colon(w, eff_indent)
+      w.write_char('[')
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 8)
+      w.write_char('{')
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 9)
+      write_json_string(w, "fullyQualifiedName")
+      write_colon(w, eff_indent)
+      write_json_path_string(w, ch.path)
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 8)
+      w.write_char('}')
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 7)
+      w.write_char(']')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 6)
+      w.write_char('}')
+      write_nl(w, eff_indent)
+      write_indent(w, eff_indent, 5)
+      w.write_char(']')
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 5)
+      write_json_string(w, "properties")
+      write_colon(w, eff_indent)
+      w.write_char('{')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 6)
+      write_json_string(w, "severity")
+      write_colon(w, eff_indent)
+      write_json_string(w, severity_str(ch.severity))
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 6)
+      write_json_string(w, "old")
+      write_colon(w, eff_indent)
+      write_json_string(w, ch.old_summary)
+      w.write_char(',')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 6)
+      write_json_string(w, "new")
+      write_colon(w, eff_indent)
+      write_json_string(w, ch.new_summary)
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 5)
+      w.write_char('}')
+      write_nl(w, eff_indent)
+
+      write_indent(w, eff_indent, 4)
+      w.write_char('}')
+    }
+    write_nl(w, eff_indent)
+    write_indent(w, eff_indent, 3)
+    w.write_char(']')
+  }
+  write_nl(w, eff_indent)
+
+  write_indent(w, eff_indent, 2)
+  w.write_char('}')
+  write_nl(w, eff_indent)
+
+  write_indent(w, eff_indent, 1)
+  w.write_char(']')
+  write_nl(w, eff_indent)
+  w.write_char('}')
+}
+
+///|
+/// Formats a `CompatReport` as SARIF 2.1.0 JSON suitable for CI code-scanning gates.
+pub fn format_sarif(report : CompatReport, indent~ : Int32 = 2) -> String {
+  let w = BoundedWriter::new(None)
+  format_sarif_impl(w, report, indent)
+  w.buf.to_string()
+}
+
+///|
+/// Formats a `CompatReport` as SARIF 2.1.0 JSON while enforcing
+/// `max_output_bytes` before/during indentation and text writes.
+pub fn format_sarif_bounded(
+  report : CompatReport,
+  max_output_bytes : Int32,
+  indent~ : Int32 = 2,
+) -> Result[String, @eval.LimitError] {
+  let w = BoundedWriter::new(Some(max_output_bytes.to_int64()))
+  format_sarif_impl(w, report, indent)
+  w.finish(max_output_bytes)
+}
+
+///|
+fn write_md_code_span_segments(
+  w : BoundedWriter,
+  parts : Array[String],
+  sep : String,
+  in_table : Bool,
+) -> Unit {
+  if w.exceeded {
+    return
+  }
+  let inner_buf = StringBuilder()
+  let mut inner_bytes = 0L
+  let mut prev_cr = false
+  let mut cur_bt_run = 0
+  let mut max_bt_run = 0
+  let mut first_char : Char? = None
+  let mut last_char : Char? = None
+  let mut has_non_space = false
+
+  fn scan_char(ch : Char) -> Bool {
+    let mut step_bytes = 0L
+    if ch == '\r' {
+      step_bytes = 1L
+      match w.max_bytes {
+        Some(limit) =>
+          if w.used_bytes + inner_bytes + step_bytes + 2L > limit {
+            w.used_bytes += inner_bytes + step_bytes + 2L
+            w.exceeded = true
+            return false
+          }
+        None => ()
+      }
+      inner_buf.write_char(' ')
+      prev_cr = true
+      cur_bt_run = 0
+      if first_char is None {
+        first_char = Some(' ')
+      }
+      last_char = Some(' ')
+    } else if ch == '\n' {
+      if !prev_cr {
+        step_bytes = 1L
+        match w.max_bytes {
+          Some(limit) =>
+            if w.used_bytes + inner_bytes + step_bytes + 2L > limit {
+              w.used_bytes += inner_bytes + step_bytes + 2L
+              w.exceeded = true
+              return false
+            }
+          None => ()
+        }
+        inner_buf.write_char(' ')
+        cur_bt_run = 0
+        if first_char is None {
+          first_char = Some(' ')
+        }
+        last_char = Some(' ')
+      }
+      prev_cr = false
+    } else {
+      prev_cr = false
+      if in_table && ch == '|' {
+        step_bytes = 2L
+        match w.max_bytes {
+          Some(limit) =>
+            if w.used_bytes + inner_bytes + step_bytes + 2L > limit {
+              w.used_bytes += inner_bytes + step_bytes + 2L
+              w.exceeded = true
+              return false
+            }
+          None => ()
+        }
+        inner_buf.write_string("\\|")
+        cur_bt_run = 0
+        if first_char is None {
+          first_char = Some('\\')
+        }
+        last_char = Some('|')
+        has_non_space = true
+      } else if ch == '`' {
+        step_bytes = 1L
+        match w.max_bytes {
+          Some(limit) =>
+            if w.used_bytes + inner_bytes + step_bytes + 2L > limit {
+              w.used_bytes += inner_bytes + step_bytes + 2L
+              w.exceeded = true
+              return false
+            }
+          None => ()
+        }
+        inner_buf.write_char('`')
+        cur_bt_run += 1
+        if cur_bt_run > max_bt_run {
+          max_bt_run = cur_bt_run
+        }
+        if first_char is None {
+          first_char = Some('`')
+        }
+        last_char = Some('`')
+        has_non_space = true
+      } else {
+        step_bytes = utf8_char_len(ch)
+        match w.max_bytes {
+          Some(limit) =>
+            if w.used_bytes + inner_bytes + step_bytes + 2L > limit {
+              w.used_bytes += inner_bytes + step_bytes + 2L
+              w.exceeded = true
+              return false
+            }
+          None => ()
+        }
+        inner_buf.write_char(ch)
+        cur_bt_run = 0
+        if first_char is None {
+          first_char = Some(ch)
+        }
+        last_char = Some(ch)
+        if ch != ' ' {
+          has_non_space = true
+        }
+      }
+    }
+    inner_bytes += step_bytes
+    true
+  }
+
+  for i, part in parts {
+    if i > 0 {
+      for sep_ch in sep {
+        if !scan_char(sep_ch) {
+          return
+        }
+      }
+    }
+    for ch in part {
+      if !scan_char(ch) {
+        return
+      }
+    }
+  }
+  let inner = inner_buf.to_string()
+  let fence_len = max_bt_run + 1
+  let pad = first_char == Some('`') ||
+    last_char == Some('`') ||
+    (first_char == Some(' ') && last_char == Some(' ') && has_non_space)
+  for _ in 0..<fence_len {
+    w.write_char('`')
+  }
+  if pad {
+    w.write_char(' ')
+  }
+  w.write_string(inner)
+  if pad {
+    w.write_char(' ')
+  }
+  for _ in 0..<fence_len {
+    w.write_char('`')
+  }
+}
+
+///|
+fn write_md_code_span(w : BoundedWriter, s : String, in_table : Bool) -> Unit {
+  write_md_code_span_segments(w, [s], "", in_table)
+}
+
+///|
+fn write_md_path_code_span(w : BoundedWriter, path : Array[String]) -> Unit {
+  if path.is_empty() {
+    write_md_code_span_segments(w, ["(root)"], "", true)
+  } else {
+    write_md_code_span_segments(w, path, ".", true)
+  }
+}
+
+///|
+fn write_md_schema_label(w : BoundedWriter, s : String) -> Unit {
+  if s.is_empty() {
+    w.write_string("—")
+  } else {
+    write_md_code_span(w, s, false)
+  }
+}
+
+///|
+fn write_md_dynamic_cell(w : BoundedWriter, s : String) -> Unit {
+  if s.is_empty() {
+    w.write_string("—")
+  } else {
+    write_md_code_span(w, s, true)
+  }
+}
+
+///|
+fn md_severity_badge(sev : ChangeSeverity) -> String {
+  match sev {
+    Breaking => "🔴 BREAKING"
+    Compatible => "🟢 COMPATIBLE"
+    Info => "ℹ️ INFO"
+  }
+}
+
+///|
+fn format_markdown_impl(w : BoundedWriter, report : CompatReport) -> Unit {
+  w.write_string("## CueSmith Schema Compatibility Report\n\n")
+  let status = if report.compatible { "✅ COMPATIBLE" } else { "❌ BREAKING" }
+  w.write_string("**Status:** ")
+  w.write_string(status)
+  w.write_char('\n')
+  w.write_string("**Schemas:** ")
+  write_md_schema_label(w, report.old_source)
+  w.write_string(" → ")
+  write_md_schema_label(w, report.new_source)
+  w.write_char('\n')
+  w.write_string(
+    "**Summary:** \{report.breaking_count} breaking · \{report.compatible_count} compatible · \{report.info_count} info\n\n",
+  )
+  if w.exceeded {
+    return
+  }
+  if report.changes.is_empty() {
+    w.write_string("_No schema changes detected._\n")
+    return
+  }
+  w.write_string("| Severity | Rule | Path | Old | New | Details |\n")
+  w.write_string("| --- | --- | --- | --- | --- | --- |\n")
+  for ch in report.changes {
+    if w.exceeded {
+      return
+    }
+    w.write_string("| ")
+    w.write_string(md_severity_badge(ch.severity))
+    w.write_string(" | ")
+    write_md_code_span(w, ch.rule_id, true)
+    w.write_string(" | ")
+    write_md_path_code_span(w, ch.path)
+    w.write_string(" | ")
+    write_md_dynamic_cell(w, ch.old_summary)
+    w.write_string(" | ")
+    write_md_dynamic_cell(w, ch.new_summary)
+    w.write_string(" | ")
+    write_md_dynamic_cell(w, ch.message)
+    w.write_string(" |\n")
+  }
+}
+
+///|
+/// Formats a `CompatReport` as GitHub-Flavored Markdown suitable for
+/// `$GITHUB_STEP_SUMMARY` or PR comments.
+pub fn format_markdown(report : CompatReport) -> String {
+  let w = BoundedWriter::new(None)
+  format_markdown_impl(w, report)
+  w.buf.to_string()
+}
+
+///|
+/// Formats a `CompatReport` as GitHub-Flavored Markdown while enforcing
+/// `max_output_bytes` during output generation.
+pub fn format_markdown_bounded(
+  report : CompatReport,
+  max_output_bytes : Int32,
+) -> Result[String, @eval.LimitError] {
+  let w = BoundedWriter::new(Some(max_output_bytes.to_int64()))
+  format_markdown_impl(w, report)
+  w.finish(max_output_bytes)
 }

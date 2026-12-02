@@ -1174,6 +1174,7 @@ const MAX_IDE_FILES = 64;
 const ideState = {
   files: [],
   activePath: "/workspace/app/main.cue",
+  defaultPath: "/workspace/app/main.cue",
   workspaceRev: 0,
   rpcId: 1,
   extraCounter: 1,
@@ -1706,7 +1707,8 @@ function loadIdePreset(key, { runLsp = true } = {}) {
     content: f.content,
     version: 1,
   }));
-  ideState.activePath = preset.defaultPath;
+  ideState.defaultPath = preset.defaultPath || "/workspace/app/main.cue";
+  ideState.activePath = ideState.defaultPath;
   ideState.workspaceRev += 1;
   ideState.extraCounter = 1;
   ideState.diagnosticsByUri.clear();
@@ -1946,9 +1948,19 @@ async function runIdeFormat() {
 async function runIdeTrim() {
   const startRev = ideState.workspaceRev;
   setPill(ideProofBadgeEl, "running", "Trimming & Proving…");
+  const isCueSource = (p) =>
+    typeof p === "string" && p.endsWith(".cue") && !p.includes("/cue.mod/");
+  const fallbackCueFile = ideState.files.find((f) => f && isCueSource(f.path));
+  const targetPath = isCueSource(ideState.activePath)
+    ? ideState.activePath
+    : isCueSource(ideState.defaultPath) && findIdeFile(ideState.defaultPath)
+      ? ideState.defaultPath
+      : fallbackCueFile
+        ? fallbackCueFile.path
+        : ideState.activePath || "/workspace";
   const resp = await client.call("ide-trim", "trim_workspace", {
     files: ideState.files.map((f) => ({ path: f.path, content: f.content })),
-    targetPath: "",
+    targetPath,
   });
   if (resp.stale) {
     return;
@@ -2062,35 +2074,51 @@ const compatErrorsWrapEl = $("compat-errors-wrap");
 const compatErrorsBodyEl = $("compat-errors-body");
 const compatChangesBodyEl = $("compat-changes-body");
 const compatViewTextBtnEl = $("btn-compat-view-text");
+const compatViewMarkdownBtnEl = $("btn-compat-view-markdown");
 const compatViewSarifBtnEl = $("btn-compat-view-sarif");
 const compatCopyBtnEl = $("btn-compat-copy");
 const compatOutputPreEl = $("compat-output-pre");
 
 const compatState = {
   seq: 0,
+  deliveredSeq: 0,
   viewMode: "text",
   lastResult: null,
   hasRun: false,
 };
 
+function invalidateCompatOutput() {
+  compatState.lastResult = null;
+  compatCopyBtnEl.disabled = true;
+}
+
 function renderCompatOutputPane() {
-  if (!compatState.lastResult) {
-    compatOutputPreEl.textContent = "";
+  if (!compatState.lastResult || compatState.deliveredSeq !== compatState.seq) {
+    if (!compatState.lastResult) {
+      compatOutputPreEl.textContent = "";
+    }
     compatCopyBtnEl.disabled = true;
     return;
   }
-  const text =
-    compatState.viewMode === "sarif"
-      ? compatState.lastResult.sarif
-      : compatState.lastResult.text;
+  let text = compatState.lastResult.text;
+  if (compatState.viewMode === "markdown") {
+    text = compatState.lastResult.markdown;
+  } else if (compatState.viewMode === "sarif") {
+    text = compatState.lastResult.sarif;
+  }
   compatOutputPreEl.textContent = String(text || "");
   compatCopyBtnEl.disabled = !compatOutputPreEl.textContent;
 }
 
 function setCompatViewMode(mode) {
-  compatState.viewMode = mode === "sarif" ? "sarif" : "text";
+  compatState.viewMode =
+    mode === "sarif" || mode === "markdown" ? mode : "text";
   compatViewTextBtnEl.className =
     compatState.viewMode === "text"
+      ? "btn btn-sm btn-primary"
+      : "btn btn-sm btn-secondary";
+  compatViewMarkdownBtnEl.className =
+    compatState.viewMode === "markdown"
       ? "btn btn-sm btn-primary"
       : "btn btn-sm btn-secondary";
   compatViewSarifBtnEl.className =
@@ -2162,6 +2190,7 @@ function renderCompatChangesTable(changes) {
 function loadCompatPreset(key, { run = true } = {}) {
   const p = COMPAT_PRESETS[key] || COMPAT_PRESETS.openapi_breaking;
   compatState.seq += 1;
+  invalidateCompatOutput();
   compatOldEl.value = p.oldSource;
   compatNewEl.value = p.newSource;
   compatOldFmtEl.value = p.oldFormat;
@@ -2175,6 +2204,7 @@ function loadCompatPreset(key, { run = true } = {}) {
 async function runCompat() {
   compatState.hasRun = true;
   const reqSeq = ++compatState.seq;
+  invalidateCompatOutput();
   setPill(compatStatusEl, "running", "Comparing…");
 
   const resp = await client.call("compat", "diff_schemas", {
@@ -2245,8 +2275,10 @@ async function runCompat() {
   }
 
   renderCompatChangesTable(res.changes);
+  compatState.deliveredSeq = reqSeq;
   compatState.lastResult = {
     text: String(res.text || ""),
+    markdown: String(res.markdown || ""),
     sarif: String(res.sarif || ""),
   };
   renderCompatOutputPane();
@@ -2260,28 +2292,41 @@ compatPresetEl.addEventListener("change", () =>
 $("btn-compat-run").addEventListener("click", () => runCompat());
 compatOldEl.addEventListener("input", () => {
   compatState.seq += 1;
+  invalidateCompatOutput();
   debouncedRunCompat();
 });
 compatNewEl.addEventListener("input", () => {
   compatState.seq += 1;
+  invalidateCompatOutput();
   debouncedRunCompat();
 });
 compatDefNameEl.addEventListener("input", () => {
   compatState.seq += 1;
+  invalidateCompatOutput();
   debouncedRunCompat();
 });
 compatOldFmtEl.addEventListener("change", () => {
   compatState.seq += 1;
+  invalidateCompatOutput();
   runCompat();
 });
 compatNewFmtEl.addEventListener("change", () => {
   compatState.seq += 1;
+  invalidateCompatOutput();
   runCompat();
 });
 compatViewTextBtnEl.addEventListener("click", () => setCompatViewMode("text"));
+compatViewMarkdownBtnEl.addEventListener("click", () =>
+  setCompatViewMode("markdown"),
+);
 compatViewSarifBtnEl.addEventListener("click", () => setCompatViewMode("sarif"));
 compatCopyBtnEl.addEventListener("click", () => {
-  if (compatCopyBtnEl.disabled || !compatOutputPreEl.textContent) {
+  if (
+    compatCopyBtnEl.disabled ||
+    !compatState.lastResult ||
+    compatState.deliveredSeq !== compatState.seq ||
+    !compatOutputPreEl.textContent
+  ) {
     return;
   }
   copyText(compatOutputPreEl.textContent, compatCopyBtnEl);

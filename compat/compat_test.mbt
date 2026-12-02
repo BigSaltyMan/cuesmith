@@ -773,3 +773,445 @@ test "diff_schemas enforces EvalLimits budget" {
     Ok(_) => fail("expected ResourceLimit under tiny max_eval_steps")
   }
 }
+
+///|
+fn count_unescaped_pipes(line : StringView) -> Int32 {
+  let chars = line.to_array()
+  let mut count = 0
+  let mut i = 0
+  while i < chars.length() {
+    let ch = chars[i]
+    if ch == '\\' && i + 1 < chars.length() && chars[i + 1] == '|' {
+      i += 2
+      continue
+    }
+    if ch == '|' {
+      count += 1
+    }
+    i += 1
+  }
+  count
+}
+
+///|
+fn split_gfm_table_cells(line : String) -> Array[String]? {
+  if !line.has_prefix("| ") || !line.has_suffix(" |") {
+    return None
+  }
+  let inner = line.unsafe_substring(start=2, end=line.length() - 2)
+  let cells : Array[String] = []
+  let cur = StringBuilder()
+  let chars = inner.to_array()
+  let mut i = 0
+  while i < chars.length() {
+    let ch = chars[i]
+    if ch == '\\' && i + 1 < chars.length() && chars[i + 1] == '|' {
+      cur.write_string("\\|")
+      i += 2
+      continue
+    }
+    if ch == '|' {
+      cells.push(cur.to_string().trim().to_owned())
+      cur.reset()
+      i += 1
+      continue
+    }
+    cur.write_char(ch)
+    i += 1
+  }
+  cells.push(cur.to_string().trim().to_owned())
+  Some(cells)
+}
+
+///|
+/// Decodes a single inline code span cell from a GFM table, asserting there is
+/// strictly one balanced backtick fence and no syntax outside the code span.
+fn decode_table_code_span_cell(cell : String) -> Result[String, String] {
+  let chars = cell.to_array()
+  let n = chars.length()
+  if n < 2 || chars[0] != '`' {
+    return Err("cell is not an opening backtick code span: \{cell}")
+  }
+  let mut fence = 0
+  while fence < n && chars[fence] == '`' {
+    fence += 1
+  }
+  let close_start = n - fence
+  if close_start <= fence {
+    return Err("cell has missing or overlapping closing fence: \{cell}")
+  }
+  for i in close_start..<n {
+    if chars[i] != '`' {
+      return Err("trailing characters outside closing backticks: \{cell}")
+    }
+  }
+  if chars[close_start - 1] == '`' {
+    return Err("closing fence length exceeds opening fence: \{cell}")
+  }
+  // Ensure no balanced closing fence of equal length appears inside the body
+  let mut i = fence
+  while i < close_start {
+    if chars[i] == '`' {
+      let mut run = 0
+      while i + run < close_start && chars[i + run] == '`' {
+        run += 1
+      }
+      if run == fence {
+        return Err("premature closing backtick run inside cell: \{cell}")
+      }
+      i += run
+    } else {
+      i += 1
+    }
+  }
+  // Strip single CommonMark leading+trailing space padding when applicable
+  let mut start = fence
+  let mut end = close_start
+  if end - start >= 2 && chars[start] == ' ' && chars[end - 1] == ' ' {
+    let mut has_non_space = false
+    for j in (start + 1)..<(end - 1) {
+      if chars[j] != ' ' {
+        has_non_space = true
+        break
+      }
+    }
+    if has_non_space {
+      start += 1
+      end -= 1
+    }
+  }
+  // Undo GFM table `\|` unescaping that GFM performs before parsing code spans
+  let raw_buf = StringBuilder()
+  let mut k = start
+  while k < end {
+    if chars[k] == '\\' && k + 1 < end && chars[k + 1] == '|' {
+      raw_buf.write_char('|')
+      k += 2
+    } else {
+      raw_buf.write_char(chars[k])
+      k += 1
+    }
+  }
+  Ok(raw_buf.to_string())
+}
+
+///|
+test "format_markdown emits breaking and compatible GFM reports" {
+  let breaking_report = @compat.diff_schemas(
+    "#S: close({ a: int & >=1 })",
+    "#S: close({ a: int & >=5, b: string, c?: bool })",
+    options={
+      ..@compat.DiffOptions::default(),
+      old_label: "old.cue",
+      new_label: "new.cue",
+    },
+  ).unwrap()
+  let md = @compat.format_markdown(breaking_report)
+  assert_true(md.contains("## CueSmith Schema Compatibility Report\n"))
+  assert_true(md.contains("**Status:** ❌ BREAKING\n"))
+  assert_true(md.contains("**Schemas:** `old.cue` → `new.cue`\n"))
+  assert_true(
+    md.contains("**Summary:** 2 breaking · 1 compatible · 0 info\n"),
+  )
+  assert_true(md.contains("| Severity | Rule | Path | Old | New | Details |\n"))
+  assert_true(md.contains("| --- | --- | --- | --- | --- | --- |\n"))
+  assert_true(md.contains("| 🔴 BREAKING | `CS006` | `a` |"))
+  assert_true(md.contains("| 🔴 BREAKING | `CS001` | `b` | `<absent>` |"))
+  assert_true(md.contains("| 🟢 COMPATIBLE | `CS012` | `c` | `<absent>` |"))
+
+  // Compatible empty-change report
+  let eq_report = @compat.diff_schemas("{ a: int }", "{ a: int }").unwrap()
+  let eq_md = @compat.format_markdown(eq_report)
+  assert_true(eq_md.contains("**Status:** ✅ COMPATIBLE\n"))
+  assert_true(eq_md.contains("**Schemas:** `<old>` → `<new>`\n"))
+  assert_true(
+    eq_md.contains("**Summary:** 0 breaking · 0 compatible · 0 info\n"),
+  )
+  assert_true(eq_md.has_suffix("_No schema changes detected._\n"))
+  assert_false(eq_md.contains("| Severity |"))
+
+  // Compatible non-empty report + root path + Info badge
+  let compat_report : @compat.CompatReport = {
+    compatible: true,
+    breaking_count: 0,
+    compatible_count: 1,
+    info_count: 1,
+    old_source: "v1.cue",
+    new_source: "v2.cue",
+    changes: [
+      {
+        path: [],
+        severity: Compatible,
+        kind: StructOpened,
+        rule_id: "CS018",
+        message: "closed struct became open",
+        old_summary: "close({...})",
+        new_summary: "{...}",
+      },
+      {
+        path: ["meta", "version"],
+        severity: Info,
+        kind: DefaultChanged,
+        rule_id: "CS020",
+        message: "default value changed",
+        old_summary: "\"1\"",
+        new_summary: "\"2\"",
+      },
+    ],
+  }
+  let compat_md = @compat.format_markdown(compat_report)
+  assert_true(compat_md.contains("**Status:** ✅ COMPATIBLE\n"))
+  assert_true(compat_md.contains("| 🟢 COMPATIBLE | `CS018` | `(root)` |"))
+  assert_true(compat_md.contains("| ℹ️ INFO | `CS020` | `meta.version` |"))
+}
+
+///|
+test "format_markdown renders dynamic table cells as literal GFM code spans" {
+  let autolink_msg = "see https://example.org here &copy;"
+  let tricky_report : @compat.CompatReport = {
+    compatible: false,
+    breaking_count: 2,
+    compatible_count: 0,
+    info_count: 0,
+    old_source: "v1`a\r\nb.cue",
+    new_source: "`v2`\\new.cue",
+    changes: [
+      {
+        path: ["user", "a|b\\|c`d\ne"],
+        severity: Breaking,
+        kind: TypeNarrowed,
+        rule_id: "CS004",
+        message: "bad `val` | <script>alert(1)</script>\r\nnext\\line",
+        old_summary: "int | string\n`old`",
+        new_summary: "<script> | \"a\\b\"",
+      },
+      {
+        path: [autolink_msg],
+        severity: Breaking,
+        kind: RequiredFieldAdded,
+        rule_id: "CS001",
+        message: autolink_msg,
+        old_summary: "",
+        new_summary: "![badge](https://example.org/icon.png) &copy;",
+      },
+    ],
+  }
+  let md = @compat.format_markdown(tricky_report)
+  // Schema line backticks & newlines safely collapsed/fenced
+  assert_true(
+    md.contains("**Schemas:** ``v1`a b.cue`` → `` `v2`\\new.cue ``\n"),
+  )
+
+  let table_lines = md.split("\n").collect().filter(fn(l) { l.has_prefix("|") })
+  assert_eq(table_lines.length(), 4)
+  for tl in table_lines {
+    assert_eq(count_unescaped_pipes(tl), 7)
+  }
+
+  // Row 1: Path, Old, New, Details each decode strictly as single literal code spans
+  let row1_cells = split_gfm_table_cells(table_lines[2].to_owned()).unwrap()
+  assert_eq(row1_cells.length(), 6)
+  assert_eq(decode_table_code_span_cell(row1_cells[1]), Ok("CS004"))
+  assert_eq(decode_table_code_span_cell(row1_cells[2]), Ok("user.a|b\\|c`d e"))
+  assert_eq(
+    decode_table_code_span_cell(row1_cells[3]),
+    Ok("int | string `old`"),
+  )
+  assert_eq(
+    decode_table_code_span_cell(row1_cells[4]),
+    Ok("<script> | \"a\\b\""),
+  )
+  assert_eq(
+    decode_table_code_span_cell(row1_cells[5]),
+    Ok("bad `val` | <script>alert(1)</script> next\\line"),
+  )
+
+  // Row 2: autolinks, image syntax, and HTML entities stay literal in every dynamic cell
+  let row2_cells = split_gfm_table_cells(table_lines[3].to_owned()).unwrap()
+  assert_eq(row2_cells.length(), 6)
+  assert_eq(decode_table_code_span_cell(row2_cells[1]), Ok("CS001"))
+  assert_eq(decode_table_code_span_cell(row2_cells[2]), Ok(autolink_msg))
+  assert_eq(row2_cells[3], "—")
+  assert_eq(
+    decode_table_code_span_cell(row2_cells[4]),
+    Ok("![badge](https://example.org/icon.png) &copy;"),
+  )
+  assert_eq(decode_table_code_span_cell(row2_cells[5]), Ok(autolink_msg))
+
+  // Distinct GFM table rendering between `a\|b` and `a\\|b`
+  let pipe_pair_report : @compat.CompatReport = {
+    compatible: false,
+    breaking_count: 2,
+    compatible_count: 0,
+    info_count: 0,
+    old_source: "old.cue",
+    new_source: "new.cue",
+    changes: [
+      {
+        path: ["a\\|b"],
+        severity: Breaking,
+        kind: FieldRemoved,
+        rule_id: "CS002",
+        message: "removed a\\|b",
+        old_summary: "string",
+        new_summary: "<absent>",
+      },
+      {
+        path: ["a\\\\|b"],
+        severity: Breaking,
+        kind: FieldRemoved,
+        rule_id: "CS002",
+        message: "removed a\\\\|b",
+        old_summary: "string",
+        new_summary: "<absent>",
+      },
+    ],
+  }
+  let pipe_pair_md = @compat.format_markdown(pipe_pair_report)
+  let pair_lines = pipe_pair_md
+    .split("\n")
+    .collect()
+    .filter(fn(l) { l.has_prefix("|") })
+  assert_eq(pair_lines.length(), 4)
+  for tl in pair_lines {
+    assert_eq(count_unescaped_pipes(tl), 7)
+  }
+  let pair_r1 = split_gfm_table_cells(pair_lines[2].to_owned()).unwrap()
+  let pair_r2 = split_gfm_table_cells(pair_lines[3].to_owned()).unwrap()
+  assert_not_eq(pair_r1[2], pair_r2[2])
+  assert_eq(pair_r1[2], "`a\\\\|b`")
+  assert_eq(pair_r2[2], "`a\\\\\\|b`")
+  assert_eq(decode_table_code_span_cell(pair_r1[2]), Ok("a\\|b"))
+  assert_eq(decode_table_code_span_cell(pair_r2[2]), Ok("a\\\\|b"))
+  assert_eq(decode_table_code_span_cell(pair_r1[5]), Ok("removed a\\|b"))
+  assert_eq(decode_table_code_span_cell(pair_r2[5]), Ok("removed a\\\\|b"))
+
+  // End-to-end diff_schemas with removed URL/Markdown/entity and distinct pipe field names
+  let raw_diff_report = @compat.diff_schemas(
+    "close({\n  \"![badge](https://example.org/icon.png)\": int\n  \"[doc](https://example.org)\": int\n  \"a\\\\|b\": int\n  \"a\\\\\\\\|b\": int\n  \"see https://example.org here &copy;\": int\n})",
+    "close({})",
+  ).unwrap()
+  let raw_diff_md = @compat.format_markdown(raw_diff_report)
+  let raw_lines = raw_diff_md
+    .split("\n")
+    .collect()
+    .filter(fn(l) { l.has_prefix("|") })
+  assert_eq(raw_lines.length(), 7)
+  let decoded_paths : Array[String] = []
+  for line_idx in 2..<raw_lines.length() {
+    let tl = raw_lines[line_idx]
+    assert_eq(count_unescaped_pipes(tl), 7)
+    let cells = split_gfm_table_cells(tl.to_owned()).unwrap()
+    for c_idx in 1..<6 {
+      match decode_table_code_span_cell(cells[c_idx]) {
+        Ok(decoded) => if c_idx == 2 { decoded_paths.push(decoded) }
+        Err(e) => fail("cell \{c_idx} not single safe code span: \{e}")
+      }
+    }
+  }
+  assert_true(decoded_paths.contains("![badge](https://example.org/icon.png)"))
+  assert_true(decoded_paths.contains("[doc](https://example.org)"))
+  assert_true(decoded_paths.contains("a\\|b"))
+  assert_true(decoded_paths.contains("a\\\\|b"))
+  assert_true(decoded_paths.contains("see https://example.org here &copy;"))
+  assert_true(raw_diff_md.contains("`a\\\\|b`"))
+  assert_true(raw_diff_md.contains("`a\\\\\\|b`"))
+}
+
+///|
+test "format_*_bounded enforces max_output_bytes before indent and text allocation" {
+  let small_same = @compat.diff_schemas("{ a: int }", "{ a: int }").unwrap()
+  // Large --indent on JSON/SARIF must fail closed even under tiny byte budgets
+  match @compat.format_json_bounded(small_same, 16, indent=100_000) {
+    Err(@eval.OutputBytesExceeded(_, 16)) => ()
+    _ => fail("expected OutputBytesExceeded for huge indent JSON")
+  }
+  match @compat.format_json_bounded(small_same, 16, indent=2_147_483_647) {
+    Err(@eval.OutputBytesExceeded(_, 16)) => ()
+    _ => fail("expected OutputBytesExceeded for max Int32 indent")
+  }
+  match @compat.format_sarif_bounded(small_same, 16, indent=100_000) {
+    Err(@eval.OutputBytesExceeded(_, 16)) => ()
+    _ => fail("expected OutputBytesExceeded for huge indent SARIF")
+  }
+  match @compat.format_markdown_bounded(small_same, 16) {
+    Err(@eval.OutputBytesExceeded(_, 16)) => ()
+    _ => fail("expected OutputBytesExceeded for Markdown")
+  }
+  match @compat.format_text_bounded(small_same, 16) {
+    Err(@eval.OutputBytesExceeded(_, 16)) => ()
+    _ => fail("expected OutputBytesExceeded for Text")
+  }
+  match @compat.format_json_bounded(small_same, 0, indent=0) {
+    Err(@eval.OutputBytesExceeded(_, 0)) => ()
+    _ => fail("expected OutputBytesExceeded for max_output_bytes=0")
+  }
+  match @compat.format_json_bounded(small_same, -1, indent=0) {
+    Err(@eval.OutputBytesExceeded(_, -1)) => ()
+    _ => fail("expected OutputBytesExceeded for max_output_bytes=-1")
+  }
+  // Exact byte fit succeeds cleanly and matches unbounded formatter
+  let expected_json = @compat.format_json(small_same, indent=0)
+  assert_eq(
+    @compat.format_json_bounded(
+      small_same,
+      expected_json.length().to_int(),
+      indent=0,
+    ),
+    Ok(expected_json),
+  )
+
+  // Long 1M-char segment and 10k-segment path each abort before path allocation
+  let huge_seg = String::make(1_000_000, 'x')
+  let many_segs : Array[String] = []
+  for _ in 0..<10_000 {
+    many_segs.push("abcdefghij")
+  }
+  let huge_seg_report : @compat.CompatReport = {
+    compatible: false,
+    breaking_count: 1,
+    compatible_count: 0,
+    info_count: 0,
+    old_source: "v1.cue",
+    new_source: "v2.cue",
+    changes: [
+      {
+        path: [huge_seg],
+        severity: Breaking,
+        kind: FieldRemoved,
+        rule_id: "CS002",
+        message: "removed",
+        old_summary: "string",
+        new_summary: "<absent>",
+      },
+    ],
+  }
+  let many_segs_report : @compat.CompatReport = {
+    ..huge_seg_report,
+    changes: [
+      {
+        path: many_segs,
+        severity: Breaking,
+        kind: FieldRemoved,
+        rule_id: "CS002",
+        message: "removed",
+        old_summary: "string",
+        new_summary: "<absent>",
+      },
+    ],
+  }
+  for report in [huge_seg_report, many_segs_report] {
+    for
+      mode_res in [
+        @compat.format_text_bounded(report, 1024),
+        @compat.format_json_bounded(report, 1024),
+        @compat.format_sarif_bounded(report, 1024),
+        @compat.format_markdown_bounded(report, 1024),
+      ] {
+      match mode_res {
+        Err(@eval.OutputBytesExceeded(_, 1024)) => ()
+        _ => fail("expected OutputBytesExceeded for long path report")
+      }
+    }
+  }
+}

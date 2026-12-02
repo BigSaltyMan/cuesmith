@@ -10,6 +10,48 @@
 
 ---
 
+## 为什么选择 CueSmith？
+
+| 核心能力 | 单文件 CUE 移植 | 官方 Go `cue` CLI | CueSmith (`BigSaltyMan/cuesmith`) |
+| --- | --- | --- | --- |
+| **运行时与构建目标** | 单一目标脚本 / 玩具解析器 | 仅 Go 运行时二进制（无 MoonBit / `wasm-gc` / JS 库嵌入） | **纯三端 MoonBit（`wasm-gc` / `js` / `native`）**——全部 10 个库包零 C 运行时依赖（仅依赖 `moonbitlang/core`） |
+| **模块系统与依赖图** | 仅单文件；无 `cue.mod` 支持 | 完整 `cue.mod` 求值（无内置 Mermaid/DOT/JSON 依赖图导出） | **沙箱化 `cue.mod` + `:pkg` 跨包导入 + `cuesmith graph`**（`mermaid` / `dot` / `json` + `--include-stdlib`） |
+| **等价自证 `trim`** | 不支持 | `cue trim`（仅 Go 工具；无纯 MoonBit 库 API） | **`cuesmith trim` + 强制裁剪后等价自证**（重解析 + 重求值 + 双向 `subsumes` 证明） |
+| **跨格式 Schema Diff 与 CI 门禁** | 不支持 | 分散调用 `vet`/`export`；无内置跨格式 `diff-schema` 门禁 | **OpenAPI 3.0/3.1 + JSON Schema + CUE `diff-schema`**，直接输出 **SARIF 2.1.0 与 Markdown PR 摘要** CI 门禁（`--fail-on-breaking`） |
+| **LSP 3.17 与零后端 IDE** | 无 | Go `cue lsp`（仅原生进程；无浏览器 Web Worker IDE） | **单一纯 MoonBit LSP 3.17 内核**同时驱动原生 `cuesmith lsp`（VS Code / Neovim）与零后端 Web Worker **[CueSmith Web IDE](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)** |
+| **正则安全与差分预言机** | 宿主正则 / 零散测试 | 参考实现（`cue v0.12.1`） | **线性时间 RE2 Thompson NFA + UCD 16.0.0**（零 ReDoS）+ 基于 `cue v0.12.1` 的 **302 条差分预言机校验** |
+
+### 30 秒旗舰 CLI 速览
+
+```sh
+# 1. 跨格式 OpenAPI / CUE / JSON Schema 兼容性门禁（Markdown PR 摘要 + SARIF 2.1.0）
+cuesmith diff-schema --format markdown examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
+cuesmith diff-schema --format sarif --fail-on-breaking -o compat.sarif examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
+
+# 2. 语义等价自证裁剪冗余具体字段
+cuesmith trim --diff examples/k8s-template/base.cue examples/k8s-template/prod.cue
+
+# 3. 模块包依赖图可视化（Mermaid / Graphviz DOT / RFC 8259 JSON）
+cuesmith graph --format mermaid examples/multi-pkg-mod/app
+
+# 4. 纯 MoonBit LSP 3.17 语言服务器（stdio，支持 VS Code / Neovim）
+cuesmith lsp
+```
+
+### 10 包分层架构图
+
+```text
+  syntax ─► eval ─┬─► codec    ─┬─► compat ──┐
+                  ├─► builtins ─┼─► modsys ──┼─► trim ──► lsp ──► cli ──┬─► cmd/cuesmith (原生二进制 + C11 I/O)
+                  └─────────────┴────────────┴──────────────────────────┴─► cmd/studio   (浏览器 JS ESM)
+                                   ▲
+                    BigSaltyMan/cuesmith (顶层门面: cuesmith.mbt)
+```
+
+全部 **10** 个库包（`BigSaltyMan/cuesmith`、`syntax`、`eval`、`codec`、`builtins`、`modsys`、`trim`、`compat`、`lsp`、`cli`）均锁定 `.mbti` 公共接口并在 `wasm-gc`、`js`、`native` 三端通过检查与测试；原生 OS / 浏览器宿主胶水严格隔离在 `cmd/cuesmith` 与 `cmd/studio` 中（详见[架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md)）。
+
+---
+
 ## 核心特性
 
 - **完整 CUE 前端与保留注释格式化器（`syntax`）**
@@ -29,17 +71,18 @@
   - 标准库包：`strings`、`list`、`math`、`struct`、`regexp`、`encoding/json`、`encoding/yaml`、`encoding/base64`、`encoding/hex`、`net`、`time`。
 - **校验、编解码器、JSON Schema 与 OpenAPI 3.0/3.1（`codec`）**
   - 严格 RFC 8259 JSON（`vet_json`、`export_json`）、单文档 YAML 1.2 Core Schema（`vet_yaml`、`export_yaml`）、具体性检查（`check_concrete`）、规范值渲染（`format_value`）、严格 fail-closed 的双向 **JSON Schema Draft-07 / Draft 2020-12 ↔ CUE** 转换（`import_json_schema`、`export_json_schema`），以及 fail-closed 的 **OpenAPI 3.0 / 3.1 JSON 与 YAML** `components.schemas` 编译器（`codec/openapi.mbt`：`is_openapi_document`、`import_openapi_schemas`、`import_openapi_schema_map`，规范化 `nullable`、布尔型 `exclusiveMinimum`/`exclusiveMaximum` 与 `#/components/schemas/...` `$ref`）。
-- **Schema 兼容性分析与 SARIF 2.1.0 门禁（`compat`）**
-  - 基于 `@eval.subsumes` 不变量的向后兼容性分析引擎（`diff_schemas`、`diff_values`、`diff_packages`、`format_text`、`format_json`、`format_sarif` SARIF 2.1.0、`SchemaFormat`、`ChangeSeverity`、`ChangeKind` `CS001`–`CS022`），统一覆盖 CUE、JSON Schema、OpenAPI 3.0/3.1 与 `cue.mod` 多包目录。
-- **模块系统与跨包导入（`modsys`）**
+- **Schema 兼容性分析、Markdown PR 摘要与 SARIF 2.1.0 门禁（`compat`）**
+  - 基于 `@eval.subsumes` 不变量的向后兼容性分析引擎（`diff_schemas`、`diff_values`、`diff_packages`、`format_text`、`format_json`、`format_markdown` GFM PR 摘要、`format_sarif` SARIF 2.1.0、`SchemaFormat`、`ChangeSeverity`、`ChangeKind` `CS001`–`CS022`），统一覆盖 CUE、JSON Schema、OpenAPI 3.0/3.1 与 `cue.mod` 多包目录。
+- **模块系统、跨包导入与依赖图（`modsys`）**
   - 沙箱化 `ModuleFs` 与确定性 `MemoryFs` 包解析：支持向上查找 `cue.mod/module.cue`、目录级包聚合、`:pkg` 限定符、祖先目录包继承、`cue.mod/{pkg,gen,usr}/...` vendored 依赖解析、包私有 `_hidden` 剥离、`ImportCycle` 诊断，以及 fail-closed 符号链接/路径穿越/资源护栏。
+  - 确定性包依赖图构建与格式化器（`build_dep_graph`、`PackageDepGraph`、`format_graph_mermaid`、`format_graph_dot`、`format_graph_json`），支持通过 `include_stdlib` 控制标准库边显隐。
 - **纯三端 `cli` 分发器与独立原生 `cuesmith` 可执行文件**
-  - 与目标平台无关的 CLI 分发包（`BigSaltyMan/cuesmith/cli`，随库发布并在 `wasm-gc`/`js`/`native` 三端测试）+ 零外部运行时依赖的原生 CLI（`cmd/cuesmith`），提供 `eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`（`text|json|sarif`、`--fail-on-breaking`、`--old-format`、`--new-format`、`-d`、`--indent`、`-o`）、`lsp`、`version` 与 `help`（支持 `./app`、`./multi:alpha` 等目录与 `cue.mod` 包目标）。
+  - 与目标平台无关的 CLI 分发包（`BigSaltyMan/cuesmith/cli`，随库发布并在 `wasm-gc`/`js`/`native` 三端测试）+ 零外部运行时依赖的原生 CLI（`cmd/cuesmith`），提供 `eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`（`text|json|markdown|sarif`、`--fail-on-breaking`、`--old-format`、`--new-format`、`-d`、`--indent`、`-o`）、`graph`（`mermaid|dot|json`、`--include-stdlib`、`--indent`、`-o`）、`lsp`、`version` 与 `help`（支持 `./app`、`./multi:alpha` 等目录与 `cue.mod` 包目标）。
 - **纯 MoonBit LSP 3.17 语言服务器（`lsp`、`cuesmith lsp`）**
   - 零外部依赖的纯三端 LSP 3.17 / JSON-RPC 2.0 引擎（`BigSaltyMan/cuesmith/lsp`，`lsp/server.mbt`），统一服务于原生 `cuesmith lsp`（基于非缓冲 `cuesmith_read_stdin_chunk` 的 `stdio` 管道通信）与浏览器 Web IDE。
   - 支持 UTF-16 代理对偏移、增量 `didChange`、多文件 `cue.mod` 内存覆盖层以及全部 7 项核心 LSP 能力：实时 `publishDiagnostics`（含同包兄弟文件联动刷新）、Markdown `hover`（值格求值结果、析取默认值与 `//` 文档注释）、跨包 `definition` 与 `references`、层级化 `documentSymbol`、标准库/导入包/Schema 字段 `completion`、保留注释 `formatting`，以及 `codeAction`（`"Trim redundant fields"` 与 `"Format CUE document"`），配套 VS Code 与 Neovim 配置见 [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp)。
 - **零后端浏览器 CueSmith Web IDE**
-  - 离线 5 视图 ES Module 工作室（`cmd/studio` 12 个 ESM 导出 → `examples/web-ide`），在隔离的 Module Web Worker 中纯客户端运行 `lsp/`、`modsys/`、`trim/` 与 `compat/`：涵盖 **多文件 `cue.mod` IDE**（实时 LSP 3.17 诊断、Markdown 悬停、跨文件 `definition` 跳转、`references`、`documentSymbol`、`completion`、格式化，以及裁剪后统一 Diff 与等价自证）、**跨格式 Schema Diff 与 SARIF 2.1.0 审计**（OpenAPI 3.0/3.1、CUE、JSON Schema）、**实时 `vet` 与导出**、**5 状态值格收敛检视器**，以及 **JSON Schema ↔ CUE 互转与 4 个对抗性护栏压测预设**。
+  - 离线 5 视图 ES Module 工作室（`cmd/studio` 12 个 ESM 导出 → `examples/web-ide`），在隔离的 Module Web Worker 中纯客户端运行 `lsp/`、`modsys/`、`trim/` 与 `compat/`：涵盖 **多文件 `cue.mod` IDE**（实时 LSP 3.17 诊断、Markdown 悬停、跨文件 `definition` 跳转、`references`、`documentSymbol`、`completion`、格式化，以及裁剪后统一 Diff 与等价自证）、**跨格式 Schema Diff（人类可读报告 / Markdown PR / SARIF 2.1.0 审计）**（OpenAPI 3.0/3.1、CUE、JSON Schema）、**实时 `vet` 与导出**、**5 状态值格收敛检视器**，以及 **JSON Schema ↔ CUE 互转与 4 个对抗性护栏压测预设**。
 - **差分预言机、红队安全加固与多平台发布自动化**
   - 302 条结构化差分向量（`279 common`、`22 cuesmith_ext`、`1 known_diff`），在 CI 中与固定版本官方 `cue v0.12.1` 逐项比对，并在 Linux / Windows / macOS 三平台执行自检。
   - 专用对抗性红队测试套件：[`modsys/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/modsys/redteam_test.mbt)（符号链接逃逸零解引用、路径穿越/NUL 字节、大小写碰撞与 Windows 盘符规范化、`ModLimits` 资源炸弹）、[`lsp/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/lsp/redteam_test.mbt)（畸形分帧攻击、JSON 深嵌套/代理对 `-32700`、高频增量编辑与恢复、覆盖层符号链接拒绝）、[`trim/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/trim/redteam_test.mbt)（24 组语义等价与幂等属性套件、`cue.mod` 跨包裁剪、紧缩预算与 CRLF 组合模糊测试），以及 [`compat/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/compat/redteam_test.mbt)（fail-closed OpenAPI 3.0/3.1 负向压测、18 组 `subsumes_with_options` 健全性对偶与严格 JSON/SARIF 2.1.0 转义校验）。
@@ -254,10 +297,15 @@ $BIN = (python scripts/build_cli.py).Trim()
 "$BIN" vet -d "#Service" /tmp/service.cue examples/json-schema-import/valid.json
 "$BIN" export-schema -d "#Service" /tmp/service.cue
 
-# Schema 兼容性检查与 SARIF 2.1.0 CI 门禁（支持 OpenAPI / CUE / JSON Schema / cue.mod）
+# Schema 兼容性检查、Markdown PR 摘要与 SARIF 2.1.0 CI 门禁（支持 OpenAPI / CUE / JSON Schema / cue.mod）
 "$BIN" diff-schema examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
+"$BIN" diff-schema --format markdown examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
 "$BIN" diff-schema --format sarif --fail-on-breaking -o /tmp/compat.sarif \
   examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
+
+# 可视化 cue.mod 多包依赖图（Mermaid / Graphviz DOT / JSON）
+"$BIN" graph --format mermaid examples/multi-pkg-mod/app
+"$BIN" graph --format json --include-stdlib examples/multi-pkg-mod/app
 
 # 启动内置 stdio LSP 3.17 语言服务器（供 VS Code、Neovim 等编辑器接入）
 "$BIN" lsp
@@ -274,7 +322,7 @@ python3 scripts/build_studio.py
 python3 -m http.server 8080 --directory _build/web-ide
 ```
 
-使用任意现代浏览器访问 `http://127.0.0.1:8080/`，即可在 Module Web Worker 中体验多文件 `cue.mod` IDE（LSP 3.17 与裁剪后统一 Diff/等价自证）、跨格式 Schema Diff 与 SARIF 2.1.0 审计、实时 `vet` 与导出、5 状态值格收敛检视器以及 JSON Schema ↔ CUE 护栏压测实验室。详情与自动化 Node ESM 验收测试（`python3 scripts/test_studio.py`）见 [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)。
+使用任意现代浏览器访问 `http://127.0.0.1:8080/`，即可在 Module Web Worker 中体验多文件 `cue.mod` IDE（LSP 3.17 与裁剪后统一 Diff/等价自证）、跨格式 Schema Diff（人类可读报告 / Markdown PR / SARIF 2.1.0 审计）、实时 `vet` 与导出、5 状态值格收敛检视器以及 JSON Schema ↔ CUE 护栏压测实验室。详情与自动化 Node ESM 验收测试（`python3 scripts/test_studio.py`）见 [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)。
 
 ---
 
@@ -285,17 +333,17 @@ python3 -m http.server 8080 --directory _build/web-ide
 - [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) — CLI `vet` 校验流程 + 在三端调用 `@cuesmith.vet_json` / `@cuesmith.export_json` 的独立 MoonBit 消费项目。
 - [`examples/k8s-template`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/k8s-template) — 多环境 Kubernetes `Deployment` 基础 Schema 与 `staging`/`prod` 覆盖层统一导出示例。
 - [`examples/json-schema-import`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/json-schema-import) — Draft 2020-12 JSON Schema（含 `$defs`/`$ref`）导入 CUE `#Schema` 并配合 `vet` 校验的完整流程。
-- [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — 多包 `cue.mod` 模块示例，展示跨包 Schema/默认值导入、同包多文件统一以及 CLI `export`/`vet`/`def`/`export-schema` 工作流。
-- [`examples/schema-compat-gate`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/schema-compat-gate) — OpenAPI 3.0.3（`openapi-v1.yaml`/`openapi-v2.yaml`）与 CUE（`schema-v1.cue`/`schema-v2.cue`）兼容性 diff 及 SARIF 2.1.0 CI 门禁示例（配套跨格式测试夹具位于 [`testdata/compat`](https://github.com/BigSaltyMan/cuesmith/tree/master/testdata/compat)）。
+- [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — 多包 `cue.mod` 模块示例，展示跨包 Schema/默认值导入、同包多文件统一以及 CLI `export`/`vet`/`def`/`export-schema`/`trim`/`graph` 工作流。
+- [`examples/schema-compat-gate`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/schema-compat-gate) — OpenAPI 3.0.3（`openapi-v1.yaml`/`openapi-v2.yaml`）与 CUE（`schema-v1.cue`/`schema-v2.cue`）兼容性 diff、Markdown PR 摘要及 SARIF 2.1.0 CI 门禁示例（配套跨格式测试夹具位于 [`testdata/compat`](https://github.com/BigSaltyMan/cuesmith/tree/master/testdata/compat)）。
 - [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp) — `cuesmith lsp` 的 VS Code 与 Neovim 0.10+/0.11+ 编辑器接入配置（标准协议会话参考见 [`testdata/lsp/basic_session.json`](https://github.com/BigSaltyMan/cuesmith/blob/master/testdata/lsp/basic_session.json)）。
-- [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — 基于 `cmd/studio` 12 个 ESM 导出与 Module Web Worker 的零后端 5 视图浏览器 CueSmith Web IDE（多文件 `cue.mod` LSP 3.17 与裁剪自证、Schema Diff 与 SARIF 2.1.0、实时 `vet`、值格检视器、JSON Schema ↔ CUE 与压测实验室）。
+- [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — 基于 `cmd/studio` 12 个 ESM 导出与 Module Web Worker 的零后端 5 视图浏览器 CueSmith Web IDE（多文件 `cue.mod` LSP 3.17 与裁剪自证、Schema Diff 人类报告 / Markdown PR / SARIF 2.1.0、实时 `vet`、值格检视器、JSON Schema ↔ CUE 与压测实验室）。
 
 ### 参考文档
 
 - [语言支持矩阵与安全护栏](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — CUE 规范覆盖度、LSP 3.17 支持矩阵、`EvalLimits` 默认值、JSON Schema Draft-07/2020-12 与 OpenAPI 3.0/3.1 fail-closed 边界、`compat/` 分析器，以及 302 条 `cue v0.12.1` 差分预言机统计。
-- [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`compat` SARIF 2.1.0 引擎、`lsp` 3.17 引擎、CLI 分层架构以及 12 导出 `cmd/studio` Web Worker Web IDE。
+- [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`modsys` 依赖图构建器、`compat` Markdown/SARIF 2.1.0 引擎、`lsp` 3.17 引擎、CLI 分层架构以及 12 导出 `cmd/studio` Web Worker Web IDE。
 - [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 11 个标准库包的精确签名与边界语义。
-- [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令（`eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`、`lsp`）、选项、退出码、`vet --json` 输出格式与原子写回。
+- [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令（`eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`、`graph`、`lsp`）、选项、退出码、`vet --json` 输出格式与原子写回。
 - [发布检查清单](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — `v0.1.0` 发布前基线检查、`release_audit.py` / `package_release.py` 自检、`mooncakes.io` 发布与 4 平台 GitHub Release 流程。
 - [变更日志（CHANGELOG）](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — 版本历史与发布说明。
 

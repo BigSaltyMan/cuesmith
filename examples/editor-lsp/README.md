@@ -57,7 +57,7 @@ If `cuesmith` is not on your `PATH`, replace `"cuesmith"` with the full path to 
 Load [`neovim/cuesmith_lsp.lua`](./neovim/cuesmith_lsp.lua) from your `init.lua`:
 
 ```lua
-dofile("/path/to/mooncue/examples/editor-lsp/neovim/cuesmith_lsp.lua")
+dofile("/path/to/cuesmith/examples/editor-lsp/neovim/cuesmith_lsp.lua")
 ```
 
 Or copy the snippet into `~/.config/nvim/lua/cuesmith_lsp.lua` and `require("cuesmith_lsp")`.

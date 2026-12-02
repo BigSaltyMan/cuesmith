@@ -764,6 +764,9 @@ test "diff_schemas_api compares CUE, JSON Schema, OpenAPI, and enforces format/l
   assert_true(cue_diff.contains("\"new_repr\":"))
   assert_true(cue_diff.contains("\"severity\":\"breaking\""))
   assert_true(cue_diff.contains("\"text\":"))
+  assert_true(cue_diff.contains("\"markdown\":"))
+  assert_true(cue_diff.contains("## CueSmith Schema Compatibility Report"))
+  assert_true(cue_diff.contains("BREAKING"))
   assert_true(cue_diff.contains("\"sarif\":"))
   assert_true(cue_diff.contains("2.1.0"))
 
@@ -795,6 +798,9 @@ test "diff_schemas_api compares CUE, JSON Schema, OpenAPI, and enforces format/l
   assert_true(js_diff.contains("\"ok\":true"))
   assert_true(js_diff.contains("\"compatible\":true"))
   assert_true(js_diff.contains("\"breaking_count\":0"))
+  assert_true(js_diff.contains("\"markdown\":"))
+  assert_true(js_diff.contains("## CueSmith Schema Compatibility Report"))
+  assert_true(js_diff.contains("COMPATIBLE"))
 
   // 3. OpenAPI 3.0 breaking change
   let old_oa =
@@ -834,6 +840,8 @@ test "diff_schemas_api compares CUE, JSON Schema, OpenAPI, and enforces format/l
   assert_true(oa_diff.contains("\"ok\":true"))
   assert_true(oa_diff.contains("\"compatible\":false"))
   assert_true(oa_diff.contains("RequiredFieldAdded"))
+  assert_true(oa_diff.contains("\"markdown\":"))
+  assert_true(oa_diff.contains("BREAKING"))
 
   // 4. Invalid format & max_source_bytes guardrails
   let bad_fmt = @studio.diff_schemas_api("a: 1", "a: 1", "toml", "cue", "")
