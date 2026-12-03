@@ -3292,3 +3292,309 @@ test "cli graph errors: usage, missing/symlink/file targets, module errors, and 
   assert_eq(env_g_ind_json.writes.length(), 0)
   assert_true(env_g_ind_json.stderr.to_string().contains("output size"))
 }
+
+///|
+test "cli output budget: eval, vet --json, export, import/export-schema, fmt, and trim" {
+  // 1. Nested non-empty object + huge --indent aborted before indent spaces on eval/export/export-schema
+  let tight16 : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 16,
+  }
+  for
+    argv in [
+      ["eval", "--out", "json", "--indent", "100000", "nested.cue"],
+      ["export", "--out", "json", "--indent", "100000", "nested.cue"],
+      [
+        "export-schema", "-d", "#S", "--indent", "100000", "-o", "out.schema.json",
+        "nested.cue",
+      ],
+    ] {
+    let env = MockEnv::new(files=[
+      ("nested.cue", "#S: { a: { b: 1 } }\na: { b: 1 }\n"),
+    ])
+    assert_eq(@cli.run_cli(argv, env.io(), limits=tight16), 1)
+    assert_eq(env.stdout.to_string(), "")
+    assert_eq(env.writes.length(), 0)
+    assert_true(env.stderr.to_string().contains("output size"))
+  }
+
+  // 2. Exact multi-byte UTF-8 boundary (including trailing `\n`) on export / import-schema / export-schema
+  let exp_ref = MockEnv::new(files=[("utf8.cue", "msg: \"你好\"\n")])
+  assert_eq(
+    @cli.run_cli(["export", "--indent", "0", "utf8.cue"], exp_ref.io()),
+    0,
+  )
+  let exp_bytes = exp_ref.stdout
+    .to_string()
+    .to_array()
+    .fold(init=0, fn(acc, ch) {
+      let c = ch.to_int()
+      acc + (if c < 0x80 { 1 } else if c < 0x800 { 2 } else { 3 })
+    })
+  assert_eq(
+    @cli.run_cli(
+      ["export", "--indent", "0", "utf8.cue"],
+      MockEnv::new(files=[("utf8.cue", "msg: \"你好\"\n")]).io(),
+      limits={ ..@eval.EvalLimits::default(), max_output_bytes: exp_bytes, },
+    ),
+    0,
+  )
+  let exp_under = MockEnv::new(files=[("utf8.cue", "msg: \"你好\"\n")])
+  assert_eq(
+    @cli.run_cli(["export", "--indent", "0", "utf8.cue"], exp_under.io(), limits={
+      ..@eval.EvalLimits::default(),
+      max_output_bytes: exp_bytes - 1,
+    }),
+    1,
+  )
+  assert_eq(exp_under.stdout.to_string(), "")
+  assert_true(exp_under.stderr.to_string().contains("output size"))
+
+  let imp_ref = MockEnv::new(files=[
+    ("in.schema.json", "{\"type\":\"string\",\"default\":\"你好\"}"),
+  ])
+  assert_eq(@cli.run_cli(["import-schema", "in.schema.json"], imp_ref.io()), 0)
+  let imp_bytes = imp_ref.stdout
+    .to_string()
+    .to_array()
+    .fold(init=0, fn(acc, ch) {
+      let c = ch.to_int()
+      acc + (if c < 0x80 { 1 } else if c < 0x800 { 2 } else { 3 })
+    })
+  let imp_exact = MockEnv::new(files=[
+    ("in.schema.json", "{\"type\":\"string\",\"default\":\"你好\"}"),
+    ("keep.cue", "// original\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["import-schema", "-o", "keep.cue", "in.schema.json"],
+      imp_exact.io(),
+      limits={ ..@eval.EvalLimits::default(), max_output_bytes: imp_bytes, },
+    ),
+    0,
+  )
+  assert_eq(imp_exact.writes.length(), 1)
+  let imp_under = MockEnv::new(files=[
+    ("in.schema.json", "{\"type\":\"string\",\"default\":\"你好\"}"),
+    ("keep.cue", "// original\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["import-schema", "-o", "keep.cue", "in.schema.json"],
+      imp_under.io(),
+      limits={ ..@eval.EvalLimits::default(), max_output_bytes: imp_bytes - 1, },
+    ),
+    1,
+  )
+  assert_eq(imp_under.stdout.to_string(), "")
+  assert_eq(imp_under.writes.length(), 0)
+  assert_true(imp_under.stderr.to_string().contains("output size"))
+
+  let es_ref = MockEnv::new(files=[("s.cue", "#S: { \"键\": \"值\" }\n")])
+  assert_eq(
+    @cli.run_cli(
+      ["export-schema", "-d", "#S", "--indent", "0", "s.cue"],
+      es_ref.io(),
+    ),
+    0,
+  )
+  let es_bytes = es_ref.stdout
+    .to_string()
+    .to_array()
+    .fold(init=0, fn(acc, ch) {
+      let c = ch.to_int()
+      acc + (if c < 0x80 { 1 } else if c < 0x800 { 2 } else { 3 })
+    })
+  let es_under = MockEnv::new(files=[
+    ("s.cue", "#S: { \"键\": \"值\" }\n"),
+    ("old.json", "{}\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["export-schema", "-d", "#S", "--indent", "0", "-o", "old.json", "s.cue"],
+      es_under.io(),
+      limits={ ..@eval.EvalLimits::default(), max_output_bytes: es_bytes - 1, },
+    ),
+    1,
+  )
+  assert_eq(es_under.stdout.to_string(), "")
+  assert_eq(es_under.writes.length(), 0)
+  assert_true(es_under.stderr.to_string().contains("output size"))
+
+  // 3. vet --json honors max_output_bytes (both passing & error JSON)
+  let env_vet_ok = MockEnv::new(files=[
+    ("s.cue", "a: int"),
+    ("d.json", "{\"a\": 1}"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--json", "s.cue", "d.json"],
+      env_vet_ok.io(),
+      limits=tight16,
+    ),
+    1,
+  )
+  assert_eq(env_vet_ok.stdout.to_string(), "")
+  assert_true(env_vet_ok.stderr.to_string().contains("output size"))
+
+  let env_vet_err = MockEnv::new(files=[
+    ("s.cue", "a: int & >0"),
+    ("d.json", "{\"a\": -5}"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--json", "s.cue", "d.json"],
+      env_vet_err.io(),
+      limits=tight16,
+    ),
+    1,
+  )
+  assert_eq(env_vet_err.stdout.to_string(), "")
+  assert_true(env_vet_err.stderr.to_string().contains("output size"))
+
+  // 4. fmt two-phase cumulative budget: two dirty files individually <= 16 bytes, together > 16 bytes -> 0 writes!
+  let env_fmt_two = MockEnv::new(files=[
+    ("a.cue", "a:   1\n"), // formatted "a: 1\n" (5 bytes)
+    ("b.cue", "b:   12345678\n"), // formatted "b: 12345678\n" (12 bytes) -> 5+12=17 > 16
+  ])
+  assert_eq(
+    @cli.run_cli(["fmt", "a.cue", "b.cue"], env_fmt_two.io(), limits=tight16),
+    1,
+  )
+  assert_eq(env_fmt_two.writes.length(), 0)
+  assert_true(env_fmt_two.stderr.to_string().contains("output size"))
+
+  // Unchanged file consumes 0 write-back budget; dirty file <= 16 bytes still succeeds
+  let env_fmt_unchanged = MockEnv::new(files=[
+    ("clean.cue", "longunchangedkey: 1234567890\n"),
+    ("b.cue", "b:   12345678\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["fmt", "clean.cue", "b.cue"],
+      env_fmt_unchanged.io(),
+      limits=tight16,
+    ),
+    0,
+  )
+  assert_eq(env_fmt_unchanged.writes.length(), 1)
+  assert_eq(env_fmt_unchanged.writes[0].0, "b.cue")
+
+  // fmt mixing stdin (-) and dirty file exceeding cumulative budget -> empty stdout and 0 file writes
+  let env_fmt_mix = MockEnv::new(
+    files=[("b.cue", "b:   12345678\n")],
+    stdin="a:   1\n",
+  )
+  assert_eq(
+    @cli.run_cli(["fmt", "-", "b.cue"], env_fmt_mix.io(), limits=tight16),
+    1,
+  )
+  assert_eq(env_fmt_mix.stdout.to_string(), "")
+  assert_eq(env_fmt_mix.writes.length(), 0)
+  assert_true(env_fmt_mix.stderr.to_string().contains("output size"))
+
+  // fmt --check tight budget
+  let env_fmt_chk = MockEnv::new(files=[
+    ("very_long_unformatted_name.cue", "a:1\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["fmt", "--check", "very_long_unformatted_name.cue"],
+      env_fmt_chk.io(),
+      limits=tight16,
+    ),
+    1,
+  )
+  assert_eq(env_fmt_chk.stdout.to_string(), "")
+  assert_true(env_fmt_chk.stderr.to_string().contains("output size"))
+
+  // 5. trim -w two changed files individually <= 16 bytes, combined > 16 bytes -> 0 writes!
+  let trim_f1 = "#A: { x: *1 | int }\n" + "a: #A & { x: 1 }\n"
+  let trim_f2 = "#B: { x: *1 | int }\n" + "b: #B & { x: 1 }\n"
+  let lim45 : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 45,
+  }
+  let env_trim_two = MockEnv::new(files=[("a.cue", trim_f1), ("b.cue", trim_f2)])
+  assert_eq(
+    @cli.run_cli(
+      ["trim", "-w", "a.cue", "b.cue"],
+      env_trim_two.io(),
+      limits=lim45,
+    ),
+    1,
+  )
+  assert_eq(env_trim_two.writes.length(), 0)
+  assert_true(env_trim_two.stderr.to_string().contains("output size"))
+
+  // trim --check and --diff under tight 16-byte budget
+  let env_trim_chk = MockEnv::new(files=[("long_redundant_file.cue", trim_f1)])
+  assert_eq(
+    @cli.run_cli(
+      ["trim", "--check", "long_redundant_file.cue"],
+      env_trim_chk.io(),
+      limits=tight16,
+    ),
+    1,
+  )
+  assert_eq(env_trim_chk.stdout.to_string(), "")
+  assert_true(env_trim_chk.stderr.to_string().contains("output size"))
+
+  let env_trim_diff = MockEnv::new(files=[("long_redundant_file.cue", trim_f1)])
+  assert_eq(
+    @cli.run_cli(
+      ["trim", "--diff", "long_redundant_file.cue"],
+      env_trim_diff.io(),
+      limits=tight16,
+    ),
+    1,
+  )
+  assert_eq(env_trim_diff.stdout.to_string(), "")
+  assert_true(env_trim_diff.stderr.to_string().contains("output size"))
+
+  // 6. fmt multi-file / stdin mix with syntax error -> zero disk writes & zero stdout!
+  let env_fmt_err = MockEnv::new(files=[
+    ("a.cue", "a:   1\n"),
+    ("broken.cue", "b: {\n"),
+  ])
+  assert_eq(@cli.run_cli(["fmt", "a.cue", "broken.cue"], env_fmt_err.io()), 1)
+  assert_eq(env_fmt_err.writes.length(), 0)
+  assert_eq(env_fmt_err.stdout.to_string(), "")
+  assert_true(env_fmt_err.stderr.to_string().contains("broken.cue"))
+
+  let env_fmt_stdin_err = MockEnv::new(
+    files=[("broken.cue", "b: {\n")],
+    stdin="a:   1\n",
+  )
+  assert_eq(@cli.run_cli(["fmt", "-", "broken.cue"], env_fmt_stdin_err.io()), 1)
+  assert_eq(env_fmt_stdin_err.stdout.to_string(), "")
+  assert_true(env_fmt_stdin_err.stderr.to_string().contains("broken.cue"))
+
+  // fmt --check detects unformatted when formatted output expands past original bytes
+  let env_fmt_expand = MockEnv::new(files=[("expand.cue", "a:1\n")])
+  assert_eq(
+    @cli.run_cli(["fmt", "--check", "expand.cue"], env_fmt_expand.io()),
+    1,
+  )
+  assert_eq(env_fmt_expand.stdout.to_string(), "expand.cue\n")
+
+  // trim --diff aborts early via unified_diff_bounded when old line has huge padding
+  let pad_sb = StringBuilder()
+  for _ in 0..<256 {
+    pad_sb.write_char(' ')
+  }
+  let trim_padded = "#A: { x: *1 | int }\na: #A & { x:" +
+    pad_sb.to_string() +
+    "1 }\n"
+  let env_trim_pad = MockEnv::new(files=[("pad.cue", trim_padded)])
+  let lim64 : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 64,
+  }
+  assert_eq(
+    @cli.run_cli(["trim", "--diff", "pad.cue"], env_trim_pad.io(), limits=lim64),
+    1,
+  )
+  assert_eq(env_trim_pad.stdout.to_string(), "")
+  assert_true(env_trim_pad.stderr.to_string().contains("output size"))
+}

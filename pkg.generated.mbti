@@ -10,6 +10,10 @@ import {
 }
 
 // Values
+pub fn dep_graph_memory(Array[(String, String)], target_dir? : String, pkg_name? : String, include_stdlib? : Bool, limits? : @modsys.ModLimits) -> Result[@modsys.PackageDepGraph, Array[@modsys.ModError]]
+
+pub fn dep_graph_package(@modsys.ModuleFs, String, pkg_name? : String, cwd? : String, include_stdlib? : Bool, limits? : @modsys.ModLimits) -> Result[@modsys.PackageDepGraph, Array[@modsys.ModError]]
+
 pub fn diff_schema(String, String, options? : @compat.DiffOptions) -> Result[@compat.CompatReport, Array[@eval.CueError]]
 
 pub fn diff_schema_values(@eval.Value, @eval.Value, old_label? : String, new_label? : String, limits? : @eval.EvalLimits) -> Result[@compat.CompatReport, Array[@eval.CueError]]
@@ -29,6 +33,20 @@ pub fn export_json_schema(String, def_name? : String, limits? : @eval.EvalLimits
 pub fn export_yaml(Array[String], limits? : @eval.EvalLimits) -> Result[String, Array[@eval.CueError]]
 
 pub fn format(String) -> Result[String, @syntax.SyntaxError]
+
+pub fn format_compat_json(@compat.CompatReport, indent? : Int32) -> String
+
+pub fn format_compat_markdown(@compat.CompatReport) -> String
+
+pub fn format_compat_sarif(@compat.CompatReport, indent? : Int32) -> String
+
+pub fn format_compat_text(@compat.CompatReport) -> String
+
+pub fn format_dep_graph_dot(@modsys.PackageDepGraph) -> String
+
+pub fn format_dep_graph_json(@modsys.PackageDepGraph, indent? : Int32) -> String
+
+pub fn format_dep_graph_mermaid(@modsys.PackageDepGraph) -> String
 
 pub fn format_value(@eval.Value) -> String
 

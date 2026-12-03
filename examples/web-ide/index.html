@@ -218,6 +218,76 @@
               </div>
               <pre id="ide-trim-diff-pre" class="code-output ide-diff-pre"></pre>
             </div>
+
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">Package Dependency Graph</span>
+                <div class="card-actions">
+                  <label class="checkbox-label" title="Include CUE standard library packages">
+                    <input id="ide-graph-stdlib" type="checkbox" />
+                    <span>Include stdlib</span>
+                  </label>
+                  <button
+                    id="btn-ide-graph"
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                  >
+                    Graph
+                  </button>
+                  <div class="btn-group" role="group" aria-label="Dependency graph format">
+                    <button
+                      id="btn-ide-graph-svg"
+                      type="button"
+                      class="btn btn-sm is-active"
+                      data-graph-fmt="svg"
+                      aria-pressed="true"
+                    >
+                      SVG
+                    </button>
+                    <button
+                      id="btn-ide-graph-mermaid"
+                      type="button"
+                      class="btn btn-sm"
+                      data-graph-fmt="mermaid"
+                      aria-pressed="false"
+                    >
+                      Mermaid
+                    </button>
+                    <button
+                      id="btn-ide-graph-dot"
+                      type="button"
+                      class="btn btn-sm"
+                      data-graph-fmt="dot"
+                      aria-pressed="false"
+                    >
+                      DOT
+                    </button>
+                    <button
+                      id="btn-ide-graph-json"
+                      type="button"
+                      class="btn btn-sm"
+                      data-graph-fmt="json"
+                      aria-pressed="false"
+                    >
+                      JSON
+                    </button>
+                  </div>
+                  <button
+                    id="btn-ide-graph-copy"
+                    type="button"
+                    class="btn btn-sm"
+                    disabled
+                  >
+                    Copy
+                  </button>
+                  <span id="ide-graph-status" class="status-pill status-idle" aria-live="polite">
+                    Idle
+                  </span>
+                </div>
+              </div>
+              <div id="ide-graph-svg-wrap" class="ide-graph-svg-wrap"></div>
+              <pre id="ide-graph-output-pre" class="code-output ide-graph-pre" hidden></pre>
+            </div>
           </div>
         </div>
       </section>

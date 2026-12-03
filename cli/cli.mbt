@@ -684,68 +684,166 @@ fn hex_digit_lower(n : Int32) -> Char {
 }
 
 ///|
-fn write_json_escaped(buf : StringBuilder, s : String) -> Unit {
-  buf.write_char('"')
+priv struct CliBoundedWriter {
+  buf : StringBuilder
+  max_bytes : Int64
+  mut used_bytes : Int64
+  mut exceeded : Bool
+}
+
+///|
+fn CliBoundedWriter::new(max_output_bytes : Int32) -> CliBoundedWriter {
+  let max_bytes = max_output_bytes.to_int64()
+  { buf: StringBuilder(), max_bytes, used_bytes: 0L, exceeded: max_bytes < 0L, }
+}
+
+///|
+fn CliBoundedWriter::write_char(self : CliBoundedWriter, ch : Char) -> Unit {
+  if self.exceeded {
+    return
+  }
+  self.used_bytes += utf8_char_len(ch)
+  if self.used_bytes > self.max_bytes {
+    self.exceeded = true
+    return
+  }
+  self.buf.write_char(ch)
+}
+
+///|
+fn CliBoundedWriter::write_string(self : CliBoundedWriter, s : String) -> Unit {
+  if self.exceeded {
+    return
+  }
   for ch in s {
+    self.used_bytes += utf8_char_len(ch)
+    if self.used_bytes > self.max_bytes {
+      self.exceeded = true
+      return
+    }
+  }
+  self.buf.write_string(s)
+}
+
+///|
+fn CliBoundedWriter::finish(
+  self : CliBoundedWriter,
+  limit_bytes : Int32,
+) -> Result[String, @eval.LimitError] {
+  if self.exceeded {
+    let reported = if self.used_bytes > 2_147_483_647L {
+      2_147_483_647
+    } else {
+      self.used_bytes.to_int()
+    }
+    Err(@eval.LimitError::OutputBytesExceeded(reported, limit_bytes))
+  } else {
+    Ok(self.buf.to_string())
+  }
+}
+
+///|
+fn emit_bounded_limit_err(io : CliIo, limit_err : @eval.LimitError) -> Int32 {
+  let err = @eval.CueError::new(ResourceLimit, limit_err.message())
+  exit_with_stderr(io, err.format(), 1)
+}
+
+///|
+fn exit_limit_delta(
+  io : CliIo,
+  used_bytes : Int64,
+  add_bytes : Int64,
+  limit_bytes : Int32,
+) -> Int32 {
+  let reported = if add_bytes <= 2_147_483_647L - used_bytes {
+    (used_bytes + add_bytes).to_int()
+  } else {
+    2_147_483_647
+  }
+  emit_bounded_limit_err(
+    io,
+    @eval.LimitError::OutputBytesExceeded(reported, limit_bytes),
+  )
+}
+
+///|
+fn write_json_escaped(w : CliBoundedWriter, s : String) -> Unit {
+  if w.exceeded {
+    return
+  }
+  w.write_char('"')
+  for ch in s {
+    if w.exceeded {
+      return
+    }
     match ch {
-      '"' => buf.write_string("\\\"")
-      '\\' => buf.write_string("\\\\")
-      '\u{08}' => buf.write_string("\\b")
-      '\u{0c}' => buf.write_string("\\f")
-      '\n' => buf.write_string("\\n")
-      '\r' => buf.write_string("\\r")
-      '\t' => buf.write_string("\\t")
+      '"' => w.write_string("\\\"")
+      '\\' => w.write_string("\\\\")
+      '\u{08}' => w.write_string("\\b")
+      '\u{0c}' => w.write_string("\\f")
+      '\n' => w.write_string("\\n")
+      '\r' => w.write_string("\\r")
+      '\t' => w.write_string("\\t")
       _ => {
         let code = ch.to_int()
         if code < 0x20 {
-          buf.write_string("\\u00")
-          buf.write_char(hex_digit_lower(code >> 4))
-          buf.write_char(hex_digit_lower(code))
+          w.write_string("\\u00")
+          w.write_char(hex_digit_lower(code >> 4))
+          w.write_char(hex_digit_lower(code))
         } else {
-          buf.write_char(ch)
+          w.write_char(ch)
         }
       }
     }
   }
-  buf.write_char('"')
+  w.write_char('"')
 }
 
 ///|
-fn format_vet_json(errs : Array[VetError]) -> String {
-  let buf = StringBuilder()
-  buf.write_string("{\"ok\":")
-  buf.write_string(if errs.is_empty() { "true" } else { "false" })
-  buf.write_string(",\"errors\":[")
+fn format_vet_json_bounded(
+  errs : Array[VetError],
+  max_output_bytes : Int32,
+) -> Result[String, @eval.LimitError] {
+  let w = CliBoundedWriter::new(max_output_bytes)
+  w.write_string("{\"ok\":")
+  w.write_string(if errs.is_empty() { "true" } else { "false" })
+  w.write_string(",\"errors\":[")
   for i, ve in errs {
+    if w.exceeded {
+      break
+    }
     if i > 0 {
-      buf.write_char(',')
+      w.write_char(',')
     }
-    buf.write_string("{\"file\":")
-    write_json_escaped(buf, ve.file)
-    buf.write_string(",\"path\":[")
+    w.write_string("{\"file\":")
+    write_json_escaped(w, ve.file)
+    w.write_string(",\"path\":[")
     for j, seg in ve.path {
-      if j > 0 {
-        buf.write_char(',')
+      if w.exceeded {
+        break
       }
-      write_json_escaped(buf, seg)
+      if j > 0 {
+        w.write_char(',')
+      }
+      write_json_escaped(w, seg)
     }
-    buf.write_string("],\"kind\":")
-    write_json_escaped(buf, ve.kind)
-    buf.write_string(",\"message\":")
-    write_json_escaped(buf, ve.message)
+    w.write_string("],\"kind\":")
+    write_json_escaped(w, ve.kind)
+    w.write_string(",\"message\":")
+    write_json_escaped(w, ve.message)
     match ve.span {
       Some(sp) => {
-        buf.write_string(",\"line\":")
-        buf.write_string(sp.start.line.to_string())
-        buf.write_string(",\"column\":")
-        buf.write_string(sp.start.column.to_string())
+        w.write_string(",\"line\":")
+        w.write_string(sp.start.line.to_string())
+        w.write_string(",\"column\":")
+        w.write_string(sp.start.column.to_string())
       }
       None => ()
     }
-    buf.write_char('}')
+    w.write_char('}')
   }
-  buf.write_string("]}\n")
-  buf.to_string()
+  w.write_string("]}\n")
+  w.finish(max_output_bytes)
 }
 
 ///|
@@ -1285,7 +1383,7 @@ fn emit_formatted_value(
       }
   }
   match rendered_res {
-    Ok(text) => write_stdout_checked(io, text + "\n")
+    Ok(text) => write_bounded_output(io, cfg.limits, None, text + "\n")
     Err(errs) => {
       let tagged : Array[TaggedError] = []
       for e in errs {
@@ -1799,6 +1897,7 @@ fn finish_vet(
   json_out : Bool,
   errs : Array[VetError],
   has_io_err : Bool,
+  limits : @eval.EvalLimits,
 ) -> Int32 {
   let desired_code = if has_io_err {
     2
@@ -1808,12 +1907,16 @@ fn finish_vet(
     0
   }
   if json_out {
-    let payload = format_vet_json(errs)
-    let code = write_stdout_checked(io, payload)
-    if code != 0 {
-      return code
+    match format_vet_json_bounded(errs, limits.max_output_bytes) {
+      Ok(payload) => {
+        let code = write_stdout_checked(io, payload)
+        if code != 0 {
+          return code
+        }
+        desired_code
+      }
+      Err(limit_err) => emit_bounded_limit_err(io, limit_err)
     }
-    desired_code
   } else if errs.is_empty() {
     desired_code
   } else if write_vet_errors_stderr(io, errs) {
@@ -1892,6 +1995,7 @@ fn run_vet(
             }),
           ],
           false,
+          limits,
         )
       }
       return exit_with_stderr(io, msg, code)
@@ -1907,6 +2011,7 @@ fn run_vet(
             json_out,
             [vet_error_from_tagged({ file: "-d", err, })],
             false,
+            limits,
           )
         Ok(_) => ()
       }
@@ -1926,7 +2031,7 @@ fn run_vet(
             span: None,
             text_line: msg,
           })
-          return finish_vet(io, json_out, all_errs, true)
+          return finish_vet(io, json_out, all_errs, true, limits)
         }
         Ok(_) => ()
       }
@@ -2024,7 +2129,7 @@ fn run_vet(
             text_line: msg,
           })
           collect_data_parse_errors(data_loaded, eval_budget, all_errs)
-          return finish_vet(io, json_out, all_errs, true)
+          return finish_vet(io, json_out, all_errs, true, limits)
         }
         Err(ModuleErrors(errs, code)) => {
           for e in errs {
@@ -2034,14 +2139,14 @@ fn run_vet(
             has_io_err = true
           }
           collect_data_parse_errors(data_loaded, eval_budget, all_errs)
-          return finish_vet(io, json_out, all_errs, has_io_err)
+          return finish_vet(io, json_out, all_errs, has_io_err, limits)
         }
       }
     _ => ()
   }
   if cue_load_failed || cue_parse_failed {
     collect_data_parse_errors(data_loaded, eval_budget, all_errs)
-    return finish_vet(io, json_out, all_errs, has_io_err)
+    return finish_vet(io, json_out, all_errs, has_io_err, limits)
   }
   if classified.pkg_target is None {
     match
@@ -2057,7 +2162,7 @@ fn run_vet(
           has_io_err = true
         }
         collect_data_parse_errors(data_loaded, eval_budget, all_errs)
-        return finish_vet(io, json_out, all_errs, has_io_err)
+        return finish_vet(io, json_out, all_errs, has_io_err, limits)
       }
     }
   }
@@ -2081,10 +2186,10 @@ fn run_vet(
           )
         }
     }
-    return finish_vet(io, json_out, all_errs, has_io_err)
+    return finish_vet(io, json_out, all_errs, has_io_err, limits)
   }
   if data_loaded.is_empty() {
-    return finish_vet(io, json_out, all_errs, has_io_err)
+    return finish_vet(io, json_out, all_errs, has_io_err, limits)
   }
   match schema_expr {
     Some(expr) => {
@@ -2100,7 +2205,7 @@ fn run_vet(
           all_errs.push(vet_error_from_tagged({ file: "-d", err: e, }))
         }
         collect_data_parse_errors(data_loaded, eval_budget, all_errs)
-        return finish_vet(io, json_out, all_errs, has_io_err)
+        return finish_vet(io, json_out, all_errs, has_io_err, limits)
       }
       let data_cfg = { ..cfg, package_deps: [], }
       for item in data_loaded {
@@ -2161,7 +2266,7 @@ fn run_vet(
         }
       }
   }
-  finish_vet(io, json_out, all_errs, has_io_err)
+  finish_vet(io, json_out, all_errs, has_io_err, limits)
 }
 
 ///|
@@ -2272,9 +2377,13 @@ fn run_fmt(
     }
   }
   let byte_budget = ByteBudget::new(limits.max_source_bytes)
+  let max_out = limits.max_output_bytes.to_int64()
+  let mut used_out = 0L
   let mut has_error = false
   let mut stderr_failed = false
-  let unformatted : Array[String] = []
+  let mut has_unformatted = false
+  let check_w = CliBoundedWriter::new(limits.max_output_bytes)
+  let pending_writes : Array[(Bool, String, String)] = []
   for spec in specs {
     let loaded = match read_input_with_budget(spec, io, byte_budget) {
       Ok(item) => item
@@ -2289,8 +2398,28 @@ fn run_fmt(
           },
         )
     }
-    let formatted = match @cuesmith.format(loaded.content) {
-      Ok(s) => s
+    let comments = match @syntax.tokenize_with_comments(loaded.content) {
+      Ok(pair) => pair.1
+      Err(lex_err) => {
+        let syn_err = @syntax.SyntaxError::Lex(lex_err)
+        if !write_cue_errors_stderr(io, [
+            {
+              file: spec.display,
+              err: @eval.CueError::new(
+                SyntaxError,
+                syn_err.message(),
+                span=syn_err.span(),
+              ),
+            },
+          ]) {
+          stderr_failed = true
+        }
+        has_error = true
+        continue
+      }
+    }
+    let file = match @syntax.parse_file(loaded.content) {
+      Ok(f) => f
       Err(err) => {
         if !write_cue_errors_stderr(io, [
             {
@@ -2309,45 +2438,138 @@ fn run_fmt(
       }
     }
     if check_only {
-      if formatted != loaded.content {
-        unformatted.push(spec.display)
+      let loaded_bytes = utf8_byte_len(loaded.content)
+      let cap32 = if loaded_bytes > 2147483647L {
+        2147483647
+      } else {
+        loaded_bytes.to_int()
       }
+      let is_different = match
+        @syntax.format_file_with_comments_bounded(file, comments, cap32) {
+        Err(_) => true
+        Ok(formatted) => formatted != loaded.content
+      }
+      if is_different {
+        has_unformatted = true
+        check_w.write_string(spec.display)
+        check_w.write_char('\n')
+        if check_w.exceeded {
+          let code = match check_w.finish(limits.max_output_bytes) {
+            Err(le) => emit_bounded_limit_err(io, le)
+            Ok(_) => 1
+          }
+          return if stderr_failed { 2 } else { code }
+        }
+      }
+    } else if has_error || stderr_failed {
+      // Previous input already failed: continue validating syntax errors in
+      // remaining inputs without formatting or queuing writes/stdout.
+      continue
     } else if spec.is_stdin {
-      let code = write_stdout_checked(io, formatted)
+      if max_out < 0L {
+        let code = emit_bounded_limit_err(
+          io,
+          @eval.LimitError::OutputBytesExceeded(0, limits.max_output_bytes),
+        )
+        return if stderr_failed { 2 } else { code }
+      }
+      let rem64 = max_out - used_out
+      let rem32 = if rem64 > 2147483647L {
+        2147483647
+      } else if rem64 < 0L {
+        0
+      } else {
+        rem64.to_int()
+      }
+      let formatted = match
+        @syntax.format_file_with_comments_bounded(file, comments, rem32) {
+        Ok(s) => s
+        Err(msg) => {
+          let err = @eval.CueError::new(ResourceLimit, msg)
+          let code = exit_with_stderr(io, err.format(), 1)
+          return if stderr_failed { 2 } else { code }
+        }
+      }
+      let out_bytes = utf8_byte_len(formatted)
+      if out_bytes > rem64 {
+        let code = exit_limit_delta(
+          io,
+          used_out,
+          out_bytes,
+          limits.max_output_bytes,
+        )
+        return if stderr_failed { 2 } else { code }
+      }
+      used_out += out_bytes
+      pending_writes.push((true, spec.path, formatted))
+    } else {
+      let loaded_bytes = utf8_byte_len(loaded.content)
+      let rem64 = if max_out < 0L { 0L } else { max_out - used_out }
+      let cap64 = if loaded_bytes > rem64 { loaded_bytes } else { rem64 }
+      let cap32 = if cap64 > 2147483647L { 2147483647 } else { cap64.to_int() }
+      let formatted = match
+        @syntax.format_file_with_comments_bounded(file, comments, cap32) {
+        Ok(s) => s
+        Err(msg) => {
+          let err = @eval.CueError::new(ResourceLimit, msg)
+          let code = exit_with_stderr(io, err.format(), 1)
+          return if stderr_failed { 2 } else { code }
+        }
+      }
+      if formatted != loaded.content {
+        let out_bytes = utf8_byte_len(formatted)
+        if max_out < 0L || out_bytes > max_out - used_out {
+          let code = exit_limit_delta(
+            io,
+            used_out,
+            out_bytes,
+            limits.max_output_bytes,
+          )
+          return if stderr_failed { 2 } else { code }
+        }
+        used_out += out_bytes
+        pending_writes.push((false, spec.path, formatted))
+      }
+    }
+  }
+  if stderr_failed {
+    return 2
+  }
+  if has_error {
+    return 1
+  }
+  if check_only {
+    if has_unformatted {
+      let check_text = match check_w.finish(limits.max_output_bytes) {
+        Ok(s) => s
+        Err(le) => return emit_bounded_limit_err(io, le)
+      }
+      let code = write_stdout_checked(io, check_text)
       if code != 0 {
         return code
       }
-    } else if formatted != loaded.content {
-      match (io.write_file_atomic)(spec.path, formatted) {
-        Ok(_) => ()
-        Err(io_err) => {
-          let _ = write_stderr_line(io, format_io_error(spec.display, io_err))
-          return 2
+      return 1
+    }
+  } else {
+    for pw in pending_writes {
+      let (is_stdin, path, content) = pw
+      if is_stdin {
+        let code = write_stdout_checked(io, content)
+        if code != 0 {
+          return code
+        }
+      } else {
+        match (io.write_file_atomic)(path, content) {
+          Ok(_) => ()
+          Err(io_err) => {
+            let _ = write_stderr_line(io, format_io_error(path, io_err))
+            return 2
+          }
         }
       }
     }
   }
-  if check_only {
-    if !unformatted.is_empty() {
-      let buf = StringBuilder()
-      for name in unformatted {
-        buf.write_string(name)
-        buf.write_char('\n')
-      }
-      let code = write_stdout_checked(io, buf.to_string())
-      if code != 0 {
-        return code
-      }
-      return if stderr_failed { 2 } else { 1 }
-    }
-  }
-  if stderr_failed {
-    2
-  } else if has_error {
-    1
-  } else {
-    0
-  }
+  0
 }
 
 ///|
@@ -2364,12 +2586,42 @@ fn write_trim_errors_stderr(io : CliIo, errs : Array[@trim.TrimError]) -> Bool {
 ///|
 fn write_trim_diffs_stdout(
   io : CliIo,
+  limits : @eval.EvalLimits,
   files : Array[@trim.TrimFileResult],
 ) -> Int32 {
+  let max_out = limits.max_output_bytes.to_int64()
+  let mut used_out : Int64 = 0L
   let buf = StringBuilder()
   for f in files {
     if f.changed {
-      buf.write_string(@trim.unified_diff(f.path, f.original, f.trimmed))
+      if max_out < 0L {
+        return emit_bounded_limit_err(
+          io,
+          @eval.LimitError::OutputBytesExceeded(0, limits.max_output_bytes),
+        )
+      }
+      let rem64 = max_out - used_out
+      let rem32 = if rem64 > 2147483647L {
+        2147483647
+      } else if rem64 < 0L {
+        0
+      } else {
+        rem64.to_int()
+      }
+      match @trim.unified_diff_bounded(f.path, f.original, f.trimmed, rem32) {
+        Ok(chunk) => {
+          used_out += utf8_byte_len(chunk)
+          buf.write_string(chunk)
+        }
+        Err(OutputBytesExceeded(chunk_bytes, _)) =>
+          return exit_limit_delta(
+            io,
+            used_out,
+            chunk_bytes.to_int64(),
+            limits.max_output_bytes,
+          )
+        Err(le) => return emit_bounded_limit_err(io, le)
+      }
     }
   }
   let diff_text = buf.to_string()
@@ -2544,7 +2796,39 @@ fn run_trim(
   if !result.proof_verified {
     return exit_with_stderr(io, "trim equivalence proof failed", 1)
   }
+  let max_out = limits.max_output_bytes.to_int64()
   if mode_write {
+    let mut total_bytes = 0L
+    let mut has_changed = false
+    for f in result.files {
+      if f.changed {
+        has_changed = true
+        let f_bytes = utf8_byte_len(f.trimmed)
+        if max_out < 0L || f_bytes > max_out - total_bytes {
+          let reported = if f_bytes <= 2147483647L - total_bytes {
+            (total_bytes + f_bytes).to_int()
+          } else {
+            2147483647
+          }
+          let err = @eval.CueError::new(
+            ResourceLimit,
+            @eval.LimitError::OutputBytesExceeded(
+              reported,
+              limits.max_output_bytes,
+            ).message(),
+          )
+          return exit_with_stderr(io, err.format(), 1)
+        }
+        total_bytes += f_bytes
+      }
+    }
+    if max_out < 0L && has_changed {
+      let err = @eval.CueError::new(
+        ResourceLimit,
+        @eval.LimitError::OutputBytesExceeded(0, limits.max_output_bytes).message(),
+      )
+      return exit_with_stderr(io, err.format(), 1)
+    }
     for f in result.files {
       if f.changed {
         match (io.write_file_atomic)(f.path, f.trimmed) {
@@ -2559,8 +2843,26 @@ fn run_trim(
   if mode_check {
     if result.changed {
       let buf = StringBuilder()
+      let mut used_out = 0L
       for f in result.files {
         if f.changed {
+          let line_bytes = utf8_byte_len(f.path) + 1L
+          if max_out < 0L || line_bytes > max_out - used_out {
+            let reported = if line_bytes <= 2147483647L - used_out {
+              (used_out + line_bytes).to_int()
+            } else {
+              2147483647
+            }
+            let err = @eval.CueError::new(
+              ResourceLimit,
+              @eval.LimitError::OutputBytesExceeded(
+                reported,
+                limits.max_output_bytes,
+              ).message(),
+            )
+            return exit_with_stderr(io, err.format(), 1)
+          }
+          used_out += line_bytes
           buf.write_string(f.path)
           buf.write_char('\n')
         }
@@ -2574,12 +2876,12 @@ fn run_trim(
     return 0
   }
   if mode_diff {
-    return write_trim_diffs_stdout(io, result.files)
+    return write_trim_diffs_stdout(io, limits, result.files)
   }
   if result.files.length() == 1 {
-    write_stdout_checked(io, result.files[0].trimmed)
+    write_bounded_output(io, limits, None, result.files[0].trimmed)
   } else {
-    write_trim_diffs_stdout(io, result.files)
+    write_trim_diffs_stdout(io, limits, result.files)
   }
 }
 
@@ -2809,7 +3111,7 @@ fn run_import_schema(
       } else {
         cue_text + "\n"
       }
-      write_output_file_or_stdout(io, out_path_opt, output)
+      write_bounded_output(io, limits, out_path_opt, output)
     }
     Err(errs) => {
       let tagged : Array[TaggedError] = []
@@ -2999,7 +3301,7 @@ fn run_export_schema(
       indent~,
     ) {
     Ok(json_text) =>
-      write_output_file_or_stdout(io, out_path_opt, json_text + "\n")
+      write_bounded_output(io, limits, out_path_opt, json_text + "\n")
     Err(errs) => {
       let tagged : Array[TaggedError] = []
       for e in errs {

@@ -866,3 +866,143 @@ test "diff_schemas_api compares CUE, JSON Schema, OpenAPI, and enforces format/l
   assert_true(r_big.contains("\"ok\":false"))
   assert_true(r_big.contains("\"kind\":\"ResourceLimit\""))
 }
+
+///|
+test "dep_graph_workspace: json, mermaid, dot, stdlib toggle, and error guards" {
+  let files_json =
+    #|{
+    #|  "cue.mod/module.cue": "module: \"example.com/demo@v0\"\nlanguage: { version: \"v0.16.0\" }\n",
+    #|  "app.cue": "package app\n\nimport (\n  \"strings\"\n  \"example.com/demo/lib\"\n)\n\nmsg: strings.ToUpper(lib.greeting)\n",
+    #|  "lib/lib.cue": "package lib\n\ngreeting: \"hello\"\n",
+    #|  "sub/ignored.cue": "package helper\n\nx: 1\n"
+    #|}
+
+  // 1. JSON format with include_stdlib=false: includes root & local package + verified node_files, excludes stdlib
+  let json_no_stdlib = @studio.dep_graph_workspace(
+    files_json, "app.cue", false, "json",
+  )
+  assert_true(json_no_stdlib.contains("\"ok\":true"))
+  assert_true(json_no_stdlib.contains("\"format\":\"json\""))
+  assert_true(json_no_stdlib.contains("\"graph\":{"))
+  assert_true(json_no_stdlib.contains("\"node_files\":{"))
+  assert_true(
+    json_no_stdlib.contains("\"example.com/demo/lib\":\"lib/lib.cue\""),
+  )
+  assert_true(!json_no_stdlib.contains("\"strings\""))
+  assert_true(!json_no_stdlib.contains("\"output\""))
+
+  // 2. JSON format with include_stdlib=true: includes stdlib in nodes, NOT in node_files
+  let json_with_stdlib = @studio.dep_graph_workspace(
+    files_json, "app.cue", true, "json",
+  )
+  assert_true(json_with_stdlib.contains("\"ok\":true"))
+  assert_true(json_with_stdlib.contains("\"id\":\"strings\""))
+  assert_true(json_with_stdlib.contains("\"is_stdlib\":true"))
+  assert_true(
+    json_with_stdlib.contains("\"example.com/demo/lib\":\"lib/lib.cue\""),
+  )
+  assert_true(!json_with_stdlib.contains("\"strings\":\""))
+
+  // 3. Mermaid and DOT formats return "output" and omit "graph"/"node_files"
+  let mermaid_res = @studio.dep_graph_workspace(
+    files_json, "app.cue", true, "mermaid",
+  )
+  assert_true(mermaid_res.contains("\"ok\":true"))
+  assert_true(mermaid_res.contains("\"format\":\"mermaid\""))
+  assert_true(mermaid_res.contains("\"output\":\"graph TD\\n"))
+  assert_true(!mermaid_res.contains("\"graph\""))
+  assert_true(!mermaid_res.contains("\"node_files\""))
+
+  let dot_res = @studio.dep_graph_workspace(files_json, "app.cue", false, "dot")
+  assert_true(dot_res.contains("\"ok\":true"))
+  assert_true(dot_res.contains("\"format\":\"dot\""))
+  assert_true(dot_res.contains("\"output\":\"digraph"))
+  assert_true(!dot_res.contains("\"graph\""))
+
+  // 4. Explicit syntax error preserves filename instead of collapsing into generic module error
+  let bad_syntax_json =
+    #|{
+    #|  "cue.mod/module.cue": "module: \"example.com/demo@v0\"\n",
+    #|  "app.cue": "package app\nimport \"example.com/demo/broken\"\nx: broken.v\n",
+    #|  "broken/bad.cue": "package broken\nv: {\n"
+    #|}
+  let err_syntax = @studio.dep_graph_workspace(
+    bad_syntax_json, "app.cue", false, "json",
+  )
+  assert_true(err_syntax.contains("\"ok\":false"))
+  assert_true(err_syntax.contains("broken/bad.cue"))
+
+  // 5. Reject direct cue.mod/ target
+  let err_cue_mod = @studio.dep_graph_workspace(
+    files_json, "cue.mod/module.cue", false, "json",
+  )
+  assert_true(err_cue_mod.contains("\"ok\":false"))
+  assert_true(err_cue_mod.contains("\"kind\":\"InvalidArg\""))
+
+  // 6. Reject duplicate normalized paths
+  let dup_json =
+    #|{
+    #|  "app.cue": "package app\na: 1\n",
+    #|  "./app.cue": "package app\nb: 2\n"
+    #|}
+  let err_dup = @studio.dep_graph_workspace(dup_json, "app.cue", false, "json")
+  assert_true(err_dup.contains("\"ok\":false"))
+  assert_true(err_dup.contains("\"kind\":\"InvalidArg\""))
+
+  // 7. Reject invalid format and NUL byte
+  let err_fmt = @studio.dep_graph_workspace(files_json, "app.cue", false, "svg")
+  assert_true(err_fmt.contains("\"ok\":false"))
+  assert_true(err_fmt.contains("\"kind\":\"InvalidArg\""))
+
+  let err_nul_path = @studio.dep_graph_workspace(
+    "{\"app\\u0000.cue\":\"a: 1\"}", "app.cue", false, "json",
+  )
+  assert_true(err_nul_path.contains("\"ok\":false"))
+  assert_true(err_nul_path.contains("\"kind\":\"InvalidArg\""))
+
+  let err_nul_target = @studio.dep_graph_workspace(
+    files_json, "app\u{0000}.cue", false, "json",
+  )
+  assert_true(err_nul_target.contains("\"ok\":false"))
+  assert_true(err_nul_target.contains("\"kind\":\"InvalidArg\""))
+
+  // 8. Vendored precedence: cue.mod/pkg/ MUST beat cue.mod/gen/ in node_files
+  let precedence_json =
+    #|{
+    #|  "cue.mod/module.cue": "module: \"example.com/demo@v0\"\n",
+    #|  "app.cue": "package app\nimport \"example.org/lib\"\nout: lib.v\n",
+    #|  "cue.mod/gen/example.org/lib/lib.cue": "package lib\nv: \"from_gen\"\n",
+    #|  "cue.mod/pkg/example.org/lib/lib.cue": "package lib\nv: \"from_pkg\"\n"
+    #|}
+  let prec_res = @studio.dep_graph_workspace(
+    precedence_json, "app.cue", false, "json",
+  )
+  assert_true(prec_res.contains("\"ok\":true"))
+  assert_true(
+    prec_res.contains(
+      "\"example.org/lib\":\"cue.mod/pkg/example.org/lib/lib.cue\"",
+    ),
+  )
+  assert_true(!prec_res.contains("cue.mod/gen/example.org/lib/lib.cue"))
+
+  // 9. Ignored files (.hidden.cue and *_tool.cue) in dependency dir are skipped
+  let ignored_json =
+    #|{
+    #|  "cue.mod/module.cue": "module: \"example.com/demo@v0\"\n",
+    #|  "app.cue": "package app\nimport \"example.org/lib\"\nout: lib.v\n",
+    #|  "cue.mod/pkg/example.org/lib/.ignored.cue": "package lib\nv: \"dot\"\n",
+    #|  "cue.mod/pkg/example.org/lib/a_tool.cue": "package lib\nv: \"tool\"\n",
+    #|  "cue.mod/pkg/example.org/lib/lib.cue": "package lib\nv: \"real\"\n"
+    #|}
+  let ign_res = @studio.dep_graph_workspace(
+    ignored_json, "app.cue", false, "json",
+  )
+  assert_true(ign_res.contains("\"ok\":true"))
+  assert_true(
+    ign_res.contains(
+      "\"example.org/lib\":\"cue.mod/pkg/example.org/lib/lib.cue\"",
+    ),
+  )
+  assert_true(!ign_res.contains(".ignored.cue"))
+  assert_true(!ign_res.contains("a_tool.cue"))
+}

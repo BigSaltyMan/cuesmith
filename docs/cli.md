@@ -359,6 +359,7 @@ When multiple JSON or YAML data files are passed to `cuesmith vet`, each data fi
 - **File count cap**: `MAX_CLI_FILES = 256` inputs per invocation (exceeding exits `1`).
 - **Streaming byte cap**: cumulative input bytes across all files, stdin, and `-e`/`-d` expressions (including bytes read from inputs that fail UTF-8 validation) are capped by `EvalLimits::default().max_source_bytes` (`1,048,576` bytes / 1 MiB). The native C shim reads in 8 KiB chunks and stops at `remaining_budget + 1` bytes before allocating oversized buffers.
 - **Evaluation guardrails** (`EvalLimits::default()`): `max_ast_nodes = 100,000`, `max_eval_steps = 200,000`, `max_depth = 128`, `max_disjunction_branches = 256`, `max_output_bytes = 4,194,304` (4 MiB).
+- **Cumulative output budget & multi-file write atomicity**: `eval`, `vet --json`, `export`, `import-schema`, `export-schema`, `fmt`, and `trim` enforce `max_output_bytes` cumulatively across stdout emissions and multi-file write-backs. In multi-file `fmt` and `trim --write` / `--check` / `--diff`, all files are formatted or trimmed and checked against the cumulative byte budget in memory **before** any file on disk is overwritten; exceeding the budget fails with exit code `1` and writes zero files.
 - **Strict UTF-8 decoding**: rejects invalid leading/continuation bytes, overlong encodings, UTF-16 surrogates, code points above `U+10FFFF`, and truncated multi-byte sequences with exit code `1`.
 
 ---
@@ -403,3 +404,13 @@ Additional runner options:
 - `--filter PATTERN`: run only vectors whose `id` contains `PATTERN`.
 - `--report-json PATH`: write a structured JSON summary report to `PATH`.
 - `--self-test`: run built-in unit tests for the differential harness itself (strict JSON/Decimal equality, boundary path matching, comment-drift detection, runtime-fault classification, and temp-dir path/collision safety).
+
+### CLI Latency Benchmark (`scripts/bench.py`)
+
+Measures reproducible end-to-end native CLI wall-clock latency (including OS process startup; build time excluded) across 6 immutable `examples/` workloads (`eval --out json`, `vet`, `diff-schema --format json --fail-on-breaking`, `trim --check`, `graph --format json --include-stdlib`, and stdin `fmt -`):
+
+```sh
+python3 scripts/bench.py --self-test
+python3 scripts/bench.py --runs 7 --markdown
+python3 scripts/bench.py --compare-cue   # optional side-by-side comparison if `cue` is in PATH
+```

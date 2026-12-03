@@ -615,6 +615,27 @@ test "unified_diff produces deterministic diffs and empty string when unchanged"
   let nl_diff = @trim.unified_diff("n.cue", "a: 1\n", "a: 1")
   assert_true(nl_diff.contains("--- a/n.cue"))
   assert_true(nl_diff.contains("\\ No newline at end of file"))
+  // Bounded diff aborts early on oversized lines without copying huge lines
+  let spaces = StringBuilder()
+  for _ in 0..<200000 {
+    spaces.write_char(' ')
+  }
+  let huge_old = "a: 1\nb:" + spaces.to_string() + "2\n"
+  match @trim.unified_diff_bounded("huge.cue", huge_old, "a: 1\n", 64) {
+    Err(OutputBytesExceeded(_, 64)) => ()
+    Err(other) => fail("unexpected LimitError: " + other.message())
+    Ok(_) => fail("expected OutputBytesExceeded(64)")
+  }
+  match @trim.unified_diff_bounded("huge.cue", huge_old, "a: 1\n", 10) {
+    Err(OutputBytesExceeded(_, 10)) => ()
+    Err(other) =>
+      fail("unexpected LimitError for small header: " + other.message())
+    Ok(_) => fail("expected OutputBytesExceeded(10)")
+  }
+  assert_eq(
+    @trim.unified_diff_bounded("main.cue", orig, trimmed, 512),
+    Ok(diff),
+  )
 }
 
 ///|

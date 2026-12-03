@@ -37,6 +37,7 @@ EXPECTED_EXPORTS = (
     "lsp_handle_message",
     "trim_workspace",
     "diff_schemas_api",
+    "dep_graph_workspace",
 )
 
 
@@ -889,6 +890,8 @@ server: port: int & >=1 & <=65535
         this.tagName = tag.toUpperCase();
         this.id = id;
         this.value = "";
+        this.checked = false;
+        this.hidden = false;
         this.disabled = false;
         this.selectionStart = 0;
         this.selectionEnd = 0;
@@ -934,7 +937,14 @@ server: port: int & >=1 & <=65535
         return node;
       }
       setAttribute(k, v) {
-        this.attributes.set(k, String(v));
+        const s = String(v);
+        this.attributes.set(k, s);
+        if (k === "class") {
+          this.className = s;
+        }
+      }
+      getAttribute(k) {
+        return this.attributes.has(k) ? this.attributes.get(k) : null;
       }
       addEventListener(type, fn) {
         if (!this.listeners.has(type)) this.listeners.set(type, []);
@@ -978,12 +988,18 @@ server: port: int & >=1 & <=65535
       createElement(tag) {
         return new FakeElement(tag);
       },
+      createElementNS(_ns, tag) {
+        return new FakeElement(tag);
+      },
     };
 
     // Pre-seed default select/input/panel classes matching index.html
     fakeDocument.getElementById("panel-ide").classList.add("active");
     fakeDocument.getElementById("ide-preset").value = "multi_pkg";
     fakeDocument.getElementById("btn-ide-apply-trim").disabled = true;
+    fakeDocument.getElementById("ide-graph-stdlib").checked = false;
+    fakeDocument.getElementById("btn-ide-graph-copy").disabled = true;
+    fakeDocument.getElementById("ide-graph-output-pre").hidden = true;
     fakeDocument.getElementById("compat-preset").value = "openapi_breaking";
     fakeDocument.getElementById("compat-old-format").value = "openapi";
     fakeDocument.getElementById("compat-new-format").value = "openapi";
@@ -1081,6 +1097,43 @@ server: port: int & >=1 & <=65535
       rows: [],
     });
     respondLast("import_json_schema", { ok: true, cue: "#ServiceManifest: {}\n" });
+    respondLast("dep_graph_workspace", {
+      ok: true,
+      format: "json",
+      graph: {
+        module: "example.com/studio@v0",
+        root: "example.com/studio/app",
+        nodes: [
+          {
+            id: "example.com/studio/app",
+            label: "example.com/studio/app",
+            pkg_name: "app",
+            is_root: true,
+            is_stdlib: false,
+            file_count: 1,
+          },
+          {
+            id: "example.com/studio/schema",
+            label: "example.com/studio/schema",
+            pkg_name: "schema",
+            is_root: false,
+            is_stdlib: false,
+            file_count: 1,
+          },
+        ],
+        edges: [
+          {
+            from: "example.com/studio/app",
+            to: "example.com/studio/schema",
+            is_stdlib: false,
+          },
+        ],
+      },
+      node_files: {
+        "example.com/studio/app": "/workspace/app/main.cue",
+        "example.com/studio/schema": "/workspace/schema/service.cue",
+      },
+    });
 
     const findLastPending = (action) => {
       for (let i = postedRequests.length - 1; i >= 0; i--) {
@@ -1487,6 +1540,15 @@ server: port: int & >=1 & <=65535
     // 5a. Reset workspace on the post-restart worker -> auto-syncs LSP cleanly
     fakeDocument.getElementById("btn-ide-reset").dispatch("click");
     await drainIdeLspBootstrap();
+    if (findLastPending("dep_graph_workspace")) {
+      respondLast("dep_graph_workspace", {
+        ok: true,
+        format: "json",
+        graph: { module: "example.com/studio@v0", root: "example.com/studio/app", nodes: [], edges: [] },
+        node_files: {},
+      });
+      await flushMicrotasks();
+    }
     assert.equal(ideFileTabsEl.childElementCount, 4, "multi_pkg workspace must render 4 file tabs");
     assert.equal(ideActivePathEl.textContent, "/workspace/app/main.cue");
     assert.equal(ideStatusEl.textContent, "LSP Ready (0 err)");
@@ -1672,6 +1734,15 @@ server: port: int & >=1 & <=65535
     assert.equal(ideApplyTrimBtnEl.disabled, true);
     assert.equal(ideEditorEl.value, "package schema\n#Port: 9091 // trimmed cleanly\n");
     await drainIdeLspBootstrap();
+    if (findLastPending("dep_graph_workspace")) {
+      respondLast("dep_graph_workspace", {
+        ok: true,
+        format: "json",
+        graph: { module: "example.com/studio@v0", root: "example.com/studio/schema", nodes: [], edges: [] },
+        node_files: {},
+      });
+      await flushMicrotasks();
+    }
 
     // 5f-2. Selecting cue.mod/module.cue falls back to preset defaultPath for trim_workspace
     const moduleTabBtn = fakeDocument
@@ -1700,6 +1771,298 @@ server: port: int & >=1 & <=65535
       files: [],
     });
     await flushMicrotasks();
+
+    // 5h. Interactive Package Dependency Graph (SVG click jump, cache, Mermaid/DOT, stdlib, fallback, late stale error)
+    const ideGraphSvgWrapEl = fakeDocument.getElementById("ide-graph-svg-wrap");
+    const ideGraphOutputPreEl = fakeDocument.getElementById("ide-graph-output-pre");
+    const ideGraphStatusEl = fakeDocument.getElementById("ide-graph-status");
+    const ideGraphCopyBtnEl = fakeDocument.getElementById("btn-ide-graph-copy");
+    const ideGraphStdlibEl = fakeDocument.getElementById("ide-graph-stdlib");
+
+    // Reset to multi_pkg (active: /workspace/app/main.cue)
+    fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+    await drainIdeLspBootstrap();
+    respondLast("dep_graph_workspace", {
+      ok: true,
+      format: "json",
+      graph: {
+        module: "example.com/studio@v0",
+        root: "example.com/studio/app",
+        nodes: [
+          {
+            id: "example.com/studio/app",
+            label: "example.com/studio/app",
+            pkg_name: "app",
+            is_root: true,
+            is_stdlib: false,
+            file_count: 1,
+          },
+          {
+            id: "example.com/studio/schema",
+            label: "example.com/studio/schema",
+            pkg_name: "schema",
+            is_root: false,
+            is_stdlib: false,
+            file_count: 1,
+          },
+        ],
+        edges: [
+          {
+            from: "example.com/studio/app",
+            to: "example.com/studio/schema",
+            is_stdlib: false,
+          },
+        ],
+      },
+      node_files: {
+        "example.com/studio/app": "/workspace/app/main.cue",
+        "example.com/studio/schema": "/workspace/schema/service.cue",
+      },
+    });
+    await flushMicrotasks();
+    assert.equal(ideGraphSvgWrapEl.hidden, false);
+    assert.equal(ideGraphOutputPreEl.hidden, true);
+    assert.equal(ideGraphCopyBtnEl.disabled, false);
+    assert.match(ideGraphStatusEl.textContent, /2 pkgs \/ 1 edge/);
+    const svgEl = ideGraphSvgWrapEl.children[0];
+    assert.ok(svgEl && svgEl.tagName === "SVG", "expected <svg> element inside graph wrap");
+    const nodeGroup = svgEl.children[2];
+    const schemaNodeG = nodeGroup.children.find(
+      (g) => g.getAttribute("data-node-id") === "example.com/studio/schema",
+    );
+    assert.ok(schemaNodeG, "expected schema package node in SVG");
+    assert.equal(schemaNodeG.getAttribute("data-file-target"), "/workspace/schema/service.cue");
+    assert.ok(schemaNodeG.classList.contains("ide-graph-node-clickable"));
+
+    // Click SVG schema node -> selects /workspace/schema/service.cue
+    schemaNodeG.dispatch("click");
+    await flushMicrotasks();
+    respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
+    await flushMicrotasks();
+    assert.equal(ideActivePathEl.textContent, "/workspace/schema/service.cue");
+
+    // Switch back to main tab, verify SVG -> JSON hits cache (zero new dep_graph_workspace calls)
+    const mainTabBtn = fakeDocument
+      .getElementById("ide-file-tabs")
+      .children.find((b) => String(b.textContent || "").startsWith("app/main.cue"));
+    assert.ok(mainTabBtn, "expected app/main.cue tab");
+    mainTabBtn.dispatch("click");
+    await flushMicrotasks();
+    respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
+    await flushMicrotasks();
+    const graphCallsBeforeJson = postedRequests.filter(
+      (r) => r.msg.action === "dep_graph_workspace",
+    ).length;
+    fakeDocument.getElementById("btn-ide-graph-json").dispatch("click");
+    await flushMicrotasks();
+    const graphCallsAfterJson = postedRequests.filter(
+      (r) => r.msg.action === "dep_graph_workspace",
+    ).length;
+    assert.equal(
+      graphCallsAfterJson,
+      graphCallsBeforeJson,
+      "SVG -> JSON must reuse cached JSON graph without extra worker request",
+    );
+    assert.equal(ideGraphSvgWrapEl.hidden, true);
+    assert.equal(ideGraphOutputPreEl.hidden, false);
+    assert.match(ideGraphOutputPreEl.textContent, /"node_files"/);
+    assert.equal(ideGraphCopyBtnEl.disabled, false);
+
+    // Mermaid and DOT views
+    fakeDocument.getElementById("btn-ide-graph-mermaid").dispatch("click");
+    const mmdReq = findLastPending("dep_graph_workspace");
+    assert.ok(mmdReq && mmdReq.msg.payload.format === "mermaid");
+    respondLast("dep_graph_workspace", {
+      ok: true,
+      format: "mermaid",
+      output: "graph TD\n  n0[\"example.com/studio/app\"] --> n1[\"example.com/studio/schema\"]\n",
+    });
+    await flushMicrotasks();
+    assert.match(ideGraphOutputPreEl.textContent, /^graph TD/);
+
+    fakeDocument.getElementById("btn-ide-graph-dot").dispatch("click");
+    const dotReq = findLastPending("dep_graph_workspace");
+    assert.ok(dotReq && dotReq.msg.payload.format === "dot");
+    respondLast("dep_graph_workspace", {
+      ok: true,
+      format: "dot",
+      output: "digraph cuesmith_deps {\n  n0 -> n1;\n}\n",
+    });
+    await flushMicrotasks();
+    assert.match(ideGraphOutputPreEl.textContent, /digraph cuesmith_deps/);
+
+    // Switch back to SVG & toggle Include stdlib (stdlib node must NEVER be clickable even if spoofed)
+    fakeDocument.getElementById("btn-ide-graph-svg").dispatch("click");
+    await flushMicrotasks();
+    ideGraphStdlibEl.checked = true;
+    ideGraphStdlibEl.dispatch("change");
+    const stdReq = findLastPending("dep_graph_workspace");
+    assert.ok(stdReq && stdReq.msg.payload.includeStdlib === true);
+    respondLast("dep_graph_workspace", {
+      ok: true,
+      format: "json",
+      graph: {
+        module: "example.com/studio@v0",
+        root: "example.com/studio/app",
+        nodes: [
+          {
+            id: "example.com/studio/app",
+            label: "example.com/studio/app",
+            pkg_name: "app",
+            is_root: true,
+            is_stdlib: false,
+            file_count: 1,
+          },
+          {
+            id: "strings",
+            label: "strings",
+            pkg_name: "strings",
+            is_root: false,
+            is_stdlib: true,
+            file_count: 0,
+          },
+        ],
+        edges: [
+          {
+            from: "example.com/studio/app",
+            to: "strings",
+            is_stdlib: true,
+          },
+        ],
+      },
+      node_files: {
+        "example.com/studio/app": "/workspace/app/main.cue",
+        strings: "/workspace/spoofed.cue",
+      },
+    });
+    await flushMicrotasks();
+    const stdSvg = ideGraphSvgWrapEl.children[0];
+    const stdG = stdSvg.children[2].children.find((g) => g.getAttribute("data-node-id") === "strings");
+    assert.ok(stdG, "expected strings stdlib node");
+    assert.equal(stdG.getAttribute("data-file-target"), null, "stdlib node must never be clickable");
+    assert.equal(stdG.classList.contains("ide-graph-node-clickable"), false);
+
+    // Selecting cue.mod/module.cue falls back to preset defaultPath (/workspace/app/main.cue)
+    const modTabForGraph = fakeDocument
+      .getElementById("ide-file-tabs")
+      .children.find((b) => String(b.textContent || "").startsWith("cue.mod/module.cue"));
+    assert.ok(modTabForGraph);
+    modTabForGraph.dispatch("click");
+    await flushMicrotasks();
+    respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
+    await flushMicrotasks();
+    // Keep ideGraphStdlibEl.checked = true and request DOT so cacheKey (1:dot) misses & sends targetPath
+    fakeDocument.getElementById("btn-ide-graph-dot").dispatch("click");
+    const modGraphReq = findLastPending("dep_graph_workspace");
+    assert.ok(modGraphReq);
+    assert.equal(modGraphReq.msg.payload.targetPath, "/workspace/app/main.cue");
+    assert.equal(modGraphReq.msg.payload.includeStdlib, true);
+    respondLast("dep_graph_workspace", { ok: true, format: "dot", output: "digraph cuesmith_deps {}\n" });
+    await flushMicrotasks();
+
+    // Switching active file to /workspace/schema/service.cue misses app/main.cue cache & sends schema/service.cue
+    ideGraphStdlibEl.checked = false;
+    const schemaTabForGraph = fakeDocument
+      .getElementById("ide-file-tabs")
+      .children.find((b) => String(b.textContent || "").startsWith("schema/service.cue"));
+    assert.ok(schemaTabForGraph);
+    schemaTabForGraph.dispatch("click");
+    await flushMicrotasks();
+    respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
+    await flushMicrotasks();
+    fakeDocument.getElementById("btn-ide-graph-mermaid").dispatch("click");
+    const schemaGraphReq = findLastPending("dep_graph_workspace");
+    assert.ok(schemaGraphReq);
+    assert.equal(schemaGraphReq.msg.payload.targetPath, "/workspace/schema/service.cue");
+    respondLast("dep_graph_workspace", { ok: true, format: "mermaid", output: "graph TD\n  n0[\"schema\"]\n" });
+    await flushMicrotasks();
+
+    // Late-failing stale dep_graph_workspace response must NOT clobber newer success
+    fakeDocument.getElementById("btn-ide-graph-dot").dispatch("click");
+    const staleGraphReq = [...postedRequests].reverse().find(
+      (r) => r.msg.action === "dep_graph_workspace" && !r.replied,
+    );
+    assert.ok(staleGraphReq, "expected initial graph request to make stale");
+    fakeDocument.getElementById("btn-ide-graph-json").dispatch("click");
+    const freshGraphReq = [...postedRequests].reverse().find(
+      (r) => r.msg.action === "dep_graph_workspace" && r.msg.id !== staleGraphReq.msg.id && !r.replied,
+    );
+    assert.ok(freshGraphReq, "expected newer graph request");
+    freshGraphReq.replied = true;
+    freshGraphReq.worker.emit("message", {
+      data: {
+        id: freshGraphReq.msg.id,
+        action: "dep_graph_workspace",
+        result: {
+          ok: true,
+          format: "json",
+          graph: {
+            module: "example.com/studio@v0",
+            root: "example.com/studio/schema",
+            nodes: [
+              {
+                id: "example.com/studio/schema",
+                label: "example.com/studio/schema",
+                pkg_name: "schema",
+                is_root: true,
+                is_stdlib: false,
+                file_count: 1,
+              },
+            ],
+            edges: [],
+          },
+          node_files: { "example.com/studio/schema": "/workspace/schema/service.cue" },
+        },
+        durationMs: 2,
+      },
+    });
+    await flushMicrotasks();
+    assert.ok(ideGraphStatusEl.classList.contains("status-ok"));
+    assert.match(ideGraphOutputPreEl.textContent, /"example\.com\/studio\/schema"/);
+    staleGraphReq.replied = true;
+    staleGraphReq.worker.emit("message", {
+      data: {
+        id: staleGraphReq.msg.id,
+        action: "dep_graph_workspace",
+        result: {
+          ok: false,
+          errors: [{ path: [], kind: "InvalidArg", message: "LATE_STALE_ERROR", line: null, col: null }],
+        },
+        durationMs: 2,
+      },
+    });
+    await flushMicrotasks();
+    assert.ok(ideGraphStatusEl.classList.contains("status-ok"), "late stale graph error must not overwrite status-ok");
+    assert.ok(!ideGraphOutputPreEl.textContent.includes("LATE_STALE_ERROR"));
+    assert.match(ideGraphOutputPreEl.textContent, /"example\.com\/studio\/schema"/);
+
+    // Cache-hit SVG switch while DOT request is in flight must invalidate the in-flight DOT response
+    fakeDocument.getElementById("btn-ide-graph-svg").dispatch("click");
+    await flushMicrotasks();
+    assert.equal(ideGraphSvgWrapEl.hidden, false);
+    assert.equal(ideGraphOutputPreEl.hidden, true);
+    fakeDocument.getElementById("btn-ide-graph-dot").dispatch("click");
+    const inflightDotReq = findLastPending("dep_graph_workspace");
+    assert.ok(inflightDotReq && inflightDotReq.msg.payload.format === "dot");
+    fakeDocument.getElementById("btn-ide-graph-svg").dispatch("click");
+    await flushMicrotasks();
+    assert.equal(ideGraphSvgWrapEl.hidden, false);
+    assert.equal(ideGraphOutputPreEl.hidden, true);
+    inflightDotReq.replied = true;
+    inflightDotReq.worker.emit("message", {
+      data: {
+        id: inflightDotReq.msg.id,
+        action: "dep_graph_workspace",
+        result: { ok: true, format: "dot", output: "digraph STALE_DOT_CLOBBER {}\n" },
+        durationMs: 2,
+      },
+    });
+    await flushMicrotasks();
+    assert.equal(ideGraphSvgWrapEl.hidden, false, "cache-hit SVG must stay visible after late DOT response");
+    assert.equal(ideGraphOutputPreEl.hidden, true, "late DOT response must not reveal pre output");
+    assert.ok(!ideGraphOutputPreEl.textContent.includes("STALE_DOT_CLOBBER"));
+    ideGraphCopyBtnEl.dispatch("click");
+    assert.ok(!copiedTexts[copiedTexts.length - 1].includes("STALE_DOT_CLOBBER"));
 
     // 5g. Stale diff_schemas write-back rejection & SARIF view toggle
     const compatStatusEl = fakeDocument.getElementById("compat-status-pill");
@@ -2312,6 +2675,89 @@ server: port: int & >=1 & <=65535
   );
   assert.equal(dHuge.ok, false);
   assert.equal(dHuge.errors[0].kind, "ResourceLimit");
+}
+
+// 14. dep_graph_workspace (json w/ node_files, stdlib toggle, mermaid, dot, guardrails)
+{
+  const graphFiles = JSON.stringify({
+    "cue.mod/module.cue": "module: \"example.com/demo@v0\"\nlanguage: { version: \"v0.16.0\" }\n",
+    "app/main.cue": "package app\n\nimport (\n  \"strings\"\n  \"example.com/demo/lib\"\n)\n\nout: strings.ToUpper(lib.msg)\n",
+    "lib/lib.cue": "package lib\n\nmsg: \"ok\"\n",
+  });
+
+  const gJson = parse(
+    mod.dep_graph_workspace(graphFiles, "app/main.cue", false, "json"),
+    "dep_graph_workspace json no stdlib",
+  );
+  assert.equal(gJson.ok, true);
+  assert.equal(gJson.format, "json");
+  assert.ok(gJson.graph && Array.isArray(gJson.graph.nodes));
+  assert.equal(gJson.graph.nodes.some((n) => n.id === "strings"), false);
+  assert.equal(gJson.node_files["example.com/demo/lib"], "lib/lib.cue");
+
+  const gStd = parse(
+    mod.dep_graph_workspace(graphFiles, "app/main.cue", true, "json"),
+    "dep_graph_workspace json include_stdlib",
+  );
+  assert.equal(gStd.ok, true);
+  assert.equal(gStd.graph.nodes.some((n) => n.id === "strings" && n.is_stdlib === true), true);
+  assert.equal(gStd.node_files["strings"], undefined);
+
+  const gMmd = parse(
+    mod.dep_graph_workspace(graphFiles, "app/main.cue", true, "mermaid"),
+    "dep_graph_workspace mermaid",
+  );
+  assert.equal(gMmd.ok, true);
+  assert.equal(gMmd.format, "mermaid");
+  assert.ok(gMmd.output.startsWith("graph TD\n"));
+  assert.equal(gMmd.graph, undefined);
+
+  const gDot = parse(
+    mod.dep_graph_workspace(graphFiles, "app/main.cue", false, "dot"),
+    "dep_graph_workspace dot",
+  );
+  assert.equal(gDot.ok, true);
+  assert.equal(gDot.format, "dot");
+  assert.ok(gDot.output.startsWith("digraph "));
+
+  // Explicit syntax error preserves filename
+  const badFiles = JSON.stringify({
+    "cue.mod/module.cue": "module: \"example.com/demo@v0\"\n",
+    "app/main.cue": "package app\nimport \"example.com/demo/bad\"\nx: bad.v\n",
+    "bad/broken.cue": "package bad\nv: {\n",
+  });
+  const gSynErr = parse(
+    mod.dep_graph_workspace(badFiles, "app/main.cue", false, "json"),
+    "dep_graph_workspace syntax error",
+  );
+  assert.equal(gSynErr.ok, false);
+  assert.ok(JSON.stringify(gSynErr.errors).includes("bad/broken.cue"));
+
+  // cue.mod target, duplicate normalized path, invalid format
+  const gCueMod = parse(
+    mod.dep_graph_workspace(graphFiles, "cue.mod/module.cue", false, "json"),
+    "dep_graph_workspace cue.mod reject",
+  );
+  assert.equal(gCueMod.ok, false);
+  assert.equal(gCueMod.errors[0].kind, "InvalidArg");
+
+  const dupFiles = JSON.stringify({
+    "app.cue": "package app\na: 1\n",
+    "./app.cue": "package app\nb: 2\n",
+  });
+  const gDup = parse(
+    mod.dep_graph_workspace(dupFiles, "app.cue", false, "json"),
+    "dep_graph_workspace dup path reject",
+  );
+  assert.equal(gDup.ok, false);
+  assert.equal(gDup.errors[0].kind, "InvalidArg");
+
+  const gBadFmt = parse(
+    mod.dep_graph_workspace(graphFiles, "app/main.cue", false, "svg"),
+    "dep_graph_workspace invalid format",
+  );
+  assert.equal(gBadFmt.ok, false);
+  assert.equal(gBadFmt.errors[0].kind, "InvalidArg");
 }
 
 console.log(

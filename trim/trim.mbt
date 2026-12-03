@@ -88,30 +88,32 @@ fn trim_err(
 }
 
 ///|
-fn split_diff_lines(s : String) -> (Array[String], Bool) {
+fn split_diff_line_spans(s : String) -> (Array[(Int32, Int32)], Bool) {
   if s.is_empty() {
     return ([], false)
   }
-  let lines : Array[String] = []
-  let buf = StringBuilder()
+  let spans : Array[(Int32, Int32)] = []
+  let len = s.length()
+  let mut start : Int32 = 0
   let mut ends_with_nl = false
-  let chars = s.to_array()
-  let len = chars.length()
-  for i, ch in chars {
-    if ch == '\n' {
-      lines.push(buf.to_string())
-      buf.reset()
+  for i in 0..<len {
+    if s.code_unit_at(i) == 10 {
+      spans.push((start, i))
+      start = i + 1
       if i + 1 == len {
         ends_with_nl = true
       }
-    } else {
-      buf.write_char(ch)
     }
   }
   if !ends_with_nl {
-    lines.push(buf.to_string())
+    spans.push((start, len))
   }
-  (lines, ends_with_nl)
+  (spans, ends_with_nl)
+}
+
+///|
+fn line_view(s : String, span : (Int32, Int32)) -> StringView {
+  s.clamped_view(start=span.0, end=span.1)
 }
 
 ///|
@@ -126,31 +128,35 @@ priv struct DiffOp {
   kind : DiffOpKind
   old_idx : Int32
   new_idx : Int32
-  text : String
+  span : (Int32, Int32)
 }
 
 ///|
 fn compute_line_diff_ops(
-  old_lines : Array[String],
-  new_lines : Array[String],
+  original : String,
+  old_spans : Array[(Int32, Int32)],
+  trimmed : String,
+  new_spans : Array[(Int32, Int32)],
 ) -> Array[DiffOp] {
-  let old_len = old_lines.length()
-  let new_len = new_lines.length()
+  let old_len = old_spans.length()
+  let new_len = new_spans.length()
   let mut prefix : Int32 = 0
   while prefix < old_len &&
         prefix < new_len &&
-        old_lines[prefix] == new_lines[prefix] {
+        line_view(original, old_spans[prefix]) ==
+        line_view(trimmed, new_spans[prefix]) {
     prefix += 1
   }
   let mut suffix : Int32 = 0
   while suffix < old_len - prefix &&
         suffix < new_len - prefix &&
-        old_lines[old_len - 1 - suffix] == new_lines[new_len - 1 - suffix] {
+        line_view(original, old_spans[old_len - 1 - suffix]) ==
+        line_view(trimmed, new_spans[new_len - 1 - suffix]) {
     suffix += 1
   }
   let ops : Array[DiffOp] = []
   for i in 0..<prefix {
-    ops.push({ kind: Equal, old_idx: i, new_idx: i, text: old_lines[i], })
+    ops.push({ kind: Equal, old_idx: i, new_idx: i, span: old_spans[i], })
   }
   let mid_old = old_len - prefix - suffix
   let mid_new = new_len - prefix - suffix
@@ -164,7 +170,7 @@ fn compute_line_diff_ops(
         kind: Insert,
         old_idx: prefix,
         new_idx: nj,
-        text: new_lines[nj],
+        span: new_spans[nj],
       })
     }
   } else if mid_new == 0 {
@@ -174,7 +180,7 @@ fn compute_line_diff_ops(
         kind: Delete,
         old_idx: oi,
         new_idx: prefix,
-        text: old_lines[oi],
+        span: old_spans[oi],
       })
     }
   } else if area <= 2_000_000L {
@@ -183,10 +189,11 @@ fn compute_line_diff_ops(
     let dp = Array::make((mid_old + 1) * cols, 0)
     for i = mid_old - 1; i >= 0; i = i - 1 {
       let oi = prefix + i
+      let old_v = line_view(original, old_spans[oi])
       for j = mid_new - 1; j >= 0; j = j - 1 {
         let nj = prefix + j
         let idx = i * cols + j
-        if old_lines[oi] == new_lines[nj] {
+        if old_v == line_view(trimmed, new_spans[nj]) {
           dp[idx] = dp[(i + 1) * cols + (j + 1)] + 1
         } else {
           let down = dp[(i + 1) * cols + j]
@@ -200,8 +207,8 @@ fn compute_line_diff_ops(
     while i < mid_old && j < mid_new {
       let oi = prefix + i
       let nj = prefix + j
-      if old_lines[oi] == new_lines[nj] {
-        ops.push({ kind: Equal, old_idx: oi, new_idx: nj, text: old_lines[oi], })
+      if line_view(original, old_spans[oi]) == line_view(trimmed, new_spans[nj]) {
+        ops.push({ kind: Equal, old_idx: oi, new_idx: nj, span: old_spans[oi], })
         i += 1
         j += 1
       } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
@@ -209,7 +216,7 @@ fn compute_line_diff_ops(
           kind: Delete,
           old_idx: oi,
           new_idx: nj,
-          text: old_lines[oi],
+          span: old_spans[oi],
         })
         i += 1
       } else {
@@ -217,7 +224,7 @@ fn compute_line_diff_ops(
           kind: Insert,
           old_idx: oi,
           new_idx: nj,
-          text: new_lines[nj],
+          span: new_spans[nj],
         })
         j += 1
       }
@@ -228,7 +235,7 @@ fn compute_line_diff_ops(
         kind: Delete,
         old_idx: oi,
         new_idx: prefix + j,
-        text: old_lines[oi],
+        span: old_spans[oi],
       })
       i += 1
     }
@@ -238,7 +245,7 @@ fn compute_line_diff_ops(
         kind: Insert,
         old_idx: prefix + i,
         new_idx: nj,
-        text: new_lines[nj],
+        span: new_spans[nj],
       })
       j += 1
     }
@@ -250,7 +257,7 @@ fn compute_line_diff_ops(
         kind: Delete,
         old_idx: oi,
         new_idx: prefix,
-        text: old_lines[oi],
+        span: old_spans[oi],
       })
     }
     for j in 0..<mid_new {
@@ -259,32 +266,136 @@ fn compute_line_diff_ops(
         kind: Insert,
         old_idx: prefix + mid_old,
         new_idx: nj,
-        text: new_lines[nj],
+        span: new_spans[nj],
       })
     }
   }
   for k in 0..<suffix {
     let oi = old_len - suffix + k
     let nj = new_len - suffix + k
-    ops.push({ kind: Equal, old_idx: oi, new_idx: nj, text: old_lines[oi], })
+    ops.push({ kind: Equal, old_idx: oi, new_idx: nj, span: old_spans[oi], })
   }
   ops
 }
 
 ///|
-/// Computes a deterministic unified diff between `original` and `trimmed` for
-/// `path`. Returns `""` when `original == trimmed`.
-pub fn unified_diff(
+priv struct TrimDiffWriter {
+  buf : StringBuilder
+  mut bytes : Int64
+  max_bytes : Int64?
+  mut exceeded : Bool
+}
+
+///|
+fn TrimDiffWriter::new(max_bytes : Int64?) -> TrimDiffWriter {
+  let exceeded = match max_bytes {
+    Some(m) => m < 0L
+    None => false
+  }
+  { buf: StringBuilder(), bytes: 0L, max_bytes, exceeded, }
+}
+
+///|
+fn trim_char_utf8_len(ch : Char) -> Int64 {
+  let cp = ch.to_int()
+  if cp <= 0x7F {
+    1L
+  } else if cp <= 0x7FF {
+    2L
+  } else if cp <= 0xFFFF {
+    3L
+  } else {
+    4L
+  }
+}
+
+///|
+fn TrimDiffWriter::write_char(self : TrimDiffWriter, ch : Char) -> Unit {
+  if self.exceeded {
+    return
+  }
+  let next = self.bytes + trim_char_utf8_len(ch)
+  match self.max_bytes {
+    Some(m) if next > m => {
+      self.bytes = next
+      self.exceeded = true
+    }
+    _ => {
+      self.bytes = next
+      self.buf.write_char(ch)
+    }
+  }
+}
+
+///|
+fn TrimDiffWriter::write_string(self : TrimDiffWriter, s : String) -> Unit {
+  if self.exceeded {
+    return
+  }
+  match self.max_bytes {
+    Some(m) => {
+      let next = add_utf8_bytes_bounded(self.bytes, s, m)
+      if next > m {
+        self.bytes = next
+        self.exceeded = true
+        return
+      }
+      self.bytes = next
+      self.buf.write_string(s)
+    }
+    None => self.buf.write_string(s)
+  }
+}
+
+///|
+fn TrimDiffWriter::write_span(
+  self : TrimDiffWriter,
+  src : String,
+  span : (Int32, Int32),
+) -> Unit {
+  if self.exceeded {
+    return
+  }
+  let v = line_view(src, span)
+  match self.max_bytes {
+    Some(m) => {
+      let mut total = self.bytes
+      for ch in v {
+        total += trim_char_utf8_len(ch)
+        if total > m {
+          self.bytes = total
+          self.exceeded = true
+          return
+        }
+      }
+      self.bytes = total
+      self.buf.write_view(v)
+    }
+    None => self.buf.write_view(v)
+  }
+}
+
+///|
+fn unified_diff_impl(
+  buf : TrimDiffWriter,
   path : String,
   original : String,
   trimmed : String,
-) -> String {
+) -> Unit {
   if original == trimmed {
-    return ""
+    return
   }
-  let (old_lines, old_nl) = split_diff_lines(original)
-  let (new_lines, new_nl) = split_diff_lines(trimmed)
-  let ops = compute_line_diff_ops(old_lines, new_lines)
+  buf.write_string("--- a/")
+  buf.write_string(path)
+  buf.write_string("\n+++ b/")
+  buf.write_string(path)
+  buf.write_char('\n')
+  if buf.exceeded {
+    return
+  }
+  let (old_spans, old_nl) = split_diff_line_spans(original)
+  let (new_spans, new_nl) = split_diff_line_spans(trimmed)
+  let ops = compute_line_diff_ops(original, old_spans, trimmed, new_spans)
   let context : Int32 = 3
   let change_indices : Array[Int32] = []
   for i, op in ops {
@@ -292,39 +403,39 @@ pub fn unified_diff(
       change_indices.push(i)
     }
   }
-  let buf = StringBuilder()
-  buf.write_string("--- a/")
-  buf.write_string(path)
-  buf.write_string("\n+++ b/")
-  buf.write_string(path)
-  buf.write_char('\n')
   if change_indices.is_empty() {
     // Only trailing newline presence changed.
-    if !old_lines.is_empty() {
-      let last_idx = old_lines.length() - 1
+    if !old_spans.is_empty() {
+      let last_idx = old_spans.length() - 1
       let start_idx = if last_idx >= context { last_idx - context } else { 0 }
       let count = last_idx - start_idx + 1
       let line_num = start_idx + 1
       buf.write_string("@@ -\{line_num},\{count} +\{line_num},\{count} @@\n")
+      if buf.exceeded {
+        return
+      }
       for i in start_idx..<last_idx {
+        if buf.exceeded {
+          return
+        }
         buf.write_char(' ')
-        buf.write_string(old_lines[i])
+        buf.write_span(original, old_spans[i])
         buf.write_char('\n')
       }
       buf.write_char('-')
-      buf.write_string(old_lines[last_idx])
+      buf.write_span(original, old_spans[last_idx])
       buf.write_char('\n')
       if !old_nl {
         buf.write_string("\\ No newline at end of file\n")
       }
       buf.write_char('+')
-      buf.write_string(new_lines[last_idx])
+      buf.write_span(trimmed, new_spans[last_idx])
       buf.write_char('\n')
       if !new_nl {
         buf.write_string("\\ No newline at end of file\n")
       }
     }
-    return buf.to_string()
+    return
   }
   // Group change indices into overlapping/adjacent hunks with 3 lines of context.
   let hunks : Array[(Int32, Int32)] = []
@@ -356,6 +467,9 @@ pub fn unified_diff(
   }
   hunks.push((cur_start, cur_end))
   for hunk in hunks {
+    if buf.exceeded {
+      return
+    }
     let (hs, he) = hunk
     let mut old_count : Int32 = 0
     let mut new_count : Int32 = 0
@@ -399,37 +513,85 @@ pub fn unified_diff(
     buf.write_string(
       "@@ -\{old_start_hdr},\{old_count} +\{new_start_hdr},\{new_count} @@\n",
     )
+    if buf.exceeded {
+      return
+    }
     for i in hs..<=he {
+      if buf.exceeded {
+        return
+      }
       let op = ops[i]
       match op.kind {
         Equal => {
           buf.write_char(' ')
-          buf.write_string(op.text)
+          buf.write_span(original, op.span)
           buf.write_char('\n')
-          if !old_nl && op.old_idx + 1 == old_lines.length() && new_nl {
+          if !old_nl && op.old_idx + 1 == old_spans.length() && new_nl {
             buf.write_string("\\ No newline at end of file\n")
           }
         }
         Delete => {
           buf.write_char('-')
-          buf.write_string(op.text)
+          buf.write_span(original, op.span)
           buf.write_char('\n')
-          if !old_nl && op.old_idx + 1 == old_lines.length() {
+          if !old_nl && op.old_idx + 1 == old_spans.length() {
             buf.write_string("\\ No newline at end of file\n")
           }
         }
         Insert => {
           buf.write_char('+')
-          buf.write_string(op.text)
+          buf.write_span(trimmed, op.span)
           buf.write_char('\n')
-          if !new_nl && op.new_idx + 1 == new_lines.length() {
+          if !new_nl && op.new_idx + 1 == new_spans.length() {
             buf.write_string("\\ No newline at end of file\n")
           }
         }
       }
     }
   }
-  buf.to_string()
+}
+
+///|
+/// Computes a deterministic unified diff between `original` and `trimmed` for
+/// `path`. Returns `""` when `original == trimmed`.
+pub fn unified_diff(
+  path : String,
+  original : String,
+  trimmed : String,
+) -> String {
+  let w = TrimDiffWriter::new(None)
+  unified_diff_impl(w, path, original, trimmed)
+  w.buf.to_string()
+}
+
+///|
+/// Computes a deterministic unified diff between `original` and `trimmed` for
+/// `path` while aborting early once UTF-8 output exceeds `max_output_bytes`.
+pub fn unified_diff_bounded(
+  path : String,
+  original : String,
+  trimmed : String,
+  max_output_bytes : Int32,
+) -> Result[String, @eval.LimitError] {
+  if original == trimmed {
+    return if max_output_bytes < 0 {
+      Err(@eval.LimitError::OutputBytesExceeded(0, max_output_bytes))
+    } else {
+      Ok("")
+    }
+  }
+  let w = TrimDiffWriter::new(Some(max_output_bytes.to_int64()))
+  unified_diff_impl(w, path, original, trimmed)
+  if w.exceeded {
+    let actual = if w.bytes > 2147483647L {
+      2147483647
+    } else {
+      w.bytes.to_int()
+    }
+    Err(@eval.LimitError::OutputBytesExceeded(actual, max_output_bytes))
+  } else {
+    Ok(w.buf.to_string())
+  }
 }
 
 ///|

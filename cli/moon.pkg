@@ -1,5 +1,4 @@
 import {
-  "BigSaltyMan/cuesmith",
   "BigSaltyMan/cuesmith/builtins",
   "BigSaltyMan/cuesmith/codec",
   "BigSaltyMan/cuesmith/compat",

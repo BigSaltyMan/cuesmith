@@ -36,6 +36,7 @@ CONSUMER_TARGETS = ("wasm-gc", "js", "native")
 
 REQUIRED_GIT_ARCHIVE_FILES = (
     ".gitattributes",
+    ".github/workflows/pages.yml",
     ".github/workflows/release.yml",
     "LICENSE",
     "README.md",
@@ -45,6 +46,8 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "cuesmith.mbt",
     "cuesmith_test.mbt",
     "docs/architecture.md",
+    "docs/assets/web-ide-compat.png",
+    "docs/assets/web-ide-ide.png",
     "docs/builtins.md",
     "docs/cli.md",
     "docs/language-support.md",
@@ -56,7 +59,9 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "examples/schema-compat-gate/openapi-v1.yaml",
     "examples/schema-compat-gate/openapi-v2.yaml",
     "examples/web-ide/index.html",
+    "examples/web-ide/README.md",
     "examples/editor-lsp/README.md",
+    "scripts/bench.py",
     "scripts/build_cli.py",
     "scripts/build_studio.py",
     "scripts/test_cli_native.py",

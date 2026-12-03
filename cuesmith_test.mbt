@@ -688,3 +688,63 @@ test "root facade import_openapi_schemas, diff_schema, and diff_schema_values" {
   assert_eq(v_report.old_source, "v1.cue")
   assert_eq(v_report.new_source, "v2.cue")
 }
+
+///|
+test "root facade single-import compat formatting and dependency graph helpers" {
+  let report = @cuesmith.diff_schema(
+    "#S: close({ port: int & >=1 })",
+    "#S: close({ port: int & >=1024, tls?: bool })",
+    options={
+      ..@compat.DiffOptions::default(),
+      old_label: "v1.cue",
+      new_label: "v2.cue",
+    },
+  ).unwrap()
+  let text_rep = @cuesmith.format_compat_text(report)
+  let json_rep = @cuesmith.format_compat_json(report)
+  let md_rep = @cuesmith.format_compat_markdown(report)
+  let sarif_rep = @cuesmith.format_compat_sarif(report)
+  assert_true(text_rep.contains("BREAKING"))
+  assert_true(json_rep.contains("\n  \"compatible\": false"))
+  assert_true(md_rep.contains("## CueSmith Schema Compatibility Report"))
+  assert_true(sarif_rep.contains("\"version\": \"2.1.0\""))
+
+  let mem_files = [
+    ("/mod/cue.mod/module.cue", "module: \"example.com/single@v1\"\n"),
+    (
+      "/mod/app/main.cue",
+      (
+        #|package app
+        #|import (
+        #|  "example.com/single/schema"
+        #|  "strings"
+        #|)
+        #|out: strings.ToLower(schema.#Msg)
+      ),
+    ),
+    ("/mod/schema/schema.cue", "package schema\n#Msg: string\n"),
+  ]
+  let g_no_std = @cuesmith.dep_graph_memory(mem_files, target_dir="/mod/app").unwrap()
+  assert_eq(g_no_std.nodes.length(), 2)
+  assert_eq(g_no_std.edges.length(), 1)
+  let g_std = @cuesmith.dep_graph_memory(
+    mem_files,
+    target_dir="/mod/app",
+    include_stdlib=true,
+  ).unwrap()
+  assert_eq(g_std.nodes.length(), 3)
+  assert_eq(g_std.edges.length(), 2)
+
+  let mmd = @cuesmith.format_dep_graph_mermaid(g_std)
+  let dot = @cuesmith.format_dep_graph_dot(g_std)
+  let gjson = @cuesmith.format_dep_graph_json(g_std)
+  assert_true(mmd.has_prefix("graph TD\n"))
+  assert_true(mmd.contains("-.->"))
+  assert_true(dot.has_prefix("digraph cuesmith_deps {\n"))
+  assert_true(dot.contains("[style=dashed]"))
+  assert_true(gjson.contains("\n  \"module\": \"example.com/single@v1\""))
+
+  assert_true(
+    @cuesmith.dep_graph_memory(mem_files, target_dir="/mod/missing") is Err(_),
+  )
+}

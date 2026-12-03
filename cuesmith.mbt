@@ -288,3 +288,88 @@ pub fn diff_schema_values(
     limits?,
   )
 }
+
+///|
+/// Formats a `@compat.CompatReport` as a human-readable text report.
+pub fn format_compat_text(report : @compat.CompatReport) -> String {
+  @compat.format_text(report)
+}
+
+///|
+/// Formats a `@compat.CompatReport` as deterministic RFC 8259 JSON (default indent 2).
+pub fn format_compat_json(
+  report : @compat.CompatReport,
+  indent? : Int32,
+) -> String {
+  let eff_indent = indent.unwrap_or(2)
+  @compat.format_json(report, indent=eff_indent)
+}
+
+///|
+/// Formats a `@compat.CompatReport` as a GitHub-Flavored Markdown PR summary report.
+pub fn format_compat_markdown(report : @compat.CompatReport) -> String {
+  @compat.format_markdown(report)
+}
+
+///|
+/// Formats a `@compat.CompatReport` as SARIF 2.1.0 JSON (default indent 2).
+pub fn format_compat_sarif(
+  report : @compat.CompatReport,
+  indent? : Int32,
+) -> String {
+  let eff_indent = indent.unwrap_or(2)
+  @compat.format_sarif(report, indent=eff_indent)
+}
+
+///|
+/// Resolves a CUE package against a sandboxed `@modsys.ModuleFs` and builds its
+/// deterministic dependency graph (`@modsys.PackageDepGraph`).
+pub fn dep_graph_package(
+  fs : @modsys.ModuleFs,
+  target_dir : String,
+  pkg_name? : String,
+  cwd~ : String = ".",
+  include_stdlib~ : Bool = false,
+  limits? : @modsys.ModLimits,
+) -> Result[@modsys.PackageDepGraph, Array[@modsys.ModError]] {
+  match @modsys.resolve_package(fs, target_dir, pkg_name?, cwd~, limits?) {
+    Ok(resolved) => Ok(@modsys.build_dep_graph(resolved, include_stdlib~))
+    Err(errs) => Err(errs)
+  }
+}
+
+///|
+/// Resolves a CUE package from in-memory `(path, source)` entries and builds its
+/// deterministic dependency graph (`@modsys.PackageDepGraph`).
+pub fn dep_graph_memory(
+  files : Array[(String, String)],
+  target_dir~ : String = ".",
+  pkg_name? : String,
+  include_stdlib~ : Bool = false,
+  limits? : @modsys.ModLimits,
+) -> Result[@modsys.PackageDepGraph, Array[@modsys.ModError]] {
+  let fs = @modsys.MemoryFs::from_files(files).to_module_fs()
+  dep_graph_package(fs, target_dir, pkg_name?, include_stdlib~, limits?)
+}
+
+///|
+/// Formats a `@modsys.PackageDepGraph` as a Mermaid `graph TD` flowchart.
+pub fn format_dep_graph_mermaid(graph : @modsys.PackageDepGraph) -> String {
+  @modsys.format_graph_mermaid(graph)
+}
+
+///|
+/// Formats a `@modsys.PackageDepGraph` as a Graphviz DOT `digraph cuesmith_deps`.
+pub fn format_dep_graph_dot(graph : @modsys.PackageDepGraph) -> String {
+  @modsys.format_graph_dot(graph)
+}
+
+///|
+/// Formats a `@modsys.PackageDepGraph` as deterministic RFC 8259 JSON (default indent 2).
+pub fn format_dep_graph_json(
+  graph : @modsys.PackageDepGraph,
+  indent? : Int32,
+) -> String {
+  let eff_indent = indent.unwrap_or(2)
+  @modsys.format_graph_json(graph, indent=eff_indent)
+}

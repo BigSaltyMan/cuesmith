@@ -986,14 +986,35 @@ function makeStateBadge(state) {
   return pill;
 }
 
-function copyText(text, btnEl) {
-  if (!navigator.clipboard || !text) {
+const copySeqMap = new WeakMap();
+const copyOrigLabelMap = new WeakMap();
+
+function copyText(text, btnEl, isStillValid) {
+  if (!navigator.clipboard || !text || !btnEl) {
     return;
   }
+  if (!copyOrigLabelMap.has(btnEl)) {
+    copyOrigLabelMap.set(btnEl, btnEl.textContent);
+  }
+  const orig = copyOrigLabelMap.get(btnEl);
+  const nextSeq = (copySeqMap.get(btnEl) || 0) + 1;
+  copySeqMap.set(btnEl, nextSeq);
   navigator.clipboard.writeText(text).then(() => {
-    const orig = btnEl.textContent;
+    if (copySeqMap.get(btnEl) !== nextSeq) {
+      return;
+    }
+    if (typeof isStillValid === "function" && !isStillValid()) {
+      return;
+    }
     btnEl.textContent = "Copied!";
     setTimeout(() => {
+      if (copySeqMap.get(btnEl) !== nextSeq) {
+        return;
+      }
+      if (typeof isStillValid === "function" && !isStillValid()) {
+        btnEl.textContent = orig;
+        return;
+      }
       btnEl.textContent = orig;
     }, 1000);
   }).catch(() => {});
@@ -1167,9 +1188,21 @@ const ideCompletionsListEl = $("ide-completions-list");
 const ideProofBadgeEl = $("ide-proof-badge");
 const ideTrimDiffPreEl = $("ide-trim-diff-pre");
 const ideApplyTrimBtnEl = $("btn-ide-apply-trim");
+const ideGraphStdlibEl = $("ide-graph-stdlib");
+const ideGraphBtnEl = $("btn-ide-graph");
+const ideGraphSvgBtnEl = $("btn-ide-graph-svg");
+const ideGraphMermaidBtnEl = $("btn-ide-graph-mermaid");
+const ideGraphDotBtnEl = $("btn-ide-graph-dot");
+const ideGraphJsonBtnEl = $("btn-ide-graph-json");
+const ideGraphCopyBtnEl = $("btn-ide-graph-copy");
+const ideGraphStatusEl = $("ide-graph-status");
+const ideGraphSvgWrapEl = $("ide-graph-svg-wrap");
+const ideGraphOutputPreEl = $("ide-graph-output-pre");
 
 const IDE_ROOT_URI = "file:///workspace";
 const MAX_IDE_FILES = 64;
+const MAX_GRAPH_SVG_NODES = 48;
+const MAX_GRAPH_SVG_EDGES = 96;
 
 const ideState = {
   files: [],
@@ -1183,6 +1216,14 @@ const ideState = {
   lspWorkerRef: null,
   lspBootstrapped: false,
   bootstrappingPromise: null,
+};
+
+const ideGraphState = {
+  format: "svg",
+  seq: 0,
+  copySeq: 0,
+  cache: Object.create(null),
+  lastCopyText: "",
 };
 
 function pathToUri(path) {
@@ -1464,6 +1505,36 @@ function invalidateIdeTrim() {
   ideApplyTrimBtnEl.disabled = true;
 }
 
+function resolveIdeTargetPath() {
+  const isCueSource = (p) =>
+    typeof p === "string" &&
+    p.endsWith(".cue") &&
+    !p.includes("/cue.mod/") &&
+    !p.startsWith("cue.mod/");
+  const fallbackCueFile = ideState.files.find((f) => f && isCueSource(f.path));
+  if (isCueSource(ideState.activePath)) {
+    return ideState.activePath;
+  }
+  if (isCueSource(ideState.defaultPath) && findIdeFile(ideState.defaultPath)) {
+    return ideState.defaultPath;
+  }
+  if (fallbackCueFile) {
+    return fallbackCueFile.path;
+  }
+  return ideState.activePath || "/workspace";
+}
+
+function invalidateIdeGraph() {
+  ideGraphState.seq += 1;
+  ideGraphState.copySeq += 1;
+  ideGraphState.cache = Object.create(null);
+  ideGraphState.lastCopyText = "";
+  ideGraphCopyBtnEl.disabled = true;
+  if (copyOrigLabelMap.has(ideGraphCopyBtnEl)) {
+    ideGraphCopyBtnEl.textContent = copyOrigLabelMap.get(ideGraphCopyBtnEl);
+  }
+}
+
 function handleIdeWorkerFailure(resp, label) {
   if (resp.timedOut) {
     setPill(ideStatusEl, "err", `${label} Timed Out`);
@@ -1695,7 +1766,9 @@ function onIdeEditorInput() {
   }
   ideState.workspaceRev += 1;
   invalidateIdeTrim();
+  invalidateIdeGraph();
   setPill(ideProofBadgeEl, "idle", "Modified (re-trim)");
+  setPill(ideGraphStatusEl, "idle", "Modified (click Graph)");
   updateIdeCursorReadout();
   debouncedSyncActiveDocChange();
 }
@@ -1715,6 +1788,7 @@ function loadIdePreset(key, { runLsp = true } = {}) {
   ideState.lspWorkerRef = null;
   ideState.lspBootstrapped = false;
   invalidateIdeTrim();
+  invalidateIdeGraph();
 
   const activeFile = findIdeFile(ideState.activePath) || ideState.files[0];
   ideState.activePath = activeFile ? activeFile.path : "/workspace/app/main.cue";
@@ -1727,12 +1801,16 @@ function loadIdePreset(key, { runLsp = true } = {}) {
   ideCompletionsListEl.textContent = "";
   setPill(ideProofBadgeEl, "idle", "Not trimmed");
   ideTrimDiffPreEl.textContent = "";
+  setPill(ideGraphStatusEl, "idle", "Idle");
+  ideGraphSvgWrapEl.textContent = "";
+  ideGraphOutputPreEl.textContent = "";
   renderIdeFileTabs();
   renderIdeDiagnostics();
   renderIdeSymbols([]);
 
   if (runLsp) {
     bootstrapIdeLsp();
+    runIdeGraph();
   }
 }
 
@@ -1762,6 +1840,8 @@ async function addIdeExtraFile() {
   ideState.activePath = newFile.path;
   ideState.workspaceRev += 1;
   invalidateIdeTrim();
+  invalidateIdeGraph();
+  setPill(ideGraphStatusEl, "idle", "Modified (click Graph)");
   ideActivePathEl.textContent = newFile.path;
   ideEditorEl.value = newFile.content;
   renderIdeFileTabs();
@@ -1936,6 +2016,7 @@ async function runIdeFormat() {
       file.version += 1;
       ideState.workspaceRev += 1;
       invalidateIdeTrim();
+      invalidateIdeGraph();
       ideEditorEl.value = edits[0].newText;
       updateIdeCursorReadout();
       await syncActiveDocChange();
@@ -1948,16 +2029,7 @@ async function runIdeFormat() {
 async function runIdeTrim() {
   const startRev = ideState.workspaceRev;
   setPill(ideProofBadgeEl, "running", "Trimming & Proving…");
-  const isCueSource = (p) =>
-    typeof p === "string" && p.endsWith(".cue") && !p.includes("/cue.mod/");
-  const fallbackCueFile = ideState.files.find((f) => f && isCueSource(f.path));
-  const targetPath = isCueSource(ideState.activePath)
-    ? ideState.activePath
-    : isCueSource(ideState.defaultPath) && findIdeFile(ideState.defaultPath)
-      ? ideState.defaultPath
-      : fallbackCueFile
-        ? fallbackCueFile.path
-        : ideState.activePath || "/workspace";
+  const targetPath = resolveIdeTargetPath();
   const resp = await client.call("ide-trim", "trim_workspace", {
     files: ideState.files.map((f) => ({ path: f.path, content: f.content })),
     targetPath,
@@ -2036,6 +2108,7 @@ function applyIdeTrimmed() {
   }
   ideState.workspaceRev += 1;
   invalidateIdeTrim();
+  invalidateIdeGraph();
   const active = findIdeFile(ideState.activePath);
   if (active) {
     ideEditorEl.value = active.content;
@@ -2043,6 +2116,362 @@ function applyIdeTrimmed() {
   }
   setPill(ideProofBadgeEl, "ok", `Applied (${appliedCount} file${appliedCount === 1 ? "" : "s"})`);
   bootstrapIdeLsp();
+  runIdeGraph();
+}
+
+function setIdeGraphFormatButtons(fmt) {
+  const map = {
+    svg: ideGraphSvgBtnEl,
+    mermaid: ideGraphMermaidBtnEl,
+    dot: ideGraphDotBtnEl,
+    json: ideGraphJsonBtnEl,
+  };
+  for (const [k, btn] of Object.entries(map)) {
+    const active = k === fmt;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+}
+
+function shortIdeGraphLabel(rawLabel, isRoot) {
+  const text = String(rawLabel || "");
+  if (text.length <= 28) {
+    return isRoot ? `${text} (root)` : text;
+  }
+  const idx = text.indexOf("/");
+  const compact = idx >= 0 && text.length - idx <= 26 ? `…${text.slice(idx)}` : `${text.slice(0, 25)}…`;
+  return isRoot ? `${compact} (root)` : compact;
+}
+
+function renderIdeGraphSvg(graph, nodeFiles) {
+  ideGraphSvgWrapEl.textContent = "";
+  const nodes = Array.isArray(graph && graph.nodes) ? graph.nodes : [];
+  const edges = Array.isArray(graph && graph.edges) ? graph.edges : [];
+  if (nodes.length === 0) {
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.textContent = "No package dependency nodes found for the active package.";
+    ideGraphSvgWrapEl.appendChild(p);
+    return;
+  }
+  if (nodes.length > MAX_GRAPH_SVG_NODES || edges.length > MAX_GRAPH_SVG_EDGES) {
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.textContent =
+      `Graph has ${nodes.length} nodes and ${edges.length} edges (SVG limit: ${MAX_GRAPH_SVG_NODES} nodes, ${MAX_GRAPH_SVG_EDGES} edges). Switch to Mermaid, DOT, or JSON view.`;
+    ideGraphSvgWrapEl.appendChild(p);
+    return;
+  }
+
+  const rootId = typeof graph.root === "string" ? graph.root : "";
+  const adj = new Map();
+  for (const n of nodes) {
+    adj.set(n.id, []);
+  }
+  for (const e of edges) {
+    if (e && adj.has(e.from) && adj.has(e.to)) {
+      adj.get(e.from).push(e.to);
+    }
+  }
+  const levelMap = new Map();
+  const queue = [];
+  if (rootId && adj.has(rootId)) {
+    levelMap.set(rootId, 0);
+    queue.push(rootId);
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const cur = queue[head++];
+    const nextLvl = (levelMap.get(cur) || 0) + 1;
+    for (const dst of adj.get(cur) || []) {
+      if (!levelMap.has(dst)) {
+        levelMap.set(dst, nextLvl);
+        queue.push(dst);
+      }
+    }
+  }
+  let maxLvl = 0;
+  for (const lvl of levelMap.values()) {
+    if (lvl > maxLvl) {
+      maxLvl = lvl;
+    }
+  }
+  for (const n of nodes) {
+    if (!levelMap.has(n.id)) {
+      levelMap.set(n.id, n.is_stdlib ? maxLvl + 1 : 0);
+    }
+  }
+
+  const columns = new Map();
+  for (const n of nodes) {
+    const col = levelMap.get(n.id) || 0;
+    if (!columns.has(col)) {
+      columns.set(col, []);
+    }
+    columns.get(col).push(n);
+  }
+  const colIndices = Array.from(columns.keys()).sort((a, b) => a - b);
+  let maxRows = 1;
+  for (const arr of columns.values()) {
+    if (arr.length > maxRows) {
+      maxRows = arr.length;
+    }
+  }
+
+  const nodeW = 210;
+  const nodeH = 40;
+  const colGap = 64;
+  const rowGap = 20;
+  const padX = 20;
+  const padY = 20;
+  const svgWidth = Math.max(460, padX * 2 + colIndices.length * nodeW + Math.max(0, colIndices.length - 1) * colGap);
+  const svgHeight = Math.max(130, padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap);
+
+  const posMap = new Map();
+  colIndices.forEach((colKey, colIdx) => {
+    const colNodes = columns.get(colKey);
+    const colHeight = colNodes.length * nodeH + Math.max(0, colNodes.length - 1) * rowGap;
+    const startY = Math.round((svgHeight - colHeight) / 2);
+    const x = padX + colIdx * (nodeW + colGap);
+    colNodes.forEach((n, rowIdx) => {
+      posMap.set(n.id, {
+        node: n,
+        x,
+        y: startY + rowIdx * (nodeH + rowGap),
+      });
+    });
+  });
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "ide-graph-svg");
+  svg.setAttribute("viewBox", `0 0 ${svgWidth} ${svgHeight}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Package dependency graph");
+
+  const defs = document.createElementNS(SVG_NS, "defs");
+  const marker = document.createElementNS(SVG_NS, "marker");
+  marker.setAttribute("id", "ide-graph-arrow");
+  marker.setAttribute("viewBox", "0 0 10 10");
+  marker.setAttribute("refX", "9");
+  marker.setAttribute("refY", "5");
+  marker.setAttribute("markerWidth", "6");
+  marker.setAttribute("markerHeight", "6");
+  marker.setAttribute("orient", "auto");
+  const arrowPath = document.createElementNS(SVG_NS, "path");
+  arrowPath.setAttribute("d", "M 0 1 L 10 5 L 0 9 z");
+  arrowPath.setAttribute("fill", "#8b949e");
+  marker.appendChild(arrowPath);
+  defs.appendChild(marker);
+  svg.appendChild(defs);
+
+  const edgeGroup = document.createElementNS(SVG_NS, "g");
+  for (const e of edges) {
+    const src = posMap.get(e.from);
+    const dst = posMap.get(e.to);
+    if (!src || !dst) {
+      continue;
+    }
+    const x1 = src.x + nodeW;
+    const y1 = src.y + nodeH / 2;
+    const x2 = dst.x;
+    const y2 = dst.y + nodeH / 2;
+    const cx = Math.round((x1 + x2) / 2);
+    const pathEl = document.createElementNS(SVG_NS, "path");
+    const isStdlibEdge = Boolean(dst.node && dst.node.is_stdlib);
+    pathEl.setAttribute(
+      "class",
+      isStdlibEdge ? "ide-graph-edge ide-graph-edge-stdlib" : "ide-graph-edge",
+    );
+    pathEl.setAttribute("d", `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`);
+    pathEl.setAttribute("marker-end", "url(#ide-graph-arrow)");
+    edgeGroup.appendChild(pathEl);
+  }
+  svg.appendChild(edgeGroup);
+
+  const nodeGroup = document.createElementNS(SVG_NS, "g");
+  for (const n of nodes) {
+    const pos = posMap.get(n.id);
+    if (!pos) {
+      continue;
+    }
+    const isRoot = Boolean(rootId && n.id === rootId);
+    const isStdlib = Boolean(n.is_stdlib);
+    const fileTarget =
+      !isStdlib && nodeFiles && typeof nodeFiles[n.id] === "string"
+        ? nodeFiles[n.id]
+        : "";
+    const g = document.createElementNS(SVG_NS, "g");
+    const cls = [
+      "ide-graph-node",
+      isRoot ? "ide-graph-node-root" : isStdlib ? "ide-graph-node-stdlib" : "ide-graph-node-local",
+      fileTarget ? "ide-graph-node-clickable" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    g.setAttribute("class", cls);
+    g.setAttribute("data-node-id", n.id);
+    if (fileTarget) {
+      g.setAttribute("data-file-target", fileTarget);
+      g.setAttribute("tabindex", "0");
+      g.setAttribute("role", "button");
+      g.setAttribute("aria-label", `Open ${fileTarget}`);
+      const openFile = () => {
+        selectIdeFile(fileTarget);
+      };
+      g.addEventListener("click", openFile);
+      g.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          openFile();
+        }
+      });
+    }
+
+    const rect = document.createElementNS(SVG_NS, "rect");
+    rect.setAttribute("x", String(pos.x));
+    rect.setAttribute("y", String(pos.y));
+    rect.setAttribute("width", String(nodeW));
+    rect.setAttribute("height", String(nodeH));
+    g.appendChild(rect);
+
+    const textEl = document.createElementNS(SVG_NS, "text");
+    textEl.setAttribute("class", "ide-graph-node-label");
+    textEl.setAttribute("x", String(pos.x + nodeW / 2));
+    textEl.setAttribute("y", String(pos.y + nodeH / 2));
+    textEl.textContent = shortIdeGraphLabel(n.label || n.id, isRoot);
+    g.appendChild(textEl);
+
+    const titleEl = document.createElementNS(SVG_NS, "title");
+    titleEl.textContent = fileTarget ? `${n.id} (${fileTarget})` : n.id;
+    g.appendChild(titleEl);
+
+    nodeGroup.appendChild(g);
+  }
+  svg.appendChild(nodeGroup);
+  ideGraphSvgWrapEl.appendChild(svg);
+}
+
+function renderIdeGraphResult(res, displayFmt, durationLabel) {
+  ideGraphState.copySeq += 1;
+  if (copyOrigLabelMap.has(ideGraphCopyBtnEl)) {
+    ideGraphCopyBtnEl.textContent = copyOrigLabelMap.get(ideGraphCopyBtnEl);
+  }
+  let nodeCount = 0;
+  let edgeCount = 0;
+  if (displayFmt === "svg") {
+    ideGraphSvgWrapEl.hidden = false;
+    ideGraphOutputPreEl.hidden = true;
+    ideGraphOutputPreEl.textContent = "";
+    const graph = res.graph || { nodes: [], edges: [] };
+    nodeCount = Array.isArray(graph.nodes) ? graph.nodes.length : 0;
+    edgeCount = Array.isArray(graph.edges) ? graph.edges.length : 0;
+    renderIdeGraphSvg(graph, res.node_files || {});
+    ideGraphState.lastCopyText = JSON.stringify(
+      { graph: res.graph, node_files: res.node_files || {} },
+      null,
+      2,
+    );
+  } else {
+    ideGraphSvgWrapEl.hidden = true;
+    ideGraphSvgWrapEl.textContent = "";
+    ideGraphOutputPreEl.hidden = false;
+    if (displayFmt === "json") {
+      const pretty = JSON.stringify(
+        { graph: res.graph, node_files: res.node_files || {} },
+        null,
+        2,
+      );
+      ideGraphOutputPreEl.textContent = pretty;
+      ideGraphState.lastCopyText = pretty;
+      const graph = res.graph || {};
+      nodeCount = Array.isArray(graph.nodes) ? graph.nodes.length : 0;
+      edgeCount = Array.isArray(graph.edges) ? graph.edges.length : 0;
+    } else {
+      const out = typeof res.output === "string" ? res.output : "";
+      ideGraphOutputPreEl.textContent = out;
+      ideGraphState.lastCopyText = out;
+    }
+  }
+  ideGraphCopyBtnEl.disabled = !ideGraphState.lastCopyText;
+  const countSummary =
+    displayFmt === "svg" || displayFmt === "json"
+      ? `${nodeCount} pkg${nodeCount === 1 ? "" : "s"} / ${edgeCount} edge${edgeCount === 1 ? "" : "s"}`
+      : displayFmt.toUpperCase();
+  setPill(ideGraphStatusEl, "ok", `${countSummary} (${durationLabel})`);
+}
+
+async function runIdeGraph({ format } = {}) {
+  const cur = findIdeFile(ideState.activePath);
+  if (cur && cur.content !== ideEditorEl.value) {
+    cur.content = ideEditorEl.value;
+    cur.version += 1;
+    ideState.workspaceRev += 1;
+    invalidateIdeTrim();
+    invalidateIdeGraph();
+  }
+  if (format) {
+    ideGraphState.format = format;
+  }
+  const displayFmt = ideGraphState.format || "svg";
+  setIdeGraphFormatButtons(displayFmt);
+
+  const includeStdlib = Boolean(ideGraphStdlibEl.checked);
+  const startRev = ideState.workspaceRev;
+  const targetPath = resolveIdeTargetPath();
+  const apiFmt = displayFmt === "svg" ? "json" : displayFmt;
+  const reqSeq = ++ideGraphState.seq;
+  const cacheKey = `${startRev}:${targetPath}:${includeStdlib ? 1 : 0}:${apiFmt}`;
+  const cached = ideGraphState.cache[cacheKey];
+  if (cached) {
+    renderIdeGraphResult(cached, displayFmt, "cached");
+    return;
+  }
+
+  ideGraphState.copySeq += 1;
+  ideGraphCopyBtnEl.disabled = true;
+  if (copyOrigLabelMap.has(ideGraphCopyBtnEl)) {
+    ideGraphCopyBtnEl.textContent = copyOrigLabelMap.get(ideGraphCopyBtnEl);
+  }
+  setPill(ideGraphStatusEl, "running", "Graphing…");
+
+  const resp = await client.call("ide-graph", "dep_graph_workspace", {
+    files: ideState.files.map((f) => ({ path: f.path, content: f.content })),
+    targetPath,
+    includeStdlib,
+    format: apiFmt,
+  });
+  if (
+    resp.stale ||
+    reqSeq !== ideGraphState.seq ||
+    startRev !== ideState.workspaceRev
+  ) {
+    return;
+  }
+  if (resp.timedOut) {
+    setPill(ideGraphStatusEl, "err", "Graph Timed Out");
+    ideGraphSvgWrapEl.hidden = true;
+    ideGraphOutputPreEl.hidden = false;
+    ideGraphOutputPreEl.textContent = resp.message || "Dependency graph timed out.";
+    return;
+  }
+  if (resp.interrupted || resp.cancelled) {
+    setPill(ideGraphStatusEl, "warn", "Graph Interrupted");
+    return;
+  }
+  const res = resp.result;
+  if (!res || !res.ok) {
+    setPill(ideGraphStatusEl, "err", "Graph Failed");
+    ideGraphSvgWrapEl.hidden = true;
+    ideGraphOutputPreEl.hidden = false;
+    const errs = res && Array.isArray(res.errors) ? res.errors : [];
+    ideGraphOutputPreEl.textContent =
+      errs.map((e) => `${formatPath(e.path)}: ${e.message}`).join("\n") ||
+      "Failed to build dependency graph.";
+    return;
+  }
+  ideGraphState.cache[cacheKey] = res;
+  renderIdeGraphResult(res, displayFmt, formatMs(resp.durationMs));
 }
 
 idePresetEl.addEventListener("change", () => loadIdePreset(idePresetEl.value));
@@ -2055,6 +2484,25 @@ $("btn-ide-complete").addEventListener("click", () => runIdeComplete());
 $("btn-ide-format").addEventListener("click", () => runIdeFormat());
 $("btn-ide-trim").addEventListener("click", () => runIdeTrim());
 ideApplyTrimBtnEl.addEventListener("click", () => applyIdeTrimmed());
+ideGraphBtnEl.addEventListener("click", () => runIdeGraph());
+ideGraphStdlibEl.addEventListener("change", () => runIdeGraph());
+ideGraphSvgBtnEl.addEventListener("click", () => runIdeGraph({ format: "svg" }));
+ideGraphMermaidBtnEl.addEventListener("click", () => runIdeGraph({ format: "mermaid" }));
+ideGraphDotBtnEl.addEventListener("click", () => runIdeGraph({ format: "dot" }));
+ideGraphJsonBtnEl.addEventListener("click", () => runIdeGraph({ format: "json" }));
+ideGraphCopyBtnEl.addEventListener("click", () => {
+  const capturedSeq = ideGraphState.seq;
+  const capturedCopySeq = ideGraphState.copySeq;
+  const capturedRev = ideState.workspaceRev;
+  copyText(
+    ideGraphState.lastCopyText,
+    ideGraphCopyBtnEl,
+    () =>
+      capturedSeq === ideGraphState.seq &&
+      capturedCopySeq === ideGraphState.copySeq &&
+      capturedRev === ideState.workspaceRev,
+  );
+});
 
 ideEditorEl.addEventListener("input", onIdeEditorInput);
 ideEditorEl.addEventListener("click", updateIdeCursorReadout);

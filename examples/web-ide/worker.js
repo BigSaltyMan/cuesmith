@@ -11,6 +11,7 @@ import {
   lsp_handle_message,
   trim_workspace,
   diff_schemas_api,
+  dep_graph_workspace,
 } from "./cuesmith-studio.js";
 
 function parseEnvelope(raw) {
@@ -124,6 +125,15 @@ function dispatch(action, payload) {
           String(p.oldFormat ?? "auto"),
           String(p.newFormat ?? "auto"),
           String(p.defName ?? ""),
+        ),
+      );
+    case "dep_graph_workspace":
+      return parseEnvelope(
+        dep_graph_workspace(
+          serializeFilesPayload(p),
+          String(p.targetPath ?? ""),
+          Boolean(p.includeStdlib),
+          String(p.format ?? "json"),
         ),
       );
     default:

@@ -52,6 +52,9 @@ jobs:
       - name: Run release packager self-tests
         run: python3 scripts/package_release.py --self-test
 
+      - name: Run benchmark harness self-tests
+        run: python3 scripts/bench.py --self-test
+
       - name: Check packages (wasm-gc)
         run: moon check --frozen --deny-warn --target wasm-gc
 
@@ -172,6 +175,10 @@ jobs:
           "$CUESMITH_BIN" export ./app >/dev/null
           "$CUESMITH_BIN" vet ./app
           "$CUESMITH_BIN" trim --check ./app
+          mmd="$("$CUESMITH_BIN" graph --format mermaid --include-stdlib ./app)"
+          printf '%s\n' "$mmd" | grep -Fq "graph TD"
+          printf '%s\n' "$mmd" | grep -Fq "strings"
+          "$CUESMITH_BIN" graph --format json ./app | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "root" in d and "nodes" in d and len(d["nodes"]) >= 1'
 
       - name: Smoke check examples/multi-pkg-mod (Windows)
         if: runner.os == 'Windows'
@@ -184,6 +191,15 @@ jobs:
             & $env:CUESMITH_BIN vet ./app
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $env:CUESMITH_BIN trim --check ./app
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $mmd = (& $env:CUESMITH_BIN graph --format mermaid --include-stdlib ./app | Out-String)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not ($mmd.Contains("graph TD") -and $mmd.Contains("strings"))) {
+              throw "Unexpected mermaid graph output: $mmd"
+            }
+            $graphJson = (& $env:CUESMITH_BIN graph --format json ./app | Out-String)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $graphJson | python -c 'import json,sys; d=json.load(sys.stdin); assert "root" in d and "nodes" in d and len(d["nodes"]) >= 1'
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location
@@ -203,6 +219,15 @@ jobs:
           "$CUESMITH_BIN" diff-schema --format sarif \
             examples/schema-compat-gate/schema-v1.cue \
             examples/schema-compat-gate/schema-v2.cue >/dev/null
+          set +e
+          md_out="$("$CUESMITH_BIN" diff-schema --format markdown --fail-on-breaking \
+            examples/schema-compat-gate/openapi-v1.yaml \
+            examples/schema-compat-gate/openapi-v2.yaml)"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          printf '%s\n' "$md_out" | grep -Fq "## CueSmith Schema Compatibility Report"
+          printf '%s\n' "$md_out" | grep -Fq "BREAKING"
 
       - name: Smoke check examples/schema-compat-gate (Windows)
         if: runner.os == 'Windows'
@@ -214,6 +239,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $env:CUESMITH_BIN diff-schema --format sarif examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $mdOut = (& $env:CUESMITH_BIN diff-schema --format markdown --fail-on-breaking examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml | Out-String)
+          if ($LASTEXITCODE -ne 1) { throw "Expected exit code 1 for --fail-on-breaking, got $LASTEXITCODE" }
+          if (-not ($mdOut.Contains("## CueSmith Schema Compatibility Report") -and $mdOut.Contains("BREAKING"))) {
+            throw "Unexpected markdown diff-schema output"
+          }
 
       - name: Run differential oracle self-check (Linux / macOS)
         if: runner.os != 'Windows'

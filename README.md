@@ -253,6 +253,10 @@ fn demo_format_and_schema() -> Unit {
 | `@cuesmith.export_json_schema(cue_source, def_name?, limits?, indent?)` | Export CUE definitions/values to JSON Schema Draft 2020-12 |
 | `@cuesmith.diff_schema(old_source, new_source, options?)` | Compare two CUE, JSON Schema, or OpenAPI 3.0/3.1 schemas for backward compatibility (`@compat.CompatReport`) |
 | `@cuesmith.diff_schema_values(old_val, new_val, old_label?, new_label?, limits?)` | Compare two evaluated `@eval.Value` schemas for backward compatibility (`@compat.CompatReport`) |
+| `@cuesmith.format_compat_text(report)` / `format_compat_json(report, indent?)` | Render a `@compat.CompatReport` as human text or deterministic JSON |
+| `@cuesmith.format_compat_markdown(report)` / `format_compat_sarif(report, indent?)` | Render a `@compat.CompatReport` as a GitHub-Flavored Markdown PR summary or SARIF 2.1.0 |
+| `@cuesmith.dep_graph_package(fs, target_dir, pkg_name?, include_stdlib?, limits?)` / `dep_graph_memory(files, target_dir~, ...)` | Resolve and build a `@modsys.PackageDepGraph` from `ModuleFs` or in-memory files |
+| `@cuesmith.format_dep_graph_mermaid(graph)` / `format_dep_graph_dot(graph)` / `format_dep_graph_json(graph, indent?)` | Format a `@modsys.PackageDepGraph` as Mermaid `graph TD`, Graphviz DOT, or RFC 8259 JSON |
 | `@cuesmith.format_value(val)` | Render an evaluated `@eval.Value` as canonical CUE text |
 
 ---
@@ -315,14 +319,40 @@ Core subcommands (see the full [CLI Reference](https://github.com/BigSaltyMan/cu
 
 ## Zero-Backend CueSmith Web IDE
 
-Build the offline static 5-view studio bundle into `_build/web-ide/` (compiles `cmd/studio`'s 12 JS ESM exports and assembles HTML/CSS/Worker assets with zero CDN dependencies):
+- **Live GitHub Pages Demo:** [`https://bigsaltyman.github.io/cuesmith/`](https://bigsaltyman.github.io/cuesmith/) — deployed automatically on every push to `master` by [`.github/workflows/pages.yml`](https://github.com/BigSaltyMan/cuesmith/blob/master/.github/workflows/pages.yml) once GitHub Pages **Source = GitHub Actions** is enabled in repository settings.
+
+Build the offline static 5-view studio bundle locally into `_build/web-ide/` (compiles `cmd/studio`'s 13 JS ESM exports and assembles HTML/CSS/Worker assets with zero CDN dependencies):
 
 ```sh
 python3 scripts/build_studio.py
 python3 -m http.server 8080 --directory _build/web-ide
 ```
 
-Open `http://127.0.0.1:8080/` in any modern browser to explore the Multi-File `cue.mod` IDE (LSP 3.17 & Post-Trim Diff/Equivalence Proof), Schema Diff (Human Report / Markdown PR / SARIF 2.1.0 Audit), Live `vet` & Export, 5-State Lattice Inspector, and JSON Schema ↔ CUE + Guardrail Stress Lab inside a Module Web Worker. See [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) for details and automated Node ESM verification (`python3 scripts/test_studio.py`).
+Open `http://127.0.0.1:8080/` in any modern browser to explore the Multi-File `cue.mod` IDE (LSP 3.17, Post-Trim Diff/Equivalence Proof, and Interactive SVG / Mermaid / DOT / JSON Package Dependency Graph with click-to-jump and `Include stdlib`), Schema Diff (Human Report / Markdown PR / SARIF 2.1.0 Audit), Live `vet` & Export, 5-State Lattice Inspector, and JSON Schema ↔ CUE + Guardrail Stress Lab inside a Module Web Worker. See [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) for details and automated Node ESM verification (`python3 scripts/test_studio.py`).
+
+![CueSmith Web IDE — Multi-File LSP 3.17 Editor & Interactive Package Dependency Graph](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/assets/web-ide-ide.png?raw=true)
+
+![CueSmith Web IDE — OpenAPI Schema Diff & Markdown PR Summary](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/assets/web-ide-compat.png?raw=true)
+
+---
+
+## Native CLI Benchmarks (`scripts/bench.py`)
+
+Measured locally with [`scripts/bench.py`](https://github.com/BigSaltyMan/cuesmith/blob/master/scripts/bench.py) (`python3 scripts/bench.py --runs 7 --markdown`):
+
+- **Methodology:** End-to-end native CLI wall-clock latency (**includes OS process startup**; build time excluded, immutable `examples/` inputs)
+- **Environment:** baseline commit `258ba5b` (Commit 16 CLI binary), OS `Windows-11-10.0.26300-SP0` (`AMD64`), Python `3.14.6`, warmup=2, runs=7
+
+| Workload | Description | Min (ms) | Median (ms) | p95 (ms) | Mean (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `eval` | Evaluate multi-pkg module `./app` to concrete JSON | 35.96 | **38.12** | 42.59 | 38.80 |
+| `vet` | Validate multi-pkg module `./app` constraints | 36.64 | **42.63** | 50.69 | 43.02 |
+| `diff-schema` | OpenAPI v1 vs v2 breaking schema diff (`--format json`) | 39.30 | **41.50** | 53.86 | 42.88 |
+| `trim` | Equivalence-proven trim check on multi-pkg `./app` | 38.12 | **43.35** | 49.62 | 43.59 |
+| `graph` | Resolve package dependency graph JSON (w/ stdlib) | 37.88 | **40.27** | 41.79 | 40.20 |
+| `fmt` | Format CUE source via immutable stdin stream | 31.71 | **33.20** | 36.42 | 33.62 |
+
+Compare against official `cue` if installed on `PATH` via `python3 scripts/bench.py --compare-cue`.
 
 ---
 
@@ -336,12 +366,12 @@ Open `http://127.0.0.1:8080/` in any modern browser to explore the Multi-File `c
 - [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — Multi-package `cue.mod` module with cross-package schema/defaults imports, multi-file unification, and CLI `export`/`vet`/`def`/`export-schema`/`trim`/`graph` workflows.
 - [`examples/schema-compat-gate`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/schema-compat-gate) — OpenAPI 3.0.3 (`openapi-v1.yaml`/`openapi-v2.yaml`) and CUE (`schema-v1.cue`/`schema-v2.cue`) compatibility diffing with Markdown PR summaries & SARIF 2.1.0 CI gate (`testdata/compat/` fixtures included in [`testdata/compat`](https://github.com/BigSaltyMan/cuesmith/tree/master/testdata/compat)).
 - [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp) — VS Code and Neovim 0.10+/0.11+ editor configurations for `cuesmith lsp` (plus canonical session walkthrough in [`testdata/lsp/basic_session.json`](https://github.com/BigSaltyMan/cuesmith/blob/master/testdata/lsp/basic_session.json)).
-- [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — Zero-backend 5-view browser CueSmith Web IDE (Multi-File `cue.mod` LSP 3.17 & Trim Proof, Schema Diff with Human Report / Markdown PR / SARIF 2.1.0, Live `vet`, Lattice Inspector, JSON Schema ↔ CUE & Stress Lab) powered by `cmd/studio`'s 12 ESM exports in a Module Web Worker.
+- [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — Zero-backend 5-view browser CueSmith Web IDE (Multi-File `cue.mod` LSP 3.17, Trim Proof & Package Dependency Graph, Schema Diff with Human Report / Markdown PR / SARIF 2.1.0, Live `vet`, Lattice Inspector, JSON Schema ↔ CUE & Stress Lab) powered by `cmd/studio`'s 13 ESM exports in a Module Web Worker.
 
 ### Reference Documentation
 
 - [Language Support Matrix & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Spec coverage, LSP 3.17 matrix, `EvalLimits` defaults, JSON Schema Draft-07/2020-12 & OpenAPI 3.0/3.1 fail-closed boundaries, `compat/` analyzer, and the 302-vector `cue v0.12.1` oracle summary.
-- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `modsys` graph builder, `compat` Markdown/SARIF 2.1.0 engine, `lsp` 3.17 engine, CLI layering, and the 12-export `cmd/studio` Web Worker Web IDE.
+- [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `modsys` graph builder, `compat` Markdown/SARIF 2.1.0 engine, `lsp` 3.17 engine, CLI layering, and the 13-export `cmd/studio` Web Worker Web IDE.
 - [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 11 stdlib packages.
 - [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`, `graph`, `lsp`), flags, exit codes, structured `vet --json` schema, and atomic writes.
 - [Release Checklist](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — Pre-flight checks, `release_audit.py` & `package_release.py` verification, `mooncakes.io` publish, and 4-platform `v0.1.0` GitHub Release workflow.
@@ -371,9 +401,11 @@ python3 scripts/test_lsp_e2e.py
 python3 scripts/differential_oracle.py --self-test
 python3 scripts/differential_oracle.py --mode self
 
-# 4. Web IDE static bundle & Node ESM acceptance suite
+# 4. Web IDE static bundle, Node ESM acceptance suite, and CLI benchmark
 python3 scripts/build_studio.py
 python3 scripts/test_studio.py
+python3 scripts/bench.py --self-test
+python3 scripts/bench.py --runs 7 --markdown
 
 # 5. Release packager self-tests and full dual-artifact Clean-Source & Mooncakes package release audit
 python3 scripts/package_release.py --self-test

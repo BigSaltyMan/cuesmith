@@ -74,7 +74,7 @@ flowchart TD
 ```text
                        ┌────────────────────┐     ┌────────────────────────┐
                        │    cmd/cuesmith    │     │       cmd/studio       │
-                       │ (native + C11 I/O) │     │  (browser JS/ESM, 12)  │
+                       │ (native + C11 I/O) │     │  (browser JS/ESM, 13)  │
                        └─────────┬──────────┘     └──────┬──────────┬──────┘
                                  │                       │          │
                        ┌─────────▼──────────┐            │          │
@@ -334,7 +334,7 @@ CueSmith implements multi-file package aggregation, `cue.mod/module.cue` module 
 
 1. **Abstract Sandboxed Filesystem (`modsys/modsys.mbt`)**:
    - `ModuleFs { read_file, list_dir, path_kind }` decouples package discovery from OS APIs, allowing identical resolution across native CLI (`cmd/cuesmith`) and deterministic in-memory evaluation (`MemoryFs::new`, `MemoryFs::from_files`, `add_dir`, `add_file`, `add_symlink`, `to_module_fs`).
-   - Root facade helpers `@cuesmith.eval_module_package(fs, target_dir, pkg_name?, expr?, cwd~, limits?)` and `@cuesmith.eval_memory_module(files, target_dir~, pkg_name?, expr?, limits?)` wire `@builtins.default_eval_config` and `@modsys.eval_package` directly.
+   - Root facade helpers `@cuesmith.eval_module_package(fs, target_dir, pkg_name?, expr?, cwd~, limits?)`, `@cuesmith.eval_memory_module(files, target_dir~, pkg_name?, expr?, limits?)`, `@cuesmith.dep_graph_package`, `@cuesmith.dep_graph_memory`, and `@cuesmith.format_dep_graph_{mermaid,dot,json}` wire `@builtins.default_eval_config` and `@modsys` directly for single-import consumers (alongside `@cuesmith.format_compat_{text,json,markdown,sarif}`).
 2. **Module Manifest & Upward Discovery**:
    - `find_module_root` walks ancestor directories from the target directory (or explicit `.cue` file parent) to locate `cue.mod/module.cue`, checking every directory and `cue.mod` entry with `path_kind` so symlinks fail closed immediately.
    - `parse_module_manifest` parses `cue.mod/module.cue` via `@syntax.parse_file` + `@eval.eval_file_with_config`, validating `module` (with optional `@vN` major version suffix) and optional `language.version`.
@@ -444,7 +444,7 @@ The `lsp` package (`BigSaltyMan/cuesmith/lsp`, `lsp/pkg.generated.mbti`) impleme
 
 `cmd/studio` (`cmd/studio/studio.mbt`, `supported_targets = "js"`, `pkgtype(kind: "foreign_library")`) compiles CueSmith's pure-MoonBit engine directly into a standalone ES Module (`cuesmith-studio.js`) executed client-side inside `examples/web-ide/worker.js` with zero backend server and zero external CDN requests.
 
-### 14.1 12 JS ESM Exports & Guardrails (`cmd/studio/studio.mbt`)
+### 14.1 13 JS ESM Exports & Guardrails (`cmd/studio/studio.mbt`)
 
 Every exported function validates cumulative input UTF-8 bytes against `EvalLimits::default().max_source_bytes` (`check_sources_bytes`), bounds serialized JSON responses with `BoundedJsonWriter` against `max_output_bytes` (falling back to `OUTPUT_LIMIT_FALLBACK_JSON`), and sanitizes echoed argument previews (`sanitize_short_arg`):
 
@@ -462,12 +462,13 @@ Every exported function validates cumulative input UTF-8 bytes against `EvalLimi
 | `lsp_handle_message(json_msg)` | `lsp` | Dispatch a JSON-RPC 2.0 / LSP 3.17 message to `studio_lsp_server.handle_json` |
 | `trim_workspace(files_json, target_path)` | `trim`, `modsys`, `syntax` | Trim redundant fields in a virtual file or `cue.mod` package with `proof_verified`, `probes_used`, `removed_paths`, and `unified_diff` |
 | `diff_schemas_api(old_source, new_source, old_format, new_format, def_name)` | `compat`, `codec`, `eval` | Compare OpenAPI 3.0/3.1, CUE, or JSON Schema compatibility and emit structured changes, Human Report, Markdown PR Summary, and SARIF 2.1.0 |
+| `dep_graph_workspace(files_json, target_path, include_stdlib, format)` | `modsys`, `syntax`, `eval` | Resolve a virtual `cue.mod` package dependency graph and emit single-format bounded JSON (`graph` + AST-verified `node_files`), Mermaid, or Graphviz DOT |
 
-### 14.2 5-View Web Worker IDE (`examples/web-ide/`)
+### 14.2 5-View Web Worker IDE (`examples/web-ide/` & `.github/workflows/pages.yml`)
 
-`examples/web-ide/app.js` manages an isolated Module Web Worker (`examples/web-ide/worker.js`) via `PlaygroundWorkerClient` (monotonic per-panel request IDs, per-editor/workspace revision guards so stale async replies are discarded, `8000 ms` watchdog timeout with auto-respawn and sibling-request interruption, and bounded `MAX_AUTO_WORKER_RETRIES = 2`) across 5 interactive views:
+`examples/web-ide/app.js` manages an isolated Module Web Worker (`examples/web-ide/worker.js`) via `PlaygroundWorkerClient` (monotonic per-panel request IDs, per-editor/workspace revision guards so stale async replies are discarded, `8000 ms` watchdog timeout with auto-respawn and sibling-request interruption, and bounded `MAX_AUTO_WORKER_RETRIES = 2`) across 5 interactive views, and is built and deployed continuously via `.github/workflows/pages.yml`:
 
-1. **Multi-File IDE (LSP & Trim)** (`panel-ide`): In-memory `cue.mod` workspaces (`multi_pkg`, `trim_redundant`, `broken_diag`) plus dynamic **Add File**; executes `lsp_reset` + LSP 3.17 (`initialize`, `initialized`, `didOpen`, `didChange`, `publishDiagnostics`, `documentSymbol`, `hover`, cross-file `definition` tab jump, `references`, `completion`, `formatting`) and `trim_workspace` equivalence proof + guarded **Apply Trimmed** entirely in `worker.js`.
+1. **Multi-File IDE (LSP, Trim & Dependency Graph)** (`panel-ide`): In-memory `cue.mod` workspaces (`multi_pkg`, `trim_redundant`, `broken_diag`) plus dynamic **Add File**; executes `lsp_reset`, LSP 3.17 (`initialize`, `initialized`, `didOpen`, `didChange`, `publishDiagnostics`, `documentSymbol`, `hover`, cross-file `definition` tab jump, `references`, `completion`, `formatting`), `trim_workspace` equivalence proof + guarded **Apply Trimmed**, and `dep_graph_workspace` (DOM-safe zero-`innerHTML` SVG with `MAX_GRAPH_SVG_NODES = 48` / `MAX_GRAPH_SVG_EDGES = 96`, click-to-jump verified local nodes, `Include stdlib` toggle, and Mermaid/DOT/JSON views) entirely in `worker.js`.
 2. **Schema Diff & SARIF** (`panel-compat`): Runs `diff_schemas_api` across OpenAPI 3.0/3.1, CUE, and JSON Schema (`Auto`, `cue`, `json-schema`, `openapi`, `-d` def), displaying severity-tagged diffs, summary counts, and a **Human Report** / **Markdown PR** (`#btn-compat-view-markdown`) / **SARIF 2.1.0** toggle.
 3. **Live `vet` & Export** (`panel-vet`): Validates JSON/YAML/CUE payloads with `-d #Def`, `-e` expression extraction, comment-preserving formatting, and JSON/YAML/CUE export.
 4. **Lattice Inspector** (`panel-lattice`): Inspects `Config A` and `Config B` with independent `import`/`let` scopes across all 5 lattice states.

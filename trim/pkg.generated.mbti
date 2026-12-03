@@ -21,6 +21,8 @@ pub fn trim_sources(Array[(String, String)], readonly_sources? : Array[(String, 
 
 pub fn unified_diff(String, String, String) -> String
 
+pub fn unified_diff_bounded(String, String, String, Int32) -> Result[String, @eval.LimitError]
+
 // Errors
 
 // Types and methods

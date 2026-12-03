@@ -253,6 +253,10 @@ fn demo_format_and_schema() -> Unit {
 | `@cuesmith.export_json_schema(cue_source, def_name?, limits?, indent?)` | 将 CUE 定义或值导出为 JSON Schema Draft 2020-12 |
 | `@cuesmith.diff_schema(old_source, new_source, options?)` | 跨 CUE / JSON Schema / OpenAPI 3.0/3.1 比对向后兼容性并返回 `@compat.CompatReport` |
 | `@cuesmith.diff_schema_values(old_val, new_val, old_label?, new_label?, limits?)` | 比对两个已求值的 `@eval.Value` Schema 并返回 `@compat.CompatReport` |
+| `@cuesmith.format_compat_text(report)` / `format_compat_json(report, indent?)` | 将 `@compat.CompatReport` 渲染为人类可读报告或确定性 JSON |
+| `@cuesmith.format_compat_markdown(report)` / `format_compat_sarif(report, indent?)` | 将 `@compat.CompatReport` 渲染为 GitHub-Flavored Markdown PR 摘要或 SARIF 2.1.0 |
+| `@cuesmith.dep_graph_package(fs, target_dir, pkg_name?, include_stdlib?, limits?)` / `dep_graph_memory(files, target_dir~, ...)` | 从 `@modsys.ModuleFs` 或内存文件映射解析并构建 `@modsys.PackageDepGraph` |
+| `@cuesmith.format_dep_graph_mermaid(graph)` / `format_dep_graph_dot(graph)` / `format_dep_graph_json(graph, indent?)` | 将 `@modsys.PackageDepGraph` 渲染为 Mermaid `graph TD`、Graphviz DOT 或 RFC 8259 JSON |
 | `@cuesmith.format_value(val)` | 将求值结果 `@eval.Value` 渲染为规范 CUE 文本 |
 
 ---
@@ -315,14 +319,40 @@ $BIN = (python scripts/build_cli.py).Trim()
 
 ## 零后端浏览器 CueSmith Web IDE
 
-将 `cmd/studio` 的 12 个 JS ESM 导出编译并打包至 `_build/web-ide/`（5 视图工作室，完全离线，无任何外部 CDN 请求）：
+- **GitHub Pages 在线体验：** [`https://bigsaltyman.github.io/cuesmith/`](https://bigsaltyman.github.io/cuesmith/) —— 在仓库 Settings → Pages 将 **Source** 设为 **GitHub Actions** 后，[`.github/workflows/pages.yml`](https://github.com/BigSaltyMan/cuesmith/blob/master/.github/workflows/pages.yml) 会在每次推送到 `master` 时自动构建并发布静态 Web IDE。
+
+在本地将 `cmd/studio` 的 13 个 JS ESM 导出编译并打包至 `_build/web-ide/`（5 视图工作室，完全离线，无任何外部 CDN 请求）：
 
 ```sh
 python3 scripts/build_studio.py
 python3 -m http.server 8080 --directory _build/web-ide
 ```
 
-使用任意现代浏览器访问 `http://127.0.0.1:8080/`，即可在 Module Web Worker 中体验多文件 `cue.mod` IDE（LSP 3.17 与裁剪后统一 Diff/等价自证）、跨格式 Schema Diff（人类可读报告 / Markdown PR / SARIF 2.1.0 审计）、实时 `vet` 与导出、5 状态值格收敛检视器以及 JSON Schema ↔ CUE 护栏压测实验室。详情与自动化 Node ESM 验收测试（`python3 scripts/test_studio.py`）见 [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)。
+使用任意现代浏览器访问 `http://127.0.0.1:8080/`，即可在 Module Web Worker 中体验多文件 `cue.mod` IDE（LSP 3.17、裁剪后统一 Diff/等价自证以及交互式 SVG / Mermaid / DOT / JSON 包依赖图与 `Include stdlib` / 点击跳转）、跨格式 Schema Diff（人类可读报告 / Markdown PR / SARIF 2.1.0 审计）、实时 `vet` 与导出、5 状态值格收敛检视器以及 JSON Schema ↔ CUE 护栏压测实验室。详情与自动化 Node ESM 验收测试（`python3 scripts/test_studio.py`）见 [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)。
+
+![CueSmith Web IDE — 多文件 LSP 3.17 编辑器与交互式包依赖图](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/assets/web-ide-ide.png?raw=true)
+
+![CueSmith Web IDE — OpenAPI Schema Diff 与 Markdown PR 摘要](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/assets/web-ide-compat.png?raw=true)
+
+---
+
+## 原生 CLI 基准测试（`scripts/bench.py`）
+
+使用 [`scripts/bench.py`](https://github.com/BigSaltyMan/cuesmith/blob/master/scripts/bench.py) 实测（`python3 scripts/bench.py --runs 7 --markdown`）：
+
+- **测量口径：** 原生 CLI 端到端挂钟耗时（**包含操作系统进程启动开销**；不含编译构建时间，使用只读 `examples/` 夹具）
+- **实测环境：** 基线提交 `258ba5b`（Commit 16 CLI 可执行文件），OS `Windows-11-10.0.26300-SP0`（`AMD64`），Python `3.14.6`，warmup=2，runs=7
+
+| 工作负载 | 说明 | 最小值 (ms) | 中位数 (ms) | p95 (ms) | 均值 (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `eval` | 求值多包模块 `./app` 为具体 JSON | 35.96 | **38.12** | 42.59 | 38.80 |
+| `vet` | 校验多包模块 `./app` 约束 | 36.64 | **42.63** | 50.69 | 43.02 |
+| `diff-schema` | OpenAPI v1/v2 破坏性变更 diff（`--format json`） | 39.30 | **41.50** | 53.86 | 42.88 |
+| `trim` | 对 `./app` 执行等价自证 `trim --check` | 38.12 | **43.35** | 49.62 | 43.59 |
+| `graph` | 解析并输出含标准库的包依赖图 JSON | 37.88 | **40.27** | 41.79 | 40.20 |
+| `fmt` | 通过只读 stdin 格式化 CUE 源码 | 31.71 | **33.20** | 36.42 | 33.62 |
+
+若本地 `PATH` 中安装了官方 `cue`，可通过 `python3 scripts/bench.py --compare-cue` 输出同口径对比表。
 
 ---
 
@@ -336,12 +366,12 @@ python3 -m http.server 8080 --directory _build/web-ide
 - [`examples/multi-pkg-mod`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/multi-pkg-mod) — 多包 `cue.mod` 模块示例，展示跨包 Schema/默认值导入、同包多文件统一以及 CLI `export`/`vet`/`def`/`export-schema`/`trim`/`graph` 工作流。
 - [`examples/schema-compat-gate`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/schema-compat-gate) — OpenAPI 3.0.3（`openapi-v1.yaml`/`openapi-v2.yaml`）与 CUE（`schema-v1.cue`/`schema-v2.cue`）兼容性 diff、Markdown PR 摘要及 SARIF 2.1.0 CI 门禁示例（配套跨格式测试夹具位于 [`testdata/compat`](https://github.com/BigSaltyMan/cuesmith/tree/master/testdata/compat)）。
 - [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp) — `cuesmith lsp` 的 VS Code 与 Neovim 0.10+/0.11+ 编辑器接入配置（标准协议会话参考见 [`testdata/lsp/basic_session.json`](https://github.com/BigSaltyMan/cuesmith/blob/master/testdata/lsp/basic_session.json)）。
-- [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — 基于 `cmd/studio` 12 个 ESM 导出与 Module Web Worker 的零后端 5 视图浏览器 CueSmith Web IDE（多文件 `cue.mod` LSP 3.17 与裁剪自证、Schema Diff 人类报告 / Markdown PR / SARIF 2.1.0、实时 `vet`、值格检视器、JSON Schema ↔ CUE 与压测实验室）。
+- [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) — 基于 `cmd/studio` 13 个 ESM 导出与 Module Web Worker 的零后端 5 视图浏览器 CueSmith Web IDE（多文件 `cue.mod` LSP 3.17、裁剪自证与包依赖图、Schema Diff 人类报告 / Markdown PR / SARIF 2.1.0、实时 `vet`、值格检视器、JSON Schema ↔ CUE 与压测实验室）。
 
 ### 参考文档
 
 - [语言支持矩阵与安全护栏](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — CUE 规范覆盖度、LSP 3.17 支持矩阵、`EvalLimits` 默认值、JSON Schema Draft-07/2020-12 与 OpenAPI 3.0/3.1 fail-closed 边界、`compat/` 分析器，以及 302 条 `cue v0.12.1` 差分预言机统计。
-- [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`modsys` 依赖图构建器、`compat` Markdown/SARIF 2.1.0 引擎、`lsp` 3.17 引擎、CLI 分层架构以及 12 导出 `cmd/studio` Web Worker Web IDE。
+- [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`modsys` 依赖图构建器、`compat` Markdown/SARIF 2.1.0 引擎、`lsp` 3.17 引擎、CLI 分层架构以及 13 导出 `cmd/studio` Web Worker Web IDE。
 - [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 11 个标准库包的精确签名与边界语义。
 - [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令（`eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`、`graph`、`lsp`）、选项、退出码、`vet --json` 输出格式与原子写回。
 - [发布检查清单](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — `v0.1.0` 发布前基线检查、`release_audit.py` / `package_release.py` 自检、`mooncakes.io` 发布与 4 平台 GitHub Release 流程。
@@ -371,9 +401,11 @@ python3 scripts/test_lsp_e2e.py
 python3 scripts/differential_oracle.py --self-test
 python3 scripts/differential_oracle.py --mode self
 
-# 4. Web IDE 静态包构建与 Node ESM 验收测试
+# 4. Web IDE 静态包构建、Node ESM 验收测试与 CLI 基准测试
 python3 scripts/build_studio.py
 python3 scripts/test_studio.py
+python3 scripts/bench.py --self-test
+python3 scripts/bench.py --runs 7 --markdown
 
 # 5. 发布打包器自检与双产物 Clean-Source / Mooncakes 发布包全量审计
 python3 scripts/package_release.py --self-test

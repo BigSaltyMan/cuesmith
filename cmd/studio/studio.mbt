@@ -2856,6 +2856,403 @@ pub fn diff_schemas_api(
 }
 
 ///|
+priv enum StudioGraphFormat {
+  StudioGraphJson
+  StudioGraphMermaid
+  StudioGraphDot
+}
+
+///|
+fn parse_studio_graph_format(
+  raw : String,
+) -> Result[StudioGraphFormat, Array[@eval.CueError]] {
+  let norm = ascii_lower(trim_ws(raw))
+  match norm {
+    "" | "json" => Ok(StudioGraphJson)
+    "mermaid" => Ok(StudioGraphMermaid)
+    "dot" => Ok(StudioGraphDot)
+    _ => {
+      let preview = sanitize_short_arg(raw, MAX_DIAG_ARG_CHARS)
+      Err([
+        @eval.CueError::new(
+          InvalidArg,
+          "unsupported graph format `\{preview}` (expected \"json\", \"mermaid\", or \"dot\")",
+        ),
+      ])
+    }
+  }
+}
+
+///|
+fn is_cue_mod_path(norm_path : String) -> Bool {
+  norm_path == "cue.mod" ||
+  norm_path.has_prefix("cue.mod/") ||
+  norm_path.has_suffix("/cue.mod") ||
+  norm_path.contains("/cue.mod/")
+}
+
+///|
+fn studio_dep_node_id(dep : @eval.PackageUnit) -> String {
+  if dep.import_path.is_empty() {
+    return "<pkg>:" + dep.pkg_name
+  }
+  if dep.import_path.contains(":") || dep.pkg_name.is_empty() {
+    return dep.import_path
+  }
+  let mut last_slash : Int32 = -1
+  let chars = dep.import_path.to_array()
+  for i, ch in chars {
+    if ch == '/' {
+      last_slash = i
+    }
+  }
+  let tail_buf = StringBuilder()
+  for i in (last_slash + 1)..<chars.length() {
+    tail_buf.write_char(chars[i])
+  }
+  let tail = tail_buf.to_string()
+  if dep.pkg_name == tail {
+    dep.import_path
+  } else {
+    "\{dep.import_path}:\{dep.pkg_name}"
+  }
+}
+
+///|
+fn strip_import_qualifier(raw : String) -> String {
+  let chars = raw.to_array()
+  let buf = StringBuilder()
+  for ch in chars {
+    if ch == ':' {
+      break
+    }
+    buf.write_char(ch)
+  }
+  buf.to_string()
+}
+
+///|
+fn candidate_dep_dirs(
+  manifest : @modsys.ModuleManifest?,
+  dep_base : String,
+) -> Array[String] {
+  let dirs : Array[String] = []
+  match manifest {
+    Some(m) => {
+      if !m.import_prefix.is_empty() {
+        if dep_base == m.import_prefix {
+          dirs.push(normalize_ws_path(m.root_dir))
+        } else if dep_base.has_prefix("\{m.import_prefix}/") {
+          let rel = dep_base.unsafe_substring(
+            start=m.import_prefix.length() + 1,
+            end=dep_base.length(),
+          )
+          dirs.push(join_ws_path(normalize_ws_path(m.root_dir), rel))
+        }
+      }
+      let root = normalize_ws_path(m.root_dir)
+      for bucket in ["pkg", "gen", "usr"] {
+        dirs.push(join_ws_path(root, "cue.mod/\{bucket}/\{dep_base}"))
+      }
+    }
+    None => ()
+  }
+  dirs
+}
+
+///|
+fn basename_of_norm(norm_path : String) -> String {
+  let chars = norm_path.to_array()
+  let mut last_slash = -1
+  for i, ch in chars {
+    if ch == '/' {
+      last_slash = i
+    }
+  }
+  if last_slash < 0 {
+    return norm_path
+  }
+  let buf = StringBuilder()
+  for i in (last_slash + 1)..<chars.length() {
+    buf.write_char(chars[i])
+  }
+  buf.to_string()
+}
+
+///|
+fn is_studio_loadable_cue_file(norm_path : String) -> Bool {
+  let base = basename_of_norm(norm_path)
+  !base.has_prefix(".") &&
+  base.has_suffix(".cue") &&
+  !base.has_suffix("_tool.cue")
+}
+
+///|
+fn collect_verified_node_files(
+  resolved : @modsys.ResolvedPackageGraph,
+  dep_graph : @modsys.PackageDepGraph,
+  file_map : Map[String, String],
+) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let sorted_paths : Array[String] = []
+  for p, _ in file_map {
+    sorted_paths.push(p)
+  }
+  sorted_paths.sort()
+
+  // Root package -> earliest deterministic root source file in file_map
+  let root_candidates : Array[String] = []
+  for rf in resolved.root.files {
+    let norm = normalize_ws_path(rf.path)
+    if file_map.contains(norm) {
+      root_candidates.push(norm)
+    }
+  }
+  root_candidates.sort()
+  if !root_candidates.is_empty() {
+    out.push((dep_graph.root_id, root_candidates[0]))
+  }
+
+  // Dependency packages -> verified by @modsys directory precedence, loadable
+  // entry rules (skipping hidden dot-files and *_tool.cue), and AST package_clause
+  let seen_ids : Map[String, Bool] = Map([])
+  seen_ids[dep_graph.root_id] = true
+  for dep in resolved.deps {
+    let nid = studio_dep_node_id(dep)
+    if seen_ids.contains(nid) {
+      continue
+    }
+    let dep_base = strip_import_qualifier(dep.import_path)
+    let dirs = candidate_dep_dirs(resolved.manifest, dep_base)
+    if dirs.is_empty() {
+      continue
+    }
+    let mut matched : String? = None
+    // Follow @modsys resolution precedence strictly (local -> cue.mod/pkg -> gen -> usr):
+    // inspect the first directory in `dirs` that exists in `file_map`.
+    for cand_dir in dirs {
+      if !dir_contains_files_in_map(file_map, cand_dir) {
+        continue
+      }
+      for p in sorted_paths {
+        if !is_studio_loadable_cue_file(p) {
+          continue
+        }
+        let pdir = parent_dir_of_norm(p).unwrap_or(".")
+        if pdir != cand_dir {
+          continue
+        }
+        match file_map.get(p) {
+          Some(content) =>
+            match @syntax.parse_file(content) {
+              Ok(ast) => {
+                let pkg = match ast.package_clause {
+                  Some(pc) => pc.name
+                  None => ""
+                }
+                if pkg == dep.pkg_name {
+                  matched = Some(p)
+                  break
+                }
+              }
+              Err(_) => ()
+            }
+          None => ()
+        }
+      }
+      break
+    }
+    match matched {
+      Some(file_path) => {
+        seen_ids[nid] = true
+        out.push((nid, file_path))
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+/// Resolves a CUE package dependency graph from `files_json` and returns
+/// either canonical JSON graph + verified `node_files` map, Mermaid, or DOT.
+#export_name("dep_graph_workspace")
+pub fn dep_graph_workspace(
+  files_json : String,
+  target_path : String,
+  include_stdlib : Bool,
+  format : String,
+) -> String {
+  let limits = @eval.EvalLimits::default()
+  match check_sources_bytes([files_json, target_path, format], limits) {
+    Err(errs) => return json_error_envelope(errs, limits)
+    Ok(_) => ()
+  }
+  if contains_nul(target_path) {
+    return json_single_error(
+      InvalidArg,
+      "target_path must not contain NUL byte",
+      limits,
+    )
+  }
+  let trimmed_target = trim_ws(target_path)
+  if trimmed_target.is_empty() {
+    return json_single_error(
+      InvalidArg,
+      "target_path must not be empty",
+      limits,
+    )
+  }
+  let fmt = match parse_studio_graph_format(format) {
+    Ok(f) => f
+    Err(errs) => return json_error_envelope(errs, limits)
+  }
+  let entries = match
+    parse_workspace_files(files_json, [target_path, format], limits) {
+    Ok(e) => e
+    Err(errs) => return json_error_envelope(errs, limits)
+  }
+  let mem = @modsys.MemoryFs::new()
+  let file_map : Map[String, String] = Map([])
+  for entry in entries {
+    let norm_p = normalize_ws_path(entry.0)
+    if file_map.contains(norm_p) {
+      let preview = sanitize_short_arg(norm_p, MAX_DIAG_ARG_CHARS)
+      return json_single_error(
+        InvalidArg,
+        "duplicate normalized workspace file path `\{preview}`",
+        limits,
+      )
+    }
+    mem.add_file(norm_p, entry.1)
+    file_map[norm_p] = entry.1
+  }
+  let norm_target = normalize_ws_path(trimmed_target)
+  if is_cue_mod_path(norm_target) {
+    let preview = sanitize_short_arg(trimmed_target, MAX_DIAG_ARG_CHARS)
+    return json_single_error(
+      InvalidArg,
+      "target_path `\{preview}` points inside cue.mod metadata; select a CUE source file or package directory",
+      limits,
+    )
+  }
+  let fs = mem.to_module_fs()
+  let mod_limits : @modsys.ModLimits = {
+    ..@modsys.ModLimits::default(),
+    eval_limits: limits,
+  }
+  let resolved_res : Result[@modsys.ResolvedPackageGraph, Array[@eval.CueError]] = match
+    file_map.get(norm_target) {
+    Some(content) =>
+      match @syntax.parse_file(content) {
+        Err(syn_err) =>
+          Err([
+            @eval.CueError::new(
+              SyntaxError,
+              syn_err.message(),
+              span=syn_err.span(),
+            ).with_prefix(norm_target),
+          ])
+        Ok(ast) => {
+          let pkg_name_opt = match ast.package_clause {
+            Some(pc) => Some(pc.name)
+            None => None
+          }
+          let parent = parent_dir_of_norm(norm_target).unwrap_or(".")
+          match
+            @modsys.resolve_package(
+              fs,
+              parent,
+              pkg_name?=pkg_name_opt,
+              limits=mod_limits,
+            ) {
+            Ok(r) => Ok(r)
+            Err(errs) => Err(errs.map(fn(e) { e.to_cue_error() }))
+          }
+        }
+      }
+    None =>
+      match (fs.path_kind)(norm_target) {
+        Ok(Dir) if dir_contains_files_in_map(file_map, norm_target) =>
+          match @modsys.resolve_package(fs, norm_target, limits=mod_limits) {
+            Ok(r) => Ok(r)
+            Err(errs) => Err(errs.map(fn(e) { e.to_cue_error() }))
+          }
+        _ => {
+          let preview = sanitize_short_arg(trimmed_target, MAX_DIAG_ARG_CHARS)
+          Err([
+            @eval.CueError::new(
+              InvalidArg,
+              "target_path `\{preview}` matches no file or directory in workspace",
+            ),
+          ])
+        }
+      }
+  }
+  let resolved = match resolved_res {
+    Ok(r) => r
+    Err(errs) => return json_error_envelope(errs, limits)
+  }
+  let dep_graph = @modsys.build_dep_graph(resolved, include_stdlib~)
+  let w = BoundedJsonWriter::new(limits)
+  match fmt {
+    StudioGraphJson => {
+      let graph_json = match
+        @modsys.format_graph_json_bounded(
+          dep_graph,
+          limits.max_output_bytes,
+          indent=0,
+        ) {
+        Ok(s) => s
+        Err(limit_err) =>
+          return json_single_error(ResourceLimit, limit_err.message(), limits)
+      }
+      let node_files = collect_verified_node_files(
+        resolved, dep_graph, file_map,
+      )
+      w.write_raw_string("{\"ok\":true,\"format\":\"json\",\"graph\":")
+      w.write_raw_string(graph_json)
+      w.write_raw_string(",\"node_files\":{")
+      for i, pair in node_files {
+        if w.exceeded {
+          break
+        }
+        if i > 0 {
+          w.write_raw_char(',')
+        }
+        w.write_json_string(pair.0)
+        w.write_raw_char(':')
+        w.write_json_string(pair.1)
+      }
+      w.write_raw_string("}}")
+    }
+    StudioGraphMermaid => {
+      let mmd = match
+        @modsys.format_graph_mermaid_bounded(dep_graph, limits.max_output_bytes) {
+        Ok(s) => s
+        Err(limit_err) =>
+          return json_single_error(ResourceLimit, limit_err.message(), limits)
+      }
+      w.write_raw_string("{\"ok\":true,\"format\":\"mermaid\",\"output\":")
+      w.write_json_string(mmd)
+      w.write_raw_char('}')
+    }
+    StudioGraphDot => {
+      let dot = match
+        @modsys.format_graph_dot_bounded(dep_graph, limits.max_output_bytes) {
+        Ok(s) => s
+        Err(limit_err) =>
+          return json_single_error(ResourceLimit, limit_err.message(), limits)
+      }
+      w.write_raw_string("{\"ok\":true,\"format\":\"dot\",\"output\":")
+      w.write_json_string(dot)
+      w.write_raw_char('}')
+    }
+  }
+  w.finish()
+}
+
+///|
 test "whitebox format_cue_with_limits aborts on nested unindented short comments exceeding small max_output_bytes" {
   let small_sb = StringBuilder()
   for _ in 0..<20 {

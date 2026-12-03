@@ -551,6 +551,110 @@ body {
   background: rgba(88, 166, 255, 0.08);
 }
 
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.checkbox-label input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.btn.is-active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+.ide-graph-svg-wrap {
+  padding: 10px;
+  background: var(--bg);
+  border-radius: 6px;
+  min-height: 150px;
+  max-height: 280px;
+  overflow: auto;
+}
+
+.ide-graph-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.ide-graph-edge {
+  stroke: var(--border);
+  stroke-width: 1.5;
+  fill: none;
+}
+
+.ide-graph-edge-stdlib {
+  stroke-dasharray: 4 3;
+  opacity: 0.72;
+}
+
+.ide-graph-node rect {
+  rx: 7;
+  ry: 7;
+  fill: var(--surface);
+  stroke: var(--border);
+  stroke-width: 1.4;
+}
+
+.ide-graph-node-root rect {
+  fill: var(--accent-bg);
+  stroke: var(--accent);
+  stroke-width: 1.8;
+}
+
+.ide-graph-node-local rect {
+  fill: var(--surface-alt);
+  stroke: var(--ok);
+}
+
+.ide-graph-node-stdlib rect {
+  fill: var(--surface);
+  stroke: var(--border);
+  stroke-dasharray: 3 2;
+}
+
+.ide-graph-node-clickable {
+  cursor: pointer;
+}
+
+.ide-graph-node-clickable:hover rect {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.ide-graph-node-label {
+  fill: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  dominant-baseline: middle;
+  text-anchor: middle;
+}
+
+.ide-graph-node-stdlib .ide-graph-node-label {
+  fill: var(--text-muted);
+}
+
+.ide-graph-pre {
+  min-height: 150px;
+  max-height: 260px;
+}
+
 .btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
