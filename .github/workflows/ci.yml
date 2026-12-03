@@ -244,6 +244,7 @@ jobs:
           if (-not ($mdOut.Contains("## CueSmith Schema Compatibility Report") -and $mdOut.Contains("BREAKING"))) {
             throw "Unexpected markdown diff-schema output"
           }
+          exit 0
 
       - name: Run differential oracle self-check (Linux / macOS)
         if: runner.os != 'Windows'

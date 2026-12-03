@@ -29,6 +29,17 @@ def expected_binary_path(root: Path, mode: str) -> Path:
     return root / "_build" / "native" / mode / "build" / "cmd" / "cuesmith" / exe
 
 
+def candidate_binary_paths(
+    root: Path, mode: str, *, is_windows: bool | None = None
+) -> tuple[Path, ...]:
+    if is_windows is None:
+        is_windows = os.name == "nt"
+    build_dir = root / "_build" / "native" / mode / "build" / "cmd" / "cuesmith"
+    if is_windows:
+        return (build_dir / "cuesmith.exe",)
+    return (build_dir / "cuesmith", build_dir / "cuesmith.exe")
+
+
 def _is_junction(path: Path) -> bool:
     isjunction = getattr(os.path, "isjunction", None)
     return bool(isjunction(path)) if isjunction is not None else False
@@ -408,11 +419,13 @@ def build_cli(debug: bool = False, out_path: Path | str | None = None) -> Path:
     root = repo_root()
     mode = "debug" if debug else "release"
     target_bin = expected_binary_path(root, mode)
+    candidates = candidate_binary_paths(root, mode)
 
     # Remove any prior output binary so this build is guaranteed to link a fresh
     # executable rather than silently reusing a stale artifact.
-    if target_bin.exists():
-        target_bin.unlink()
+    for cand in candidates:
+        if cand.exists():
+            cand.unlink()
 
     build_start = time.time()
     cmd = ["moon", "build", "--target", "native"]
@@ -436,22 +449,30 @@ def build_cli(debug: bool = False, out_path: Path | str | None = None) -> Path:
             sys.stderr.write(proc.stderr)
         raise SystemExit(f"moon build failed with exit code {proc.returncode}")
 
-    if not target_bin.is_file():
+    produced_bin: Path | None = None
+    for cand in candidates:
+        if cand.is_file():
+            produced_bin = cand
+            break
+    if produced_bin is None:
+        checked = ", ".join(str(c) for c in candidates)
         raise SystemExit(
-            f"expected native binary was not produced at: {target_bin}"
+            f"expected native binary was not produced at any candidate path: {checked}"
         )
 
-    mtime = target_bin.stat().st_mtime
+    mtime = produced_bin.stat().st_mtime
     # Allow 2 seconds of filesystem timestamp granularity slack.
     if mtime + 2.0 < build_start:
         raise SystemExit(
-            f"binary at {target_bin} appears stale "
+            f"binary at {produced_bin} appears stale "
             f"(mtime={mtime:.3f} < build_start={build_start:.3f})"
         )
 
-    resolved = target_bin.resolve()
+    resolved = produced_bin.resolve()
     if validated_out is not None:
         return safe_copy_executable(resolved, validated_out)
+    if os.name != "nt" and resolved != target_bin.resolve():
+        return safe_copy_executable(resolved, target_bin)
 
     return resolved
 
@@ -474,6 +495,13 @@ def run_self_tests() -> None:
     exp_rel = expected_binary_path(root, "release")
     expected_exe = "cuesmith.exe" if os.name == "nt" else "cuesmith"
     assert exp_rel == root / "_build" / "native" / "release" / "build" / "cmd" / "cuesmith" / expected_exe
+    assert candidate_binary_paths(root, "release", is_windows=True) == (
+        root / "_build" / "native" / "release" / "build" / "cmd" / "cuesmith" / "cuesmith.exe",
+    )
+    assert candidate_binary_paths(root, "release", is_windows=False) == (
+        root / "_build" / "native" / "release" / "build" / "cmd" / "cuesmith" / "cuesmith",
+        root / "_build" / "native" / "release" / "build" / "cmd" / "cuesmith" / "cuesmith.exe",
+    )
 
     with tempfile.TemporaryDirectory(prefix="cuesmith_build_cli_test_") as td:
         tmp = Path(td)
@@ -657,9 +685,10 @@ def run_self_tests() -> None:
         assert dst_pin.read_bytes() == src_bytes
         assert len(observed_stage_dirs) == 1
         assert observed_stage_dirs[0].name.startswith(".cuesmith_cli_stage_")
-        assert not observed_stage_dirs[0].exists()
         assert len(observed_fchmod) == 1
         assert observed_fchmod[0][1] == (stat.S_IMODE(src.stat().st_mode) | 0o111)
+        if decoy_dir_planted is None:
+            assert not observed_stage_dirs[0].exists()
         if os.name == "nt":
             assert rename_blocked, "Windows pinned stage handle must block os.rename"
             assert rmdir_blocked, "Windows pinned stage handle must block rmdir"
@@ -673,10 +702,24 @@ def run_self_tests() -> None:
                 assert blocked, "Windows _pin_win32_dir_handle must block directory rename"
         elif _supports_dir_fd_atomic_copy():
             assert stat.S_IMODE(dst_pin.stat().st_mode) == 0o751
+            assert swapped_aside is not None and swapped_aside.exists()
+            assert list(swapped_aside.iterdir()) == [], (
+                "dirfd cleanup must unlink staged file inside swapped-aside stage dir"
+            )
+            assert decoy_dir_planted is not None
+            assert (decoy_dir_planted / f"{dst_pin.name}.tmp").read_bytes() == b"DECOY-BINARY\n"
             if swapped_aside is not None and swapped_aside.exists():
                 shutil.rmtree(swapped_aside, ignore_errors=True)
             if decoy_dir_planted is not None and decoy_dir_planted.exists():
                 shutil.rmtree(decoy_dir_planted, ignore_errors=True)
+
+        # Clean untampered copy leaves zero staging directories behind
+        clean_dir = tmp / "clean_stage_out"
+        clean_dir.mkdir()
+        clean_dst = clean_dir / expected_exe
+        safe_copy_executable(src, clean_dst)
+        assert clean_dst.read_bytes() == src_bytes
+        assert list(clean_dir.glob(".cuesmith_cli_stage_*")) == []
 
 
 def main(argv: list[str] | None = None) -> int:
