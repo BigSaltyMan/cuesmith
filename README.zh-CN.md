@@ -4,9 +4,9 @@
 
 **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** 的纯 MoonBit（`moonc >= 1.0.0-rc1`）实现——基于数学值格（Value Lattice）的配置、校验与数据约束语言工具链，除 `moonbitlang/core` 外**零外部库依赖**，完整支持 `wasm-gc`、`js` 与 `native` 三端目标。
 
-> **发布状态（`v0.1.1` — 已正式发布至 `mooncakes.io`、GitHub Releases 与 GitHub Pages）**
+> **发布状态（`v0.1.2` — 已正式发布至 `mooncakes.io`、GitHub Releases 与 GitHub Pages）**
 >
-> `BigSaltyMan/cuesmith@0.1.1` 已正式上架 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（可直接 `moon add BigSaltyMan/cuesmith` 安装），[GitHub Releases（`v0.1.1`）](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.1.1) 提供 4 平台原生 CLI 发行包，零后端在线 Web IDE 已部署至 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。全部 10 个库包均通过三端（`wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`、`--frozen --deny-warn`）与测试，并完成原生 CLI、LSP 端到端、Web IDE 与 `Unicode-3.0`/`Apache-2.0` 发布审计。
+> `BigSaltyMan/cuesmith@0.1.2` 已正式上架 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（可直接 `moon add BigSaltyMan/cuesmith` 安装），[GitHub Releases（`v0.1.2`）](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.1.2) 提供 4 平台原生 CLI 发行包，零后端在线 Web IDE 已部署至 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。全部 10 个库包均通过三端（`wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`、`--frozen --deny-warn`）与测试，并完成原生 CLI、LSP 端到端、Web IDE、官方 `cue v0.12.1` 差分预言机与 `Unicode-3.0`/`Apache-2.0` 发布审计。
 
 ---
 
@@ -92,13 +92,13 @@ cuesmith lsp
 
 ## 安装与引入
 
-可直接从 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) 安装最新 `v0.1.1` 发布版：
+可直接从 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) 安装最新 `v0.1.2` 发布版：
 
 ```sh
 moon add BigSaltyMan/cuesmith
 ```
 
-如需基于本地源码检出做开发联调，也可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.1.1`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）：
+如需基于本地源码检出做开发联调，也可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.1.2`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）：
 
 ```toml
 # moon.pkg

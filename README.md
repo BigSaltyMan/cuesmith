@@ -4,9 +4,9 @@
 
 Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** — a typed configuration, validation, and data constraint language toolchain built on a mathematical value lattice with **zero external library dependencies** beyond `moonbitlang/core`.
 
-> **Release Status (`v0.1.1` — Live on `mooncakes.io`, GitHub Releases & GitHub Pages)**
+> **Release Status (`v0.1.2` — Live on `mooncakes.io`, GitHub Releases & GitHub Pages)**
 >
-> `BigSaltyMan/cuesmith@0.1.1` is published on [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`), with 4-platform native CLI archives on [GitHub Releases (`v0.1.1`)](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.1.1) and the zero-backend Web IDE live at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). All 10 library packages pass strict 3-target (`wasm-gc`, `js`, `native`) checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests alongside full native CLI, LSP E2E, Web IDE, and `Unicode-3.0`/`Apache-2.0` release audits.
+> `BigSaltyMan/cuesmith@0.1.2` is published on [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`), with 4-platform native CLI archives on [GitHub Releases (`v0.1.2`)](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.1.2) and the zero-backend Web IDE live at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). All 10 library packages pass strict 3-target (`wasm-gc`, `js`, `native`) checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests alongside full native CLI, LSP E2E, Web IDE, `cue v0.12.1` differential oracle, and `Unicode-3.0`/`Apache-2.0` release audits.
 
 ---
 
@@ -92,13 +92,13 @@ All **10** library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `codec`, 
 
 ## Installation
 
-Install the latest `v0.1.1` package directly from [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith):
+Install the latest `v0.1.2` package directly from [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith):
 
 ```sh
 moon add BigSaltyMan/cuesmith
 ```
 
-For local source development against an unreleased checkout, you can also link a cloned repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.1.1` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup):
+For local source development against an unreleased checkout, you can also link a cloned repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.1.2` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup):
 
 ```toml
 # moon.pkg

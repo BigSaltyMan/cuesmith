@@ -4,6 +4,16 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-04
+
+### Fixed & Changed
+
+- **Differential Oracle & Official `cue v0.12.1` CI Parity (`scripts/differential_oracle.py`, `testdata/oracle/`)**:
+  - Added validated `cue_expected_error_paths` and `cue_expected_error_substrings` support for official `cue` error diagnostic assertions (while keeping all `cuesmith` path/error assertions strict and untouched), along with 4 anti-false-green unit checks in `--self-test`.
+  - Resolved all 12 `differential-oracle` CI mismatches (`303` vectors: `276 common`, `22 cuesmith_ext`, `5 known_diff`): added shared `package` declarations to the 6 multi-file `08_fmt` / `10_trim` schema+instance fixtures, added official `cue` `"cycle error"` diagnostic assertions on direct/mutual arithmetic cycles, and categorized the 4 version/behavior divergences (`s02_list_add_legacy_diff`, `s05_cycle_comp_self_err`, `s09_dir_basename_disambiguates_multi_pkg`, `s09_err_bare_pkg_ref_as_value`) under `known_diff`.
+- **Documentation & Package Metadata Calibration**:
+  - Updated `README.md`, `README.zh-CN.md`, `docs/language-support.md`, `docs/architecture.md`, and `docs/cli.md` to reflect live `mooncakes.io`, GitHub Releases, and GitHub Pages status, unified counts (`171` Unicode Scripts, `13` ESM exports, `303` differential oracle vectors), and full documentation of all 5 tracked `known_diff` vectors.
+
 ## [0.1.1] - 2026-12-04
 
 ### Fixed & Changed

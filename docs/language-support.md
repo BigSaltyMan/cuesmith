@@ -1,12 +1,12 @@
 # CueSmith Language Support Matrix
 
-This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.1)** feature-by-feature against the official [CUE Language Specification](https://cuelang.org/docs/reference/spec/), records all exact runtime/parser/regex guardrails, details bidirectional JSON Schema Draft-07 / Draft 2020-12, OpenAPI 3.0/3.1 schema import, and lattice-backed schema compatibility diffing (`compat/`) coverage, and documents every known behavioral difference observed against the pinned official `cue v0.12.1` differential oracle.
+This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.2)** feature-by-feature against the official [CUE Language Specification](https://cuelang.org/docs/reference/spec/), records all exact runtime/parser/regex guardrails, details bidirectional JSON Schema Draft-07 / Draft 2020-12, OpenAPI 3.0/3.1 schema import, and lattice-backed schema compatibility diffing (`compat/`) coverage, and documents every known behavioral difference observed against the pinned official `cue v0.12.1` differential oracle.
 
 **Status Legend**
 
 - **Supported** — Implemented and tested across `wasm-gc`, `js`, and `native` (verified by unit tests and/or differential oracle vectors).
 - **Partial** — Core subset implemented with explicit, documented boundaries.
-- **Out of Scope** — Intentionally excluded from v0.1.1 (fails closed or ignored as pure syntax metadata where noted).
+- **Out of Scope** — Intentionally excluded from v0.1.2 (fails closed or ignored as pure syntax metadata where noted).
 
 ---
 
@@ -87,7 +87,7 @@ This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.1)** feature-by-f
 | `textDocument/documentSymbol` | Supported | Hierarchical `DocumentSymbol` trees (`#Def`, `_hidden`, `let`, regular fields, nested structs) with `selectionRange` inside `range`. |
 | `textDocument/completion` | Supported | Context-aware completions for all 11 stdlib packages, imported user packages, unfilled schema fields (`!` / `?`), local declarations/`let`s, and built-in types/globals. |
 | `textDocument/formatting` & `textDocument/codeAction` | Supported | Comment-preserving `@syntax.format` edits (`[]` when canonical), proof-verified `"Trim redundant fields"` (`@trim`) quick-fix, and `"Format CUE document"` action. |
-| Workspace-wide rename / semantic tokens / inlay hints | Out of Scope | Core 7 LSP 3.17 capabilities above are supported in v0.1.1; workspace symbol search, rename, semantic tokens, and inlay hints are deferred beyond v0.1.1. |
+| Workspace-wide rename / semantic tokens / inlay hints | Out of Scope | Core 7 LSP 3.17 capabilities above are supported in v0.1.2; workspace symbol search, rename, semantic tokens, and inlay hints are deferred beyond v0.1.2. |
 
 ---
 

@@ -2689,7 +2689,7 @@ fn format_sarif_impl(
   write_indent(w, eff_indent, 5)
   write_json_string(w, "version")
   write_colon(w, eff_indent)
-  write_json_string(w, "0.1.1")
+  write_json_string(w, "0.1.2")
   w.write_char(',')
   write_nl(w, eff_indent)
 
