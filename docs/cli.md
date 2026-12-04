@@ -272,7 +272,7 @@ cuesmith lsp
 
 ### `cuesmith version` and `cuesmith help`
 
-- `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith 0.1.0` to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
+- `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith <version>` (matching `moon.mod`, e.g. `cuesmith 0.1.1`) to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
 - `cuesmith help [COMMAND]` (aliases: `--help`, `-h`): prints global usage or subcommand usage to stdout and exits `0`. Accepts at most one valid subcommand name; unknown subcommands or extra arguments exit `2`.
 
 ---

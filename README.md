@@ -4,9 +4,9 @@
 
 Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** — a typed configuration, validation, and data constraint language toolchain built on a mathematical value lattice with **zero external library dependencies** beyond `moonbitlang/core`.
 
-> **Release Status (`v0.1.0` — Unreleased / Ready for `mooncakes.io` Publish)**
+> **Release Status (`v0.1.1` — Prepared for `mooncakes.io` Publish)**
 >
-> `BigSaltyMan/cuesmith` v0.1.0 passes the full local Clean-Source release audit (`scripts/release_audit.py`), 3-target (`wasm-gc`, `js`, `native`) strict checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests, 3-OS native CLI E2E matrix, CueSmith Web IDE ESM verification, and 302-vector differential oracle against pinned official `cue v0.12.1`. It is **prepared for `mooncakes.io` publication** and is **not yet published** as a live `mooncakes.io` release. Until published, consume it locally via a `moon.work` workspace (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)).
+> `BigSaltyMan/cuesmith` (`0.1.0` currently live on `mooncakes.io`; `v0.1.1` prepared for release) passes all local 3-target (`wasm-gc`, `js`, `native`) strict checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests, native CLI E2E checks, and CueSmith Web IDE verification. Until `0.1.1` is tagged, published to `mooncakes.io`, and verified cleanly post-publish, install the live `0.1.0` release with `moon add BigSaltyMan/cuesmith` or link this repository locally via `moon.work` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)).
 
 ---
 
@@ -92,13 +92,13 @@ All **10** library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `codec`, 
 
 ## Installation
 
-Once `v0.1.0` is published to [mooncakes.io](https://mooncakes.io/):
+Once `v0.1.1` is published to [mooncakes.io](https://mooncakes.io/):
 
 ```sh
 moon add BigSaltyMan/cuesmith
 ```
 
-For local development before publication, link a cloned checkout of this repository in your project's `moon.work` and import `BigSaltyMan/cuesmith@0.1.0` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup):
+For local development before `0.1.1` publication, link a cloned checkout of this repository in your project's `moon.work` and import `BigSaltyMan/cuesmith@0.1.1` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup):
 
 ```toml
 # moon.pkg
@@ -374,7 +374,7 @@ Compare against official `cue` if installed on `PATH` via `python3 scripts/bench
 - [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `modsys` graph builder, `compat` Markdown/SARIF 2.1.0 engine, `lsp` 3.17 engine, CLI layering, and the 13-export `cmd/studio` Web Worker Web IDE.
 - [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 11 stdlib packages.
 - [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`, `graph`, `lsp`), flags, exit codes, structured `vet --json` schema, and atomic writes.
-- [Release Checklist](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — Pre-flight checks, `release_audit.py` & `package_release.py` verification, `mooncakes.io` publish, and 4-platform `v0.1.0` GitHub Release workflow.
+- [Release Checklist](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — Pre-flight checks, `release_audit.py` & `package_release.py` verification, `mooncakes.io` publish, and 4-platform GitHub Release workflow.
 - [Changelog](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — Version history and release notes.
 
 ---

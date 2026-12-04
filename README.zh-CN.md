@@ -4,9 +4,9 @@
 
 **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** 的纯 MoonBit（`moonc >= 1.0.0-rc1`）实现——基于数学值格（Value Lattice）的配置、校验与数据约束语言工具链，除 `moonbitlang/core` 外**零外部库依赖**，完整支持 `wasm-gc`、`js` 与 `native` 三端目标。
 
-> **发布状态（`v0.1.0` — Unreleased / 已就绪待发布至 `mooncakes.io`）**
+> **发布状态（`v0.1.1` — 已就绪待发布至 `mooncakes.io`）**
 >
-> `BigSaltyMan/cuesmith` v0.1.0 已在本地通过完整的 Clean-Source 双产物发布审计（`scripts/release_audit.py`）、三端（`wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`，`--frozen --deny-warn`）与测试、三平台原生 CLI 端到端测试、CueSmith Web IDE ESM 验收测试，以及基于固定官方版本 `cue v0.12.1` 的 302 条差分预言机校验。当前版本已**准备好发布至 `mooncakes.io`**，但**尚未正式上架**。发布前可通过 `moon.work` 本地工作区引用（参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）。
+> `BigSaltyMan/cuesmith`（`mooncakes.io` 当前线上版本为 `0.1.0`，`v0.1.1` 已完成本地三端 `wasm-gc` / `js` / `native` 严格检查 `--frozen --deny-warn` 与测试、原生 CLI 端到端测试及 Web IDE 验收，待打标、正式发布至 `mooncakes.io` 并完成干净提交终验与公网消费复核）。在 `0.1.1` 正式上架前，可通过 `moon add BigSaltyMan/cuesmith` 安装 `0.1.0`，或通过 `moon.work` 本地工作区引用当前仓库（参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）。
 
 ---
 
@@ -92,13 +92,13 @@ cuesmith lsp
 
 ## 安装与引入
 
-待 `v0.1.0` 正式发布至 [mooncakes.io](https://mooncakes.io/) 后，可直接执行：
+待 `v0.1.1` 正式发布至 [mooncakes.io](https://mooncakes.io/) 后，可直接安装最新版：
 
 ```sh
 moon add BigSaltyMan/cuesmith
 ```
 
-在正式发布前的本地开发中，可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.1.0`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）：
+在 `0.1.1` 正式上架前的本地开发中，可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.1.1`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）：
 
 ```toml
 # moon.pkg
@@ -374,7 +374,7 @@ python3 -m http.server 8080 --directory _build/web-ide
 - [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`modsys` 依赖图构建器、`compat` Markdown/SARIF 2.1.0 引擎、`lsp` 3.17 引擎、CLI 分层架构以及 13 导出 `cmd/studio` Web Worker Web IDE。
 - [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 11 个标准库包的精确签名与边界语义。
 - [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令（`eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`、`graph`、`lsp`）、选项、退出码、`vet --json` 输出格式与原子写回。
-- [发布检查清单](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — `v0.1.0` 发布前基线检查、`release_audit.py` / `package_release.py` 自检、`mooncakes.io` 发布与 4 平台 GitHub Release 流程。
+- [发布检查清单](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — 发布前基线检查、`release_audit.py` / `package_release.py` 自检、`mooncakes.io` 发布与 4 平台 GitHub Release 流程。
 - [变更日志（CHANGELOG）](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — 版本历史与发布说明。
 
 ---

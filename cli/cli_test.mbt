@@ -97,10 +97,10 @@ fn MockEnv::io(self : MockEnv) -> @cli.CliIo {
 test "cli: version, help, and unknown command exit codes" {
   let env1 = MockEnv::new()
   assert_eq(@cli.run_cli(["version"], env1.io()), 0)
-  assert_eq(env1.stdout.to_string(), "cuesmith 0.1.0\n")
+  assert_eq(env1.stdout.to_string(), "cuesmith 0.1.1\n")
   let env2 = MockEnv::new()
   assert_eq(@cli.run_cli(["--version"], env2.io()), 0)
-  assert_eq(env2.stdout.to_string(), "cuesmith 0.1.0\n")
+  assert_eq(env2.stdout.to_string(), "cuesmith 0.1.1\n")
   let env3 = MockEnv::new()
   assert_eq(@cli.run_cli(["help"], env3.io()), 0)
   assert_true(env3.stdout.to_string().contains("Commands:"))

@@ -4,7 +4,18 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.1.1] - 2026-12-04
+
+### Fixed & Changed
+
+- **Licensing & Third-Party Notices (`Unicode-3.0` + Apache-2.0 Section 4(d))**:
+  - Added the complete verbatim Unicode License v3 text (`https://www.unicode.org/license.txt`) with LF-only endings in `LICENSES/Unicode-3.0.txt` (SHA-256 `e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96`) and added an Apache-2.0 Section 4(d) `NOTICE` attributing the derived UCD 16.0.0 tables (`eval/regex_unicode.mbt` and `str_lower_ranges` / `str_upper_ranges` in `builtins/strings.mbt`) with the full verbatim `UNICODE LICENSE V3` notice embedded.
+  - Updated `scripts/gen_regex_unicode.py`, `eval/regex_unicode.mbt`, `builtins/strings.mbt`, `README.md`, `README.zh-CN.md`, and `.gitattributes` (`text eol=lf` for `LICENSE`, `NOTICE`, and `LICENSES/Unicode-3.0.txt`) so full attribution and verbatim license text travel with both source checkouts and regenerated outputs.
+  - Updated `scripts/build_studio.py`, `scripts/test_studio.py`, `scripts/package_release.py`, `scripts/release_audit.py`, and `.github/workflows/release.yml` so every distribution (`_build/web-ide` / GitHub Pages, Web IDE `.tar.gz`, CLI release `.zip`/`.tar.gz`, Git clean-source TAR, and Mooncakes `.zip`) bundles `LICENSE`, `NOTICE`, and `LICENSES/Unicode-3.0.txt`. `package_release.py` and `test_studio.py` verify the shipped legal files' contents (`LICENSE` SHA-256, `NOTICE` attribution + byte parity, `LICENSES/Unicode-3.0.txt` SHA-256) in CLI/Web IDE distributions, while `release_audit.py` additionally verifies `eval/regex_unicode.mbt` headers and mandatory `README.md` / `README.zh-CN.md` license links across the working tree, Git clean-source TAR, and Mooncakes `.zip`.
+- **Cross-Platform CLI / CI**:
+  - Fixed POSIX `scripts/build_cli.py` native output path (`cuesmith.exe` emitted by MoonBit on Linux/macOS) and isolated POSIX self-test decoy cleanup, and fixed Windows `pwsh` exit-code handling in `.github/workflows/ci.yml`.
+
+## [0.1.0] - 2026-12-03
 
 Initial pre-release of **CueSmith**, a pure-MoonBit (`moonc >= 1.0.0-rc1`) implementation of the CUE (Configure, Unify, Execute) configuration and constraint language toolchain targeting `wasm-gc`, `js`, and `native` with zero external library dependencies beyond `moonbitlang/core`.
 

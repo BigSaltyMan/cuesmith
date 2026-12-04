@@ -1,6 +1,6 @@
-# CueSmith `v0.1.0` Release Checklist
+# CueSmith Release Checklist
 
-Concise pre-flight and publishing checklist for `BigSaltyMan/cuesmith` `v0.1.0`.
+Concise pre-flight and publishing checklist for `BigSaltyMan/cuesmith` releases (using the target `VERSION` from `moon.mod`).
 
 ## 1. Clean Working Tree & Interface Baseline
 
@@ -11,7 +11,7 @@ git status --short
 git log -1 --oneline
 ```
 
-- [ ] Verify formatting and `.mbti` public interface snapshots match `moon.mod` (`version = "0.1.0"`):
+- [ ] Verify formatting and `.mbti` public interface snapshots match `moon.mod` (`version = "<X.Y.Z>"`):
 
 ```sh
 moon fmt --check
@@ -54,7 +54,7 @@ rm -rf /tmp/cuesmith-dist-check
 moon publish --dry-run
 ```
 
-- [ ] Publish `BigSaltyMan/cuesmith@0.1.0` to `mooncakes.io`:
+- [ ] Publish `BigSaltyMan/cuesmith@<X.Y.Z>` to `mooncakes.io`:
 
 ```sh
 moon publish
@@ -79,14 +79,16 @@ moon run --target wasm-gc .
 
 Remove `/tmp/cuesmith-smoke` after verification.
 
-## 5. Tag `v0.1.0` & Trigger GitHub Release Workflow
+## 5. Tag `v<X.Y.Z>` & Trigger GitHub Release Workflow
 
 - [ ] Ensure `CI` (`.github/workflows/ci.yml`) is green on `master` (all targets, `test_cli_native.py`, `test_lsp_e2e.py`, differential oracle, `web-ide`, and `release-audit`).
-- [ ] Create and push the annotated `v0.1.0` tag to trigger `.github/workflows/release.yml`:
+- [ ] Create and push an annotated `v<X.Y.Z>` tag (matching `moon.mod`'s `version`) to trigger `.github/workflows/release.yml`:
 
 ```sh
-git tag -a v0.1.0 -m "Release CueSmith v0.1.0"
-git push origin v0.1.0
+VERSION="$(python3 -c 'import re; print(re.search(r"^\s*version\s*=\s*\"([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\"", open("moon.mod", encoding="utf-8").read(), re.M).group(1))')"
+git check-ref-format "refs/tags/v${VERSION}"
+git tag -a "v${VERSION}" -m "Release CueSmith v${VERSION}"
+git push origin "v${VERSION}"
 ```
 
-- [ ] Verify the `Release` workflow completes (`package-cli` for `windows-x86_64`, `linux-x86_64`, `linux-arm64`, `macos-arm64`; `package-web-ide`; `release-audit`; and `publish-release` attaching `cuesmith-v0.1.0-*`, `SHA256SUMS`, and `build-info.json` to the `v0.1.0` GitHub Release).
+- [ ] Verify the `Release` workflow completes (`package-cli` for `windows-x86_64`, `linux-x86_64`, `linux-arm64`, `macos-arm64`; `package-web-ide`; `release-audit`; and `publish-release` attaching `cuesmith-v<X.Y.Z>-*`, `SHA256SUMS`, and `build-info.json` to the `v<X.Y.Z>` GitHub Release).
