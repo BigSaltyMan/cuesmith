@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -16,12 +17,37 @@ import tempfile
 import unittest.mock
 from pathlib import Path
 
+APACHE_LICENSE_SHA256 = (
+    "560bf421eb92972125b70ae32f55774c583d656d699c1286c94723b8426983a0"
+)
+UNICODE_LICENSE_SHA256 = (
+    "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"
+)
+REQUIRED_NOTICE_MARKERS = (
+    "CueSmith (BigSaltyMan/cuesmith)",
+    "Apache License, Version 2.0",
+    "eval/regex_unicode.mbt",
+    "builtins/strings.mbt",
+    "str_lower_ranges",
+    "str_upper_ranges",
+    "https://www.unicode.org/Public/16.0.0/ucd/CaseFolding.txt",
+    "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb",
+    "https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt",
+    "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
+    "https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt",
+    "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039",
+    "LICENSES/Unicode-3.0.txt",
+)
+
 REQUIRED_BUNDLE_FILES = (
     "index.html",
     "styles.css",
     "app.js",
     "worker.js",
     "cuesmith-studio.js",
+    "LICENSE",
+    "NOTICE",
+    "LICENSES/Unicode-3.0.txt",
 )
 
 EXPECTED_EXPORTS = (
@@ -89,6 +115,43 @@ def verify_static_bundle(bundle_dir: Path) -> list[str]:
         fpath = bundle_dir / fname
         assert fpath.is_file(), f"missing required bundle file: {fpath}"
         assert fpath.stat().st_size > 0, f"bundle file is empty: {fpath}"
+
+    repo_lic_bytes = (repo_root() / "LICENSES" / "Unicode-3.0.txt").read_bytes()
+    assert b"\r" not in repo_lic_bytes, "repo LICENSES/Unicode-3.0.txt must use LF-only"
+    assert hashlib.sha256(repo_lic_bytes).hexdigest() == UNICODE_LICENSE_SHA256, (
+        "repo LICENSES/Unicode-3.0.txt SHA-256 mismatch"
+    )
+    bundle_lic_bytes = (bundle_dir / "LICENSES" / "Unicode-3.0.txt").read_bytes()
+    assert bundle_lic_bytes == repo_lic_bytes, (
+        f"bundle LICENSES/Unicode-3.0.txt does not match verbatim LF copy ({bundle_dir})"
+    )
+    repo_lic_text = repo_lic_bytes.decode("utf-8")
+
+    repo_notice_bytes = (repo_root() / "NOTICE").read_bytes()
+    assert b"\r" not in repo_notice_bytes, "repo NOTICE must use LF-only"
+    repo_notice_text = repo_notice_bytes.decode("utf-8")
+    assert repo_lic_text in repo_notice_text, (
+        "repo NOTICE missing full verbatim Unicode-3.0 license text"
+    )
+    for marker in REQUIRED_NOTICE_MARKERS:
+        assert marker in repo_notice_text, f"repo NOTICE missing required attribution {marker!r}"
+
+    bundle_notice_bytes = (bundle_dir / "NOTICE").read_bytes()
+    assert b"\r" not in bundle_notice_bytes, "bundle NOTICE must use LF-only"
+    assert bundle_notice_bytes == repo_notice_bytes, (
+        f"bundle NOTICE does not match verbatim repo NOTICE ({bundle_dir})"
+    )
+
+    repo_apache_bytes = (repo_root() / "LICENSE").read_bytes()
+    assert b"\r" not in repo_apache_bytes, "repo LICENSE must use LF-only"
+    assert hashlib.sha256(repo_apache_bytes).hexdigest() == APACHE_LICENSE_SHA256, (
+        "repo LICENSE SHA-256 mismatch"
+    )
+    bundle_apache_bytes = (bundle_dir / "LICENSE").read_bytes()
+    assert b"\r" not in bundle_apache_bytes, "bundle LICENSE must use LF-only"
+    assert bundle_apache_bytes == repo_apache_bytes, (
+        f"bundle LICENSE does not match full Apache-2.0 text ({bundle_dir})"
+    )
 
     # Verify index.html references resolve locally and have zero CDN links.
     html = (bundle_dir / "index.html").read_text(encoding="utf-8")

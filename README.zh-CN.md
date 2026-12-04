@@ -417,5 +417,5 @@ python3 scripts/release_audit.py
 
 ## 许可证与第三方声明
 
-- **CueSmith** 基于 [Apache License, Version 2.0](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSE) 开源。
-- [`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/eval/regex_unicode.mbt) 中的 Unicode 字符属性表由 Unicode Character Database (UCD) 16.0.0 可复现生成，遵循 [Unicode License v3（`Unicode-3.0`）](https://www.unicode.org/license.txt)。
+- **CueSmith** 基于 [Apache License, Version 2.0](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSE) 开源；依据 Apache-2.0 第 4(d) 条编写的第三方归属声明见 [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE)。
+- [`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/eval/regex_unicode.mbt)（由 `scripts/gen_regex_unicode.py` 基于 UCD 16.0.0 可复现生成）及 [`builtins/strings.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/builtins/strings.mbt) 中的 `str_lower_ranges` / `str_upper_ranges` 派生查找表遵循 [Unicode License v3（`Unicode-3.0`）](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt)（官方原文链接：[`unicode.org/license.txt`](https://www.unicode.org/license.txt)）。完整的 `Unicode-3.0` 授权正文已随附于 [`LICENSES/Unicode-3.0.txt`](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt)、[`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE)、`eval/regex_unicode.mbt` 源码文件头以及所有 Mooncakes、CLI 发行版和 Web IDE 分发包中。

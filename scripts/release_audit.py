@@ -33,18 +33,88 @@ EXPECTED_MODULE_NAME = "BigSaltyMan/cuesmith"
 EXPECTED_LICENSE = "Apache-2.0"
 MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 CONSUMER_TARGETS = ("wasm-gc", "js", "native")
+APACHE_LICENSE_SHA256 = (
+    "560bf421eb92972125b70ae32f55774c583d656d699c1286c94723b8426983a0"
+)
+UNICODE_LICENSE_SHA256 = (
+    "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"
+)
+REQUIRED_NOTICE_MARKERS = (
+    "CueSmith (BigSaltyMan/cuesmith)",
+    "Apache License, Version 2.0",
+    "eval/regex_unicode.mbt",
+    "builtins/strings.mbt",
+    "str_lower_ranges",
+    "str_upper_ranges",
+    "https://www.unicode.org/Public/16.0.0/ucd/CaseFolding.txt",
+    "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb",
+    "https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt",
+    "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
+    "https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt",
+    "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039",
+    "LICENSES/Unicode-3.0.txt",
+)
+UNICODE_LICENSE_V3_TEXT = (
+    "UNICODE LICENSE V3\n"
+    "\n"
+    "COPYRIGHT AND PERMISSION NOTICE\n"
+    "\n"
+    "Copyright \u00a9 1991-2026 Unicode, Inc.\n"
+    "\n"
+    "NOTICE TO USER: Carefully read the following legal agreement. BY\n"
+    "DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR\n"
+    "SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE\n"
+    "TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT\n"
+    "DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.\n"
+    "\n"
+    "Permission is hereby granted, free of charge, to any person obtaining a\n"
+    "copy of data files and any associated documentation (the \"Data Files\") or\n"
+    "software and any associated documentation (the \"Software\") to deal in the\n"
+    "Data Files or Software without restriction, including without limitation\n"
+    "the rights to use, copy, modify, merge, publish, distribute, and/or sell\n"
+    "copies of the Data Files or Software, and to permit persons to whom the\n"
+    "Data Files or Software are furnished to do so, provided that either (a)\n"
+    "this copyright and permission notice appear with all copies of the Data\n"
+    "Files or Software, or (b) this copyright and permission notice appear in\n"
+    "associated Documentation.\n"
+    "\n"
+    "THE DATA FILES AND SOFTWARE ARE PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY\n"
+    "KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n"
+    "MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF\n"
+    "THIRD PARTY RIGHTS.\n"
+    "\n"
+    "IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE\n"
+    "BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,\n"
+    "OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,\n"
+    "WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,\n"
+    "ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA\n"
+    "FILES OR SOFTWARE.\n"
+    "\n"
+    "Except as contained in this notice, the name of a copyright holder shall\n"
+    "not be used in advertising or otherwise to promote the sale, use or other\n"
+    "dealings in these Data Files or Software without prior written\n"
+    "authorization of the copyright holder.\n"
+)
+REQUIRED_README_LICENSE_URLS = (
+    "https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSE",
+    "https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE",
+    "https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt",
+)
 
 REQUIRED_GIT_ARCHIVE_FILES = (
     ".gitattributes",
     ".github/workflows/pages.yml",
     ".github/workflows/release.yml",
     "LICENSE",
+    "NOTICE",
+    "LICENSES/Unicode-3.0.txt",
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
     "moon.mod",
     "cuesmith.mbt",
     "cuesmith_test.mbt",
+    "eval/regex_unicode.mbt",
     "docs/architecture.md",
     "docs/assets/web-ide-compat.png",
     "docs/assets/web-ide-ide.png",
@@ -92,6 +162,8 @@ FORBIDDEN_GIT_EXTS = (".pyc", ".exe", ".dll", ".so", ".dylib")
 REQUIRED_PKG_FILES = (
     "moon.mod",
     "LICENSE",
+    "NOTICE",
+    "LICENSES/Unicode-3.0.txt",
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
@@ -892,12 +964,203 @@ def scan_files_for_hygiene(
                 )
 
 
+def _extract_leading_comment_header(source_text: str) -> str:
+    """Return contiguous leading `//` comment lines stripped of `// ` / `//` prefixes."""
+    stripped_lines: list[str] = []
+    for raw_line in source_text.replace("\r\n", "\n").splitlines():
+        if raw_line.startswith("// "):
+            stripped_lines.append(raw_line[3:])
+        elif raw_line == "//":
+            stripped_lines.append("")
+        elif raw_line.startswith("//"):
+            stripped_lines.append(raw_line[2:])
+        else:
+            break
+    if not stripped_lines:
+        return ""
+    return "\n".join(stripped_lines) + "\n"
+
+
+def _load_validated_apache_license_bytes() -> bytes:
+    lic_bytes = (repo_root() / "LICENSE").read_bytes()
+    assert b"\r" not in lic_bytes, "repo LICENSE must use LF-only line endings"
+    assert hashlib.sha256(lic_bytes).hexdigest() == APACHE_LICENSE_SHA256, (
+        "repo LICENSE SHA-256 mismatch"
+    )
+    return lic_bytes
+
+
+def _verify_legal_payloads(
+    label: str,
+    *,
+    license_bytes: bytes | None = None,
+    unicode_bytes: bytes | None,
+    notice_bytes: bytes | None,
+    regex_unicode_bytes: bytes | None,
+    expected_notice_bytes: bytes | None = None,
+    res: AuditSectionResult,
+) -> None:
+    """Validate full Apache-2.0 LICENSE, Unicode-3.0 license file, NOTICE, and UCD header."""
+    if license_bytes is not None:
+        if b"\r" in license_bytes:
+            res.fail(f"{label}: LICENSE must use LF-only line endings")
+        elif hashlib.sha256(license_bytes).hexdigest() != APACHE_LICENSE_SHA256:
+            res.fail(
+                f"{label}: LICENSE does not match full Apache License Version 2.0 text"
+            )
+
+    if unicode_bytes is not None:
+        if b"\r" in unicode_bytes:
+            res.fail(f"{label}: LICENSES/Unicode-3.0.txt must use LF-only line endings")
+        elif hashlib.sha256(unicode_bytes).hexdigest() != UNICODE_LICENSE_SHA256:
+            res.fail(
+                f"{label}: LICENSES/Unicode-3.0.txt does not match verbatim Unicode-3.0 license text"
+            )
+
+    if notice_bytes is not None:
+        if b"\r" in notice_bytes:
+            res.fail(f"{label}: NOTICE must use LF-only line endings")
+        else:
+            try:
+                notice_text = notice_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                res.fail(f"{label}: NOTICE is not valid UTF-8: {exc}")
+            else:
+                if UNICODE_LICENSE_V3_TEXT not in notice_text:
+                    res.fail(
+                        f"{label}: NOTICE missing full verbatim Unicode-3.0 license text"
+                    )
+                for marker in REQUIRED_NOTICE_MARKERS:
+                    if marker not in notice_text:
+                        res.fail(
+                            f"{label}: NOTICE missing required attribution {marker!r}"
+                        )
+                if expected_notice_bytes is not None and notice_bytes != expected_notice_bytes:
+                    res.fail(
+                        f"{label}: NOTICE does not match repository NOTICE byte-for-byte"
+                    )
+
+    if regex_unicode_bytes is not None:
+        header_text = _extract_leading_comment_header(
+            regex_unicode_bytes.decode("utf-8", errors="replace")
+        )
+        for marker in ("16.0.0", "Unicode-3.0"):
+            if marker not in header_text:
+                res.fail(
+                    f"{label}: eval/regex_unicode.mbt header missing attribution marker: {marker!r}"
+                )
+        if UNICODE_LICENSE_V3_TEXT not in header_text:
+            res.fail(
+                f"{label}: eval/regex_unicode.mbt header missing full verbatim Unicode-3.0 license text"
+            )
+
+
+def _synthetic_legal_file_bytes(rel: str) -> bytes:
+    if rel == "LICENSE":
+        return _load_validated_apache_license_bytes()
+    if rel == "LICENSES/Unicode-3.0.txt":
+        return UNICODE_LICENSE_V3_TEXT.encode("utf-8")
+    if rel == "NOTICE":
+        return (
+            "CueSmith (BigSaltyMan/cuesmith)\n"
+            "Copyright 2026 BigSaltyMan\n\n"
+            "Licensed under the Apache License, Version 2.0 (LICENSE).\n"
+            "eval/regex_unicode.mbt:\n"
+            "  https://www.unicode.org/Public/16.0.0/ucd/CaseFolding.txt "
+            "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb\n"
+            "  https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt "
+            "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f\n"
+            "  https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt "
+            "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039\n"
+            "builtins/strings.mbt: str_lower_ranges, str_upper_ranges\n"
+            "See LICENSES/Unicode-3.0.txt.\n\n"
+            + UNICODE_LICENSE_V3_TEXT
+        ).encode("utf-8")
+    if rel in ("README.md", "README.zh-CN.md"):
+        return ("# CueSmith\n" + _synthetic_readme_legal_footer()).encode("utf-8")
+    if rel == "eval/regex_unicode.mbt":
+        commented = "\n".join(
+            f"// {line}" if line else "//"
+            for line in UNICODE_LICENSE_V3_TEXT.rstrip("\n").splitlines()
+        )
+        return (
+            "// Unicode 16.0.0\n// SPDX-License-Identifier: Unicode-3.0\n//\n"
+            + commented
+            + "\n"
+        ).encode("utf-8")
+    return b"ok\n"
+
+
+def _synthetic_readme_legal_footer() -> str:
+    return (
+        "\n\n## License\n\n"
+        "- [LICENSE](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSE)\n"
+        "- [NOTICE](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE)\n"
+        "- [Unicode-3.0](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt)\n"
+    )
+
+
+def _audit_readme_content(
+    readme_name: str,
+    text: str,
+    repo_root_for_links: Path | None,
+    res: AuditSectionResult,
+    *,
+    label: str = "",
+) -> int:
+    prefix = f"{label}: " if label else ""
+    if not text.strip():
+        res.fail(f"{prefix}{readme_name} is empty")
+        return 0
+    links = extract_markdown_links(text)
+    if not links:
+        res.fail(f"{prefix}{readme_name} contains no Markdown links")
+    link_targets = {target for _, target in links}
+    for req_url in REQUIRED_README_LICENSE_URLS:
+        if req_url not in link_targets:
+            res.fail(
+                f"{prefix}{readme_name} missing required license/notice link: {req_url}"
+            )
+    for line_no, target in links:
+        if not target:
+            res.fail(f"{prefix}{readme_name}:{line_no} contains empty Markdown link target")
+        elif target.startswith("#"):
+            continue
+        elif target.startswith(("https://", "http://")):
+            if repo_root_for_links is not None:
+                repo_prefix = "https://github.com/BigSaltyMan/cuesmith/"
+                if target.startswith(repo_prefix):
+                    rest = target[len(repo_prefix) :].split("#", 1)[0].split("?", 1)[0]
+                    if rest.startswith("blob/master/"):
+                        rel = rest[len("blob/master/") :]
+                        if rel and not (repo_root_for_links / rel).is_file():
+                            res.fail(
+                                f"{prefix}{readme_name}:{line_no} links to missing repo file: {target}"
+                            )
+                    elif rest.startswith("tree/master/"):
+                        rel = rest[len("tree/master/") :].rstrip("/")
+                        if rel and not (repo_root_for_links / rel).is_dir():
+                            res.fail(
+                                f"{prefix}{readme_name}:{line_no} links to missing repo directory: {target}"
+                            )
+            continue
+        else:
+            res.fail(
+                f"{prefix}{readme_name}:{line_no} contains non-absolute link {target!r} "
+                "(mooncakes.io requires absolute https:// or http:// URLs)"
+            )
+    return len(links)
+
+
 def audit_git_archive_tar(
     tar_bytes: bytes,
     res: AuditSectionResult,
     *,
     allow_dirty: bool = False,
     worktree_set: set[str] | None = None,
+    head_committed_set: set[str] | None = None,
+    worktree_root: Path | None = None,
+    expected_notice_bytes: bytes | None = None,
 ) -> list[str]:
     """Audit raw `git archive --format=tar` bytes for symlinks, required files, and hygiene."""
     with tempfile.TemporaryDirectory(prefix="cuesmith_git_archive_") as tmp:
@@ -918,17 +1181,101 @@ def audit_git_archive_tar(
         res.details["head_archive_file_count"] = len(head_files)
 
         wt_set = worktree_set or set()
+        committed_set = head_committed_set or set()
         for req in REQUIRED_GIT_ARCHIVE_FILES:
             if req in head_set:
                 continue
-            if allow_dirty and req in wt_set:
+            if allow_dirty and req in wt_set and req not in committed_set:
                 res.warn(
                     f"required deliverable '{req}' is present in working tree but not yet committed to HEAD"
+                )
+            elif req in committed_set:
+                res.fail(
+                    f"missing required deliverable in git archive HEAD (tracked in HEAD but omitted from git archive): {req}"
                 )
             else:
                 res.fail(f"missing required deliverable in git archive HEAD: {req}")
 
         scan_files_for_hygiene(archive_dir, head_files, "git archive HEAD", res)
+        legal_specs = (
+            ("LICENSE", "license_bytes"),
+            ("LICENSES/Unicode-3.0.txt", "unicode_bytes"),
+            ("NOTICE", "notice_bytes"),
+            ("eval/regex_unicode.mbt", "regex_unicode_bytes"),
+        )
+        for rel_path, kw_name in legal_specs:
+            if rel_path not in head_set:
+                continue
+            head_kwargs: dict[str, Any] = {
+                "license_bytes": None,
+                "unicode_bytes": None,
+                "notice_bytes": None,
+                "regex_unicode_bytes": None,
+                "expected_notice_bytes": (
+                    expected_notice_bytes if kw_name == "notice_bytes" else None
+                ),
+                kw_name: (archive_dir / rel_path).read_bytes(),
+            }
+            head_res = AuditSectionResult(name=f"head_legal_{rel_path}")
+            _verify_legal_payloads("git archive HEAD", **head_kwargs, res=head_res)
+            if not head_res.errors:
+                continue
+            wt_ok = False
+            if allow_dirty and worktree_root is not None:
+                wt_file = worktree_root / rel_path
+                if wt_file.is_file():
+                    wt_kwargs: dict[str, Any] = {
+                        "license_bytes": None,
+                        "unicode_bytes": None,
+                        "notice_bytes": None,
+                        "regex_unicode_bytes": None,
+                        "expected_notice_bytes": (
+                            expected_notice_bytes if kw_name == "notice_bytes" else None
+                        ),
+                        kw_name: wt_file.read_bytes(),
+                    }
+                    wt_res = AuditSectionResult(name=f"wt_legal_{rel_path}")
+                    _verify_legal_payloads("working tree", **wt_kwargs, res=wt_res)
+                    wt_ok = len(wt_res.errors) == 0
+            for err in head_res.errors:
+                if wt_ok:
+                    res.warn(f"{err} (--allow-dirty: working tree passes)")
+                else:
+                    res.fail(err)
+
+        for readme_name in ("README.md", "README.zh-CN.md"):
+            if readme_name not in head_set:
+                continue
+            head_rm_text = (archive_dir / readme_name).read_text(
+                encoding="utf-8", errors="replace"
+            )
+            head_rm_res = AuditSectionResult(name=f"head_readme_{readme_name}")
+            _audit_readme_content(
+                readme_name,
+                head_rm_text,
+                archive_dir,
+                head_rm_res,
+                label="git archive HEAD",
+            )
+            if not head_rm_res.errors:
+                continue
+            wt_rm_ok = False
+            if allow_dirty and worktree_root is not None:
+                wt_rm = worktree_root / readme_name
+                if wt_rm.is_file():
+                    wt_rm_res = AuditSectionResult(name=f"wt_readme_{readme_name}")
+                    _audit_readme_content(
+                        readme_name,
+                        wt_rm.read_text(encoding="utf-8", errors="replace"),
+                        worktree_root,
+                        wt_rm_res,
+                    )
+                    wt_rm_ok = len(wt_rm_res.errors) == 0
+            for err in head_rm_res.errors:
+                if wt_rm_ok:
+                    res.warn(f"{err} (--allow-dirty: working tree passes)")
+                else:
+                    res.fail(err)
         return head_files
 
 
@@ -1013,6 +1360,22 @@ def audit_git_archive(root: Path, *, allow_dirty: bool) -> AuditSectionResult:
         res.fail(f"git archive HEAD failed: {err_msg}")
         return res
 
+    head_tree_proc = run_cmd(
+        ["git", "ls-tree", "-r", "--name-only", "-z", "HEAD"],
+        cwd=root,
+        binary=True,
+    )
+    if head_tree_proc.returncode != 0:
+        err_msg = head_tree_proc.stderr.decode("utf-8", errors="replace").strip()
+        res.fail(f"git ls-tree HEAD failed: {err_msg}")
+        return res
+    head_committed_set = set(parse_git_nul_paths(head_tree_proc.stdout))
+
+    expected_notice_bytes: bytes | None = None
+    notice_root_path = root / "NOTICE"
+    if notice_root_path.is_file():
+        expected_notice_bytes = notice_root_path.read_bytes()
+
     worktree_set: set[str] = set()
     worktree_files: list[str] = []
     if allow_dirty:
@@ -1035,6 +1398,9 @@ def audit_git_archive(root: Path, *, allow_dirty: bool) -> AuditSectionResult:
         res,
         allow_dirty=allow_dirty,
         worktree_set=worktree_set,
+        head_committed_set=head_committed_set,
+        worktree_root=root if allow_dirty else None,
+        expected_notice_bytes=expected_notice_bytes,
     )
     if allow_dirty and worktree_files:
         scan_files_for_hygiene(root, worktree_files, "working tree", res)
@@ -1274,6 +1640,7 @@ def audit_mooncakes_zip(
     *,
     listed_files: list[str] | None,
     res: AuditSectionResult,
+    expected_notice_bytes: bytes | None = None,
 ) -> list[str]:
     """Audit a Mooncakes package zip for symlinks, required regular files, hygiene, and UCD notice."""
     zip_entries = inspect_zip_regular_files(zip_path, res)
@@ -1306,13 +1673,32 @@ def audit_mooncakes_zip(
                 res.fail(f"forbidden extension '{ext}' leaked into Mooncakes zip: {entry}")
                 break
 
-    if "eval/regex_unicode.mbt" in zip_set:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            ucd_head = zf.read("eval/regex_unicode.mbt").decode("utf-8", errors="replace")[:2048]
-        for marker in ("Unicode License", "Unicode-3.0", "16.0.0"):
-            if marker not in ucd_head:
-                res.fail(
-                    f"eval/regex_unicode.mbt inside zip missing required attribution marker: {marker!r}"
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        _verify_legal_payloads(
+            "Mooncakes zip",
+            license_bytes=zf.read("LICENSE") if "LICENSE" in zip_set else None,
+            unicode_bytes=(
+                zf.read("LICENSES/Unicode-3.0.txt")
+                if "LICENSES/Unicode-3.0.txt" in zip_set
+                else None
+            ),
+            notice_bytes=zf.read("NOTICE") if "NOTICE" in zip_set else None,
+            regex_unicode_bytes=(
+                zf.read("eval/regex_unicode.mbt")
+                if "eval/regex_unicode.mbt" in zip_set
+                else None
+            ),
+            expected_notice_bytes=expected_notice_bytes,
+            res=res,
+        )
+        for readme_name in ("README.md", "README.zh-CN.md"):
+            if readme_name in zip_set:
+                _audit_readme_content(
+                    readme_name,
+                    zf.read(readme_name).decode("utf-8", errors="replace"),
+                    None,
+                    res,
+                    label="Mooncakes zip",
                 )
 
     return zip_entries
@@ -1389,7 +1775,15 @@ def audit_mooncakes_package(
         res.details["zip_bytes"] = st.st_size
         res.details["isolated_target_dir"] = True
 
-        audit_mooncakes_zip(expected_zip, listed_files=listed_files, res=res)
+        expected_notice_bytes = (
+            (root / "NOTICE").read_bytes() if (root / "NOTICE").is_file() else None
+        )
+        audit_mooncakes_zip(
+            expected_zip,
+            listed_files=listed_files,
+            res=res,
+            expected_notice_bytes=expected_notice_bytes,
+        )
 
         if skip_consumer_tests:
             res.warn("isolated 3-target consumer verification skipped (--skip-consumer-tests)")
@@ -1967,12 +2361,23 @@ def audit_metadata_and_links(root: Path) -> tuple[AuditSectionResult, str]:
             )
 
     license_path = root / "LICENSE"
+    unicode_lic_path = root / "LICENSES" / "Unicode-3.0.txt"
+    notice_path = root / "NOTICE"
+    regex_ucd_path = root / "eval" / "regex_unicode.mbt"
     if not license_path.is_file():
         res.fail("missing LICENSE")
-    else:
-        license_text = license_path.read_text(encoding="utf-8")
-        if "Apache License" not in license_text or "Version 2.0" not in license_text:
-            res.fail("LICENSE must contain both 'Apache License' and 'Version 2.0'")
+    if not unicode_lic_path.is_file():
+        res.fail("missing LICENSES/Unicode-3.0.txt")
+    if not notice_path.is_file():
+        res.fail("missing NOTICE")
+    _verify_legal_payloads(
+        "working tree",
+        license_bytes=license_path.read_bytes() if license_path.is_file() else None,
+        unicode_bytes=unicode_lic_path.read_bytes() if unicode_lic_path.is_file() else None,
+        notice_bytes=notice_path.read_bytes() if notice_path.is_file() else None,
+        regex_unicode_bytes=regex_ucd_path.read_bytes() if regex_ucd_path.is_file() else None,
+        res=res,
+    )
 
     readme_link_counts: dict[str, int] = {}
     for readme_name in ("README.md", "README.zh-CN.md"):
@@ -1981,40 +2386,9 @@ def audit_metadata_and_links(root: Path) -> tuple[AuditSectionResult, str]:
             res.fail(f"missing {readme_name}")
             continue
         text = readme_path.read_text(encoding="utf-8")
-        if not text.strip():
-            res.fail(f"{readme_name} is empty")
-            continue
-        links = extract_markdown_links(text)
-        readme_link_counts[readme_name] = len(links)
-        if not links:
-            res.fail(f"{readme_name} contains no Markdown links")
-        for line_no, target in links:
-            if not target:
-                res.fail(f"{readme_name}:{line_no} contains empty Markdown link target")
-            elif target.startswith("#"):
-                continue
-            elif target.startswith(("https://", "http://")):
-                repo_prefix = "https://github.com/BigSaltyMan/cuesmith/"
-                if target.startswith(repo_prefix):
-                    rest = target[len(repo_prefix) :].split("#", 1)[0].split("?", 1)[0]
-                    if rest.startswith("blob/master/"):
-                        rel = rest[len("blob/master/") :]
-                        if rel and not (root / rel).is_file():
-                            res.fail(
-                                f"{readme_name}:{line_no} links to missing repo file: {target}"
-                            )
-                    elif rest.startswith("tree/master/"):
-                        rel = rest[len("tree/master/") :].rstrip("/")
-                        if rel and not (root / rel).is_dir():
-                            res.fail(
-                                f"{readme_name}:{line_no} links to missing repo directory: {target}"
-                            )
-                continue
-            else:
-                res.fail(
-                    f"{readme_name}:{line_no} contains non-absolute link {target!r} "
-                    "(mooncakes.io requires absolute https:// or http:// URLs)"
-                )
+        readme_link_counts[readme_name] = _audit_readme_content(
+            readme_name, text, root, res
+        )
 
     res.details["readme_link_counts"] = readme_link_counts
     return res, version
@@ -2134,10 +2508,15 @@ def _create_minimal_audit3_repo(root: Path, readme_en: str, readme_zh: str) -> N
         newline="\n",
     )
     (root / "CHANGELOG.md").write_text("## [0.1.0] - Unreleased\n", encoding="utf-8", newline="\n")
-    (root / "LICENSE").write_text(
-        "Apache License\nVersion 2.0, January 2004\n",
-        encoding="utf-8",
-        newline="\n",
+    (root / "LICENSE").write_bytes(_synthetic_legal_file_bytes("LICENSE"))
+    (root / "LICENSES").mkdir(parents=True, exist_ok=True)
+    (root / "LICENSES" / "Unicode-3.0.txt").write_bytes(
+        _synthetic_legal_file_bytes("LICENSES/Unicode-3.0.txt")
+    )
+    (root / "NOTICE").write_bytes(_synthetic_legal_file_bytes("NOTICE"))
+    (root / "eval").mkdir(parents=True, exist_ok=True)
+    (root / "eval" / "regex_unicode.mbt").write_bytes(
+        _synthetic_legal_file_bytes("eval/regex_unicode.mbt")
     )
     (root / "docs").mkdir(parents=True, exist_ok=True)
     (root / "docs" / "cli.md").write_text("# CLI\n", encoding="utf-8", newline="\n")
@@ -2212,7 +2591,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             if req == "LICENSE":
                 entries_sym.append(("LICENSE", None, tarfile.SYMTYPE, "/etc/passwd"))
             else:
-                entries_sym.append((req, b"ok\n", tarfile.REGTYPE, ""))
+                entries_sym.append((req, _synthetic_legal_file_bytes(req), tarfile.REGTYPE, ""))
         tar_sym = _build_synthetic_tar(entries_sym)
         res_sym = AuditSectionResult(name="tar_sym")
         extracted_sym = audit_git_archive_tar(tar_sym, res_sym)
@@ -2226,7 +2605,8 @@ def run_self_tests(*, json_output: bool = False) -> int:
             st2.fail(f"symlink LICENSE was accepted as delivered instead of missing: {res_sym.errors}")
 
         entries_lnk: list[tuple[str, bytes | None, int, str]] = [
-            (req, b"ok\n", tarfile.REGTYPE, "") for req in REQUIRED_GIT_ARCHIVE_FILES
+            (req, _synthetic_legal_file_bytes(req), tarfile.REGTYPE, "")
+            for req in REQUIRED_GIT_ARCHIVE_FILES
         ]
         entries_lnk.append(("docs/hardlinked.md", None, tarfile.LNKTYPE, "README.md"))
         tar_lnk = _build_synthetic_tar(entries_lnk)
@@ -2253,10 +2633,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
                         zf.writestr(zi, "/etc/passwd")
                     else:
                         zi.external_attr = (stat.S_IFREG | 0o644) << 16
-                        if req == "eval/regex_unicode.mbt":
-                            zf.writestr(zi, "// Unicode License Unicode-3.0 16.0.0\n")
-                        else:
-                            zf.writestr(zi, "ok\n")
+                        zf.writestr(zi, _synthetic_legal_file_bytes(req))
             res_zip = AuditSectionResult(name="zip_sym")
             entries = audit_mooncakes_zip(bad_zip, listed_files=None, res=res_zip)
             if res_zip.passed:
@@ -2288,6 +2665,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             "Inline code `[code][c]` should be ignored.\n\n"
             "[cue]: <https://cuelang.org/> \"CUE\"\n"
             "[CLI]: https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md\n"
+            + _synthetic_readme_legal_footer()
         )
         bad_rel_readme = "See [guide][g]\n\n[g]: docs/guide.md\n"
         bad_collapsed_readme = "See [guide][]\n\n[guide]: docs/guide.md\n"
@@ -2384,7 +2762,8 @@ def run_self_tests(*, json_output: bool = False) -> int:
     st6 = AuditSectionResult(name="self_test_6_tar_and_zip_backslash_and_collision_rejected")
     try:
         base_tar_entries: list[tuple[str, bytes | None, int, str]] = [
-            (req, b"ok\n", tarfile.REGTYPE, "") for req in REQUIRED_GIT_ARCHIVE_FILES
+            (req, _synthetic_legal_file_bytes(req), tarfile.REGTYPE, "")
+            for req in REQUIRED_GIT_ARCHIVE_FILES
         ]
 
         # 6a: TAR with BOTH docs/guide.md and docs\guide.md plus duplicate entry -> Audit 1 REJECTS it
@@ -2455,10 +2834,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
                     for req in REQUIRED_PKG_FILES:
                         zi = zipfile.ZipInfo(req)
                         zi.external_attr = (stat.S_IFREG | 0o644) << 16
-                        if req == "eval/regex_unicode.mbt":
-                            zf.writestr(zi, "// Unicode License Unicode-3.0 16.0.0\n")
-                        else:
-                            zf.writestr(zi, "ok\n")
+                        zf.writestr(zi, _synthetic_legal_file_bytes(req))
                     for extra_name in (
                         "extra/a.mbt",
                         "extra\\a.mbt",
@@ -2570,6 +2946,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             "Paragraph without blank line:\n"
             "    > [para_code]: docs/para_code.md\n\n"
             "> [cli]: https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md\n"
+            + _synthetic_readme_legal_footer()
         )
         bad_bq_single = "See [guide][g]\n\n> [g]: docs/guide.md\n"
         bad_bq_indented_3 = "See [guide][g]\n\n   > [g]: docs/guide.md\n"
@@ -2635,7 +3012,8 @@ def run_self_tests(*, json_output: bool = False) -> int:
     st9 = AuditSectionResult(name="self_test_9_trailing_dot_and_space_archive_segments_rejected")
     try:
         base_tar_entries = [
-            (req, b"ok\n", tarfile.REGTYPE, "") for req in REQUIRED_GIT_ARCHIVE_FILES
+            (req, _synthetic_legal_file_bytes(req), tarfile.REGTYPE, "")
+            for req in REQUIRED_GIT_ARCHIVE_FILES
         ]
         tar_trailing = _build_synthetic_tar(
             base_tar_entries
@@ -2660,10 +3038,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
                 for req in REQUIRED_PKG_FILES:
                     zi = zipfile.ZipInfo(req)
                     zi.external_attr = (stat.S_IFREG | 0o644) << 16
-                    if req == "eval/regex_unicode.mbt":
-                        zf.writestr(zi, "// Unicode License Unicode-3.0 16.0.0\n")
-                    else:
-                        zf.writestr(zi, "ok\n")
+                    zf.writestr(zi, _synthetic_legal_file_bytes(req))
                 for extra_name in ("docs/a.cue", "docs/a.cue.", "docs/a.cue "):
                     zi = zipfile.ZipInfo()
                     zi.filename = extra_name
@@ -2699,10 +3074,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
                 for req in REQUIRED_PKG_FILES:
                     zi = zipfile.ZipInfo(req)
                     zi.external_attr = (stat.S_IFREG | 0o644) << 16
-                    if req == "eval/regex_unicode.mbt":
-                        zf.writestr(zi, "// Unicode License Unicode-3.0 16.0.0\n")
-                    else:
-                        zf.writestr(zi, "ok\n")
+                    zf.writestr(zi, _synthetic_legal_file_bytes(req))
 
             # 10a: Invalid LFH signature (!= b"PK\x03\x04")
             raw_sig = bytearray(good_zip.read_bytes())
@@ -2834,7 +3206,8 @@ def run_self_tests(*, json_output: bool = False) -> int:
     st12 = AuditSectionResult(name="self_test_12_ntfs_ads_colon_archive_segments_rejected")
     try:
         base_tar_entries = [
-            (req, b"ok\n", tarfile.REGTYPE, "") for req in REQUIRED_GIT_ARCHIVE_FILES
+            (req, _synthetic_legal_file_bytes(req), tarfile.REGTYPE, "")
+            for req in REQUIRED_GIT_ARCHIVE_FILES
         ]
         tar_ads = _build_synthetic_tar(
             base_tar_entries
@@ -2858,10 +3231,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
                 for req in REQUIRED_PKG_FILES:
                     zi = zipfile.ZipInfo(req)
                     zi.external_attr = (stat.S_IFREG | 0o644) << 16
-                    if req == "eval/regex_unicode.mbt":
-                        zf.writestr(zi, "// Unicode License Unicode-3.0 16.0.0\n")
-                    else:
-                        zf.writestr(zi, "ok\n")
+                    zf.writestr(zi, _synthetic_legal_file_bytes(req))
                 for extra_name in ("docs/a.cue", "docs/a.cue::$DATA", "docs/sub:stream/b.cue"):
                     zi = zipfile.ZipInfo()
                     zi.filename = extra_name
@@ -2899,6 +3269,171 @@ def run_self_tests(*, json_output: bool = False) -> int:
     except Exception as exc:
         st12.fail(f"unexpected exception: {exc}")
     cases.append(st12)
+
+    # Self-test 13: Single-fault truncated/missing Unicode-3.0 notice & missing README link rejections
+    st13 = AuditSectionResult(name="self_test_13_unicode_3_0_verbatim_and_readme_links")
+    try:
+        truncated_lic = (
+            "UNICODE LICENSE V3\n\nCOPYRIGHT AND PERMISSION NOTICE\n\n"
+            "Except as contained in this notice, authorization of the copyright holder.\n"
+        )
+        truncated_notice = "CueSmith\n\n" + truncated_lic
+        truncated_commented = "\n".join(
+            f"// {line}" if line else "//"
+            for line in truncated_lic.rstrip("\n").splitlines()
+        )
+        truncated_regex_ucd = (
+            "// Unicode 16.0.0\n// SPDX-License-Identifier: Unicode-3.0\n//\n"
+            + truncated_commented
+            + "\n"
+        )
+
+        two_line_apache = b"Apache License\nVersion 2.0\n"
+        unicode_only_notice = UNICODE_LICENSE_V3_TEXT.encode("utf-8")
+        ok_readme = "# CueSmith\n" + _synthetic_readme_legal_footer()
+        missing_notice_url = ok_readme.replace(
+            "https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE",
+            "https://github.com/BigSaltyMan/cuesmith/blob/master/README.md",
+        )
+
+        # Baseline git archive TAR passes; single-fault truncations/deletions/README failures name file
+        base_tar_13 = _build_synthetic_tar(
+            [
+                (req, _synthetic_legal_file_bytes(req), tarfile.REGTYPE, "")
+                for req in REQUIRED_GIT_ARCHIVE_FILES
+            ]
+        )
+        res_tar_ok = AuditSectionResult(name="tar_legal_ok")
+        audit_git_archive_tar(base_tar_13, res_tar_ok)
+        if not res_tar_ok.passed:
+            st13.fail(f"baseline TAR unexpectedly failed: {res_tar_ok.errors}")
+
+        for rel_path, bad_bytes in (
+            ("LICENSE", two_line_apache),
+            ("LICENSES/Unicode-3.0.txt", truncated_lic.encode("utf-8")),
+            ("NOTICE", truncated_notice.encode("utf-8")),
+            ("NOTICE", unicode_only_notice),
+            ("eval/regex_unicode.mbt", truncated_regex_ucd.encode("utf-8")),
+            ("README.zh-CN.md", missing_notice_url.encode("utf-8")),
+        ):
+            fault_tar = _build_synthetic_tar(
+                [
+                    (
+                        req,
+                        bad_bytes if req == rel_path else _synthetic_legal_file_bytes(req),
+                        tarfile.REGTYPE,
+                        "",
+                    )
+                    for req in REQUIRED_GIT_ARCHIVE_FILES
+                ]
+            )
+            res_f = AuditSectionResult(name=f"tar_fault_{rel_path}")
+            audit_git_archive_tar(fault_tar, res_f)
+            if res_f.passed:
+                st13.fail(f"TAR with faulty {rel_path} unexpectedly passed Audit 1")
+            if not any(rel_path in e for e in res_f.errors):
+                st13.fail(f"TAR error for faulty {rel_path} did not name path: {res_f.errors}")
+            if rel_path == "README.zh-CN.md" and not any(
+                "README.zh-CN.md" in e and "NOTICE" in e for e in res_f.errors
+            ):
+                st13.fail(
+                    f"TAR error for README.zh-CN.md missing NOTICE URL did not mention NOTICE: {res_f.errors}"
+                )
+
+        # Tracked in HEAD (committed) yet omitted by git archive (e.g. export-ignore) MUST fail even with allow_dirty=True
+        omitted_notice_tar = _build_synthetic_tar(
+            [
+                (req, _synthetic_legal_file_bytes(req), tarfile.REGTYPE, "")
+                for req in REQUIRED_GIT_ARCHIVE_FILES
+                if req != "NOTICE"
+            ]
+        )
+        committed_all = set(REQUIRED_GIT_ARCHIVE_FILES)
+        res_export_ignored = AuditSectionResult(name="tar_committed_omitted_notice")
+        audit_git_archive_tar(
+            omitted_notice_tar,
+            res_export_ignored,
+            allow_dirty=True,
+            worktree_set=committed_all,
+            head_committed_set=committed_all,
+        )
+        if res_export_ignored.passed:
+            st13.fail("tracked-in-HEAD NOTICE omitted from TAR unexpectedly passed with allow_dirty=True")
+        if not any("NOTICE" in e and "tracked in HEAD" in e for e in res_export_ignored.errors):
+            st13.fail(f"expected tracked-in-HEAD omission error for NOTICE: {res_export_ignored.errors}")
+
+        # Baseline Mooncakes ZIP passes; single-fault failures name offending path
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_legal_zip_") as tmp:
+            ok_zip = Path(tmp) / "ok.zip"
+            with zipfile.ZipFile(ok_zip, "w") as zf:
+                for req in REQUIRED_PKG_FILES:
+                    zi = zipfile.ZipInfo(req)
+                    zi.external_attr = (stat.S_IFREG | 0o644) << 16
+                    zf.writestr(zi, _synthetic_legal_file_bytes(req))
+            res_zip_ok = AuditSectionResult(name="zip_legal_ok")
+            audit_mooncakes_zip(ok_zip, listed_files=None, res=res_zip_ok)
+            if not res_zip_ok.passed:
+                st13.fail(f"baseline Mooncakes ZIP unexpectedly failed: {res_zip_ok.errors}")
+
+            for rel_path, bad_bytes in (
+                ("LICENSE", two_line_apache),
+                ("LICENSES/Unicode-3.0.txt", truncated_lic.encode("utf-8")),
+                ("NOTICE", truncated_notice.encode("utf-8")),
+                ("NOTICE", unicode_only_notice),
+                ("eval/regex_unicode.mbt", truncated_regex_ucd.encode("utf-8")),
+                ("README.zh-CN.md", missing_notice_url.encode("utf-8")),
+            ):
+                bad_z = Path(tmp) / f"bad_{rel_path.replace('/', '_')}_{len(bad_bytes)}.zip"
+                with zipfile.ZipFile(bad_z, "w") as zf:
+                    for req in REQUIRED_PKG_FILES:
+                        zi = zipfile.ZipInfo(req)
+                        zi.external_attr = (stat.S_IFREG | 0o644) << 16
+                        zf.writestr(
+                            zi,
+                            bad_bytes if req == rel_path else _synthetic_legal_file_bytes(req),
+                        )
+                res_zf = AuditSectionResult(name=f"zip_fault_{rel_path}")
+                audit_mooncakes_zip(bad_z, listed_files=None, res=res_zf)
+                if res_zf.passed:
+                    st13.fail(f"ZIP with faulty {rel_path} unexpectedly passed Audit 2")
+                if not any(rel_path in e for e in res_zf.errors):
+                    st13.fail(f"ZIP error for faulty {rel_path} did not name path: {res_zf.errors}")
+                if rel_path == "README.zh-CN.md" and not any(
+                    "README.zh-CN.md" in e and "NOTICE" in e for e in res_zf.errors
+                ):
+                    st13.fail(
+                        f"ZIP error for README.zh-CN.md missing NOTICE URL did not mention NOTICE: {res_zf.errors}"
+                    )
+
+        # Audit 3: README.zh-CN.md missing URL and faulty legal files in working tree
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_zh_link_") as tmp:
+            troot = Path(tmp)
+            _create_minimal_audit3_repo(troot, ok_readme, missing_notice_url)
+            res_zh, _ = audit_metadata_and_links(troot)
+            if res_zh.passed:
+                st13.fail("README.zh-CN.md missing NOTICE link unexpectedly passed Audit 3")
+            if not any("README.zh-CN.md" in e and "NOTICE" in e for e in res_zh.errors):
+                st13.fail(f"missing expected README.zh-CN.md NOTICE link error: {res_zh.errors}")
+
+        for rel_path, bad_bytes in (
+            ("LICENSE", two_line_apache),
+            ("LICENSES/Unicode-3.0.txt", truncated_lic.encode("utf-8")),
+            ("NOTICE", truncated_notice.encode("utf-8")),
+            ("NOTICE", unicode_only_notice),
+            ("eval/regex_unicode.mbt", truncated_regex_ucd.encode("utf-8")),
+        ):
+            with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_wt_lic_") as tmp:
+                troot = Path(tmp)
+                _create_minimal_audit3_repo(troot, ok_readme, ok_readme)
+                (troot / rel_path).write_bytes(bad_bytes)
+                res_wt, _ = audit_metadata_and_links(troot)
+                if res_wt.passed:
+                    st13.fail(f"working tree with faulty {rel_path} unexpectedly passed Audit 3")
+                if not any(rel_path in e for e in res_wt.errors):
+                    st13.fail(f"Audit 3 error for {rel_path} did not name path: {res_wt.errors}")
+    except Exception as exc:
+        st13.fail(f"unexpected exception: {exc}")
+    cases.append(st13)
 
     elapsed = time.monotonic() - t0
     overall_ok = all(c.passed for c in cases)

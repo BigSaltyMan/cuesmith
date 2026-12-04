@@ -18,8 +18,10 @@ from pathlib import Path
 from typing import Iterator
 
 WEB_ASSETS = ("index.html", "styles.css", "app.js", "worker.js")
+LEGAL_ASSETS = ("LICENSE", "NOTICE", "LICENSES/Unicode-3.0.txt")
 KNOWN_OUTPUT_FILES = (
     *WEB_ASSETS,
+    *LEGAL_ASSETS,
     "cuesmith-studio.js",
     "cuesmith-studio.d.ts",
     "moonbit.d.ts",
@@ -345,6 +347,7 @@ def build_studio(
     raw_dest_dir = Path(out_dir) if out_dir is not None else default_out_dir(root)
     validate_out_dir(raw_dest_dir)
     if raw_dest_dir.exists():
+        validate_out_dir(raw_dest_dir / "LICENSES")
         for name in KNOWN_OUTPUT_FILES:
             validate_copy_target(raw_dest_dir / name)
 
@@ -353,6 +356,10 @@ def build_studio(
         asset_path = src_web_dir / asset
         if not asset_path.is_file():
             raise SystemExit(f"missing web IDE asset: {asset_path}")
+    for legal_rel in LEGAL_ASSETS:
+        legal_path = root / legal_rel
+        if legal_path.is_symlink() or _is_junction(legal_path) or not legal_path.is_file():
+            raise SystemExit(f"missing or invalid legal notice asset: {legal_path}")
 
     target_js = expected_js_path(root, mode)
     # Remove any prior compiled JS output so this build cannot silently reuse a
@@ -401,11 +408,17 @@ def build_studio(
     validate_out_dir(raw_dest_dir)
     raw_dest_dir.mkdir(parents=True, exist_ok=True)
     validate_out_dir(raw_dest_dir)
+    licenses_out_dir = raw_dest_dir / "LICENSES"
+    validate_out_dir(licenses_out_dir)
+    licenses_out_dir.mkdir(parents=True, exist_ok=True)
+    validate_out_dir(licenses_out_dir)
     dest_dir = raw_dest_dir.resolve()
 
     copy_plan: list[tuple[Path, Path, str]] = [
         (src_web_dir / asset, raw_dest_dir / asset, asset) for asset in WEB_ASSETS
     ]
+    for legal_rel in LEGAL_ASSETS:
+        copy_plan.append((root / legal_rel, raw_dest_dir / legal_rel, legal_rel))
     bundle_js = raw_dest_dir / "cuesmith-studio.js"
     copy_plan.append((target_js, bundle_js, "cuesmith-studio.js"))
 

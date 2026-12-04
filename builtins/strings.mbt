@@ -175,6 +175,12 @@ fn str_is_space(ch : Char) -> Bool {
 ///|
 /// Unicode 16.0.0 simple 1-to-1 lowercase mapping ranges `(start, end, step, delta)`,
 /// matching Go's `unicode.ToLower` / `strings.ToLower` simple case conversion.
+///
+/// Third-Party Data Notice (`Unicode-3.0`): ONLY the `str_lower_ranges` lookup table
+/// below is derived from Unicode Character Database (UCD) 16.0.0 (`UnicodeData.txt`,
+/// Copyright © 1991-2026 Unicode, Inc., `SPDX-License-Identifier: Unicode-3.0`).
+/// See `NOTICE` and `LICENSES/Unicode-3.0.txt` for the full verbatim Unicode License v3 text.
+/// The surrounding MoonBit code in `builtins/strings.mbt` remains under Apache-2.0.
 let str_lower_ranges : FixedArray[(Int32, Int32, Int32, Int32)] = [
   (0x41, 0x5A, 1, 32),
   (0xC0, 0xD6, 1, 32),
@@ -364,6 +370,12 @@ let str_lower_ranges : FixedArray[(Int32, Int32, Int32, Int32)] = [
 ///|
 /// Unicode 16.0.0 simple 1-to-1 uppercase mapping ranges `(start, end, step, delta)`,
 /// matching Go's `unicode.ToUpper` / `strings.ToUpper` simple case conversion.
+///
+/// Third-Party Data Notice (`Unicode-3.0`): ONLY the `str_upper_ranges` lookup table
+/// below is derived from Unicode Character Database (UCD) 16.0.0 (`UnicodeData.txt`,
+/// Copyright © 1991-2026 Unicode, Inc., `SPDX-License-Identifier: Unicode-3.0`).
+/// See `NOTICE` and `LICENSES/Unicode-3.0.txt` for the full verbatim Unicode License v3 text.
+/// The surrounding MoonBit code in `builtins/strings.mbt` remains under Apache-2.0.
 let str_upper_ranges : FixedArray[(Int32, Int32, Int32, Int32)] = [
   (0x61, 0x7A, 1, -32),
   (0xB5, 0xB5, 1, 743),

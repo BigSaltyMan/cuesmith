@@ -159,7 +159,6 @@ jobs:
           rm -rf "_build/web-ide-stage" dist
           mkdir -p "${STAGE_DIR}" dist
           cp -r _build/web-ide/. "${STAGE_DIR}/"
-          cp LICENSE "${STAGE_DIR}/LICENSE"
           tar --sort=name --mtime='UTC 2026-12-01' --owner=0 --group=0 --numeric-owner \
             -C _build/web-ide-stage -cf - "${ROOT_DIR}" | gzip -n -9 > "dist/cuesmith-v${VER}-web-ide.tar.gz"
           (cd dist && sha256sum "cuesmith-v${VER}-web-ide.tar.gz" > SHA256SUMS-web-ide)
