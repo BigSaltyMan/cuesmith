@@ -316,8 +316,18 @@
     "kind": "export",
     "expect": "ok",
     "files": {
-      "main.cue": "add: 7 + 5\nsub: 7 - 5\nmul: 7 * 5\nconcat: \"a\" + \"b\"\nlistAdd: [1, 2] + [3]\n"
+      "main.cue": "add: 7 + 5\nsub: 7 - 5\nmul: 7 * 5\nconcat: \"a\" + \"b\"\n"
     },
-    "expected_json": {"add": 12, "sub": 2, "mul": 35, "concat": "ab", "listAdd": [1, 2, 3]}
+    "expected_json": {"add": 12, "sub": 2, "mul": 35, "concat": "ab"}
+  },
+  {
+    "id": "s02_list_add_legacy_diff",
+    "scope": "known_diff",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "listAdd: [1, 2] + [3]\n"
+    },
+    "expected_json": {"listAdd": [1, 2, 3]}
   }
 ]

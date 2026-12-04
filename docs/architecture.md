@@ -282,7 +282,7 @@ Regular expressions (`=~`, `!~`, `regexp.Match`, `regexp.Find`, `regexp.Valid`) 
   - Generates `eval/regex_unicode.mbt` containing:
     - Compact step-encoded Simple Case Folding (`C+S` status only) ranges (`unicode_fold_ranges`, `O(log N)` binary search with ASCII fast path).
     - All **39** Unicode General Category tables (30 subcategories `Cc..Zs`, 7 major categories `C, L, M, N, P, S, Z`, plus `Any` and `ASCII`).
-    - All **170** Unicode Script tables (`Latin`, `Greek`, `Han`, `Hiragana`, `Katakana`, `Arabic`, etc.).
+    - All **171** Unicode Script tables (`Latin`, `Greek`, `Han`, `Hiragana`, `Katakana`, `Arabic`, etc.).
 
 ---
 

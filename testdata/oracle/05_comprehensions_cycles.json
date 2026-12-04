@@ -250,7 +250,9 @@
     "files": {
       "main.cue": "x: x + 1\n"
     },
-    "expected_error_paths": ["x"]
+    "expected_error_paths": ["x"],
+    "cue_expected_error_paths": [],
+    "cue_expected_error_substrings": ["cycle error"]
   },
   {
     "id": "s05_cycle_mutual_arith_err",
@@ -260,11 +262,13 @@
     "files": {
       "main.cue": "a: b + 1\nb: a + 1\n"
     },
-    "expected_error_paths": ["a"]
+    "expected_error_paths": ["a"],
+    "cue_expected_error_paths": [],
+    "cue_expected_error_substrings": ["cycle error"]
   },
   {
     "id": "s05_cycle_comp_self_err",
-    "scope": "common",
+    "scope": "known_diff",
     "kind": "export",
     "expect": "error",
     "files": {

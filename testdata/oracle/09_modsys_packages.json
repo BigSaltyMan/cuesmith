@@ -65,7 +65,7 @@
   },
   {
     "id": "s09_dir_basename_disambiguates_multi_pkg",
-    "scope": "common",
+    "scope": "known_diff",
     "kind": "export",
     "expect": "ok",
     "input_order": ["./alpha"],
@@ -368,7 +368,7 @@
   },
   {
     "id": "s09_err_bare_pkg_ref_as_value",
-    "scope": "common",
+    "scope": "known_diff",
     "kind": "export",
     "expect": "error",
     "input_order": ["./app"],

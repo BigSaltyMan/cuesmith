@@ -42,8 +42,8 @@
     "expect": "ok",
     "input_order": ["schema.cue", "data.cue"],
     "files": {
-      "schema.cue": "#Service: {\n\tname: string\n\tport: *8080 | int\n\ttls:  *false | bool\n}\n",
-      "data.cue": "api: #Service & {\n\tname: \"gateway\"\n\tport: 8080\n\ttls:  false\n}\n"
+      "schema.cue": "package app\n\n#Service: {\n\tname: string\n\tport: *8080 | int\n\ttls:  *false | bool\n}\n",
+      "data.cue": "package app\n\napi: #Service & {\n\tname: \"gateway\"\n\tport: 8080\n\ttls:  false\n}\n"
     },
     "expected_file_substrings": {
       "schema.cue": ["#Service:"],

@@ -1,12 +1,12 @@
 # CueSmith Language Support Matrix
 
-This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.0)** feature-by-feature against the official [CUE Language Specification](https://cuelang.org/docs/reference/spec/), records all exact runtime/parser/regex guardrails, details bidirectional JSON Schema Draft-07 / Draft 2020-12, OpenAPI 3.0/3.1 schema import, and lattice-backed schema compatibility diffing (`compat/`) coverage, and documents every known behavioral difference observed against the pinned official `cue v0.12.1` differential oracle.
+This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.1)** feature-by-feature against the official [CUE Language Specification](https://cuelang.org/docs/reference/spec/), records all exact runtime/parser/regex guardrails, details bidirectional JSON Schema Draft-07 / Draft 2020-12, OpenAPI 3.0/3.1 schema import, and lattice-backed schema compatibility diffing (`compat/`) coverage, and documents every known behavioral difference observed against the pinned official `cue v0.12.1` differential oracle.
 
 **Status Legend**
 
 - **Supported** — Implemented and tested across `wasm-gc`, `js`, and `native` (verified by unit tests and/or differential oracle vectors).
 - **Partial** — Core subset implemented with explicit, documented boundaries.
-- **Out of Scope** — Intentionally excluded from v0.1.0 (fails closed or ignored as pure syntax metadata where noted).
+- **Out of Scope** — Intentionally excluded from v0.1.1 (fails closed or ignored as pure syntax metadata where noted).
 
 ---
 
@@ -38,7 +38,7 @@ This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.0)** feature-by-f
 | Lattice subsumption (`eval.subsumes`) | Supported | Partial-order check $b \sqsubseteq a$ (`subsumes`, `subsumes_with_options`, `SubsumesOptions { final_mode, ignore_closed }`, `@cuesmith.subsumes`) with discrete `int` interval normalization & disjunction coverage, conservative NFA regex-subset checks, closedness/`AllowedSet` checks, and `Constrained` validation. |
 | Numeric bounds (`<`, `<=`, `>`, `>=`, `!=`) | Supported | Exact `BigInt` / finite `Double` comparison (`compare_num`), interval tightening, integer bound rounding (e.g. `int & >1.2 & <1.8 -> _|_`), and excluded-value tracking (`!=`). |
 | String & bytes bounds (`<`, `<=`, `>`, `>=`, `!=`) | Supported | Lexicographic UTF-8 / byte-order interval simplification and contradiction detection. |
-| Regex constraints (`=~`, `!~`) | Supported | Pure-MoonBit RE2-compatible Thompson NFA (`eval/regex.mbt`) with Unicode 16.0.0 tables (`eval/regex_unicode.mbt`): Simple Case Folding (`C+S`), all 39 General Categories (`\p{L}`, `\p{Lu}`, etc.), all 170 Unicode Scripts (`\p{Greek}`, etc.), `\p{^...}` / `\P{^...}` negation, inline flags `(?i)`, `(?m)`, `(?s)`, POSIX classes `[:...:]`, `\b`/`\B`, `\A`/`\z`. Backreferences and lookarounds are rejected to guarantee linear-time ReDoS safety. |
+| Regex constraints (`=~`, `!~`) | Supported | Pure-MoonBit RE2-compatible Thompson NFA (`eval/regex.mbt`) with Unicode 16.0.0 tables (`eval/regex_unicode.mbt`): Simple Case Folding (`C+S`), all 39 General Categories (`\p{L}`, `\p{Lu}`, etc.), all 171 Unicode Scripts (`\p{Greek}`, etc.), `\p{^...}` / `\P{^...}` negation, inline flags `(?i)`, `(?m)`, `(?s)`, POSIX classes `[:...:]`, `\b`/`\B`, `\A`/`\z`. Backreferences and lookarounds are rejected to guarantee linear-time ReDoS safety. |
 | Disjunctions (`\|`) & defaults (`*v`) | Supported | Distributive meet `(A \| B) & C`, dead-branch elimination, CUE default rule `default(D1 & D2) = default(D1) & default(D2)`, `default_eliminated` tracking, validator-aware branch pruning, and `AmbiguousDefault` diagnostics. |
 
 ### 1.3 Structs, Closedness, Lists & Comprehensions (`eval/unify.mbt`, `eval/comprehension.mbt`)
@@ -87,7 +87,7 @@ This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.0)** feature-by-f
 | `textDocument/documentSymbol` | Supported | Hierarchical `DocumentSymbol` trees (`#Def`, `_hidden`, `let`, regular fields, nested structs) with `selectionRange` inside `range`. |
 | `textDocument/completion` | Supported | Context-aware completions for all 11 stdlib packages, imported user packages, unfilled schema fields (`!` / `?`), local declarations/`let`s, and built-in types/globals. |
 | `textDocument/formatting` & `textDocument/codeAction` | Supported | Comment-preserving `@syntax.format` edits (`[]` when canonical), proof-verified `"Trim redundant fields"` (`@trim`) quick-fix, and `"Format CUE document"` action. |
-| Workspace-wide rename / semantic tokens / inlay hints | Out of Scope | Core 7 LSP 3.17 capabilities above are supported in v0.1.0; workspace symbol search, rename, semantic tokens, and inlay hints are deferred beyond v0.1.0. |
+| Workspace-wide rename / semantic tokens / inlay hints | Out of Scope | Core 7 LSP 3.17 capabilities above are supported in v0.1.1; workspace symbol search, rename, semantic tokens, and inlay hints are deferred beyond v0.1.1. |
 
 ---
 
@@ -196,17 +196,21 @@ CueSmith imports `components.schemas` from OpenAPI 3.0.x (mapped to Draft-07) an
 
 ## 4. Differential Oracle & Known Version Diffs (`testdata/oracle/`)
 
-CueSmith's differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/01_scalars_bounds.json` through `10_trim.json`) contains **302** structured test vectors verified against pinned official **`cue v0.12.1`**:
+CueSmith's differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/01_scalars_bounds.json` through `10_trim.json`) contains **303** structured test vectors verified against pinned official **`cue v0.12.1`**:
 
 | Scope | Count | Purpose |
 | --- | ---: | --- |
-| `common` | 279 | Direct semantic equivalence against `cue v0.12.1` (`export` JSON equality, `vet` error path parity, `fmt` idempotence & comment/semantic preservation, `cue.mod` multi-package workflows, and `trim` equivalence & sibling/annotation/comment preservation). |
+| `common` | 276 | Direct semantic equivalence against `cue v0.12.1` (`export` JSON equality, `vet` error path parity, `fmt` idempotence & comment/semantic preservation, `cue.mod` multi-package workflows, and `trim` equivalence & sibling/annotation/comment preservation). |
 | `cuesmith_ext` | 22 | CueSmith-specific CLI and module contracts (`vet --json` raw segment path arrays, `fmt --check`, `trim --check`/`--diff`/stdin/error guardrails, strict exit code `2` flag/stdin/missing-file checks, vendored `cue.mod/pkg` & fail-closed module diagnostics). |
-| `known_diff` | 1 | Explicitly tracked, intentional behavioral difference vs `cue v0.12.1`. |
-| **Total** | **302** | All 302 vectors pass in CI (`--mode self` across Linux/macOS/Windows and `--mode oracle` vs `cue v0.12.1` on Linux). |
+| `known_diff` | 5 | Explicitly tracked, intentional or version-specific behavioral differences vs `cue v0.12.1`. |
+| **Total** | **303** | All 303 vectors pass in CI (`--mode self` across Linux/macOS/Windows and `--mode oracle` vs `cue v0.12.1` on Linux). |
 
 ### Documented Known Version Diffs
 
 | Vector ID | File | CueSmith Behavior | Official `cue v0.12.1` Behavior | Rationale & Mitigation |
 | --- | --- | --- | --- | --- |
+| `s02_list_add_legacy_diff` | `testdata/oracle/02_lattice_unify.json` | `[1, 2] + [3]` concatenates lists and exports `[1, 2, 3]`. | Fails with `Addition of lists is superseded by list.Concat` (`cue` v0.11+). | CueSmith preserves legacy CUE list `+` concatenation for backward compatibility alongside `list.Concat`; portable configs should prefer `list.Concat([[1, 2], [3]])`. |
+| `s05_cycle_comp_self_err` | `testdata/oracle/05_comprehensions_cycles.json` | Fails closed on `x: {for k, v in x {(k): v}}` with `CycleError` at path `x` (exit `1`). | Evaluates `x` to `{}` and exits `0`. | CueSmith treats self-referential comprehension iteration over the enclosing field as an evaluation cycle (`CycleError`) instead of silently producing an empty struct. |
 | `s06_yaml_marshal_trailing_newline_diff` | `testdata/oracle/06_builtins_stdlib.json` | `yaml.Marshal({a: 1})` returns `"a: 1"` (no trailing `\n`). | `yaml.Marshal({a: 1})` returns `"a: 1\n"` (Go `gopkg.in/yaml.v3` appends a trailing newline). | CueSmith's YAML emitter (`codec/yaml.mbt`) produces canonical document text without a forced trailing newline (CLI `export --out yaml` appends `\n` at the stream boundary). Round-tripping via `yaml.Unmarshal(yaml.Marshal(v))` or normalizing with `strings.TrimSpace(yaml.Marshal(v))` matches `cue v0.12.1` identically (verified by `s06_yaml_marshal_unmarshal_ok`). |
+| `s09_dir_basename_disambiguates_multi_pkg` | `testdata/oracle/09_modsys_packages.json` | Loading `./alpha` when directory contains both `package alpha` and `package beta` selects the directory basename package (`alpha`). | Fails with `found packages "beta" (...) and "alpha" (...)` unless qualified as `./alpha:alpha`. | CueSmith applies a directory-basename fallback for ergonomic unqualified directory targets; pass explicit `:pkg` qualifiers (`./alpha:alpha`) when targeting strict `cue` v0.12.1 compatibility. |
+| `s09_err_bare_pkg_ref_as_value` | `testdata/oracle/09_modsys_packages.json` | Rejects bare imported package identifier referenced directly as a struct value (`x: schema`) at path `x` (exit `1`). | Evaluates `x: schema` to `{"x": {"port": 8080}}` and exits `0`. | CueSmith treats imported package identifiers strictly as selector namespaces (`schema.#Def` / `schema.field`) rather than first-class struct values; reference exported fields or definitions explicitly. |

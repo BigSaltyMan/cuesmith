@@ -1850,6 +1850,40 @@ def load_vectors(suite_dir: Path) -> list[dict[str, Any]]:
                     f"{vid}: 'trim --check/--diff' cannot run under scope {scope!r}; must use 'cuesmith_ext'"
                 )
 
+            has_cue_err_paths = "cue_expected_error_paths" in item
+            has_cue_err_subs = "cue_expected_error_substrings" in item
+            if has_cue_err_paths or has_cue_err_subs:
+                if scope == "cuesmith_ext":
+                    raise SystemExit(
+                        f"{vid}: cue_expected_error_* overrides are forbidden under scope 'cuesmith_ext'"
+                    )
+                if expect != "error" or kind not in ("export", "vet"):
+                    raise SystemExit(
+                        f"{vid}: cue_expected_error_* overrides are only allowed on expect='error' export/vet vectors"
+                    )
+            if has_cue_err_paths:
+                cue_paths = item["cue_expected_error_paths"]
+                if not isinstance(cue_paths, list) or not all(
+                    isinstance(p, str) and bool(p) for p in cue_paths
+                ):
+                    raise SystemExit(
+                        f"{vid}: 'cue_expected_error_paths' must be a list of non-empty strings"
+                    )
+                if len(cue_paths) == 0 and list(item.get("expected_error_paths") or []):
+                    cue_subs_check = item.get("cue_expected_error_substrings")
+                    if not isinstance(cue_subs_check, list) or not cue_subs_check:
+                        raise SystemExit(
+                            f"{vid}: empty 'cue_expected_error_paths' with non-empty 'expected_error_paths' requires non-empty 'cue_expected_error_substrings'"
+                        )
+            if has_cue_err_subs:
+                cue_subs = item["cue_expected_error_substrings"]
+                if not isinstance(cue_subs, list) or not all(
+                    isinstance(s, str) and bool(s.strip()) for s in cue_subs
+                ):
+                    raise SystemExit(
+                        f"{vid}: 'cue_expected_error_substrings' must be a list of non-empty strings"
+                    )
+
             item = dict(item)
             if "expected_exit_code" in item:
                 item["expected_exit_code"] = exp_exit
@@ -1886,8 +1920,14 @@ def run_export_case(
     has_exp_json = "expected_json" in vec
     exp_json = vec.get("expected_json")
     exp_err_paths: list[str] = list(vec.get("expected_error_paths", []))
+    cue_err_paths: list[str] = (
+        list(vec["cue_expected_error_paths"])
+        if "cue_expected_error_paths" in vec
+        else exp_err_paths
+    )
     exp_json_paths: list[list[str]] = list(vec.get("expected_json_paths", []))
     exp_err_subs: list[str] = list(vec.get("expected_error_substrings", []))
+    cue_err_subs: list[str] = list(vec.get("cue_expected_error_substrings", []))
     exp_subs: list[str] = list(vec.get("expected_substrings", []))
     exp_exit: int | None = vec.get("expected_exit_code")
 
@@ -2139,11 +2179,11 @@ def run_export_case(
                 label="cue export",
                 is_cuesmith=False,
                 expected_exit_code=None,
-                expected_error_paths=exp_err_paths,
+                expected_error_paths=cue_err_paths,
                 expected_json_paths=[],
                 expected_json=None,
                 has_expected_json=False,
-                expected_error_substrings=[],
+                expected_error_substrings=cue_err_subs,
                 known_sources=known_sources,
             )
             if cue_err:
@@ -2182,8 +2222,14 @@ def run_vet_case(
     has_exp_json = "expected_json" in vec
     exp_json = vec.get("expected_json")
     exp_err_paths: list[str] = list(vec.get("expected_error_paths", []))
+    cue_err_paths: list[str] = (
+        list(vec["cue_expected_error_paths"])
+        if "cue_expected_error_paths" in vec
+        else exp_err_paths
+    )
     exp_json_paths: list[list[str]] = list(vec.get("expected_json_paths", []))
     exp_err_subs: list[str] = list(vec.get("expected_error_substrings", []))
+    cue_err_subs: list[str] = list(vec.get("cue_expected_error_substrings", []))
     exp_exit: int | None = vec.get("expected_exit_code")
 
     with tempfile.TemporaryDirectory(prefix="mc_oracle_vet_") as td:
@@ -2277,11 +2323,11 @@ def run_vet_case(
                 label="cue vet",
                 is_cuesmith=False,
                 expected_exit_code=None,
-                expected_error_paths=exp_err_paths,
+                expected_error_paths=cue_err_paths,
                 expected_json_paths=[],
                 expected_json=None,
                 has_expected_json=False,
-                expected_error_substrings=[],
+                expected_error_substrings=cue_err_subs,
                 known_sources=known_sources,
             )
             if cue_err:
@@ -5130,6 +5176,110 @@ sys.exit(2)
             and "remain unchanged" in out_trim_check_mut.detail,
             f"got={out_trim_check_mut!r}",
         )
+
+        # Official-cue-specific diagnostic assertion overrides (e.g. cycle error without field path)
+        fake_mc_cycle = _make_fake_cli(
+            bins_dir,
+            "mc_cycle_err",
+            """import sys
+sys.stderr.write("x: cycle error in field x\\n")
+sys.exit(1)
+""",
+        )
+        fake_cue_cycle = _make_fake_cli(
+            bins_dir,
+            "cue_cycle_err",
+            """import sys
+sys.stderr.write("cycle error:\\n    ./main.cue:1:4\\n")
+sys.exit(1)
+""",
+        )
+        fake_cue_wrong_err = _make_fake_cli(
+            bins_dir,
+            "cue_wrong_err",
+            """import sys
+sys.stderr.write("some other error\\n")
+sys.exit(1)
+""",
+        )
+        fake_cue_exit0 = _make_fake_cli(
+            bins_dir,
+            "cue_exit0_err",
+            """import sys
+print('{"x": 1}')
+sys.exit(0)
+""",
+        )
+        cycle_vec = {
+            "id": "st_cue_cycle_override",
+            "scope": "common",
+            "kind": "export",
+            "expect": "error",
+            "files": {"main.cue": "x: x + 1\n"},
+            "expected_error_paths": ["x"],
+            "cue_expected_error_paths": [],
+            "cue_expected_error_substrings": ["cycle error"],
+        }
+        out_cycle_ok = run_export_case(
+            cycle_vec,
+            cuesmith_bin=fake_mc_cycle,
+            cue_bin=str(fake_cue_cycle),
+            run_oracle=True,
+            timeout=10.0,
+        )
+        check(
+            "cue_override_passes_when_cue_matches_substring",
+            out_cycle_ok.passed and out_cycle_ok.did_official_compare,
+            f"got={out_cycle_ok!r}",
+        )
+        out_cycle_missing_sub = run_export_case(
+            cycle_vec,
+            cuesmith_bin=fake_mc_cycle,
+            cue_bin=str(fake_cue_wrong_err),
+            run_oracle=True,
+            timeout=10.0,
+        )
+        check(
+            "cue_override_fails_when_cue_lacks_substring",
+            not out_cycle_missing_sub.passed
+            and "expected error substring" in out_cycle_missing_sub.detail,
+            f"got={out_cycle_missing_sub!r}",
+        )
+        out_cycle_exit0 = run_export_case(
+            cycle_vec,
+            cuesmith_bin=fake_mc_cycle,
+            cue_bin=str(fake_cue_exit0),
+            run_oracle=True,
+            timeout=10.0,
+        )
+        check(
+            "cue_override_fails_when_cue_exits_zero",
+            not out_cycle_exit0.passed and "exited 0" in out_cycle_exit0.detail,
+            f"got={out_cycle_exit0!r}",
+        )
+        suite_bad_override = tmp / "bad_cue_override_suite"
+        suite_bad_override.mkdir()
+        (suite_bad_override / "01.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "id": "bad_override_missing_sub",
+                        "scope": "common",
+                        "kind": "export",
+                        "expect": "error",
+                        "files": {"main.cue": "x: x + 1\n"},
+                        "expected_error_paths": ["x"],
+                        "cue_expected_error_paths": [],
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        try:
+            load_vectors(suite_bad_override)
+            check("load_vectors_rejects_empty_cue_paths_without_substrings", False, "unexpectedly passed")
+        except SystemExit:
+            check("load_vectors_rejects_empty_cue_paths_without_substrings", True)
 
     if failures:
         print(f"SELF-TEST FAILED ({len(failures)} failures):")

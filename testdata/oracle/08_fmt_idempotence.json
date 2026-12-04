@@ -210,7 +210,7 @@
     "expect": "ok",
     "concrete": false,
     "files": {
-      "schema.cue": "// Server schema definition\n#Server:{\n// hostname required\nhost:string\n// valid tcp port\nport:int&>0&<=65535\n}\n"
+      "schema.cue": "package demo\n\n// Server schema definition\n#Server:{\n// hostname required\nhost:string\n// valid tcp port\nport:int&>0&<=65535\n}\n"
     },
     "expected_comments": [
       "// Server schema definition",
@@ -218,10 +218,10 @@
       "// valid tcp port"
     ],
     "valid_sample": {
-      "inst.cue": "srv: #Server & {host: \"127.0.0.1\", port: 8080}\n"
+      "inst.cue": "package demo\n\nsrv: #Server & {host: \"127.0.0.1\", port: 8080}\n"
     },
     "invalid_sample": {
-      "inst.cue": "srv: #Server & {host: \"127.0.0.1\", port: 99999}\n"
+      "inst.cue": "package demo\n\nsrv: #Server & {host: \"127.0.0.1\", port: 99999}\n"
     },
     "expected_json": {"srv": {"host": "127.0.0.1", "port": 8080}},
     "expected_error_paths": ["srv.port"]
@@ -233,16 +233,16 @@
     "expect": "ok",
     "concrete": false,
     "files": {
-      "schema.cue": "// Strict user record\n#User:{\nid!:int&>0\nname:string\nrole?:*\"member\"|\"admin\"\n}\n"
+      "schema.cue": "package demo\n\n// Strict user record\n#User:{\nid!:int&>0\nname:string\nrole?:*\"member\"|\"admin\"\n}\n"
     },
     "expected_comments": [
       "// Strict user record"
     ],
     "valid_sample": {
-      "inst.cue": "u: #User & {id: 7, name: \"ada\"}\n"
+      "inst.cue": "package demo\n\nu: #User & {id: 7, name: \"ada\"}\n"
     },
     "invalid_sample": {
-      "inst.cue": "u: #User & {id: 7, name: \"ada\", bogus: true}\n"
+      "inst.cue": "package demo\n\nu: #User & {id: 7, name: \"ada\", bogus: true}\n"
     },
     "expected_json": {"u": {"id": 7, "name": "ada"}},
     "expected_error_paths": ["u.bogus"]
@@ -254,17 +254,17 @@
     "expect": "ok",
     "concrete": false,
     "files": {
-      "schema.cue": "// App validator schema\nimport \"strings\"\n\n#App:{\n// 3..10 runes\nname:strings.MinRunes(3)&strings.MaxRunes(10)\n}\n"
+      "schema.cue": "package demo\n\n// App validator schema\nimport \"strings\"\n\n#App:{\n// 3..10 runes\nname:strings.MinRunes(3)&strings.MaxRunes(10)\n}\n"
     },
     "expected_comments": [
       "// App validator schema",
       "// 3..10 runes"
     ],
     "valid_sample": {
-      "inst.cue": "app: #App & {name: \"cuesmith\"}\n"
+      "inst.cue": "package demo\n\napp: #App & {name: \"cuesmith\"}\n"
     },
     "invalid_sample": {
-      "inst.cue": "app: #App & {name: \"no\"}\n"
+      "inst.cue": "package demo\n\napp: #App & {name: \"no\"}\n"
     },
     "expected_json": {"app": {"name": "cuesmith"}},
     "expected_error_paths": ["app.name"]
@@ -276,17 +276,17 @@
     "expect": "ok",
     "concrete": false,
     "files": {
-      "schema.cue": "// Dynamic service map\n#Registry:{\n// keys must be lowercase\n[=~\"^[a-z]+$\"]:{port:int&>0}\n}\n"
+      "schema.cue": "package demo\n\n// Dynamic service map\n#Registry:{\n// keys must be lowercase\n[=~\"^[a-z]+$\"]:{port:int&>0}\n}\n"
     },
     "expected_comments": [
       "// Dynamic service map",
       "// keys must be lowercase"
     ],
     "valid_sample": {
-      "inst.cue": "reg: #Registry & {api: {port: 8080}}\n"
+      "inst.cue": "package demo\n\nreg: #Registry & {api: {port: 8080}}\n"
     },
     "invalid_sample": {
-      "inst.cue": "reg: #Registry & {BAD: {port: 8080}}\n"
+      "inst.cue": "package demo\n\nreg: #Registry & {BAD: {port: 8080}}\n"
     },
     "expected_json": {"reg": {"api": {"port": 8080}}},
     "expected_error_paths": ["reg.BAD"]
@@ -298,16 +298,16 @@
     "expect": "ok",
     "concrete": false,
     "files": {
-      "schema.cue": "// Tagged auth union\n#Auth:{kind:\"none\"}|{kind:\"token\",secret:string}\n"
+      "schema.cue": "package demo\n\n// Tagged auth union\n#Auth:{kind:\"none\"}|{kind:\"token\",secret:string}\n"
     },
     "expected_comments": [
       "// Tagged auth union"
     ],
     "valid_sample": {
-      "inst.cue": "auth: #Auth & {kind: \"token\", secret: \"s3cr3t\"}\n"
+      "inst.cue": "package demo\n\nauth: #Auth & {kind: \"token\", secret: \"s3cr3t\"}\n"
     },
     "invalid_sample": {
-      "inst.cue": "auth: #Auth & {kind: \"password\"}\n"
+      "inst.cue": "package demo\n\nauth: #Auth & {kind: \"password\"}\n"
     },
     "expected_json": {"auth": {"kind": "token", "secret": "s3cr3t"}},
     "expected_error_paths": ["auth"]
