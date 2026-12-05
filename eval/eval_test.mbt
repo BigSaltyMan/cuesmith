@@ -2263,14 +2263,20 @@ test "eval_package_graph_with_config: cross-package defs, selectors, deferred pa
   assert_true(hid_in_def.is_bottom())
   assert_eq(hid_in_def.errors()[0].kind, UndefinedRef)
 
-  // Bare imported package error & calling package member error
-  let bare_err = @eval.eval_package_graph_with_config(
+  // Bare imported user package evaluates to exported struct value; calling package member still errors
+  let bare_ok = @eval.eval_package_graph_with_config(
     deps,
     [@syntax.parse_file("import \"example.com/base\"\nx: base").unwrap()],
     cfg,
   )
-  assert_true(bare_err.is_bottom())
-  assert_eq(bare_err.errors()[0].kind, InvalidOp)
+  assert_eq(bare_ok.errors(), [])
+  assert_true(
+    lookup_regular_field(
+      lookup_regular_field(bare_ok, "x").unwrap(),
+      "prefix",
+    )
+    is Some(_),
+  )
   let call_err = @eval.eval_package_graph_with_config(
     deps,
     [
@@ -2557,4 +2563,20 @@ test "eval_package_graph_with_config: blocks hidden fields in patterns, aliased 
   )
   assert_true(leak_rec.is_bottom())
   assert_eq(leak_rec.errors()[0].kind, UndefinedRef)
+
+  // 4. Bare user package reference evaluates to its exported struct value;
+  //    bare stdlib package reference remains disallowed.
+  let pkg_as_val = @eval.eval_package_graph_with_config(
+    deps,
+    [@syntax.parse_file("package app\nimport \"example.com/dep\"\nx: dep\n").unwrap()],
+    cfg,
+  )
+  assert_eq(pkg_as_val.errors(), [])
+  let xv = lookup_regular_field(pkg_as_val, "x").unwrap()
+  assert_true(lookup_regular_field(xv, "m") is Some(_))
+  assert_eq(lookup_regular_field(xv, "_priv"), None)
+
+  let stdlib_as_val = @eval.eval_source("import \"strings\"\nx: strings\n")
+  assert_true(stdlib_as_val.is_bottom())
+  assert_eq(stdlib_as_val.errors()[0].kind, InvalidOp)
 }

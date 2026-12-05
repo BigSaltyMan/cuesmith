@@ -395,6 +395,11 @@ pub fn parse_decimal_literal(raw : String) -> Result[Decimal, String] {
   }
   let raw_sig = sig_buf.to_string()
   let trimmed = trim_trailing_zeros(raw_sig)
+  if trimmed.length() > DECIMAL_MAX_SCALE_OP {
+    return Err(
+      "invalid float literal '\{raw}': significant digits (\{trimmed.length()}) exceed limit (\{DECIMAL_MAX_SCALE_OP})",
+    )
+  }
   let trimmed_zeros = raw_sig.length() - trimmed.length()
   let signed_exp = if exp_neg { -exp_abs } else { exp_abs }
   let norm_exp64 = signed_exp - frac_count.to_int64() + trimmed_zeros.to_int64()

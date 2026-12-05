@@ -444,6 +444,76 @@ fn mth_pow_int_exp(x : Double, exp_big : BigInt) -> Double {
 }
 
 ///|
+fn mth_try_exact_decimal_pow(
+  nx : @eval.NumValue,
+  ny : @eval.NumValue,
+  budget : @eval.EvalBudget,
+) -> Result[@eval.Decimal?, @eval.CueError] {
+  let zero = BigInt::from_int(0)
+  let max_exp = BigInt::from_int(256)
+  let exp_bi : BigInt? = match ny {
+    Int(e) => if e >= zero && e <= max_exp { Some(e) } else { None }
+    Float(d) =>
+      if d.is_exact_int() {
+        match d.trunc() {
+          Ok(e) => if e >= zero && e <= max_exp { Some(e) } else { None }
+          Err(_) => None
+        }
+      } else {
+        None
+      }
+  }
+  let exp_n = match exp_bi {
+    Some(e) => e.to_int()
+    None => return Ok(None)
+  }
+  let base_dec = match nx {
+    Int(n) =>
+      match @eval.Decimal::from_bigint(n) {
+        Ok(d) => d
+        Err(_) => return Ok(None)
+      }
+    Float(d) => d
+  }
+  let one = match @eval.Decimal::from_bigint(BigInt::from_int(1)) {
+    Ok(d) => d
+    Err(_) => return Ok(None)
+  }
+  if exp_n == 0 {
+    return Ok(Some(one))
+  }
+  if base_dec.is_zero() {
+    return Ok(Some(@eval.Decimal::zero()))
+  }
+  if base_dec == one {
+    return Ok(Some(one))
+  }
+  let mut acc = one
+  let mut power = base_dec
+  let mut e = exp_n
+  while e > 0 {
+    match budget.consume_step() {
+      Err(rl) => return Err(@eval.CueError::new(ResourceLimit, rl.message()))
+      Ok(_) => ()
+    }
+    if (e & 1) == 1 {
+      match acc.mul(power) {
+        Ok(next) => acc = next
+        Err(_) => return Ok(None)
+      }
+    }
+    e = e >> 1
+    if e > 0 {
+      match power.mul(power) {
+        Ok(next) => power = next
+        Err(_) => return Ok(None)
+      }
+    }
+  }
+  Ok(Some(acc))
+}
+
+///|
 fn mth_pow(x : Double, yd : @eval.Decimal) -> Result[Double, String] {
   let y = match yd.to_double() {
     Ok(v) => v
@@ -578,6 +648,11 @@ pub fn eval_math_call(
         mth_expect_number(mth_resolve_arg(args[1], budget), fn_name, "y") {
         Ok(v) => v
         Err(b) => return Some(b)
+      }
+      match mth_try_exact_decimal_pow(nx, ny, budget) {
+        Ok(Some(dec_res)) => return Some(@eval.Value::decimal(dec_res))
+        Err(rl_err) => return Some(Bottom([rl_err]))
+        Ok(None) => ()
       }
       let x = match mth_num_to_double(nx, fn_name) {
         Ok(d) => d

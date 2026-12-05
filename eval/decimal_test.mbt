@@ -140,13 +140,23 @@ test "decimal: extreme exponents, rounding, and float32/float64 bounds" {
   assert_false(dec_eval("x: float64 & 1.7976931348623157e308").is_bottom())
   assert_true(dec_eval("x: float64 & 1e309").is_bottom())
 
-  // Bounded Decimal::div rejects > DECIMAL_MAX_SCALE_OP (4096) digit operands without OOM
+  // Bounded Decimal::parse & Decimal::div reject > DECIMAL_MAX_SCALE_OP (4096) digit operands without OOM
   let huge_digits_sb = StringBuilder()
   for _ in 0..<4100 {
     huge_digits_sb.write_char('9')
   }
-  let huge_dec = @eval.Decimal::parse(huge_digits_sb.to_string() + ".0").unwrap()
+  let huge_digits = huge_digits_sb.to_string()
+  assert_true(@eval.Decimal::parse(huge_digits + ".0") is Err(_))
+  let huge_dec = @eval.Decimal::from_bigint(
+    @string.parse_bigint(huge_digits, radix=10),
+  ).unwrap()
   let one_dec = @eval.Decimal::parse("1.0").unwrap()
   assert_true(one_dec.div(huge_dec) is Err(_))
   assert_true(huge_dec.div(one_dec) is Err(_))
+  // Moderate high-precision literal succeeds losslessly
+  let ok_sig = "3." + "1415926535".repeat(10)
+  match @eval.Decimal::parse(ok_sig) {
+    Ok(d) => assert_eq(d.format_cue(), ok_sig)
+    Err(msg) => fail("unexpected error: \{msg}")
+  }
 }

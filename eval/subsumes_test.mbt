@@ -938,3 +938,53 @@ test "subsumes: budget exhaustion returns ResourceLimit cleanly" {
     Ok(_) => fail("expected ResourceLimit in final_mode")
   }
 }
+
+///|
+test "subsumes: Constrained validators do not falsely subsume open optional structs or open lists" {
+  let int_k : @eval.Value = NumKind(@eval.NumBounds::of_kind(Int))
+  let str_k : @eval.Value = StringKind(
+    @eval.StringBounds::any(),
+    @eval.RegexConstraints::empty(),
+  )
+  let open_opt_struct = sub_struct([
+    sub_field("credit_card", str_k, constraint=Optional),
+    sub_field("billing_address", str_k, constraint=Optional),
+  ])
+  let constrained_open_struct = @eval.make_constrained(
+    open_opt_struct,
+    [
+      MatchN(sub_int(1), [
+        sub_struct([
+          sub_field("credit_card", @eval.Value::Top, constraint=Required),
+          sub_field("billing_address", @eval.Value::Top, constraint=Required),
+        ]),
+      ]),
+    ],
+    sub_budget(),
+  )
+  assert_subsumes(constrained_open_struct, open_opt_struct, false)
+
+  let open_list : @eval.Value = List({ elems: [], tail: Some(int_k), })
+  let constrained_open_list = @eval.make_constrained(
+    open_list,
+    [Builtin("list", "MaxItems", [sub_int(2)])],
+    sub_budget(),
+  )
+  assert_subsumes(constrained_open_list, open_list, false)
+
+  // True singleton concrete closed struct still passes constraint check
+  let closed_singleton = sub_closed_struct([sub_field("credit_card", String("4111")), sub_field("billing_address", String("NYC"))])
+  let constrained_closed_ok = @eval.make_constrained(
+    closed_singleton,
+    [
+      MatchN(sub_int(1), [
+        sub_struct([
+          sub_field("credit_card", @eval.Value::Top, constraint=Required),
+          sub_field("billing_address", @eval.Value::Top, constraint=Required),
+        ]),
+      ]),
+    ],
+    sub_budget(),
+  )
+  assert_subsumes(constrained_closed_ok, closed_singleton, true)
+}

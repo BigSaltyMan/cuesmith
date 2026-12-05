@@ -367,17 +367,21 @@
     "expected_error_paths": ["x"]
   },
   {
-    "id": "s09_err_bare_pkg_ref_as_value",
-    "scope": "known_diff",
+    "id": "s09_bare_pkg_ref_as_value",
+    "scope": "common",
     "kind": "export",
-    "expect": "error",
+    "expect": "ok",
     "input_order": ["./app"],
     "files": {
       "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
       "schema/service.cue": "package schema\n\nport: 8080\n",
       "app/main.cue": "package app\n\nimport \"example.com/app/schema\"\n\nx: schema\n"
     },
-    "expected_error_paths": ["x"]
+    "expected_json": {
+      "x": {
+        "port": 8080
+      }
+    }
   },
   {
     "id": "s09_err_call_pkg_field_as_func",

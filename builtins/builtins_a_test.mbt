@@ -877,6 +877,23 @@ test "math constants Abs Ceil Floor Round Pow Sqrt" {
     @builtins.eval_math_call("Pow", [ta_int(9), @eval.Value::float(0.5)], b),
     Some(@eval.Value::float(3.0)),
   )
+  // Exact decimal Pow for decimal/integer bases and bounded non-negative integer exponents
+  assert_eq(
+    @builtins.eval_math_call(
+      "Pow",
+      [@eval.Value::decimal(@eval.Decimal::parse("1.1").unwrap()), ta_int(2)],
+      b,
+    ),
+    Some(@eval.Value::decimal(@eval.Decimal::parse("1.21").unwrap())),
+  )
+  assert_eq(
+    @builtins.eval_math_call("Pow", [ta_int(10), ta_int(20)], b),
+    Some(
+      @eval.Value::decimal(
+        @eval.Decimal::parse("100000000000000000000").unwrap(),
+      ),
+    ),
+  )
   match
     @builtins.eval_math_call(
       "Pow",

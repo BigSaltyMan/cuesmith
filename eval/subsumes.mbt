@@ -203,6 +203,112 @@ fn collapse_bottoms_for_final(
 }
 
 ///|
+fn is_singleton_concrete_for_subsumes(
+  val : Value,
+  budget : EvalBudget,
+) -> Result[Bool, CueError] {
+  match budget.consume_step() {
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let res : Result[Bool, CueError] = match val {
+    Null | Bool(_) | Int(_) | Float(_) | String(_) | Bytes(_) => Ok(true)
+    Bottom(errs) =>
+      match first_resource_limit_error(errs) {
+        Some(rl) => Err(rl)
+        None => Ok(false)
+      }
+    Top
+    | BoolKind
+    | NumKind(_)
+    | StringKind(_, _)
+    | BytesKind(_)
+    | Disjunction(_)
+    | Constrained(_, _) => Ok(false)
+    List(l) =>
+      if l.tail is Some(_) {
+        Ok(false)
+      } else {
+        let mut out : Result[Bool, CueError] = Ok(true)
+        for elem in l.elems {
+          match is_singleton_concrete_for_subsumes(elem, budget) {
+            Err(e) => {
+              out = Err(e)
+              break
+            }
+            Ok(false) => {
+              out = Ok(false)
+              break
+            }
+            Ok(true) => ()
+          }
+        }
+        out
+      }
+    Struct(s) =>
+      if s.allow_ellipsis ||
+        !s.deferred_ids.is_empty() ||
+        s.closed_rules.is_empty() {
+        Ok(false)
+      } else {
+        let normal_names : Map[String, Bool] = Map([])
+        let mut out : Result[Bool, CueError] = Ok(true)
+        for f in s.fields {
+          if f.kind != Regular {
+            continue
+          }
+          match f.constraint {
+            Optional | Required => {
+              out = Ok(false)
+              break
+            }
+            Normal =>
+              match is_singleton_concrete_for_subsumes(f.value, budget) {
+                Err(e) => {
+                  out = Err(e)
+                  break
+                }
+                Ok(false) => {
+                  out = Ok(false)
+                  break
+                }
+                Ok(true) => normal_names.set(f.name, true)
+              }
+          }
+        }
+        match out {
+          Ok(true) => {
+            let mut has_singleton_rule = false
+            for rule in s.closed_rules {
+              if !rule.allow_all && rule.patterns.is_empty() {
+                let mut only_normal = true
+                for rf in rule.fields {
+                  if !normal_names.contains(rf) {
+                    only_normal = false
+                    break
+                  }
+                }
+                if only_normal {
+                  has_singleton_rule = true
+                  break
+                }
+              }
+            }
+            Ok(has_singleton_rule)
+          }
+          _ => out
+        }
+      }
+  }
+  budget.leave_depth()
+  res
+}
+
+///|
 fn subsumes_inner(
   a : Value,
   b : Value,
@@ -268,7 +374,7 @@ fn subsumes_dispatch(
           continue
         }
         if !checked_concrete {
-          match is_deeply_concrete(vb, budget) {
+          match is_singleton_concrete_for_subsumes(vb, budget) {
             Err(e) => return Err(e)
             Ok(false) => return Ok(false)
             Ok(true) => checked_concrete = true
@@ -294,7 +400,7 @@ fn subsumes_dispatch(
       if ca.is_empty() {
         return Ok(true)
       }
-      match is_deeply_concrete(b, budget) {
+      match is_singleton_concrete_for_subsumes(b, budget) {
         Err(e) => return Err(e)
         Ok(false) => return Ok(false)
         Ok(true) => ()

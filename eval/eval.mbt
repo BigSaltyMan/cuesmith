@@ -2395,11 +2395,15 @@ fn Evaluator::lookup_ident(
     if kind == Regular {
       match find_scope_import(sc, name) {
         Some(full_path) =>
-          return bottom_err(
-            InvalidOp,
-            "imported package `\{full_path}` cannot be used as a value",
-            span~,
-          )
+          match self.imported_packages.get(full_path) {
+            Some(pkg_val) => return pkg_val
+            None =>
+              return bottom_err(
+                InvalidOp,
+                "imported package `\{full_path}` cannot be used as a value",
+                span~,
+              )
+          }
         None => ()
       }
     }

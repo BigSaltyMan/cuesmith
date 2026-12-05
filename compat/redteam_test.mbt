@@ -570,3 +570,59 @@ test "redteam sarif & json escaping: special chars in paths, labels, and message
   assert_true(@codec.validate_strict_json(ctrl_sarif) is Ok(_))
   assert_true(ctrl_sarif.contains("\"version\": \"2.1.0\""))
 }
+
+///|
+test "compat diff-schema catches newly added dependentRequired, if/then/else, maxProperties, maxItems as BREAKING" {
+  let v1 =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "credit_card": { "type": "string" },
+    #|    "billing_address": { "type": "string" },
+    #|    "tags": { "type": "array", "items": { "type": "string" } }
+    #|  }
+    #|}
+  let v2_dep =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "credit_card": { "type": "string" },
+    #|    "billing_address": { "type": "string" },
+    #|    "tags": { "type": "array", "items": { "type": "string" } }
+    #|  },
+    #|  "dependentRequired": {
+    #|    "credit_card": ["billing_address"]
+    #|  }
+    #|}
+  let rep_dep = @compat.diff_schemas(v1, v2_dep).unwrap()
+  assert_false(rep_dep.compatible)
+  assert_true(rep_dep.breaking_count >= 1)
+  assert_true(rep_dep.changes.iter().any(fn(c) { c.rule_id == "CS010" }))
+
+  let v2_maxp =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "credit_card": { "type": "string" },
+    #|    "billing_address": { "type": "string" },
+    #|    "tags": { "type": "array", "items": { "type": "string" } }
+    #|  },
+    #|  "maxProperties": 2
+    #|}
+  let rep_maxp = @compat.diff_schemas(v1, v2_maxp).unwrap()
+  assert_false(rep_maxp.compatible)
+  assert_true(rep_maxp.breaking_count >= 1)
+
+  let v2_maxi =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "credit_card": { "type": "string" },
+    #|    "billing_address": { "type": "string" },
+    #|    "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 3 }
+    #|  }
+    #|}
+  let rep_maxi = @compat.diff_schemas(v1, v2_maxi).unwrap()
+  assert_false(rep_maxi.compatible)
+  assert_true(rep_maxi.breaking_count >= 1)
+}
