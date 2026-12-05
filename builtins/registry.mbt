@@ -1,7 +1,8 @@
 ///|
-/// Dispatches a CUE stdlib package function call across all 11 supported packages:
-/// `strings`, `list`, `math`, `struct`, `regexp`, `encoding/json`,
-/// `encoding/yaml`, `encoding/base64`, `encoding/hex`, `net`, and `time`.
+/// Dispatches a CUE stdlib package function call across all 14 supported packages:
+/// `strings`, `list`, `math`, `struct`, `regexp`, `strconv`, `path`,
+/// `encoding/json`, `encoding/yaml`, `encoding/base64`, `encoding/hex`,
+/// `encoding/csv`, `net`, and `time`.
 pub fn resolve_call(
   pkg : String,
   fn_name : String,
@@ -17,6 +18,9 @@ pub fn resolve_call(
       eval_encoding_call(pkg, fn_name, args, budget, validator=validate_builtin)
     "regexp" | "net" | "time" =>
       eval_net_time_regexp_call(pkg, fn_name, args, budget)
+    "strconv" => eval_strconv_call(fn_name, args, budget)
+    "path" => eval_path_call(fn_name, args, budget)
+    "encoding/csv" => eval_csv_call(fn_name, args, budget)
     _ => None
   }
 }
@@ -34,6 +38,7 @@ pub fn resolve_value(
     "math" => eval_math_value(member_name, budget)
     "regexp" | "net" | "time" =>
       eval_net_time_regexp_value(pkg, member_name, budget)
+    "path" => eval_path_value(member_name, budget)
     _ => None
   }
 }

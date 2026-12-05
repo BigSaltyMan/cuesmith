@@ -588,6 +588,213 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "StampNano layout constant.",
         },
       ]
+    "strconv" =>
+      [
+        {
+          name: "Atoi",
+          kind: 3,
+          detail: "strconv.Atoi(s: string) -> int",
+          doc: "Parses a base-10 integer string into an int.",
+        },
+        {
+          name: "ParseInt",
+          kind: 3,
+          detail: "strconv.ParseInt(s: string, base: int, bitSize: int) -> int",
+          doc: "Interprets string `s` in the given base and bit size.",
+        },
+        {
+          name: "ParseUint",
+          kind: 3,
+          detail: "strconv.ParseUint(s: string, base: int, bitSize: int) -> int",
+          doc: "Interprets unsigned integer string `s` in the given base and bit size.",
+        },
+        {
+          name: "ParseFloat",
+          kind: 3,
+          detail: "strconv.ParseFloat(s: string, bitSize: int) -> float",
+          doc: "Converts string `s` to a floating-point number.",
+        },
+        {
+          name: "ParseBool",
+          kind: 3,
+          detail: "strconv.ParseBool(str: string) -> bool",
+          doc: "Returns the boolean value represented by `str`.",
+        },
+        {
+          name: "ParseNumber",
+          kind: 3,
+          detail: "strconv.ParseNumber(s: string) -> number",
+          doc: "Parses a CUE numeric literal string including SI/IEC multipliers.",
+        },
+        {
+          name: "FormatBool",
+          kind: 3,
+          detail: "strconv.FormatBool(b: bool) -> string",
+          doc: "Returns \"true\" or \"false\" according to `b`.",
+        },
+        {
+          name: "FormatInt",
+          kind: 3,
+          detail: "strconv.FormatInt(i: int, base: int) -> string",
+          doc: "Returns the string representation of `i` in `base` (2..36).",
+        },
+        {
+          name: "FormatUint",
+          kind: 3,
+          detail: "strconv.FormatUint(i: int, base: int) -> string",
+          doc: "Returns the unsigned string representation of `i` in `base` (2..36).",
+        },
+        {
+          name: "FormatFloat",
+          kind: 3,
+          detail: "strconv.FormatFloat(f: number, fmt: int, prec: int, bitSize: int) -> string",
+          doc: "Formats floating-point number `f` according to `fmt` and `prec`.",
+        },
+        {
+          name: "Quote",
+          kind: 3,
+          detail: "strconv.Quote(s: string) -> string",
+          doc: "Returns a double-quoted CUE/Go string literal.",
+        },
+        {
+          name: "QuoteToASCII",
+          kind: 3,
+          detail: "strconv.QuoteToASCII(s: string) -> string",
+          doc: "Returns an ASCII-escaped double-quoted string literal.",
+        },
+        {
+          name: "Unquote",
+          kind: 3,
+          detail: "strconv.Unquote(s: string) -> string",
+          doc: "Unquotes a double-quoted, backtick, or single-quoted literal.",
+        },
+        {
+          name: "IsPrint",
+          kind: 3,
+          detail: "strconv.IsPrint(r: int) -> bool",
+          doc: "Reports whether Unicode code point `r` is printable.",
+        },
+        {
+          name: "IsGraphic",
+          kind: 3,
+          detail: "strconv.IsGraphic(r: int) -> bool",
+          doc: "Reports whether Unicode code point `r` is graphic.",
+        },
+      ]
+    "path" =>
+      [
+        {
+          name: "Unix",
+          kind: 21,
+          detail: "path.Unix: \"unix\"",
+          doc: "Unix path convention OS value.",
+        },
+        {
+          name: "Windows",
+          kind: 21,
+          detail: "path.Windows: \"windows\"",
+          doc: "Windows path convention OS value.",
+        },
+        {
+          name: "Clean",
+          kind: 3,
+          detail: "path.Clean(p: string, os?: OS) -> string",
+          doc: "Returns the shortest lexical equivalent path.",
+        },
+        {
+          name: "Base",
+          kind: 3,
+          detail: "path.Base(p: string, os?: OS) -> string",
+          doc: "Returns the last element of `p`.",
+        },
+        {
+          name: "Dir",
+          kind: 3,
+          detail: "path.Dir(p: string, os?: OS) -> string",
+          doc: "Returns all but the last element of `p`.",
+        },
+        {
+          name: "Ext",
+          kind: 3,
+          detail: "path.Ext(p: string, os?: OS) -> string",
+          doc: "Returns the filename extension of `p`.",
+        },
+        {
+          name: "IsAbs",
+          kind: 3,
+          detail: "path.IsAbs(p: string, os?: OS) -> bool",
+          doc: "Reports whether `p` is absolute.",
+        },
+        {
+          name: "Split",
+          kind: 3,
+          detail: "path.Split(p: string, os?: OS) -> [string, string]",
+          doc: "Splits `p` immediately following the final separator.",
+        },
+        {
+          name: "SplitList",
+          kind: 3,
+          detail: "path.SplitList(p: string, os?: OS) -> [...string]",
+          doc: "Splits a list of paths joined by the OS path list separator.",
+        },
+        {
+          name: "Join",
+          kind: 3,
+          detail: "path.Join(elems: [...string], os?: OS) -> string",
+          doc: "Joins path elements into a single cleaned path.",
+        },
+        {
+          name: "FromSlash",
+          kind: 3,
+          detail: "path.FromSlash(p: string, os?: OS) -> string",
+          doc: "Replaces `/` with the OS path separator.",
+        },
+        {
+          name: "ToSlash",
+          kind: 3,
+          detail: "path.ToSlash(p: string, os?: OS) -> string",
+          doc: "Replaces OS path separators with `/`.",
+        },
+        {
+          name: "VolumeName",
+          kind: 3,
+          detail: "path.VolumeName(p: string, os?: OS) -> string",
+          doc: "Returns the leading volume name component.",
+        },
+        {
+          name: "Resolve",
+          kind: 3,
+          detail: "path.Resolve(dir: string, sub: string, os?: OS) -> string",
+          doc: "Resolves `sub` relative to `dir`.",
+        },
+        {
+          name: "Rel",
+          kind: 3,
+          detail: "path.Rel(base: string, target: string, os?: OS) -> string",
+          doc: "Returns a relative path lexically equivalent to `target` from `base`.",
+        },
+        {
+          name: "Match",
+          kind: 3,
+          detail: "path.Match(pattern: string, name: string, os?: OS) -> bool",
+          doc: "Reports whether `name` matches shell file pattern `pattern`.",
+        },
+      ]
+    "encoding/csv" =>
+      [
+        {
+          name: "Decode",
+          kind: 3,
+          detail: "encoding/csv.Decode(r: string | bytes) -> [...[...string]]",
+          doc: "Decodes RFC 4180 CSV text into rows of strings.",
+        },
+        {
+          name: "Encode",
+          kind: 3,
+          detail: "encoding/csv.Encode(rows: [...[...string]]) -> string",
+          doc: "Encodes rows of strings into RFC 4180 CSV format.",
+        },
+      ]
     _ => []
   }
 }

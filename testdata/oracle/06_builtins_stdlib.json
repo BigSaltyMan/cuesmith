@@ -469,5 +469,74 @@
       "main.cue": "import \"math\"\n\nok: math.MultipleOf(0.01) & 10000000000000000.01\nbad: math.MultipleOf(0.01) & 10000000000000000.005\n"
     },
     "expected_error_paths": ["bad"]
+  },
+  {
+    "id": "s06_list_matchn_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"list\"\n\nhas_big: list.MatchN([1, 15, 3], >0, >10)\nexact_two: [\"a\", 1, \"b\"] & list.MatchN(2, string)\n"
+    },
+    "expected_json": {
+      "has_big": true,
+      "exact_two": ["a", 1, "b"]
+    }
+  },
+  {
+    "id": "s06_list_matchn_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"list\"\n\nxs: [1, \"only_one\"] & list.MatchN(2, string)\n"
+    },
+    "expected_error_paths": ["xs"]
+  },
+  {
+    "id": "s06_strconv_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"strconv\"\n\na: strconv.Atoi(\"42\")\nb: strconv.ParseBool(\"true\")\nh: strconv.ParseInt(\"0xff\", 0, 16)\nfi: strconv.FormatInt(255, 16)\npn: strconv.ParseNumber(\"4Ki\")\n"
+    },
+    "expected_json": {
+      "a": 42,
+      "b": true,
+      "h": 255,
+      "fi": "ff",
+      "pn": 4096
+    }
+  },
+  {
+    "id": "s06_path_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"path\"\n\nb: path.Base(\"/a/b/c.cue\")\nd: path.Dir(\"/a/b/c.cue\")\ne: path.Ext(\"/a/b/c.cue\")\nj: path.Join([\"a\", \"b\", \"../c\"])\nm: path.Match(\"*.cue\", \"main.cue\")\nw: path.VolumeName(\"C:\\\\work\\\\a.cue\", path.Windows)\n"
+    },
+    "expected_json": {
+      "b": "c.cue",
+      "d": "/a/b",
+      "e": ".cue",
+      "j": "a/c",
+      "m": true,
+      "w": "C:"
+    }
+  },
+  {
+    "id": "s06_csv_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"encoding/csv\"\n\nrows: csv.Decode(\"a,b\\n\\\"x,y\\\",z\\n\")\nencoded: csv.Encode(rows)\n"
+    },
+    "expected_json": {
+      "rows": [["a", "b"], ["x,y", "z"]],
+      "encoded": "a,b\n\"x,y\",z\n"
+    }
   }
 ]

@@ -14,17 +14,17 @@ fn lookup_field(val : @eval.Value, name : String) -> @eval.Value? {
 }
 
 ///|
-test "is_stdlib_import matches exact 11 CUE stdlib packages" {
+test "is_stdlib_import matches exact 14 CUE stdlib packages" {
   let stdlib = [
-    "strings", "list", "math", "struct", "regexp", "encoding/json", "encoding/yaml",
-    "encoding/base64", "encoding/hex", "net", "time",
+    "strings", "list", "math", "struct", "regexp", "strconv", "path", "encoding/json",
+    "encoding/yaml", "encoding/base64", "encoding/hex", "encoding/csv", "net", "time",
   ]
   for pkg in stdlib {
     assert_true(@modsys.is_stdlib_import(pkg))
     assert_false(@modsys.is_stdlib_import("\{pkg}:custom"))
   }
   assert_false(@modsys.is_stdlib_import("example.com/strings"))
-  assert_false(@modsys.is_stdlib_import("encoding/csv"))
+  assert_false(@modsys.is_stdlib_import("crypto/sha256"))
   assert_false(@modsys.is_stdlib_import(""))
 }
 

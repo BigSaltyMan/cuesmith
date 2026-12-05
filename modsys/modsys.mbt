@@ -616,7 +616,7 @@ pub fn MemoryFs::to_module_fs(self : MemoryFs) -> ModuleFs {
 }
 
 ///|
-/// Returns `true` iff `path` is one of the 11 built-in CUE standard library packages.
+/// Returns `true` iff `path` is one of the 14 built-in CUE standard library packages.
 pub fn is_stdlib_import(path : String) -> Bool {
   match path {
     "strings"
@@ -624,10 +624,13 @@ pub fn is_stdlib_import(path : String) -> Bool {
     | "math"
     | "struct"
     | "regexp"
+    | "strconv"
+    | "path"
     | "encoding/json"
     | "encoding/yaml"
     | "encoding/base64"
     | "encoding/hex"
+    | "encoding/csv"
     | "net"
     | "time" => true
     _ => false
