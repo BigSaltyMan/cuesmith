@@ -499,14 +499,16 @@
     "kind": "export",
     "expect": "ok",
     "files": {
-      "main.cue": "import \"strconv\"\n\na: strconv.Atoi(\"42\")\nb: strconv.ParseBool(\"true\")\nh: strconv.ParseInt(\"0xff\", 0, 16)\nfi: strconv.FormatInt(255, 16)\npn: strconv.ParseNumber(\"4Ki\")\n"
+      "main.cue": "import \"strconv\"\n\na: strconv.Atoi(\"42\")\nb: strconv.ParseBool(\"true\")\nh: strconv.ParseInt(\"0xff\", 0, 16)\nfi: strconv.FormatInt(255, 16)\nff: strconv.FormatFloat(1.5, 102, 2, 64)\nq: strconv.Quote(\"a\\\"b\")\nuq: strconv.Unquote(\"\\\"ok\\\"\")\n"
     },
     "expected_json": {
       "a": 42,
       "b": true,
       "h": 255,
       "fi": "ff",
-      "pn": 4096
+      "ff": "1.50",
+      "q": "\"a\\\"b\"",
+      "uq": "ok"
     }
   },
   {

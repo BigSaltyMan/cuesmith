@@ -409,11 +409,11 @@ okDate: time.Format("2026-11-27", time.DateOnly) // true
 | `strconv.ParseUint` | `(s: string, base: int, bitSize: int) -> int` | Function | Parses unsigned integer string `s` in `base` (`0` or `2..36`) and validates range for `bitSize` (`0..64`). |
 | `strconv.ParseFloat` | `(s: string, bitSize: int) -> float` | Function | Parses floating-point string `s` into base-10 `Decimal` (validating `32`/`64`-bit range). |
 | `strconv.ParseBool` | `(str: string) -> bool` | Function | Parses `"1"`, `"t"`, `"T"`, `"true"`, `"TRUE"`, `"True"` / `"0"`, `"f"`, `"F"`, `"false"`, `"FALSE"`, `"False"`. |
-| `strconv.ParseNumber` | `(s: string) -> number` | Function | Parses a CUE numeric literal string including `_` separators and SI/IEC multipliers (`K`..`P`, `Ki`..`Pi`). |
+| `strconv.ParseNumber` | `(s: string) -> number` | Function | Parses a CUE numeric literal string including `_` separators and SI/IEC multipliers (`K`..`P`, `Ki`..`Pi`) (CUE v0.16+). |
 | `strconv.FormatBool` | `(b: bool) -> string` | Function | Returns `"true"` or `"false"`. |
 | `strconv.FormatInt` | `(i: int, base: int) -> string` | Function | Formats signed `int` `i` in `base` (`2..36`). |
 | `strconv.FormatUint` | `(i: int, base: int) -> string` | Function | Formats non-negative `int` `i` as unsigned in `base` (`2..36`). |
-| `strconv.FormatFloat` | `(f: number, fmt: int, prec: int, bitSize: int) -> string` | Function | Formats `number` `f` using Go `strconv.FormatFloat` format rune (`'f'`, `'e'`, `'E'`, `'g'`, `'G'`) and precision `prec`. Accepts both `int` code points and single-rune `bytes` (`'f'`). |
+| `strconv.FormatFloat` | `(f: number, fmt: int, prec: int, bitSize: int) -> string` | Function | Formats `number` `f` using Go `strconv.FormatFloat` format rune code point (e.g. `102` for `'f'`, `'e'`, `'E'`, `'g'`, `'G'`) and precision `prec` (portable CUE code uses `int` code points; CueSmith also accepts single-rune `bytes`). |
 | `strconv.Quote` | `(s: string) -> string` | Function | Returns a double-quoted Go/CUE-escaped string literal. |
 | `strconv.QuoteToASCII` | `(s: string) -> string` | Function | Returns an ASCII-escaped double-quoted string literal (`\uXXXX` / `\UXXXXXXXX`). |
 | `strconv.Unquote` | `(s: string) -> string` | Function | Unquotes a double-quoted, backtick raw, or single-quoted literal. |
