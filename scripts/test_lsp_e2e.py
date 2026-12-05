@@ -361,7 +361,7 @@ def test_initialize_capabilities(binary: Path, tmp: Path) -> None:
         assert sync.get("change") == 2, f"expected incremental change=2, got {sync}"
         assert sync.get("save", {}).get("includeText") is True, sync
 
-        # All 7 capability providers enabled
+        # All 8 capability providers enabled
         assert caps.get("hoverProvider") is True, caps
         assert caps.get("definitionProvider") is True, caps
         assert caps.get("referencesProvider") is True, caps
@@ -370,6 +370,7 @@ def test_initialize_capabilities(binary: Path, tmp: Path) -> None:
         assert isinstance(comp, dict) and "." in comp.get("triggerCharacters", []), caps
         assert caps.get("documentFormattingProvider") is True, caps
         assert caps.get("codeActionProvider") is True, caps
+        assert caps.get("inlayHintProvider") is True, caps
 
         rc = client.shutdown_and_exit()
         assert rc == 0, f"expected exit 0, got {rc}; stderr={client.stderr_text()}"
@@ -939,6 +940,58 @@ def test_exit_without_shutdown_and_bad_framing(binary: Path, tmp: Path) -> None:
         assert len(p.stderr) > 0, f"{label}: expected diagnostic on stderr"
 
 
+def test_inlay_hints(binary: Path, tmp: Path) -> None:
+    doc_path = tmp / "inlay_e2e.cue"
+    uri = path_to_uri(doc_path)
+    src = (
+        "package demo\n\n"
+        "base: 8000\n"
+        "svc: {\n"
+        "\tport: base + 80\n"
+        "\tretry: *3 | int\n"
+        "\tplain: \"ok\"\n"
+        "}\n"
+    )
+    with LspClient(binary, cwd=tmp) as client:
+        initialize_client(client, root_uri=path_to_uri(tmp))
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "cue",
+                    "version": 1,
+                    "text": src,
+                }
+            },
+        )
+        client.wait_notification("textDocument/publishDiagnostics", uri=uri)
+        hints_resp = client.request(
+            "textDocument/inlayHint",
+            {
+                "textDocument": {"uri": uri},
+                "range": {
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": 20, "character": 0},
+                },
+            },
+        )
+        hints = hints_resp["result"]
+        assert isinstance(hints, list), hints_resp
+        labels = [h["label"] for h in hints]
+        assert ": 8080" in labels, hints
+        assert "= 3" in labels, hints
+        assert len(labels) == 2, hints
+        err_resp = client.request(
+            "textDocument/inlayHint",
+            {"textDocument": {"uri": uri}},
+        )
+        assert err_resp.get("error", {}).get("code") == -32602, err_resp
+        rc = client.shutdown_and_exit()
+        assert rc == 0, f"expected exit 0, got {rc}; stderr={client.stderr_text()}"
+        assert client.stderr_text() == "", client.stderr_text()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run real-subprocess E2E tests for `cuesmith lsp`."
@@ -960,6 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
         test_hover_markdown,
         test_multifile_workspace_navigation_symbols_completion,
         test_formatting_and_code_action,
+        test_inlay_hints,
         test_protocol_resilience,
         test_exit_without_shutdown_and_bad_framing,
     ]

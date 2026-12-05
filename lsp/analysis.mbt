@@ -52,6 +52,17 @@ pub(all) struct LspCompletionItem {
 }
 
 ///|
+/// LSP 3.17 `InlayHint` item returned by `textDocument/inlayHint`.
+#derive(Eq, Debug)
+pub(all) struct LspInlayHint {
+  position : LspPosition
+  label : String
+  kind : Int32 // 1 = Type, 2 = Parameter
+  padding_left : Bool
+  padding_right : Bool
+}
+
+///|
 /// Stdlib completion catalog entry derived from `builtins/*.mbt`.
 priv struct StdlibEntry {
   name : String
@@ -4397,4 +4408,279 @@ pub fn compute_format_replacement(doc : OpenDoc) -> String? {
     Ok(formatted) => if formatted != doc.text { Some(formatted) } else { None }
     Err(_) => None
   }
+}
+
+///|
+fn pos_le(a : LspPosition, b : LspPosition) -> Bool {
+  a.line < b.line || (a.line == b.line && a.character <= b.character)
+}
+
+///|
+fn ranges_overlap(a : LspRange, b : LspRange) -> Bool {
+  pos_le(a.start, b.end) && pos_le(b.start, a.end)
+}
+
+///|
+fn expr_is_hint_worthy(expr : @syntax.Expr) -> Bool {
+  match expr {
+    Ident(_, _, _)
+    | Selector(_, _, _)
+    | Binary(_, _, _, _)
+    | Call(_, _, _)
+    | Index(_, _, _)
+    | Slice(_, _, _, _)
+    | StringInterp(_, _)
+    | BytesInterp(_, _) => true
+    Unary(op, inner, _) =>
+      match op {
+        Default | Neq | Lt | Le | Gt | Ge | Match | NotMatch => true
+        Plus | Minus | Not => expr_is_hint_worthy(inner)
+      }
+    Paren(inner, _) | Alias(_, inner, _) => expr_is_hint_worthy(inner)
+    List(elems, tail, _, _) => {
+      if tail is Some(_) {
+        return true
+      }
+      for elem in elems {
+        match elem {
+          Comprehension(_, _, _) => return true
+          Expr(e) => if expr_is_hint_worthy(e) { return true }
+        }
+      }
+      false
+    }
+    Struct(_, _)
+    | Null(_)
+    | Bool(_, _)
+    | Int(_, _)
+    | Float(_, _)
+    | String(_, _)
+    | Bytes(_, _)
+    | Bottom(_) => false
+  }
+}
+
+///|
+fn compact_single_line_hint(raw : String, max_chars : Int) -> String {
+  let sb = StringBuilder()
+  let mut prev_space = false
+  let mut has_output = false
+  for ch in raw {
+    if ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ' {
+      if !prev_space && has_output {
+        sb.write_char(' ')
+        prev_space = true
+      }
+    } else {
+      sb.write_char(ch)
+      has_output = true
+      prev_space = false
+    }
+  }
+  let normalized = sb.to_string().trim().to_owned()
+  let mut count = 0
+  for _ in normalized {
+    count += 1
+  }
+  if count <= max_chars {
+    return normalized
+  }
+  let keep = if max_chars > 3 { max_chars - 3 } else { max_chars }
+  let out = StringBuilder()
+  let mut i = 0
+  for ch in normalized {
+    if i >= keep {
+      break
+    }
+    out.write_char(ch)
+    i += 1
+  }
+  out.write_string("...")
+  out.to_string()
+}
+
+///|
+fn format_inlay_hint_label(
+  val : @eval.Value,
+  limits : @eval.EvalLimits,
+) -> String? {
+  if val.is_bottom() {
+    return None
+  }
+  match unwrap_constrained_val(val) {
+    @eval.Value::Top => return None
+    _ => ()
+  }
+  let budget = @eval.EvalBudget::new(limits)
+  let def_val = @eval.resolve_default(
+    val,
+    budget,
+    validator=@builtins.validate_builtin,
+  )
+  let (prefix, target_val) = if def_val != val && !def_val.is_bottom() {
+    ("= ", def_val)
+  } else {
+    (": ", val)
+  }
+  let formatted = @codec.format_value(target_val)
+  match unwrap_constrained_val(target_val) {
+    Struct(_) => if formatted.contains("\n") { return None }
+    _ => ()
+  }
+  let compact = compact_single_line_hint(formatted, 48 - prefix.length())
+  if compact.is_empty() {
+    None
+  } else {
+    Some(prefix + compact)
+  }
+}
+
+///|
+fn collect_inlay_hints_in_expr(
+  unit : ParsedDocUnit,
+  eval_root : @eval.Value,
+  prefix : Array[String],
+  in_def : Bool,
+  expr : @syntax.Expr,
+  range : LspRange,
+  limits : @eval.EvalLimits,
+  out : Array[LspInlayHint],
+) -> Unit {
+  if out.length() >= 200 {
+    return
+  }
+  match expr {
+    Struct(decls, _) =>
+      collect_inlay_hints_in_decls(
+        unit, eval_root, prefix, in_def, decls, range, limits, out,
+      )
+    Binary(_, l, r, _) => {
+      collect_inlay_hints_in_expr(
+        unit, eval_root, prefix, in_def, l, range, limits, out,
+      )
+      collect_inlay_hints_in_expr(
+        unit, eval_root, prefix, in_def, r, range, limits, out,
+      )
+    }
+    Paren(inner, _) | Unary(_, inner, _) | Alias(_, inner, _) =>
+      collect_inlay_hints_in_expr(
+        unit, eval_root, prefix, in_def, inner, range, limits, out,
+      )
+    _ => ()
+  }
+}
+
+///|
+fn collect_inlay_hints_in_decls(
+  unit : ParsedDocUnit,
+  eval_root : @eval.Value,
+  prefix : Array[String],
+  in_def : Bool,
+  decls : Array[@syntax.Decl],
+  range : LspRange,
+  limits : @eval.EvalLimits,
+  out : Array[LspInlayHint],
+) -> Unit {
+  for decl in decls {
+    if out.length() >= 200 {
+      return
+    }
+    match decl {
+      Field(labels, expr, _, _) => {
+        let cur_path = prefix.copy()
+        let mut all_static = true
+        let mut field_in_def = in_def
+        let mut leaf : @syntax.FieldLabel? = None
+        for fl in labels {
+          match field_label_static_name(fl) {
+            Some((name, kind)) => {
+              cur_path.push(name)
+              match kind {
+                Def | HiddenDef => field_in_def = true
+                Regular | Hidden => ()
+              }
+              leaf = Some(fl)
+            }
+            None => {
+              all_static = false
+              break
+            }
+          }
+        }
+        if all_static && !field_in_def {
+          match leaf {
+            Some(fl) => {
+              let label_range = unit.line_index.span_to_range(fl.label.span())
+              if ranges_overlap(label_range, range) &&
+                expr_is_hint_worthy(expr) {
+                match lookup_eval_path(eval_root, cur_path) {
+                  Some((val, _)) =>
+                    match format_inlay_hint_label(val, limits) {
+                      Some(label) =>
+                        out.push({
+                          position: label_range.end,
+                          label,
+                          kind: 1,
+                          padding_left: true,
+                          padding_right: false,
+                        })
+                      None => ()
+                    }
+                  None => ()
+                }
+              }
+            }
+            None => ()
+          }
+          collect_inlay_hints_in_expr(
+            unit, eval_root, cur_path, field_in_def, expr, range, limits, out,
+          )
+        }
+      }
+      Embed(expr, _, _) =>
+        collect_inlay_hints_in_expr(
+          unit, eval_root, prefix, in_def, expr, range, limits, out,
+        )
+      Let(_, _, _) | Comprehension(_, _, _) | Ellipsis(_) | Attribute(_) => ()
+    }
+  }
+}
+
+///|
+/// Computes LSP 3.17 inlay hints for evaluated, defaulted, or constrained fields
+/// within `range` for `doc`.
+pub fn inlay_hints_in_range(
+  doc : OpenDoc,
+  analyzed : AnalyzedPackage,
+  range : LspRange,
+  limits : @eval.EvalLimits,
+) -> Array[LspInlayHint] {
+  let unit = match analyzed.target_unit {
+    Some(u) if u.norm_path == doc.norm_path => u
+    _ => {
+      let mut found : ParsedDocUnit? = None
+      for pu in analyzed.pkg_units {
+        if pu.norm_path == doc.norm_path {
+          found = Some(pu)
+          break
+        }
+      }
+      match found {
+        Some(u) => u
+        None => return []
+      }
+    }
+  }
+  let out : Array[LspInlayHint] = []
+  collect_inlay_hints_in_decls(
+    unit,
+    analyzed.eval_value,
+    [],
+    false,
+    unit.ast.decls,
+    range,
+    limits,
+    out,
+  )
+  out
 }

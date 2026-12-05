@@ -801,3 +801,79 @@ test "lsp server utf16 conflict diagnostic path span" {
   assert_eq(start.get("line").unwrap().as_int32(), Some(1))
   assert_eq(start.get("character").unwrap().as_int32(), Some(12))
 }
+
+///|
+test "lsp server inlay hints capability, range filtering, and validation" {
+  let server = @lsp.LspServer::new()
+  let init_resp = parse_json_ok(
+    server.handle_json(make_req(1, "initialize", @lsp.JsonValue::obj([])))[0],
+  )
+  let caps = init_resp.get("result").unwrap().get("capabilities").unwrap()
+  assert_eq(caps.get("inlayHintProvider"), Some(JBool(true)))
+  let _ = server.handle_json(make_notif("initialized", @lsp.JsonValue::obj([])))
+  let uri = "file:///inlay_demo.cue"
+  let src = "package demo\n\nbase: 8000\n#Cfg: { port: int, host: *\"localhost\" | string }\nsvc: {\n\tport: base + 80\n\tretry: *3 | int\n\tplain: \"raw\"\n}\n"
+  let _ = did_open(server, uri, 1, src)
+  let full = parse_json_ok(
+    server.handle_json(
+      make_req(
+        2,
+        "textDocument/inlayHint",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("range", lsp_range(0, 0, 20, 0)),
+        ]),
+      ),
+    )[0],
+  )
+  let hints = full.get("result").unwrap().as_array().unwrap()
+  let labels : Array[String] = []
+  let lines : Array[Int32] = []
+  for h in hints {
+    labels.push(h.get("label").unwrap().as_string().unwrap())
+    lines.push(
+      h.get("position").unwrap().get("line").unwrap().as_int32().unwrap(),
+    )
+    assert_eq(h.get("kind").unwrap().as_int32(), Some(1))
+    assert_eq(h.get("paddingLeft"), Some(JBool(true)))
+  }
+  assert_eq(labels.length(), 2)
+  assert_true(labels.contains(": 8080"))
+  assert_true(labels.contains("= 3"))
+  // Plain literal `plain: "raw"`, top-level `base: 8000`, and `#Cfg` def fields are omitted
+  assert_true(!lines.contains(2))
+  assert_true(!lines.contains(3))
+  assert_true(!lines.contains(7))
+  // Narrow range covering only line 6 (`retry`)
+  let narrowed = parse_json_ok(
+    server.handle_json(
+      make_req(
+        3,
+        "textDocument/inlayHint",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("range", lsp_range(6, 0, 6, 30)),
+        ]),
+      ),
+    )[0],
+  )
+  let narrow_hints = narrowed.get("result").unwrap().as_array().unwrap()
+  assert_eq(narrow_hints.length(), 1)
+  assert_eq(narrow_hints[0].get("label"), Some(JString("= 3")))
+  // Missing/invalid range returns -32602
+  let bad = parse_json_ok(
+    server.handle_json(
+      make_req(
+        4,
+        "textDocument/inlayHint",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    bad.get("error").unwrap().get("code").unwrap().as_int32(),
+    Some(-32602),
+  )
+}

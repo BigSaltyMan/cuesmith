@@ -35,6 +35,8 @@ pub fn encode_frame(String) -> Bytes
 
 pub fn hover_at_position(OpenDoc, AnalyzedPackage, LspPosition, @eval.EvalLimits) -> String?
 
+pub fn inlay_hints_in_range(OpenDoc, AnalyzedPackage, LspRange, @eval.EvalLimits) -> Array[LspInlayHint]
+
 pub fn mod_normalize_path(String) -> String
 
 pub fn path_to_uri(String) -> String
@@ -136,6 +138,15 @@ pub(all) struct LspDocumentSymbol {
   range : LspRange
   selection_range : LspRange
   children : Array[LspDocumentSymbol]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LspInlayHint {
+  position : LspPosition
+  label : String
+  kind : Int32
+  padding_left : Bool
+  padding_right : Bool
 }
 
 #derive(Eq, @debug.Debug)

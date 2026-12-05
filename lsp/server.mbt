@@ -399,6 +399,7 @@ fn initialize_result_json() -> JsonValue {
     ),
     ("documentFormattingProvider", JBool(true)),
     ("codeActionProvider", JBool(true)),
+    ("inlayHintProvider", JBool(true)),
   ])
   JsonValue::obj([
     ("capabilities", capabilities),
@@ -908,8 +909,45 @@ fn LspServer::handle_request(
       }
       [json_rpc_result(id, JArray(actions))]
     }
+    "textDocument/inlayHint" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let range = match params.get("range") {
+        Some(rv) =>
+          match parse_lsp_range(rv) {
+            Some(r) => r
+            None => return [json_rpc_error(id, -32602, "invalid range")]
+          }
+        None => return [json_rpc_error(id, -32602, "missing range")]
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None => return [json_rpc_result(id, JArray([]))]
+      }
+      let analyzed = analyze_document(
+        doc,
+        self.docs,
+        self.backing_fs,
+        self.limits,
+      )
+      let hints = inlay_hints_in_range(doc, analyzed, range, self.limits)
+      [json_rpc_result(id, JArray(hints.map(inlay_hint_to_json)))]
+    }
     _ => [json_rpc_error(id, -32601, "method not found: \{method_name}")]
   }
+}
+
+///|
+fn inlay_hint_to_json(hint : LspInlayHint) -> JsonValue {
+  JsonValue::obj([
+    ("position", pos_to_json(hint.position)),
+    ("label", JString(hint.label)),
+    ("kind", JsonValue::int(hint.kind)),
+    ("paddingLeft", JBool(hint.padding_left)),
+    ("paddingRight", JBool(hint.padding_right)),
+  ])
 }
 
 ///|
