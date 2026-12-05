@@ -998,8 +998,7 @@ fn classify_value_state(
   match val {
     Bottom(_) => "conflict"
     Top => "top"
-    Null | Bool(_) | Int(_) | String(_) | Bytes(_) => "concrete"
-    Float(d) => if d.is_nan() || d.is_inf() { "conflict" } else { "concrete" }
+    Null | Bool(_) | Int(_) | Float(_) | String(_) | Bytes(_) => "concrete"
     BoolKind | NumKind(_) | StringKind(_, _) | BytesKind(_) => "constraint"
     Disjunction(d) =>
       if d.items.is_empty() {

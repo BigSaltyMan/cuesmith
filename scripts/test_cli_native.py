@@ -888,7 +888,7 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
     p_imp_fail = run_cli(
         binary,
         ["import-schema", "-o", str(keep_cue), "-"],
-        stdin_bytes=b'{"type":"object","dependentSchemas":{"a":{"type":"object"}}}',
+        stdin_bytes=b'{"type":"object","unevaluatedProperties":false}',
         cwd=schema_dir,
     )
     assert p_imp_fail.returncode == 1, (

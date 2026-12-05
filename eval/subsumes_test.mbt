@@ -222,7 +222,7 @@ test "subsumes: numeric kinds, exact integer bounds, float normalization, and ex
   assert_subsumes(int_k, @eval.Value::float(3.0), false)
   assert_subsumes(float_k, sub_int(3), false)
   assert_subsumes(sub_int(3), @eval.Value::float(3.0), false)
-  assert_subsumes(@eval.Value::float(-0.0), Float(0.0), true)
+  assert_subsumes(@eval.Value::float(-0.0), @eval.Value::float(0.0), true)
 
   // int & >0 <=> int & >=1 (mutual subsumption via discrete BigInt projection)
   let int_gt0 = sub_num_bound(Int, Gt, @eval.NumValue::int(BigInt::from_int(0)))
@@ -336,14 +336,20 @@ test "subsumes: numeric kinds, exact integer bounds, float normalization, and ex
   assert_subsumes(num_neq1, float_k, false)
   assert_subsumes(num_neq1, float_neq1, true)
 
-  // Exact BigInt beyond 2^53 has no IEEE-754 Float representation
+  // Exact BigInt beyond 2^53 DOES have an exact Decimal Float representation in CUE
   let big_non_double = (BigInt::from_int(1) << 53) + BigInt::from_int(1)
   let num_neq_big = sub_num_bound(
     Number,
     Neq,
     @eval.NumValue::int(big_non_double),
   )
-  assert_subsumes(num_neq_big, float_k, true)
+  assert_subsumes(num_neq_big, float_k, false)
+  let float_neq_big = sub_num_bound(
+    Float,
+    Neq,
+    @eval.NumValue::decimal(@eval.Decimal::from_bigint(big_non_double).unwrap()),
+  )
+  assert_subsumes(num_neq_big, float_neq_big, true)
 }
 
 ///|

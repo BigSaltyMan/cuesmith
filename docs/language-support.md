@@ -1,12 +1,12 @@
 # CueSmith Language Support Matrix
 
-This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.2)** feature-by-feature against the official [CUE Language Specification](https://cuelang.org/docs/reference/spec/), records all exact runtime/parser/regex guardrails, details bidirectional JSON Schema Draft-07 / Draft 2020-12, OpenAPI 3.0/3.1 schema import, and lattice-backed schema compatibility diffing (`compat/`) coverage, and documents every known behavioral difference observed against the pinned official `cue v0.12.1` differential oracle.
+This document compares **CueSmith (`BigSaltyMan/cuesmith`)** feature-by-feature against the official [CUE Language Specification](https://cuelang.org/docs/reference/spec/), records all exact runtime/parser/regex/numeric guardrails, defines the explicit **Target CUE & JSON Schema Compatibility Scope and Final Delivery Roadmap** (with reproducible high-precision decimal and dependent-field Schema case studies), details bidirectional JSON Schema Draft-07 / Draft 2020-12, OpenAPI 3.0/3.1 schema import, and lattice-backed schema compatibility diffing (`compat/`) coverage, and documents every known behavioral difference observed against the pinned official `cue v0.12.1` differential oracle.
 
 **Status Legend**
 
 - **Supported** — Implemented and tested across `wasm-gc`, `js`, and `native` (verified by unit tests and/or differential oracle vectors).
 - **Partial** — Core subset implemented with explicit, documented boundaries.
-- **Out of Scope** — Intentionally excluded from v0.1.2 (fails closed or ignored as pure syntax metadata where noted).
+- **Out of Scope** — Intentionally excluded from CueSmith's deterministic sandboxed profile (fails closed or ignored as pure syntax metadata where noted).
 
 ---
 
@@ -22,7 +22,7 @@ This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.2)** feature-by-f
 | Automatic comma insertion | Supported | Spec-compliant newline-triggered comma insertion (`syntax/parser.mbt`). |
 | `null`, `bool` (`true`, `false`) | Supported | Full lattice support (`Null`, `BoolKind`, `Bool(Bool)`). |
 | Integer literals | Supported | Arbitrary-precision `BigInt`; decimal, `_` separators, hex (`0x`), octal (`0o`), binary (`0b`), and SI/IEC multipliers (`K`/`M`/`G`/`T`/`P`, `Ki`/`Mi`/`Gi`/`Ti`/`Pi`) including decimal multiplier forms (`1.5K`, `1.5Ki`, `.5K`, `256Mi`). |
-| Floating-point literals | Partial | Parsed and evaluated as finite IEEE-754 `Double` (`NaN` and `±Inf` rejected; `-0.0` normalized to `0.0`). Official CUE uses arbitrary-precision decimal floats (`apd.Decimal`). |
+| Floating-point literals | Supported | Lossless arbitrary-precision base-10 `Decimal` (`eval/decimal.mbt`: `coeff: BigInt`, `exp: Int32`), aligned with Go CUE's `apd.Decimal` semantics (exact comparison/ordering/`+`/`-`/`*`, 24-significant-digit half-to-even division `/`, bounded `|exp| <= 100_000` and scale diffs `<= 4096`, `NaN`/`±Inf` rejected, `-0.0` normalized to `0.0`). |
 | String literals | Supported | Single-line `"..."`, multiline `"""..."""`, raw `#"..."#` / `##"..."##` (arbitrary `#` depth), full CUE escape sequences (`\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\/`, `\\`, `\'`, `\"`, `\xNN`, `\NNN`, `\uNNNN`, `\UNNNNNNNN`). |
 | Bytes literals | Supported | Single-line `'...'`, multiline `'''...'''`, raw `#'...'#` (arbitrary `#` depth), raw byte escapes (`\xNN`, `\NNN`). |
 | String & bytes interpolation | Supported | `"\(expr)"` and `'\(expr)'` including arbitrarily nested interpolations and dynamic interpolated labels (`"\(k)": v`). |
@@ -36,7 +36,7 @@ This document compares **CueSmith (`BigSaltyMan/cuesmith` v0.1.2)** feature-by-f
 | Predeclared numeric bound aliases | Supported | `uint`, `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `rune`, `int64`, `uint64`, `int128`, `uint128`, `float32`, `float64` (`eval/bounds.mbt`). |
 | Unification (`&`) | Supported | Commutative, associative, idempotent deep recursive lattice meet across scalars, bounds, regexes, structs, lists, disjunctions, and constrained values. |
 | Lattice subsumption (`eval.subsumes`) | Supported | Partial-order check $b \sqsubseteq a$ (`subsumes`, `subsumes_with_options`, `SubsumesOptions { final_mode, ignore_closed }`, `@cuesmith.subsumes`) with discrete `int` interval normalization & disjunction coverage, conservative NFA regex-subset checks, closedness/`AllowedSet` checks, and `Constrained` validation. |
-| Numeric bounds (`<`, `<=`, `>`, `>=`, `!=`) | Supported | Exact `BigInt` / finite `Double` comparison (`compare_num`), interval tightening, integer bound rounding (e.g. `int & >1.2 & <1.8 -> _|_`), and excluded-value tracking (`!=`). |
+| Numeric bounds (`<`, `<=`, `>`, `>=`, `!=`) | Supported | Exact `BigInt` / base-10 `Decimal` comparison (`compare_num`), interval tightening, integer bound rounding (e.g. `int & >1.00000000000000001 & <1.99999999999999999 -> _|_`), and excluded-value tracking (`!=`). |
 | String & bytes bounds (`<`, `<=`, `>`, `>=`, `!=`) | Supported | Lexicographic UTF-8 / byte-order interval simplification and contradiction detection. |
 | Regex constraints (`=~`, `!~`) | Supported | Pure-MoonBit RE2-compatible Thompson NFA (`eval/regex.mbt`) with Unicode 16.0.0 tables (`eval/regex_unicode.mbt`): Simple Case Folding (`C+S`), all 39 General Categories (`\p{L}`, `\p{Lu}`, etc.), all 171 Unicode Scripts (`\p{Greek}`, etc.), `\p{^...}` / `\P{^...}` negation, inline flags `(?i)`, `(?m)`, `(?s)`, POSIX classes `[:...:]`, `\b`/`\B`, `\A`/`\z`. Backreferences and lookarounds are rejected to guarantee linear-time ReDoS safety. |
 | Disjunctions (`\|`) & defaults (`*v`) | Supported | Distributive meet `(A \| B) & C`, dead-branch elimination, CUE default rule `default(D1 & D2) = default(D1) & default(D2)`, `default_eliminated` tracking, validator-aware branch pruning, and `AmbiguousDefault` diagnostics. |
@@ -111,6 +111,9 @@ CueSmith enforces deterministic resource budgets everywhere to prevent DoS attac
 | Subsystem | Constant | Default | Location |
 | --- | --- | --- | --- |
 | Recursive-descent parser | `MAX_PARSE_DEPTH` | `128` | `syntax/parser.mbt` |
+| Decimal exponent range | `DECIMAL_MIN_EXP` / `DECIMAL_MAX_EXP` | `[-100_000, 100_000]` | `eval/decimal.mbt` |
+| Decimal division precision | `DECIMAL_DIV_PRECISION` | `24` sig. digits (half-even) | `eval/decimal.mbt` |
+| Decimal scale op bound | `DECIMAL_MAX_SCALE_OP` | `4096` digits | `eval/decimal.mbt` |
 | Regex pattern length | `MAX_PATTERN_CHARS` | `4096` | `eval/regex.mbt` |
 | Regex NFA state count | `MAX_NFA_STATES` | `4096` | `eval/regex.mbt` |
 | Regex explicit repeat `{m,n}` | `MAX_REPEAT_COUNT` | `1000` | `eval/regex.mbt` |
@@ -151,11 +154,11 @@ CueSmith provides bidirectional JSON Schema translation (`codec/json_schema.mbt`
 | Boolean schemas | `true`, `false` | `_`, `_|_` |
 | Type selection | `type` (string or unique array of valid type names) | Single type emits direct CUE; omitted or multi-type schemas apply type-specific keywords **only** to matching type branches while preserving unconstrained sibling branches. `integer` lowers to `number & math.MultipleOf(1)` so JSON `1`, `1.0`, and `1e0` all pass while `1.5` and `"1"` fail. |
 | Constants & enums | `const`, `enum` | Object literals inside `const`/`enum` are wrapped recursively in `close({...})` so extra keys are rejected even inside open parents. Empty `enum: []` lowers to `_|_`. |
-| Numeric | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` | Exact lexical bounds (`>=`, `<=`, `>`, `<`) and `math.MultipleOf(...)`. Rejects `multipleOf <= 0` and fails closed on non-integer decimals whose IEEE-754 `Double` representation would drift. |
+| Numeric | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` | Exact base-10 `Decimal` bounds (`>=`, `<=`, `>`, `<`) and exact decimal `math.MultipleOf(...)` (`d.coeff()`/`d.exp()`) with zero IEEE-754 precision loss. Rejects `multipleOf <= 0` and excessive exponents (`|exp| > 100_000`). |
 | String | `minLength`, `maxLength`, `pattern` | `strings.MinRunes(n)`, `strings.MaxRunes(n)`, `=~"..."`. Regexes are validated against the verified ECMAScript/RE2 common subset. |
-| Object | `properties`, `required`, `additionalProperties` (`true`/`false`/schema), `patternProperties`, `minProperties`, `maxProperties` | Required keys emit `"k"!: T`, optional keys `"k"?: T`. Omitted/`true` `additionalProperties` emits `...`; `false` emits closed struct (and detects unsatisfiable orphan `required` keys); schema `additionalProperties` excludes explicit `properties` and sibling `patternProperties` via negative regex key constraints. `minProperties`/`maxProperties` lower to `struct.MinFields`/`struct.MaxFields`. |
+| Object & dependencies | `properties`, `required`, `additionalProperties` (`true`/`false`/schema), `patternProperties`, `minProperties`, `maxProperties`, `dependentRequired` (2020-12), `dependentSchemas` (2020-12), `dependencies` (Draft-07) | Required keys emit `"k"!: T`, optional keys `"k"?: T`. Omitted/`true` `additionalProperties` emits `...`; `false` emits closed struct; schema `additionalProperties` excludes explicit `properties` and sibling `patternProperties` via negative regex key constraints. `minProperties`/`maxProperties` lower to `struct.MinFields`/`struct.MaxFields`. `dependentRequired`/`dependentSchemas` (2020-12) and `dependencies` (Draft-07 array & schema forms) lower to `matchN(1, [{trigger!: _, ...} & dep, matchN(0, [{trigger!: _, ...}])])`, triggering even when the trigger property's JSON value is `null`, rejecting cross-dialect misuse, and checking unguarded `$ref` cycles inside `dependentSchemas`. |
 | Array & tuples | `items`, `prefixItems` (2020-12), array `items` + `additionalItems` (Draft-07), `minItems`, `maxItems`, `uniqueItems` | Tuples lower to exact bounded length disjunctions (`[] \| [A] \| [A, B, ...tail]`) charged against `max_disjunction_branches`. `minItems`/`maxItems`/`uniqueItems` lower to `list.MinItems`/`list.MaxItems`/`list.UniqueItems`. |
-| Combinators | `allOf`, `anyOf`, `oneOf`, `not` | `A & B`, `A \| B`, `matchN(1, [A, B, ...])` (preserving duplicate branches), `matchN(0, [A])`. |
+| Combinators & conditionals | `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then`, `else` | `A & B`, `A \| B`, `matchN(1, [A, B, ...])` (preserving duplicate branches), `matchN(0, [A])`. Conditionals `if`/`then`/`else` (both dialects) hoist `if` into a top-level `#_Hoist_N` definition (keeping nested chains linear `O(N)`) and emit `matchN(1, [#_Hoist_N & then, matchN(0, [#_Hoist_N]) & else])`, safely avoiding `matchN` field shadowing and treating `if`-only or orphan `then`/`else` as non-constraining after schema validation. |
 | References | `$defs`, `definitions`, local `#/...` `$ref` | Decodes URI `%XX` and RFC 6901 (`~1` -> `/`, `~0` -> `~`). Draft-07 ignores sibling keywords alongside `$ref`; Draft 2020-12 unifies `$ref` with siblings. Supports guarded recursive object/array definitions (`#Node`); emits collision-free `#Def` names. |
 | Annotations | `title`, `description`, `default`, `examples`, `$comment`, `readOnly`, `writeOnly`, `deprecated`, `format` | Accepted cleanly without altering validation semantics (`title`/`description` emitted as sanitized `//` comments; `default` is never turned into `*default`). |
 
@@ -166,7 +169,7 @@ Import rejects the following with structured `InvalidArg` (or `CycleError`) diag
 - Remote, file, or non-fragment `$ref` (anything not starting with `#`) and dangling `$ref` targets.
 - Unguarded direct self-cycles (`#A -> #A`, reported as `CycleError`).
 - Base-changing `$id` declarations.
-- Unsupported validation-affecting keywords: `if`, `then`, `else`, `dependentRequired`, `dependentSchemas`, `dependencies`, `unevaluatedProperties`, `unevaluatedItems`, `contains`, `minContains`, `maxContains`, `propertyNames`, `contentSchema`, `$dynamicRef`, `$dynamicAnchor`, `$recursiveRef`, `$recursiveAnchor`, and Draft-04 boolean `exclusiveMinimum`/`exclusiveMaximum`.
+- Unsupported validation-affecting keywords: `unevaluatedProperties`, `unevaluatedItems`, `contains`, `minContains`, `maxContains`, `propertyNames`, `contentSchema`, `$dynamicRef`, `$dynamicAnchor`, `$recursiveRef`, `$recursiveAnchor`, and Draft-04 boolean `exclusiveMinimum`/`exclusiveMaximum` (and cross-dialect misuse such as Draft-07 `dependentRequired`/`dependentSchemas`/`prefixItems` or Draft 2020-12 `dependencies`/`additionalItems`).
 - Regex patterns using constructs outside the verified ECMAScript/RE2 common subset (backreferences `\1..\9`, lookarounds `(?=...)` / `(?!...)` / `(?<=...)` / `(?<!...)`, inline flags `(?...)`, `\A`/`\z`, JS-only `\u{...}` escapes, or invalid syntax).
 
 ### 3.2 Reverse JSON Schema Export (`export_json_schema`)
@@ -194,16 +197,157 @@ CueSmith imports `components.schemas` from OpenAPI 3.0.x (mapped to Draft-07) an
 
 ---
 
-## 4. Differential Oracle & Known Version Diffs (`testdata/oracle/`)
+## 4. Target Compatibility Scope & Final Delivery Roadmap
 
-CueSmith's differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/01_scalars_bounds.json` through `10_trim.json`) contains **303** structured test vectors verified against pinned official **`cue v0.12.1`**:
+CueSmith's stated long-term engineering goal is **production-complete compatibility with CUE's deterministic configuration, lattice, schema, module, codec, and LSP specification profile** alongside **JSON Schema Draft-07 / Draft 2020-12 core + applicator + dependent/conditional validation**, while intentionally excluding host side effects (workflow execution and network fetching) so all 10 library packages remain deterministic across `wasm-gc`, `js`, and `native`.
+
+### 4.1 Target CUE Specification Compatibility Profile
+
+| CUE Area | Current Status | Target Final Delivery Scope | Explicitly Out of Scope (Permanent Design Boundary) |
+| --- | --- | --- | --- |
+| Core Syntax, Formatter, Lattice, Closedness, Disjunctions, Comprehensions, Cycle Detection | **Complete** (`syntax/`, `eval/`) | 100% conformance with CUE v0.12–v0.16 core language semantics (`cue.mod`, embeddings, patterns, `matchN`). | Workflow/scripting `@if`/`@embed`/`@tag` build attribute execution unless opt-in tag injection is explicitly requested. |
+| Numeric Semantics | **Complete** (`Decimal` + `BigInt`) | Full lossless base-10 `Decimal` + `BigInt` parity with Go CUE (`apd.Decimal` 24-digit half-even division, `|exp| <= 100_000`). | Unbounded `>100_000`-exponent allocation (intentionally capped to guarantee OOM/DoS safety). |
+| Regex Engine | **Complete** (RE2 NFA + UCD 16.0.0) | Full RE2 linear-time regex feature set (`UCD 16.0.0` Categories, 171 Scripts, `(?ims)` flags). | PCRE lookarounds and backreferences (intentionally excluded by CUE/RE2 to prevent ReDoS). |
+| Standard Library & Built-ins | **9 Globals + 11 Core Packages** | Expand additional pure packages (`strconv`, `path`, `html`, `encoding/csv`, `encoding/toml`) while preserving `@eval.EvalConfig` sandbox injection. | `tool/*` side-effectful packages (`tool/exec`, `tool/file`, `tool/http`), `cue cmd`. |
+| Module System & Tooling | **Complete** (`modsys/`, `trim/`, `compat/`, `lsp/`, `cli/`) | Local `cue.mod` + vendored dependencies + LSP 3.17 core + SARIF/Markdown compatibility gate. | Ambient network OCI registry downloads in evaluator (`wasm-gc`/sandboxed runtime has zero network access). |
+
+### 4.2 Target JSON Schema (Draft-07 & Draft 2020-12) Compatibility Profile
+
+| Keyword / Capability Group | Draft-07 | Draft 2020-12 | Target Final Delivery Scope |
+| --- | --- | --- | --- |
+| Core & Applicator (`type`, `const`, `enum`, numeric bounds & exact decimal `multipleOf`, `minLength`/`maxLength`/`pattern`, `properties`/`required`/`additionalProperties`/`patternProperties`/`minProperties`/`maxProperties`, `items`/`prefixItems`/`additionalItems`/`minItems`/`maxItems`/`uniqueItems`, `allOf`/`anyOf`/`oneOf`/`not`, local `#/...` `$ref`, `$defs`/`definitions`) | **Supported** | **Supported** | Complete lossless lowering & reverse export (Draft 2020-12). |
+| Property Dependencies & Conditionals | `dependencies` (array & schema) **Supported** | `dependentRequired`, `dependentSchemas` **Supported** | Complete lowering (`matchN(1, ...)` + hoisted `#_Hoist_N`) handling `null`-valued triggers and `matchN` field shadowing. |
+| Conditional Subschemas | `if` / `then` / `else` **Supported** | `if` / `then` / `else` **Supported** | Complete O(N) hoisted conditional lowering. |
+| Planned Next-Phase Applicators | `contains` | `contains`, `minContains`, `maxContains`, `propertyNames` | Planned final-delivery milestone for array/key quantifier keywords using list comprehension / pattern lowering. |
+| Permanently Fail-Closed Boundaries | Cross-dialect 2020-12 keywords, remote `$ref`, lookaround/backref regex | `unevaluatedProperties`, `unevaluatedItems`, `$dynamicRef`/`$dynamicAnchor`, `contentSchema`, remote `$ref` | Fail-closed with `InvalidArg` so validation guarantees are never silently weakened. |
+
+### 4.3 Verified Case Studies (Reproducible CLI Output)
+
+#### Case 1: High-Precision Numeric Conflict & Exact Decimal Validation (`cuesmith export`)
+
+Because `eval/` evaluates non-integral numeric literals as normalized arbitrary-precision base-10 `Decimal` (`eval/decimal.mbt`) rather than 64-bit IEEE-754 `Double`, decimal differences beyond 53 bits or 17 decimal digits never silently round together, and decimal arithmetic (`0.1 + 0.2`) and `math.MultipleOf(0.01)` are exact:
+
+```cue
+// c1_conflict.cue — fails closed with exact ValueConflict
+a: 1.00000000000000001 & 1.00000000000000002
+b: 9007199254740993.0 & 9007199254740992.0
+```
+
+```text
+$ cuesmith export c1_conflict.cue   # exit code 1
+c1_conflict.cue: a: conflicting values 1.00000000000000001 and 1.00000000000000002
+c1_conflict.cue: b: conflicting values 9007199254740992.0 and 9007199254740993.0
+```
+
+```cue
+// c1_exact.cue — exact decimal arithmetic, 24-digit division, and multipleOf
+import "math"
+
+sum_exact: 0.1 + 0.2
+sum_eq:    (0.1 + 0.2) == 0.3
+div_24:    1 / 3
+mult_ok:   math.MultipleOf(0.01) & 10000000000000000.01
+```
+
+```json
+$ cuesmith export c1_exact.cue   # exit code 0
+{
+  "div_24": 0.333333333333333333333333,
+  "mult_ok": 10000000000000000.01,
+  "sum_eq": true,
+  "sum_exact": 0.3
+}
+```
+
+And testing a non-multiple at 20 decimal digits (`math.MultipleOf(0.01) & 10000000000000000.005`) exits `1` with:
+`math.MultipleOf: 10000000000000000.005 is not a multiple of 0.01`.
+
+#### Case 2: Dependent-Field & Conditional JSON Schema Conversion and Validation (`cuesmith import-schema` + `cuesmith vet`)
+
+Given Draft 2020-12 schema `payment.schema.json` combining `dependentRequired` and `if`/`then`/`else`:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "country": { "type": "string" },
+    "postal_code": { "type": "string" },
+    "credit_card": { "type": ["string", "null"] },
+    "billing_address": { "type": "string" }
+  },
+  "required": ["country", "postal_code"],
+  "dependentRequired": {
+    "credit_card": ["billing_address"]
+  },
+  "if": { "properties": { "country": { "const": "US" } } },
+  "then": { "properties": { "postal_code": { "pattern": "^[0-9]{5}$" } } },
+  "else": { "properties": { "postal_code": { "pattern": "^[A-Z][0-9][A-Z]$" } } }
+}
+```
+
+`cuesmith import-schema -d "#Payment" payment.schema.json -o payment.cue` compiles deterministically to:
+
+```cue
+#Payment: {
+	billing_address?: string
+	country!: string
+	credit_card?: null | string
+	postal_code!: string
+	...
+} & matchN(1, [
+	{
+		billing_address!: _
+		credit_card!: _
+		...
+	},
+	matchN(0, [
+		{
+			credit_card!: _
+			...
+		},
+	]),
+]) & matchN(1, [
+	#_Hoist_1 & (null | bool | number | string | [...] | {
+		postal_code?: null | bool | number | string & =~"^[0-9]{5}$" | [...] | {
+			...
+		}
+		...
+	}),
+	matchN(0, [#_Hoist_1]) & (null | bool | number | string | [...] | {
+		postal_code?: null | bool | number | string & =~"^[A-Z][0-9][A-Z]$" | [...] | {
+			...
+		}
+		...
+	}),
+])
+#_Hoist_1: null | bool | number | string | [...] | {
+	country?: "US"
+	...
+}
+```
+
+Validation behavior (`cuesmith vet -d "#Payment" payment.cue <payload.json>`):
+
+| Payload | Result | Verified Behavior |
+| --- | --- | --- |
+| `{"country":"US","postal_code":"94043","credit_card":"4111","billing_address":"1 Main St"}` | Pass (exit `0`) | Matches `if` -> `then` (`^[0-9]{5}$`) and satisfies `billing_address` required by `credit_card`. |
+| `{"country":"CA","postal_code":"K1A"}` | Pass (exit `0`) | Fails `if` -> matches `else` (`^[A-Z][0-9][A-Z]$`); `credit_card` absent so `dependentRequired` passes. |
+| `{"country":"US","postal_code":"94043","credit_card":null}` | Fail (exit `1`) | `matchN: matched 0 pattern(s), expected 1` — `null`-valued `credit_card` is present and still requires `billing_address`. |
+| `{"country":"CA","postal_code":"94043"}` | Fail (exit `1`) | `matchN: matched 0 pattern(s), expected 1` — non-US country routes to `else`, rejecting 5-digit US zip code. |
+
+---
+
+## 5. Differential Oracle & Known Version Diffs (`testdata/oracle/`)
+
+CueSmith's differential oracle suite (`scripts/differential_oracle.py`, `testdata/oracle/01_scalars_bounds.json` through `10_trim.json`) contains **307** structured test vectors verified against pinned official **`cue v0.12.1`**:
 
 | Scope | Count | Purpose |
 | --- | ---: | --- |
-| `common` | 276 | Direct semantic equivalence against `cue v0.12.1` (`export` JSON equality, `vet` error path parity, `fmt` idempotence & comment/semantic preservation, `cue.mod` multi-package workflows, and `trim` equivalence & sibling/annotation/comment preservation). |
+| `common` | 280 | Direct semantic equivalence against `cue v0.12.1` (`export` JSON equality, high-precision `Decimal` / `math.MultipleOf` / dependent-schema `vet` parity, `fmt` idempotence & comment/semantic preservation, `cue.mod` multi-package workflows, and `trim` equivalence & sibling/annotation/comment preservation). |
 | `cuesmith_ext` | 22 | CueSmith-specific CLI and module contracts (`vet --json` raw segment path arrays, `fmt --check`, `trim --check`/`--diff`/stdin/error guardrails, strict exit code `2` flag/stdin/missing-file checks, vendored `cue.mod/pkg` & fail-closed module diagnostics). |
 | `known_diff` | 5 | Explicitly tracked, intentional or version-specific behavioral differences vs `cue v0.12.1`. |
-| **Total** | **303** | All 303 vectors pass in CI (`--mode self` across Linux/macOS/Windows and `--mode oracle` vs `cue v0.12.1` on Linux). |
+| **Total** | **307** | All 307 vectors pass offline (`--mode self` across Linux/macOS/Windows) and in Linux CI against `cue v0.12.1` (`--mode oracle`). |
 
 ### Documented Known Version Diffs
 

@@ -193,10 +193,7 @@ test "NumValue type distinction, -0.0 normalization, and NaN/Inf rejection" {
   assert_eq(neg_zero.format(), "0.0")
   assert_eq(one_f.format(), "1.0")
   assert_eq(@eval.compare_num(nv_i(0), neg_zero), 0)
-  assert_eq(
-    @eval.compare_num(@eval.NumValue::Float(-0.0), @eval.NumValue::Float(0.0)),
-    0,
-  )
+  assert_eq(@eval.compare_num(nv_f(-0.0), nv_f(0.0)), 0)
 
   let nan = 0.0 / 0.0
   let pos_inf = 1.0 / 0.0
@@ -221,21 +218,32 @@ test "exact BigInt vs Double comparison, floor_to_bigint, and ceil_to_bigint" {
   assert_eq(@eval.compare_num(nv_bi(-pow53 - bi(1)), nv_f(-pow53_d)), -1)
   assert_eq(@eval.compare_num(nv_bi(-pow53 + bi(1)), nv_f(-pow53_d)), 1)
 
-  // Around 2^63
+  // Around 2^63 (exact Decimal representation vs Int)
   let pow63 = bi(1) << 63
-  let pow63_d = 9223372036854775808.0
-  assert_eq(@eval.compare_num(nv_bi(pow63), nv_f(pow63_d)), 0)
-  assert_eq(@eval.compare_num(nv_bi(pow63 - bi(1)), nv_f(pow63_d)), -1)
-  assert_eq(@eval.compare_num(nv_bi(pow63 + bi(1)), nv_f(pow63_d)), 1)
+  let pow63_dec = @eval.NumValue::decimal(
+    @eval.Decimal::parse("9223372036854775808.0").unwrap(),
+  )
+  assert_eq(@eval.compare_num(nv_bi(pow63), pow63_dec), 0)
+  assert_eq(@eval.compare_num(nv_bi(pow63 - bi(1)), pow63_dec), -1)
+  assert_eq(@eval.compare_num(nv_bi(pow63 + bi(1)), pow63_dec), 1)
 
   // Huge double (DBL_MAX = (2^53 - 1) * 2^971)
   let dbl_max = 0x7FEFFFFF_FFFFFFFFUL.reinterpret_as_double()
   let dbl_max_bi = ((bi(1) << 53) - bi(1)) << 971
+  let dbl_max_dec = @eval.NumValue::decimal(
+    @eval.Decimal::from_bigint(dbl_max_bi).unwrap(),
+  )
   assert_eq(@eval.floor_to_bigint(dbl_max), dbl_max_bi)
   assert_eq(@eval.ceil_to_bigint(dbl_max), dbl_max_bi)
-  assert_eq(@eval.compare_num(nv_bi(dbl_max_bi), nv_f(dbl_max)), 0)
-  assert_eq(@eval.compare_num(nv_bi(dbl_max_bi + bi(1)), nv_f(dbl_max)), 1)
-  assert_eq(@eval.compare_num(nv_bi(-dbl_max_bi - bi(1)), nv_f(-dbl_max)), -1)
+  assert_eq(@eval.compare_num(nv_bi(dbl_max_bi), dbl_max_dec), 0)
+  assert_eq(@eval.compare_num(nv_bi(dbl_max_bi + bi(1)), dbl_max_dec), 1)
+  assert_eq(
+    @eval.compare_num(
+      nv_bi(-dbl_max_bi - bi(1)),
+      @eval.NumValue::decimal(@eval.Decimal::from_bigint(-dbl_max_bi).unwrap()),
+    ),
+    -1,
+  )
 
   // Subnormals (0 < 5e-324 < 1, -1 < -5e-324 < 0)
   let min_sub = 1UL.reinterpret_as_double()
@@ -400,17 +408,13 @@ test "NumBounds float/number bounds, non-concretization of >=5 & <=5, and contra
   assert_eq(@eval.NumBounds::of_kind(Int).format(), "int")
   assert_eq(@eval.NumBounds::of_kind(Float).format(), "float")
 
-  // NaN / Inf rejected in from_bound and matches
+  // NaN / Inf rejected in NumValue::float (Decimal is always finite)
   let nan = 0.0 / 0.0
   let inf = 1.0 / 0.0
-  assert_true(
-    @eval.NumBounds::from_bound(Ge, @eval.NumValue::Float(nan)) is Err(_),
-  )
-  assert_true(
-    @eval.NumBounds::from_bound(Le, @eval.NumValue::Float(inf)) is Err(_),
-  )
-  assert_true(flt.matches(@eval.NumValue::Float(nan)) is Err(_))
-  assert_true(flt.matches(@eval.NumValue::Float(inf)) is Err(_))
+  assert_true(@eval.NumValue::float(nan) is Err(_))
+  assert_true(@eval.NumValue::float(inf) is Err(_))
+  assert_true(@eval.Decimal::from_double(nan) is Err(_))
+  assert_true(@eval.Decimal::from_double(inf) is Err(_))
 }
 
 ///|

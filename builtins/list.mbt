@@ -204,13 +204,7 @@ fn lst_prepare_concrete(
             ConcreteBottom(errs)
           }
       }
-    Null | Bool(_) | Int(_) | String(_) | Bytes(_) => Concrete(v)
-    Float(d) =>
-      if d.is_nan() || d.is_inf() {
-        IncompleteVal
-      } else {
-        Concrete(v)
-      }
+    Null | Bool(_) | Int(_) | Float(_) | String(_) | Bytes(_) => Concrete(v)
     Top
     | BoolKind
     | NumKind(_)

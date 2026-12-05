@@ -1118,18 +1118,29 @@ fn encode_utf8_bytes(s : String, out : Array[Byte]) -> Unit {
 }
 
 ///|
-fn bigint_to_finite_double(n : BigInt) -> Result[Double, String] {
-  if n.is_zero() {
-    return Ok(0.0)
+fn bigint_to_decimal_bounded(
+  n : BigInt,
+  budget : EvalBudget,
+  span : @syntax.Span,
+) -> Result[Decimal, Value] {
+  match check_bigint_bits(n.bit_length().to_int64(), budget, span) {
+    Err(v) => Err(v)
+    Ok(_) =>
+      match Decimal::from_bigint(n) {
+        Ok(d) => Ok(d)
+        Err(msg) => Err(bottom_err(InvalidOp, msg, span~))
+      }
   }
-  let zero = BigInt::from_int(0)
-  if n < zero {
-    match parse_float_literal((-n).to_string()) {
-      Ok(d) => Ok(-d)
-      Err(msg) => Err(msg)
-    }
-  } else {
-    parse_float_literal(n.to_string())
+}
+
+///|
+fn eval_decimal_result(
+  res : Result[Decimal, String],
+  span : @syntax.Span,
+) -> Value {
+  match res {
+    Ok(d) => Float(d)
+    Err(msg) => bottom_err(InvalidOp, msg, span~)
   }
 }
 
@@ -5007,9 +5018,67 @@ fn Evaluator::eval_builtin_call(
         }
         _ => ()
       }
-      let patterns_val = self.resolve_for_op(
-        self.eval_expr_in_scope(scope, args[1]),
-      )
+      let patterns_val : Value = match args[1] {
+        List(list_elems, None, false, _) => {
+          let mut all_simple = true
+          for le in list_elems {
+            if !(le is Expr(_)) {
+              all_simple = false
+              break
+            }
+          }
+          if all_simple {
+            let pat_vals : Array[Value] = []
+            let pat_errs : Array[CueError] = []
+            for i, le in list_elems {
+              match le {
+                Expr(pe) => {
+                  let pv = self.eval_expr_in_scope(scope, pe)
+                  match pv {
+                    Bottom(verrs) => {
+                      if has_resource_limit_error(verrs) {
+                        return Bottom(verrs)
+                      }
+                      for err in verrs {
+                        match err.kind {
+                          ValueConflict
+                          | TypeConflict
+                          | BoundsConflict
+                          | RegexConflict
+                          | FieldNotAllowed
+                          | MissingRequired => ()
+                          _ => pat_errs.push(err.with_prefix(i.to_string()))
+                        }
+                      }
+                      pat_vals.push(pv)
+                    }
+                    _ => pat_vals.push(pv)
+                  }
+                }
+                _ => ()
+              }
+            }
+            if !pat_errs.is_empty() {
+              Bottom(dedup_sorted_errors(pat_errs))
+            } else {
+              List({ elems: pat_vals, tail: None, })
+            }
+          } else {
+            let raw_patterns = self.eval_expr_in_scope(scope, args[1])
+            match raw_patterns {
+              List(_) | Bottom(_) => raw_patterns
+              _ => self.resolve_for_op(raw_patterns)
+            }
+          }
+        }
+        _ => {
+          let raw_patterns = self.eval_expr_in_scope(scope, args[1])
+          match raw_patterns {
+            List(_) | Bottom(_) => raw_patterns
+            _ => self.resolve_for_op(raw_patterns)
+          }
+        }
+      }
       match patterns_val {
         Bottom(errs) => Bottom(errs)
         List(l) =>
@@ -5276,7 +5345,7 @@ fn Evaluator::eval_unary(
     Plus =>
       match v {
         Int(n) => Int(n)
-        Float(d) => Value::float(d)
+        Float(d) => Float(d)
         _ =>
           bottom_err(
             if is_concrete_value(v) {
@@ -5291,7 +5360,7 @@ fn Evaluator::eval_unary(
     Minus =>
       match v {
         Int(n) => Int(-n)
-        Float(d) => Value::float(-d)
+        Float(d) => Float(d.neg())
         _ =>
           bottom_err(
             if is_concrete_value(v) {
@@ -5362,13 +5431,9 @@ fn Evaluator::eval_unary(
             Err(msg) => bottom_err(BoundsConflict, msg, span~)
           }
         Float(d) =>
-          match NumValue::float(d) {
-            Err(msg) => bottom_err(InvalidOp, msg, span~)
-            Ok(nv) =>
-              match NumBounds::from_bound(bop, nv) {
-                Ok(nb) => NumKind(nb)
-                Err(msg) => bottom_err(BoundsConflict, msg, span~)
-              }
+          match NumBounds::from_bound(bop, NumValue::Float(d)) {
+            Ok(nb) => NumKind(nb)
+            Err(msg) => bottom_err(BoundsConflict, msg, span~)
           }
         String(s) =>
           StringKind(
@@ -5925,16 +5990,28 @@ fn Evaluator::eval_binary(
             Ok(_) => Int(res)
           }
         }
-        (Float(a), Float(b)) => Value::float(a + b)
+        (Float(a), Float(b)) =>
+          eval_decimal_result(
+            a.add(b, max_digits=self.budget.limits().max_output_bytes),
+            span,
+          )
         (Int(a), Float(b)) =>
-          match bigint_to_finite_double(a) {
-            Ok(da) => Value::float(da + b)
-            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          match bigint_to_decimal_bounded(a, self.budget, span) {
+            Ok(da) =>
+              eval_decimal_result(
+                da.add(b, max_digits=self.budget.limits().max_output_bytes),
+                span,
+              )
+            Err(v) => v
           }
         (Float(a), Int(b)) =>
-          match bigint_to_finite_double(b) {
-            Ok(db) => Value::float(a + db)
-            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          match bigint_to_decimal_bounded(b, self.budget, span) {
+            Ok(db) =>
+              eval_decimal_result(
+                a.add(db, max_digits=self.budget.limits().max_output_bytes),
+                span,
+              )
+            Err(v) => v
           }
         (String(a), String(b)) => {
           let max_out = self.budget.limits().max_output_bytes
@@ -6012,16 +6089,28 @@ fn Evaluator::eval_binary(
             Ok(_) => Int(res)
           }
         }
-        (Float(a), Float(b)) => Value::float(a - b)
+        (Float(a), Float(b)) =>
+          eval_decimal_result(
+            a.sub(b, max_digits=self.budget.limits().max_output_bytes),
+            span,
+          )
         (Int(a), Float(b)) =>
-          match bigint_to_finite_double(a) {
-            Ok(da) => Value::float(da - b)
-            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          match bigint_to_decimal_bounded(a, self.budget, span) {
+            Ok(da) =>
+              eval_decimal_result(
+                da.sub(b, max_digits=self.budget.limits().max_output_bytes),
+                span,
+              )
+            Err(v) => v
           }
         (Float(a), Int(b)) =>
-          match bigint_to_finite_double(b) {
-            Ok(db) => Value::float(a - db)
-            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          match bigint_to_decimal_bounded(b, self.budget, span) {
+            Ok(db) =>
+              eval_decimal_result(
+                a.sub(db, max_digits=self.budget.limits().max_output_bytes),
+                span,
+              )
+            Err(v) => v
           }
         _ =>
           bottom_err(
@@ -6084,16 +6173,28 @@ fn Evaluator::eval_binary(
               }
             }
           }
-        (Float(a), Float(b)) => Value::float(a * b)
+        (Float(a), Float(b)) =>
+          eval_decimal_result(
+            a.mul(b, max_digits=self.budget.limits().max_output_bytes),
+            span,
+          )
         (Int(a), Float(b)) =>
-          match bigint_to_finite_double(a) {
-            Ok(da) => Value::float(da * b)
-            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          match bigint_to_decimal_bounded(a, self.budget, span) {
+            Ok(da) =>
+              eval_decimal_result(
+                da.mul(b, max_digits=self.budget.limits().max_output_bytes),
+                span,
+              )
+            Err(v) => v
           }
         (Float(a), Int(b)) =>
-          match bigint_to_finite_double(b) {
-            Ok(db) => Value::float(a * db)
-            Err(msg) => bottom_err(InvalidOp, msg, span~)
+          match bigint_to_decimal_bounded(b, self.budget, span) {
+            Ok(db) =>
+              eval_decimal_result(
+                a.mul(db, max_digits=self.budget.limits().max_output_bytes),
+                span,
+              )
+            Err(v) => v
           }
         (String(s), Int(n)) | (Int(n), String(s)) =>
           self.repeat_string(s, n, span)
@@ -6112,13 +6213,9 @@ fn Evaluator::eval_binary(
           )
       }
     QuoSlash => {
-      let da_res : Result[Double, Value] = match lhs {
+      let da_res : Result[Decimal, Value] = match lhs {
         Float(d) => Ok(d)
-        Int(n) =>
-          match bigint_to_finite_double(n) {
-            Ok(d) => Ok(d)
-            Err(msg) => Err(bottom_err(InvalidOp, msg, span~))
-          }
+        Int(n) => bigint_to_decimal_bounded(n, self.budget, span)
         _ =>
           Err(
             bottom_err(
@@ -6132,13 +6229,9 @@ fn Evaluator::eval_binary(
             ),
           )
       }
-      let db_res : Result[Double, Value] = match rhs {
+      let db_res : Result[Decimal, Value] = match rhs {
         Float(d) => Ok(d)
-        Int(n) =>
-          match bigint_to_finite_double(n) {
-            Ok(d) => Ok(d)
-            Err(msg) => Err(bottom_err(InvalidOp, msg, span~))
-          }
+        Int(n) => bigint_to_decimal_bounded(n, self.budget, span)
         _ =>
           Err(
             bottom_err(
@@ -6154,12 +6247,7 @@ fn Evaluator::eval_binary(
       }
       match (da_res, db_res) {
         (Err(v), _) | (_, Err(v)) => v
-        (Ok(da), Ok(db)) =>
-          if db == 0.0 {
-            bottom_err(InvalidOp, "division by zero", span~)
-          } else {
-            Value::float(da / db)
-          }
+        (Ok(da), Ok(db)) => eval_decimal_result(da.div(db), span)
       }
     }
     Div => eval_int_div_op("div", lhs, rhs, span)
@@ -6194,8 +6282,8 @@ fn Evaluator::eval_expr_in_scope(
         Err(msg) => bottom_err(SyntaxError, msg, span~)
       }
     Float(raw, span) =>
-      match parse_float_literal(raw) {
-        Ok(d) => Value::float(d)
+      match parse_decimal_literal(raw) {
+        Ok(d) => Float(d)
         Err(msg) => bottom_err(SyntaxError, msg, span~)
       }
     String(s, _) => String(s)

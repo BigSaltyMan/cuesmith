@@ -350,8 +350,8 @@ fn enc_json_expr_to_value(
         Err(msg) => @eval.bottom_err(InvalidOp, msg)
       }
     Float(raw, _) =>
-      match @eval.parse_float_literal(raw) {
-        Ok(d) => @eval.Value::float(d)
+      match @eval.parse_decimal_literal(raw) {
+        Ok(d) => @eval.Value::decimal(d)
         Err(msg) => @eval.bottom_err(InvalidOp, msg)
       }
     Unary(Minus, inner, _) =>
@@ -362,8 +362,8 @@ fn enc_json_expr_to_value(
             Err(msg) => @eval.bottom_err(InvalidOp, msg)
           }
         Float(raw, _) =>
-          match @eval.parse_float_literal(raw) {
-            Ok(d) => @eval.Value::float(-d)
+          match @eval.parse_decimal_literal(raw) {
+            Ok(d) => @eval.Value::decimal(d.neg())
             Err(msg) => @eval.bottom_err(InvalidOp, msg)
           }
         _ =>

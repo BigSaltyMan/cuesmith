@@ -53,7 +53,7 @@ test "eval scalars, SI/IEC ints, floats, strings, bytes, interpolations" {
     lookup_regular_field(v, "i_iec"),
     Some(Int(BigInt::from_int(2_097_152))),
   )
-  assert_eq(lookup_regular_field(v, "f_val"), Some(Float(3.5)))
+  assert_eq(lookup_regular_field(v, "f_val"), Some(@eval.Value::float(3.5)))
   assert_eq(lookup_regular_field(v, "s_val"), Some(String("hello")))
   assert_eq(lookup_regular_field(v, "by_val"), Some(Bytes(b"abc")))
   assert_eq(lookup_regular_field(v, "interp_s"), Some(String("svc=moon:8080")))
@@ -99,8 +99,8 @@ test "eval arithmetic, negative div/mod vs quo/rem, logic, comparison" {
   assert_eq(lookup_regular_field(v, "add_i"), Some(Int(BigInt::from_int(15))))
   assert_eq(lookup_regular_field(v, "sub_i"), Some(Int(BigInt::from_int(-15))))
   assert_eq(lookup_regular_field(v, "mul_i"), Some(Int(BigInt::from_int(42))))
-  assert_eq(lookup_regular_field(v, "div_f"), Some(Float(2.5)))
-  assert_eq(lookup_regular_field(v, "mix_add"), Some(Float(3.5)))
+  assert_eq(lookup_regular_field(v, "div_f"), Some(@eval.Value::float(2.5)))
+  assert_eq(lookup_regular_field(v, "mix_add"), Some(@eval.Value::float(3.5)))
   assert_eq(lookup_regular_field(v, "s_cat"), Some(String("ab")))
   assert_eq(lookup_regular_field(v, "s_rep"), Some(String("ababab")))
   assert_eq(lookup_regular_field(v, "b_cat"), Some(Bytes(b"ab")))
@@ -152,7 +152,7 @@ test "eval arithmetic, negative div/mod vs quo/rem, logic, comparison" {
   assert_eq(lookup_regular_field(v, "log_and"), Some(Bool(false)))
   assert_eq(lookup_regular_field(v, "log_not"), Some(Bool(true)))
   assert_eq(lookup_regular_field(v, "neg_i"), Some(Int(BigInt::from_int(-42))))
-  assert_eq(lookup_regular_field(v, "pos_f"), Some(Float(1.5)))
+  assert_eq(lookup_regular_field(v, "pos_f"), Some(@eval.Value::float(1.5)))
   // Division by zero & negative repeat
   let div0 = eval_expr_src("10 div 0")
   assert_true(div0.is_bottom())

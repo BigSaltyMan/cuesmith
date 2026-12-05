@@ -132,7 +132,7 @@ cuesmith trim [--diff] [--check] [-w|--write] [INPUTS...]
 
 ### `cuesmith import-schema`
 
-Import a JSON Schema (Draft-07 or Draft 2020-12) document into a canonical, self-contained CUE definition. Fails closed with exit code `1` on unknown dialects, unsupported validation keywords, external/dangling `$ref`s, or malformed JSON.
+Import a JSON Schema (Draft-07 or Draft 2020-12, including lossless base-10 `Decimal` numeric bounds/`multipleOf`, Draft 2020-12 `dependentRequired`/`dependentSchemas`, Draft-07 `dependencies`, and `if`/`then`/`else` conditionals) into a canonical, self-contained CUE definition. Fails closed with exit code `1` on unknown dialects, unsupported validation keywords (`unevaluatedProperties`, `contains`, `$dynamicRef`, etc.), external/dangling `$ref`s, or malformed JSON. See [`docs/language-support.md`](./language-support.md) for the exact compatibility matrix.
 
 ```text
 cuesmith import-schema [-d|--def NAME] [-o|--out FILE] <SCHEMA.json | ->
@@ -384,7 +384,7 @@ python3 scripts/test_lsp_e2e.py
 
 ### Differential Oracle (`scripts/differential_oracle.py`)
 
-Runs the **303** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `10_trim.json`: `276 common`, `22 cuesmith_ext`, `5 known_diff`) covering scalars/bounds, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, builtins/stdlib, `vet`/JSON/YAML, comment-preserving `fmt` idempotence & semantic invariance, `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows, and `trim` semantic-equivalence verification:
+Runs the **307** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `10_trim.json`: `280 common`, `22 cuesmith_ext`, `5 known_diff`) covering scalars/bounds, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, builtins/stdlib, `vet`/JSON/YAML, comment-preserving `fmt` idempotence & semantic invariance, `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows, and `trim` semantic-equivalence verification:
 
 ```sh
 # Offline self-check (no Go or official `cue` binary required;

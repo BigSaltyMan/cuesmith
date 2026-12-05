@@ -50,17 +50,7 @@ fn mth_expect_number(
 ) -> Result[@eval.NumValue, @eval.Value] {
   match val {
     Int(n) => Ok(@eval.NumValue::Int(n))
-    Float(d) =>
-      if d.is_nan() || d.is_inf() {
-        Err(
-          @eval.bottom_err(
-            InvalidOp,
-            "math.\{fn_name}: non-finite float \{arg_label}",
-          ),
-        )
-      } else {
-        Ok(@eval.NumValue::Float(d))
-      }
+    Float(d) => Ok(@eval.NumValue::Float(d))
     Bottom(errs) => Err(Bottom(errs))
     Top | NumKind(_) | Disjunction(_) =>
       Err(
@@ -94,8 +84,12 @@ fn mth_bigint_to_finite_double(n : BigInt) -> Result[Double, String] {
   if abs_str.length() > 350 {
     return Err("integer magnitude overflows finite IEEE-754 float")
   }
-  match @eval.parse_float_literal(abs_str) {
-    Ok(d) => Ok(if neg { -d } else { d })
+  match @eval.parse_decimal_literal(abs_str) {
+    Ok(d) =>
+      match d.to_double() {
+        Ok(v) => Ok(if neg { -v } else { v })
+        Err(msg) => Err(msg)
+      }
     Err(msg) => Err(msg)
   }
 }
@@ -106,7 +100,11 @@ fn mth_num_to_double(
   fn_name : String,
 ) -> Result[Double, @eval.Value] {
   match num {
-    Float(d) => Ok(d)
+    Float(d) =>
+      match d.to_double() {
+        Ok(v) => Ok(v)
+        Err(msg) => Err(@eval.bottom_err(InvalidOp, "math.\{fn_name}: \{msg}"))
+      }
     Int(n) =>
       match mth_bigint_to_finite_double(n) {
         Ok(d) => Ok(d)
@@ -167,29 +165,6 @@ fn mth_check_bigint_output_bytes(
 }
 
 ///|
-fn mth_round_to_bigint(d : Double) -> BigInt {
-  if d == 0.0 {
-    return BigInt::from_int(0)
-  }
-  if d < 0.0 {
-    return -mth_round_to_bigint(-d)
-  }
-  let fl = @eval.floor_to_bigint(d)
-  let ce = @eval.ceil_to_bigint(d)
-  if fl == ce {
-    return fl
-  }
-  // Since fl != ce, 0 < d < 2^52, so fl fits exactly in Double and d - fl_d is exact.
-  let fl_d = fl.to_int64().to_double()
-  let frac = d - fl_d
-  if frac >= 0.5 {
-    ce
-  } else {
-    fl
-  }
-}
-
-///|
 fn mth_int_rounding(
   fn_name : String,
   num : @eval.NumValue,
@@ -197,19 +172,33 @@ fn mth_int_rounding(
 ) -> @eval.Value {
   let out : BigInt = match num {
     Int(n) => n
-    Float(d) => {
-      if d.is_nan() || d.is_inf() {
-        return @eval.bottom_err(
-          InvalidOp,
-          "math.\{fn_name}: non-finite float argument",
-        )
-      }
+    Float(d) =>
       match fn_name {
-        "Ceil" => @eval.ceil_to_bigint(d)
-        "Floor" => @eval.floor_to_bigint(d)
-        _ => mth_round_to_bigint(d)
+        "Ceil" =>
+          match d.ceil() {
+            Ok(v) => v
+            Err(msg) =>
+              return @eval.bottom_err(InvalidOp, "math.\{fn_name}: \{msg}")
+          }
+        "Floor" =>
+          match d.floor() {
+            Ok(v) => v
+            Err(msg) =>
+              return @eval.bottom_err(InvalidOp, "math.\{fn_name}: \{msg}")
+          }
+        "Trunc" =>
+          match d.trunc() {
+            Ok(v) => v
+            Err(msg) =>
+              return @eval.bottom_err(InvalidOp, "math.\{fn_name}: \{msg}")
+          }
+        _ =>
+          match d.round() {
+            Ok(v) => v
+            Err(msg) =>
+              return @eval.bottom_err(InvalidOp, "math.\{fn_name}: \{msg}")
+          }
       }
-    }
   }
   match mth_check_bigint_output_bytes(out, budget) {
     Some(err) => err
@@ -235,83 +224,6 @@ fn mth_pow10(exp : Int32) -> BigInt {
 }
 
 ///|
-/// Parses a finite `Double`'s decimal representation (`Double::to_string()`) into
-/// exact `(mantissa, exp10)` such that `value = mantissa * 10^exp10`.
-/// Note: `Float(Double)` inputs have IEEE-754 `Double` precision.
-fn mth_double_to_decimal(d : Double) -> Result[(BigInt, Int32), String] {
-  if d.is_nan() || d.is_inf() {
-    return Err("non-finite float")
-  }
-  if d == 0.0 {
-    return Ok((BigInt::from_int(0), 0))
-  }
-  let s = d.to_string()
-  let len = s.length()
-  let mut idx = 0
-  let mut neg = false
-  if idx < len && s.code_unit_at(idx) == '-' {
-    neg = true
-    idx += 1
-  } else if idx < len && s.code_unit_at(idx) == '+' {
-    idx += 1
-  }
-  let digits = StringBuilder()
-  let mut frac_digits = 0
-  let mut saw_dot = false
-  while idx < len {
-    let cu = s.code_unit_at(idx)
-    if cu == 'e' || cu == 'E' {
-      idx += 1
-      break
-    } else if cu == '.' {
-      saw_dot = true
-      idx += 1
-    } else if cu >= '0' && cu <= '9' {
-      digits.write_char(Int32::unsafe_to_char(cu.to_int()))
-      if saw_dot {
-        frac_digits += 1
-      }
-      idx += 1
-    } else {
-      return Err("unexpected character in float decimal string: \{s}")
-    }
-  }
-  let mut exp_val = 0
-  if idx < len {
-    let mut exp_neg = false
-    if s.code_unit_at(idx) == '-' {
-      exp_neg = true
-      idx += 1
-    } else if s.code_unit_at(idx) == '+' {
-      idx += 1
-    }
-    while idx < len {
-      let cu = s.code_unit_at(idx)
-      if cu >= '0' && cu <= '9' {
-        exp_val = exp_val * 10 + (cu.to_int() - '0'.to_int())
-        idx += 1
-      } else {
-        return Err(
-          "unexpected exponent character in float decimal string: \{s}",
-        )
-      }
-    }
-    if exp_neg {
-      exp_val = -exp_val
-    }
-  }
-  let raw_digits = digits.to_string()
-  if raw_digits.is_empty() {
-    return Ok((BigInt::from_int(0), 0))
-  }
-  let mag = @string.parse_bigint(raw_digits, radix=10) catch {
-    _ => return Err("invalid decimal digits in float string: \{s}")
-  }
-  let signed = if neg { -mag } else { mag }
-  Ok((signed, exp_val - frac_digits))
-}
-
-///|
 fn mth_is_multiple_of(
   cand : @eval.NumValue,
   mult : @eval.NumValue,
@@ -332,19 +244,11 @@ fn mth_is_multiple_of(
     _ => {
       let (nx, ex) = match cand {
         Int(x) => (x, 0)
-        Float(d) =>
-          match mth_double_to_decimal(d) {
-            Ok(p) => p
-            Err(msg) => return Err(@eval.CueError::new(InvalidOp, msg))
-          }
+        Float(d) => (d.coeff(), d.exp())
       }
       let (nm, em) = match mult {
         Int(m) => (m, 0)
-        Float(d) =>
-          match mth_double_to_decimal(d) {
-            Ok(p) => p
-            Err(msg) => return Err(@eval.CueError::new(InvalidOp, msg))
-          }
+        Float(d) => (d.coeff(), d.exp())
       }
       if nm.is_zero() {
         return Err(
@@ -457,7 +361,14 @@ fn mth_exp(z : Double) -> Double {
   let inv_ln2 = 1.4426950408889634
   let ln2_hi = 0.6931471803691238
   let ln2_lo = 1.9082149292705877e-10
-  let n_bi = mth_round_to_bigint(z * inv_ln2)
+  let n_bi = match @eval.Decimal::from_double(z * inv_ln2) {
+    Ok(zd) =>
+      match zd.round() {
+        Ok(r) => r
+        Err(_) => BigInt::from_int(0)
+      }
+    Err(_) => BigInt::from_int(0)
+  }
   let n = n_bi.to_int()
   let nd = n.to_double()
   let r = z - nd * ln2_hi - nd * ln2_lo
@@ -533,48 +444,40 @@ fn mth_pow_int_exp(x : Double, exp_big : BigInt) -> Double {
 }
 
 ///|
-fn mth_pow(x : Double, y : Double) -> Double {
-  if y == 0.0 || x == 1.0 {
-    return 1.0
+fn mth_pow(x : Double, yd : @eval.Decimal) -> Result[Double, String] {
+  let y = match yd.to_double() {
+    Ok(v) => v
+    Err(msg) => return Err(msg)
   }
-  if y == 1.0 {
-    return x
+  if yd.is_zero() || x == 1.0 {
+    return Ok(1.0)
+  }
+  if yd == @eval.Decimal::from_bigint(BigInt::from_int(1)).unwrap() {
+    return Ok(x)
   }
   if y == 0.5 && x >= 0.0 {
-    return x.sqrt()
+    return Ok(x.sqrt())
   }
   if y == -0.5 && x > 0.0 {
-    return 1.0 / x.sqrt()
+    return Ok(1.0 / x.sqrt())
   }
-  let fl = @eval.floor_to_bigint(y)
-  let ce = @eval.ceil_to_bigint(y)
-  let y_is_int = fl == ce
-  let y_is_odd = y_is_int && !(fl % BigInt::from_int(2)).is_zero()
-  if x == 0.0 {
-    if y < 0.0 {
-      return 1.0 / 0.0
+  let y_is_int = yd.is_exact_int()
+  if y_is_int {
+    match yd.trunc() {
+      Ok(exp_big) => return Ok(mth_pow_int_exp(x, exp_big))
+      Err(_) => ()
     }
-    return 0.0
   }
-  if x == -1.0 && y_is_int {
-    return if y_is_odd { -1.0 } else { 1.0 }
+  if x == 0.0 {
+    if yd.is_negative() {
+      return Ok(1.0 / 0.0)
+    }
+    return Ok(0.0)
   }
   if x < 0.0 && !y_is_int {
-    return 0.0 / 0.0
+    return Ok(0.0 / 0.0)
   }
-  let sign = if x < 0.0 && y_is_odd { -1.0 } else { 1.0 }
-  let ax = x.abs()
-  if y_is_int {
-    let ay = y.abs()
-    if ay <= 2048.0 {
-      let n = ay.to_int()
-      let mag = mth_pow_uint(ax, n)
-      if !mag.is_inf() && mag != 0.0 {
-        return if y < 0.0 { sign / mag } else { sign * mag }
-      }
-    }
-  }
-  sign * mth_exp(y * mth_ln(ax))
+  Ok(mth_exp(y * mth_ln(x.abs())))
 }
 
 ///|
@@ -646,7 +549,7 @@ pub fn eval_math_call(
           let zero = BigInt::from_int(0)
           Some(@eval.Value::Int(if n < zero { -n } else { n }))
         }
-        Float(d) => Some(@eval.Value::float(d.abs()))
+        Float(d) => Some(@eval.Value::decimal(d.abs()))
       }
     }
     "Ceil" | "Floor" | "Round" => {
@@ -682,7 +585,11 @@ pub fn eval_math_call(
       }
       match ny {
         Int(exp_big) => Some(@eval.Value::float(mth_pow_int_exp(x, exp_big)))
-        Float(y) => Some(@eval.Value::float(mth_pow(x, y)))
+        Float(y) =>
+          match mth_pow(x, y) {
+            Ok(v) => Some(@eval.Value::float(v))
+            Err(msg) => Some(@eval.bottom_err(InvalidOp, "math.Pow: \{msg}"))
+          }
       }
     }
     "Sqrt" => {
@@ -732,7 +639,7 @@ pub fn eval_math_call(
             @eval.Value::Int(n)
           }
         Float(d) =>
-          if d == 0.0 {
+          if d.is_zero() {
             return Some(
               @eval.bottom_err(
                 InvalidArg,
@@ -740,7 +647,7 @@ pub fn eval_math_call(
               ),
             )
           } else {
-            @eval.Value::float(d)
+            @eval.Value::decimal(d)
           }
       }
       Some(
@@ -779,17 +686,7 @@ pub fn validate_math_builtin(
       }
       let mult : @eval.NumValue = match mth_unwrap_constrained(args[0]) {
         Int(n) => @eval.NumValue::Int(n)
-        Float(d) =>
-          if d.is_nan() || d.is_inf() {
-            return Fail([
-              @eval.CueError::new(
-                InvalidArg,
-                "math.MultipleOf: non-finite multiplier",
-              ),
-            ])
-          } else {
-            @eval.NumValue::Float(d)
-          }
+        Float(d) => @eval.NumValue::Float(d)
         _ =>
           return Fail([
             @eval.CueError::new(
@@ -813,25 +710,16 @@ pub fn validate_math_builtin(
             Err(err) => Fail([err])
           }
         Float(d) =>
-          if d.is_nan() || d.is_inf() {
-            Fail([
-              @eval.CueError::new(
-                InvalidOp,
-                "math.MultipleOf: non-finite candidate float",
-              ),
-            ])
-          } else {
-            match mth_is_multiple_of(@eval.NumValue::Float(d), mult, budget) {
-              Ok(true) => Pass
-              Ok(false) =>
-                Fail([
-                  @eval.CueError::new(
-                    ValueConflict,
-                    "math.MultipleOf: \{d} is not a multiple of \{mult.format()}",
-                  ),
-                ])
-              Err(err) => Fail([err])
-            }
+          match mth_is_multiple_of(@eval.NumValue::Float(d), mult, budget) {
+            Ok(true) => Pass
+            Ok(false) =>
+              Fail([
+                @eval.CueError::new(
+                  ValueConflict,
+                  "math.MultipleOf: \{d.format_cue()} is not a multiple of \{mult.format()}",
+                ),
+              ])
+            Err(err) => Fail([err])
           }
         Top | NumKind(_) | Disjunction(_) => Pending
         Bottom(errs) => Fail(errs)

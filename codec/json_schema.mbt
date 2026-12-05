@@ -237,47 +237,21 @@ fn JsonNumber::to_cue_lexeme(
   } else {
     self.raw
   }
-  let parsed_d = match @eval.parse_float_literal(unsigned_raw) {
-    Ok(d) => d
-    Err(_) => {
+  match @eval.parse_decimal_literal(unsigned_raw) {
+    Ok(d) => {
+      let signed = if self.negative { d.neg() } else { d }
+      (signed.format_cue(), false)
+    }
+    Err(msg) => {
       raise_schema_err(
         path,
         InvalidArg,
-        "decimal number `\{self.raw}` cannot be represented accurately as IEEE-754 float64",
+        "decimal number `\{self.raw}` cannot be represented as exact decimal: \{msg}",
         span~,
       )
-      0.0
+      ("0.0", false)
     }
   }
-  if parsed_d == 0.0 || parsed_d.is_nan() || parsed_d.is_inf() {
-    raise_schema_err(
-      path,
-      InvalidArg,
-      "decimal number `\{self.raw}` cannot be represented accurately as IEEE-754 float64",
-      span~,
-    )
-  }
-  let d_str = parsed_d.to_string()
-  match parse_decimal_string_norm(d_str) {
-    Ok((_, d_sig, d_exp10)) =>
-      if d_sig != self.sig_digits || d_exp10 != self.exp10 {
-        raise_schema_err(
-          path,
-          InvalidArg,
-          "decimal number `\{self.raw}` loses precision in IEEE-754 float64 representation (rounds to `\{d_str}`)",
-          span~,
-        )
-      }
-    Err(_) =>
-      raise_schema_err(
-        path,
-        InvalidArg,
-        "decimal number `\{self.raw}` cannot be represented accurately as IEEE-754 float64",
-        span~,
-      )
-  }
-  let signed_d = if self.negative { -parsed_d } else { parsed_d }
-  (@eval.NumValue::Float(signed_d).format(), false)
 }
 
 ///|
@@ -2909,6 +2883,9 @@ fn is_supported_schema_keyword(
     | "required"
     | "minProperties"
     | "maxProperties"
+    | "if"
+    | "then"
+    | "else"
     // Pure annotation keywords
     | "title"
     | "description"
@@ -2919,8 +2896,9 @@ fn is_supported_schema_keyword(
     | "writeOnly"
     | "deprecated"
     | "format" => true
-    "prefixItems" => dialect == Draft2020_12
-    "additionalItems" => dialect == Draft07
+    "prefixItems" | "dependentRequired" | "dependentSchemas" =>
+      dialect == Draft2020_12
+    "additionalItems" | "dependencies" => dialect == Draft07
     _ => false
   }
 }
@@ -3183,10 +3161,10 @@ fn SchemaImporter::compile_schema(
     let kw_path = push_path(path, kw)
     if !is_supported_schema_keyword(kw, self.dialect) {
       let detail = match kw {
-        "prefixItems" =>
-          "`prefixItems` is a Draft 2020-12 keyword and is not supported in Draft-07"
-        "additionalItems" =>
-          "`additionalItems` is a Draft-07 keyword and is not supported in Draft 2020-12"
+        "prefixItems" | "dependentRequired" | "dependentSchemas" =>
+          "`\{kw}` is a Draft 2020-12 keyword and is not supported in Draft-07"
+        "additionalItems" | "dependencies" =>
+          "`\{kw}` is a Draft-07 keyword and is not supported in Draft 2020-12"
         _ => "unsupported JSON Schema keyword `\{kw}`"
       }
       raise_schema_err(kw_path, InvalidArg, detail, span=kw_val.span())
@@ -3710,6 +3688,147 @@ fn SchemaImporter::compile_schema(
     }
     None => None
   }
+  let dep_req_entries : Array[(String, Array[String])] = []
+  let dep_schema_entries : Array[(String, JsonNode, Array[String])] = []
+  fn parse_dep_req_array(
+    elems : Array[JsonNode],
+    epath : Array[String],
+    kw_name : String,
+  ) -> Array[String] raise SchemaError {
+    let seen : Map[String, Bool] = Map([])
+    let keys : Array[String] = []
+    for i, elem in elems {
+      let ipath = push_path(epath, i.to_string())
+      match elem {
+        JString(k, sp) => {
+          if seen.contains(k) {
+            raise_schema_err(
+              ipath,
+              InvalidArg,
+              "duplicate property `\{k}` in `\{kw_name}` array",
+              span=sp,
+            )
+          }
+          seen[k] = true
+          keys.push(k)
+        }
+        _ =>
+          raise_schema_err(
+            ipath,
+            InvalidArg,
+            "`\{kw_name}` array elements must be strings",
+            span=elem.span(),
+          )
+      }
+    }
+    keys.sort_by(fn(a, b) { @eval.compare_cue_string(a, b) })
+    keys
+  }
+  if self.dialect == Draft2020_12 {
+    match index.get("dependentRequired") {
+      Some(JObject(deps, _, _)) => {
+        has_obj_kw = true
+        let dpath = push_path(path, "dependentRequired")
+        let sorted = deps.copy()
+        sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
+        for de in sorted {
+          let (trigger, val) = de
+          let tpath = push_path(dpath, trigger)
+          match val {
+            JArray(elems, _) =>
+              dep_req_entries.push(
+                (
+                  trigger,
+                  parse_dep_req_array(elems, tpath, "dependentRequired"),
+                ),
+              )
+            _ =>
+              raise_schema_err(
+                tpath,
+                InvalidArg,
+                "`dependentRequired` property values must be arrays of unique strings",
+                span=val.span(),
+              )
+          }
+        }
+      }
+      Some(other) =>
+        raise_schema_err(
+          push_path(path, "dependentRequired"),
+          InvalidArg,
+          "`dependentRequired` must be a JSON object",
+          span=other.span(),
+        )
+      None => ()
+    }
+    match index.get("dependentSchemas") {
+      Some(JObject(deps, _, _)) => {
+        has_obj_kw = true
+        let dpath = push_path(path, "dependentSchemas")
+        let sorted = deps.copy()
+        sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
+        for de in sorted {
+          let (trigger, val) = de
+          let tpath = push_path(dpath, trigger)
+          match val {
+            JBool(_, _) | JObject(_, _, _) =>
+              dep_schema_entries.push((trigger, val, tpath))
+            _ =>
+              raise_schema_err(
+                tpath,
+                InvalidArg,
+                "`dependentSchemas` property values must be schema objects or booleans",
+                span=val.span(),
+              )
+          }
+        }
+      }
+      Some(other) =>
+        raise_schema_err(
+          push_path(path, "dependentSchemas"),
+          InvalidArg,
+          "`dependentSchemas` must be a JSON object",
+          span=other.span(),
+        )
+      None => ()
+    }
+  } else {
+    match index.get("dependencies") {
+      Some(JObject(deps, _, _)) => {
+        has_obj_kw = true
+        let dpath = push_path(path, "dependencies")
+        let sorted = deps.copy()
+        sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
+        for de in sorted {
+          let (trigger, val) = de
+          let tpath = push_path(dpath, trigger)
+          match val {
+            JArray(elems, _) =>
+              dep_req_entries.push(
+                (trigger, parse_dep_req_array(elems, tpath, "dependencies")),
+              )
+            JBool(_, _) | JObject(_, _, _) =>
+              dep_schema_entries.push((trigger, val, tpath))
+            _ =>
+              raise_schema_err(
+                tpath,
+                InvalidArg,
+                "`dependencies` property values must be a schema or an array of unique strings",
+                span=val.span(),
+              )
+          }
+        }
+      }
+      Some(other) =>
+        raise_schema_err(
+          push_path(path, "dependencies"),
+          InvalidArg,
+          "`dependencies` must be a JSON object",
+          span=other.span(),
+        )
+      None => ()
+    }
+  }
   // 6. Build each active type branch. Excluded type branches are validated
   // strictly in `validate_only = true` mode (no CUE string building, no output
   // byte charging, no import/def pollution).
@@ -3789,6 +3908,7 @@ fn SchemaImporter::compile_schema(
   let compiled_props : Array[(String, CueChunk, Array[String])] = []
   let compiled_pat_props : Array[(String, CueChunk)] = []
   let mut compiled_addl_props : CueChunk? = None
+  let compiled_dep_schemas : Array[(String, CueChunk)] = []
   let pbase = push_path(path, "properties")
   let ppbase = push_path(path, "patternProperties")
   if allow_object {
@@ -3831,6 +3951,20 @@ fn SchemaImporter::compile_schema(
           ),
         )
     }
+    for de in dep_schema_entries {
+      let (trigger, dnode, dpath) = de
+      match dnode {
+        JBool(true, _) => ()
+        JBool(false, _) =>
+          compiled_dep_schemas.push((trigger, self.chunk_leaf("_|_")))
+        _ => {
+          let dc = self.compile_schema(
+            dnode, dpath, false, current_def_key, is_unguarded, shadowed,
+          )
+          compiled_dep_schemas.push((trigger, dc))
+        }
+      }
+    }
   } else {
     for pe in prop_entries {
       let (k, pnode) = pe
@@ -3859,6 +3993,10 @@ fn SchemaImporter::compile_schema(
           obj_shadowed,
         )
       None => ()
+    }
+    for de in dep_schema_entries {
+      let (_, dnode, dpath) = de
+      self.validate_excluded_subschema(dnode, dpath, current_def_key, shadowed)
     }
   }
   let all_six_unconstrained = !has_type_kw &&
@@ -3921,7 +4059,8 @@ fn SchemaImporter::compile_schema(
     if allow_object {
       let obj_chunk = self.build_object_branch(
         compiled_props, prop_set, compiled_pat_props, addl_props_node, compiled_addl_props,
-        req_keys, req_set, min_props_opt, max_props_opt, shadowed, obj_shadowed,
+        req_keys, req_set, min_props_opt, max_props_opt, dep_req_entries, compiled_dep_schemas,
+        shadowed, obj_shadowed,
       )
       branches.push(obj_chunk)
     }
@@ -4197,7 +4336,198 @@ fn SchemaImporter::compile_schema(
     }
     None => ()
   }
+  fn check_cond_schema_node(
+    kw_name : String,
+    n_opt : JsonNode?,
+  ) -> (JsonNode, Array[String])? raise SchemaError {
+    match n_opt {
+      None => None
+      Some(n) => {
+        let npath = push_path(path, kw_name)
+        match n {
+          JBool(_, _) | JObject(_, _, _) => Some((n, npath))
+          _ => {
+            raise_schema_err(
+              npath,
+              InvalidArg,
+              "`\{kw_name}` must be a schema object or boolean",
+              span=n.span(),
+            )
+            None
+          }
+        }
+      }
+    }
+  }
+  let if_opt = check_cond_schema_node("if", index.get("if"))
+  let then_opt = check_cond_schema_node("then", index.get("then"))
+  let else_opt = check_cond_schema_node("else", index.get("else"))
+  match if_opt {
+    None => {
+      match then_opt {
+        Some((tnode, tpath)) =>
+          self.validate_excluded_subschema(
+            tnode, tpath, current_def_key, shadowed,
+          )
+        None => ()
+      }
+      match else_opt {
+        Some((enode, epath)) =>
+          self.validate_excluded_subschema(
+            enode, epath, current_def_key, shadowed,
+          )
+        None => ()
+      }
+    }
+    Some((if_node, if_path)) =>
+      match (then_opt, else_opt) {
+        (None, None) =>
+          self.validate_excluded_subschema(
+            if_node, if_path, current_def_key, shadowed,
+          )
+        _ =>
+          match if_node {
+            JBool(true, _) => {
+              match then_opt {
+                Some((tnode, tpath)) =>
+                  conjuncts.push(
+                    self.compile_schema(
+                      tnode, tpath, false, current_def_key, is_unguarded, shadowed,
+                    ),
+                  )
+                None => ()
+              }
+              match else_opt {
+                Some((enode, epath)) =>
+                  self.validate_excluded_subschema(
+                    enode, epath, current_def_key, shadowed,
+                  )
+                None => ()
+              }
+            }
+            JBool(false, _) => {
+              match then_opt {
+                Some((tnode, tpath)) =>
+                  self.validate_excluded_subschema(
+                    tnode, tpath, current_def_key, shadowed,
+                  )
+                None => ()
+              }
+              match else_opt {
+                Some((enode, epath)) =>
+                  conjuncts.push(
+                    self.compile_schema(
+                      enode, epath, false, current_def_key, is_unguarded, shadowed,
+                    ),
+                  )
+                None => ()
+              }
+            }
+            _ => {
+              // Compile `if` once at unshadowed top-level scope and hoist it so
+              // nested `if`/`then`/`else` chains stay linear in output size.
+              let raw_if = self.compile_schema(
+                if_node,
+                if_path,
+                false,
+                current_def_key,
+                is_unguarded,
+                Map([]),
+              )
+              let if_ref : CueChunk = if self.validate_only {
+                raw_if
+              } else {
+                self.alloc_hoisted_def(raw_if.text)
+              }
+              let then_chunk_opt = match then_opt {
+                Some((tnode, tpath)) =>
+                  Some(
+                    self.compile_schema(
+                      tnode, tpath, false, current_def_key, is_unguarded, shadowed,
+                    ),
+                  )
+                None => None
+              }
+              let else_chunk_opt = match else_opt {
+                Some((enode, epath)) =>
+                  Some(
+                    self.compile_schema(
+                      enode, epath, false, current_def_key, is_unguarded, shadowed,
+                    ),
+                  )
+                None => None
+              }
+              if !self.validate_only {
+                let not_if = self.make_matchn0_chunk(if_ref, shadowed)
+                let branch1 = match then_chunk_opt {
+                  Some(tc) => self.combine_conj_chunks([if_ref, tc])
+                  None => if_ref
+                }
+                let branch2 = match else_chunk_opt {
+                  Some(ec) => self.combine_conj_chunks([not_if, ec])
+                  None => not_if
+                }
+                conjuncts.push(
+                  self.make_matchn1_pair(branch1, branch2, shadowed),
+                )
+              }
+            }
+          }
+      }
+  }
   self.combine_conj_chunks(conjuncts)
+}
+
+///|
+fn SchemaImporter::make_req_fields_chunk(
+  self : SchemaImporter,
+  fields : Array[String],
+) -> CueChunk raise SchemaError {
+  let buf = StringBuilder()
+  buf.write_string("{\n")
+  for k in fields {
+    buf.write_string(emit_cue_field_label(k))
+    buf.write_string("!: _\n")
+  }
+  buf.write_string("...\n}")
+  self.chunk_leaf(buf.to_string())
+}
+
+///|
+fn SchemaImporter::make_matchn0_chunk(
+  self : SchemaImporter,
+  target : CueChunk,
+  shadowed : Map[String, Bool],
+) -> CueChunk raise SchemaError {
+  if self.validate_only {
+    return { text: "_", prec: Atom, bytes: 0, }
+  }
+  self.charge_output(13)
+  let expr_text = "matchN(0, [\{target.text}])"
+  if shadowed.contains("matchN") {
+    self.alloc_hoisted_def(expr_text)
+  } else {
+    { text: expr_text, prec: Atom, bytes: 13 + target.bytes, }
+  }
+}
+
+///|
+fn SchemaImporter::make_matchn1_pair(
+  self : SchemaImporter,
+  branch1 : CueChunk,
+  branch2 : CueChunk,
+  shadowed : Map[String, Bool],
+) -> CueChunk raise SchemaError {
+  if self.validate_only {
+    return { text: "_", prec: Atom, bytes: 0, }
+  }
+  self.charge_output(14)
+  let expr_text = "matchN(1, [\{branch1.text}, \{branch2.text}])"
+  if shadowed.contains("matchN") {
+    self.alloc_hoisted_def(expr_text)
+  } else {
+    { text: expr_text, prec: Atom, bytes: 14 + branch1.bytes + branch2.bytes, }
+  }
 }
 
 ///|
@@ -4452,6 +4782,8 @@ fn SchemaImporter::build_object_branch(
   req_set : Map[String, Bool],
   min_props : BigInt?,
   max_props : BigInt?,
+  dep_req_entries : Array[(String, Array[String])],
+  compiled_dep_schemas : Array[(String, CueChunk)],
   outer_shadowed : Map[String, Bool],
   obj_shadowed : Map[String, Bool],
 ) -> CueChunk raise SchemaError {
@@ -4480,6 +4812,9 @@ fn SchemaImporter::build_object_branch(
     match compiled_addl_props {
       Some(ap) => self.refund_output(ap.bytes)
       None => ()
+    }
+    for ds in compiled_dep_schemas {
+      self.refund_output(ds.1.bytes)
     }
   }
   if addl_is_false {
@@ -4656,6 +4991,44 @@ fn SchemaImporter::build_object_branch(
       parts.push(self.chunk_leaf("\{s_pkg}.MaxFields(\{mx})"))
     }
     None => ()
+  }
+  for dre in dep_req_entries {
+    let (trigger, reqs) = dre
+    let filtered : Array[String] = []
+    for rk in reqs {
+      if rk != trigger {
+        filtered.push(rk)
+      }
+    }
+    if filtered.is_empty() {
+      continue
+    }
+    let present_fields = filtered.copy()
+    present_fields.push(trigger)
+    present_fields.sort_by(fn(a, b) { @eval.compare_cue_string(a, b) })
+    let present_chunk = self.make_req_fields_chunk(present_fields)
+    let absent_trigger = self.make_req_fields_chunk([trigger])
+    let absent_chunk = self.make_matchn0_chunk(absent_trigger, outer_shadowed)
+    parts.push(
+      self.make_matchn1_pair(present_chunk, absent_chunk, outer_shadowed),
+    )
+  }
+  for dse in compiled_dep_schemas {
+    let (trigger, dep_chunk) = dse
+    if dep_chunk.text == "_" {
+      continue
+    }
+    let absent_trigger = self.make_req_fields_chunk([trigger])
+    let absent_chunk = self.make_matchn0_chunk(absent_trigger, outer_shadowed)
+    if dep_chunk.text == "_|_" {
+      parts.push(absent_chunk)
+    } else {
+      let present_trigger = self.make_req_fields_chunk([trigger])
+      let present_chunk = self.combine_conj_chunks([present_trigger, dep_chunk])
+      parts.push(
+        self.make_matchn1_pair(present_chunk, absent_chunk, outer_shadowed),
+      )
+    }
   }
   self.combine_conj_chunks(parts)
 }
@@ -4879,7 +5252,7 @@ priv enum JsVal {
   JsNull
   JsBool(Bool)
   JsInt(BigInt)
-  JsFloat(Double)
+  JsFloat(@eval.Decimal)
   JsString(String)
   JsArray(Array[JsVal])
   JsObject(Array[(String, JsVal)])
@@ -4914,17 +5287,7 @@ fn js_obj_set(
 fn js_num_to_val(nv : @eval.NumValue) -> Result[JsVal, @eval.CueError] {
   match nv {
     Int(n) => Ok(JsInt(n))
-    Float(d) =>
-      if d.is_nan() || d.is_inf() {
-        Err(
-          @eval.CueError::new(
-            InvalidOp,
-            "non-finite float cannot be exported to JSON Schema",
-          ),
-        )
-      } else {
-        Ok(JsFloat(if d == 0.0 { 0.0 } else { d }))
-      }
+    Float(d) => Ok(JsFloat(d))
   }
 }
 
@@ -7663,10 +8026,7 @@ fn js_val_matches_type(v : JsVal, req_t : String) -> Bool {
     (JsObject(_), "object") => true
     (JsInt(_), "integer") | (JsInt(_), "number") => true
     (JsFloat(_), "number") => true
-    (JsFloat(d), "integer") =>
-      !d.is_nan() &&
-      !d.is_inf() &&
-      @eval.floor_to_bigint(d) == @eval.ceil_to_bigint(d)
+    (JsFloat(d), "integer") => d.is_exact_int()
     _ => false
   }
 }
@@ -7881,18 +8241,20 @@ fn SchemaExporter::export_constrained(
       Builtin("struct", "MinFields", args)
       | Builtin("struct", "MaxFields", args) if args.length() == 1 =>
         add_req_type("object")
-      Builtin("math", "MultipleOf", args) if args.length() == 1 =>
+      Builtin("math", "MultipleOf", args) if args.length() == 1 => {
+        let dec_one = @eval.Decimal::from_bigint(BigInt::from_int(1)).unwrap()
         match args[0] {
           Int(n) if n == BigInt::from_int(1) => {
             has_int_mult_one = true
             add_req_type("integer")
           }
-          Float(d) if d == 1.0 => {
+          Float(d) if d == dec_one => {
             has_int_mult_one = true
             add_req_type("integer")
           }
           _ => add_req_type("number")
         }
+      }
       MatchN(_, _) => ()
       Builtin(pkg, name, _) =>
         raise_schema_err(
@@ -8001,14 +8363,15 @@ fn SchemaExporter::export_constrained(
             JsInt(n)
           }
           Float(d) => {
-            if d.is_nan() || d.is_inf() || d <= 0.0 {
+            if d.is_zero() || d.is_negative() {
               raise_schema_err(
                 path,
                 InvalidArg,
-                "math.MultipleOf(\{d}) cannot be exported to JSON Schema (multipleOf must be finite and > 0)",
+                "math.MultipleOf(\{d.format_cue()}) cannot be exported to JSON Schema (multipleOf must be > 0)",
               )
             }
-            if drop_int_mult_one && d == 1.0 {
+            let dec_one = @eval.Decimal::from_bigint(BigInt::from_int(1)).unwrap()
+            if drop_int_mult_one && d == dec_one {
               continue
             }
             JsFloat(d)

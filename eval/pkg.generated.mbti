@@ -8,6 +8,14 @@ import {
 }
 
 // Values
+pub const DECIMAL_DIV_PRECISION : Int32 = 24
+
+pub const DECIMAL_MAX_EXP : Int32 = 100_000
+
+pub const DECIMAL_MAX_SCALE_OP : Int32 = 4096
+
+pub const DECIMAL_MIN_EXP : Int32 = -100_000
+
 pub fn bottom_err(CueErrorKind, String, span? : @syntax.Span) -> Value
 
 pub fn ceil_to_bigint(Double) -> @bigint.BigInt
@@ -85,6 +93,8 @@ pub fn make_disjunction_with_flag(Array[Disjunct], Bool, EvalBudget) -> Value
 pub fn merge_errors(Array[CueError], Array[CueError]) -> Array[CueError]
 
 pub fn normalize_bottom_errors(Array[CueError]) -> Array[CueError]
+
+pub fn parse_decimal_literal(String) -> Result[Decimal, String]
 
 pub fn parse_float_literal(String) -> Result[Double, String]
 
@@ -199,6 +209,39 @@ pub(all) enum CueErrorKind {
   InvalidArg
 }
 
+#derive(@debug.Debug)
+pub struct Decimal {
+  coeff : @bigint.BigInt
+  exp : Int32
+}
+pub fn Decimal::abs(Self) -> Self
+pub fn Decimal::add(Self, Self, max_digits? : Int32) -> Result[Self, String]
+pub fn Decimal::ceil(Self, max_digits? : Int32) -> Result[@bigint.BigInt, String]
+pub fn Decimal::coeff(Self) -> @bigint.BigInt
+pub fn Decimal::compare(Self, Self) -> Int32
+pub fn Decimal::compare_bigint(Self, @bigint.BigInt) -> Int32
+pub fn Decimal::div(Self, Self, precision? : Int32) -> Result[Self, String]
+pub fn Decimal::exp(Self) -> Int32
+pub fn Decimal::floor(Self, max_digits? : Int32) -> Result[@bigint.BigInt, String]
+pub fn Decimal::format_cue(Self) -> String
+pub fn Decimal::format_json(Self) -> String
+pub fn Decimal::from_bigint(@bigint.BigInt) -> Result[Self, String]
+pub fn Decimal::from_double(Double) -> Result[Self, String]
+pub fn Decimal::from_parts(@bigint.BigInt, Int32) -> Result[Self, String]
+pub fn Decimal::is_exact_int(Self) -> Bool
+pub fn Decimal::is_negative(Self) -> Bool
+pub fn Decimal::is_positive(Self) -> Bool
+pub fn Decimal::is_zero(Self) -> Bool
+pub fn Decimal::mul(Self, Self, max_digits? : Int32) -> Result[Self, String]
+pub fn Decimal::neg(Self) -> Self
+pub fn Decimal::parse(String) -> Result[Self, String]
+pub fn Decimal::round(Self, max_digits? : Int32) -> Result[@bigint.BigInt, String]
+pub fn Decimal::sub(Self, Self, max_digits? : Int32) -> Result[Self, String]
+pub fn Decimal::to_double(Self) -> Result[Double, String]
+pub fn Decimal::trunc(Self, max_digits? : Int32) -> Result[@bigint.BigInt, String]
+pub fn Decimal::zero() -> Self
+pub impl Eq for Decimal
+
 #derive(Eq, @debug.Debug)
 pub(all) struct Disjunct {
   value : Value
@@ -298,8 +341,9 @@ pub fn NumKind::unify(Self, Self) -> Self?
 #derive(@debug.Debug)
 pub(all) enum NumValue {
   Int(@bigint.BigInt)
-  Float(Double)
+  Float(Decimal)
 }
+pub fn NumValue::decimal(Decimal) -> Self
 pub fn NumValue::float(Double) -> Result[Self, String]
 pub fn NumValue::format(Self) -> String
 pub fn NumValue::int(@bigint.BigInt) -> Self
@@ -393,7 +437,7 @@ pub(all) enum Value {
   Bool(Bool)
   NumKind(NumBounds)
   Int(@bigint.BigInt)
-  Float(Double)
+  Float(Decimal)
   StringKind(StringBounds, RegexConstraints)
   String(String)
   BytesKind(BytesBounds)
@@ -403,6 +447,7 @@ pub(all) enum Value {
   Disjunction(DisjunctionValue)
   Constrained(Value, Array[ValidatorConstraint])
 }
+pub fn Value::decimal(Decimal) -> Self
 pub fn Value::errors(Self) -> Array[CueError]
 pub fn Value::float(Double) -> Self
 pub fn Value::is_bottom(Self) -> Bool

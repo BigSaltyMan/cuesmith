@@ -97,13 +97,13 @@ test "yaml: Core Schema scalars and YAML 1.1 booleans stay strings" {
         try! @string.parse_bigint("123456789012345678901234567890"),
       ),
     ),
-    y_field("f1", @eval.Value::Float(3.14)),
-    y_field("f2", @eval.Value::Float(-0.5)),
-    y_field("f3", @eval.Value::Float(0.25)),
-    y_field("f4", @eval.Value::Float(1.0)),
-    y_field("f5", @eval.Value::Float(100000.0)),
-    y_field("f6", @eval.Value::Float(0.025)),
-    y_field("f_neg0", @eval.Value::Float(0.0)),
+    y_field("f1", @eval.Value::float(3.14)),
+    y_field("f2", @eval.Value::float(-0.5)),
+    y_field("f3", @eval.Value::float(0.25)),
+    y_field("f4", @eval.Value::float(1.0)),
+    y_field("f5", @eval.Value::float(100000.0)),
+    y_field("f6", @eval.Value::float(0.025)),
+    y_field("f_neg0", @eval.Value::float(0.0)),
   ])
   assert_eq(parsed, expected)
   // Verify Expr lowering evaluates identically to parse_yaml_value
@@ -112,9 +112,9 @@ test "yaml: Core Schema scalars and YAML 1.1 booleans stay strings" {
 }
 
 ///|
-test "yaml: non-finite floats rejected" {
+test "yaml: non-finite floats and excessive exponents rejected" {
   let bad = [
-    ".inf", "-.inf", "+.inf", ".Inf", ".INF", ".nan", ".NaN", ".NAN", "1e400",
+    ".inf", "-.inf", "+.inf", ".Inf", ".INF", ".nan", ".NaN", ".NAN", "1e100001",
   ]
   for src in bad {
     match @codec.parse_yaml_value(src) {
@@ -122,6 +122,10 @@ test "yaml: non-finite floats rejected" {
       Ok(_) => fail("expected InvalidOp for '\{src}'")
     }
   }
+  assert_eq(
+    @codec.parse_yaml_value("1e400"),
+    Ok(@eval.Value::decimal(@eval.Decimal::parse("1e400").unwrap())),
+  )
 }
 
 ///|
@@ -448,8 +452,8 @@ test "yaml: Core Schema explicit tags valid and invalid rejection" {
     y_field("i1", y_int(42)),
     y_field("i2", y_int(16)),
     y_field("i3", y_int(8)),
-    y_field("f1", @eval.Value::Float(3.5)),
-    y_field("f2", @eval.Value::Float(42.0)),
+    y_field("f1", @eval.Value::float(3.5)),
+    y_field("f2", @eval.Value::float(42.0)),
     y_field("q1", y_list([y_int(1), y_int(2)])),
     y_field("q2", y_list([y_int(3)])),
     y_field("m1", y_struct([y_field("a", y_int(1))])),
@@ -583,8 +587,8 @@ test "yaml: resource limits (source bytes, depth, ast nodes, output bytes)" {
 test "yaml: deterministic serializer and parse round-trip" {
   let complex = y_struct([
     y_field("z", y_int(1)),
-    y_field("a", @eval.Value::Float(1.0)),
-    y_field("neg_zero", @eval.Value::Float(-0.0)),
+    y_field("a", @eval.Value::float(1.0)),
+    y_field("neg_zero", @eval.Value::float(-0.0)),
     y_field("empty_obj", y_struct([])),
     y_field("empty_arr", y_list([])),
     y_field("null", @eval.Value::String("null")),
@@ -666,10 +670,13 @@ test "yaml: serializer bytes base64, non-regular omission, non-finite and non-co
     @codec.parse_yaml_value(out),
     Ok(y_struct([y_field("data", @eval.Value::String("aGVsbG8="))])),
   )
-  // Non-finite float rejected
+  // Non-finite float rejected at Value::float construction and export
+  let inf_val = @eval.Value::float(1.0 / 0.0)
+  assert_true(inf_val.is_bottom())
+  assert_eq(inf_val.errors()[0].kind, InvalidOp)
   match
-    @codec.write_concrete_yaml_with_budget(
-      @eval.Value::Float(1.0 / 0.0),
+    @codec.export_yaml_value_with_budget(
+      inf_val,
       @eval.EvalBudget::new(@eval.EvalLimits::default()),
     ) {
     Err(errs) => assert_eq(errs[0].kind, InvalidOp)

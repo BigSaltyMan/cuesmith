@@ -459,5 +459,15 @@
       "main.cue": "import \"time\"\n\ndur: time.Duration & \"5weeks\"\n"
     },
     "expected_error_paths": ["dur"]
+  },
+  {
+    "id": "s06_math_multipleof_high_precision_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"math\"\n\nok: math.MultipleOf(0.01) & 10000000000000000.01\nbad: math.MultipleOf(0.01) & 10000000000000000.005\n"
+    },
+    "expected_error_paths": ["bad"]
   }
 ]

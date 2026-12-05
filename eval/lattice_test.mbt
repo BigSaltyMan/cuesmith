@@ -149,12 +149,23 @@ test "lattice laws: identity, absorption, idempotence, commutativity, associativ
 ///|
 test "scalars, float normalization, bounds, regexes, and error merging" {
   // Float edge cases: -0.0 normalized to 0.0, NaN/Inf rejected
-  assert_eq(@eval.Value::float(-0.0), Float(0.0))
-  assert_eq(@eval.unify(Float(-0.0), Float(0.0), fresh_budget()), Float(0.0))
+  assert_eq(@eval.Value::float(-0.0), @eval.Value::float(0.0))
+  assert_eq(
+    @eval.unify(
+      @eval.Value::float(-0.0),
+      @eval.Value::float(0.0),
+      fresh_budget(),
+    ),
+    @eval.Value::float(0.0),
+  )
   assert_true(@eval.Value::float(0.0 / 0.0).is_bottom())
   assert_true(@eval.Value::float(1.0 / 0.0).is_bottom())
   // Int vs Float is TypeConflict
-  let int_float = @eval.unify(mk_int(1), Float(1.0), fresh_budget())
+  let int_float = @eval.unify(
+    mk_int(1),
+    @eval.Value::float(1.0),
+    fresh_budget(),
+  )
   assert_eq(int_float.errors()[0].kind, TypeConflict)
   // Bottom & Bottom merges errors canonically
   let b1 = @eval.bottom_err(ValueConflict, "e1")

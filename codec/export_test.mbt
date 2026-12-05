@@ -36,8 +36,8 @@ test "check_concrete: scalars, structs, lists, open list" {
   )
   assert_eq(@codec.check_concrete(int_val(42)), Ok(int_val(42)))
   assert_eq(
-    @codec.check_concrete(@eval.Value::Float(-0.0)),
-    Ok(@eval.Value::Float(0.0)),
+    @codec.check_concrete(@eval.Value::float(-0.0)),
+    Ok(@eval.Value::float(0.0)),
   )
   assert_eq(
     @codec.check_concrete(@eval.Value::String("ok")),
@@ -192,7 +192,7 @@ test "export_json_value: compact, indented, deterministic keys, big ints" {
     mk_field(
       "m",
       @eval.Value::List({
-        elems: [@eval.Value::Null, @eval.Value::Float(1.5)],
+        elems: [@eval.Value::Null, @eval.Value::float(1.5)],
         tail: Some(@eval.Value::Top),
       }),
     ),
@@ -351,7 +351,7 @@ test "format_value: scalars, bounds, regexes, defaults, disjunctions, Bottom" {
   assert_eq(@codec.format_value(@eval.Value::BoolKind), "bool")
   assert_eq(@codec.format_value(@eval.Value::Bool(true)), "true")
   assert_eq(@codec.format_value(int_val(7)), "7")
-  assert_eq(@codec.format_value(@eval.Value::Float(1.0)), "1.0")
+  assert_eq(@codec.format_value(@eval.Value::float(1.0)), "1.0")
   assert_eq(@codec.format_value(@eval.Value::String("hi")), "\"hi\"")
   assert_eq(@codec.format_value(@eval.Value::Bytes(ascii_bytes("ab"))), "'ab'")
   let num_bound = @eval.NumBounds::from_bound(Ge, @eval.NumValue::int(0N)).unwrap()
@@ -1318,7 +1318,7 @@ test "format_value_with_budget: pre-allocation guards for NumKind BigInt bounds 
   let normal_nb : @eval.NumBounds = {
     kind: @eval.NumKind::Number,
     lower: Some((@eval.NumValue::Int(1N), false)),
-    upper: Some((@eval.NumValue::Float(9.5), true)),
+    upper: Some((@eval.NumValue::float(9.5).unwrap(), true)),
     excluded: [@eval.NumValue::Int(5N)],
   }
   let normal_val = @eval.Value::NumKind(normal_nb)

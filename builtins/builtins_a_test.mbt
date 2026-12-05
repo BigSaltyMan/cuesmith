@@ -561,10 +561,7 @@ test "list Contains Concat FlattenN Slice Repeat" {
     Some(List({ elems: [], tail: None, })),
   )
   // Overflow-safe budget rejection on huge Repeat count
-  let huge = try! @string.parse_bigint(
-    "999999999999999999999999999999",
-    radix=10,
-  )
+  let huge = @eval.parse_int_literal("999999999999999999999999999999").unwrap()
   assert_true(
     ta_has_err_kind(
       @builtins.eval_list_call("Repeat", [l1, @eval.Value::Int(huge)], b).unwrap(),
@@ -886,7 +883,8 @@ test "math constants Abs Ceil Floor Round Pow Sqrt" {
       [ta_int(27), @eval.Value::float(1.0 / 3.0)],
       b,
     ) {
-    Some(Float(v)) => assert_true((v - 3.0).abs() < 1.0e-12)
+    Some(Float(v)) =>
+      assert_true((v.to_double().unwrap() - 3.0).abs() < 1.0e-12)
     _ => fail("expected finite float for 27^(1/3)")
   }
   assert_true(
@@ -1426,7 +1424,9 @@ test "batch3 list unforgeable order UniqueItems prefix nested constraints and Fl
       "FlattenN",
       [
         nested_list,
-        @eval.Value::Int(try! @string.parse_bigint("99999999999999999999")),
+        @eval.Value::Int(
+          @eval.parse_int_literal("99999999999999999999").unwrap(),
+        ),
       ],
       max_depth_budget,
     ),
@@ -1438,8 +1438,8 @@ test "batch3 list unforgeable order UniqueItems prefix nested constraints and Fl
 test "batch3 math Pow exact BigInt parity Ceil Floor Round output bytes and huge BigInt fast reject" {
   let b = ta_budget()
   // #6: Exact BigInt parity in math.Pow for exponents > 2^53
-  let odd_big = try! @string.parse_bigint("9007199254740993")
-  let even_big = try! @string.parse_bigint("9007199254740992")
+  let odd_big = @eval.parse_int_literal("9007199254740993").unwrap()
+  let even_big = @eval.parse_int_literal("9007199254740992").unwrap()
   assert_eq(
     @builtins.eval_math_call("Pow", [ta_int(-1), Int(odd_big)], b),
     Some(@eval.Value::float(-1.0)),
@@ -1663,5 +1663,54 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
       b,
     ),
     Some(Bool(false)),
+  )
+}
+
+///|
+test "math: high-precision Decimal MultipleOf and rounding" {
+  let b = ta_budget()
+  let mult_ok_src =
+    #|import "math"
+    #|
+    #|ok1: math.MultipleOf(0.01) & 10000000000000000.01
+    #|ok2: math.MultipleOf(0.000000000000000001) & 0.000000000000000003
+    #|fl: math.Floor(-1.00000000000000001)
+    #|ce: math.Ceil(1.00000000000000001)
+    #|rd: math.Round(-2.5)
+    #|
+  let v_ok = ta_eval(mult_ok_src)
+  assert_eq(@eval.collect_errors(v_ok), [])
+  let get_f = fn(name : String) -> @eval.Value? {
+    match v_ok {
+      Struct(s) =>
+        for f in s.fields {
+          if f.name == name {
+            return Some(f.value)
+          }
+        }
+      _ => ()
+    }
+    None
+  }
+  assert_eq(get_f("fl"), Some(@eval.Value::Int(BigInt::from_int(-2))))
+  assert_eq(get_f("ce"), Some(@eval.Value::Int(BigInt::from_int(2))))
+  assert_eq(get_f("rd"), Some(@eval.Value::Int(BigInt::from_int(-3))))
+  let mult_bad_src =
+    #|import "math"
+    #|
+    #|bad: math.MultipleOf(0.01) & 10000000000000000.005
+    #|
+  assert_true(ta_has_err_kind(ta_eval(mult_bad_src), ValueConflict))
+  // Direct builtin validation on Decimal with > 17 digits
+  let m01 = @eval.Value::decimal(@eval.Decimal::parse("0.01").unwrap())
+  let ok_v = @eval.Value::decimal(
+    @eval.Decimal::parse("10000000000000000.01").unwrap(),
+  )
+  let bad_v = @eval.Value::decimal(
+    @eval.Decimal::parse("10000000000000000.005").unwrap(),
+  )
+  assert_eq(@builtins.validate_math_builtin("MultipleOf", [m01], ok_v, b), Pass)
+  assert_true(
+    @builtins.validate_math_builtin("MultipleOf", [m01], bad_v, b) is Fail(_),
   )
 }

@@ -861,9 +861,7 @@ test "cli import-schema: file, stdin, -d/--def, -o/--out atomic writes, and fail
   assert_eq(env_bad_json.files.get("target.cue"), Some(sentinel))
   assert_true(env_bad_json.stderr.to_string().contains("broken.json"))
   let env_unsup = MockEnv::new(files=[
-    (
-      "unsup.json", "{\"type\":\"object\",\"dependentSchemas\":{\"a\":{\"type\":\"object\"}}}",
-    ),
+    ("unsup.json", "{\"type\":\"object\",\"unevaluatedProperties\":false}"),
     ("target.cue", sentinel),
   ])
   assert_eq(
@@ -875,7 +873,7 @@ test "cli import-schema: file, stdin, -d/--def, -o/--out atomic writes, and fail
   )
   assert_eq(env_unsup.writes.length(), 0)
   assert_eq(env_unsup.files.get("target.cue"), Some(sentinel))
-  assert_true(env_unsup.stderr.to_string().contains("dependentSchemas"))
+  assert_true(env_unsup.stderr.to_string().contains("unevaluatedProperties"))
   let env_bad_def = MockEnv::new(files=[
     ("user.schema.json", schema_json),
     ("target.cue", sentinel),

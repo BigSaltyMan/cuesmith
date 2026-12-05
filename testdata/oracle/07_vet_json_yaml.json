@@ -292,5 +292,16 @@
     "stdin": "a: 1\n",
     "expected_exit_code": 2,
     "expected_error_substrings": ["stdin"]
+  },
+  {
+    "id": "s07_vet_dependent_required_null_trigger_err",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "cuesmith_args": ["-d", "#Payment"],
+    "files": {
+      "schema.cue": "#Payment: {\n\tcredit_card?: string | null\n\tbilling_address?: string\n\t...\n} & matchN(1, [{\n\tbilling_address!: _\n\tcredit_card!: _\n\t...\n}, matchN(0, [{\n\tcredit_card!: _\n\t...\n}])])\n",
+      "data.json": "{\"credit_card\": null}\n"
+    }
   }
 ]

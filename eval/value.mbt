@@ -185,7 +185,7 @@ pub(all) enum Value {
   Bool(Bool)
   NumKind(NumBounds)
   Int(BigInt)
-  Float(Double)
+  Float(Decimal)
   StringKind(StringBounds, RegexConstraints)
   String(String)
   BytesKind(BytesBounds)
@@ -197,12 +197,17 @@ pub(all) enum Value {
 }
 
 ///|
-/// Constructs a validated finite `Value::Float`, rejecting `NaN`/`±Inf` and normalizing `-0.0` to `0.0`.
+/// Constructs a `Value::Float` directly from a normalized arbitrary-precision `Decimal`.
+pub fn Value::decimal(d : Decimal) -> Value {
+  Float(d)
+}
+
+///|
+/// Constructs a validated finite `Value::Float` from a `Double`, rejecting
+/// `NaN`/`±Inf` and normalizing `-0.0` to `0.0`.
 pub fn Value::float(d : Double) -> Value {
-  match NumValue::float(d) {
-    Ok(Float(clean)) => Float(clean)
-    Ok(Int(_)) =>
-      bottom_err(InvalidOp, "unexpected integer from float constructor")
+  match Decimal::from_double(d) {
+    Ok(dec) => Float(dec)
     Err(msg) => bottom_err(InvalidOp, msg)
   }
 }
@@ -1608,8 +1613,7 @@ fn is_deeply_concrete_impl(
     Ok(_) => ()
   }
   let res : Result[Bool, CueError] = match val {
-    Null | Bool(_) | Int(_) | String(_) | Bytes(_) => Ok(true)
-    Float(d) => Ok(!d.is_nan() && !d.is_inf())
+    Null | Bool(_) | Int(_) | Float(_) | String(_) | Bytes(_) => Ok(true)
     Bottom(errs) =>
       match first_resource_limit_error(errs) {
         Some(rl) => Err(rl)
@@ -1736,8 +1740,7 @@ fn check_match_result(
         Some(rl) => Err(rl)
         None => Ok(false)
       }
-    Null | Bool(_) | Int(_) | String(_) | Bytes(_) => Ok(true)
-    Float(d) => Ok(!d.is_nan() && !d.is_inf())
+    Null | Bool(_) | Int(_) | Float(_) | String(_) | Bytes(_) => Ok(true)
     Top | BoolKind | NumKind(_) | StringKind(_, _) | BytesKind(_) => Ok(false)
     Disjunction(d) =>
       if d.items.length() == 1 {

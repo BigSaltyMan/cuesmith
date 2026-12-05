@@ -31,11 +31,11 @@ pub fn NumKind::format(self : NumKind) -> String {
 
 ///|
 /// A concrete CUE numeric value preserving the distinction between exact
-/// arbitrary-precision `Int(BigInt)` and floating-point `Float(Double)`.
+/// arbitrary-precision `Int(BigInt)` and arbitrary-precision decimal `Float(Decimal)`.
 #derive(Debug)
 pub(all) enum NumValue {
   Int(BigInt)
-  Float(Double)
+  Float(Decimal)
 }
 
 ///|
@@ -57,11 +57,17 @@ pub fn NumValue::int(n : BigInt) -> NumValue {
 }
 
 ///|
-/// Constructs a validated finite `NumValue::Float`, rejecting `NaN` and `±Inf`
-/// and normalizing `-0.0` to `0.0`.
+/// Constructs a `NumValue::Float` directly from an exact normalized `Decimal`.
+pub fn NumValue::decimal(d : Decimal) -> NumValue {
+  Float(d)
+}
+
+///|
+/// Constructs a validated finite `NumValue::Float` from a `Double`, rejecting
+/// `NaN` and `±Inf` and normalizing `-0.0` to `0.0`.
 pub fn NumValue::float(d : Double) -> Result[NumValue, String] {
-  match normalize_finite_double(d) {
-    Ok(v) => Ok(Float(v))
+  match Decimal::from_double(d) {
+    Ok(dec) => Ok(Float(dec))
     Err(msg) => Err(msg)
   }
 }
@@ -76,46 +82,8 @@ pub fn NumValue::kind(self : NumValue) -> NumKind {
 }
 
 ///|
-fn normalize_finite_double(d : Double) -> Result[Double, String] {
-  if d.is_nan() {
-    Err("invalid float: NaN is not a valid CUE number")
-  } else if d.is_inf() {
-    Err("invalid float: infinity is not a valid CUE number")
-  } else if d == 0.0 {
-    Ok(0.0)
-  } else {
-    Ok(d)
-  }
-}
-
-///|
 fn validate_num_value(v : NumValue) -> Result[NumValue, String] {
-  match v {
-    Int(_) => Ok(v)
-    Float(d) =>
-      match normalize_finite_double(d) {
-        Ok(clean) => Ok(Float(clean))
-        Err(msg) => Err(msg)
-      }
-  }
-}
-
-///|
-fn format_cue_float(d : Double) -> String {
-  let normalized = if d == 0.0 { 0.0 } else { d }
-  let s = normalized.to_string()
-  let mut has_dot_or_exp = false
-  for ch in s {
-    if ch == '.' || ch == 'e' || ch == 'E' {
-      has_dot_or_exp = true
-      break
-    }
-  }
-  if has_dot_or_exp {
-    s
-  } else {
-    s + ".0"
-  }
+  Ok(v)
 }
 
 ///|
@@ -124,7 +92,7 @@ fn format_cue_float(d : Double) -> String {
 pub fn NumValue::format(self : NumValue) -> String {
   match self {
     Int(n) => n.to_string()
-    Float(d) => format_cue_float(d)
+    Float(d) => d.format_cue()
   }
 }
 
@@ -698,47 +666,17 @@ fn normalize_cmp(c : Int32) -> Int32 {
 }
 
 ///|
-fn compare_bigint_double(n : BigInt, d : Double) -> Int32 {
-  if d.is_pos_inf() {
-    return -1
-  }
-  if d.is_neg_inf() {
-    return 1
-  }
-  if d.is_nan() {
-    return -1
-  }
-  let (fl, _, exact) = double_int_bounds(d)
-  if exact {
-    normalize_cmp(n.compare(fl))
-  } else if n <= fl {
-    -1
-  } else {
-    1
-  }
-}
-
-///|
 /// Compares two `NumValue`s numerically, returning `-1`, `0`, or `+1`.
 ///
-/// Cross-type comparison between `BigInt` and `Double` is exact (never rounds
-/// `BigInt` through `Double`), so `2^53 + 1 > Double(2^53)` and
-/// `compare_num(Int(1), Float(1.0)) == 0`.
+/// Cross-type comparison between `Int(BigInt)` and `Float(Decimal)` is exact
+/// (never rounds through IEEE-754 `Double`), so `2^53 + 1 > Float(2^53)` and
+/// `compare_num(Int(1), Float(Decimal("1.0"))) == 0`.
 pub fn compare_num(a : NumValue, b : NumValue) -> Int32 {
   match (a, b) {
     (Int(x), Int(y)) => normalize_cmp(x.compare(y))
-    (Float(x), Float(y)) =>
-      if x == y {
-        0
-      } else if x < y {
-        -1
-      } else if x > y {
-        1
-      } else {
-        normalize_cmp(x.compare(y))
-      }
-    (Int(x), Float(y)) => compare_bigint_double(x, y)
-    (Float(x), Int(y)) => -compare_bigint_double(y, x)
+    (Float(x), Float(y)) => x.compare(y)
+    (Int(x), Float(y)) => -y.compare_bigint(x)
+    (Float(x), Int(y)) => x.compare_bigint(y)
   }
 }
 
@@ -819,29 +757,35 @@ pub fn NumBounds::from_bound(
 }
 
 ///|
-fn int_lower_bound(val : NumValue, inclusive : Bool) -> BigInt {
+fn int_lower_bound(val : NumValue, inclusive : Bool) -> Result[BigInt, String] {
   let one = BigInt::from_int(1)
   match val {
-    Int(n) => if inclusive { n } else { n + one }
+    Int(n) => Ok(if inclusive { n } else { n + one })
     Float(d) =>
       if inclusive {
-        ceil_to_bigint(d)
+        d.ceil()
       } else {
-        floor_to_bigint(d) + one
+        match d.floor() {
+          Ok(fl) => Ok(fl + one)
+          Err(msg) => Err(msg)
+        }
       }
   }
 }
 
 ///|
-fn int_upper_bound(val : NumValue, inclusive : Bool) -> BigInt {
+fn int_upper_bound(val : NumValue, inclusive : Bool) -> Result[BigInt, String] {
   let one = BigInt::from_int(1)
   match val {
-    Int(n) => if inclusive { n } else { n - one }
+    Int(n) => Ok(if inclusive { n } else { n - one })
     Float(d) =>
       if inclusive {
-        floor_to_bigint(d)
+        d.floor()
       } else {
-        ceil_to_bigint(d) - one
+        match d.ceil() {
+          Ok(ce) => Ok(ce - one)
+          Err(msg) => Err(msg)
+        }
       }
   }
 }
@@ -854,11 +798,19 @@ fn normalize_int_bounds(
 ) -> Result[NumBounds, String] {
   let one = BigInt::from_int(1)
   let mut lo_opt : BigInt? = match lower {
-    Some((v, inc)) => Some(int_lower_bound(v, inc))
+    Some((v, inc)) =>
+      match int_lower_bound(v, inc) {
+        Ok(b) => Some(b)
+        Err(msg) => return Err(msg)
+      }
     None => None
   }
   let mut hi_opt : BigInt? = match upper {
-    Some((v, inc)) => Some(int_upper_bound(v, inc))
+    Some((v, inc)) =>
+      match int_upper_bound(v, inc) {
+        Ok(b) => Some(b)
+        Err(msg) => return Err(msg)
+      }
     None => None
   }
   // Collect only exact integer exclusions (non-integral float != can never
@@ -867,12 +819,13 @@ fn normalize_int_bounds(
   for item in excluded {
     match item {
       Int(n) => int_excl.push(n)
-      Float(d) => {
-        let (fl, _, exact) = double_int_bounds(d)
-        if exact {
-          int_excl.push(fl)
+      Float(d) =>
+        if d.is_exact_int() {
+          match d.floor() {
+            Ok(fl) => int_excl.push(fl)
+            Err(msg) => return Err(msg)
+          }
         }
-      }
     }
   }
   int_excl.sort_by(fn(a, b) { normalize_cmp(a.compare(b)) })
@@ -1278,24 +1231,32 @@ pub fn predeclared_num_bounds(name : String) -> NumBounds? {
     "uint128" => Some(int_range_bounds(zero, (one << 128) - one))
     "int128" => Some(int_range_bounds(-(one << 127), (one << 127) - one))
     "float32" => {
-      // Exact IEEE-754 float32 max: (2^24 - 1) * 2^104 = 3.4028234663852886e+38.
-      let f32_max = 0x47EFFFFF_E0000000UL.reinterpret_as_double()
-      Some({
-        kind: Number,
-        lower: Some((Float(-f32_max), true)),
-        upper: Some((Float(f32_max), true)),
-        excluded: [],
-      })
+      // Exact IEEE-754 float32 max: (2^24 - 1) * 2^104.
+      let f32_max_bi = ((one << 24) - one) << 104
+      match Decimal::from_bigint(f32_max_bi) {
+        Ok(f32_max) =>
+          Some({
+            kind: Number,
+            lower: Some((Float(f32_max.neg()), true)),
+            upper: Some((Float(f32_max), true)),
+            excluded: [],
+          })
+        Err(_) => None
+      }
     }
     "float64" => {
-      // Exact IEEE-754 float64 max: (2^53 - 1) * 2^971 = 1.7976931348623157e+308.
-      let f64_max = 0x7FEFFFFF_FFFFFFFFUL.reinterpret_as_double()
-      Some({
-        kind: Number,
-        lower: Some((Float(-f64_max), true)),
-        upper: Some((Float(f64_max), true)),
-        excluded: [],
-      })
+      // Exact IEEE-754 float64 max: (2^53 - 1) * 2^971.
+      let f64_max_bi = ((one << 53) - one) << 971
+      match Decimal::from_bigint(f64_max_bi) {
+        Ok(f64_max) =>
+          Some({
+            kind: Number,
+            lower: Some((Float(f64_max.neg()), true)),
+            upper: Some((Float(f64_max), true)),
+            excluded: [],
+          })
+        Err(_) => None
+      }
     }
     _ => None
   }

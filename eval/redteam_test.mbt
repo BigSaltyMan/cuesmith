@@ -94,7 +94,7 @@ fn rt_normalize_semantic(val : @eval.Value) -> @eval.Value {
     Bool(b) => Bool(b)
     NumKind(nb) => NumKind(nb)
     Int(n) => Int(n)
-    Float(d) => Float(if d == 0.0 { 0.0 } else { d })
+    Float(d) => Float(if d.is_zero() { @eval.Decimal::zero() } else { d })
     StringKind(sb, rc) => StringKind(sb, rc)
     String(s) => String(s)
     BytesKind(bb) => BytesKind(bb)
@@ -204,9 +204,7 @@ fn rt_write_sem_key(val : @eval.Value, buf : StringBuilder) -> Unit {
     }
     Float(d) => {
       buf.write_string("7:")
-      buf.write_string(
-        @eval.NumValue::Float(if d == 0.0 { 0.0 } else { d }).format(),
-      )
+      buf.write_string(@eval.NumValue::Float(d).format())
     }
     StringKind(sb, rc) => {
       buf.write_string("8:")
@@ -712,17 +710,30 @@ test "redteam (e): numeric boundary extremes, BigInt, float overflow, -0.0, cont
     assert_eq(div0.errors()[0].kind, InvalidOp)
   }
 
-  // Float overflow to infinity fails closed as InvalidOp
-  for expr in ["1e308 * 10", "1e308 + 1e308", "-1e308 * 10", "1e308 / 1e-10"] {
+  // Values exceeding IEEE-754 finite range compute cleanly in arbitrary-precision Decimal
+  assert_eq(
+    rt_eval_expr("1e308 * 10"),
+    @eval.Value::decimal(@eval.Decimal::parse("1e309").unwrap()),
+  )
+  assert_eq(
+    rt_eval_expr("1e100000 + 1e100000"),
+    @eval.Value::decimal(@eval.Decimal::parse("2e100000").unwrap()),
+  )
+
+  // Decimal exponent overflow beyond DECIMAL_MAX_EXP (100_000) fails closed as InvalidOp
+  for
+    expr in [
+      "1e100000 * 10", "1e60000 * 1e60000", "-1e100000 * 10", "1e90000 / 1e-20000",
+    ] {
     let ovf = rt_eval_expr(expr)
     assert_true(ovf.is_bottom())
     assert_eq(ovf.errors()[0].kind, InvalidOp)
   }
 
   // -0.0 normalization across constructor, evaluator, and unification
-  assert_eq(@eval.Value::float(-0.0), Float(0.0))
-  assert_eq(rt_eval_expr("-0.0"), Float(0.0))
-  assert_eq(rt_eval_expr("-0.0 & 0.0"), Float(0.0))
+  assert_eq(@eval.Value::float(-0.0), @eval.Value::float(0.0))
+  assert_eq(rt_eval_expr("-0.0"), @eval.Value::float(0.0))
+  assert_eq(rt_eval_expr("-0.0 & 0.0"), @eval.Value::float(0.0))
   assert_eq(rt_eval_expr("-0.0 == 0.0"), Bool(true))
 
   // Contradictory numeric bounds collapse to Bottom(BoundsConflict)

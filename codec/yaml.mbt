@@ -3,7 +3,7 @@ priv enum YamlNode {
   Null(@syntax.Span)
   Bool(Bool, @syntax.Span)
   Int(BigInt, @syntax.Span)
-  Float(Double, String, Bool, @syntax.Span)
+  Float(@eval.Decimal, String, Bool, @syntax.Span)
   String(String, @syntax.Span)
   Seq(Array[YamlNode], @syntax.Span)
   Map(Array[(String, @syntax.Span, YamlNode)], @syntax.Span)
@@ -374,7 +374,7 @@ fn resolve_yaml_float(
   match match_yaml_float_syntax(raw, require_dot_or_exp) {
     None => None
     Some((unsigned_raw, neg)) =>
-      match @eval.parse_float_literal(unsigned_raw) {
+      match @eval.parse_decimal_literal(unsigned_raw) {
         Err(msg) =>
           raise YamlParseFail(
             @eval.CueError::new(
@@ -384,18 +384,8 @@ fn resolve_yaml_float(
             ),
           )
         Ok(d) => {
-          let signed = if neg { -d } else { d }
-          let clean = if signed == 0.0 { 0.0 } else { signed }
-          if clean.is_nan() || clean.is_inf() {
-            raise YamlParseFail(
-              @eval.CueError::new(
-                InvalidOp,
-                "non-finite YAML float '\{raw}' is not supported",
-                span~,
-              ),
-            )
-          }
-          Some(YamlNode::Float(clean, unsigned_raw, neg, span))
+          let signed = if neg { d.neg() } else { d }
+          Some(YamlNode::Float(signed, unsigned_raw, neg, span))
         }
       }
   }
@@ -2839,22 +2829,8 @@ fn YamlWriter::write_yaml_string(
 }
 
 ///|
-fn format_yaml_float(d : Double) -> Result[String, @eval.CueError] {
-  if d.is_nan() || d.is_inf() {
-    return Err(
-      @eval.CueError::new(
-        InvalidOp,
-        "non-finite float cannot be serialized to YAML",
-      ),
-    )
-  }
-  let clean = if d == 0.0 { 0.0 } else { d }
-  let s = clean.to_string()
-  if !s.contains(".") && !s.contains("e") && !s.contains("E") {
-    Ok("\{s}.0")
-  } else {
-    Ok(s)
-  }
+fn format_yaml_float(d : @eval.Decimal) -> Result[String, @eval.CueError] {
+  Ok(d.format_cue())
 }
 
 ///|

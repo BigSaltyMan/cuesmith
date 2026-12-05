@@ -393,7 +393,7 @@ fn unify_num_concrete_with_bounds(nb : NumBounds, nv : NumValue) -> Value {
     Ok(_) =>
       match nv {
         Int(n) => Int(n)
-        Float(d) => Value::float(d)
+        Float(d) => Float(d)
       }
     Err(msg) => {
       let kind = match (nb.kind, nv) {
@@ -481,10 +481,7 @@ pub fn unify(a : Value, b : Value, budget : EvalBudget) -> Value {
     (NumKind(nb), Int(n)) | (Int(n), NumKind(nb)) =>
       unify_num_concrete_with_bounds(nb, NumValue::int(n))
     (NumKind(nb), Float(d)) | (Float(d), NumKind(nb)) =>
-      match NumValue::float(d) {
-        Err(msg) => bottom_err(InvalidOp, msg)
-        Ok(nv) => unify_num_concrete_with_bounds(nb, nv)
-      }
+      unify_num_concrete_with_bounds(nb, NumValue::Float(d))
     (Int(x), Int(y)) =>
       if x == y {
         Int(x)
@@ -493,19 +490,14 @@ pub fn unify(a : Value, b : Value, budget : EvalBudget) -> Value {
         bottom_err(ValueConflict, "conflicting values \{lo} and \{hi}")
       }
     (Float(x), Float(y)) =>
-      match (NumValue::float(x), NumValue::float(y)) {
-        (Err(msg), _) | (_, Err(msg)) => bottom_err(InvalidOp, msg)
-        (Ok(Float(cx)), Ok(Float(cy))) =>
-          if cx == cy {
-            Float(cx)
-          } else {
-            let (lo, hi) = if cx <= cy { (cx, cy) } else { (cy, cx) }
-            bottom_err(
-              ValueConflict,
-              "conflicting values \{NumValue::Float(lo).format()} and \{NumValue::Float(hi).format()}",
-            )
-          }
-        _ => bottom_err(InvalidOp, "unexpected float validation result")
+      if x == y {
+        Float(x)
+      } else {
+        let (lo, hi) = if x.compare(y) <= 0 { (x, y) } else { (y, x) }
+        bottom_err(
+          ValueConflict,
+          "conflicting values \{lo.format_cue()} and \{hi.format_cue()}",
+        )
       }
     (StringKind(ba, ra), StringKind(bb, rb)) =>
       match ba.unify(bb) {

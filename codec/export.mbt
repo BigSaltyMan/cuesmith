@@ -241,24 +241,7 @@ fn check_concrete_rec(
   }
   let result : (@eval.Value, Array[@eval.CueError]) = match val {
     Bottom(errs) => (val, errs.copy())
-    Null | Bool(_) | Int(_) | String(_) | Bytes(_) => (val, [])
-    Float(d) =>
-      if d.is_nan() {
-        let err = @eval.CueError::new(
-          InvalidOp,
-          "non-finite float value NaN cannot be exported",
-        )
-        (@eval.Bottom([err]), [err])
-      } else if d.is_inf() {
-        let err = @eval.CueError::new(
-          InvalidOp,
-          "non-finite float value Infinity cannot be exported",
-        )
-        (@eval.Bottom([err]), [err])
-      } else {
-        let clean = if d == 0.0 { 0.0 } else { d }
-        (Float(clean), [])
-      }
+    Null | Bool(_) | Int(_) | Float(_) | String(_) | Bytes(_) => (val, [])
     Top => {
       let err = @eval.CueError::new(Incomplete, "incomplete value: _ (top)")
       (val, [err])
@@ -764,17 +747,8 @@ fn write_base64_into(buf : StringBuilder, data : Bytes) -> Unit {
 }
 
 ///|
-fn format_json_float(d : Double) -> Result[String, @eval.CueError] {
-  if d.is_nan() || d.is_inf() {
-    return Err(
-      @eval.CueError::new(
-        InvalidOp,
-        "non-finite float cannot be serialized to JSON",
-      ),
-    )
-  }
-  let clean = if d == 0.0 { 0.0 } else { d }
-  Ok(clean.to_string())
+fn format_json_float(d : @eval.Decimal) -> Result[String, @eval.CueError] {
+  Ok(d.format_json())
 }
 
 ///|

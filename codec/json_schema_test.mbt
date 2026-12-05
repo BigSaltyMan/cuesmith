@@ -185,31 +185,63 @@ fn js_test_eval_config(limits? : @eval.EvalLimits) -> @eval.EvalConfig {
               } else {
                 Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
               }
-            ([Int(m)], Float(d)) => {
-              let fl = @eval.floor_to_bigint(d)
-              let ce = @eval.ceil_to_bigint(d)
-              if fl == ce && (fl % m).is_zero() {
-                Pass
+            ([Int(m)], Float(d)) =>
+              if d.is_exact_int() {
+                match d.trunc() {
+                  Ok(fl) =>
+                    if (fl % m).is_zero() {
+                      Pass
+                    } else {
+                      Fail([
+                        @eval.CueError::new(ValueConflict, "not a multiple"),
+                      ])
+                    }
+                  Err(_) =>
+                    Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
+                }
               } else {
                 Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
               }
-            }
             ([Float(m)], Int(x)) => {
-              let xd = x.to_int64().to_double()
-              let q = xd / m
-              let fl = @eval.floor_to_bigint(q)
-              let ce = @eval.ceil_to_bigint(q)
-              if fl == ce {
+              let (nm, em) = (m.coeff(), m.exp())
+              let mut p10 = BigInt::from_int(1)
+              let ten = BigInt::from_int(10)
+              let mut ok = true
+              if em >= 0 {
+                for _ in 0..<em {
+                  p10 = p10 * ten
+                }
+                ok = (x % (nm * p10)).is_zero()
+              } else {
+                for _ in 0..<-em {
+                  p10 = p10 * ten
+                }
+                ok = (x * p10 % nm).is_zero()
+              }
+              if ok {
                 Pass
               } else {
                 Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
               }
             }
             ([Float(m)], Float(d)) => {
-              let q = d / m
-              let fl = @eval.floor_to_bigint(q)
-              let ce = @eval.ceil_to_bigint(q)
-              if fl == ce {
+              let (nm, em) = (m.coeff(), m.exp())
+              let (nx, ex) = (d.coeff(), d.exp())
+              let diff = ex - em
+              let mut p10 = BigInt::from_int(1)
+              let ten = BigInt::from_int(10)
+              let ok = if diff >= 0 {
+                for _ in 0..<diff {
+                  p10 = p10 * ten
+                }
+                (nx * p10 % nm).is_zero()
+              } else {
+                for _ in 0..<-diff {
+                  p10 = p10 * ten
+                }
+                (nx % (nm * p10)).is_zero()
+              }
+              if ok {
                 Pass
               } else {
                 Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
@@ -375,10 +407,12 @@ test "import_json_schema strict parser rejects duplicate keys, huge exponents, i
 ///|
 test "import_json_schema fails closed on unsupported keywords, invalid ranges, and non-portable regexes" {
   let bad_keywords : Array[(String, Array[String])] = [
-    ("{\"if\":{\"type\":\"string\"},\"then\":{\"minLength\":1}}", ["if"]),
-    ("{\"dependentRequired\":{\"a\":[\"b\"]}}", ["dependentRequired"]),
     (
-      "{\"dependentSchemas\":{\"a\":{\"type\":\"object\"}}}",
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"dependentRequired\":{\"a\":[\"b\"]}}",
+      ["dependentRequired"],
+    ),
+    (
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"dependentSchemas\":{\"a\":{\"type\":\"object\"}}}",
       ["dependentSchemas"],
     ),
     ("{\"dependencies\":{\"a\":[\"b\"]}}", ["dependencies"]),
@@ -409,7 +443,7 @@ test "import_json_schema fails closed on unsupported keywords, invalid ranges, a
     ("{\"maxItems\":1.5}", ["maxItems"]),
     ("{\"multipleOf\":0}", ["multipleOf"]),
     ("{\"multipleOf\":-2}", ["multipleOf"]),
-    ("{\"multipleOf\":0.12345678901234567890123}", ["multipleOf"]),
+    ("{\"multipleOf\":1e100001}", ["multipleOf"]),
     ("{\"required\":[\"a\",\"a\"]}", ["required", "1"]),
     ("{\"type\":[]}", ["type"]),
     ("{\"type\":[\"string\",\"string\"]}", ["type", "1"]),
@@ -1490,13 +1524,13 @@ test "Batch 1B-2 fixes: tuple pre-allocation check, exact output budget without 
   }
   match
     @codec.import_json_schema(
-      "{\"$defs\":{\"bad\":{\"if\":{\"type\":\"string\"}}},\"type\":\"string\"}",
+      "{\"$defs\":{\"bad\":{\"unevaluatedProperties\":false}},\"type\":\"string\"}",
     ) {
     Ok(_) =>
       fail("expected InvalidArg for unreferenced unsupported keyword in $defs")
     Err(errs) => {
       assert_eq(errs[0].kind, InvalidArg)
-      assert_eq(errs[0].path, ["$defs", "bad", "if"])
+      assert_eq(errs[0].path, ["$defs", "bad", "unevaluatedProperties"])
     }
   }
   // Draft-07 unreferenced invalid entry inside `definitions` alongside `$ref`
@@ -3104,5 +3138,203 @@ test "round4 regression: unresolvable conjunction branch invalidates field hints
       fail(
         "unexpected error exporting 300-field wide local-def struct: \{format_errs(errs)}",
       )
+  }
+}
+
+///|
+test "import_json_schema preserves lossless high-precision Decimal literals and multipleOf" {
+  let const_schema =
+    #|{"type": "object", "properties": {"rate": {"const": 1.00000000000000001}}, "required": ["rate"]}
+  assert_imported_accepts(const_schema, "{\"rate\": 1.00000000000000001}")
+  assert_imported_rejects(const_schema, "{\"rate\": 1.00000000000000002}")
+  assert_imported_rejects(const_schema, "{\"rate\": 1.0}")
+
+  let mult_schema =
+    #|{"type": "number", "multipleOf": 0.01}
+  assert_imported_accepts(mult_schema, "10000000000000000.01")
+  assert_imported_rejects(mult_schema, "10000000000000000.005")
+}
+
+///|
+test "import_json_schema dependentRequired, dependentSchemas, and Draft-07 dependencies" {
+  // 1. Draft 2020-12 dependentRequired (object + untyped primitive pass + null trigger + additionalProperties: false)
+  let dep_req =
+    #|{
+    #|  "properties": {
+    #|    "credit_card": {"type": ["string", "null"]},
+    #|    "billing_address": {"type": "string"},
+    #|    "cvv": {"type": "string"}
+    #|  },
+    #|  "dependentRequired": {
+    #|    "credit_card": ["billing_address", "cvv"]
+    #|  },
+    #|  "additionalProperties": false
+    #|}
+  assert_imported_accepts(dep_req, "{}")
+  assert_imported_accepts(dep_req, "{\"billing_address\": \"1 Main St\"}")
+  assert_imported_accepts(
+    dep_req, "{\"credit_card\": \"4111\", \"billing_address\": \"1 Main St\", \"cvv\": \"123\"}",
+  )
+  // Null-valued trigger property IS present in JSON and must still trigger dependentRequired
+  assert_imported_rejects(dep_req, "{\"credit_card\": null}")
+  assert_imported_accepts(
+    dep_req, "{\"credit_card\": null, \"billing_address\": \"1 Main St\", \"cvv\": \"123\"}",
+  )
+  assert_imported_rejects(
+    dep_req, "{\"credit_card\": \"4111\", \"billing_address\": \"1 Main St\"}",
+  )
+  assert_imported_accepts(dep_req, "42")
+  assert_imported_accepts(dep_req, "\"non-object\"")
+
+  // 2. Draft 2020-12 dependentSchemas (normal subschema, false subschema, unguarded $ref cycle)
+  let dep_sch =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "name": {"type": "string"}
+    #|  },
+    #|  "dependentSchemas": {
+    #|    "name": {
+    #|      "properties": {"age": {"type": "integer", "minimum": 0}},
+    #|      "required": ["age"]
+    #|    },
+    #|    "forbidden": false
+    #|  }
+    #|}
+  assert_imported_accepts(dep_sch, "{}")
+  assert_imported_accepts(dep_sch, "{\"age\": 30}")
+  assert_imported_accepts(dep_sch, "{\"name\": \"Alice\", \"age\": 30}")
+  assert_imported_rejects(dep_sch, "{\"name\": \"Alice\"}")
+  assert_imported_rejects(dep_sch, "{\"name\": \"Alice\", \"age\": -1}")
+  assert_imported_rejects(dep_sch, "{\"forbidden\": 1}")
+
+  // Unguarded $ref self-cycle inside dependentSchemas must fail closed with CycleError
+  match
+    @codec.import_json_schema(
+      "{\"$defs\":{\"A\":{\"type\":\"object\",\"dependentSchemas\":{\"k\":{\"$ref\":\"#/$defs/A\"}}}},\"$ref\":\"#/$defs/A\"}",
+    ) {
+    Ok(cue) => fail("expected CycleError, got:\n\{cue}")
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+  }
+
+  // 3. Draft-07 dependencies (mixed property array and subschema forms)
+  let d07_deps =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "a": {"type": "string"},
+    #|    "b": {"type": "integer"}
+    #|  },
+    #|  "dependencies": {
+    #|    "a": ["b"],
+    #|    "b": {"required": ["c"], "properties": {"c": {"type": "boolean"}}}
+    #|  }
+    #|}
+  assert_imported_accepts(d07_deps, "{}")
+  assert_imported_accepts(d07_deps, "{\"a\": \"x\", \"b\": 1, \"c\": true}")
+  assert_imported_rejects(d07_deps, "{\"a\": \"x\"}")
+  assert_imported_rejects(d07_deps, "{\"b\": 1}")
+  assert_imported_rejects(d07_deps, "{\"b\": 1, \"c\": \"no\"}")
+}
+
+///|
+test "import_json_schema if/then/else conditionals, shadowing, and O(N) nesting" {
+  // 1. Full if/then/else with property constraint (JSON Schema US vs CA postal code)
+  let full_cond =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "country": {"type": "string"},
+    #|    "postal": {"type": "string"}
+    #|  },
+    #|  "required": ["country", "postal"],
+    #|  "if": {"properties": {"country": {"const": "US"}}},
+    #|  "then": {"properties": {"postal": {"pattern": "^[0-9]{5}$"}}},
+    #|  "else": {"properties": {"postal": {"pattern": "^[A-Z][0-9][A-Z]$"}}}
+    #|}
+  assert_imported_accepts(
+    full_cond, "{\"country\": \"US\", \"postal\": \"94043\"}",
+  )
+  assert_imported_rejects(
+    full_cond, "{\"country\": \"US\", \"postal\": \"K1A\"}",
+  )
+  assert_imported_accepts(
+    full_cond, "{\"country\": \"CA\", \"postal\": \"K1A\"}",
+  )
+  assert_imported_rejects(
+    full_cond, "{\"country\": \"CA\", \"postal\": \"94043\"}",
+  )
+
+  // 2. if + then only, if + else only, if-only no-op, orphan then/else no-op, boolean if
+  let if_then_only =
+    #|{"if": {"type": "integer"}, "then": {"minimum": 10}}
+  assert_imported_accepts(if_then_only, "12")
+  assert_imported_accepts(if_then_only, "\"abc\"")
+  assert_imported_rejects(if_then_only, "5")
+
+  let if_else_only =
+    #|{"if": {"type": "integer"}, "else": {"type": "string", "minLength": 2}}
+  assert_imported_accepts(if_else_only, "5")
+  assert_imported_accepts(if_else_only, "\"ok\"")
+  assert_imported_rejects(if_else_only, "\"x\"")
+  assert_imported_rejects(if_else_only, "null")
+
+  assert_imported_accepts("{\"if\": {\"type\": \"integer\"}}", "\"anything\"")
+  assert_imported_accepts(
+    "{\"then\": false, \"else\": false}", "\"still ignored without if\"",
+  )
+  assert_imported_rejects(
+    "{\"if\": true, \"then\": {\"type\": \"integer\"}}", "\"nope\"",
+  )
+  assert_imported_accepts(
+    "{\"if\": false, \"then\": false, \"else\": {\"type\": \"integer\"}}", "7",
+  )
+
+  // 3. Property named `matchN` must not shadow internal matchN(0, ...)
+  let shadowed_matchn =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {"matchN": {"type": "integer"}},
+    #|  "dependentRequired": {"matchN": ["flag"]},
+    #|  "if": {"required": ["matchN"]},
+    #|  "then": {"properties": {"matchN": {"minimum": 10}}}
+    #|}
+  assert_imported_accepts(shadowed_matchn, "{}")
+  assert_imported_accepts(shadowed_matchn, "{\"matchN\": 12, \"flag\": true}")
+  assert_imported_rejects(shadowed_matchn, "{\"matchN\": 12}")
+  assert_imported_rejects(shadowed_matchn, "{\"matchN\": 5, \"flag\": true}")
+
+  // 4. Nested if/then/else (depth 12) must remain compact/linear (hoisted defs, no exponential blowup)
+  let mut deep = "{\"type\":\"integer\"}"
+  for i in 0..<12 {
+    deep = "{\"if\":{\"type\":\"object\",\"properties\":{\"k\{i}\":{\"const\":true}},\"required\":[\"k\{i}\"]},\"then\":\{deep},\"else\":{\"type\":\"string\"}}"
+  }
+  let deep_cfg = js_test_eval_config(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 32 * 1024,
+  })
+  match @codec.import_json_schema(deep, limits=deep_cfg.limits) {
+    Ok(cue) => {
+      assert_true(cue.length() < 8192)
+      match
+        @codec.vet_json_with_config(
+          cue,
+          "\"fallback\"",
+          deep_cfg,
+          def_name="#Schema",
+        ) {
+        Ok(_) => ()
+        Err(errs) =>
+          fail("nested if/then/else vet failed: \{format_errs(errs)}")
+      }
+      match
+        @codec.vet_json_with_config(cue, "42", deep_cfg, def_name="#Schema") {
+        Ok(_) => fail("expected 42 to fail top-level else branch (string)")
+        Err(_) => ()
+      }
+    }
+    Err(errs) =>
+      fail("nested depth-12 if/then/else blew up: \{format_errs(errs)}")
   }
 }

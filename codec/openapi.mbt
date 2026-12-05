@@ -102,15 +102,7 @@ fn yaml_node_to_json_node(
         }
       }
     }
-    Float(d, unsigned_raw, is_neg, sp) => {
-      if d.is_nan() || d.is_inf() {
-        raise_schema_err(
-          path,
-          InvalidArg,
-          "non-finite float `\{unsigned_raw}` is not supported",
-          span=sp,
-        )
-      }
+    Float(_, unsigned_raw, is_neg, sp) => {
       if yaml_float_exponent_exceeds_max(unsigned_raw) {
         raise_schema_err(
           path,

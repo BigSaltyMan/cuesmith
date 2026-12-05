@@ -317,19 +317,11 @@ fn subsumes_dispatch(
     (BoolKind, BoolKind) | (BoolKind, Bool(_)) => Ok(true)
     (Bool(x), Bool(y)) => Ok(x == y)
     (Int(x), Int(y)) => Ok(x == y)
-    (Float(x), Float(y)) =>
-      match (NumValue::float(x), NumValue::float(y)) {
-        (Ok(Float(cx)), Ok(Float(cy))) => Ok(cx == cy)
-        _ => Ok(false)
-      }
+    (Float(x), Float(y)) => Ok(x == y)
     (Int(x), NumKind(bb)) => Ok(int_subsumes_num_bounds(x, bb))
     (Float(x), NumKind(bb)) => Ok(float_subsumes_num_bounds(x, bb))
     (NumKind(ba), Int(y)) => Ok(ba.matches(Int(y)) is Ok(_))
-    (NumKind(ba), Float(y)) =>
-      match NumValue::float(y) {
-        Ok(nv) => Ok(ba.matches(nv) is Ok(_))
-        Err(_) => Ok(false)
-      }
+    (NumKind(ba), Float(y)) => Ok(ba.matches(Float(y)) is Ok(_))
     (NumKind(ba), NumKind(bb)) => Ok(num_bounds_subsumes(ba, bb))
     (String(x), String(y)) => Ok(x == y)
     (String(x), StringKind(sb, rb)) =>
@@ -405,35 +397,6 @@ fn subsumes_disjunction_left(
 }
 
 ///|
-fn bigint_to_exact_double(n : BigInt) -> Double? {
-  if n.is_zero() {
-    return Some(0.0)
-  }
-  let zero = BigInt::from_int(0)
-  let neg = n < zero
-  let mag = if neg { -n } else { n }
-  let bl = mag.bit_length()
-  if bl > 1024 {
-    return None
-  }
-  let exp2 = bl - 1
-  let sig_u64 = if bl <= 53 {
-    (mag << (53 - bl)).to_uint64()
-  } else {
-    let shift = bl - 53
-    let top = mag >> shift
-    if top << shift != mag {
-      return None
-    }
-    top.to_uint64()
-  }
-  let sign_bit = if neg { 1UL << 63 } else { 0UL }
-  let exp_bits = (exp2 + 1023).to_uint64() << 52
-  let frac_bits = sig_u64 & 0x000F_FFFF_FFFF_FFFFUL
-  Some((sign_bit | exp_bits | frac_bits).reinterpret_as_double())
-}
-
-///|
 fn int_subsumes_num_bounds(x : BigInt, bb : NumBounds) -> Bool {
   if bb.kind != Int {
     return false
@@ -450,22 +413,18 @@ fn int_subsumes_num_bounds(x : BigInt, bb : NumBounds) -> Bool {
 }
 
 ///|
-fn float_subsumes_num_bounds(x : Double, bb : NumBounds) -> Bool {
+fn float_subsumes_num_bounds(x : Decimal, bb : NumBounds) -> Bool {
   if bb.kind != Float {
     return false
-  }
-  let cx = match NumValue::float(x) {
-    Ok(Float(clean)) => clean
-    _ => return false
   }
   match normalize_num_bounds(bb.kind, bb.lower, bb.upper, bb.excluded) {
     Err(_) => false
     Ok(norm) =>
       match (norm.lower, norm.upper) {
         (Some((lo, true)), Some((hi, true))) =>
-          compare_num(lo, Float(cx)) == 0 &&
-          compare_num(hi, Float(cx)) == 0 &&
-          norm.matches(Float(cx)) is Ok(_)
+          compare_num(lo, Float(x)) == 0 &&
+          compare_num(hi, Float(x)) == 0 &&
+          norm.matches(Float(x)) is Ok(_)
         _ => false
       }
   }
@@ -515,9 +474,9 @@ fn num_bounds_subsumes(ba : NumBounds, bb : NumBounds) -> Bool {
       match ex {
         Float(d) => norm_b.matches(Float(d)) is Err(_)
         Int(n) =>
-          match bigint_to_exact_double(n) {
-            Some(d) => norm_b.matches(Float(d)) is Err(_)
-            None => true
+          match Decimal::from_bigint(n) {
+            Ok(d) => norm_b.matches(Float(d)) is Err(_)
+            Err(_) => true
           }
       }
     } else {

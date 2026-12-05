@@ -331,5 +331,29 @@
       "main.cue": "blob: 'abc' & 'def'\n"
     },
     "expected_error_paths": ["blob"]
+  },
+  {
+    "id": "s01_decimal_high_precision_conflict_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "a: 1.00000000000000001 & 1.00000000000000002\n"
+    },
+    "expected_error_paths": ["a"]
+  },
+  {
+    "id": "s01_decimal_exact_arith_and_gt_2pow53_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "sum_eq: (0.1 + 0.2) == 0.3\ndiff_gt53: 9007199254740993.0 != 9007199254740992.0\nprec_gt: 1.00000000000000002 > 1.00000000000000001\n"
+    },
+    "expected_json": {
+      "sum_eq": true,
+      "diff_gt53": true,
+      "prec_gt": true
+    }
   }
 ]
