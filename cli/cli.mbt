@@ -908,6 +908,16 @@ fn parse_diff_schema_format(s : String) -> @compat.SchemaFormat? {
 }
 
 ///|
+fn parse_tag_arg(raw : String) -> Result[(String, String?), String] {
+  let (k, v_opt) = split_flag_eq(raw)
+  if k.is_empty() {
+    Err("invalid tag '\{raw}': empty tag key")
+  } else {
+    Ok((k, v_opt))
+  }
+}
+
+///|
 fn split_flag_eq(arg : String) -> (String, String?) {
   let chars = arg.to_array()
   for i, ch in chars {
@@ -955,28 +965,28 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
     "eval" =>
       Some(
         (
-          #|Usage: cuesmith eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--indent N] [files|dir...]
+          #|Usage: cuesmith eval [-c|--concrete] [-e|--expression EXPR] [-t|--inject TAG] [--out cue|json|yaml] [--indent N] [files|dir...]
           #|
         ),
       )
     "vet" =>
       Some(
         (
-          #|Usage: cuesmith vet [-d|--schema EXPR] [--json] [files|dir...]
+          #|Usage: cuesmith vet [-d|--schema EXPR] [--schema-format auto|cue|json-schema|openapi] [-t|--inject TAG] [--json] [files|dir...]
           #|
         ),
       )
     "export" =>
       Some(
         (
-          #|Usage: cuesmith export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [files|dir...]
+          #|Usage: cuesmith export [-e|--expression EXPR] [-t|--inject TAG] [--out json|yaml|cue] [--indent N] [files|dir...]
           #|
         ),
       )
     "def" =>
       Some(
         (
-          #|Usage: cuesmith def [-e|--expression EXPR] [files|dir...]
+          #|Usage: cuesmith def [-e|--expression EXPR] [-t|--inject TAG] [files|dir...]
           #|
         ),
       )
@@ -1472,6 +1482,7 @@ fn run_eval_or_def(
   let mut out_fmt : OutputFormat = OutCue
   let mut indent : Int32 = 2
   let mut indent_explicit = false
+  let tags : Map[String, String?] = Map([])
   let raw_files : Array[String] = []
   let mut end_flags = false
   let idx : Ref[Int32] = { val: 0, }
@@ -1490,6 +1501,21 @@ fn run_eval_or_def(
         "-e" | "--expression" =>
           match take_flag_value(args, idx, inline_val, flag) {
             Ok(v) => expr_opt = Some(v)
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "-t" | "--inject" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_tag_arg(v) {
+                Ok((k, v_opt)) => tags.set(k, v_opt)
+                Err(msg) => {
+                  let _ = write_stderr_line(io, msg)
+                  return 2
+                }
+              }
             Err(msg) => {
               let _ = write_stderr_line(io, msg)
               return 2
@@ -1656,7 +1682,9 @@ fn run_eval_or_def(
   if !parse_errs.is_empty() {
     return if write_cue_errors_stderr(io, parse_errs) { 1 } else { 2 }
   }
-  let cfg = @builtins.default_eval_config(limits~).with_package_deps(deps)
+  let cfg = @builtins.default_eval_config(limits~, tags~).with_package_deps(
+    deps,
+  )
   let val = match parsed_expr {
     Some(expr) => @eval.eval_files_expr_with_config(files, expr, cfg)
     None => @eval.eval_files_with_config(files, cfg)
@@ -1676,6 +1704,7 @@ fn run_export(
   let mut out_fmt : OutputFormat = OutJson
   let mut indent : Int32 = 2
   let mut indent_explicit = false
+  let tags : Map[String, String?] = Map([])
   let raw_files : Array[String] = []
   let mut end_flags = false
   let idx : Ref[Int32] = { val: 0, }
@@ -1694,6 +1723,21 @@ fn run_export(
         "-e" | "--expression" =>
           match take_flag_value(args, idx, inline_val, flag) {
             Ok(v) => expr_opt = Some(v)
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "-t" | "--inject" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_tag_arg(v) {
+                Ok((k, v_opt)) => tags.set(k, v_opt)
+                Err(msg) => {
+                  let _ = write_stderr_line(io, msg)
+                  return 2
+                }
+              }
             Err(msg) => {
               let _ = write_stderr_line(io, msg)
               return 2
@@ -1883,12 +1927,108 @@ fn run_export(
   if !parse_errs.is_empty() {
     return if write_cue_errors_stderr(io, parse_errs) { 1 } else { 2 }
   }
-  let cfg = @builtins.default_eval_config(limits~).with_package_deps(deps)
+  let cfg = @builtins.default_eval_config(limits~, tags~).with_package_deps(
+    deps,
+  )
   let val = match parsed_expr {
     Some(expr) => @eval.eval_files_expr_with_config(files, expr, cfg)
     None => @eval.eval_files_with_config(files, cfg)
   }
   emit_formatted_value(val, out_fmt, true, indent, cfg, io, default_file)
+}
+
+///|
+fn is_json_schema_type_value(v : @eval.Value) -> Bool {
+  fn is_js_type_str(s : String) -> Bool {
+    match s {
+      "null" | "boolean" | "integer" | "number" | "string" | "array" | "object" =>
+        true
+      _ => false
+    }
+  }
+  match v {
+    String(s) => is_js_type_str(s)
+    List(l) => {
+      if l.elems.is_empty() {
+        return false
+      }
+      for el in l.elems {
+        match el {
+          String(s) => if !is_js_type_str(s) { return false }
+          _ => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn struct_looks_like_json_schema(s : @eval.StructValue) -> Bool {
+  for f in s.fields {
+    if f.kind != Regular {
+      continue
+    }
+    match f.name {
+      "$schema"
+      | "$defs"
+      | "definitions"
+      | "properties"
+      | "patternProperties"
+      | "additionalProperties"
+      | "propertyNames"
+      | "dependentRequired"
+      | "dependentSchemas"
+      | "dependencies"
+      | "prefixItems"
+      | "minContains"
+      | "maxContains"
+      | "allOf"
+      | "anyOf"
+      | "oneOf" => return true
+      "type" => if is_json_schema_type_value(f.value) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn detect_vet_noncue_schema(
+  item : LoadedInput,
+  limits : @eval.EvalLimits,
+  budget : @eval.EvalBudget,
+) -> @compat.SchemaFormat? {
+  if @codec.is_openapi_document(item.content, limits~) {
+    return Some(OpenApi)
+  }
+  let lower = ascii_lower(item.spec.display)
+  if lower.has_suffix(".schema.json") {
+    return Some(JsonSchema)
+  }
+  match item.spec.kind {
+    Json =>
+      match @codec.validate_strict_json_with_budget(item.content, budget) {
+        Ok(expr) => {
+          let v = @eval.eval_expr_with_config(
+            expr,
+            @eval.EvalConfig::new(limits~),
+          )
+          match v {
+            Struct(s) if struct_looks_like_json_schema(s) => Some(JsonSchema)
+            _ => None
+          }
+        }
+        Err(_) => None
+      }
+    Yaml =>
+      match @codec.parse_yaml_value(item.content, limits~) {
+        Ok(Struct(s)) if struct_looks_like_json_schema(s) => Some(JsonSchema)
+        _ => None
+      }
+    Cue => None
+  }
 }
 
 ///|
@@ -1936,6 +2076,8 @@ fn run_vet(
 ) -> Int32 {
   let mut schema_expr_opt : String? = None
   let mut json_out = false
+  let mut schema_fmt : @compat.SchemaFormat = Auto
+  let tags : Map[String, String?] = Map([])
   let raw_files : Array[String] = []
   let mut end_flags = false
   let idx : Ref[Int32] = { val: 0, }
@@ -1966,6 +2108,39 @@ fn run_vet(
           }
           json_out = true
         }
+        "-t" | "--inject" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_tag_arg(v) {
+                Ok((k, v_opt)) => tags.set(k, v_opt)
+                Err(msg) => {
+                  let _ = write_stderr_line(io, msg)
+                  return 2
+                }
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--schema-format" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) =>
+              match parse_diff_schema_format(v) {
+                Some(f) => schema_fmt = f
+                None => {
+                  let _ = write_stderr_line(
+                    io,
+                    "invalid --schema-format '\{v}' (expected auto, cue, json-schema, or openapi)",
+                  )
+                  return 2
+                }
+              }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
         _ => {
           let _ = write_stderr_line(io, "unknown flag '\{flag}' for vet")
           return 2
@@ -2148,6 +2323,199 @@ fn run_vet(
     collect_data_parse_errors(data_loaded, eval_budget, all_errs)
     return finish_vet(io, json_out, all_errs, has_io_err, limits)
   }
+  let resolved_noncue_fmt : @compat.SchemaFormat? = match schema_fmt {
+    Cue => None
+    JsonSchema | OpenApi => {
+      if classified.pkg_target is Some(_) || !cue_loaded.is_empty() {
+        let _ = write_stderr_line(
+          io,
+          "--schema-format cannot be combined with CUE schema files or packages",
+        )
+        return 2
+      }
+      if has_io_err {
+        return finish_vet(io, json_out, all_errs, true, limits)
+      }
+      if data_loaded.length() < 2 {
+        let _ = write_stderr_line(
+          io,
+          "vet with --schema-format requires a schema file followed by at least one data file",
+        )
+        return 2
+      }
+      Some(schema_fmt)
+    }
+    Auto =>
+      if classified.pkg_target is None &&
+        cue_loaded.is_empty() &&
+        !has_io_err &&
+        data_loaded.length() >= 2 {
+        detect_vet_noncue_schema(data_loaded[0], limits, eval_budget)
+      } else {
+        None
+      }
+  }
+  match resolved_noncue_fmt {
+    Some(noncue_fmt) => {
+      let schema_item = data_loaded[0]
+      let target_def_name = match schema_expr_opt {
+        Some(expr_src) => expr_src
+        None =>
+          if noncue_fmt == OpenApi {
+            match @codec.import_openapi_schema_map(schema_item.content, limits~) {
+              Ok(pairs) =>
+                if pairs.length() == 1 {
+                  "#\{pairs[0].0}"
+                } else {
+                  all_errs.push(
+                    vet_error_from_tagged({
+                      file: schema_item.spec.display,
+                      err: @eval.CueError::new(
+                        InvalidArg,
+                        "OpenAPI document defines \{pairs.length()} schemas; pass -d #<Name> to select one",
+                      ),
+                    }),
+                  )
+                  return finish_vet(io, json_out, all_errs, has_io_err, limits)
+                }
+              Err(errs) => {
+                for e in errs {
+                  all_errs.push(
+                    vet_error_from_tagged({
+                      file: schema_item.spec.display,
+                      err: e,
+                    }),
+                  )
+                }
+                return finish_vet(io, json_out, all_errs, has_io_err, limits)
+              }
+            }
+          } else {
+            "#Schema"
+          }
+      }
+      let compiled_cue_res : Result[String, Array[@eval.CueError]] = match
+        noncue_fmt {
+        JsonSchema => {
+          let json_schema_src : Result[String, Array[@eval.CueError]] = if schema_item.spec.kind ==
+            Yaml {
+            match @codec.parse_yaml_value(schema_item.content, limits~) {
+              Ok(yv) => @codec.export_json_value(yv, limits~)
+              Err(errs) => Err(errs)
+            }
+          } else {
+            Ok(schema_item.content)
+          }
+          match json_schema_src {
+            Ok(jsrc) =>
+              @codec.import_json_schema(jsrc, def_name=target_def_name, limits~)
+            Err(errs) => Err(errs)
+          }
+        }
+        OpenApi => @codec.import_openapi_schemas(schema_item.content, limits~)
+        _ => Err([@eval.CueError::new(InvalidOp, "unexpected schema format")])
+      }
+      let compiled_cue = match compiled_cue_res {
+        Ok(c) => c
+        Err(errs) => {
+          for e in errs {
+            all_errs.push(
+              vet_error_from_tagged({ file: schema_item.spec.display, err: e, }),
+            )
+          }
+          return finish_vet(io, json_out, all_errs, has_io_err, limits)
+        }
+      }
+      let schema_ast = match @syntax.parse_file(compiled_cue) {
+        Ok(f) => f
+        Err(err) => {
+          all_errs.push(
+            vet_error_from_tagged({
+              file: schema_item.spec.display,
+              err: @eval.CueError::new(
+                SyntaxError,
+                err.message(),
+                span=err.span(),
+              ),
+            }),
+          )
+          return finish_vet(io, json_out, all_errs, has_io_err, limits)
+        }
+      }
+      let target_expr = match @syntax.parse_expr(target_def_name) {
+        Ok(e) => e
+        Err(err) => {
+          all_errs.push(
+            vet_error_from_tagged({
+              file: "-d",
+              err: @eval.CueError::new(
+                SyntaxError,
+                err.message(),
+                span=err.span(),
+              ),
+            }),
+          )
+          return finish_vet(io, json_out, all_errs, has_io_err, limits)
+        }
+      }
+      let schema_cfg = @builtins.default_eval_config(limits~, tags~)
+      let raw_schema = @eval.eval_files_expr_with_config(
+        [schema_ast],
+        target_expr,
+        schema_cfg,
+      )
+      let checked_schema = @eval.validate_determined_constraints(
+        raw_schema,
+        eval_budget,
+        validator?=schema_cfg.validator_resolver,
+      )
+      let schema_errs = @eval.collect_errors(checked_schema)
+      if !schema_errs.is_empty() {
+        for e in schema_errs {
+          all_errs.push(
+            vet_error_from_tagged({ file: schema_item.spec.display, err: e, }),
+          )
+        }
+        return finish_vet(io, json_out, all_errs, has_io_err, limits)
+      }
+      let data_cfg = { ..schema_cfg, package_deps: [], }
+      for i in 1..<data_loaded.length() {
+        let item = data_loaded[i]
+        let data_expr = match parse_data_loaded(item, eval_budget) {
+          Ok(e) => e
+          Err(tes) => {
+            for te in tes {
+              all_errs.push(vet_error_from_tagged(te))
+            }
+            continue
+          }
+        }
+        let data_val = @eval.eval_expr_with_config(data_expr, data_cfg)
+        let unified = @eval.unify(
+          checked_schema,
+          data_val,
+          eval_budget,
+          validator?=schema_cfg.validator_resolver,
+        )
+        match
+          @codec.check_concrete_with_budget(
+            unified,
+            eval_budget,
+            validator?=schema_cfg.validator_resolver,
+          ) {
+          Ok(_) => ()
+          Err(errs) =>
+            for e in errs {
+              all_errs.push(
+                vet_error_from_tagged({ file: item.spec.display, err: e, }),
+              )
+            }
+        }
+      }
+      return finish_vet(io, json_out, all_errs, has_io_err, limits)
+    }
+    None => ()
+  }
   if classified.pkg_target is None {
     match
       resolve_explicit_cue_deps(
@@ -2166,7 +2534,9 @@ fn run_vet(
       }
     }
   }
-  let cfg = @builtins.default_eval_config(limits~).with_package_deps(deps)
+  let cfg = @builtins.default_eval_config(limits~, tags~).with_package_deps(
+    deps,
+  )
   if !has_data_spec {
     let val = match schema_expr {
       Some(expr) => @eval.eval_files_expr_with_config(cue_files, expr, cfg)

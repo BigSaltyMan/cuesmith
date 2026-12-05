@@ -34,8 +34,9 @@ pub fn format(source : String) -> Result[String, @syntax.SyntaxError] {
 pub fn eval(
   source : String,
   limits? : @eval.EvalLimits,
+  tags~ : Map[String, String?] = Map([]),
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  let cfg = @builtins.default_eval_config(limits?)
+  let cfg = @builtins.default_eval_config(limits?, tags~)
   let val = @eval.eval_source_with_config(source, cfg)
   let budget = @eval.EvalBudget::new(cfg.limits)
   let checked = @eval.validate_determined_constraints(
@@ -60,8 +61,9 @@ pub fn eval(
 pub fn eval_all(
   sources : Array[String],
   limits? : @eval.EvalLimits,
+  tags~ : Map[String, String?] = Map([]),
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  let cfg = @builtins.default_eval_config(limits?)
+  let cfg = @builtins.default_eval_config(limits?, tags~)
   let val = @eval.eval_sources_with_config(sources, cfg)
   let budget = @eval.EvalBudget::new(cfg.limits)
   let checked = @eval.validate_determined_constraints(
@@ -84,8 +86,9 @@ pub fn vet(
   data : String,
   def_name? : String,
   limits? : @eval.EvalLimits,
+  tags~ : Map[String, String?] = Map([]),
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  let cfg = @builtins.default_eval_config(limits?)
+  let cfg = @builtins.default_eval_config(limits?, tags~)
   @codec.vet_with_config(schema, data, cfg, def_name?)
 }
 
@@ -96,8 +99,9 @@ pub fn vet_json(
   json_data : String,
   def_name? : String,
   limits? : @eval.EvalLimits,
+  tags~ : Map[String, String?] = Map([]),
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  let cfg = @builtins.default_eval_config(limits?)
+  let cfg = @builtins.default_eval_config(limits?, tags~)
   @codec.vet_json_with_config(schema, json_data, cfg, def_name?)
 }
 
@@ -109,9 +113,31 @@ pub fn vet_yaml(
   yaml_data : String,
   def_name? : String,
   limits? : @eval.EvalLimits,
+  tags~ : Map[String, String?] = Map([]),
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  let cfg = @builtins.default_eval_config(limits?)
+  let cfg = @builtins.default_eval_config(limits?, tags~)
   @codec.vet_yaml_with_config(schema, yaml_data, cfg, def_name?)
+}
+
+///|
+/// Validates strict JSON or YAML `data` directly against a JSON Schema document
+/// (`Draft-07` or `Draft 2020-12`) with the full CueSmith standard library.
+pub fn vet_json_schema(
+  schema_json : String,
+  data : String,
+  def_name~ : String = "#Schema",
+  is_yaml_data~ : Bool = false,
+  limits? : @eval.EvalLimits,
+  tags~ : Map[String, String?] = Map([]),
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  let cfg = @builtins.default_eval_config(limits?, tags~)
+  @codec.vet_json_schema_with_config(
+    schema_json,
+    data,
+    cfg,
+    def_name~,
+    is_yaml_data~,
+  )
 }
 
 ///|
@@ -120,8 +146,9 @@ pub fn export_json(
   sources : Array[String],
   limits? : @eval.EvalLimits,
   indent? : Int32,
+  tags~ : Map[String, String?] = Map([]),
 ) -> Result[String, Array[@eval.CueError]] {
-  let cfg = @builtins.default_eval_config(limits?)
+  let cfg = @builtins.default_eval_config(limits?, tags~)
   @codec.export_json_with_config(sources, cfg, indent?)
 }
 
@@ -131,8 +158,9 @@ pub fn export_json(
 pub fn export_yaml(
   sources : Array[String],
   limits? : @eval.EvalLimits,
+  tags~ : Map[String, String?] = Map([]),
 ) -> Result[String, Array[@eval.CueError]] {
-  let cfg = @builtins.default_eval_config(limits?)
+  let cfg = @builtins.default_eval_config(limits?, tags~)
   @codec.export_yaml_with_config(sources, cfg)
 }
 

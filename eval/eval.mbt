@@ -75,6 +75,7 @@ pub(all) struct EvalConfig {
   pkg_value_resolver : ((String, String, EvalBudget) -> Value?)?
   validator_resolver : ((String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult)?
   package_deps : Array[PackageUnit]
+  tags : Map[String, String?]
 }
 
 ///|
@@ -86,18 +87,20 @@ pub fn EvalConfig::default() -> EvalConfig {
     pkg_value_resolver: None,
     validator_resolver: None,
     package_deps: [],
+    tags: Map([]),
   }
 }
 
 ///|
-/// Constructs an `EvalConfig` with optional limits, resolver callbacks, and
-/// pre-parsed package dependencies.
+/// Constructs an `EvalConfig` with optional limits, resolver callbacks,
+/// pre-parsed package dependencies, and explicit `@tag` injections.
 pub fn EvalConfig::new(
   limits~ : EvalLimits = EvalLimits::default(),
   pkg_resolver? : (String, String, Array[Value], EvalBudget) -> Value?,
   pkg_value_resolver? : (String, String, EvalBudget) -> Value?,
   validator_resolver? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
   package_deps~ : Array[PackageUnit] = [],
+  tags~ : Map[String, String?] = Map([]),
 ) -> EvalConfig {
   {
     limits,
@@ -105,6 +108,7 @@ pub fn EvalConfig::new(
     pkg_value_resolver,
     validator_resolver,
     package_deps,
+    tags,
   }
 }
 
@@ -117,6 +121,7 @@ pub fn EvalConfig::from_options(options : EvalOptions) -> EvalConfig {
     pkg_value_resolver: None,
     validator_resolver: None,
     package_deps: [],
+    tags: Map([]),
   }
 }
 
@@ -127,6 +132,15 @@ pub fn EvalConfig::with_package_deps(
   package_deps : Array[PackageUnit],
 ) -> EvalConfig {
   { ..self, package_deps, }
+}
+
+///|
+/// Returns a copy of `self` with explicit `@tag` injections replaced.
+pub fn EvalConfig::with_tags(
+  self : EvalConfig,
+  tags : Map[String, String?],
+) -> EvalConfig {
+  { ..self, tags, }
 }
 
 ///|
@@ -1556,12 +1570,17 @@ pub fn eval_file_with_config(file : @syntax.File, config : EvalConfig) -> Value 
     Err(v) => return v
     Ok(_) => ()
   }
+  let eff_file = match
+    rewrite_file_with_tags(file, config.tags, ev.budget) {
+    Ok(f) => f
+    Err(err) => return Bottom([err])
+  }
   let scope = ev.new_scope(None)
-  match ev.register_file_imports(scope, file) {
+  match ev.register_file_imports(scope, eff_file) {
     Err(v) => return v
     Ok(_) => ()
   }
-  ev.eval_struct_decls_in_scope(scope, file.decls, None)
+  ev.eval_struct_decls_in_scope(scope, eff_file.decls, None)
 }
 
 ///|
@@ -1604,15 +1623,20 @@ pub fn eval_files_with_config(
   if files.is_empty() {
     return Struct(StructValue::normalized([], [], [], false))
   }
-  if files.length() == 1 {
+  let eff_files = match
+    rewrite_files_with_tags(files, config.tags, ev.budget) {
+    Ok(fs) => fs
+    Err(err) => return Bottom([err])
+  }
+  if eff_files.length() == 1 {
     let scope = ev.new_scope(None)
-    match ev.register_file_imports(scope, files[0]) {
+    match ev.register_file_imports(scope, eff_files[0]) {
       Err(v) => return v
       Ok(_) => ()
     }
-    return ev.eval_struct_decls_in_scope(scope, files[0].decls, None)
+    return ev.eval_struct_decls_in_scope(scope, eff_files[0].decls, None)
   }
-  ev.eval_files_impl(files)
+  ev.eval_files_impl(eff_files)
 }
 
 ///|
@@ -1662,7 +1686,12 @@ pub fn eval_files_expr_with_config(
     Err(v) => return v
     Ok(_) => ()
   }
-  ev.eval_files_expr_impl(files, expr)
+  let eff_files = match
+    rewrite_files_with_tags(files, config.tags, ev.budget) {
+    Ok(fs) => fs
+    Err(err) => return Bottom([err])
+  }
+  ev.eval_files_expr_impl(eff_files, expr)
 }
 
 ///|

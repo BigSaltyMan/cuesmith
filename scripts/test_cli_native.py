@@ -2015,6 +2015,118 @@ def test_graph_command(binary: Path, tmp: Path) -> None:
     )
 
 
+def test_tags_and_direct_schema_vet(binary: Path, tmp: Path) -> None:
+    tag_dir = tmp / "tags_and_vet"
+    tag_dir.mkdir()
+
+    # 1. Explicit @tag injection via -t / --inject across eval, def, export, vet
+    cfg_cue = tag_dir / "cfg.cue"
+    cfg_cue.write_bytes(
+        b'env: *"dev" | string @tag(env,short=prod|staging)\n'
+        b"port: int & >0 @tag(port,type=int)\n"
+        b"tls: *false | bool @tag(tls,type=bool)\n"
+    )
+    pe = run_cli(
+        binary,
+        ["eval", "--out", "json", "-t", "prod", "-t", "port=8443", "--inject", "tls", str(cfg_cue)],
+        cwd=tag_dir,
+    )
+    assert pe.returncode == 0, pe.stderr
+    assert_lf_only(pe.stdout, "eval -t")
+    payload = json.loads(pe.stdout.decode("utf-8"))
+    assert payload == {"env": "prod", "port": 8443, "tls": True}, payload
+
+    px = run_cli(
+        binary,
+        ["export", "-t", "staging", "-t", "port=9000", str(cfg_cue)],
+        cwd=tag_dir,
+    )
+    assert px.returncode == 0, px.stderr
+    assert json.loads(px.stdout.decode("utf-8")) == {
+        "env": "staging",
+        "port": 9000,
+        "tls": False,
+    }
+
+    p_bad_tag = run_cli(binary, ["eval", "-t", "port=bad", str(cfg_cue)], cwd=tag_dir)
+    assert p_bad_tag.returncode == 1, f"expected bad tag int exit 1, got {p_bad_tag.returncode}"
+
+    # 2. Direct JSON Schema vet (auto detection and explicit --schema-format json-schema)
+    pay_schema = tag_dir / "payment.schema.json"
+    pay_schema.write_bytes(
+        json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "propertyNames": {"pattern": "^[a-z_]+$"},
+                "properties": {
+                    "credit_card": {"type": ["string", "null"]},
+                    "billing_address": {"type": "string"},
+                },
+                "if": {"properties": {"credit_card": {"type": "string"}}, "required": ["credit_card"]},
+                "then": {"required": ["billing_address"]},
+            }
+        ).encode("utf-8")
+    )
+    pay_ok = tag_dir / "pay_ok.json"
+    pay_ok.write_bytes(b'{"credit_card": null}\n')
+    pay_bad = tag_dir / "pay_bad.json"
+    pay_bad.write_bytes(b'{"credit_card": "4111-1111"}\n')
+    pay_bad_key = tag_dir / "pay_bad_key.json"
+    pay_bad_key.write_bytes(b'{"creditCard": null}\n')
+
+    assert run_cli(binary, ["vet", str(pay_schema), str(pay_ok)], cwd=tag_dir).returncode == 0
+    assert run_cli(binary, ["vet", str(pay_schema), str(pay_bad)], cwd=tag_dir).returncode == 1
+    assert run_cli(binary, ["vet", str(pay_schema), str(pay_bad_key)], cwd=tag_dir).returncode == 1
+    assert (
+        run_cli(
+            binary,
+            ["vet", "--schema-format", "json-schema", str(pay_schema), str(pay_ok)],
+            cwd=tag_dir,
+        ).returncode
+        == 0
+    )
+
+    # 3. Direct OpenAPI vet (auto single schema & explicit --schema-format openapi -d #Order)
+    oa_yaml = tag_dir / "api.yaml"
+    oa_yaml.write_bytes(
+        b"openapi: '3.1.0'\n"
+        b"components:\n"
+        b"  schemas:\n"
+        b"    Order:\n"
+        b"      type: object\n"
+        b"      required: [id, items]\n"
+        b"      properties:\n"
+        b"        id: { type: integer, minimum: 1 }\n"
+        b"        items: { type: array, contains: { type: string }, minContains: 1 }\n"
+        b"    Other:\n"
+        b"      type: object\n"
+    )
+    ord_ok = tag_dir / "ord_ok.json"
+    ord_ok.write_bytes(b'{"id": 10, "items": [1, "sku-1"]}\n')
+    ord_bad = tag_dir / "ord_bad.json"
+    ord_bad.write_bytes(b'{"id": 10, "items": [1, 2]}\n')
+    assert (
+        run_cli(
+            binary,
+            ["vet", "--schema-format", "openapi", "-d", "#Order", str(oa_yaml), str(ord_ok)],
+            cwd=tag_dir,
+        ).returncode
+        == 0
+    )
+    assert (
+        run_cli(
+            binary,
+            ["vet", "-d", "#Order", str(oa_yaml), str(ord_bad)],
+            cwd=tag_dir,
+        ).returncode
+        == 1
+    )
+    assert (
+        run_cli(binary, ["vet", str(oa_yaml), str(ord_ok)], cwd=tag_dir).returncode == 1
+    )
+
+
 def main() -> int:
     binary = build_native_cli()
     tests = [
@@ -2030,6 +2142,7 @@ def main() -> int:
         test_trim_command,
         test_diff_schema_command,
         test_graph_command,
+        test_tags_and_direct_schema_vet,
     ]
     with tempfile.TemporaryDirectory(prefix="cuesmith_cli_e2e_") as td:
         tmp = Path(td)

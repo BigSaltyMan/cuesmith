@@ -6,7 +6,9 @@ import {
 }
 
 // Values
-pub fn default_eval_config(limits? : @eval.EvalLimits) -> @eval.EvalConfig
+pub fn default_eval_config(limits? : @eval.EvalLimits, tags? : Map[String, String?]) -> @eval.EvalConfig
+
+pub fn eval_csv_call(String, Array[@eval.Value], @eval.EvalBudget) -> @eval.Value?
 
 pub fn eval_encoding_call(String, String, Array[@eval.Value], @eval.EvalBudget, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> @eval.Value?
 
@@ -21,6 +23,12 @@ pub fn eval_math_value(String, @eval.EvalBudget) -> @eval.Value?
 pub fn eval_net_time_regexp_call(String, String, Array[@eval.Value], @eval.EvalBudget) -> @eval.Value?
 
 pub fn eval_net_time_regexp_value(String, String, @eval.EvalBudget) -> @eval.Value?
+
+pub fn eval_path_call(String, Array[@eval.Value], @eval.EvalBudget) -> @eval.Value?
+
+pub fn eval_path_value(String, @eval.EvalBudget) -> @eval.Value?
+
+pub fn eval_strconv_call(String, Array[@eval.Value], @eval.EvalBudget) -> @eval.Value?
 
 pub fn eval_strings_call(String, Array[@eval.Value], @eval.EvalBudget) -> @eval.Value?
 

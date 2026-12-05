@@ -76,11 +76,15 @@ pub fn validate_builtin(
 ///|
 /// Returns the default `@eval.EvalConfig` wired with the unified CueSmith
 /// standard library resolvers and validator callback.
-pub fn default_eval_config(limits? : @eval.EvalLimits) -> @eval.EvalConfig {
+pub fn default_eval_config(
+  limits? : @eval.EvalLimits,
+  tags~ : Map[String, String?] = Map([]),
+) -> @eval.EvalConfig {
   @eval.EvalConfig::new(
     limits?,
     pkg_resolver=resolve_call,
     pkg_value_resolver=resolve_value,
     validator_resolver=validate_builtin,
+    tags~,
   )
 }

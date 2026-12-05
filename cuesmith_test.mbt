@@ -794,3 +794,23 @@ test "root facade propertyNames, contains/minContains/maxContains, list.MatchN, 
   )
   assert_true(pat_bad is Err(_))
 }
+
+///|
+test "root facade @tag injection and direct vet_json_schema" {
+  let cue =
+    #|env: *"dev" | string @tag(env,short=prod|staging)
+    #|port: int & >0 @tag(port,type=int)
+    #|tls: *false | bool @tag(tls,type=bool)
+  let out = @cuesmith.export_json(
+    [cue],
+    tags=Map::from_array([("prod", None), ("port", Some("8443")), ("tls", None)]),
+  ).unwrap()
+  assert_true(out.contains("\"env\":\"prod\""))
+  assert_true(out.contains("\"port\":8443"))
+  assert_true(out.contains("\"tls\":true"))
+
+  let js_sch =
+    #|{"type":"object","required":["port"],"properties":{"port":{"type":"integer","minimum":1}}}
+  assert_true(@cuesmith.vet_json_schema(js_sch, "{\"port\": 8080}") is Ok(_))
+  assert_true(@cuesmith.vet_json_schema(js_sch, "{\"port\": 0}") is Err(_))
+}

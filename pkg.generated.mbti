@@ -18,19 +18,19 @@ pub fn diff_schema(String, String, options? : @compat.DiffOptions) -> Result[@co
 
 pub fn diff_schema_values(@eval.Value, @eval.Value, old_label? : String, new_label? : String, limits? : @eval.EvalLimits) -> Result[@compat.CompatReport, Array[@eval.CueError]]
 
-pub fn eval(String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+pub fn eval(String, limits? : @eval.EvalLimits, tags? : Map[String, String?]) -> Result[@eval.Value, Array[@eval.CueError]]
 
-pub fn eval_all(Array[String], limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+pub fn eval_all(Array[String], limits? : @eval.EvalLimits, tags? : Map[String, String?]) -> Result[@eval.Value, Array[@eval.CueError]]
 
 pub fn eval_memory_module(Array[(String, String)], target_dir? : String, pkg_name? : String, expr? : @syntax.Expr, limits? : @modsys.ModLimits) -> Result[@eval.Value, Array[@modsys.ModError]]
 
 pub fn eval_module_package(@modsys.ModuleFs, String, pkg_name? : String, expr? : @syntax.Expr, cwd? : String, limits? : @modsys.ModLimits) -> Result[@eval.Value, Array[@modsys.ModError]]
 
-pub fn export_json(Array[String], limits? : @eval.EvalLimits, indent? : Int32) -> Result[String, Array[@eval.CueError]]
+pub fn export_json(Array[String], limits? : @eval.EvalLimits, indent? : Int32, tags? : Map[String, String?]) -> Result[String, Array[@eval.CueError]]
 
 pub fn export_json_schema(String, def_name? : String, limits? : @eval.EvalLimits, indent? : Int32) -> Result[String, Array[@eval.CueError]]
 
-pub fn export_yaml(Array[String], limits? : @eval.EvalLimits) -> Result[String, Array[@eval.CueError]]
+pub fn export_yaml(Array[String], limits? : @eval.EvalLimits, tags? : Map[String, String?]) -> Result[String, Array[@eval.CueError]]
 
 pub fn format(String) -> Result[String, @syntax.SyntaxError]
 
@@ -66,11 +66,13 @@ pub fn trim(String, path? : String, options? : @trim.TrimOptions) -> Result[@tri
 
 pub fn trim_against_schema(String, String, data_path? : String, options? : @trim.TrimOptions) -> Result[@trim.TrimFileResult, Array[@trim.TrimError]]
 
-pub fn vet(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+pub fn vet(String, String, def_name? : String, limits? : @eval.EvalLimits, tags? : Map[String, String?]) -> Result[@eval.Value, Array[@eval.CueError]]
 
-pub fn vet_json(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+pub fn vet_json(String, String, def_name? : String, limits? : @eval.EvalLimits, tags? : Map[String, String?]) -> Result[@eval.Value, Array[@eval.CueError]]
 
-pub fn vet_yaml(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
+pub fn vet_json_schema(String, String, def_name? : String, is_yaml_data? : Bool, limits? : @eval.EvalLimits, tags? : Map[String, String?]) -> Result[@eval.Value, Array[@eval.CueError]]
+
+pub fn vet_yaml(String, String, def_name? : String, limits? : @eval.EvalLimits, tags? : Map[String, String?]) -> Result[@eval.Value, Array[@eval.CueError]]
 
 // Errors
 

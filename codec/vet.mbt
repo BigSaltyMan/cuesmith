@@ -286,6 +286,45 @@ pub fn vet_yaml(
 }
 
 ///|
+/// Validates strict JSON or YAML `data` directly against a JSON Schema document
+/// (`Draft-07` or `Draft 2020-12`) compiled in-memory with `config`.
+pub fn vet_json_schema_with_config(
+  schema_json : String,
+  data : String,
+  config : @eval.EvalConfig,
+  def_name~ : String = "#Schema",
+  is_yaml_data~ : Bool = false,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  let compiled_cue = match
+    import_json_schema(schema_json, def_name~, limits=config.limits) {
+    Ok(c) => c
+    Err(errs) => return Err(errs)
+  }
+  if is_yaml_data {
+    vet_yaml_with_config(compiled_cue, data, config, def_name~)
+  } else {
+    vet_json_with_config(compiled_cue, data, config, def_name~)
+  }
+}
+
+///|
+/// Validates strict JSON `json_data` directly against a JSON Schema document.
+pub fn vet_json_schema(
+  schema_json : String,
+  json_data : String,
+  def_name~ : String = "#Schema",
+  limits? : @eval.EvalLimits,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
+  vet_json_schema_with_config(
+    schema_json,
+    json_data,
+    @eval.EvalConfig::new(limits=eff_limits),
+    def_name~,
+  )
+}
+
+///|
 /// Evaluates and unifies one or more CUE source strings using an explicit
 /// `EvalConfig`, then exports the concretized result to deterministic RFC 8259
 /// JSON text.

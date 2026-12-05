@@ -20,7 +20,7 @@ pub fn bottom_err(CueErrorKind, String, span? : @syntax.Span) -> Value
 
 pub fn ceil_to_bigint(Double) -> @bigint.BigInt
 
-pub fn check_struct_closedness(StructValue, EvalBudget) -> Value
+pub fn check_struct_closedness(StructValue, EvalBudget, validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> Value
 
 pub fn close_value(Value, EvalBudget) -> Value
 
@@ -120,9 +120,9 @@ pub fn subsumes(Value, Value, EvalBudget) -> Result[Bool, CueError]
 
 pub fn subsumes_with_options(Value, Value, EvalBudget, options? : SubsumesOptions, validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> Result[Bool, CueError]
 
-pub fn unify(Value, Value, EvalBudget) -> Value
+pub fn unify(Value, Value, EvalBudget, validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> Value
 
-pub fn unify_disjunction(Value, Value, EvalBudget) -> Value
+pub fn unify_disjunction(Value, Value, EvalBudget, validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> Value
 
 pub fn validate_constraints_value(Value, Array[ValidatorConstraint], EvalBudget, validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> Result[Value, Array[CueError]]
 
@@ -276,11 +276,13 @@ pub(all) struct EvalConfig {
   pkg_value_resolver : ((String, String, EvalBudget) -> Value?)?
   validator_resolver : ((String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult)?
   package_deps : Array[PackageUnit]
+  tags : Map[String, String?]
 }
 pub fn EvalConfig::default() -> Self
 pub fn EvalConfig::from_options(EvalOptions) -> Self
-pub fn EvalConfig::new(limits? : EvalLimits, pkg_resolver? : (String, String, Array[Value], EvalBudget) -> Value?, pkg_value_resolver? : (String, String, EvalBudget) -> Value?, validator_resolver? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult, package_deps? : Array[PackageUnit]) -> Self
+pub fn EvalConfig::new(limits? : EvalLimits, pkg_resolver? : (String, String, Array[Value], EvalBudget) -> Value?, pkg_value_resolver? : (String, String, EvalBudget) -> Value?, validator_resolver? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult, package_deps? : Array[PackageUnit], tags? : Map[String, String?]) -> Self
 pub fn EvalConfig::with_package_deps(Self, Array[PackageUnit]) -> Self
+pub fn EvalConfig::with_tags(Self, Map[String, String?]) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) struct EvalLimits {
