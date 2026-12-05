@@ -1888,6 +1888,51 @@ fn collect_all_prop_names(
               }
             _ => ()
           }
+        } else if k == "dependentRequired" {
+          match v {
+            JObject(deps, _, _) =>
+              for de in deps {
+                out[de.0] = true
+                match de.1 {
+                  JArray(reqs, _) =>
+                    for r in reqs {
+                      match r {
+                        JString(s, _) => out[s] = true
+                        _ => ()
+                      }
+                    }
+                  _ => ()
+                }
+              }
+            _ => ()
+          }
+        } else if k == "dependentSchemas" {
+          match v {
+            JObject(deps, _, _) =>
+              for de in deps {
+                out[de.0] = true
+                collect_all_prop_names(de.1, out, budget)
+              }
+            _ => ()
+          }
+        } else if k == "dependencies" {
+          match v {
+            JObject(deps, _, _) =>
+              for de in deps {
+                out[de.0] = true
+                match de.1 {
+                  JArray(reqs, _) =>
+                    for r in reqs {
+                      match r {
+                        JString(s, _) => out[s] = true
+                        _ => ()
+                      }
+                    }
+                  _ => collect_all_prop_names(de.1, out, budget)
+                }
+              }
+            _ => ()
+          }
         } else if k == "$defs" || k == "definitions" || k == "patternProperties" {
           // Map-of-schemas keywords: keys are definition names or regexes,
           // NOT schema keywords (e.g. `$defs.required` is a schema, not `required`!).

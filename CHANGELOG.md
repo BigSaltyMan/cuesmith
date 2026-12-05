@@ -4,6 +4,19 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added & Changed
+
+- **Arbitrary-Precision Base-10 `Decimal` Engine (`eval/decimal.mbt`, `eval/`, `codec/`, `builtins/`)**:
+  - Replaced IEEE-754 `Double` runtime evaluation with exact normalized `Decimal { coeff: BigInt, exp: Int32 }` (`DECIMAL_DIV_PRECISION = 24` half-even division aligned with Go CUE `apd.Decimal`, bounded `|exp| <= 100_000`, `DECIMAL_MAX_SCALE_OP = 4096`), eliminating precision loss on high-precision conflicts (`1.00000000000000001 & 1.00000000000000002`, `9007199254740993.0 & 9007199254740992.0`), exact decimal arithmetic (`0.1 + 0.2 == 0.3`), and `math.MultipleOf` / JSON Schema `multipleOf`.
+  - Updated `Value::Float(Decimal)` and `NumValue::Float(Decimal)` in `eval/pkg.generated.mbti` (retaining `Value::float(Double)` / `NumValue::float(Double)` compatibility helpers) and allowed unsatisfiable lattice conflicts (`_|_`) inside `matchN` closed literal pattern lists.
+- **JSON Schema Dependent & Conditional Keywords (`codec/json_schema.mbt`)**:
+  - Implemented Draft 2020-12 `dependentRequired` and `dependentSchemas`, Draft-07 `dependencies` (array & schema forms), and `if`/`then`/`else` conditionals (both dialects) with strict dialect checks, `null`-valued trigger handling, `matchN` shadowing guards, unguarded `$ref` cycle checks inside `dependentSchemas`, and O(N) hoisted `if` compilation.
+- **Documentation, Oracle Vectors & Web IDE Showcase**:
+  - Calibrated `docs/language-support.md`, `docs/architecture.md`, `docs/builtins.md`, `docs/cli.md`, `README.md`, and `README.zh-CN.md` with an explicit Target Compatibility Scope & Final Delivery Roadmap plus reproducible CLI case studies.
+  - Added `eval/decimal_test.mbt` and 4 new `scope: "common"` oracle vectors (`303 -> 307`: `280 common`, `22 cuesmith_ext`, `5 known_diff`), and added High-Precision Decimal & Dependent/Conditional Payment Schema showcase presets to `examples/web-ide/`.
+
 ## [0.1.2] - 2026-12-04
 
 ### Fixed & Changed

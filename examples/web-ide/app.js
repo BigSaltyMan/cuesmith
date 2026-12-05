@@ -594,6 +594,23 @@ server: {
 }
 `,
   },
+
+  decimal: {
+    left: `// Arbitrary-precision base-10 Decimal (never collapses via IEEE-754 Double)
+import "math"
+
+rate:     1.00000000000000001
+bigFloat: 9007199254740993.0
+sumEq:    (0.1 + 0.2) == 0.3
+price:    math.MultipleOf(0.01) & 10000000000000000.01
+`,
+    right: `// Different at 17th fractional digit / > 2^53: detects exact ValueConflict
+rate:     1.00000000000000002
+bigFloat: 9007199254740992.0
+sumEq:    true
+price:    10000000000000000.01
+`,
+  },
 };
 
 const SAMPLE_JSON_SCHEMA = `{
@@ -658,6 +675,31 @@ const SAMPLE_SCHEMA_DATA = `{
     "tls": true
   },
   "tags": ["payments", "tier-1"]
+}`;
+
+const SAMPLE_PAYMENT_SCHEMA = `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PaymentDependentConditional",
+  "type": "object",
+  "properties": {
+    "country": { "type": "string" },
+    "postal_code": { "type": "string" },
+    "credit_card": { "type": ["string", "null"] },
+    "billing_address": { "type": "string" }
+  },
+  "required": ["country", "postal_code"],
+  "dependentRequired": {
+    "credit_card": ["billing_address"]
+  },
+  "if": { "properties": { "country": { "const": "US" } } },
+  "then": { "properties": { "postal_code": { "pattern": "^[0-9]{5}$" } } },
+  "else": { "properties": { "postal_code": { "pattern": "^[A-Z][0-9][A-Z]$" } } }
+}`;
+
+const SAMPLE_PAYMENT_DATA = `{
+  "country": "US",
+  "postal_code": "94043",
+  "credit_card": null
 }`;
 
 // ============================================================================
@@ -3449,6 +3491,14 @@ $("btn-schema-sample").addEventListener("click", () => {
   setEditorValue("jsonSchema", schemaJsonEl, SAMPLE_JSON_SCHEMA);
   runImportJsonSchema();
 });
+const btnSchemaDepEl = document.getElementById("btn-schema-sample-dependent");
+if (btnSchemaDepEl) {
+  btnSchemaDepEl.addEventListener("click", () => {
+    setEditorValue("schemaDefName", schemaDefNameEl, "#Payment");
+    setEditorValue("jsonSchema", schemaJsonEl, SAMPLE_PAYMENT_SCHEMA);
+    runImportJsonSchema();
+  });
+}
 $("btn-schema-fmt-cue").addEventListener("click", async () => {
   const startRev = revs.cueSchema;
   const resp = await client.call("schema-fmt", "format_cue", {
@@ -3490,7 +3540,11 @@ $("btn-load-into-vet").addEventListener("click", () => {
   setEditorValue(
     "vetData",
     vetDataEl,
-    def === "#ServiceManifest" ? SAMPLE_SCHEMA_DATA : "{\n  \n}",
+    def === "#ServiceManifest"
+      ? SAMPLE_SCHEMA_DATA
+      : def === "#Payment"
+        ? SAMPLE_PAYMENT_DATA
+        : "{\n  \n}",
   );
   vetExprEl.value = "";
   updateDataHeading();

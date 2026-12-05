@@ -551,6 +551,11 @@ pub fn Decimal::div(
   let abs_b = if other.coeff < zero { -other.coeff } else { other.coeff }
   let len_a = abs_a.to_string().length()
   let len_b = abs_b.to_string().length()
+  if len_a > DECIMAL_MAX_SCALE_OP || len_b > DECIMAL_MAX_SCALE_OP {
+    return Err(
+      "decimal div: operand digit count exceeds limit (\{DECIMAL_MAX_SCALE_OP})",
+    )
+  }
   // Target shift k so that floor((abs_a * 10^k) / abs_b) has >= prec digits.
   if prec > DECIMAL_MAX_SCALE_OP {
     return Err(
@@ -560,6 +565,11 @@ pub fn Decimal::div(
   let mut k = prec + (len_b - len_a) + 1
   if k < 0 {
     k = 0
+  }
+  if k > DECIMAL_MAX_SCALE_OP {
+    return Err(
+      "decimal div: scale shift (\{k}) exceeds limit (\{DECIMAL_MAX_SCALE_OP})",
+    )
   }
   let num = abs_a * dec_pow10(k)
   let mut q = num / abs_b
@@ -572,6 +582,11 @@ pub fn Decimal::div(
   let q_len = q.to_string().length()
   if q_len > prec {
     let extra = q_len - prec
+    if extra > DECIMAL_MAX_SCALE_OP {
+      return Err(
+        "decimal div: extra rounding scale (\{extra}) exceeds limit (\{DECIMAL_MAX_SCALE_OP})",
+      )
+    }
     let div_extra = dec_pow10(extra)
     // Combine remainder from exact quotient `(abs_a * 10^k) = q_full * abs_b + rem`:
     // Exact division by `abs_b * div_extra` avoids double rounding!

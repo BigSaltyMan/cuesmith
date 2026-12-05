@@ -1,6 +1,6 @@
 # Built-in Functions and Standard Library Reference
 
-This document is the source-verified reference for every global built-in function (`eval/eval.mbt`) and standard library package (`builtins/`) implemented in CueSmith (`BigSaltyMan/cuesmith` v0.1.2).
+This document is the source-verified reference for every global built-in function (`eval/eval.mbt`) and standard library package (`builtins/`) implemented in CueSmith (`BigSaltyMan/cuesmith`).
 
 All standard library packages are wired automatically when using the root facade (`@cuesmith.eval`, `@cuesmith.eval_all`, `@cuesmith.vet*`, `@cuesmith.export*`), the CLI (`cuesmith`), or `@builtins.default_eval_config(limits?)`.
 
@@ -161,13 +161,13 @@ sub:    list.Slice(["a", "b", "c", "d"], 1, 3)     // ["b", "c"]
 
 | Symbol | Signature | Kind | Semantics & Notes |
 | --- | --- | --- | --- |
-| `math.Abs` | `(x: number) -> int \| float` | Function | Preserves exact arbitrary-precision `int` for `int` inputs and finite `float` for `float` inputs. |
-| `math.Ceil` | `(x: number) -> int` | Function | Ceiling rounded toward `+Inf`, returned as exact `BigInt`. |
-| `math.Floor` | `(x: number) -> int` | Function | Floor rounded toward `-Inf`, returned as exact `BigInt`. |
-| `math.Round` | `(x: number) -> int` | Function | Rounds to nearest integer with ties away from zero (matching Go `math.Round`), returned as exact `BigInt`. |
-| `math.Pow` | `(x: number, y: number) -> float` | Function | Exponentiation `x^y` as finite IEEE-754 `Double`. Overflow, `NaN`, or negative base with non-integer exponent yields `InvalidOp`. |
-| `math.Sqrt` | `(x: number) -> float` | Function | Square root as finite IEEE-754 `Double`. Negative `x` yields `InvalidOp`. |
-| `math.MultipleOf` | `(m: number) -> validator(number)` | Validator | Requires non-zero `m`. Uses exact `BigInt` modulo for `(Int, Int)` and exact `BigInt` decimal scaling (parsed from finite `Double::to_string()`, scale diff bounded by `min(max_output_bytes, 4096)`) when either operand is `Float`. |
+| `math.Abs` | `(x: number) -> int \| float` | Function | Preserves exact arbitrary-precision `int` for `int` inputs and exact base-10 `Decimal` `float` for `float` inputs. |
+| `math.Ceil` | `(x: number) -> int` | Function | Exact ceiling on `Decimal` toward `+Inf`, returned as `BigInt`. |
+| `math.Floor` | `(x: number) -> int` | Function | Exact floor on `Decimal` toward `-Inf`, returned as `BigInt`. |
+| `math.Round` | `(x: number) -> int` | Function | Exact half-away-from-zero rounding on `Decimal` (matching Go `math.Round`), returned as `BigInt`. |
+| `math.Pow` | `(x: number, y: number) -> float` | Function | Exponentiation `x^y` (exact integer powers or finite `Double` approximation converted to `Decimal`). Overflow, `NaN`, or negative base with non-integer exponent yields `InvalidOp`. |
+| `math.Sqrt` | `(x: number) -> float` | Function | Square root (finite `Double` approximation converted to `Decimal`). Negative `x` yields `InvalidOp`. |
+| `math.MultipleOf` | `(m: number) -> validator(number)` | Validator | Requires non-zero `m`. Uses exact `BigInt` modulo for `(Int, Int)` and exact `Decimal` (`coeff`/`exp`) integer scaling (scale diff bounded by `min(max_output_bytes, 4096)`) when either operand is `Float` — preserving arbitrary decimal precision without IEEE-754 rounding. |
 
 ```cue
 import "math"

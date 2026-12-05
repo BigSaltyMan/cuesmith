@@ -134,7 +134,7 @@ pub(all) enum Value {
   Bool(Bool)
   NumKind(NumBounds)
   Int(BigInt)
-  Float(Double)
+  Float(Decimal)
   StringKind(StringBounds, RegexConstraints)
   String(String)
   BytesKind(BytesBounds)
@@ -148,9 +148,9 @@ pub(all) enum Value {
 
 ### Key Design Properties
 
-1. **Exact vs. Floating Numeric Representation**:
-   - Concrete integers use arbitrary-precision `BigInt`; floats use validated finite IEEE-754 `Double` (`Value::float` rejects `NaN`/`±Inf` and normalizes `-0.0` to `0.0`).
-   - `NumBounds` tracks `(kind: Number | Int | Float, lower, upper, excluded)` and performs exact cross-type comparison (`compare_num(Int, Float)`) plus integer tightening (`ceil_to_bigint` / `floor_to_bigint`), so `int & >1.2 & <1.8` immediately simplifies to `Bottom(BoundsConflict)`.
+1. **Exact Arbitrary-Precision Numeric Representation (`eval/decimal.mbt`)**:
+   - Concrete integers use arbitrary-precision `BigInt`; floats use normalized arbitrary-precision base-10 `Decimal { coeff: BigInt, exp: Int32 }` (`Value::decimal` / `Value::float` reject `NaN`/`±Inf`, normalize `-0.0` to `0.0`, bound exponents to `[DECIMAL_MIN_EXP, DECIMAL_MAX_EXP]` = `[-100_000, 100_000]` and scale ops to `DECIMAL_MAX_SCALE_OP = 4096`, and round `/` half-to-even at `DECIMAL_DIV_PRECISION = 24` significant digits aligned with Go CUE `apd.Decimal`).
+   - `NumBounds` tracks `(kind: Number | Int | Float, lower, upper, excluded)` and performs O(1)-magnitude cross-type comparison (`compare_num(Int, Float)`) without allocating `pow10`, plus exact integer tightening (`Decimal::{floor, ceil}`), so `int & >1.00000000000000001 & <1.99999999999999999` immediately simplifies to `Bottom(BoundsConflict)`.
 2. **Canonical Structural Ordering (`write_value_key`)**:
    - Struct fields are normalized in deterministic `(IdentKind, name)` order; patterns, closedness rules, disjunction branches, and errors are sorted and deduplicated via canonical keys (`StructValue::normalized`, `dedup_sorted_errors`).
    - This makes unification (`&`) structurally commutative, associative, and idempotent without depending on declaration order.

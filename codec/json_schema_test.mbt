@@ -3338,3 +3338,48 @@ test "import_json_schema if/then/else conditionals, shadowing, and O(N) nesting"
       fail("nested depth-12 if/then/else blew up: \{format_errs(errs)}")
   }
 }
+
+///|
+test "import_json_schema dependentRequired/dependentSchemas property name collision and keyword trigger guards" {
+  // 1. Trigger/required keys named "math" and "strings" must alias stdlib imports cleanly
+  let shadow_deps =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "math": {"type": "number", "multipleOf": 0.01},
+    #|    "strings": {"type": "string", "minLength": 2}
+    #|  },
+    #|  "dependentRequired": {
+    #|    "math": ["strings"]
+    #|  }
+    #|}
+  let cue_shadow = match @codec.import_json_schema(shadow_deps) {
+    Ok(s) => s
+    Err(errs) =>
+      fail(
+        "expected shadowed import_json_schema to succeed: \{format_errs(errs)}",
+      )
+  }
+  assert_true(cue_shadow.contains("std_math_1 \"math\""))
+  assert_true(cue_shadow.contains("std_strings_1 \"strings\""))
+  assert_imported_accepts(shadow_deps, "{\"math\": 1.25, \"strings\": \"ok\"}")
+  assert_imported_rejects(shadow_deps, "{\"math\": 1.25}")
+
+  // 2. dependentSchemas trigger key literally named "required" must not confuse pre-scanner
+  let req_key_deps =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "required": {"type": "string"}
+    #|  },
+    #|  "dependentSchemas": {
+    #|    "required": {
+    #|      "properties": {"extra": {"type": "integer"}},
+    #|      "required": ["extra"]
+    #|    }
+    #|  }
+    #|}
+  assert_imported_accepts(req_key_deps, "{}")
+  assert_imported_accepts(req_key_deps, "{\"required\": \"yes\", \"extra\": 1}")
+  assert_imported_rejects(req_key_deps, "{\"required\": \"yes\"}")
+}
