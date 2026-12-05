@@ -2049,7 +2049,10 @@ pub fn validate_determined_constraints(
               }
               None => ()
             }
-            let combined_errs = merge_errors(collect_errors(Struct(out_s)), cerrs)
+            let combined_errs = merge_errors(
+              collect_errors(Struct(out_s)),
+              cerrs,
+            )
             Bottom(dedup_sorted_errors(combined_errs))
           }
           _ => Struct(out_s)

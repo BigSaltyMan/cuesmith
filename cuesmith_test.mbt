@@ -773,9 +773,7 @@ test "root facade propertyNames, contains/minContains/maxContains, list.MatchN, 
     )
     is Ok(_),
   )
-  assert_true(
-    @cuesmith.vet_json(cue, "{\"x\": 1}", def_name="#Cfg") is Err(_),
-  )
+  assert_true(@cuesmith.vet_json(cue, "{\"x\": 1}", def_name="#Cfg") is Err(_))
   assert_true(
     @cuesmith.vet_json(
       cue,

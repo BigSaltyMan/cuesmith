@@ -67,9 +67,7 @@ test "@tag deterministic injection supports string, int, number, bool, and short
   // Invalid @tag option fails closed when tags are supplied
   let bad_attr = @eval.eval_source_with_config(
     "x: int @tag(x,bogus=1)",
-    @eval.EvalConfig::default().with_tags(
-      Map::from_array([("x", Some("1"))]),
-    ),
+    @eval.EvalConfig::default().with_tags(Map::from_array([("x", Some("1"))])),
   )
   assert_true(bad_attr.is_bottom())
   assert_eq(bad_attr.errors()[0].kind, InvalidArg)

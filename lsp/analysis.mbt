@@ -4461,7 +4461,7 @@ fn expr_is_hint_worthy(expr : @syntax.Expr) -> Bool {
 }
 
 ///|
-fn compact_single_line_hint(raw : String, max_chars : Int) -> String {
+fn compact_single_line_hint(raw : String, max_chars : Int32) -> String {
   let sb = StringBuilder()
   let mut prev_space = false
   let mut has_output = false
@@ -4611,8 +4611,7 @@ fn collect_inlay_hints_in_decls(
           match leaf {
             Some(fl) => {
               let label_range = unit.line_index.span_to_range(fl.label.span())
-              if ranges_overlap(label_range, range) &&
-                expr_is_hint_worthy(expr) {
+              if ranges_overlap(label_range, range) && expr_is_hint_worthy(expr) {
                 match lookup_eval_path(eval_root, cur_path) {
                   Some((val, _)) =>
                     match format_inlay_hint_label(val, limits) {

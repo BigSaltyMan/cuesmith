@@ -59,24 +59,27 @@ All subcommands accept `-h` / `--help`, `--flag=value` syntax, and `--` to termi
 Evaluate CUE files, a module package directory (e.g. `./app`, `./multi:alpha`), or stdin in a unified package scope.
 
 ```text
-cuesmith eval [-c|--concrete] [-e|--expression EXPR] [--out cue|json|yaml] [--indent N] [INPUTS...]
+cuesmith eval [-c|--concrete] [-e|--expression EXPR] [-t|--inject K=V|K ...] [--out cue|json|yaml] [--indent N] [INPUTS...]
 ```
 
 - `-c`, `--concrete`: require the evaluated result to be fully concrete (fails with exit code `1` on incomplete values).
 - `-e`, `--expression EXPR`: evaluate a specific CUE expression against the loaded package/files (e.g. `-e "a + b"`, `-e "#Server"`).
+- `-t`, `--inject K=V|K`: deterministically inject values for fields annotated with `@tag(K[,type=string|int|number|bool][,short=...])` (repeatable).
 - `--out cue|json|yaml`: output format (default: `cue`). Choosing `json` or `yaml` implicitly requires concreteness.
 - `--indent N`: non-negative integer indentation width; applies only to `--out json` (default: `2`; `0` produces compact single-line JSON; rejected with exit code `2` for `--out cue` or `--out yaml`).
 - `INPUTS...`: CUE files or a directory/package target (`./app`, `./multi:alpha`); defaults to `-` (stdin) when omitted.
 
 ### `cuesmith vet`
 
-Validate CUE, JSON, or YAML data inputs against CUE schemas or module package targets and check concreteness.
+Validate CUE, JSON, or YAML data inputs against CUE schemas, module package targets, or JSON Schema / OpenAPI documents directly, and check concreteness.
 
 ```text
-cuesmith vet [-d|--schema EXPR] [--json] [INPUTS...]
+cuesmith vet [-d|--schema EXPR] [--schema-format auto|cue|json-schema|openapi] [-t|--inject K=V|K ...] [--json] [INPUTS...]
 ```
 
-- `-d`, `--schema EXPR`: validate data inputs against a specific schema/definition expression (e.g. `-d "#Server"`).
+- `-d`, `--schema EXPR`: validate data inputs against a specific schema/definition expression (e.g. `-d "#Server"`, `-d "#Order"` for OpenAPI `components.schemas`).
+- `--schema-format auto|cue|json-schema|openapi`: control how the first schema input is interpreted (`auto` detects JSON Schema `$schema`/schema keywords or OpenAPI 3.0/3.1 `components.schemas` JSON/YAML and compiles them directly before validating subsequent data inputs).
+- `-t`, `--inject K=V|K`: deterministically inject `@tag(...)` field values (repeatable).
 - `--json`: emit structured validation results as JSON on stdout (see [Structured `--json` Error Schema](#structured---json-error-schema)).
 - `INPUTS...`: at least one file, directory/package target, or `-` is required (missing inputs exit `2`). On success without `--json`, stdout and stderr are silent and exit code is `0`.
 
@@ -85,10 +88,11 @@ cuesmith vet [-d|--schema EXPR] [--json] [INPUTS...]
 Unify CUE packages/files, JSON, and YAML inputs and export concrete data.
 
 ```text
-cuesmith export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [INPUTS...]
+cuesmith export [-e|--expression EXPR] [-t|--inject K=V|K ...] [--out json|yaml|cue] [--indent N] [INPUTS...]
 ```
 
 - `-e`, `--expression EXPR`: extract and export a specific CUE expression.
+- `-t`, `--inject K=V|K`: deterministically inject `@tag(...)` field values (repeatable).
 - `--out json|yaml|cue`: output format (default: `json`). Always enforces concreteness.
 - `--indent N`: non-negative integer indentation width; applies only to `--out json` (default: `2`; `0` emits compact single-line JSON; rejected with exit code `2` for `--out cue` or `--out yaml`).
 - `INPUTS...`: CUE directory/package target or CUE/JSON/YAML files; defaults to `-` (stdin) when omitted.
@@ -98,10 +102,11 @@ cuesmith export [-e|--expression EXPR] [--out json|yaml|cue] [--indent N] [INPUT
 Evaluate CUE files or a module package directory and print normalized definitions and constraints with deterministic self-contained stdlib `import` headers so emitted definitions can be re-evaluated standalone.
 
 ```text
-cuesmith def [-e|--expression EXPR] [INPUTS...]
+cuesmith def [-e|--expression EXPR] [-t|--inject K=V|K ...] [INPUTS...]
 ```
 
 - `-e`, `--expression EXPR`: extract a specific definition or expression.
+- `-t`, `--inject K=V|K`: deterministically inject `@tag(...)` field values (repeatable).
 - `INPUTS...`: CUE files or a directory/package target (`./schema`); defaults to `-` (stdin) when omitted.
 
 ### `cuesmith fmt`
@@ -258,14 +263,15 @@ cuesmith lsp
 ```
 
 - Accepts `-h` / `--help` (exit `0`). Any unknown flag or unexpected positional argument is rejected on stderr with exit code `2`.
-- **Supported LSP 3.17 Capabilities (7)**:
+- **Supported LSP 3.17 Capabilities (8)**:
   1. `textDocument/publishDiagnostics`: live syntax, `cue.mod` resolution, and lattice evaluation diagnostics on `didOpen`, incremental/full `didChange` (UTF-16 offsets), and `didSave`; clears diagnostics on `didClose` and re-publishes diagnostics for open sibling files in the same package.
   2. `textDocument/hover`: Markdown hover cards displaying declaration kind (`!` / `?`), evaluated lattice value, resolved default value for disjunctions, and leading `//` doc comments.
   3. `textDocument/definition` & `textDocument/references`: jump-to-definition and reference search within a file, across files in the same package, and across `cue.mod` package imports (honoring `context.includeDeclaration`).
   4. `textDocument/documentSymbol`: hierarchical `DocumentSymbol` outlines for `#Def`, `_hidden`, `let`, and concrete fields.
-  5. `textDocument/completion`: context-aware completions for all 11 stdlib packages (`strings.`, `list.`, `math.`, `struct.`, `encoding/json.`, `encoding/yaml.`, `encoding/base64.`, `encoding/hex.`, `net.`, `time.`, `regexp.`), imported user packages, unfilled schema fields (`!` / `?`), local declarations, and built-in types.
+  5. `textDocument/completion`: context-aware completions for all 14 stdlib packages (`strings.`, `list.`, `math.`, `struct.`, `encoding/json.`, `encoding/yaml.`, `encoding/base64.`, `encoding/hex.`, `encoding/csv.`, `net.`, `time.`, `regexp.`, `strconv.`, `path.`), imported user packages, unfilled schema fields (`!` / `?`), local declarations, and built-in types.
   6. `textDocument/formatting`: canonical, comment-preserving CUE formatting returning a full-document edit when changes are needed (`[]` when already canonical).
   7. `textDocument/codeAction`: proof-verified `"Trim redundant fields"` quick-fix (`@trim`) and `"Format CUE document"` when unformatted.
+  8. `textDocument/inlayHint`: range-filtered compact inline hints showing resolved defaults (`= ...`) or evaluated/constrained values (`: ...`) for computed/referenced/constrained fields.
 - **Multi-file `cue.mod` overlays**: Unsaved open editor buffers are overlaid on top of on-disk workspace files (while preserving symlink rejection checks), updating cross-file diagnostics, navigation, and completions immediately without saving to disk.
 - **Exit code contract**: Exits `0` only when `shutdown` was received before `exit`; exits `1` on `exit` without `shutdown` or malformed/oversized `Content-Length` framing errors.
 - **Editor setup & protocol reference**: See [`examples/editor-lsp/README.md`](../examples/editor-lsp/README.md) (with ready-to-use [`vscode/settings.json`](../examples/editor-lsp/vscode/settings.json) and [`neovim/cuesmith_lsp.lua`](../examples/editor-lsp/neovim/cuesmith_lsp.lua)) and [`testdata/lsp/basic_session.json`](../testdata/lsp/basic_session.json).

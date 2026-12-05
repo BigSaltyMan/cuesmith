@@ -1269,12 +1269,7 @@ fn struct_pattern_covers_closed_rule(
             continue
           }
           let eff_b = match
-            effective_pattern_value_for_key(
-              sb.patterns,
-              fk,
-              budget,
-              validator?,
-            ) {
+            effective_pattern_value_for_key(sb.patterns, fk, budget, validator?) {
             Ok(v) => v
             Err(e) => return Err(e)
           }

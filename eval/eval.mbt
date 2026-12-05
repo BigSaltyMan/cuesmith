@@ -1570,8 +1570,7 @@ pub fn eval_file_with_config(file : @syntax.File, config : EvalConfig) -> Value 
     Err(v) => return v
     Ok(_) => ()
   }
-  let eff_file = match
-    rewrite_file_with_tags(file, config.tags, ev.budget) {
+  let eff_file = match rewrite_file_with_tags(file, config.tags, ev.budget) {
     Ok(f) => f
     Err(err) => return Bottom([err])
   }
@@ -1623,8 +1622,7 @@ pub fn eval_files_with_config(
   if files.is_empty() {
     return Struct(StructValue::normalized([], [], [], false))
   }
-  let eff_files = match
-    rewrite_files_with_tags(files, config.tags, ev.budget) {
+  let eff_files = match rewrite_files_with_tags(files, config.tags, ev.budget) {
     Ok(fs) => fs
     Err(err) => return Bottom([err])
   }
@@ -1686,8 +1684,7 @@ pub fn eval_files_expr_with_config(
     Err(v) => return v
     Ok(_) => ()
   }
-  let eff_files = match
-    rewrite_files_with_tags(files, config.tags, ev.budget) {
+  let eff_files = match rewrite_files_with_tags(files, config.tags, ev.budget) {
     Ok(fs) => fs
     Err(err) => return Bottom([err])
   }
@@ -5278,10 +5275,7 @@ fn Evaluator::eval_call(
           for i, arg in args {
             let av = self.eval_expr_in_scope(scope, arg)
             let is_schema_arg = allow_unsat_matchn_schema &&
-              (
-                (args.length() == 2 && i == 1) ||
-                (args.length() == 3 && i == 2)
-              )
+              ((args.length() == 2 && i == 1) || (args.length() == 3 && i == 2))
             match av {
               Bottom(errs) => {
                 if has_resource_limit_error(errs) {

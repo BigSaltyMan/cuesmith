@@ -182,7 +182,6 @@ test "encoding/csv Decode and Encode RFC 4180 roundtrip and validation" {
     0,
   )
   assert_true(
-    sx_eval_err("import \"encoding/csv\"\nx: csv.Encode([[1, 2]])").length() >
-    0,
+    sx_eval_err("import \"encoding/csv\"\nx: csv.Encode([[1, 2]])").length() > 0,
   )
 }

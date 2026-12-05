@@ -288,8 +288,7 @@ fn csv_encode_rows(
         out_bytes += enc_utf8_string_byte_len(cell_str)
       }
       match budget.check_output_bytes(out_bytes) {
-        Err(e) =>
-          return Err([@eval.CueError::new(ResourceLimit, e.message())])
+        Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
         Ok(_) => ()
       }
     }
@@ -334,8 +333,7 @@ pub fn eval_csv_call(
           ),
         )
       }
-      let text = match
-        enc_expect_text("encoding/csv.Decode", args[0], budget) {
+      let text = match enc_expect_text("encoding/csv.Decode", args[0], budget) {
         Ok(s) => s
         Err(errs) => return Some(Bottom(errs))
       }

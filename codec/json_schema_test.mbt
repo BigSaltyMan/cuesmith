@@ -27,10 +27,7 @@ fn js_test_validate(
             Pass
           } else {
             Fail([
-              @eval.CueError::new(
-                ValueConflict,
-                "string rune length mismatch",
-              ),
+              @eval.CueError::new(ValueConflict, "string rune length mismatch"),
             ])
           }
         }
@@ -47,9 +44,7 @@ fn js_test_validate(
             } else if l.tail is Some(_) {
               Pending
             } else {
-              Fail([
-                @eval.CueError::new(ValueConflict, "too few list items"),
-              ])
+              Fail([@eval.CueError::new(ValueConflict, "too few list items")])
             }
           } else if cnt > lim {
             Fail([@eval.CueError::new(ValueConflict, "too many list items")])
@@ -142,9 +137,7 @@ fn js_test_validate(
                 if (fl % m).is_zero() {
                   Pass
                 } else {
-                  Fail([
-                    @eval.CueError::new(ValueConflict, "not a multiple"),
-                  ])
+                  Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
                 }
               Err(_) =>
                 Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
@@ -483,7 +476,10 @@ test "import_json_schema fails closed on unsupported keywords, invalid ranges, a
     ("{\"dependencies\":{\"a\":[\"b\"]}}", ["dependencies"]),
     ("{\"unevaluatedProperties\":false}", ["unevaluatedProperties"]),
     ("{\"unevaluatedItems\":false}", ["unevaluatedItems"]),
-    ("{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"contains\":{\"type\":\"integer\"},\"minContains\":1}", ["minContains"]),
+    (
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"contains\":{\"type\":\"integer\"},\"minContains\":1}",
+      ["minContains"],
+    ),
     ("{\"contentEncoding\":\"base64\"}", ["contentEncoding"]),
     ("{\"contentSchema\":{\"type\":\"object\"}}", ["contentSchema"]),
     ("{\"$dynamicRef\":\"#meta\"}", ["$dynamicRef"]),
@@ -3471,7 +3467,9 @@ test "import_json_schema propertyNames and contains/minContains/maxContains" {
 
   let pn_false = "{\"propertyNames\": false}"
   assert_imported_accepts(pn_false, "{}")
-  assert_imported_accepts(pn_false, "\"non-object passes when type unspecified\"")
+  assert_imported_accepts(
+    pn_false, "\"non-object passes when type unspecified\"",
+  )
   assert_imported_rejects(pn_false, "{\"a\": 1}")
 
   let pn_true = "{\"type\": \"object\", \"propertyNames\": true}"
@@ -3545,9 +3543,7 @@ test "import_json_schema propertyNames and contains/minContains/maxContains" {
 
   // minContains/maxContains without contains is ignored (type still validated)
   assert_imported_accepts("{\"type\": \"array\", \"minContains\": 5}", "[]")
-  assert_true(
-    @codec.import_json_schema("{\"minContains\": -1}") is Err(_),
-  )
+  assert_true(@codec.import_json_schema("{\"minContains\": -1}") is Err(_))
 
   // Unguarded cycle inside propertyNames fails closed
   match

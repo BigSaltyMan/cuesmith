@@ -20,21 +20,21 @@ fn tag_trim_ws(s : String) -> String {
   let mut start = 0
   let mut end = chars.length()
   while start < end &&
-    (
-      chars[start] == ' ' ||
-      chars[start] == '\t' ||
-      chars[start] == '\r' ||
-      chars[start] == '\n'
-    ) {
+        (
+          chars[start] == ' ' ||
+          chars[start] == '\t' ||
+          chars[start] == '\r' ||
+          chars[start] == '\n'
+        ) {
     start += 1
   }
   while end > start &&
-    (
-      chars[end - 1] == ' ' ||
-      chars[end - 1] == '\t' ||
-      chars[end - 1] == '\r' ||
-      chars[end - 1] == '\n'
-    ) {
+        (
+          chars[end - 1] == ' ' ||
+          chars[end - 1] == '\t' ||
+          chars[end - 1] == '\r' ||
+          chars[end - 1] == '\n'
+        ) {
     end -= 1
   }
   let sb = StringBuilder()
@@ -51,7 +51,9 @@ fn parse_tag_attr_body(
 ) -> Result[ParsedTagAttr, CueError] {
   let parts = body.split(",").map(fn(v) { tag_trim_ws(v.to_owned()) }).collect()
   if parts.is_empty() || parts[0].is_empty() {
-    return Err(CueError::new(InvalidArg, "@tag(...) requires a tag name", span~))
+    return Err(
+      CueError::new(InvalidArg, "@tag(...) requires a tag name", span~),
+    )
   }
   let name = parts[0]
   if name.contains("=") || name.contains("|") {
@@ -115,7 +117,11 @@ fn parse_tag_attr_body(
       let items = raw_shorts.split("|").collect()
       if items.is_empty() {
         return Err(
-          CueError::new(InvalidArg, "empty `short=` list in @tag(\{body})", span~),
+          CueError::new(
+            InvalidArg,
+            "empty `short=` list in @tag(\{body})",
+            span~,
+          ),
         )
       }
       for item in items {
@@ -223,7 +229,13 @@ fn build_tag_injected_expr(
         match parse_int_literal(body) {
           Ok(_) => {
             let lit = @syntax.Expr::Int(body, span)
-            return Ok(if neg { @syntax.Expr::Unary(Minus, lit, span) } else { lit })
+            return Ok(
+              if neg {
+                @syntax.Expr::Unary(Minus, lit, span)
+              } else {
+                lit
+              },
+            )
           }
           Err(_) => ()
         }
@@ -258,7 +270,8 @@ fn resolve_tag_attr_exprs(
   let injected : Array[@syntax.Expr] = []
   match tags.get(parsed.name) {
     Some(Some(raw)) =>
-      match build_tag_injected_expr(raw, parsed.tag_type, parsed.name, attr.span) {
+      match
+        build_tag_injected_expr(raw, parsed.tag_type, parsed.name, attr.span) {
         Ok(e) => injected.push(e)
         Err(err) => return Err(err)
       }
@@ -284,8 +297,7 @@ fn resolve_tag_attr_exprs(
           Ok(e) => injected.push(e)
           Err(err) => return Err(err)
         }
-      Some(Some(sh_val)) if sh == parsed.name =>
-        ignore(sh_val) // already handled above by `parsed.name` lookup
+      Some(Some(sh_val)) if sh == parsed.name => ignore(sh_val) // already handled above by `parsed.name` lookup
       _ => ()
     }
   }

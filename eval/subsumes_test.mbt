@@ -973,7 +973,10 @@ test "subsumes: Constrained validators do not falsely subsume open optional stru
   assert_subsumes(constrained_open_list, open_list, false)
 
   // True singleton concrete closed struct still passes constraint check
-  let closed_singleton = sub_closed_struct([sub_field("credit_card", String("4111")), sub_field("billing_address", String("NYC"))])
+  let closed_singleton = sub_closed_struct([
+    sub_field("credit_card", String("4111")),
+    sub_field("billing_address", String("NYC")),
+  ])
   let constrained_closed_ok = @eval.make_constrained(
     closed_singleton,
     [

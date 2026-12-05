@@ -1647,7 +1647,7 @@ pub fn validate_list_builtin(
           ])
       }
       match cand {
-        List(l) => {
+        List(l) =>
           match lst_count_schema_matches(l.elems, args[1], budget) {
             MatchBottom(errs) => Fail(errs)
             MatchIncomplete => Pending
@@ -1668,7 +1668,6 @@ pub fn validate_list_builtin(
                 }
               }
           }
-        }
         Top | Disjunction(_) => Pending
         Bottom(errs) => Fail(errs)
         _ =>

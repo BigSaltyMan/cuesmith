@@ -23,10 +23,7 @@ fn pth_parse_os(
     String("windows") => Ok(OsWindows)
     Top | StringKind(_, _) | Disjunction(_) =>
       Err(
-        @eval.bottom_err(
-          Incomplete,
-          "path.\{fn_name}: incomplete os argument",
-        ),
+        @eval.bottom_err(Incomplete, "path.\{fn_name}: incomplete os argument"),
       )
     _ =>
       Err(
@@ -111,9 +108,7 @@ fn pth_expect_string_list(
         ),
       )
     _ =>
-      Err(
-        @eval.bottom_err(InvalidArg, "path.\{fn_name}: elem must be a list"),
-      )
+      Err(@eval.bottom_err(InvalidArg, "path.\{fn_name}: elem must be a list"))
   }
 }
 
@@ -144,9 +139,7 @@ fn pth_volume_name_len(path : String, os : PathOs) -> Int32 {
     OsUnix => 0
     OsWindows => {
       let chars = path.to_array()
-      if chars.length() >= 2 &&
-        pth_is_ascii_alpha(chars[0]) &&
-        chars[1] == ':' {
+      if chars.length() >= 2 && pth_is_ascii_alpha(chars[0]) && chars[1] == ':' {
         return 2
       }
       if chars.length() >= 5 &&
@@ -417,7 +410,10 @@ fn pth_split_list(path : String, os : PathOs) -> Array[String] {
 }
 
 ///|
-fn pth_split_clean_parts(clean_path : String, os : PathOs) -> (String, Bool, Array[String]) {
+fn pth_split_clean_parts(
+  clean_path : String,
+  os : PathOs,
+) -> (String, Bool, Array[String]) {
   let vlen = pth_volume_name_len(clean_path, os)
   let chars = clean_path.to_array()
   let vol = pth_slice(chars, 0, vlen)
@@ -584,7 +580,8 @@ fn pth_match_segment(
       }
       if pc == '[' {
         match pth_match_char_class(pat, pi + 1, name[ni], os) {
-          Err(msg) => return Err(@eval.CueError::new(InvalidArg, "path.Match: \{msg}"))
+          Err(msg) =>
+            return Err(@eval.CueError::new(InvalidArg, "path.Match: \{msg}"))
           Ok((true, next_pi)) => {
             pi = next_pi
             ni += 1
@@ -594,7 +591,12 @@ fn pth_match_segment(
         }
       } else if os == OsUnix && pc == '\\' {
         if pi + 1 >= pat.length() {
-          return Err(@eval.CueError::new(InvalidArg, "path.Match: syntax error in pattern"))
+          return Err(
+            @eval.CueError::new(
+              InvalidArg,
+              "path.Match: syntax error in pattern",
+            ),
+          )
         }
         if pat[pi + 1] == name[ni] {
           pi += 2
@@ -623,12 +625,15 @@ fn pth_match_segment(
   while chk < pat.length() {
     if pat[chk] == '[' {
       match pth_match_char_class(pat, chk + 1, ' ', os) {
-        Err(msg) => return Err(@eval.CueError::new(InvalidArg, "path.Match: \{msg}"))
+        Err(msg) =>
+          return Err(@eval.CueError::new(InvalidArg, "path.Match: \{msg}"))
         Ok((_, next_pi)) => chk = next_pi
       }
     } else if os == OsUnix && pat[chk] == '\\' {
       if chk + 1 >= pat.length() {
-        return Err(@eval.CueError::new(InvalidArg, "path.Match: syntax error in pattern"))
+        return Err(
+          @eval.CueError::new(InvalidArg, "path.Match: syntax error in pattern"),
+        )
       }
       chk += 2
     } else {
@@ -659,12 +664,7 @@ fn pth_match(
   }
   for i in 0..<p_segs.length() {
     match
-      pth_match_segment(
-        p_segs[i].to_owned(),
-        n_segs[i].to_owned(),
-        os,
-        budget,
-      ) {
+      pth_match_segment(p_segs[i].to_owned(), n_segs[i].to_owned(), os, budget) {
       Err(e) => return Err(e)
       Ok(false) => {
         for j in (i + 1)..<p_segs.length() {

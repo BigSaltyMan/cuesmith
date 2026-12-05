@@ -13,7 +13,7 @@ flowchart TD
     syntax["syntax\n(lexer, AST, parser, comment-preserving fmt)"]
     eval["eval\n(lattice Value, bounds, unify, disjunction,\nsubsumes, comprehensions, RE2 NFA + UCD 16.0.0, limits)"]
     codec["codec\n(concreteness, strict JSON, YAML 1.2,\nJSON Schema Draft-07/2020-12, OpenAPI 3.0/3.1, format_value)"]
-    builtins["builtins\n(unified registry + 11 stdlib packages)"]
+    builtins["builtins\n(unified registry + 14 stdlib packages)"]
     modsys["modsys\n(ModuleFs, MemoryFs, cue.mod discovery,\nDFS package graph, dep graph Mermaid/DOT/JSON, symlink guards)"]
     trim["trim\n(subsumes-backed redundant field pruning,\nequivalence self-proof, unified_diff)"]
     compat["compat\n(subsumes-backed schema diff,\nCUE / JSON Schema / OpenAPI, text/JSON/Markdown/SARIF 2.1.0)"]
@@ -21,7 +21,7 @@ flowchart TD
     root["BigSaltyMan/cuesmith\n(root facade: cuesmith.mbt)"]
     cli["cli\n(pure 3-target CLI dispatcher + CliIo / LspStdio)"]
     cmd_cli["cmd/cuesmith\n(native executable + io_native.c C11 shim)"]
-    cmd_studio["cmd/studio\n(browser JS/ESM 12-export studio bridge)"]
+    cmd_studio["cmd/studio\n(browser JS/ESM 13-export studio bridge)"]
 
     eval --> syntax
     codec --> eval
@@ -99,7 +99,7 @@ flowchart TD
                           │           │      │ └──┬───┬───┬────┘ │
                           │           │      │    │   │ ┌─▼──────▼───┐
                           │           │      │    │   │ │  builtins  │
-                          │           │      │    │   │ │(11 stdlib) │
+                          │           │      │    │   │ │(14 stdlib) │
                           │           │      │    │   │ └─┬──┬───┬───┘
                           │           │      │    │   │   │  │   │
                           │           │      │    │   │   │ ┌▼───▼──────┐

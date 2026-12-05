@@ -812,7 +812,10 @@ test "list UniqueItems MinItems MaxItems validators" {
       "MatchN",
       [
         ta_int(1),
-        @eval.Value::StringKind(@eval.StringBounds::any(), @eval.RegexConstraints::empty()),
+        @eval.Value::StringKind(
+          @eval.StringBounds::any(),
+          @eval.RegexConstraints::empty(),
+        ),
       ],
       List({ elems: [ta_int(1), String("ok")], tail: None, }),
       b,
@@ -824,7 +827,10 @@ test "list UniqueItems MinItems MaxItems validators" {
       "MatchN",
       [
         ta_int(2),
-        @eval.Value::StringKind(@eval.StringBounds::any(), @eval.RegexConstraints::empty()),
+        @eval.Value::StringKind(
+          @eval.StringBounds::any(),
+          @eval.RegexConstraints::empty(),
+        ),
       ],
       List({ elems: [ta_int(1), String("ok")], tail: None, }),
       b,

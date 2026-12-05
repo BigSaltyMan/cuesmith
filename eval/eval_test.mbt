@@ -2271,10 +2271,7 @@ test "eval_package_graph_with_config: cross-package defs, selectors, deferred pa
   )
   assert_eq(bare_ok.errors(), [])
   assert_true(
-    lookup_regular_field(
-      lookup_regular_field(bare_ok, "x").unwrap(),
-      "prefix",
-    )
+    lookup_regular_field(lookup_regular_field(bare_ok, "x").unwrap(), "prefix")
     is Some(_),
   )
   let call_err = @eval.eval_package_graph_with_config(
@@ -2568,7 +2565,9 @@ test "eval_package_graph_with_config: blocks hidden fields in patterns, aliased 
   //    bare stdlib package reference remains disallowed.
   let pkg_as_val = @eval.eval_package_graph_with_config(
     deps,
-    [@syntax.parse_file("package app\nimport \"example.com/dep\"\nx: dep\n").unwrap()],
+    [
+      @syntax.parse_file("package app\nimport \"example.com/dep\"\nx: dep\n").unwrap(),
+    ],
     cfg,
   )
   assert_eq(pkg_as_val.errors(), [])

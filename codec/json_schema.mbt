@@ -4245,8 +4245,8 @@ fn SchemaImporter::compile_schema(
     if allow_object {
       let obj_chunk = self.build_object_branch(
         compiled_props, prop_set, compiled_pat_props, addl_props_node, compiled_addl_props,
-        compiled_prop_names, req_keys, req_set, min_props_opt, max_props_opt,
-        dep_req_entries, compiled_dep_schemas, shadowed, obj_shadowed,
+        compiled_prop_names, req_keys, req_set, min_props_opt, max_props_opt, dep_req_entries,
+        compiled_dep_schemas, shadowed, obj_shadowed,
       )
       branches.push(obj_chunk)
     }
@@ -5240,11 +5240,7 @@ fn SchemaImporter::build_object_branch(
             parts.push(self.alloc_hoisted_def(raw_pn))
           } else {
             self.charge_output(14)
-            parts.push({
-              text: raw_pn,
-              prec: Atom,
-              bytes: key_conj.bytes + 14,
-            })
+            parts.push({ text: raw_pn, prec: Atom, bytes: key_conj.bytes + 14, })
           }
         }
       }

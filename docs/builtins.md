@@ -9,7 +9,7 @@ All standard library packages are wired automatically when using the root facade
 ## Table of Contents
 
 - [Global Built-in Functions (9)](#global-built-in-functions-9)
-- [Standard Library Packages (11)](#standard-library-packages-11)
+- [Standard Library Packages (14)](#standard-library-packages-14)
   - [`strings`](#strings)
   - [`list`](#list)
   - [`math`](#math)
@@ -19,8 +19,11 @@ All standard library packages are wired automatically when using the root facade
   - [`encoding/yaml`](#encodingyaml)
   - [`encoding/base64`](#encodingbase64)
   - [`encoding/hex`](#encodinghex)
+  - [`encoding/csv`](#encodingcsv)
   - [`net`](#net)
   - [`time`](#time)
+  - [`strconv`](#strconv)
+  - [`path`](#path)
 - [Deferred Validator Semantics](#deferred-validator-semantics)
 
 ---
@@ -66,7 +69,7 @@ rRem: rem(-7, 3) // -1   (-7 == 3*(-2) + (-1))
 
 ---
 
-## Standard Library Packages (11)
+## Standard Library Packages (14)
 
 Import packages by their standard CUE path (for example `import "strings"` or `import j "encoding/json"`). When no explicit alias is written, the default local identifier is the final path segment (e.g. `json` for `"encoding/json"`).
 
@@ -125,6 +128,7 @@ raw:       strings.ByteSlice("hello", 1, 4)                // 'ell'
 | `list.UniqueItems` | `validator([..._])` / `() -> validator([..._])` / `(xs: [..._]) -> bool` | Validator & Function | Usable as a bare validator (`list.UniqueItems`), 0-arg call (`list.UniqueItems()`), or 1-arg predicate (`list.UniqueItems(xs)`). Rejects duplicate concrete elements using deep structural equality. |
 | `list.MinItems` | `(n: int) -> validator([..._])` | Validator | Requires `n >= 0`. Passes once fixed prefix length `>= n`; fails on a closed list shorter than `n`. |
 | `list.MaxItems` | `(n: int) -> validator([..._])` | Validator | Requires `n >= 0`. Fails immediately if fixed prefix length `> n`; passes on a closed list with `<= n` elements. |
+| `list.MatchN` | `(n: int_constraint, schema: _) -> validator([..._])` / `(xs: [..._], n: int_constraint, schema: _) -> bool` | Validator & Function | Checks whether the number of elements in a closed list matching `schema` satisfies integer constraint `n` (concrete `int`, bound such as `>=1`, or disjunction). Also powers JSON Schema `contains` / `minContains` / `maxContains`. |
 | `list.Slice` | `(xs: [..._], start: int, end: int) -> [..._]` | Function | Returns sublist `xs[start:end]` (`0 <= start <= end <= len(xs)`). |
 | `list.Repeat` | `(xs: [..._], count: int) -> [..._]` | Function | Repeats closed list `xs` `count` times (`count >= 0`; bounded by `max_output_bytes`). |
 
@@ -165,7 +169,7 @@ sub:    list.Slice(["a", "b", "c", "d"], 1, 3)     // ["b", "c"]
 | `math.Ceil` | `(x: number) -> int` | Function | Exact ceiling on `Decimal` toward `+Inf`, returned as `BigInt`. |
 | `math.Floor` | `(x: number) -> int` | Function | Exact floor on `Decimal` toward `-Inf`, returned as `BigInt`. |
 | `math.Round` | `(x: number) -> int` | Function | Exact half-away-from-zero rounding on `Decimal` (matching Go `math.Round`), returned as `BigInt`. |
-| `math.Pow` | `(x: number, y: number) -> float` | Function | Exponentiation `x^y` (exact integer powers or finite `Double` approximation converted to `Decimal`). Overflow, `NaN`, or negative base with non-integer exponent yields `InvalidOp`. |
+| `math.Pow` | `(x: number, y: number) -> float` | Function | Exponentiation `x^y`: uses exact base-10 `Decimal::mul` fast exponentiation for integer exponents `0 <= y <= 256` within `DECIMAL_MAX_SCALE_OP` (`4096`), falling back to finite `Double` approximation converted to `Decimal` otherwise. Overflow, `NaN`, or negative base with non-integer exponent yields `InvalidOp`. |
 | `math.Sqrt` | `(x: number) -> float` | Function | Square root (finite `Double` approximation converted to `Decimal`). Negative `x` yields `InvalidOp`. |
 | `math.MultipleOf` | `(m: number) -> validator(number)` | Validator | Requires non-zero `m`. Uses exact `BigInt` modulo for `(Int, Int)` and exact `Decimal` (`coeff`/`exp`) integer scaling (scale diff bounded by `min(max_output_bytes, 4096)`) when either operand is `Float` — preserving arbitrary decimal precision without IEEE-754 rounding. |
 
@@ -383,9 +387,88 @@ okDate: time.Format("2026-11-27", time.DateOnly) // true
 
 ---
 
+### `encoding/csv`
+
+`import "encoding/csv"` (`builtins/csv.mbt`)
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `encoding/csv.Decode` | `(r: string \| bytes) -> [...[...string]]` | Function | Decodes RFC 4180 CSV text (supporting quoted fields, `""` escapes, `\r\n`/`\n`, and `EvalBudget` step/output bounds) into rows of strings. |
+| `encoding/csv.Encode` | `(rows: [...[...string]]) -> string` | Function | Encodes closed 2-D string lists into RFC 4180 CSV text (escaping `,`, `"`, `\r`, `\n`), bounded by `max_output_bytes`. |
+
+---
+
+### `strconv`
+
+`import "strconv"` (`builtins/strconv.mbt`)
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `strconv.Atoi` | `(s: string) -> int` | Function | Parses a base-10 signed integer string into an arbitrary-precision `int`. |
+| `strconv.ParseInt` | `(s: string, base: int, bitSize: int) -> int` | Function | Parses integer string `s` in `base` (`0` or `2..36`) and validates signed range for `bitSize` (`0..64`). |
+| `strconv.ParseUint` | `(s: string, base: int, bitSize: int) -> int` | Function | Parses unsigned integer string `s` in `base` (`0` or `2..36`) and validates range for `bitSize` (`0..64`). |
+| `strconv.ParseFloat` | `(s: string, bitSize: int) -> float` | Function | Parses floating-point string `s` into base-10 `Decimal` (validating `32`/`64`-bit range). |
+| `strconv.ParseBool` | `(str: string) -> bool` | Function | Parses `"1"`, `"t"`, `"T"`, `"true"`, `"TRUE"`, `"True"` / `"0"`, `"f"`, `"F"`, `"false"`, `"FALSE"`, `"False"`. |
+| `strconv.ParseNumber` | `(s: string) -> number` | Function | Parses a CUE numeric literal string including `_` separators and SI/IEC multipliers (`K`..`P`, `Ki`..`Pi`). |
+| `strconv.FormatBool` | `(b: bool) -> string` | Function | Returns `"true"` or `"false"`. |
+| `strconv.FormatInt` | `(i: int, base: int) -> string` | Function | Formats signed `int` `i` in `base` (`2..36`). |
+| `strconv.FormatUint` | `(i: int, base: int) -> string` | Function | Formats non-negative `int` `i` as unsigned in `base` (`2..36`). |
+| `strconv.FormatFloat` | `(f: number, fmt: int, prec: int, bitSize: int) -> string` | Function | Formats `number` `f` using Go `strconv.FormatFloat` format rune (`'f'`, `'e'`, `'E'`, `'g'`, `'G'`) and precision `prec`. Accepts both `int` code points and single-rune `bytes` (`'f'`). |
+| `strconv.Quote` | `(s: string) -> string` | Function | Returns a double-quoted Go/CUE-escaped string literal. |
+| `strconv.QuoteToASCII` | `(s: string) -> string` | Function | Returns an ASCII-escaped double-quoted string literal (`\uXXXX` / `\UXXXXXXXX`). |
+| `strconv.Unquote` | `(s: string) -> string` | Function | Unquotes a double-quoted, backtick raw, or single-quoted literal. |
+| `strconv.IsPrint` | `(r: int) -> bool` | Function | Reports whether Unicode code point `r` (integer or single-rune `bytes` literal such as `'A'`) is printable. |
+| `strconv.IsGraphic` | `(r: int) -> bool` | Function | Reports whether Unicode code point `r` is a Unicode graphic character. |
+
+---
+
+### `path`
+
+`import "path"` (`builtins/path.mbt`)
+
+#### OS Constants (`string`)
+
+- `path.Unix` (`"unix"`)
+- `path.Windows` (`"windows"`)
+
+#### Functions
+
+All functions accept an optional trailing `os` parameter (`path.Unix` or `path.Windows`, defaulting to Unix lexical path rules when omitted).
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `path.Clean` | `(p: string, os?: OS) -> string` | Function | Returns the shortest lexical equivalent path. |
+| `path.Base` | `(p: string, os?: OS) -> string` | Function | Returns the final element of `p`. |
+| `path.Dir` | `(p: string, os?: OS) -> string` | Function | Returns all but the final element of `p`. |
+| `path.Ext` | `(p: string, os?: OS) -> string` | Function | Returns the file name extension of `p`. |
+| `path.IsAbs` | `(p: string, os?: OS) -> bool` | Function | Reports whether `p` is an absolute path for `os`. |
+| `path.Split` | `(p: string, os?: OS) -> [string, string]` | Function | Splits `p` immediately after the final separator into `[dir, file]`. |
+| `path.SplitList` | `(p: string, os?: OS) -> [...string]` | Function | Splits a list of paths joined by the OS separator (`:` or `;`). |
+| `path.Join` | `(elems: [...string], os?: OS) -> string` | Function | Joins `elems` and cleans the resulting path. |
+| `path.FromSlash` | `(p: string, os?: OS) -> string` | Function | Replaces `/` with the OS path separator. |
+| `path.ToSlash` | `(p: string, os?: OS) -> string` | Function | Replaces OS path separators with `/`. |
+| `path.VolumeName` | `(p: string, os?: OS) -> string` | Function | Returns the leading volume name (`C:`, UNC `\\host\share`, or `""`). |
+| `path.Resolve` | `(dir: string, sub: string, os?: OS) -> string` | Function | Resolves `sub` relative to `dir`. |
+| `path.Rel` | `(base: string, target: string, os?: OS) -> string` | Function | Returns a relative path from `base` to `target` (fails with `InvalidOp` if impossible). |
+| `path.Match` | `(pattern: string, name: string, os?: OS) -> bool` | Function | Matches shell glob pattern `pattern` (`*`, `?`, `[abc]`, `[^a-z]`) against `name` (bounded backtracking for DoS safety). |
+
+```cue
+import (
+	"encoding/csv"
+	"path"
+	"strconv"
+)
+
+rows:   csv.Decode("k,v\nport,8080\n")           // [["k", "v"], ["port", "8080"]]
+port:   strconv.Atoi(rows[1][1])                 // 8080
+joined: path.Join(["etc", "app", "config.yaml"]) // "etc/app/config.yaml"
+```
+
+---
+
 ## Deferred Validator Semantics
 
-Validators (`matchN`, `strings.MinRunes`/`MaxRunes`, `list.MinItems`/`MaxItems`/`UniqueItems`, `math.MultipleOf`, `struct.MinFields`/`MaxFields`, `regexp.Valid`, `encoding/json.Validate`, `encoding/yaml.Validate`, `net.*`, `time.Time`/`Duration`/`Format`) produce `@eval.Value::Constrained(base, constraints)` values during unification:
+Validators (`matchN`, `strings.MinRunes`/`MaxRunes`, `list.MinItems`/`MaxItems`/`UniqueItems`/`MatchN`, `math.MultipleOf`, `struct.MinFields`/`MaxFields`, `regexp.Valid`, `encoding/json.Validate`, `encoding/yaml.Validate`, `net.*`, `time.Time`/`Duration`/`Format`) produce `@eval.Value::Constrained(base, constraints)` values during unification:
 
 1. **Non-concrete schemas stay valid**: Unifying a validator with an abstract type (e.g., `name: string & strings.MinRunes(3)`) keeps the constraint pending so incomplete schemas remain inspectable with `cuesmith eval` / `cuesmith def`.
 2. **Determined checks run automatically**: `@cuesmith.eval` and `@cuesmith.eval_all` run `@eval.validate_determined_constraints`, surfacing failures as soon as the constrained value is determined (for example, `"ab" & strings.MinRunes(3)` immediately reports `ValueConflict` at its exact field path).

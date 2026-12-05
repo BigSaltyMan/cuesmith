@@ -1941,8 +1941,13 @@ fn run_export(
 fn is_json_schema_type_value(v : @eval.Value) -> Bool {
   fn is_js_type_str(s : String) -> Bool {
     match s {
-      "null" | "boolean" | "integer" | "number" | "string" | "array" | "object" =>
-        true
+      "null"
+      | "boolean"
+      | "integer"
+      | "number"
+      | "string"
+      | "array"
+      | "object" => true
       _ => false
     }
   }
@@ -2328,8 +2333,7 @@ fn run_vet(
     JsonSchema | OpenApi => {
       if classified.pkg_target is Some(_) || !cue_loaded.is_empty() {
         let _ = write_stderr_line(
-          io,
-          "--schema-format cannot be combined with CUE schema files or packages",
+          io, "--schema-format cannot be combined with CUE schema files or packages",
         )
         return 2
       }
@@ -2338,8 +2342,7 @@ fn run_vet(
       }
       if data_loaded.length() < 2 {
         let _ = write_stderr_line(
-          io,
-          "vet with --schema-format requires a schema file followed by at least one data file",
+          io, "vet with --schema-format requires a schema file followed by at least one data file",
         )
         return 2
       }
@@ -2362,7 +2365,8 @@ fn run_vet(
         Some(expr_src) => expr_src
         None =>
           if noncue_fmt == OpenApi {
-            match @codec.import_openapi_schema_map(schema_item.content, limits~) {
+            match
+              @codec.import_openapi_schema_map(schema_item.content, limits~) {
               Ok(pairs) =>
                 if pairs.length() == 1 {
                   "#\{pairs[0].0}"

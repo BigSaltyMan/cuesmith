@@ -15,7 +15,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Implemented Draft 2020-12 `dependentRequired` and `dependentSchemas`, Draft-07 `dependencies` (array & schema forms), and `if`/`then`/`else` conditionals (both dialects) with strict dialect checks, `null`-valued trigger handling, `matchN` shadowing guards, unguarded `$ref` cycle checks inside `dependentSchemas`, and O(N) hoisted `if` compilation.
 - **Documentation, Oracle Vectors & Web IDE Showcase**:
   - Calibrated `docs/language-support.md`, `docs/architecture.md`, `docs/builtins.md`, `docs/cli.md`, `README.md`, and `README.zh-CN.md` with an explicit Target Compatibility Scope & Final Delivery Roadmap plus reproducible CLI case studies.
-  - Added `eval/decimal_test.mbt` and 4 new `scope: "common"` oracle vectors (`303 -> 307`: `280 common`, `22 cuesmith_ext`, `5 known_diff`), and added High-Precision Decimal & Dependent/Conditional Payment Schema showcase presets to `examples/web-ide/`.
+  - Added `eval/decimal_test.mbt` and new `scope: "common"` oracle vectors (`303 -> 312`: `286 common`, `22 cuesmith_ext`, `4 known_diff`), and added High-Precision Decimal & Dependent/Conditional Payment Schema showcase presets to `examples/web-ide/`.
+- **Fixes (Subsumption, Numeric Bounds & Bare Package Refs)**:
+  - Fixed `eval/subsumes.mbt` (`is_singleton_concrete_for_subsumes`) so `Constrained` validators no longer falsely subsume open optional structs or open lists.
+  - Capped `parse_decimal_literal` significant digits (`DECIMAL_MAX_SCALE_OP = 4096`) in `eval/decimal.mbt` and added exact `Decimal::mul` fast exponentiation (`0 <= exp <= 256`) to `math.Pow` (`builtins/math_struct.mbt`).
+  - Enabled bare imported user package identifier references (`self.imported_packages.get(full_path)`) in `eval/eval.mbt` while keeping stdlib bare refs (`InvalidOp`) strict, eliminating `s09_err_bare_pkg_ref_as_value` from `known_diff` (`5 -> 4`).
+- **JSON Schema `propertyNames` & `contains`/`minContains`/`maxContains` + `list.MatchN` + Constrained Pattern Keys**:
+  - Added `list.MatchN` (2-arg validator and 3-arg predicate) in `builtins/list.mbt` and propagated optional deferred `validator?` checks across pattern key matching and struct closedness (`eval/unify.mbt`, `eval/disjunction.mbt`, `eval/subsumes.mbt`, `eval/value.mbt`, `eval/eval.mbt`).
+  - Implemented `propertyNames` (`close({ [string & pn]: _ })`), `contains`, and Draft 2020-12 `minContains`/`maxContains` (fail-closed if misused in Draft-07) in `codec/json_schema.mbt`.
+- **Three Pure Stdlib Packages (`strconv`, `path`, `encoding/csv`, 11 -> 14)**:
+  - Added `builtins/strconv.mbt`, `builtins/path.mbt`, and `builtins/csv.mbt`, wired into `builtins/registry.mbt`, `modsys/modsys.mbt`, and `lsp/analysis.mbt` completions.
+- **Deterministic `@tag(...)` Injection & Direct JSON Schema/OpenAPI `cuesmith vet`**:
+  - Added pure AST tag rewriting (`eval/tags.mbt`, `EvalConfig::with_tags`, `@cuesmith.eval(..., tags~)`, and CLI `-t`/`--inject`) supporting `string`, `int`, `number`, and `bool` tags plus shorthands with fail-closed validation.
+  - Added direct JSON Schema & OpenAPI 3.0/3.1 validation via `codec/vet.mbt` (`vet_json_schema*`) and `cuesmith vet --schema-format auto|cue|json-schema|openapi`.
+- **LSP 3.17 `textDocument/inlayHint` (`lsp/analysis.mbt`, `lsp/server.mbt`)**:
+  - Added the 8th LSP provider (`inlayHintProvider: true`, `textDocument/inlayHint`) rendering compact range-filtered hints (`= <default>` / `: <value>`) for computed, referenced, defaulted, or constrained fields while omitting noisy plain literals.
 
 ## [0.1.2] - 2026-12-04
 

@@ -11,10 +11,7 @@ fn scv_unwrap_constrained(val : @eval.Value) -> @eval.Value {
 }
 
 ///|
-fn scv_resolve_arg(
-  arg : @eval.Value,
-  budget : @eval.EvalBudget,
-) -> @eval.Value {
+fn scv_resolve_arg(arg : @eval.Value, budget : @eval.EvalBudget) -> @eval.Value {
   let resolved = @eval.resolve_default(arg, budget, validator=validate_builtin)
   match resolved {
     Bottom(errs) =>
@@ -607,7 +604,8 @@ fn scv_format_float(
     Int(n) =>
       match @eval.Decimal::from_bigint(n) {
         Ok(d) => d
-        Err(msg) => return @eval.bottom_err(InvalidArg, "strconv.FormatFloat: \{msg}")
+        Err(msg) =>
+          return @eval.bottom_err(InvalidArg, "strconv.FormatFloat: \{msg}")
       }
     Float(d) => d
     Bottom(errs) => return Bottom(errs)
@@ -762,7 +760,11 @@ fn scv_format_float(
   }
   if use_sci {
     let frac_prec = if fmt_cp == 'e'.to_int() || fmt_cp == 'E'.to_int() {
-      if prec < 0 { sig_len - 1 } else { prec }
+      if prec < 0 {
+        sig_len - 1
+      } else {
+        prec
+      }
     } else {
       let g_prec = if prec == 0 { 1 } else { prec }
       g_prec - 1
@@ -803,14 +805,22 @@ fn scv_format_float(
   // Fixed point ('f' or 'g'/'G' inside non-scientific range)
   let fixed_prec = if fmt_cp == 'f'.to_int() {
     if prec < 0 {
-      if exp < 0 { -exp } else { 0 }
+      if exp < 0 {
+        -exp
+      } else {
+        0
+      }
     } else {
       prec
     }
   } else {
     let g_prec = if prec == 0 { 1 } else { prec }
     let fp = g_prec - (adj_exp + 1)
-    if fp < 0 { 0 } else { fp }
+    if fp < 0 {
+      0
+    } else {
+      fp
+    }
   }
   if adj_exp.abs() > 4096 || fixed_prec > 4096 {
     return @eval.bottom_err(
@@ -825,7 +835,7 @@ fn scv_format_float(
   if dec.is_zero() {
     let sb = StringBuilder()
     sb.write_char('0')
-    if fixed_prec > 0 && (fmt_cp == 'f'.to_int()) {
+    if fixed_prec > 0 && fmt_cp == 'f'.to_int() {
       sb.write_char('.')
       for _ in 0..<fixed_prec {
         sb.write_char('0')
@@ -995,7 +1005,10 @@ fn scv_unquote(
   let q = chars[0]
   if q != chars[n - 1] {
     return Err(
-      @eval.bottom_err(InvalidArg, "strconv.Unquote: mismatched quote delimiter"),
+      @eval.bottom_err(
+        InvalidArg,
+        "strconv.Unquote: mismatched quote delimiter",
+      ),
     )
   }
   if q == '`' {
@@ -1099,16 +1112,13 @@ fn scv_unquote(
         i += 2
       }
       'x' | 'u' | 'U' => {
-        let hex_len = if esc == 'x' {
-          2
-        } else if esc == 'u' {
-          4
-        } else {
-          8
-        }
+        let hex_len = if esc == 'x' { 2 } else if esc == 'u' { 4 } else { 8 }
         if i + 2 + hex_len > n - 1 {
           return Err(
-            @eval.bottom_err(InvalidArg, "strconv.Unquote: truncated hex escape"),
+            @eval.bottom_err(
+              InvalidArg,
+              "strconv.Unquote: truncated hex escape",
+            ),
           )
         }
         let mut cp = 0
@@ -1117,7 +1127,10 @@ fn scv_unquote(
             Some(d) if d < 16 => cp = (cp << 4) | d
             _ =>
               return Err(
-                @eval.bottom_err(InvalidArg, "strconv.Unquote: invalid hex escape"),
+                @eval.bottom_err(
+                  InvalidArg,
+                  "strconv.Unquote: invalid hex escape",
+                ),
               )
           }
         }
@@ -1301,7 +1314,8 @@ pub fn eval_strconv_call(
         Err(b) => return Some(b)
       }
       match s {
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(@eval.Value::Bool(true))
+        "1" | "t" | "T" | "TRUE" | "true" | "True" =>
+          Some(@eval.Value::Bool(true))
         "0" | "f" | "F" | "FALSE" | "false" | "False" =>
           Some(@eval.Value::Bool(false))
         _ =>
