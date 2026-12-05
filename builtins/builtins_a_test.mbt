@@ -768,6 +768,70 @@ test "list UniqueItems MinItems MaxItems validators" {
     ),
     Pass,
   )
+  // list.MatchN (2-arg validator + 3-arg function, including unsat bottom schema)
+  assert_eq(
+    @builtins.eval_list_call(
+      "MatchN",
+      [
+        List({ elems: [ta_int(5), ta_int(15), ta_int(25)], tail: None, }),
+        @eval.Value::NumKind(
+          @eval.NumBounds::of_kind(Int)
+          .unify(
+            @eval.NumBounds::from_bound(
+              Ge,
+              @eval.NumValue::int(BigInt::from_int(2)),
+            ).unwrap(),
+          )
+          .unwrap(),
+        ),
+        @eval.Value::NumKind(
+          @eval.NumBounds::from_bound(
+            Gt,
+            @eval.NumValue::int(BigInt::from_int(10)),
+          ).unwrap(),
+        ),
+      ],
+      b,
+    ),
+    Some(Bool(true)),
+  )
+  assert_eq(
+    @builtins.eval_list_call(
+      "MatchN",
+      [
+        List({ elems: [ta_int(5), ta_int(15)], tail: None, }),
+        ta_int(0),
+        @eval.bottom_err(TypeConflict, "unsat"),
+      ],
+      b,
+    ),
+    Some(Bool(true)),
+  )
+  assert_eq(
+    @builtins.validate_list_builtin(
+      "MatchN",
+      [
+        ta_int(1),
+        @eval.Value::StringKind(@eval.StringBounds::any(), @eval.RegexConstraints::empty()),
+      ],
+      List({ elems: [ta_int(1), String("ok")], tail: None, }),
+      b,
+    ),
+    Pass,
+  )
+  match
+    @builtins.validate_list_builtin(
+      "MatchN",
+      [
+        ta_int(2),
+        @eval.Value::StringKind(@eval.StringBounds::any(), @eval.RegexConstraints::empty()),
+      ],
+      List({ elems: [ta_int(1), String("ok")], tail: None, }),
+      b,
+    ) {
+    Fail(errs) => assert_eq(errs[0].kind, ValueConflict)
+    _ => fail("expected ValueConflict when matched count < 2")
+  }
 }
 
 ///|

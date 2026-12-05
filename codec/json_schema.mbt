@@ -2922,9 +2922,11 @@ fn is_supported_schema_keyword(
     | "minItems"
     | "maxItems"
     | "uniqueItems"
+    | "contains"
     | "properties"
     | "patternProperties"
     | "additionalProperties"
+    | "propertyNames"
     | "required"
     | "minProperties"
     | "maxProperties"
@@ -2941,8 +2943,11 @@ fn is_supported_schema_keyword(
     | "writeOnly"
     | "deprecated"
     | "format" => true
-    "prefixItems" | "dependentRequired" | "dependentSchemas" =>
-      dialect == Draft2020_12
+    "prefixItems"
+    | "dependentRequired"
+    | "dependentSchemas"
+    | "minContains"
+    | "maxContains" => dialect == Draft2020_12
     "additionalItems" | "dependencies" => dialect == Draft07
     _ => false
   }
@@ -3206,7 +3211,11 @@ fn SchemaImporter::compile_schema(
     let kw_path = push_path(path, kw)
     if !is_supported_schema_keyword(kw, self.dialect) {
       let detail = match kw {
-        "prefixItems" | "dependentRequired" | "dependentSchemas" =>
+        "prefixItems"
+        | "dependentRequired"
+        | "dependentSchemas"
+        | "minContains"
+        | "maxContains" =>
           "`\{kw}` is a Draft 2020-12 keyword and is not supported in Draft-07"
         "additionalItems" | "dependencies" =>
           "`\{kw}` is a Draft-07 keyword and is not supported in Draft 2020-12"
@@ -3484,6 +3493,64 @@ fn SchemaImporter::compile_schema(
       )
     None => ()
   }
+  let contains_node_opt : (JsonNode, Array[String])? = match
+    index.get("contains") {
+    Some(cnode) => {
+      let cpath = push_path(path, "contains")
+      match cnode {
+        JBool(_, _) | JObject(_, _, _) => {
+          has_arr_kw = true
+          Some((cnode, cpath))
+        }
+        _ => {
+          raise_schema_err(
+            cpath,
+            InvalidArg,
+            "`contains` must be a schema object or boolean",
+            span=cnode.span(),
+          )
+          None
+        }
+      }
+    }
+    None => None
+  }
+  let min_contains_opt : BigInt? = if self.dialect == Draft2020_12 {
+    match index.get("minContains") {
+      Some(n) => {
+        let v = expect_non_neg_int_keyword(
+          n,
+          "minContains",
+          push_path(path, "minContains"),
+        )
+        if contains_node_opt is Some(_) {
+          has_arr_kw = true
+        }
+        Some(v)
+      }
+      None => None
+    }
+  } else {
+    None
+  }
+  let max_contains_opt : BigInt? = if self.dialect == Draft2020_12 {
+    match index.get("maxContains") {
+      Some(n) => {
+        let v = expect_non_neg_int_keyword(
+          n,
+          "maxContains",
+          push_path(path, "maxContains"),
+        )
+        if contains_node_opt is Some(_) {
+          has_arr_kw = true
+        }
+        Some(v)
+      }
+      None => None
+    }
+  } else {
+    None
+  }
   let prefix_items_nodes : Array[(JsonNode, Array[String])] = []
   let mut is_tuple_mode = false
   let mut single_items_node : (JsonNode, Array[String])? = None
@@ -3663,6 +3730,28 @@ fn SchemaImporter::compile_schema(
       }
       has_obj_kw = true
       Some(ap_node)
+    }
+    None => None
+  }
+  let prop_names_node_opt : (JsonNode, Array[String])? = match
+    index.get("propertyNames") {
+    Some(pn_node) => {
+      let pn_path = push_path(path, "propertyNames")
+      match pn_node {
+        JBool(_, _) | JObject(_, _, _) => {
+          has_obj_kw = true
+          Some((pn_node, pn_path))
+        }
+        _ => {
+          raise_schema_err(
+            pn_path,
+            InvalidArg,
+            "`propertyNames` must be a schema object or boolean",
+            span=pn_node.span(),
+          )
+          None
+        }
+      }
     }
     None => None
   }
@@ -3880,6 +3969,7 @@ fn SchemaImporter::compile_schema(
   let compiled_prefix : Array[CueChunk] = []
   let mut compiled_single_items : CueChunk? = None
   let mut compiled_tail : (Bool, CueChunk?) = (true, None)
+  let mut compiled_contains : CueChunk? = None
   if allow_array {
     for pair in prefix_items_nodes {
       let (pnode, ppath) = pair
@@ -3917,6 +4007,17 @@ fn SchemaImporter::compile_schema(
           ),
         )
     }
+    compiled_contains = match contains_node_opt {
+      None => None
+      Some((JBool(true, _), _)) => Some(self.chunk_leaf("_"))
+      Some((JBool(false, _), _)) => Some(self.chunk_leaf("_|_"))
+      Some((cnode, cpath)) =>
+        Some(
+          self.compile_schema(
+            cnode, cpath, false, current_def_key, false, shadowed,
+          ),
+        )
+    }
   } else {
     for pair in prefix_items_nodes {
       let (pnode, ppath) = pair
@@ -3933,6 +4034,13 @@ fn SchemaImporter::compile_schema(
       Some((tnode, tpath)) =>
         self.validate_excluded_subschema(
           tnode, tpath, current_def_key, shadowed,
+        )
+      None => ()
+    }
+    match contains_node_opt {
+      Some((cnode, cpath)) =>
+        self.validate_excluded_subschema(
+          cnode, cpath, current_def_key, shadowed,
         )
       None => ()
     }
@@ -3953,6 +4061,7 @@ fn SchemaImporter::compile_schema(
   let compiled_props : Array[(String, CueChunk, Array[String])] = []
   let compiled_pat_props : Array[(String, CueChunk)] = []
   let mut compiled_addl_props : CueChunk? = None
+  let mut compiled_prop_names : CueChunk? = None
   let compiled_dep_schemas : Array[(String, CueChunk)] = []
   let pbase = push_path(path, "properties")
   let ppbase = push_path(path, "patternProperties")
@@ -3996,6 +4105,31 @@ fn SchemaImporter::compile_schema(
           ),
         )
     }
+    compiled_prop_names = match prop_names_node_opt {
+      None => None
+      Some((JBool(true, _), _)) => None
+      Some((JBool(false, _), _)) => Some(self.chunk_leaf("_|_"))
+      Some((pn_node, pn_path)) => {
+        let pn_shadow : Map[String, Bool] = if shadowed.contains("close") {
+          let empty : Map[String, Bool] = Map([])
+          empty
+        } else {
+          shadowed
+        }
+        Some(
+          self.compile_schema(
+            pn_node, pn_path, false, current_def_key, true, pn_shadow,
+          ),
+        )
+      }
+    }
+    match prop_names_node_opt {
+      Some((pn_node, pn_path)) =>
+        self.validate_excluded_subschema(
+          pn_node, pn_path, current_def_key, shadowed,
+        )
+      None => ()
+    }
     for de in dep_schema_entries {
       let (trigger, dnode, dpath) = de
       match dnode {
@@ -4036,6 +4170,13 @@ fn SchemaImporter::compile_schema(
           push_path(path, "additionalProperties"),
           current_def_key,
           obj_shadowed,
+        )
+      None => ()
+    }
+    match prop_names_node_opt {
+      Some((pn_node, pn_path)) =>
+        self.validate_excluded_subschema(
+          pn_node, pn_path, current_def_key, shadowed,
         )
       None => ()
     }
@@ -4097,15 +4238,15 @@ fn SchemaImporter::compile_schema(
     if allow_array {
       let arr_chunk = self.build_array_branch(
         is_tuple_mode, compiled_prefix, compiled_single_items, compiled_tail, min_items_opt,
-        max_items_opt, unique_items,
+        max_items_opt, unique_items, compiled_contains, min_contains_opt, max_contains_opt,
       )
       branches.push(arr_chunk)
     }
     if allow_object {
       let obj_chunk = self.build_object_branch(
         compiled_props, prop_set, compiled_pat_props, addl_props_node, compiled_addl_props,
-        req_keys, req_set, min_props_opt, max_props_opt, dep_req_entries, compiled_dep_schemas,
-        shadowed, obj_shadowed,
+        compiled_prop_names, req_keys, req_set, min_props_opt, max_props_opt,
+        dep_req_entries, compiled_dep_schemas, shadowed, obj_shadowed,
       )
       branches.push(obj_chunk)
     }
@@ -4585,6 +4726,9 @@ fn SchemaImporter::build_array_branch(
   min_items : BigInt?,
   max_items : BigInt?,
   unique_items : Bool,
+  compiled_contains : CueChunk?,
+  min_contains : BigInt?,
+  max_contains : BigInt?,
 ) -> CueChunk raise SchemaError {
   let zero = BigInt::from_int(0)
   if self.validate_only {
@@ -4791,6 +4935,10 @@ fn SchemaImporter::build_array_branch(
     }
   }
   if base_chunk.text == "_|_" {
+    match compiled_contains {
+      Some(cc) => self.refund_output(cc.bytes)
+      None => ()
+    }
     return base_chunk
   }
   let parts : Array[CueChunk] = [base_chunk]
@@ -4812,6 +4960,50 @@ fn SchemaImporter::build_array_branch(
     let l_pkg = self.pkg_ident("list")
     parts.push(self.chunk_leaf("\{l_pkg}.UniqueItems()"))
   }
+  match compiled_contains {
+    Some(cc) => {
+      let eff_min = min_contains.unwrap_or(BigInt::from_int(1))
+      let contradiction = match max_contains {
+        Some(mx) => eff_min > mx
+        None => false
+      }
+      if contradiction || (cc.text == "_|_" && eff_min > zero) {
+        self.refund_output(cc.bytes)
+        for p in parts {
+          self.refund_output(p.bytes)
+        }
+        return self.chunk_leaf("_|_")
+      } else if cc.text == "_|_" || (eff_min == zero && max_contains is None) {
+        self.refund_output(cc.bytes)
+      } else {
+        let count_expr = match max_contains {
+          Some(mx) =>
+            if mx == eff_min {
+              "\{eff_min}"
+            } else if eff_min == zero {
+              "<=\{mx}"
+            } else {
+              ">=\{eff_min} & <=\{mx}"
+            }
+          None => ">=\{eff_min}"
+        }
+        let l_pkg = self.pkg_ident("list")
+        if self.validate_only {
+          parts.push({ text: "_", prec: Atom, bytes: 0, })
+        } else {
+          let prefix_text = "\{l_pkg}.MatchN(\{count_expr}, "
+          let extra = utf8_string_byte_len(prefix_text) + 1
+          self.charge_output(extra)
+          parts.push({
+            text: "\{prefix_text}\{cc.text})",
+            prec: Atom,
+            bytes: cc.bytes + extra,
+          })
+        }
+      }
+    }
+    None => ()
+  }
   self.combine_conj_chunks(parts)
 }
 
@@ -4823,6 +5015,7 @@ fn SchemaImporter::build_object_branch(
   compiled_pat_props : Array[(String, CueChunk)],
   addl_props_node : JsonNode?,
   compiled_addl_props : CueChunk?,
+  compiled_prop_names : CueChunk?,
   req_keys : Array[String],
   req_set : Map[String, Bool],
   min_props : BigInt?,
@@ -4856,6 +5049,10 @@ fn SchemaImporter::build_object_branch(
     }
     match compiled_addl_props {
       Some(ap) => self.refund_output(ap.bytes)
+      None => ()
+    }
+    match compiled_prop_names {
+      Some(pn) => self.refund_output(pn.bytes)
       None => ()
     }
     for ds in compiled_dep_schemas {
@@ -5013,6 +5210,46 @@ fn SchemaImporter::build_object_branch(
     { text: raw_struct, prec: Atom, bytes: child_bytes + wrapper_bytes, }
   }
   let parts : Array[CueChunk] = [base_obj]
+  match compiled_prop_names {
+    Some(pn_chunk) =>
+      if pn_chunk.text == "_" {
+        self.refund_output(pn_chunk.bytes)
+      } else if pn_chunk.text == "_|_" {
+        self.refund_output(pn_chunk.bytes)
+        let raw_empty = "close({})"
+        if outer_shadowed.contains("close") {
+          parts.push(self.alloc_hoisted_def(raw_empty))
+        } else {
+          parts.push(self.chunk_leaf(raw_empty))
+        }
+      } else {
+        let key_shadow : Map[String, Bool] = if outer_shadowed.contains("close") {
+          let empty : Map[String, Bool] = Map([])
+          empty
+        } else {
+          outer_shadowed
+        }
+        let str_chunk = self.chunk_leaf(self.type_ident("string", key_shadow))
+        let key_conj = self.combine_conj_chunks([str_chunk, pn_chunk])
+        if self.validate_only {
+          parts.push({ text: "_", prec: Atom, bytes: 0, })
+        } else {
+          let raw_pn = "close({\n[\{key_conj.text}]: _\n})"
+          if outer_shadowed.contains("close") {
+            self.refund_output(key_conj.bytes)
+            parts.push(self.alloc_hoisted_def(raw_pn))
+          } else {
+            self.charge_output(14)
+            parts.push({
+              text: raw_pn,
+              prec: Atom,
+              bytes: key_conj.bytes + 14,
+            })
+          }
+        }
+      }
+    None => ()
+  }
   if addl_is_false && !orphan_reqs.is_empty() {
     let obuf = StringBuilder()
     obuf.write_string("{\n")

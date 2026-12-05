@@ -30,19 +30,55 @@ fn merge_field_constraint(
 }
 
 ///|
-fn key_matches(
-  key_constraint : Value,
-  name : String,
+fn key_unified_matches(
+  val : Value,
   budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
 ) -> Result[Bool, CueError] {
-  match unify(String(name), key_constraint, budget) {
+  match val {
     Bottom(errs) =>
       match first_resource_limit_error(errs) {
         Some(limit_err) => Err(limit_err)
         None => Ok(false)
       }
+    Constrained(inner, cs) => {
+      match key_unified_matches(inner, budget, validator?) {
+        Err(e) => return Err(e)
+        Ok(false) => return Ok(false)
+        Ok(true) => ()
+      }
+      match validate_constraints_value(inner, cs, budget, validator?) {
+        Ok(_) => Ok(true)
+        Err(errs) =>
+          match first_resource_limit_error(errs) {
+            Some(limit_err) => Err(limit_err)
+            None => Ok(false)
+          }
+      }
+    }
+    Disjunction(d) => {
+      for item in d.items {
+        match key_unified_matches(item.value, budget, validator?) {
+          Err(e) => return Err(e)
+          Ok(true) => return Ok(true)
+          Ok(false) => ()
+        }
+      }
+      Ok(false)
+    }
     _ => Ok(true)
   }
+}
+
+///|
+fn key_matches(
+  key_constraint : Value,
+  name : String,
+  budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
+) -> Result[Bool, CueError] {
+  let u = unify(String(name), key_constraint, budget, validator?)
+  key_unified_matches(u, budget, validator?)
 }
 
 ///|
@@ -68,12 +104,13 @@ fn field_allowed_by_rule(
   name : String,
   rule : AllowedSet,
   budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
 ) -> Result[Bool, CueError] {
   if rule.allow_all || sorted_strings_contain(rule.fields, name) {
     return Ok(true)
   }
   for pat_key in rule.patterns {
-    match key_matches(pat_key, name, budget) {
+    match key_matches(pat_key, name, budget, validator?) {
       Err(e) => return Err(e)
       Ok(true) => return Ok(true)
       Ok(false) => ()
@@ -97,6 +134,7 @@ fn check_struct_closedness_normalized(
   s : StructValue,
   rules : Array[AllowedSet],
   budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
 ) -> Value {
   if rules.is_empty() {
     return Struct(s)
@@ -115,7 +153,7 @@ fn check_struct_closedness_normalized(
         Err(e) => return bottom_err(ResourceLimit, e.message())
         Ok(_) => ()
       }
-      match field_allowed_by_rule(f.name, rule, budget) {
+      match field_allowed_by_rule(f.name, rule, budget, validator?) {
         Err(limit_err) => return Bottom([limit_err])
         Ok(true) => ()
         Ok(false) => {
@@ -140,7 +178,11 @@ fn check_struct_closedness_normalized(
 /// Validates that every regular non-optional field in `s` is permitted by every
 /// `AllowedSet` in `s.closed_rules` (hidden fields and definitions are exempt).
 /// Handles unsorted `AllowedSet.fields` safely by sorting unsorted rules at most once.
-pub fn check_struct_closedness(s : StructValue, budget : EvalBudget) -> Value {
+pub fn check_struct_closedness(
+  s : StructValue,
+  budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
+) -> Value {
   if s.closed_rules.is_empty() {
     return Struct(s)
   }
@@ -152,7 +194,12 @@ pub fn check_struct_closedness(s : StructValue, budget : EvalBudget) -> Value {
     }
   }
   if first_unsorted < 0 {
-    return check_struct_closedness_normalized(s, s.closed_rules, budget)
+    return check_struct_closedness_normalized(
+      s,
+      s.closed_rules,
+      budget,
+      validator?,
+    )
   }
   let prepared_rules : Array[AllowedSet] = []
   for i in 0..<first_unsorted {
@@ -172,7 +219,7 @@ pub fn check_struct_closedness(s : StructValue, budget : EvalBudget) -> Value {
       prepared_rules.push({ ..rule, fields: sorted_fields, })
     }
   }
-  check_struct_closedness_normalized(s, prepared_rules, budget)
+  check_struct_closedness_normalized(s, prepared_rules, budget, validator?)
 }
 
 ///|
@@ -194,6 +241,7 @@ fn unify_structs(
   a : StructValue,
   b : StructValue,
   budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
 ) -> Value {
   let merged_fields : Array[StructField] = []
   for fa in a.fields {
@@ -203,7 +251,7 @@ fn unify_structs(
     match find_field_index(merged_fields, fb.kind, fb.name) {
       Some(idx) => {
         let fa = merged_fields[idx]
-        let unified_val = unify(fa.value, fb.value, budget)
+        let unified_val = unify(fa.value, fb.value, budget, validator?)
         match unified_val {
           Bottom(errs) =>
             match first_resource_limit_error(errs) {
@@ -257,10 +305,10 @@ fn unify_structs(
     }
     let mut cur_val = f.value
     for pat in norm.patterns {
-      match key_matches(pat.key_constraint, f.name, budget) {
+      match key_matches(pat.key_constraint, f.name, budget, validator?) {
         Err(limit_err) => return Bottom([limit_err])
         Ok(true) => {
-          cur_val = unify(cur_val, pat.value_constraint, budget)
+          cur_val = unify(cur_val, pat.value_constraint, budget, validator?)
           match cur_val {
             Bottom(errs) =>
               match first_resource_limit_error(errs) {
@@ -297,6 +345,7 @@ fn unify_structs(
       result_struct,
       result_struct.closed_rules,
       budget,
+      validator?,
     ) {
     Bottom(cerrs) => {
       match first_resource_limit_error(cerrs) {
@@ -318,7 +367,12 @@ fn unify_structs(
 }
 
 ///|
-fn unify_lists(a : ListValue, b : ListValue, budget : EvalBudget) -> Value {
+fn unify_lists(
+  a : ListValue,
+  b : ListValue,
+  budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
+) -> Value {
   let na = a.elems.length()
   let nb = b.elems.length()
   let max_len = if na >= nb { na } else { nb }
@@ -327,10 +381,10 @@ fn unify_lists(a : ListValue, b : ListValue, budget : EvalBudget) -> Value {
   let mut saw_bottom = false
   for i in 0..<max_len {
     let elem = if i < na && i < nb {
-      unify(a.elems[i], b.elems[i], budget)
+      unify(a.elems[i], b.elems[i], budget, validator?)
     } else if i < na {
       match b.tail {
-        Some(t) => unify(a.elems[i], t, budget)
+        Some(t) => unify(a.elems[i], t, budget, validator?)
         None => {
           let (lo, hi) = if na <= nb { (na, nb) } else { (nb, na) }
           return bottom_err(
@@ -341,7 +395,7 @@ fn unify_lists(a : ListValue, b : ListValue, budget : EvalBudget) -> Value {
       }
     } else {
       match a.tail {
-        Some(t) => unify(t, b.elems[i], budget)
+        Some(t) => unify(t, b.elems[i], budget, validator?)
         None => {
           let (lo, hi) = if na <= nb { (na, nb) } else { (nb, na) }
           return bottom_err(
@@ -372,7 +426,7 @@ fn unify_lists(a : ListValue, b : ListValue, budget : EvalBudget) -> Value {
   }
   let tail = match (a.tail, b.tail) {
     (Some(ta), Some(tb)) => {
-      let ut = unify(ta, tb, budget)
+      let ut = unify(ta, tb, budget, validator?)
       match ut {
         Bottom(terrs) =>
           match first_resource_limit_error(terrs) {
@@ -427,7 +481,12 @@ fn unify_string_with_kind(
 ///
 /// Satisfies commutativity, associativity, idempotence, `Top` identity, and
 /// `Bottom` absorption while enforcing `budget` step, depth, and branch limits.
-pub fn unify(a : Value, b : Value, budget : EvalBudget) -> Value {
+pub fn unify(
+  a : Value,
+  b : Value,
+  budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
+) -> Value {
   match budget.consume_step() {
     Err(e) => return bottom_err(ResourceLimit, e.message())
     Ok(_) => ()
@@ -443,7 +502,8 @@ pub fn unify(a : Value, b : Value, budget : EvalBudget) -> Value {
       )
     (Bottom(e), _) | (_, Bottom(e)) => Bottom(normalize_bottom_errors(e))
     (Top, x) | (x, Top) => x
-    (Disjunction(_), _) | (_, Disjunction(_)) => unify_disjunction(a, b, budget)
+    (Disjunction(_), _) | (_, Disjunction(_)) =>
+      unify_disjunction(a, b, budget, validator?)
     (Constrained(va, ca), Constrained(vb, cb)) => {
       let combined : Array[ValidatorConstraint] = []
       for c in ca {
@@ -452,12 +512,12 @@ pub fn unify(a : Value, b : Value, budget : EvalBudget) -> Value {
       for c in cb {
         combined.push(c)
       }
-      make_constrained(unify(va, vb, budget), combined, budget)
+      make_constrained(unify(va, vb, budget, validator?), combined, budget)
     }
     (Constrained(va, ca), other) =>
-      make_constrained(unify(va, other, budget), ca, budget)
+      make_constrained(unify(va, other, budget, validator?), ca, budget)
     (other, Constrained(vb, cb)) =>
-      make_constrained(unify(other, vb, budget), cb, budget)
+      make_constrained(unify(other, vb, budget, validator?), cb, budget)
     (Null, Null) => Null
     (BoolKind, BoolKind) => BoolKind
     (BoolKind, Bool(v)) | (Bool(v), BoolKind) => Bool(v)
@@ -548,8 +608,8 @@ pub fn unify(a : Value, b : Value, budget : EvalBudget) -> Value {
           "conflicting values \{format_cue_bytes_lit(lo)} and \{format_cue_bytes_lit(hi)}",
         )
       }
-    (Struct(sa), Struct(sb)) => unify_structs(sa, sb, budget)
-    (List(la), List(lb)) => unify_lists(la, lb, budget)
+    (Struct(sa), Struct(sb)) => unify_structs(sa, sb, budget, validator?)
+    (List(la), List(lb)) => unify_lists(la, lb, budget, validator?)
     _ => {
       let ka = value_kind_name(a)
       let kb = value_kind_name(b)

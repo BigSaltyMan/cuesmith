@@ -174,7 +174,12 @@ fn value_had_defaults(val : Value) -> Bool {
 ///|
 /// Distributive meet for disjunctions: `(A | B) & C == (A & C) | (B & C)`,
 /// preserving CUE's exact default propagation rule `default(D1 & D2) = default(D1) & default(D2)`.
-pub fn unify_disjunction(a : Value, b : Value, budget : EvalBudget) -> Value {
+pub fn unify_disjunction(
+  a : Value,
+  b : Value,
+  budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
+) -> Value {
   match (a, b) {
     (Bottom(ea), Bottom(eb)) =>
       return Bottom(
@@ -200,7 +205,7 @@ pub fn unify_disjunction(a : Value, b : Value, budget : EvalBudget) -> Value {
   let results : Array[Disjunct] = []
   for l in left {
     for r in right {
-      let unified = unify(l.value, r.value, budget)
+      let unified = unify(l.value, r.value, budget, validator?)
       match unified {
         Bottom(errs) =>
           match first_resource_limit_error(errs) {

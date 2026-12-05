@@ -201,6 +201,12 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Validates that a list has at most `n` items.",
         },
         {
+          name: "MatchN",
+          kind: 3,
+          detail: "list.MatchN(n, schema) | list.MatchN(list, n, schema) -> bool",
+          doc: "Checks whether the number of list elements matching `schema` satisfies constraint `n`.",
+        },
+        {
           name: "Slice",
           kind: 3,
           detail: "list.Slice(list: [...], start: int, end: int) -> [...]",

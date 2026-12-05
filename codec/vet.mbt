@@ -92,7 +92,12 @@ pub fn vet_with_config(
       }
       let data_val = @eval.eval_source_with_config(data, config)
       let budget = @eval.EvalBudget::new(config.limits)
-      let unified = @eval.unify(target_schema, data_val, budget)
+      let unified = @eval.unify(
+        target_schema,
+        data_val,
+        budget,
+        validator?=config.validator_resolver,
+      )
       check_concrete_with_budget(
         unified,
         budget,
@@ -163,7 +168,12 @@ fn vet_parsed_expr_with_config(
         _ => {
           let schema_val = @eval.eval_file_with_config(schema_file, config)
           let data_val = @eval.eval_expr_with_config(data_expr, config)
-          let unified = @eval.unify(schema_val, data_val, budget)
+          let unified = @eval.unify(
+            schema_val,
+            data_val,
+            budget,
+            validator?=config.validator_resolver,
+          )
           check_concrete_with_budget(
             unified,
             budget,
@@ -179,7 +189,12 @@ fn vet_parsed_expr_with_config(
         Err(errs) => return Err(errs)
       }
       let data_val = @eval.eval_expr_with_config(data_expr, config)
-      let unified = @eval.unify(target_schema, data_val, budget)
+      let unified = @eval.unify(
+        target_schema,
+        data_val,
+        budget,
+        validator?=config.validator_resolver,
+      )
       check_concrete_with_budget(
         unified,
         budget,

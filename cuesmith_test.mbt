@@ -748,3 +748,49 @@ test "root facade single-import compat formatting and dependency graph helpers" 
     @cuesmith.dep_graph_memory(mem_files, target_dir="/mod/missing") is Err(_),
   )
 }
+
+///|
+test "root facade propertyNames, contains/minContains/maxContains, list.MatchN, and constrained pattern keys" {
+  let sch =
+    #|{
+    #|  "type": "object",
+    #|  "propertyNames": {"minLength": 2, "pattern": "^[a-z_]+$"},
+    #|  "properties": {
+    #|    "tags": {
+    #|      "type": "array",
+    #|      "contains": {"type": "string", "pattern": "^prod-"},
+    #|      "minContains": 1,
+    #|      "maxContains": 2
+    #|    }
+    #|  }
+    #|}
+  let cue = @cuesmith.import_json_schema(sch, def_name="#Cfg").unwrap()
+  assert_true(
+    @cuesmith.vet_json(
+      cue,
+      "{\"tags\": [\"dev\", \"prod-us\"]}",
+      def_name="#Cfg",
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @cuesmith.vet_json(cue, "{\"x\": 1}", def_name="#Cfg") is Err(_),
+  )
+  assert_true(
+    @cuesmith.vet_json(
+      cue,
+      "{\"tags\": [\"prod-1\", \"prod-2\", \"prod-3\"]}",
+      def_name="#Cfg",
+    )
+    is Err(_),
+  )
+  // Direct CUE pattern constraint with builtin string validator
+  let pat_ok = @cuesmith.eval(
+    "import \"strings\"\ns: close({ [string & strings.MinRunes(3)]: int }) & { abc: 1 }\n",
+  )
+  assert_true(pat_ok is Ok(_))
+  let pat_bad = @cuesmith.eval(
+    "import \"strings\"\ns: close({ [string & strings.MinRunes(3)]: int }) & { ab: 1 }\n",
+  )
+  assert_true(pat_bad is Err(_))
+}

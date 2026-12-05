@@ -1,4 +1,236 @@
 ///|
+fn js_test_validate(
+  pkg : String,
+  name : String,
+  args : Array[@eval.Value],
+  cand : @eval.Value,
+  budget : @eval.EvalBudget,
+) -> @eval.BuiltinValidationResult {
+  let inner = match cand {
+    Constrained(v, _) => v
+    _ => cand
+  }
+  match (pkg, name) {
+    ("strings", "MinRunes") | ("strings", "MaxRunes") =>
+      match (args, inner) {
+        ([Int(lim)], String(s)) => {
+          let mut runes = 0
+          for _ in s {
+            runes += 1
+          }
+          let ok = if name == "MinRunes" {
+            BigInt::from_int(runes) >= lim
+          } else {
+            BigInt::from_int(runes) <= lim
+          }
+          if ok {
+            Pass
+          } else {
+            Fail([
+              @eval.CueError::new(
+                ValueConflict,
+                "string rune length mismatch",
+              ),
+            ])
+          }
+        }
+        (_, Top | StringKind(_, _) | Disjunction(_)) => Pending
+        _ => Fail([@eval.CueError::new(TypeConflict, "expected string")])
+      }
+    ("list", "MinItems") | ("list", "MaxItems") =>
+      match (args, inner) {
+        ([Int(lim)], List(l)) => {
+          let cnt = BigInt::from_int(l.elems.length())
+          if name == "MinItems" {
+            if cnt >= lim {
+              Pass
+            } else if l.tail is Some(_) {
+              Pending
+            } else {
+              Fail([
+                @eval.CueError::new(ValueConflict, "too few list items"),
+              ])
+            }
+          } else if cnt > lim {
+            Fail([@eval.CueError::new(ValueConflict, "too many list items")])
+          } else if l.tail is None {
+            Pass
+          } else {
+            Pending
+          }
+        }
+        (_, Top | Disjunction(_)) => Pending
+        _ => Fail([@eval.CueError::new(TypeConflict, "expected list")])
+      }
+    ("list", "MatchN") =>
+      match (args, inner) {
+        ([cnt_c, sch], List(l)) =>
+          if l.tail is Some(_) {
+            Pending
+          } else {
+            let mut matched = 0
+            for el in l.elems {
+              match
+                @eval.validate_matchn_value(
+                  el,
+                  [
+                    @eval.ValidatorConstraint::MatchN(
+                      @eval.Value::Int(BigInt::from_int(1)),
+                      [sch],
+                    ),
+                  ],
+                  budget,
+                  validator=js_test_validate,
+                ) {
+                Ok(_) => matched += 1
+                Err(_) => ()
+              }
+            }
+            match
+              @eval.unify(
+                @eval.Value::Int(BigInt::from_int(matched)),
+                cnt_c,
+                budget,
+                validator=js_test_validate,
+              ) {
+              Bottom(_) =>
+                Fail([
+                  @eval.CueError::new(
+                    ValueConflict,
+                    "list.MatchN count mismatch",
+                  ),
+                ])
+              _ => Pass
+            }
+          }
+        (_, Top | Disjunction(_)) => Pending
+        _ => Fail([@eval.CueError::new(TypeConflict, "expected list")])
+      }
+    ("list", "UniqueItems") =>
+      match inner {
+        List(l) => {
+          for i in 0..<l.elems.length() {
+            for j in (i + 1)..<l.elems.length() {
+              if l.elems[i] == l.elems[j] {
+                return Fail([
+                  @eval.CueError::new(ValueConflict, "duplicate list items"),
+                ])
+              }
+            }
+          }
+          if l.tail is Some(_) {
+            Pending
+          } else {
+            Pass
+          }
+        }
+        Top | Disjunction(_) => Pending
+        _ => Fail([@eval.CueError::new(TypeConflict, "expected list")])
+      }
+    ("math", "MultipleOf") =>
+      match (args, inner) {
+        ([Int(m)], Int(x)) =>
+          if (x % m).is_zero() {
+            Pass
+          } else {
+            Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
+          }
+        ([Int(m)], Float(d)) =>
+          if d.is_exact_int() {
+            match d.trunc() {
+              Ok(fl) =>
+                if (fl % m).is_zero() {
+                  Pass
+                } else {
+                  Fail([
+                    @eval.CueError::new(ValueConflict, "not a multiple"),
+                  ])
+                }
+              Err(_) =>
+                Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
+            }
+          } else {
+            Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
+          }
+        ([Float(m)], Int(x)) => {
+          let (nm, em) = (m.coeff(), m.exp())
+          let mut p10 = BigInt::from_int(1)
+          let ten = BigInt::from_int(10)
+          let mut ok = true
+          if em >= 0 {
+            for _ in 0..<em {
+              p10 = p10 * ten
+            }
+            ok = (x % (nm * p10)).is_zero()
+          } else {
+            for _ in 0..<-em {
+              p10 = p10 * ten
+            }
+            ok = (x * p10 % nm).is_zero()
+          }
+          if ok {
+            Pass
+          } else {
+            Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
+          }
+        }
+        ([Float(m)], Float(d)) => {
+          let (nm, em) = (m.coeff(), m.exp())
+          let (nx, ex) = (d.coeff(), d.exp())
+          let diff = ex - em
+          let mut p10 = BigInt::from_int(1)
+          let ten = BigInt::from_int(10)
+          let ok = if diff >= 0 {
+            for _ in 0..<diff {
+              p10 = p10 * ten
+            }
+            (nx * p10 % nm).is_zero()
+          } else {
+            for _ in 0..<-diff {
+              p10 = p10 * ten
+            }
+            (nx % (nm * p10)).is_zero()
+          }
+          if ok {
+            Pass
+          } else {
+            Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
+          }
+        }
+        (_, Top | NumKind(_) | Disjunction(_)) => Pending
+        _ => Fail([@eval.CueError::new(TypeConflict, "expected number")])
+      }
+    ("struct", "MinFields") | ("struct", "MaxFields") =>
+      match (args, inner) {
+        ([Int(lim)], Struct(s)) => {
+          let mut cnt = 0
+          for f in s.fields {
+            if f.kind == Regular && f.constraint == Normal {
+              cnt += 1
+            }
+          }
+          let cbi = BigInt::from_int(cnt)
+          if name == "MinFields" {
+            if cbi >= lim {
+              Pass
+            } else {
+              Pending
+            }
+          } else if cbi > lim {
+            Fail([@eval.CueError::new(ValueConflict, "too many fields")])
+          } else {
+            Pass
+          }
+        }
+        (_, Top | Disjunction(_)) => Pending
+        _ => Fail([@eval.CueError::new(TypeConflict, "expected struct")])
+      }
+    ("net", "IPv4") => Pending
+    _ => Unknown
+  }
+}
+
+///|
 fn js_test_eval_config(limits? : @eval.EvalLimits) -> @eval.EvalConfig {
   let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
   @eval.EvalConfig::new(
@@ -26,6 +258,18 @@ fn js_test_eval_config(limits? : @eval.EvalLimits) -> @eval.EvalConfig {
               @eval.make_constrained(
                 @eval.Value::List({ elems: [], tail: Some(@eval.Value::Top), }),
                 [@eval.ValidatorConstraint::Builtin("list", name, args)],
+                budget,
+              ),
+            )
+          } else {
+            None
+          }
+        ("list", "MatchN") =>
+          if args.length() == 2 {
+            Some(
+              @eval.make_constrained(
+                @eval.Value::List({ elems: [], tail: Some(@eval.Value::Top), }),
+                [@eval.ValidatorConstraint::Builtin("list", "MatchN", args)],
                 budget,
               ),
             )
@@ -99,186 +343,7 @@ fn js_test_eval_config(limits? : @eval.EvalLimits) -> @eval.EvalConfig {
         None
       }
     },
-    validator_resolver=fn(pkg, name, args, cand, _budget) {
-      let inner = match cand {
-        Constrained(v, _) => v
-        _ => cand
-      }
-      match (pkg, name) {
-        ("strings", "MinRunes") | ("strings", "MaxRunes") =>
-          match (args, inner) {
-            ([Int(lim)], String(s)) => {
-              let mut runes = 0
-              for _ in s {
-                runes += 1
-              }
-              let ok = if name == "MinRunes" {
-                BigInt::from_int(runes) >= lim
-              } else {
-                BigInt::from_int(runes) <= lim
-              }
-              if ok {
-                Pass
-              } else {
-                Fail([
-                  @eval.CueError::new(
-                    ValueConflict,
-                    "string rune length mismatch",
-                  ),
-                ])
-              }
-            }
-            (_, Top | StringKind(_, _) | Disjunction(_)) => Pending
-            _ => Fail([@eval.CueError::new(TypeConflict, "expected string")])
-          }
-        ("list", "MinItems") | ("list", "MaxItems") =>
-          match (args, inner) {
-            ([Int(lim)], List(l)) => {
-              let cnt = BigInt::from_int(l.elems.length())
-              if name == "MinItems" {
-                if cnt >= lim {
-                  Pass
-                } else if l.tail is Some(_) {
-                  Pending
-                } else {
-                  Fail([
-                    @eval.CueError::new(ValueConflict, "too few list items"),
-                  ])
-                }
-              } else if cnt > lim {
-                Fail([@eval.CueError::new(ValueConflict, "too many list items")])
-              } else if l.tail is None {
-                Pass
-              } else {
-                Pending
-              }
-            }
-            (_, Top | Disjunction(_)) => Pending
-            _ => Fail([@eval.CueError::new(TypeConflict, "expected list")])
-          }
-        ("list", "UniqueItems") =>
-          match inner {
-            List(l) => {
-              for i in 0..<l.elems.length() {
-                for j in (i + 1)..<l.elems.length() {
-                  if l.elems[i] == l.elems[j] {
-                    return Fail([
-                      @eval.CueError::new(ValueConflict, "duplicate list items"),
-                    ])
-                  }
-                }
-              }
-              if l.tail is Some(_) {
-                Pending
-              } else {
-                Pass
-              }
-            }
-            Top | Disjunction(_) => Pending
-            _ => Fail([@eval.CueError::new(TypeConflict, "expected list")])
-          }
-        ("math", "MultipleOf") =>
-          match (args, inner) {
-            ([Int(m)], Int(x)) =>
-              if (x % m).is_zero() {
-                Pass
-              } else {
-                Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
-              }
-            ([Int(m)], Float(d)) =>
-              if d.is_exact_int() {
-                match d.trunc() {
-                  Ok(fl) =>
-                    if (fl % m).is_zero() {
-                      Pass
-                    } else {
-                      Fail([
-                        @eval.CueError::new(ValueConflict, "not a multiple"),
-                      ])
-                    }
-                  Err(_) =>
-                    Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
-                }
-              } else {
-                Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
-              }
-            ([Float(m)], Int(x)) => {
-              let (nm, em) = (m.coeff(), m.exp())
-              let mut p10 = BigInt::from_int(1)
-              let ten = BigInt::from_int(10)
-              let mut ok = true
-              if em >= 0 {
-                for _ in 0..<em {
-                  p10 = p10 * ten
-                }
-                ok = (x % (nm * p10)).is_zero()
-              } else {
-                for _ in 0..<-em {
-                  p10 = p10 * ten
-                }
-                ok = (x * p10 % nm).is_zero()
-              }
-              if ok {
-                Pass
-              } else {
-                Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
-              }
-            }
-            ([Float(m)], Float(d)) => {
-              let (nm, em) = (m.coeff(), m.exp())
-              let (nx, ex) = (d.coeff(), d.exp())
-              let diff = ex - em
-              let mut p10 = BigInt::from_int(1)
-              let ten = BigInt::from_int(10)
-              let ok = if diff >= 0 {
-                for _ in 0..<diff {
-                  p10 = p10 * ten
-                }
-                (nx * p10 % nm).is_zero()
-              } else {
-                for _ in 0..<-diff {
-                  p10 = p10 * ten
-                }
-                (nx % (nm * p10)).is_zero()
-              }
-              if ok {
-                Pass
-              } else {
-                Fail([@eval.CueError::new(ValueConflict, "not a multiple")])
-              }
-            }
-            (_, Top | NumKind(_) | Disjunction(_)) => Pending
-            _ => Fail([@eval.CueError::new(TypeConflict, "expected number")])
-          }
-        ("struct", "MinFields") | ("struct", "MaxFields") =>
-          match (args, inner) {
-            ([Int(lim)], Struct(s)) => {
-              let mut cnt = 0
-              for f in s.fields {
-                if f.kind == Regular && f.constraint == Normal {
-                  cnt += 1
-                }
-              }
-              let cbi = BigInt::from_int(cnt)
-              if name == "MinFields" {
-                if cbi >= lim {
-                  Pass
-                } else {
-                  Pending
-                }
-              } else if cbi > lim {
-                Fail([@eval.CueError::new(ValueConflict, "too many fields")])
-              } else {
-                Pass
-              }
-            }
-            (_, Top | Disjunction(_)) => Pending
-            _ => Fail([@eval.CueError::new(TypeConflict, "expected struct")])
-          }
-        ("net", "IPv4") => Pending
-        _ => Unknown
-      }
-    },
+    validator_resolver=js_test_validate,
   )
 }
 
@@ -418,8 +483,8 @@ test "import_json_schema fails closed on unsupported keywords, invalid ranges, a
     ("{\"dependencies\":{\"a\":[\"b\"]}}", ["dependencies"]),
     ("{\"unevaluatedProperties\":false}", ["unevaluatedProperties"]),
     ("{\"unevaluatedItems\":false}", ["unevaluatedItems"]),
-    ("{\"contains\":{\"type\":\"integer\"}}", ["contains"]),
-    ("{\"propertyNames\":{\"minLength\":1}}", ["propertyNames"]),
+    ("{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"contains\":{\"type\":\"integer\"},\"minContains\":1}", ["minContains"]),
+    ("{\"contentEncoding\":\"base64\"}", ["contentEncoding"]),
     ("{\"contentSchema\":{\"type\":\"object\"}}", ["contentSchema"]),
     ("{\"$dynamicRef\":\"#meta\"}", ["$dynamicRef"]),
     ("{\"$dynamicAnchor\":\"meta\"}", ["$dynamicAnchor"]),
@@ -3382,4 +3447,120 @@ test "import_json_schema dependentRequired/dependentSchemas property name collis
   assert_imported_accepts(req_key_deps, "{}")
   assert_imported_accepts(req_key_deps, "{\"required\": \"yes\", \"extra\": 1}")
   assert_imported_rejects(req_key_deps, "{\"required\": \"yes\"}")
+}
+
+///|
+test "import_json_schema propertyNames and contains/minContains/maxContains" {
+  // 1. propertyNames (pattern, minLength, enum, boolean true/false, combined with properties/additionalProperties)
+  let pn_regex =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "ab": {"type": "integer"},
+    #|    "x": {"type": "string"}
+    #|  },
+    #|  "propertyNames": {
+    #|    "minLength": 2,
+    #|    "pattern": "^[a-z]+$"
+    #|  }
+    #|}
+  assert_imported_accepts(pn_regex, "{}")
+  assert_imported_accepts(pn_regex, "{\"ab\": 1, \"cde\": true}")
+  assert_imported_rejects(pn_regex, "{\"x\": \"too_short_key\"}")
+  assert_imported_rejects(pn_regex, "{\"BAD\": 1}")
+
+  let pn_false = "{\"propertyNames\": false}"
+  assert_imported_accepts(pn_false, "{}")
+  assert_imported_accepts(pn_false, "\"non-object passes when type unspecified\"")
+  assert_imported_rejects(pn_false, "{\"a\": 1}")
+
+  let pn_true = "{\"type\": \"object\", \"propertyNames\": true}"
+  assert_imported_accepts(pn_true, "{\"anything\": 123}")
+
+  let pn_addl_false =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {"ab": {"type": "integer"}, "x": {"type": "string"}},
+    #|  "additionalProperties": false,
+    #|  "propertyNames": {"minLength": 2}
+    #|}
+  assert_imported_accepts(pn_addl_false, "{\"ab\": 1}")
+  assert_imported_rejects(pn_addl_false, "{\"x\": \"short\"}")
+  assert_imported_rejects(pn_addl_false, "{\"cde\": 1}")
+
+  // 2. contains + minContains + maxContains (Draft 2020-12 & Draft-07)
+  let cont_d07 =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "contains": {"type": "integer", "minimum": 10}
+    #|}
+  assert_imported_accepts(cont_d07, "\"str\"")
+  assert_imported_accepts(cont_d07, "[1, \"a\", 10]")
+  assert_imported_rejects(cont_d07, "[]")
+  assert_imported_rejects(cont_d07, "[1, 9, \"x\"]")
+
+  // Draft-07 must reject minContains / maxContains fail-closed
+  assert_true(
+    @codec.import_json_schema(
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"contains\":{\"type\":\"integer\"},\"minContains\":1}",
+    )
+    is Err(_),
+  )
+  assert_true(
+    @codec.import_json_schema(
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"contains\":{\"type\":\"integer\"},\"maxContains\":2}",
+    )
+    is Err(_),
+  )
+
+  // Draft 2020-12 bounded contains
+  let bounded_cont =
+    #|{
+    #|  "type": "array",
+    #|  "contains": {"type": "integer", "minimum": 10},
+    #|  "minContains": 2,
+    #|  "maxContains": 3
+    #|}
+  assert_imported_rejects(bounded_cont, "[10]")
+  assert_imported_accepts(bounded_cont, "[1, 10, 20]")
+  assert_imported_accepts(bounded_cont, "[10, 11, 12]")
+  assert_imported_rejects(bounded_cont, "[10, 11, 12, 13]")
+
+  // minContains: 0 allows 0 matches; minContains: 0, maxContains: 0 forbids any match
+  let zero_min =
+    #|{"type": "array", "contains": false, "minContains": 0}
+  assert_imported_accepts(zero_min, "[]")
+  assert_imported_accepts(zero_min, "[1, 2]")
+
+  let none_match =
+    #|{"type": "array", "contains": {"type": "string"}, "minContains": 0, "maxContains": 0}
+  assert_imported_accepts(none_match, "[1, 2, true]")
+  assert_imported_rejects(none_match, "[1, \"bad\"]")
+
+  // Contradictory minContains > maxContains fails on arrays, passes non-arrays if untyped
+  let bad_bounds =
+    #|{"contains": {"type": "integer"}, "minContains": 3, "maxContains": 1}
+  assert_imported_accepts(bad_bounds, "{}")
+  assert_imported_rejects(bad_bounds, "[1, 2]")
+
+  // minContains/maxContains without contains is ignored (type still validated)
+  assert_imported_accepts("{\"type\": \"array\", \"minContains\": 5}", "[]")
+  assert_true(
+    @codec.import_json_schema("{\"minContains\": -1}") is Err(_),
+  )
+
+  // Unguarded cycle inside propertyNames fails closed
+  match
+    @codec.import_json_schema(
+      "{\"$defs\":{\"A\":{\"propertyNames\":{\"$ref\":\"#/$defs/A\"}}},\"$ref\":\"#/$defs/A\"}",
+    ) {
+    Ok(cue) => fail("expected CycleError, got:\n\{cue}")
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+  }
+
+  // Export on CUE using list.MatchN or propertyNames fails closed without panicking
+  let pn_cue = @codec.import_json_schema(pn_regex).unwrap()
+  assert_true(@codec.export_json_schema(pn_cue, def_name="#Schema") is Err(_))
+  let cont_cue = @codec.import_json_schema(bounded_cont).unwrap()
+  assert_true(@codec.export_json_schema(cont_cue, def_name="#Schema") is Err(_))
 }

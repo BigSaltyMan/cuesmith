@@ -1049,6 +1049,182 @@ fn lst_unique_validator(budget : @eval.EvalBudget) -> @eval.Value {
 }
 
 ///|
+fn lst_validate_count_constraint(
+  raw_count : @eval.Value,
+  budget : @eval.EvalBudget,
+) -> Result[@eval.Value, @eval.Value] {
+  let resolved = @eval.resolve_default(
+    raw_count,
+    budget,
+    validator=validate_builtin,
+  )
+  match resolved {
+    Bottom(errs) =>
+      match @eval.first_resource_limit_error(errs) {
+        Some(rl) => return Err(Bottom([rl]))
+        None => return Err(Bottom(errs))
+      }
+    _ => ()
+  }
+  let int_domain : @eval.Value = NumKind(@eval.NumBounds::of_kind(Int))
+  let eff = @eval.unify(
+    resolved,
+    int_domain,
+    budget,
+    validator=validate_builtin,
+  )
+  match eff {
+    Bottom(errs) =>
+      match @eval.first_resource_limit_error(errs) {
+        Some(rl) => Err(Bottom([rl]))
+        None =>
+          Err(
+            @eval.bottom_err(
+              InvalidArg,
+              "list.MatchN: count constraint must be compatible with int",
+            ),
+          )
+      }
+    _ => Ok(eff)
+  }
+}
+
+///|
+priv enum LstMatchResult {
+  MatchedCount(Int32)
+  MatchIncomplete
+  MatchBottom(Array[@eval.CueError])
+}
+
+///|
+fn lst_schema_has_unexpected_bottom(
+  schema : @eval.Value,
+) -> Array[@eval.CueError]? {
+  match schema {
+    Bottom(errs) => {
+      match @eval.first_resource_limit_error(errs) {
+        Some(rl) => return Some([rl])
+        None => ()
+      }
+      let unexpected : Array[@eval.CueError] = []
+      for err in errs {
+        match err.kind {
+          ValueConflict
+          | TypeConflict
+          | BoundsConflict
+          | RegexConflict
+          | FieldNotAllowed
+          | MissingRequired => ()
+          _ => unexpected.push(err)
+        }
+      }
+      if unexpected.is_empty() {
+        None
+      } else {
+        Some(unexpected)
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn lst_count_schema_matches(
+  xs : Array[@eval.Value],
+  schema : @eval.Value,
+  budget : @eval.EvalBudget,
+) -> LstMatchResult {
+  match lst_schema_has_unexpected_bottom(schema) {
+    Some(errs) => return MatchBottom(errs)
+    None => ()
+  }
+  let schema_is_unsat_bottom = schema is Bottom(_)
+  let mut matched = 0
+  for elem in xs {
+    match budget.consume_step() {
+      Err(e) =>
+        return MatchBottom([@eval.CueError::new(ResourceLimit, e.message())])
+      Ok(_) => ()
+    }
+    match lst_prepare_concrete(elem, budget) {
+      ConcreteBottom(errs) => return MatchBottom(errs)
+      IncompleteVal => return MatchIncomplete
+      Concrete(ce) =>
+        if !schema_is_unsat_bottom {
+          let m_res = @eval.validate_matchn_value(
+            ce,
+            [
+              @eval.ValidatorConstraint::MatchN(
+                @eval.Value::Int(BigInt::from_int(1)),
+                [schema],
+              ),
+            ],
+            budget,
+            validator=validate_builtin,
+          )
+          match m_res {
+            Ok(_) => matched += 1
+            Err(errs) =>
+              match @eval.first_resource_limit_error(errs) {
+                Some(rl) => return MatchBottom([rl])
+                None => ()
+              }
+          }
+        }
+    }
+  }
+  MatchedCount(matched)
+}
+
+///|
+fn lst_count_satisfies(
+  matched : Int32,
+  eff_count : @eval.Value,
+  budget : @eval.EvalBudget,
+) -> Result[Bool, Array[@eval.CueError]] {
+  let u = @eval.unify(
+    @eval.Value::Int(BigInt::from_int(matched)),
+    eff_count,
+    budget,
+    validator=validate_builtin,
+  )
+  let resolved = @eval.resolve_default(u, budget, validator=validate_builtin)
+  let checked = @eval.validate_determined_constraints(
+    resolved,
+    budget,
+    validator=validate_builtin,
+  )
+  match checked {
+    Bottom(errs) =>
+      match @eval.first_resource_limit_error(errs) {
+        Some(rl) => Err([rl])
+        None => Ok(false)
+      }
+    _ => Ok(true)
+  }
+}
+
+///|
+fn lst_matchn_validator(
+  args : Array[@eval.Value],
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  let eff_count = match lst_validate_count_constraint(args[0], budget) {
+    Ok(c) => c
+    Err(b) => return b
+  }
+  match lst_schema_has_unexpected_bottom(args[1]) {
+    Some(errs) => return Bottom(errs)
+    None => ()
+  }
+  @eval.make_constrained(
+    @eval.Value::List({ elems: [], tail: Some(@eval.Value::Top), }),
+    [@eval.ValidatorConstraint::Builtin("list", "MatchN", [eff_count, args[1]])],
+    budget,
+  )
+}
+
+///|
 fn lst_items_validator(
   fn_name : String,
   args : Array[@eval.Value],
@@ -1245,6 +1421,46 @@ pub fn eval_list_call(
         )
       }
     "MinItems" | "MaxItems" => Some(lst_items_validator(fn_name, args, budget))
+    "MatchN" =>
+      if args.length() == 2 {
+        Some(lst_matchn_validator(args, budget))
+      } else if args.length() == 3 {
+        let xs = match
+          lst_expect_closed_list(
+            lst_resolve_arg(args[0], budget),
+            fn_name,
+            "list",
+          ) {
+          Ok(v) => v
+          Err(b) => return Some(b)
+        }
+        let eff_count = match lst_validate_count_constraint(args[1], budget) {
+          Ok(c) => c
+          Err(b) => return Some(b)
+        }
+        match lst_count_schema_matches(xs, args[2], budget) {
+          MatchBottom(errs) => Some(Bottom(errs))
+          MatchIncomplete =>
+            Some(
+              @eval.bottom_err(
+                Incomplete,
+                "list.MatchN: list contains non-concrete element",
+              ),
+            )
+          MatchedCount(cnt) =>
+            match lst_count_satisfies(cnt, eff_count, budget) {
+              Ok(ok) => Some(@eval.Value::Bool(ok))
+              Err(errs) => Some(Bottom(errs))
+            }
+        }
+      } else {
+        Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "list.MatchN: expected 2 or 3 arguments, got \{args.length()}",
+          ),
+        )
+      }
     "Slice" => {
       match lst_expect_arity(fn_name, args, 3) {
         Some(err) => return Some(err)
@@ -1409,6 +1625,57 @@ pub fn validate_list_builtin(
             @eval.CueError::new(
               TypeConflict,
               "list.\{fn_name}: candidate must be a list",
+            ),
+          ])
+      }
+    }
+    "MatchN" => {
+      if args.length() != 2 {
+        return Fail([
+          @eval.CueError::new(
+            InvalidArg,
+            "list.MatchN: expected 2 arguments, got \{args.length()}",
+          ),
+        ])
+      }
+      let eff_count = match lst_validate_count_constraint(args[0], budget) {
+        Ok(c) => c
+        Err(Bottom(errs)) => return Fail(errs)
+        Err(_) =>
+          return Fail([
+            @eval.CueError::new(InvalidArg, "list.MatchN: invalid count"),
+          ])
+      }
+      match cand {
+        List(l) => {
+          match lst_count_schema_matches(l.elems, args[1], budget) {
+            MatchBottom(errs) => Fail(errs)
+            MatchIncomplete => Pending
+            MatchedCount(cnt) =>
+              if l.tail is Some(_) {
+                Pending
+              } else {
+                match lst_count_satisfies(cnt, eff_count, budget) {
+                  Ok(true) => Pass
+                  Ok(false) =>
+                    Fail([
+                      @eval.CueError::new(
+                        ValueConflict,
+                        "list.MatchN: matched \{cnt} element(s), did not satisfy constraint",
+                      ),
+                    ])
+                  Err(errs) => Fail(errs)
+                }
+              }
+          }
+        }
+        Top | Disjunction(_) => Pending
+        Bottom(errs) => Fail(errs)
+        _ =>
+          Fail([
+            @eval.CueError::new(
+              TypeConflict,
+              "list.MatchN: candidate must be a list",
             ),
           ])
       }

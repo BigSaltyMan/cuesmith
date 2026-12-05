@@ -1006,6 +1006,7 @@ fn is_field_allowed_by_rule_safe(
   name : String,
   rule : AllowedSet,
   budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
 ) -> Result[Bool, CueError] {
   if rule.allow_all {
     return Ok(true)
@@ -1019,7 +1020,7 @@ fn is_field_allowed_by_rule_safe(
     return Ok(true)
   }
   for pat_key in rule.patterns {
-    match key_matches(pat_key, name, budget) {
+    match key_matches(pat_key, name, budget, validator?) {
       Err(e) => return Err(e)
       Ok(true) => return Ok(true)
       Ok(false) => ()
@@ -1046,12 +1047,13 @@ fn struct_allows_regular_field(
   s : StructValue,
   name : String,
   budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
 ) -> Result[Bool, CueError] {
   if !has_effective_closed_rules(s) {
     return Ok(true)
   }
   for rule in s.closed_rules {
-    match is_field_allowed_by_rule_safe(name, rule, budget) {
+    match is_field_allowed_by_rule_safe(name, rule, budget, validator?) {
       Err(e) => return Err(e)
       Ok(false) => return Ok(false)
       Ok(true) => ()
@@ -1065,13 +1067,14 @@ fn effective_pattern_value_for_key(
   patterns : Array[PatternConstraint],
   key_name : String,
   budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
 ) -> Result[Value, CueError] {
   let mut acc : Value = Top
   for pat in patterns {
-    match key_matches(pat.key_constraint, key_name, budget) {
+    match key_matches(pat.key_constraint, key_name, budget, validator?) {
       Err(e) => return Err(e)
       Ok(true) => {
-        acc = unify(acc, pat.value_constraint, budget)
+        acc = unify(acc, pat.value_constraint, budget, validator?)
         match check_bottom_resource_limit(acc) {
           Err(e) => return Err(e)
           Ok(_) => ()
@@ -1219,12 +1222,17 @@ fn struct_pattern_covers_closed_rule(
     if find_regular_field(sb.fields, f_name) is Some(_) {
       continue
     }
-    match key_matches(pa.key_constraint, f_name, budget) {
+    match key_matches(pa.key_constraint, f_name, budget, validator?) {
       Err(e) => return Err(e)
       Ok(false) => ()
       Ok(true) => {
         let eff_b = match
-          effective_pattern_value_for_key(sb.patterns, f_name, budget) {
+          effective_pattern_value_for_key(
+            sb.patterns,
+            f_name,
+            budget,
+            validator?,
+          ) {
           Ok(v) => v
           Err(e) => return Err(e)
         }
@@ -1261,7 +1269,12 @@ fn struct_pattern_covers_closed_rule(
             continue
           }
           let eff_b = match
-            effective_pattern_value_for_key(sb.patterns, fk, budget) {
+            effective_pattern_value_for_key(
+              sb.patterns,
+              fk,
+              budget,
+              validator?,
+            ) {
             Ok(v) => v
             Err(e) => return Err(e)
           }
@@ -1478,7 +1491,7 @@ fn subsumes_structs(
       if fb.kind != Regular {
         continue
       }
-      match key_matches(pa.key_constraint, fb.name, budget) {
+      match key_matches(pa.key_constraint, fb.name, budget, validator?) {
         Err(e) => return Err(e)
         Ok(false) => ()
         Ok(true) =>
@@ -1510,7 +1523,7 @@ fn subsumes_structs(
             continue
           }
           let allowed_in_b = if b_is_closed {
-            match struct_allows_regular_field(sb, fk, budget) {
+            match struct_allows_regular_field(sb, fk, budget, validator?) {
               Err(e) => return Err(e)
               Ok(v) => v
             }
@@ -1519,7 +1532,12 @@ fn subsumes_structs(
           }
           if allowed_in_b {
             let eff_b = match
-              effective_pattern_value_for_key(sb.patterns, fk, budget) {
+              effective_pattern_value_for_key(
+                sb.patterns,
+                fk,
+                budget,
+                validator?,
+              ) {
               Ok(v) => v
               Err(e) => return Err(e)
             }

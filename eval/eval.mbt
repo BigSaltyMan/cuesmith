@@ -703,12 +703,13 @@ fn Evaluator::unify_with_deferred(
   b : Value,
 ) -> Value {
   match (a, b) {
-    (Bottom(_), _) | (_, Bottom(_)) => return unify(a, b, self.budget)
+    (Bottom(_), _) | (_, Bottom(_)) =>
+      return unify(a, b, self.budget, validator?=self.validator_resolver)
     (Top, v) | (v, Top) => return v
     _ => ()
   }
   if !self.has_any_deferred_templates() {
-    return unify(a, b, self.budget)
+    return unify(a, b, self.budget, validator?=self.validator_resolver)
   }
   let a_has = match self.value_has_deferred(a) {
     Err(limit_err) => return Bottom([limit_err])
@@ -723,7 +724,7 @@ fn Evaluator::unify_with_deferred(
     }
   }
   if !a_has && !b_has {
-    return unify(a, b, self.budget)
+    return unify(a, b, self.budget, validator?=self.validator_resolver)
   }
   match (a, b) {
     (Disjunction(_), _) | (_, Disjunction(_)) => {
@@ -800,7 +801,12 @@ fn Evaluator::unify_with_deferred(
       make_constrained(uv, cb, self.budget)
     }
     (Struct(sa), Struct(sb)) => {
-      let base = unify(Struct(sa), Struct(sb), self.budget)
+      let base = unify(
+        Struct(sa),
+        Struct(sb),
+        self.budget,
+        validator?=self.validator_resolver,
+      )
       let res_s = match base {
         Struct(s) => s
         _ => return base
@@ -876,7 +882,13 @@ fn Evaluator::unify_with_deferred(
           if !pat_has_def {
             continue
           }
-          match key_matches(pat.key_constraint, f.name, self.budget) {
+          match
+            key_matches(
+              pat.key_constraint,
+              f.name,
+              self.budget,
+              validator?=self.validator_resolver,
+            ) {
             Err(limit_err) => return Bottom([limit_err])
             Ok(true) => {
               match self.budget.enter_depth() {
@@ -897,7 +909,13 @@ fn Evaluator::unify_with_deferred(
         }
         for rp in aliased_raw {
           if rp.alias_name is Some(_) {
-            match key_matches(rp.key_constraint, f.name, self.budget) {
+            match
+              key_matches(
+                rp.key_constraint,
+                f.name,
+                self.budget,
+                validator?=self.validator_resolver,
+              ) {
               Err(limit_err) => return Bottom([limit_err])
               Ok(true) => {
                 match self.budget.enter_depth() {
@@ -939,7 +957,7 @@ fn Evaluator::unify_with_deferred(
       self.expand_deferred_on_struct(next_s)
     }
     (List(la), List(lb)) => {
-      let base = unify(a, b, self.budget)
+      let base = unify(a, b, self.budget, validator?=self.validator_resolver)
       let rl = match base {
         List(l) => l
         _ => return base
@@ -2572,7 +2590,13 @@ fn merge_struct_fields_and_patterns(
       if has_matching_raw_aliased_pattern(raw_patterns, pat) {
         continue
       }
-      match key_matches(pat.key_constraint, f.name, ev.budget) {
+      match
+        key_matches(
+          pat.key_constraint,
+          f.name,
+          ev.budget,
+          validator?=ev.validator_resolver,
+        ) {
         Err(limit_err) => return Bottom([limit_err])
         Ok(true) => {
           cur_val = ev.unify_with_deferred(cur_val, pat.value_constraint)
@@ -2587,7 +2611,13 @@ fn merge_struct_fields_and_patterns(
     }
     for rp in raw_patterns {
       if rp.alias_name is Some(_) {
-        match key_matches(rp.key_constraint, f.name, ev.budget) {
+        match
+          key_matches(
+            rp.key_constraint,
+            f.name,
+            ev.budget,
+            validator?=ev.validator_resolver,
+          ) {
           Err(limit_err) => return Bottom([limit_err])
           Ok(true) => {
             let inst_val = ev.instantiate_aliased_pattern(rp, f.name)
@@ -2618,7 +2648,12 @@ fn merge_struct_fields_and_patterns(
       _ => ()
     }
   }
-  match check_struct_closedness(result_struct, ev.budget) {
+  match
+    check_struct_closedness(
+      result_struct,
+      ev.budget,
+      validator?=ev.validator_resolver,
+    ) {
     Bottom(cerrs) => {
       if has_resource_limit_error(cerrs) {
         return Bottom(cerrs)
@@ -5207,16 +5242,37 @@ fn Evaluator::eval_call(
               span~,
             )
           }
+          let allow_unsat_matchn_schema = full_path == "list" &&
+            fn_name == "MatchN"
           let eval_args : Array[Value] = []
           let mut arg_errs : Array[CueError] = []
-          for arg in args {
+          for i, arg in args {
             let av = self.eval_expr_in_scope(scope, arg)
+            let is_schema_arg = allow_unsat_matchn_schema &&
+              (
+                (args.length() == 2 && i == 1) ||
+                (args.length() == 3 && i == 2)
+              )
             match av {
               Bottom(errs) => {
                 if has_resource_limit_error(errs) {
                   return Bottom(errs)
                 }
-                arg_errs = merge_errors(arg_errs, errs)
+                if is_schema_arg {
+                  for err in errs {
+                    match err.kind {
+                      ValueConflict
+                      | TypeConflict
+                      | BoundsConflict
+                      | RegexConflict
+                      | FieldNotAllowed
+                      | MissingRequired => ()
+                      _ => arg_errs = merge_errors(arg_errs, [err])
+                    }
+                  }
+                } else {
+                  arg_errs = merge_errors(arg_errs, errs)
+                }
               }
               _ => ()
             }

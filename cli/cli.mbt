@@ -2219,7 +2219,12 @@ fn run_vet(
           }
         }
         let data_val = @eval.eval_expr_with_config(data_expr, data_cfg)
-        let unified = @eval.unify(checked_schema, data_val, eval_budget)
+        let unified = @eval.unify(
+          checked_schema,
+          data_val,
+          eval_budget,
+          validator?=cfg.validator_resolver,
+        )
         match
           @codec.check_concrete_with_budget(
             unified,

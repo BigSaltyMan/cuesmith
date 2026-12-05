@@ -1839,7 +1839,7 @@ fn pattern_matches_concrete(
   budget : EvalBudget,
   validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
 ) -> Result[Bool, CueError] {
-  let u = unify(candidate, pat, budget)
+  let u = unify(candidate, pat, budget, validator?)
   match u {
     Bottom(errs) =>
       match first_resource_limit_error(errs) {
@@ -1893,7 +1893,7 @@ pub fn validate_matchn_value(
   for c in constraints {
     match c {
       MatchN(count_constraint, patterns) => {
-        let eff_count = unify(count_constraint, int_domain, budget)
+        let eff_count = unify(count_constraint, int_domain, budget, validator?)
         match eff_count {
           Bottom(errs) => {
             match first_resource_limit_error(errs) {
@@ -1916,7 +1916,7 @@ pub fn validate_matchn_value(
           }
         }
         let count_check = resolve_default(
-          unify(Int(BigInt::from_int(matched)), eff_count, budget),
+          unify(Int(BigInt::from_int(matched)), eff_count, budget, validator?),
           budget,
           validator?,
         )
@@ -2038,7 +2038,25 @@ pub fn validate_determined_constraints(
           new_fields.push(f)
         }
       }
-      Struct({ ..s, fields: new_fields, })
+      let out_s : StructValue = { ..s, fields: new_fields, }
+      if !out_s.closed_rules.is_empty() && !out_s.allow_ellipsis {
+        match check_struct_closedness(out_s, budget, validator?) {
+          Bottom(cerrs) => {
+            match first_resource_limit_error(cerrs) {
+              Some(rl) => {
+                budget.leave_depth()
+                return Bottom([rl])
+              }
+              None => ()
+            }
+            let combined_errs = merge_errors(collect_errors(Struct(out_s)), cerrs)
+            Bottom(dedup_sorted_errors(combined_errs))
+          }
+          _ => Struct(out_s)
+        }
+      } else {
+        Struct(out_s)
+      }
     }
     List(l) => {
       let new_elems : Array[Value] = []
