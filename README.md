@@ -54,9 +54,9 @@ All **10** library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `codec`, 
 
 ## Highlights
 
-- **Complete CUE Frontend & Comment-Preserving Formatter (`syntax`)**
+- **Core CUE Frontend & Comment-Preserving Formatter (`syntax`)**
   - UTF-8 byte-offset lexer (`tokenize`, `tokenize_with_comments`) with CRLF-safe comment tracking, hex/octal/binary numbers, `_` separators, SI/IEC multipliers (`K`–`P`, `Ki`–`Pi`), normal/multiline/raw strings & bytes, and nested `\(...)` interpolation.
-  - Full recursive-descent parser with strict JSON superset support, automatic comma insertion, definitions (`#Def`), hidden/optional/required/dynamic/pattern/aliased fields, `let` bindings, embeddings, ellipsis, comprehensions, all 7 operator precedence levels, and `MAX_PARSE_DEPTH = 128`.
+  - Core recursive-descent parser with strict JSON superset support, automatic comma insertion, definitions (`#Def`), hidden/optional/required/dynamic/pattern/aliased fields, `let` bindings, embeddings, ellipsis, comprehensions, all 7 operator precedence levels, and `MAX_PARSE_DEPTH = 128`.
   - Canonical `cue fmt`-style formatter (`@cuesmith.format`) preserving leading, inline, between-declaration, and EOF comments with verified idempotence.
 - **Value Lattice Evaluator & Closedness Engine (`eval`)**
   - Commutative, associative, idempotent unification (`&`) across `Top` (`_`), `Bottom` (`_|_`) with 14 structured `CueErrorKind` variants & exact field paths, `null`, `bool`, arbitrary-precision `BigInt` integers, arbitrary-precision base-10 `Decimal` floats (aligned with Go CUE `apd.Decimal` 24-digit half-even division, `-0.0` normalized to `0.0`), `string`, `bytes`, open/closed structs, open/closed lists, disjunctions (`|`) with defaults (`*`), and deferred validators.
