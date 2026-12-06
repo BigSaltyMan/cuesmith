@@ -420,7 +420,7 @@ The `compat` package (`compat/compat.mbt`, `compat/pkg.generated.mbti`) implemen
 
 ## 13. Pure 3-Target LSP 3.17 Engine (`lsp/`)
 
-The `lsp` package (`BigSaltyMan/cuesmith/lsp`, `lsp/pkg.generated.mbti`) implements a full **LSP 3.17 / JSON-RPC 2.0** language server in pure 3-target MoonBit (`wasm-gc`, `js`, `native`) split into four focused modules:
+The `lsp` package (`BigSaltyMan/cuesmith/lsp`, `lsp/pkg.generated.mbti`) implements a core **LSP 3.17 / JSON-RPC 2.0** language server in pure 3-target MoonBit (`wasm-gc`, `js`, `native`) split into four focused modules:
 
 1. **Position, UTF-16 Offsets & URI Normalization (`lsp/position.mbt`)**:
    - `LspPosition` (0-based `line`, 0-based UTF-16 `character`) and `LspRange`.
@@ -433,7 +433,7 @@ The `lsp` package (`BigSaltyMan/cuesmith/lsp`, `lsp/pkg.generated.mbti`) impleme
 3. **Overlay Module Analyzer & Language Features (`lsp/analysis.mbt`)**:
    - `build_overlay_fs(docs, backing_fs)` overlays unsaved in-memory `OpenDoc` buffers on top of an optional `@modsys.ModuleFs` while preserving underlying `SymlinkOrSpecial` rejection checks.
    - `analyze_document` parses the active buffer, recovers mid-edit header/import tokens on syntax errors, resolves multi-file and cross-package `cue.mod` dependencies via `@modsys`, evaluates with `@eval` + `@builtins`, and maps diagnostics back to exact file URIs and `LspRange`s.
-   - Implements `hover_at_position` (Markdown header, evaluated lattice value, resolved default for disjunctions, and leading `//` doc comments), `definition_at_position` & `references_at_position` (local, same-package, and cross-package `cue.mod`), `document_symbols` (hierarchical `LspDocumentSymbol`), `completions_at_position` (exact 11-package stdlib catalog, imported user packages, unfilled schema fields with `!`/`?`, local declarations, and built-in types), `compute_format_replacement` (`@syntax.format_file_with_comments_bounded`), and `compute_trim_replacement` (equivalence-verified `@trim`).
+   - Implements `hover_at_position` (Markdown header, evaluated lattice value, resolved default for disjunctions, and leading `//` doc comments), `definition_at_position` & `references_at_position` (local, same-package, and cross-package `cue.mod`), `document_symbols` (hierarchical `LspDocumentSymbol`), `completions_at_position` (exact 14-package stdlib catalog, imported user packages, unfilled schema fields with `!`/`?`, local declarations, and built-in types), `compute_format_replacement` (`@syntax.format_file_with_comments_bounded`), `compute_trim_replacement` (equivalence-verified `@trim`), and `inlay_hints_in_range` (range-filtered evaluated/default inline hints).
 4. **Stateful Server & Dual-Target Reuse (`lsp/server.mbt`)**:
    - `LspServer` exposes both `feed_bytes(chunk) -> Result[Array[Bytes], LspTransportError]` (used by native `cuesmith lsp` over `LspStdio` + `cuesmith_read_stdin_chunk`) and `handle_json(payload) -> Array[String]` (enabling direct in-worker JSON-RPC dispatch on `wasm-gc` / `js` for the browser Web IDE over `@modsys.MemoryFs`).
    - Enforces the JSON-RPC 2.0 / LSP 3.17 lifecycle (`initialize` -> `initialized` -> `shutdown` -> `exit`), emits standard error codes (`-32700`, `-32600`, `-32601`, `-32602`, `-32002`), tracks `should_exit()` / `exit_code()` (`0` iff `shutdown` preceded `exit`), re-publishes diagnostics across open sibling files on edits, and clears diagnostics on `didClose`.

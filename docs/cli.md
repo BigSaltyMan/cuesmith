@@ -382,7 +382,7 @@ python3 scripts/test_cli_native.py
 
 ### LSP 3.17 End-to-End Tests (`scripts/test_lsp_e2e.py`)
 
-Builds (or accepts `--cuesmith-bin`) the native `cuesmith` binary and drives real `cuesmith lsp` stdio subprocesses through timeout-safe binary `Content-Length` framing across CLI flags, `initialize` capabilities, incremental `didChange` diagnostics, UTF-16 `🚀` surrogate-pair offsets, Markdown `hover`, multi-file `cue.mod` `definition` & `references`, `documentSymbol`, stdlib/package/schema `completion`, `formatting`, `codeAction` (`"Trim redundant fields"` + `"Format CUE document"`), JSON-RPC error resilience (`-32700`, `-32600`, `-32601`), clean `shutdown` + `exit` (`0`), `exit` without `shutdown` (`1`), and malformed/oversized `Content-Length` framing guardrails:
+Builds (or accepts `--cuesmith-bin`) the native `cuesmith` binary and drives real `cuesmith lsp` stdio subprocesses through timeout-safe binary `Content-Length` framing across CLI flags, `initialize` capabilities, incremental `didChange` diagnostics, UTF-16 `🚀` surrogate-pair offsets, Markdown `hover`, multi-file `cue.mod` `definition` & `references`, `documentSymbol`, stdlib/package/schema `completion`, `formatting`, `codeAction` (`"Trim redundant fields"` + `"Format CUE document"`), `inlayHint`, JSON-RPC error resilience (`-32700`, `-32600`, `-32601`), clean `shutdown` + `exit` (`0`), `exit` without `shutdown` (`1`), and malformed/oversized `Content-Length` framing guardrails:
 
 ```sh
 python3 scripts/test_lsp_e2e.py
