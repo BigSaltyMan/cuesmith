@@ -278,7 +278,7 @@ cuesmith lsp
 
 ### `cuesmith version` and `cuesmith help`
 
-- `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith <version>` (matching `moon.mod`, e.g. `cuesmith 0.1.2`) to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
+- `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith <version>` (matching `moon.mod`, e.g. `cuesmith 0.2.0`) to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
 - `cuesmith help [COMMAND]` (aliases: `--help`, `-h`): prints global usage or subcommand usage to stdout and exits `0`. Accepts at most one valid subcommand name; unknown subcommands or extra arguments exit `2`.
 
 ---
@@ -390,7 +390,7 @@ python3 scripts/test_lsp_e2e.py
 
 ### Differential Oracle (`scripts/differential_oracle.py`)
 
-Runs the **307** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `10_trim.json`: `280 common`, `22 cuesmith_ext`, `5 known_diff`) covering scalars/bounds, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, builtins/stdlib, `vet`/JSON/YAML, comment-preserving `fmt` idempotence & semantic invariance, `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows, and `trim` semantic-equivalence verification:
+Runs the **312** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `10_trim.json`: `286 common`, `22 cuesmith_ext`, `4 known_diff`) covering scalars/bounds, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, builtins/stdlib, `vet`/JSON/YAML, comment-preserving `fmt` idempotence & semantic invariance, `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows, and `trim` semantic-equivalence verification:
 
 ```sh
 # Offline self-check (no Go or official `cue` binary required;

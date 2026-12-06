@@ -251,7 +251,18 @@ fn unify_structs(
     match find_field_index(merged_fields, fb.kind, fb.name) {
       Some(idx) => {
         let fa = merged_fields[idx]
-        let unified_val = unify(fa.value, fb.value, budget, validator?)
+        let merged_constraint = merge_field_constraint(
+          fa.constraint,
+          fb.constraint,
+        )
+        let unified_val = if merged_constraint == Optional {
+          let (uv, trapped) = budget.with_matcher_fatal_trap(fn() {
+            unify(fa.value, fb.value, budget, validator?)
+          })
+          budget.mark_deferred_matcher_fatal(uv, trapped)
+        } else {
+          unify(fa.value, fb.value, budget, validator?)
+        }
         match unified_val {
           Bottom(errs) =>
             match first_resource_limit_error(errs) {
@@ -263,7 +274,7 @@ fn unify_structs(
         merged_fields[idx] = {
           name: fa.name,
           kind: fa.kind,
-          constraint: merge_field_constraint(fa.constraint, fb.constraint),
+          constraint: merged_constraint,
           value: unified_val,
         }
       }
@@ -291,9 +302,14 @@ fn unify_structs(
   for id in b.deferred_ids {
     all_deferred.push(id)
   }
+  let dedup_pats = match
+    dedup_patterns_preserving_deferred(all_patterns, budget) {
+    Ok(ps) => ps
+    Err(rl) => return Bottom([rl])
+  }
   let norm = StructValue::normalized(
     merged_fields,
-    all_patterns,
+    dedup_pats,
     all_rules,
     a.allow_ellipsis && b.allow_ellipsis,
     deferred_ids=all_deferred,
@@ -308,7 +324,14 @@ fn unify_structs(
       match key_matches(pat.key_constraint, f.name, budget, validator?) {
         Err(limit_err) => return Bottom([limit_err])
         Ok(true) => {
-          cur_val = unify(cur_val, pat.value_constraint, budget, validator?)
+          cur_val = if f.constraint == Optional {
+            let (uv, trapped) = budget.with_matcher_fatal_trap(fn() {
+              unify(cur_val, pat.value_constraint, budget, validator?)
+            })
+            budget.mark_deferred_matcher_fatal(uv, trapped)
+          } else {
+            unify(cur_val, pat.value_constraint, budget, validator?)
+          }
           match cur_val {
             Bottom(errs) =>
               match first_resource_limit_error(errs) {
@@ -332,6 +355,10 @@ fn unify_structs(
     }
     match f.value {
       Bottom(ferrs) => {
+        match budget.replay_deferred_matcher_fatal_prefixed(ferrs, f.name) {
+          Some(limit_err) => return Bottom([limit_err])
+          None => ()
+        }
         saw_bottom = true
         for err in normalize_bottom_errors(ferrs) {
           raw_errs.push(err.with_prefix(f.name))
@@ -411,8 +438,12 @@ fn unify_lists(
           Some(limit_err) => return Bottom([limit_err])
           None => ()
         }
-        saw_bottom = true
         let seg = i.to_string()
+        match budget.replay_deferred_matcher_fatal_prefixed(eerrs, seg) {
+          Some(limit_err) => return Bottom([limit_err])
+          None => ()
+        }
+        saw_bottom = true
         for err in normalize_bottom_errors(eerrs) {
           raw_errs.push(err.with_prefix(seg))
         }
@@ -426,14 +457,17 @@ fn unify_lists(
   }
   let tail = match (a.tail, b.tail) {
     (Some(ta), Some(tb)) => {
-      let ut = unify(ta, tb, budget, validator?)
-      match ut {
+      let (ut, trapped) = budget.with_matcher_fatal_trap(fn() {
+        unify(ta, tb, budget, validator?)
+      })
+      let marked = budget.mark_deferred_matcher_fatal(ut, trapped)
+      match marked {
         Bottom(terrs) =>
           match first_resource_limit_error(terrs) {
             Some(limit_err) => return Bottom([limit_err])
-            None => Some(ut)
+            None => Some(marked)
           }
-        _ => Some(ut)
+        _ => Some(marked)
       }
     }
     _ => None
@@ -496,10 +530,14 @@ pub fn unify(
     Ok(_) => ()
   }
   let res = match (a, b) {
-    (Bottom(ea), Bottom(eb)) =>
-      Bottom(
-        merge_errors(normalize_bottom_errors(ea), normalize_bottom_errors(eb)),
+    (Bottom(ea), Bottom(eb)) => {
+      let merged = merge_errors(
+        normalize_bottom_errors(ea),
+        normalize_bottom_errors(eb),
       )
+      budget.propagate_deferred_matcher_fatal_pair(ea, eb, merged)
+      Bottom(merged)
+    }
     (Bottom(e), _) | (_, Bottom(e)) => Bottom(normalize_bottom_errors(e))
     (Top, x) | (x, Top) => x
     (Disjunction(_), _) | (_, Disjunction(_)) =>

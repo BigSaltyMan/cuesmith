@@ -236,32 +236,22 @@ fn mth_normalize_abs_bigint(
   if !(abs_n % ten).is_zero() {
     return Ok((abs_n, 0L))
   }
-  match budget.consume_step() {
-    Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
-    Ok(_) => ()
+  let approx_digits = abs_n.bit_length() / 3 + 1
+  let pre_steps = approx_digits / 64 + 1
+  for _ in 0..<pre_steps {
+    match budget.consume_step() {
+      Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
   }
   let s = abs_n.to_string()
   let mut end = s.length()
-  let mut scanned = 0
   while end > 0 && s.code_unit_at(end - 1) == '0' {
-    scanned += 1
-    if (scanned & 63) == 0 {
-      match budget.consume_step() {
-        Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
-        Ok(_) => ()
-      }
-    }
     end -= 1
   }
   let tz = s.length() - end
   let sb = StringBuilder()
   for i in 0..<end {
-    if (i & 63) == 0 {
-      match budget.consume_step() {
-        Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
-        Ok(_) => ()
-      }
-    }
     sb.write_char(s.code_unit_at(i).to_int().unsafe_to_char())
   }
   match @eval.parse_int_literal(sb.to_string()) {

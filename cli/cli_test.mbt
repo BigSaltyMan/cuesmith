@@ -97,10 +97,10 @@ fn MockEnv::io(self : MockEnv) -> @cli.CliIo {
 test "cli: version, help, and unknown command exit codes" {
   let env1 = MockEnv::new()
   assert_eq(@cli.run_cli(["version"], env1.io()), 0)
-  assert_eq(env1.stdout.to_string(), "cuesmith 0.1.2\n")
+  assert_eq(env1.stdout.to_string(), "cuesmith 0.2.0\n")
   let env2 = MockEnv::new()
   assert_eq(@cli.run_cli(["--version"], env2.io()), 0)
-  assert_eq(env2.stdout.to_string(), "cuesmith 0.1.2\n")
+  assert_eq(env2.stdout.to_string(), "cuesmith 0.2.0\n")
   let env3 = MockEnv::new()
   assert_eq(@cli.run_cli(["help"], env3.io()), 0)
   assert_true(env3.stdout.to_string().contains("Commands:"))
@@ -3595,4 +3595,102 @@ test "cli output budget: eval, vet --json, export, import/export-schema, fmt, an
   )
   assert_eq(env_trim_pad.stdout.to_string(), "")
   assert_true(env_trim_pad.stderr.to_string().contains("output size"))
+}
+
+///|
+test "cli vet -d recursive schema and multi-document session isolation" {
+  let rec_schema =
+    #|#Node: close({
+    #|  foo?: #Node
+    #|  val?: int
+    #|})
+  let js_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "properties": { "foo": { "$ref": "#" } },
+    #|  "additionalProperties": false
+    #|}
+  let files : Array[(String, String)] = [
+    ("node.cue", rec_schema),
+    ("ref.schema.json", js_schema),
+    ("node_good.json", "{\"foo\":{\"val\":1}}"),
+    ("node_bad.json", "{\"foo\":{\"bar\":false}}"),
+    ("good.json", "{\"foo\":{\"foo\":false}}"),
+    ("bad.json", "{\"foo\":{\"bar\":false}}"),
+  ]
+  // Recursive CUE -d across both orderings [bad, good] and [good, bad] in one command
+  let env_bg = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "-d", "#Node", "--json", "node.cue", "node_bad.json", "node_good.json",
+      ],
+      env_bg.io(),
+    ),
+    1,
+  )
+  let out_bg = env_bg.stdout.to_string()
+  assert_true(out_bg.contains("node_bad.json"))
+  assert_false(out_bg.contains("node_good.json"))
+
+  let env_gb = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "-d", "#Node", "--json", "node.cue", "node_good.json", "node_bad.json",
+      ],
+      env_gb.io(),
+    ),
+    1,
+  )
+  let out_gb = env_gb.stdout.to_string()
+  assert_true(out_gb.contains("node_bad.json"))
+  assert_false(out_gb.contains("node_good.json"))
+
+  // Direct JSON Schema vet with recursive $ref across [good, bad]
+  let env_js = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "ref.schema.json", "good.json",
+        "bad.json",
+      ],
+      env_js.io(),
+    ),
+    1,
+  )
+  let out_js = env_js.stdout.to_string()
+  assert_true(out_js.contains("bad.json"))
+  assert_false(out_js.contains("good.json"))
+}
+
+///|
+test "cli eval rejects snapshot ResourceLimit instead of printing bottom" {
+  let dag_opt =
+    #|let x0 = 0
+    #|let x1 = [x0, x0]
+    #|let x2 = [x1, x1]
+    #|let x3 = [x2, x2]
+    #|let x4 = [x3, x3]
+    #|let x5 = [x4, x4]
+    #|let x6 = [x5, x5]
+    #|let x7 = [x6, x6]
+    #|let x8 = [x7, x7]
+    #|let x9 = [x8, x8]
+    #|let x10 = [x9, x9]
+    #|let x11 = [x10, x10]
+    #|let x12 = [x11, x11]
+    #|a?: x12
+    #|ok: 1
+  let env = MockEnv::new(files=[("dag_opt.cue", dag_opt)])
+  let tight_steps : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 400,
+  }
+  assert_eq(
+    @cli.run_cli(["eval", "dag_opt.cue"], env.io(), limits=tight_steps),
+    1,
+  )
+  assert_eq(env.stdout.to_string(), "")
+  assert_true(env.stderr.to_string().contains("exceeds limit"))
 }

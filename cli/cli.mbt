@@ -1342,58 +1342,47 @@ fn collect_data_parse_errors(
 }
 
 ///|
-fn emit_formatted_value(
-  val : @eval.Value,
+fn emit_formatted_session(
+  session : @eval.SchemaSession,
   out_fmt : OutputFormat,
   concrete : Bool,
   indent : Int32,
-  cfg : @eval.EvalConfig,
   io : CliIo,
   default_file : String,
 ) -> Int32 {
-  let budget = @eval.EvalBudget::new(cfg.limits)
   let rendered_res : Result[String, Array[@eval.CueError]] = match out_fmt {
-    OutJson =>
-      @codec.export_json_value_with_budget(
-        val,
-        budget,
-        indent~,
-        validator?=cfg.validator_resolver,
-      )
-    OutYaml =>
-      @codec.export_yaml_value_with_budget(
-        val,
-        budget,
-        validator?=cfg.validator_resolver,
-      )
+    OutJson => @codec.export_json_session(session, indent~)
+    OutYaml => @codec.export_yaml_session(session)
     OutCue =>
       if concrete {
-        match
-          @codec.check_concrete_with_budget(
-            val,
-            budget,
-            validator?=cfg.validator_resolver,
-          ) {
+        match @codec.check_concrete_session(session) {
           Ok(cv) =>
-            @codec.format_value_with_budget(cv, budget, include_imports=true)
+            @codec.format_value_with_budget(
+              cv,
+              session.budget(),
+              include_imports=true,
+            )
           Err(errs) => Err(errs)
         }
       } else {
-        let checked = @eval.validate_determined_constraints(
-          val,
-          budget,
-          validator?=cfg.validator_resolver,
-        )
-        let errs = @eval.collect_errors(checked)
-        if !errs.is_empty() {
-          Err(errs)
-        } else {
-          @codec.format_value_with_budget(checked, budget, include_imports=true)
+        match session.validate_schema() {
+          Ok(checked) =>
+            match checked.value() {
+              Bottom(errs) => Err(errs)
+              snap =>
+                @codec.format_value_with_budget(
+                  snap,
+                  checked.budget(),
+                  include_imports=true,
+                )
+            }
+          Err(errs) => Err(errs)
         }
       }
   }
   match rendered_res {
-    Ok(text) => write_bounded_output(io, cfg.limits, None, text + "\n")
+    Ok(text) =>
+      write_bounded_output(io, session.budget().limits(), None, text + "\n")
     Err(errs) => {
       let tagged : Array[TaggedError] = []
       for e in errs {
@@ -1685,11 +1674,11 @@ fn run_eval_or_def(
   let cfg = @builtins.default_eval_config(limits~, tags~).with_package_deps(
     deps,
   )
-  let val = match parsed_expr {
-    Some(expr) => @eval.eval_files_expr_with_config(files, expr, cfg)
-    None => @eval.eval_files_with_config(files, cfg)
+  let session = match parsed_expr {
+    Some(expr) => @eval.SchemaSession::from_files_expr(files, expr, cfg)
+    None => @eval.SchemaSession::from_files(files, cfg)
   }
-  emit_formatted_value(val, out_fmt, concrete, indent, cfg, io, default_file)
+  emit_formatted_session(session, out_fmt, concrete, indent, io, default_file)
 }
 
 ///|
@@ -1930,11 +1919,11 @@ fn run_export(
   let cfg = @builtins.default_eval_config(limits~, tags~).with_package_deps(
     deps,
   )
-  let val = match parsed_expr {
-    Some(expr) => @eval.eval_files_expr_with_config(files, expr, cfg)
-    None => @eval.eval_files_with_config(files, cfg)
+  let session = match parsed_expr {
+    Some(expr) => @eval.SchemaSession::from_files_expr(files, expr, cfg)
+    None => @eval.SchemaSession::from_files(files, cfg)
   }
-  emit_formatted_value(val, out_fmt, true, indent, cfg, io, default_file)
+  emit_formatted_session(session, out_fmt, true, indent, io, default_file)
 }
 
 ///|
@@ -2069,6 +2058,77 @@ fn finish_vet(
   } else {
     2
   }
+}
+
+///|
+fn vet_items_against_expr_schema(
+  schema_files : Array[@syntax.File],
+  schema_expr : @syntax.Expr,
+  schema_cfg : @eval.EvalConfig,
+  data_loaded : Array[LoadedInput],
+  start_idx : Int32,
+  eval_budget : @eval.EvalBudget,
+  all_errs : Array[VetError],
+) -> Array[@eval.CueError]? {
+  let init_session = @eval.SchemaSession::from_files_expr(
+    schema_files,
+    schema_expr,
+    schema_cfg,
+    budget=eval_budget,
+  )
+  let validated_init = match init_session.validate_schema() {
+    Ok(s) => s
+    Err(schema_errs) => return Some(schema_errs)
+  }
+  let mut reuse_session : @eval.SchemaSession? = Some(validated_init)
+  for i in start_idx..<data_loaded.length() {
+    let item = data_loaded[i]
+    let data_expr = match parse_data_loaded(item, eval_budget) {
+      Ok(e) => e
+      Err(tes) => {
+        for te in tes {
+          all_errs.push(vet_error_from_tagged(te))
+        }
+        continue
+      }
+    }
+    let doc_session = match reuse_session {
+      Some(s) => {
+        reuse_session = None
+        s
+      }
+      None => {
+        let fresh = @eval.SchemaSession::from_files_expr(
+          schema_files,
+          schema_expr,
+          schema_cfg,
+          budget=eval_budget,
+        )
+        match fresh.validate_schema() {
+          Ok(s) => s
+          Err(errs) => {
+            for e in errs {
+              all_errs.push(
+                vet_error_from_tagged({ file: item.spec.display, err: e, }),
+              )
+            }
+            continue
+          }
+        }
+      }
+    }
+    let unified = doc_session.unify_expr(data_expr)
+    match @codec.check_concrete_session(unified) {
+      Ok(_) => ()
+      Err(errs) =>
+        for e in errs {
+          all_errs.push(
+            vet_error_from_tagged({ file: item.spec.display, err: e, }),
+          )
+        }
+    }
+  }
+  None
 }
 
 ///|
@@ -2500,58 +2560,25 @@ fn run_vet(
         }
       }
       let schema_cfg = @builtins.default_eval_config(limits~, tags~)
-      let raw_schema = @eval.eval_files_expr_with_config(
-        [schema_ast],
-        target_expr,
-        schema_cfg,
-      )
-      let checked_schema = @eval.validate_determined_constraints(
-        raw_schema,
-        eval_budget,
-        validator?=schema_cfg.validator_resolver,
-      )
-      let schema_errs = @eval.collect_errors(checked_schema)
-      if !schema_errs.is_empty() {
-        for e in schema_errs {
-          all_errs.push(
-            vet_error_from_tagged({ file: schema_item.spec.display, err: e, }),
-          )
-        }
-        return finish_vet(io, json_out, all_errs, has_io_err, limits)
-      }
-      let data_cfg = { ..schema_cfg, package_deps: [], }
-      for i in 1..<data_loaded.length() {
-        let item = data_loaded[i]
-        let data_expr = match parse_data_loaded(item, eval_budget) {
-          Ok(e) => e
-          Err(tes) => {
-            for te in tes {
-              all_errs.push(vet_error_from_tagged(te))
-            }
-            continue
-          }
-        }
-        let data_val = @eval.eval_expr_with_config(data_expr, data_cfg)
-        let unified = @eval.unify(
-          checked_schema,
-          data_val,
+      match
+        vet_items_against_expr_schema(
+          [schema_ast],
+          target_expr,
+          schema_cfg,
+          data_loaded,
+          1,
           eval_budget,
-          validator?=schema_cfg.validator_resolver,
-        )
-        match
-          @codec.check_concrete_with_budget(
-            unified,
-            eval_budget,
-            validator?=schema_cfg.validator_resolver,
-          ) {
-          Ok(_) => ()
-          Err(errs) =>
-            for e in errs {
-              all_errs.push(
-                vet_error_from_tagged({ file: item.spec.display, err: e, }),
-              )
-            }
+          all_errs,
+        ) {
+        Some(schema_errs) => {
+          for e in schema_errs {
+            all_errs.push(
+              vet_error_from_tagged({ file: schema_item.spec.display, err: e, }),
+            )
+          }
+          return finish_vet(io, json_out, all_errs, has_io_err, limits)
         }
+        None => ()
       }
       return finish_vet(io, json_out, all_errs, has_io_err, limits)
     }
@@ -2579,16 +2606,18 @@ fn run_vet(
     deps,
   )
   if !has_data_spec {
-    let val = match schema_expr {
-      Some(expr) => @eval.eval_files_expr_with_config(cue_files, expr, cfg)
-      None => @eval.eval_files_with_config(cue_files, cfg)
+    let session = match schema_expr {
+      Some(expr) =>
+        @eval.SchemaSession::from_files_expr(
+          cue_files,
+          expr,
+          cfg,
+          budget=eval_budget,
+        )
+      None =>
+        @eval.SchemaSession::from_files(cue_files, cfg, budget=eval_budget)
     }
-    match
-      @codec.check_concrete_with_budget(
-        val,
-        eval_budget,
-        validator?=cfg.validator_resolver,
-      ) {
+    match @codec.check_concrete_session(session) {
       Ok(_) => ()
       Err(errs) =>
         for e in errs {
@@ -2603,55 +2632,20 @@ fn run_vet(
     return finish_vet(io, json_out, all_errs, has_io_err, limits)
   }
   match schema_expr {
-    Some(expr) => {
-      let raw_schema = @eval.eval_files_expr_with_config(cue_files, expr, cfg)
-      let checked_schema = @eval.validate_determined_constraints(
-        raw_schema,
-        eval_budget,
-        validator?=cfg.validator_resolver,
-      )
-      let schema_errs = @eval.collect_errors(checked_schema)
-      if !schema_errs.is_empty() {
-        for e in schema_errs {
-          all_errs.push(vet_error_from_tagged({ file: "-d", err: e, }))
-        }
-        collect_data_parse_errors(data_loaded, eval_budget, all_errs)
-        return finish_vet(io, json_out, all_errs, has_io_err, limits)
-      }
-      let data_cfg = { ..cfg, package_deps: [], }
-      for item in data_loaded {
-        let data_expr = match parse_data_loaded(item, eval_budget) {
-          Ok(e) => e
-          Err(tes) => {
-            for te in tes {
-              all_errs.push(vet_error_from_tagged(te))
-            }
-            continue
+    Some(expr) =>
+      match
+        vet_items_against_expr_schema(
+          cue_files, expr, cfg, data_loaded, 0, eval_budget, all_errs,
+        ) {
+        Some(schema_errs) => {
+          for e in schema_errs {
+            all_errs.push(vet_error_from_tagged({ file: "-d", err: e, }))
           }
+          collect_data_parse_errors(data_loaded, eval_budget, all_errs)
+          return finish_vet(io, json_out, all_errs, has_io_err, limits)
         }
-        let data_val = @eval.eval_expr_with_config(data_expr, data_cfg)
-        let unified = @eval.unify(
-          checked_schema,
-          data_val,
-          eval_budget,
-          validator?=cfg.validator_resolver,
-        )
-        match
-          @codec.check_concrete_with_budget(
-            unified,
-            eval_budget,
-            validator?=cfg.validator_resolver,
-          ) {
-          Ok(_) => ()
-          Err(errs) =>
-            for e in errs {
-              all_errs.push(
-                vet_error_from_tagged({ file: item.spec.display, err: e, }),
-              )
-            }
-        }
+        None => ()
       }
-    }
     None =>
       for item in data_loaded {
         let data_expr = match parse_data_loaded(item, eval_budget) {
@@ -2665,13 +2659,12 @@ fn run_vet(
         }
         let combined = cue_files.copy()
         combined.push(expr_to_file(data_expr))
-        let val = @eval.eval_files_with_config(combined, cfg)
-        match
-          @codec.check_concrete_with_budget(
-            val,
-            eval_budget,
-            validator?=cfg.validator_resolver,
-          ) {
+        let session = @eval.SchemaSession::from_files(
+          combined,
+          cfg,
+          budget=eval_budget,
+        )
+        match @codec.check_concrete_session(session) {
           Ok(_) => ()
           Err(errs) =>
             for e in errs {
@@ -5013,7 +5006,7 @@ pub fn run_cli(
         )
         2
       } else {
-        write_stdout_checked(io, "cuesmith 0.1.2\n")
+        write_stdout_checked(io, "cuesmith 0.2.0\n")
       }
     "help" | "--help" | "-h" =>
       if rest.is_empty() {

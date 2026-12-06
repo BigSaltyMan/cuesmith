@@ -236,7 +236,7 @@ test "import_openapi_schemas OpenAPI 3.0 JSON: nullable, boolean bounds, annotat
     #|          "tag": {
     #|            "anyOf": [
     #|              { "$ref": "#/components/schemas/Tag" },
-    #|              { "type": "null" }
+    #|              { "type": "string", "nullable": true, "enum": [null] }
     #|            ],
     #|            "description": "Optional tag"
     #|          },
@@ -372,7 +372,10 @@ test "import_openapi_schemas OpenAPI 3.0 YAML & single schema_name selection" {
     #|        home:
     #|          anyOf:
     #|            - $ref: "#/components/schemas/Address"
-    #|            - type: "null"
+    #|            - type: string
+    #|              nullable: true
+    #|              enum:
+    #|                - null
     #|        nickname:
     #|          type: string
     #|          nullable: true
@@ -795,7 +798,7 @@ test "OpenAPI 3.0 nullable with enum, anyOf, $ref, and metadata validation" {
     #|      "WithNullBranchNullable": {
     #|        "anyOf": [
     #|          { "type": "string" },
-    #|          { "type": "null" }
+    #|          { "type": "string", "nullable": true, "enum": [null] }
     #|        ],
     #|        "nullable": true
     #|      },

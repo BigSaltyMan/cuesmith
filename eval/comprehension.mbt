@@ -29,7 +29,7 @@ fn add_field_entry_checked(
       fg.constraint = merge_field_constraint(fg.constraint, constraint)
       fg.entries.push(entry)
       match fg.state {
-        Evaluated(_) => {
+        Evaluated(_, _) => {
           fg.state = Unstarted
           true
         }
@@ -53,13 +53,13 @@ fn add_field_entry_checked(
 fn reset_evaluated_scope_states(scope : Scope) -> Unit {
   for fg in scope.fields {
     match fg.state {
-      Evaluated(_) => fg.state = Unstarted
+      Evaluated(_, _) => fg.state = Unstarted
       _ => ()
     }
   }
   for lb in scope.lets {
     match lb.state {
-      Evaluated(_) => lb.state = Unstarted
+      Evaluated(_, _) => lb.state = Unstarted
       _ => ()
     }
   }
@@ -68,14 +68,14 @@ fn reset_evaluated_scope_states(scope : Scope) -> Unit {
       ValueAlias(_) => ()
       _ =>
         match ab.state {
-          Evaluated(_) => ab.state = Unstarted
+          Evaluated(_, _) => ab.state = Unstarted
           _ => ()
         }
     }
   }
   for emb in scope.embeds {
     match emb.state {
-      Evaluated(_) => emb.state = Unstarted
+      Evaluated(_, _) => emb.state = Unstarted
       _ => ()
     }
   }
@@ -638,7 +638,7 @@ fn Evaluator::eval_struct_comp_clauses(
                   child.aliases.push({
                     name: kname,
                     target: ValueAlias(String(f.name)),
-                    state: Evaluated(String(f.name)),
+                    state: Evaluated(String(f.name), None),
                   })
                 _ => ()
               }
@@ -646,7 +646,7 @@ fn Evaluator::eval_struct_comp_clauses(
                 child.aliases.push({
                   name: val_name,
                   target: ValueAlias(f.value),
-                  state: Evaluated(f.value),
+                  state: Evaluated(f.value, None),
                 })
               }
               match
@@ -696,7 +696,7 @@ fn Evaluator::eval_struct_comp_clauses(
                   child.aliases.push({
                     name: kname,
                     target: ValueAlias(kv),
-                    state: Evaluated(kv),
+                    state: Evaluated(kv, None),
                   })
                 }
                 _ => ()
@@ -705,7 +705,7 @@ fn Evaluator::eval_struct_comp_clauses(
                 child.aliases.push({
                   name: val_name,
                   target: ValueAlias(elem),
-                  state: Evaluated(elem),
+                  state: Evaluated(elem, None),
                 })
               }
               match
@@ -1088,7 +1088,7 @@ fn Evaluator::eval_list_comp_clauses(
                   child.aliases.push({
                     name: kname,
                     target: ValueAlias(String(f.name)),
-                    state: Evaluated(String(f.name)),
+                    state: Evaluated(String(f.name), None),
                   })
                 _ => ()
               }
@@ -1096,7 +1096,7 @@ fn Evaluator::eval_list_comp_clauses(
                 child.aliases.push({
                   name: val_name,
                   target: ValueAlias(f.value),
-                  state: Evaluated(f.value),
+                  state: Evaluated(f.value, None),
                 })
               }
               match
@@ -1134,7 +1134,7 @@ fn Evaluator::eval_list_comp_clauses(
                   child.aliases.push({
                     name: kname,
                     target: ValueAlias(kv),
-                    state: Evaluated(kv),
+                    state: Evaluated(kv, None),
                   })
                 }
                 _ => ()
@@ -1143,7 +1143,7 @@ fn Evaluator::eval_list_comp_clauses(
                 child.aliases.push({
                   name: val_name,
                   target: ValueAlias(elem),
-                  state: Evaluated(elem),
+                  state: Evaluated(elem, None),
                 })
               }
               match

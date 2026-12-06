@@ -9,6 +9,8 @@ import {
 // Values
 pub fn check_concrete(@eval.Value, limits? : @eval.EvalLimits, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> Result[@eval.Value, Array[@eval.CueError]]
 
+pub fn check_concrete_session(@eval.SchemaSession) -> Result[@eval.Value, Array[@eval.CueError]]
+
 pub fn check_concrete_with_budget(@eval.Value, @eval.EvalBudget, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> Result[@eval.Value, Array[@eval.CueError]]
 
 pub fn export_json(Array[String], limits? : @eval.EvalLimits, indent? : Int32) -> Result[String, Array[@eval.CueError]]
@@ -19,6 +21,8 @@ pub fn export_json_schema_files_with_config(Array[@syntax.File], @eval.EvalConfi
 
 pub fn export_json_schema_with_config(String, @eval.EvalConfig, def_name? : String, indent? : Int32) -> Result[String, Array[@eval.CueError]]
 
+pub fn export_json_session(@eval.SchemaSession, indent? : Int32) -> Result[String, Array[@eval.CueError]]
+
 pub fn export_json_value(@eval.Value, limits? : @eval.EvalLimits, indent? : Int32, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> Result[String, Array[@eval.CueError]]
 
 pub fn export_json_value_with_budget(@eval.Value, @eval.EvalBudget, indent? : Int32, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> Result[String, Array[@eval.CueError]]
@@ -26,6 +30,8 @@ pub fn export_json_value_with_budget(@eval.Value, @eval.EvalBudget, indent? : In
 pub fn export_json_with_config(Array[String], @eval.EvalConfig, indent? : Int32) -> Result[String, Array[@eval.CueError]]
 
 pub fn export_yaml(Array[String], limits? : @eval.EvalLimits) -> Result[String, Array[@eval.CueError]]
+
+pub fn export_yaml_session(@eval.SchemaSession) -> Result[String, Array[@eval.CueError]]
 
 pub fn export_yaml_value(@eval.Value, limits? : @eval.EvalLimits, validator? : (String, String, Array[@eval.Value], @eval.Value, @eval.EvalBudget) -> @eval.BuiltinValidationResult) -> Result[String, Array[@eval.CueError]]
 

@@ -1982,4 +1982,37 @@ test "math: high-precision Decimal MultipleOf and rounding" {
     ),
     Pass,
   )
+  // Pre-string bit_length step budget rejects huge trailing-zero BigInt before to_string()
+  let huge_tz = @eval.Value::Int(
+    BigInt::from_int(10) * (BigInt::from_int(1) << 50000),
+  )
+  let tight_steps = ta_budget(limits={
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 50,
+  })
+  match
+    @builtins.validate_math_builtin(
+      "MultipleOf",
+      [@eval.Value::float(0.5)],
+      huge_tz,
+      tight_steps,
+    ) {
+    Fail(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    _ =>
+      fail("expected ResourceLimit for huge trailing-zero BigInt in MultipleOf")
+  }
+  // Tight max_output_bytes MUST NOT falsely reject internal BigInt normalization (e.g. 900 with max_output_bytes=3)
+  let tiny_out = ta_budget(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 3,
+  })
+  assert_eq(
+    @builtins.validate_math_builtin(
+      "MultipleOf",
+      [@eval.Value::float(9.0)],
+      ta_int(900),
+      tiny_out,
+    ),
+    Pass,
+  )
 }

@@ -62,7 +62,7 @@ def test_meta_and_usage(binary: Path, tmp: Path) -> None:
     # version
     p = run_cli(binary, ["version"], cwd=tmp)
     assert p.returncode == 0, p.stderr
-    assert p.stdout == b"cuesmith 0.1.2\n", p.stdout
+    assert p.stdout == b"cuesmith 0.2.0\n", p.stdout
     assert p.stderr == b""
     assert_lf_only(p.stdout, "version")
 
@@ -2161,6 +2161,44 @@ def test_tags_and_direct_schema_vet(binary: Path, tmp: Path) -> None:
     assert run_cli(binary, ["vet", "--schema-format", "openapi", "-d", "#A_B", str(oa_coll), str(int_ok)], cwd=tag_dir).returncode == 0
     assert run_cli(binary, ["vet", "--schema-format", "openapi", "-d", "#A_B", str(oa_coll), str(str_ok)], cwd=tag_dir).returncode == 1
     assert run_cli(binary, ["vet", "--schema-format", "openapi", "-d", "#Order.v2", str(oa_coll), str(v2_ok)], cwd=tag_dir).returncode == 0
+
+    # Recursive vet -d "#Schema" & --schema-format json-schema (ref.json G0 + multi-doc order)
+    ref_sch = tag_dir / "ref_root.schema.json"
+    ref_sch.write_bytes(
+        b'{\n'
+        b'  "$schema": "https://json-schema.org/draft/2020-12/schema",\n'
+        b'  "properties": { "foo": { "$ref": "#" } },\n'
+        b'  "additionalProperties": false\n'
+        b'}\n'
+    )
+    ref_cue = tag_dir / "ref_root.cue"
+    imp_cue = run_cli(binary, ["import-schema", "-d", "#Schema", str(ref_sch)], cwd=tag_dir)
+    assert imp_cue.returncode == 0, imp_cue.stderr
+    ref_cue.write_bytes(imp_cue.stdout)
+    g0_good = tag_dir / "g0_good.json"
+    g0_good.write_bytes(b'{"foo":{"foo":false}}\n')
+    g0_bad = tag_dir / "g0_bad.json"
+    g0_bad.write_bytes(b'{"foo":{"bar":false}}\n')
+    assert run_cli(binary, ["vet", "-d", "#Schema", str(ref_cue), str(g0_good)], cwd=tag_dir).returncode == 0
+    assert run_cli(binary, ["vet", "-d", "#Schema", str(ref_cue), str(g0_bad)], cwd=tag_dir).returncode == 1
+    p_bg = run_cli(
+        binary,
+        ["vet", "--schema-format", "json-schema", "--json", str(ref_sch), str(g0_bad), str(g0_good)],
+        cwd=tag_dir,
+    )
+    assert p_bg.returncode == 1
+    bg_json = json.loads(p_bg.stdout.decode("utf-8"))
+    assert not bg_json["ok"]
+    assert all("g0_bad.json" in e["file"] for e in bg_json["errors"]), bg_json
+    p_gb = run_cli(
+        binary,
+        ["vet", "--schema-format", "json-schema", "--json", str(ref_sch), str(g0_good), str(g0_bad)],
+        cwd=tag_dir,
+    )
+    assert p_gb.returncode == 1
+    gb_json = json.loads(p_gb.stdout.decode("utf-8"))
+    assert not gb_json["ok"]
+    assert all("g0_bad.json" in e["file"] for e in gb_json["errors"]), gb_json
 
 
 def main() -> int:

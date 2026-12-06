@@ -4,9 +4,9 @@
 
 **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** 的纯 MoonBit（`moonc >= 1.0.0-rc1`）实现——基于数学值格（Value Lattice）的配置、校验与数据约束语言工具链，除 `moonbitlang/core` 外**零外部库依赖**，完整支持 `wasm-gc`、`js` 与 `native` 三端目标。
 
-> **发布状态（`v0.1.2` — 已正式发布至 `mooncakes.io`、GitHub Releases 与 GitHub Pages）**
+> **发布状态（`v0.2.0` — `mooncakes.io`、GitHub Releases 与 GitHub Pages）**
 >
-> `BigSaltyMan/cuesmith@0.1.2` 已正式上架 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（可直接 `moon add BigSaltyMan/cuesmith` 安装），[GitHub Releases（`v0.1.2`）](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.1.2) 提供 4 平台原生 CLI 发行包，零后端在线 Web IDE 已部署至 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。全部 10 个库包均通过三端（`wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`、`--frozen --deny-warn`）与测试，并完成原生 CLI、LSP 端到端、Web IDE、官方 `cue v0.12.1` 差分预言机与 `Unicode-3.0`/`Apache-2.0` 发布审计。
+> `BigSaltyMan/cuesmith@0.2.0` 面向 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（可直接 `moon add BigSaltyMan/cuesmith` 安装）与 [GitHub Releases（`v0.2.0`）](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.2.0) 提供 4 平台原生 CLI 发行包，零后端在线 Web IDE 已部署至 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。全部 10 个库包均通过三端（`wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`、`--frozen --deny-warn`）与测试，并完成原生 CLI、LSP 端到端、Web IDE、官方 `cue v0.12.1` 差分预言机与 `Unicode-3.0`/`Apache-2.0` 发布审计。
 
 ---
 
@@ -19,7 +19,7 @@
 | **等价自证 `trim`** | 不支持 | `cue trim`（仅 Go 工具；无纯 MoonBit 库 API） | **`cuesmith trim` + 强制裁剪后等价自证**（重解析 + 重求值 + 双向 `subsumes` 证明） |
 | **跨格式 Schema Diff 与 CI 门禁** | 不支持 | 分散调用 `vet`/`export`；无内置跨格式 `diff-schema` 门禁 | **OpenAPI 3.0/3.1 + JSON Schema + CUE `diff-schema`**，直接输出 **SARIF 2.1.0 与 Markdown PR 摘要** CI 门禁（`--fail-on-breaking`） |
 | **LSP 3.17 与零后端 IDE** | 无 | Go `cue lsp`（仅原生进程；无浏览器 Web Worker IDE） | **单一纯 MoonBit LSP 3.17 内核**同时驱动原生 `cuesmith lsp`（VS Code / Neovim）与零后端 Web Worker **[CueSmith Web IDE](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)** |
-| **正则安全与差分预言机** | 宿主正则 / 零散测试 | 参考实现（`cue v0.12.1`） | **线性时间 RE2 Thompson NFA + UCD 16.0.0**（零 ReDoS）+ 基于 `cue v0.12.1` 的 **307 条差分预言机校验** |
+| **正则安全与差分预言机** | 宿主正则 / 零散测试 | 参考实现（`cue v0.12.1`） | **线性时间 RE2 Thompson NFA + UCD 16.0.0**（零 ReDoS）+ 基于 `cue v0.12.1` 的 **312 条差分预言机校验** |
 
 ### 30 秒旗舰 CLI 速览
 
@@ -92,13 +92,13 @@ cuesmith lsp
 
 ## 安装与引入
 
-可直接从 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) 安装最新 `v0.1.2` 发布版：
+可直接从 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) 安装最新 `v0.2.0` 发布版：
 
 ```sh
 moon add BigSaltyMan/cuesmith
 ```
 
-如需基于本地源码检出做开发联调，也可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.1.2`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）：
+如需基于本地源码检出做开发联调，也可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.2.0`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）：
 
 ```toml
 # moon.pkg
@@ -372,9 +372,9 @@ python3 -m http.server 8080 --directory _build/web-ide
 
 ### 参考文档
 
-- [语言支持矩阵、目标兼容范围与安全护栏](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — 明确的 CUE 与 JSON Schema Draft-07/2020-12 目标兼容范围、最终交付路线图、高精度 `Decimal` 与依赖字段 Schema 可复现案例、LSP 3.17 支持矩阵、`EvalLimits` 默认值、OpenAPI 3.0/3.1 fail-closed 边界、`compat/` 分析器，以及 307 条 `cue v0.12.1` 差分预言机统计。
+- [语言支持矩阵、目标兼容范围与安全护栏](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — 明确的 CUE 与 JSON Schema Draft-07/2020-12 目标兼容范围、最终交付路线图、高精度 `Decimal` 与依赖字段 Schema 可复现案例、LSP 3.17 支持矩阵、`EvalLimits` 默认值、OpenAPI 3.0/3.1 fail-closed 边界、`compat/` 分析器，以及 312 条 `cue v0.12.1` 差分预言机统计。
 - [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`modsys` 依赖图构建器、`compat` Markdown/SARIF 2.1.0 引擎、`lsp` 3.17 引擎、CLI 分层架构以及 13 导出 `cmd/studio` Web Worker Web IDE。
-- [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 11 个标准库包的精确签名与边界语义。
+- [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 14 个标准库包的精确签名与边界语义。
 - [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令（`eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`、`graph`、`lsp`）、选项、退出码、`vet --json` 输出格式与原子写回。
 - [发布检查清单](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — 发布前基线检查、`release_audit.py` / `package_release.py` 自检、`mooncakes.io` 发布与 4 平台 GitHub Release 流程。
 - [变更日志（CHANGELOG）](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — 版本历史与发布说明。

@@ -4,9 +4,9 @@
 
 Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** — a typed configuration, validation, and data constraint language toolchain built on a mathematical value lattice with **zero external library dependencies** beyond `moonbitlang/core`.
 
-> **Release Status (`v0.1.2` — Live on `mooncakes.io`, GitHub Releases & GitHub Pages)**
+> **Release Status (`v0.2.0` — `mooncakes.io`, GitHub Releases & GitHub Pages)**
 >
-> `BigSaltyMan/cuesmith@0.1.2` is published on [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`), with 4-platform native CLI archives on [GitHub Releases (`v0.1.2`)](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.1.2) and the zero-backend Web IDE live at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). All 10 library packages pass strict 3-target (`wasm-gc`, `js`, `native`) checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests alongside full native CLI, LSP E2E, Web IDE, `cue v0.12.1` differential oracle, and `Unicode-3.0`/`Apache-2.0` release audits.
+> `BigSaltyMan/cuesmith@0.2.0` targets [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`), with 4-platform native CLI archives on [GitHub Releases (`v0.2.0`)](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.2.0) and the zero-backend Web IDE live at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). All 10 library packages pass strict 3-target (`wasm-gc`, `js`, `native`) checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests alongside full native CLI, LSP E2E, Web IDE, `cue v0.12.1` differential oracle, and `Unicode-3.0`/`Apache-2.0` release audits.
 
 ---
 
@@ -19,7 +19,7 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
 | **Equivalence-Verified `trim`** | Not supported | `cue trim` (Go-only; no MoonBit library API) | **`cuesmith trim` with Post-Trim Equivalence Self-Proof** (re-parse + re-eval + bidirectional subsumption) |
 | **Cross-Format Schema Diff & CI Gates** | Not supported | Separate `vet`/`export`; no built-in cross-format `diff-schema` CI gate | **OpenAPI 3.0/3.1 + JSON Schema + CUE `diff-schema`** emitting **SARIF 2.1.0 & Markdown PR Summary** CI gates (`--fail-on-breaking`) |
 | **LSP 3.17 & Zero-Backend IDE** | None | Go `cue lsp` (native only; no browser Web Worker IDE) | **Single pure-MoonBit LSP 3.17 core** powering BOTH native `cuesmith lsp` (VS Code / Neovim) AND zero-backend Web Worker **[CueSmith Web IDE](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)** |
-| **Regex & Differential Oracle** | Host regex / ad-hoc tests | Reference implementation (`cue v0.12.1`) | **Linear-time RE2 Thompson NFA + UCD 16.0.0** (zero ReDoS) + **307-vector differential oracle** against `cue v0.12.1` |
+| **Regex & Differential Oracle** | Host regex / ad-hoc tests | Reference implementation (`cue v0.12.1`) | **Linear-time RE2 Thompson NFA + UCD 16.0.0** (zero ReDoS) + **312-vector differential oracle** against `cue v0.12.1` |
 
 ### 30-Second Flagship CLI Showcase
 
@@ -92,13 +92,13 @@ All **10** library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `codec`, 
 
 ## Installation
 
-Install the latest `v0.1.2` package directly from [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith):
+Install the latest `v0.2.0` package directly from [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith):
 
 ```sh
 moon add BigSaltyMan/cuesmith
 ```
 
-For local source development against an unreleased checkout, you can also link a cloned repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.1.2` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup):
+For local source development against an unreleased checkout, you can also link a cloned repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.2.0` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup):
 
 ```toml
 # moon.pkg
@@ -372,9 +372,9 @@ Compare against official `cue` if installed on `PATH` via `python3 scripts/bench
 
 ### Reference Documentation
 
-- [Language Support Matrix, Target Compatibility Scope & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Explicit CUE & JSON Schema Draft-07/2020-12 target compatibility scope, final delivery roadmap, reproducible high-precision `Decimal` and dependent-field Schema case studies, LSP 3.17 matrix, `EvalLimits` defaults, OpenAPI 3.0/3.1 fail-closed boundaries, `compat/` analyzer, and the 307-vector `cue v0.12.1` oracle summary.
+- [Language Support Matrix, Target Compatibility Scope & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Explicit CUE & JSON Schema Draft-07/2020-12 target compatibility scope, final delivery roadmap, reproducible high-precision `Decimal` and dependent-field Schema case studies, LSP 3.17 matrix, `EvalLimits` defaults, OpenAPI 3.0/3.1 fail-closed boundaries, `compat/` analyzer, and the 312-vector `cue v0.12.1` oracle summary.
 - [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `modsys` graph builder, `compat` Markdown/SARIF 2.1.0 engine, `lsp` 3.17 engine, CLI layering, and the 13-export `cmd/studio` Web Worker Web IDE.
-- [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 11 stdlib packages.
+- [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 14 stdlib packages.
 - [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`, `graph`, `lsp`), flags, exit codes, structured `vet --json` schema, and atomic writes.
 - [Release Checklist](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md) — Pre-flight checks, `release_audit.py` & `package_release.py` verification, `mooncakes.io` publish, and 4-platform GitHub Release workflow.
 - [Changelog](https://github.com/BigSaltyMan/cuesmith/blob/master/CHANGELOG.md) — Version history and release notes.

@@ -261,13 +261,17 @@ fn strip_validated_constraints_exact(
         match f.kind {
           Def | HiddenDef => new_fields.push(f)
           Regular | Hidden =>
-            match
-              strip_validated_constraints_exact(f.value, budget, validator?) {
-              Err(errs) => {
-                err_opt = Some(errs)
-                break
-              }
-              Ok(sv) => new_fields.push({ ..f, value: sv, })
+            match f.constraint {
+              Optional | Required => new_fields.push(f)
+              Normal =>
+                match
+                  strip_validated_constraints_exact(f.value, budget, validator?) {
+                  Err(errs) => {
+                    err_opt = Some(errs)
+                    break
+                  }
+                  Ok(sv) => new_fields.push({ ..f, value: sv, })
+                }
             }
         }
       }
@@ -290,15 +294,7 @@ fn strip_validated_constraints_exact(
       }
       match err_opt {
         Some(errs) => Err(errs)
-        None =>
-          match l.tail {
-            Some(t) =>
-              match strip_validated_constraints_exact(t, budget, validator?) {
-                Err(errs) => Err(errs)
-                Ok(st) => Ok(List({ elems: new_elems, tail: Some(st), }))
-              }
-            None => Ok(List({ elems: new_elems, tail: None, }))
-          }
+        None => Ok(List({ elems: new_elems, tail: l.tail, }))
       }
     }
     _ => Ok(val)
@@ -568,6 +564,22 @@ fn check_concrete_rec(
   }
   budget.leave_depth()
   result
+}
+
+///|
+/// Validates that a CUE value held by `session` is completely concrete after
+/// resolving defaults and evaluating deferred constraints within `session`'s
+/// `Evaluator` context.
+pub fn check_concrete_session(
+  session : @eval.SchemaSession,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  let prepared = session.resolve_for_concrete()
+  let (concrete, errs) = check_concrete_rec(prepared, session.budget())
+  if errs.is_empty() {
+    Ok(concrete)
+  } else {
+    Err(dedup_errors(errs))
+  }
 }
 
 ///|
@@ -981,6 +993,30 @@ fn JsonWriter::write_value(
           "cannot export non-concrete value to JSON: \{format_value(val)}",
         ),
       )
+  }
+}
+
+///|
+/// Validates concreteness within a stateful `@eval.SchemaSession` and writes
+/// deterministic RFC 8259 JSON text sharing `session.budget()`.
+pub fn export_json_session(
+  session : @eval.SchemaSession,
+  indent? : Int32,
+) -> Result[String, Array[@eval.CueError]] {
+  let concrete = match check_concrete_session(session) {
+    Ok(v) => v
+    Err(errs) => return Err(errs)
+  }
+  let eff_indent = match indent {
+    Some(n) if n > 0 => n
+    _ => 0
+  }
+  let writer = JsonWriter::new(session.budget(), eff_indent)
+  try {
+    writer.write_value(concrete, 0)
+    Ok(writer.buf.to_string())
+  } catch {
+    ExportFail(err) => Err([err])
   }
 }
 

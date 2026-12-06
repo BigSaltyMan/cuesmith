@@ -62,6 +62,10 @@ pub fn eval_files_with_config(Array[@syntax.File], EvalConfig) -> Value
 
 pub fn eval_files_with_options(Array[@syntax.File], EvalOptions) -> Value
 
+pub fn eval_list_matchn_predicate(Value, Value, Value, EvalBudget, validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> Value
+
+pub fn eval_list_matchn_validator(Value, Array[Value], EvalBudget, validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> BuiltinValidationResult
+
 pub fn eval_package_graph_with_config(Array[PackageUnit], Array[@syntax.File], EvalConfig, expr? : @syntax.Expr) -> Value
 
 pub fn eval_source(String, limits? : EvalLimits) -> Value
@@ -255,7 +259,6 @@ pub(all) struct DisjunctionValue {
 }
 pub fn DisjunctionValue::new(Array[Disjunct], default_eliminated? : Bool) -> Self
 
-#derive(Eq, @debug.Debug)
 pub struct EvalBudget {
   // private fields
 }
@@ -269,6 +272,8 @@ pub fn EvalBudget::leave_depth(Self) -> Unit
 pub fn EvalBudget::limits(Self) -> EvalLimits
 pub fn EvalBudget::new(EvalLimits) -> Self
 pub fn EvalBudget::steps_used(Self) -> Int32
+pub impl Eq for EvalBudget
+pub impl @debug.Debug for EvalBudget
 
 pub(all) struct EvalConfig {
   limits : EvalLimits
@@ -385,6 +390,22 @@ pub(all) enum ResourceScanResult {
   Clean
   Exhausted
 }
+
+pub struct SchemaSession {
+  // private fields
+}
+pub fn SchemaSession::budget(Self) -> EvalBudget
+pub fn SchemaSession::from_file(@syntax.File, EvalConfig, budget? : EvalBudget) -> Self
+pub fn SchemaSession::from_files(Array[@syntax.File], EvalConfig, budget? : EvalBudget) -> Self
+pub fn SchemaSession::from_files_expr(Array[@syntax.File], @syntax.Expr, EvalConfig, budget? : EvalBudget) -> Self
+pub fn SchemaSession::from_sources(Array[String], EvalConfig, budget? : EvalBudget) -> Self
+pub fn SchemaSession::resolve_default(Self) -> Self
+pub fn SchemaSession::resolve_for_concrete(Self) -> Value
+pub fn SchemaSession::select_def(Self, String, @syntax.IdentKind) -> Result[Self, Array[CueError]]
+pub fn SchemaSession::unify_expr(Self, @syntax.Expr) -> Self
+pub fn SchemaSession::unify_file(Self, @syntax.File, tags? : Map[String, String?]) -> Self
+pub fn SchemaSession::validate_schema(Self) -> Result[Self, Array[CueError]]
+pub fn SchemaSession::value(Self) -> Value
 
 #derive(Eq, @debug.Debug)
 pub(all) struct StringBounds {

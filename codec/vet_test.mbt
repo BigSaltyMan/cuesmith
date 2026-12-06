@@ -477,3 +477,101 @@ test "vet_with_config threads pkg_value_resolver and validator_resolver into com
     Ok(_) => fail("expected ValueConflict for failing builtin validator")
   }
 }
+
+///|
+test "vet with def_name preserves recursive templates, matchN, aliased patterns, defaults, and scope isolation" {
+  let rec_schema =
+    #|#Node: close({
+    #|  val?: int
+    #|  foo?: #Node
+    #|})
+  // Absent optional recursive field
+  assert_true(@codec.vet(rec_schema, "{ val: 7 }", def_name="#Node") is Ok(_))
+  // Valid recursive nesting across vet, vet_json, vet_yaml
+  assert_true(
+    @codec.vet(rec_schema, "{ foo: { val: 3 } }", def_name="#Node") is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json(
+      rec_schema,
+      "{\"foo\":{\"foo\":{\"val\":1}}}",
+      def_name="#Node",
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_yaml(rec_schema, "foo:\n  val: 9\n", def_name="#Node") is Ok(_),
+  )
+  // Invalid nested extra field / bad type MUST be rejected with def_name (ref.json G0.3)
+  assert_true(
+    @codec.vet_json(rec_schema, "{\"foo\":{\"bar\":false}}", def_name="#Node")
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet(rec_schema, "{ foo: { val: \"nope\" } }", def_name="#Node")
+    is Err(_),
+  )
+
+  // Recursive matchN (anyOf / oneOf / not) under def_name
+  let matchn_schema =
+    #|#Node: close({
+    #|  foo?: #Node
+    #|})
+    #|#Any: matchN(>=1, [#Node, string])
+    #|#Not: matchN(0, [#Node])
+  assert_true(
+    @codec.vet_json(matchn_schema, "{\"foo\":{}}", def_name="#Any") is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json(matchn_schema, "{\"foo\":{\"bad\":1}}", def_name="#Any")
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet_json(matchn_schema, "{\"foo\":{\"bad\":1}}", def_name="#Not")
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json(matchn_schema, "{\"foo\":{}}", def_name="#Not") is Err(_),
+  )
+
+  // Default branch elimination on recursive disjunction under def_name
+  let def_disj =
+    #|#Node: close({ foo?: #Node, ok?: bool })
+    #|#Pick: *#Node | { fallback!: string }
+  assert_true(
+    @codec.vet_json(def_disj, "{\"fallback\":\"hi\"}", def_name="#Pick")
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json(def_disj, "{\"foo\":{\"extra\":1}}", def_name="#Pick")
+    is Err(_),
+  )
+
+  // Aliased pattern constraint inside def_name
+  let alias_schema =
+    #|#Named: {
+    #|  [K=string]: { key: K }
+    #|}
+  assert_true(
+    @codec.vet_json(alias_schema, "{\"a\":{\"key\":\"a\"}}", def_name="#Named")
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json(alias_schema, "{\"a\":{\"key\":\"b\"}}", def_name="#Named")
+    is Err(_),
+  )
+
+  // Strict scope isolation: data cannot reference schema bindings or helpers
+  let isolated_schema =
+    #|let secret = "internal"
+    #|#Helper: "from_helper"
+    #|#Target: { x: string }
+  match @codec.vet(isolated_schema, "{ x: #Helper }", def_name="#Target") {
+    Err(errs) => assert_eq(errs[0].kind, UndefinedRef)
+    Ok(_) => fail("expected UndefinedRef when data references #Helper")
+  }
+  match @codec.vet(isolated_schema, "{ x: secret }", def_name="#Target") {
+    Err(errs) => assert_eq(errs[0].kind, UndefinedRef)
+    Ok(_) => fail("expected UndefinedRef when data references schema let")
+  }
+}

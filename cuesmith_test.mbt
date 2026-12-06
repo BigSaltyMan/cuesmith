@@ -857,3 +857,659 @@ test "root facade disjunction satisfied-constraint deduplication parity" {
     }
   }
 }
+
+///|
+test "vet_json_schema recursive root $ref and recursive list.MatchN / anyOf" {
+  // Exact Draft 2020-12 ref.json G0 schema
+  let root_ref_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "properties": { "foo": { "$ref": "#" } },
+    #|  "additionalProperties": false
+    #|}
+  assert_true(
+    @cuesmith.vet_json_schema(root_ref_schema, "{\"foo\":false}") is Ok(_),
+  )
+  assert_true(
+    @cuesmith.vet_json_schema(root_ref_schema, "{\"foo\":{\"foo\":false}}")
+    is Ok(_),
+  )
+  assert_true(
+    @cuesmith.vet_json_schema(root_ref_schema, "{\"bar\":false}") is Err(_),
+  )
+  assert_true(
+    @cuesmith.vet_json_schema(root_ref_schema, "{\"foo\":{\"bar\":false}}")
+    is Err(_),
+  )
+
+  // Recursive $ref inside contains (list.MatchN >=1) and maxContains: 0 (list.MatchN ==0)
+  let contains_rec =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$defs": {
+    #|    "Node": {
+    #|      "type": "object",
+    #|      "properties": { "foo": { "$ref": "#/$defs/Node" }, "bar": { "type": "integer" } },
+    #|      "additionalProperties": false
+    #|    }
+    #|  },
+    #|  "type": "array",
+    #|  "contains": { "$ref": "#/$defs/Node" }
+    #|}
+  assert_true(
+    @cuesmith.vet_json_schema(contains_rec, "[{\"foo\":{\"bar\":1}}]") is Ok(_),
+  )
+  assert_true(
+    @cuesmith.vet_json_schema(contains_rec, "[{\"foo\":{\"bar\":false}}]")
+    is Err(_),
+  )
+  let max_zero_rec =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$defs": {
+    #|    "Node": {
+    #|      "type": "object",
+    #|      "properties": { "foo": { "$ref": "#/$defs/Node" }, "bar": { "type": "integer" } },
+    #|      "additionalProperties": false
+    #|    }
+    #|  },
+    #|  "type": "array",
+    #|  "contains": { "$ref": "#/$defs/Node" },
+    #|  "minContains": 0,
+    #|  "maxContains": 0
+    #|}
+  assert_true(
+    @cuesmith.vet_json_schema(max_zero_rec, "[{\"foo\":{\"bar\":false}}]")
+    is Ok(_),
+  )
+  assert_true(
+    @cuesmith.vet_json_schema(max_zero_rec, "[{\"foo\":{\"bar\":1}}]") is Err(_),
+  )
+
+  // Recursive $ref inside anyOf (matchN)
+  let anyof_rec =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "anyOf": [
+    #|    {
+    #|      "type": "object",
+    #|      "properties": { "foo": { "$ref": "#" } },
+    #|      "additionalProperties": false
+    #|    },
+    #|    { "type": "string" }
+    #|  ]
+    #|}
+  assert_true(@cuesmith.vet_json_schema(anyof_rec, "\"ok\"") is Ok(_))
+  assert_true(
+    @cuesmith.vet_json_schema(anyof_rec, "{\"foo\":{\"foo\":\"s\"}}") is Ok(_),
+  )
+  assert_true(
+    @cuesmith.vet_json_schema(anyof_rec, "{\"foo\":{\"bar\":false}}") is Err(_),
+  )
+
+  // 3-arg list.MatchN predicate with recursive #Node
+  let pred3_src =
+    #|import "list"
+    #|#Node: close({ foo?: #Node, bar?: int })
+    #|ok: list.MatchN([{foo: {bar: 1}}, {foo: {bar: false}}], 1, #Node)
+  assert_eq(@cuesmith.export_json([pred3_src]), Ok("{\"ok\":true}"))
+
+  // len(...) / selector and preload_package_deps with recursive list.MatchN(>=1, #Node)
+  let dep_bad_file = @syntax.parse_file(
+    (
+      #|package dep
+      #|import "list"
+      #|#Node: close({ foo?: #Node, bar?: int })
+      #|bad: [{ foo: { bar: false } }] & list.MatchN(>=1, #Node)
+    ),
+  ).unwrap()
+  let root_file = @syntax.parse_file("package main\nok: true").unwrap()
+  let dep_cfg = @builtins.default_eval_config().with_package_deps([
+    { import_path: "example.com/dep", pkg_name: "dep", files: [dep_bad_file], },
+  ])
+  let dep_val = @eval.eval_files_with_config([root_file], dep_cfg)
+  assert_true(dep_val.is_bottom())
+  assert_eq(@eval.collect_errors(dep_val)[0].kind, ValueConflict)
+
+  let op_list_bad =
+    #|import "list"
+    #|#Node: close({ foo?: #Node, bar?: int })
+    #|n: len([{ foo: { bar: false } }] & list.MatchN(>=1, #Node))
+  assert_true(@cuesmith.export_json([op_list_bad]) is Err(_))
+}
+
+///|
+test "EvalConfig literal backward compatibility and default_eval_config override authority" {
+  // 1. Legacy v0.1.2 EvalConfig struct literal compiles without extra fields
+  let legacy_cfg : @eval.EvalConfig = {
+    limits: @eval.EvalLimits::default(),
+    pkg_resolver: Some(@builtins.resolve_call),
+    pkg_value_resolver: Some(@builtins.resolve_value),
+    validator_resolver: Some(@builtins.validate_builtin),
+    package_deps: [],
+    tags: Map([]),
+  }
+  let rec_pred =
+    #|import "list"
+    #|#Node: close({ foo?: #Node, bar?: int })
+    #|ok: list.MatchN([{foo: {bar: 1}}, {foo: {bar: false}}], 1, #Node)
+    #|v: [{foo: {bar: 1}}] & list.MatchN(>=1, #Node)
+  let leg_res = @eval.eval_source_with_config(rec_pred, legacy_cfg)
+  assert_eq(@eval.collect_errors(leg_res), [])
+
+  // 2. Partial override of { ..@builtins.default_eval_config(), pkg_resolver / validator_resolver }
+  let deny_pkg_cfg : @eval.EvalConfig = {
+    ..@builtins.default_eval_config(),
+    pkg_resolver: Some(fn(_p, _n, _a, _b) { None }),
+  }
+  let deny_res = @eval.eval_source_with_config(rec_pred, deny_pkg_cfg)
+  let deny_errs = @eval.collect_errors(deny_res)
+  assert_false(deny_errs.is_empty())
+  assert_eq(deny_errs[0].kind, InvalidOp)
+
+  let unk_val_cfg : @eval.EvalConfig = {
+    ..@builtins.default_eval_config(),
+    validator_resolver: Some(fn(_p, _n, _a, _c, _b) { Unknown }),
+  }
+  let v2_file = @syntax.parse_file(
+    (
+      #|import "list"
+      #|#Node: close({ foo?: #Node, bar?: int })
+      #|xs: [{foo: {bar: 1}}] & list.MatchN(>=1, #Node)
+    ),
+  ).unwrap()
+  let unk2 = @eval.SchemaSession::from_file(v2_file, unk_val_cfg)
+    .resolve_default()
+    .value()
+  assert_eq(@eval.collect_errors(unk2)[0].kind, InvalidOp)
+
+  let nested_pred =
+    #|import "list"
+    #|#Node: close({ xs: list.MatchN(>=1, int), sub?: #Node })
+    #|ok: list.MatchN([{ sub: { xs: [1] } }], 1, #Node)
+  let unk3 = @eval.eval_source_with_config(nested_pred, unk_val_cfg)
+  assert_eq(@eval.collect_errors(unk3)[0].kind, InvalidOp)
+
+  let none_val_cfg : @eval.EvalConfig = {
+    ..@builtins.default_eval_config(),
+    validator_resolver: None,
+  }
+  let none3 = @eval.eval_source_with_config(nested_pred, none_val_cfg)
+  assert_eq(@eval.collect_errors(none3)[0].kind, InvalidOp)
+
+  let fail_val_cfg : @eval.EvalConfig = {
+    ..@builtins.default_eval_config(),
+    validator_resolver: Some(fn(_p, _n, _a, _c, _b) {
+      Fail([@eval.CueError::new(ValueConflict, "custom fail")])
+    }),
+  }
+  let cf2 = @eval.SchemaSession::from_file(v2_file, fail_val_cfg)
+    .resolve_default()
+    .value()
+  assert_eq(@eval.collect_errors(cf2)[0].message, "custom fail")
+  let cf3 = @eval.eval_source_with_config(nested_pred, fail_val_cfg)
+  assert_eq(@eval.collect_errors(cf3), [])
+  assert_eq(@codec.export_json_value(cf3), Ok("{\"ok\":false}"))
+
+  let fatal_val_cfg : @eval.EvalConfig = {
+    ..@builtins.default_eval_config(),
+    validator_resolver: Some(fn(_p, _n, _a, _c, _b) {
+      Fail([@eval.CueError::new(InvalidArg, "custom fatal")])
+    }),
+  }
+  let cf3_fatal = @eval.eval_source_with_config(nested_pred, fatal_val_cfg)
+  assert_eq(@eval.collect_errors(cf3_fatal)[0].message, "custom fatal")
+}
+
+///|
+test "list.MatchN and matchN fatal error propagation vs absent optional laziness" {
+  let fatal_cases : Array[(String, @eval.CueErrorKind)] = [
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *(list.MatchN([{bad: 1}], 0, #P)) | true
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: list.MatchN([{bad: 1}], 0, #P) | true
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *({x: list.MatchN([{bad: 1}], 0, #P)}) | {ok: 2}
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|let p = list.MatchN([{bad: 1}], 0, #P)
+        #|r1: *p | true
+        #|r2: *p | false
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: or([list.MatchN([{bad: 1}], 0, #P), true])
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#S: { opt?: {bad: 1} & matchN(1, [#P]), ok: 1 }
+        #|x: #S & { opt: {} }
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#S: { opt?: {bad: 1} & matchN(1, [#P]), ok: 1 }
+        #|res: *(#S & { opt: {} }) | { ok: 2 }
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *len({bad: 1} & matchN(0, [#P])) | 2
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *len([{bad: 1}] & list.MatchN(0, #P)) | 2
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *(({bad: 1} & matchN(0, [#P])).bad) | 2
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *(({bad: 1} & matchN(0, [#P]))["bad"]) | 2
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "strings"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *(strings.Contains(({bad: 1} & matchN(0, [#P])).bad, "x")) | true
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#S: [...({bad: 1} & matchN(1, [#P]))]
+        #|x: #S & [{}]
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#S: [...({bad: 1} & matchN(1, [#P]))]
+        #|res: *(#S & [{}]) | [1]
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *([...list.MatchN([{bad: 1}], 0, #P)] & [true]) | [false]
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *([...list.MatchN([{bad: 1}], 0, #P)] & [...bool] & [true]) | [false]
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|l: [...list.MatchN([{bad: 1}], 0, #P)]
+        #|res: *(l[0]) | false
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#D: *([...list.MatchN([{bad: 1}], 0, #P)]) | [true]
+        #|res: #D & [true]
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#S: { opt?: list.MatchN([{bad: 1}], 0, #P), ok: 1 }
+        #|res: *(#S & { opt: true }) | { ok: 2 }
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#S: { [string]: list.MatchN([{bad: 1}], 0, #P) }
+        #|res: *(#S & { a: true }) | { ok: 2 }
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#A: { opt?: { inner?: list.MatchN([{bad: 1}], 0, #P) }, ok: 1 }
+        #|#B: { opt?: { inner: true }, ok: 1 }
+        #|res: *(#A & #B & { opt: {} }) | { ok: 2 }
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#D: *({ opt?: list.MatchN([{bad: 1}], 0, #P), ok: 1 }) | { ok: 2 }
+        #|res: { #D, opt: true }
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#Plain: [...({bad: 1} & #P)]
+        #|#Marked: [...list.MatchN([{bad: 1}], 0, #P)]
+        #|#D: #Plain | #Marked
+        #|res: *(#D & [true]) | [false]
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#Plain: [...({bad: 1} & #P)]
+        #|#Marked: [...list.MatchN([{bad: 1}], 0, #P)]
+        #|#D: #Marked | #Plain
+        #|res: *(#D & [true]) | [false]
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#PlainS: { opt?: {bad: 1} & #P, ok: 1 }
+        #|#MarkedS: { opt?: list.MatchN([{bad: 1}], 0, #P), ok: 1 }
+        #|#DS: #PlainS | #MarkedS
+        #|res: *(#DS & { opt: true }) | { ok: 2 }
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#PlainS: { opt?: {bad: 1} & #P, ok: 1 }
+        #|#MarkedS: { opt?: list.MatchN([{bad: 1}], 0, #P), ok: 1 }
+        #|#DS: #MarkedS | #PlainS
+        #|res: *(#DS & { opt: true }) | { ok: 2 }
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#A: { [string]: {bad: 1} & #P }
+        #|#B: { [string]: list.MatchN([{bad: 1}], 0, #P) }
+        #|res: *(#A & #B & { x: true }) | { ok: 2 }
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#A: { [string]: {bad: 1} & #P }
+        #|#B: { [string]: list.MatchN([{bad: 1}], 0, #P) }
+        #|res: *(#B & #A & { x: true }) | { ok: 2 }
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#PlainS: { opt?: {bad: 1} & #P, ok: 1 }
+        #|#MarkedS: { opt?: list.MatchN([{bad: 1}], 0, #P), ok: 1 }
+        #|#C: matchN(1, [#PlainS]) & matchN(1, [#MarkedS])
+        #|res: *({ opt: true, ok: 1 } & #C) | { ok: 2 }
+      ),
+      UndefinedRef,
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#PlainS: { opt?: {bad: 1} & #P, ok: 1 }
+        #|#MarkedS: { opt?: list.MatchN([{bad: 1}], 0, #P), ok: 1 }
+        #|#C: matchN(1, [#MarkedS]) & matchN(1, [#PlainS])
+        #|res: *({ opt: true, ok: 1 } & #C) | { ok: 2 }
+      ),
+      UndefinedRef,
+    ),
+  ]
+  for entry in fatal_cases {
+    let (src, expected_kind) = entry
+    match @cuesmith.export_json([src]) {
+      Err(errs) => assert_eq(errs[0].kind, expected_kind)
+      Ok(out) => fail("expected error for:\n\{src}\ngot: \{out}")
+    }
+  }
+
+  let ok_cases : Array[(String, String)] = [
+    (
+      (
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|opt?: {bad: 1} & matchN(1, [#P])
+        #|ok: 1
+      ),
+      "{\"ok\":1}",
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|opt?: [{bad: 1}] & list.MatchN(0, #P)
+        #|ok: 1
+      ),
+      "{\"ok\":1}",
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|opt?: list.MatchN([{bad: 1}], 0, #P)
+        #|ok: 1
+      ),
+      "{\"ok\":1}",
+    ),
+    (
+      (
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *({opt?: {bad: 1} & matchN(1, [#P]), ok: 1}) | {ok: 2}
+      ),
+      "{\"res\":{\"ok\":1}}",
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *({opt?: list.MatchN([{bad: 1}], 0, #P), ok: 1}) | {ok: 2}
+      ),
+      "{\"res\":{\"ok\":1}}",
+    ),
+    ("res: *({a: ({ok: 1}).missing}) | {ok: 2}", "{\"res\":{\"ok\":2}}"),
+    (
+      (
+        #|import "list"
+        #|res: *(list.MatchN(123, 0, int)) | true
+      ),
+      "{\"res\":true}",
+    ),
+    (
+      (
+        #|import "strings"
+        #|res: *(strings.Contains(({ok: 1}).missing, "x")) | true
+      ),
+      "{\"res\":true}",
+    ),
+    (
+      (
+        #|import "list"
+        #|res: *(list.MatchN(({ok: 1}).missing, 0, int)) | true
+      ),
+      "{\"res\":true}",
+    ),
+    ("res: *(1 & matchN(({ok: 1}).missing, [int])) | 2", "{\"res\":2}"),
+    ("res: *len({ok: 1} & matchN(1, [{ok: string}])) | 2", "{\"res\":2}"),
+    ("res: *(({ok: 1} & matchN(1, [{ok: int}])).missing) | 2", "{\"res\":2}"),
+    (
+      (
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|x: [...({bad: 1} & matchN(0, [#P]))]
+      ),
+      "{\"x\":[]}",
+    ),
+    (
+      (
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *([...({bad: 1} & matchN(0, [#P]))]) | [1]
+      ),
+      "{\"res\":[]}",
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|res: *([...list.MatchN([{bad: 1}], 0, #P)]) | [1]
+      ),
+      "{\"res\":[]}",
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#A: { opt?: { inner?: list.MatchN([{bad: 1}], 0, #P) }, ok: 1 }
+        #|#B: { opt?: { inner: true }, ok: 1 }
+        #|res: *(#A & #B) | { ok: 2 }
+      ),
+      "{\"res\":{\"ok\":1}}",
+    ),
+    ("res: *([...({ok: 1}).missing] & [true]) | [false]", "{\"res\":[false]}"),
+    (
+      (
+        #|l: [...({ok: 1}).missing]
+        #|res: *(l[0]) | false
+      ),
+      "{\"l\":[],\"res\":false}",
+    ),
+    (
+      "res: *({ opt?: ({ok: 1}).missing, ok: 1 } & { opt: true }) | { ok: 2 }", "{\"res\":{\"ok\":2}}",
+    ),
+    (
+      "res: *({ [string]: ({ok: 1}).missing } & { a: true }) | { ok: 2 }", "{\"res\":{\"ok\":2}}",
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#Plain: [...({bad: 1} & #P)]
+        #|#Marked: [...list.MatchN([{bad: 1}], 0, #P)]
+        #|#D1: #Plain | #Marked
+        #|#D2: #Marked | #Plain
+        #|x: #D1
+        #|y: #D2
+        #|r1: *(#D1) | [false]
+        #|r2: *(#D2) | [false]
+        #|plain_only: *(#Plain & [true]) | [false]
+      ),
+      "{\"plain_only\":[false],\"r1\":[],\"r2\":[],\"x\":[],\"y\":[]}",
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#PlainS: { opt?: {bad: 1} & #P, ok: 1 }
+        #|#MarkedS: { opt?: list.MatchN([{bad: 1}], 0, #P), ok: 1 }
+        #|#DS: #PlainS | #MarkedS
+        #|x: #DS
+        #|plain_only: *(#PlainS & { opt: true }) | { ok: 2 }
+      ),
+      "{\"plain_only\":{\"ok\":2},\"x\":{\"ok\":1}}",
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#A: { [string]: {bad: 1} & #P }
+        #|#B: { [string]: list.MatchN([{bad: 1}], 0, #P) }
+        #|#C: #A & #B
+        #|x: #C
+        #|plain_only: *(#A & { x: true }) | { ok: 2 }
+      ),
+      "{\"plain_only\":{\"ok\":2},\"x\":{}}",
+    ),
+    (
+      (
+        #|import "list"
+        #|#P: {[K=string]: ({ok: int})[K]}
+        #|#PlainS: { opt?: {bad: 1} & #P, ok: 1 }
+        #|#MarkedS: { opt?: list.MatchN([{bad: 1}], 0, #P), ok: 1 }
+        #|#C: matchN(1, [#PlainS]) & matchN(1, [#MarkedS])
+        #|res: *({ ok: 1 } & #C) | { ok: 2 }
+        #|plain_only: *({ opt: true, ok: 1 } & #PlainS) | { ok: 2 }
+        #|inline_plain: *({ x: true } & matchN(1, [{bad: 1} & #P])) | { ok: 2 }
+      ),
+      "{\"inline_plain\":{\"ok\":2},\"plain_only\":{\"ok\":2},\"res\":{\"ok\":1}}",
+    ),
+  ]
+  for entry in ok_cases {
+    let (src, expected_json) = entry
+    assert_eq(@cuesmith.export_json([src]), Ok(expected_json))
+  }
+}

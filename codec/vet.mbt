@@ -29,36 +29,13 @@ fn preferred_ident_kind(name : String) -> @syntax.IdentKind {
 }
 
 ///|
-fn lookup_def_in_schema(
-  schema_val : @eval.Value,
-  def_name : String,
-) -> Result[@eval.Value, Array[@eval.CueError]] {
-  let schema_errs = @eval.collect_errors(schema_val)
-  if !schema_errs.is_empty() {
-    return Err(schema_errs)
-  }
-  match schema_val {
-    Struct(s) => {
-      let preferred = preferred_ident_kind(def_name)
-      for f in s.fields {
-        if f.name == def_name && f.kind == preferred {
-          return Ok(f.value)
-        }
-      }
-      Err([
-        @eval.CueError::new(
-          UndefinedRef,
-          "definition `\{def_name}` not found in schema",
-        ),
-      ])
-    }
-    _ =>
-      Err([
-        @eval.CueError::new(
-          UndefinedRef,
-          "definition `\{def_name}` not found in schema",
-        ),
-      ])
+fn parse_vet_file(
+  source : String,
+) -> Result[@syntax.File, Array[@eval.CueError]] {
+  match @syntax.parse_file(source) {
+    Ok(f) => Ok(f)
+    Err(err) =>
+      Err([@eval.CueError::new(SyntaxError, err.message(), span=err.span())])
   }
 }
 
@@ -75,34 +52,37 @@ pub fn vet_with_config(
     Err(errs) => return Err(errs)
     Ok(_) => ()
   }
+  let schema_file = match parse_vet_file(schema) {
+    Ok(f) => f
+    Err(errs) => return Err(errs)
+  }
+  let budget = @eval.EvalBudget::new(config.limits)
   match def_name {
     None => {
-      let val = @eval.eval_sources_with_config([schema, data], config)
-      check_concrete(
-        val,
-        limits=config.limits,
-        validator?=config.validator_resolver,
-      )
-    }
-    Some(name) => {
-      let schema_val = @eval.eval_source_with_config(schema, config)
-      let target_schema = match lookup_def_in_schema(schema_val, name) {
-        Ok(v) => v
+      let data_file = match parse_vet_file(data) {
+        Ok(f) => f
         Err(errs) => return Err(errs)
       }
-      let data_val = @eval.eval_source_with_config(data, config)
-      let budget = @eval.EvalBudget::new(config.limits)
-      let unified = @eval.unify(
-        target_schema,
-        data_val,
-        budget,
-        validator?=config.validator_resolver,
+      let session = @eval.SchemaSession::from_files(
+        [schema_file, data_file],
+        config,
+        budget~,
       )
-      check_concrete_with_budget(
-        unified,
-        budget,
-        validator?=config.validator_resolver,
-      )
+      check_concrete_session(session)
+    }
+    Some(name) => {
+      let session = @eval.SchemaSession::from_file(schema_file, config, budget~)
+      let selected = match
+        session.select_def(name, preferred_ident_kind(name)) {
+        Ok(s) => s
+        Err(errs) => return Err(errs)
+      }
+      let data_file = match parse_vet_file(data) {
+        Ok(f) => f
+        Err(errs) => return Err(errs)
+      }
+      let unified = selected.unify_file(data_file, tags=config.tags)
+      check_concrete_session(unified)
     }
   }
 }
@@ -137,15 +117,12 @@ fn vet_parsed_expr_with_config(
   budget : @eval.EvalBudget,
   def_name? : String,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
+  let schema_file = match parse_vet_file(schema) {
+    Ok(f) => f
+    Err(errs) => return Err(errs)
+  }
   match def_name {
-    None => {
-      let schema_file = match @syntax.parse_file(schema) {
-        Ok(f) => f
-        Err(err) =>
-          return Err([
-            @eval.CueError::new(SyntaxError, err.message(), span=err.span()),
-          ])
-      }
+    None =>
       match data_expr {
         @syntax.Expr::Struct(decls, span) => {
           let data_file : @syntax.File = {
@@ -155,51 +132,30 @@ fn vet_parsed_expr_with_config(
             decls,
             span,
           }
-          let val = @eval.eval_files_with_config(
+          let session = @eval.SchemaSession::from_files(
             [schema_file, data_file],
             config,
+            budget~,
           )
-          check_concrete_with_budget(
-            val,
-            budget,
-            validator?=config.validator_resolver,
-          )
+          check_concrete_session(session)
         }
         _ => {
-          let schema_val = @eval.eval_file_with_config(schema_file, config)
-          let data_val = @eval.eval_expr_with_config(data_expr, config)
-          let unified = @eval.unify(
-            schema_val,
-            data_val,
-            budget,
-            validator?=config.validator_resolver,
+          let session = @eval.SchemaSession::from_file(
+            schema_file,
+            config,
+            budget~,
           )
-          check_concrete_with_budget(
-            unified,
-            budget,
-            validator?=config.validator_resolver,
-          )
+          check_concrete_session(session.unify_expr(data_expr))
         }
       }
-    }
     Some(name) => {
-      let schema_val = @eval.eval_source_with_config(schema, config)
-      let target_schema = match lookup_def_in_schema(schema_val, name) {
-        Ok(v) => v
+      let session = @eval.SchemaSession::from_file(schema_file, config, budget~)
+      let selected = match
+        session.select_def(name, preferred_ident_kind(name)) {
+        Ok(s) => s
         Err(errs) => return Err(errs)
       }
-      let data_val = @eval.eval_expr_with_config(data_expr, config)
-      let unified = @eval.unify(
-        target_schema,
-        data_val,
-        budget,
-        validator?=config.validator_resolver,
-      )
-      check_concrete_with_budget(
-        unified,
-        budget,
-        validator?=config.validator_resolver,
-      )
+      check_concrete_session(selected.unify_expr(data_expr))
     }
   }
 }
@@ -320,12 +276,9 @@ pub fn export_json_with_config(
   config : @eval.EvalConfig,
   indent? : Int32,
 ) -> Result[String, Array[@eval.CueError]] {
-  let val = @eval.eval_sources_with_config(sources, config)
-  export_json_value(
-    val,
-    limits=config.limits,
+  export_json_session(
+    @eval.SchemaSession::from_sources(sources, config),
     indent?,
-    validator?=config.validator_resolver,
   )
 }
 
@@ -385,6 +338,19 @@ pub fn export_yaml_value(
 }
 
 ///|
+/// Validates concreteness within a stateful `@eval.SchemaSession` and exports
+/// deterministic YAML 1.2 Core Schema text sharing `session.budget()`.
+pub fn export_yaml_session(
+  session : @eval.SchemaSession,
+) -> Result[String, Array[@eval.CueError]] {
+  let concrete = match check_concrete_session(session) {
+    Ok(v) => v
+    Err(errs) => return Err(errs)
+  }
+  write_concrete_yaml_with_budget(concrete, session.budget())
+}
+
+///|
 /// Evaluates and unifies one or more CUE source strings using an explicit
 /// `EvalConfig`, then exports the concretized result to deterministic YAML 1.2
 /// Core Schema text.
@@ -392,12 +358,7 @@ pub fn export_yaml_with_config(
   sources : Array[String],
   config : @eval.EvalConfig,
 ) -> Result[String, Array[@eval.CueError]] {
-  let val = @eval.eval_sources_with_config(sources, config)
-  export_yaml_value(
-    val,
-    limits=config.limits,
-    validator?=config.validator_resolver,
-  )
+  export_yaml_session(@eval.SchemaSession::from_sources(sources, config))
 }
 
 ///|

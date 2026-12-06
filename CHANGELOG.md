@@ -4,7 +4,7 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-06
 
 ### Added & Changed
 
@@ -34,6 +34,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Switched JSON Schema `anyOf` import (`codec/json_schema.mbt`) to `matchN(>=1, [...])` (aligned with official `cue v0.12.1`, with `matchN` field-shadowing hoisting), added `matchN(>=1, [...])` -> `anyOf` reverse export in `export_json_schema`, and updated OpenAPI 3.0 `nullable: true` (`codec/openapi.mbt`, `codec/json_schema.mbt`) to follow OpenAPI 3.0.3 `type`-scoped semantics (adding `null` to explicit `type` while preserving sibling constraints such as `enum`, `anyOf`, and `$ref`).
   - Added satisfied-constraint deduplication in `eval/disjunction.mbt` (`resolve_default`) and `codec/export.mbt` (`check_concrete_rec`) so concrete values validated across equivalent disjunction branches (for example `3 & ((number & math.MultipleOf(1)) | >=2)`) collapse deterministically matching `cue v0.12.1`.
   - Upgraded `math.MultipleOf` (`builtins/math_struct.mbt`) from bounded `10^delta` scaling to exact GCD + `2`/`5` factor cancellation without constructing `10^delta` across the full `Decimal` exponent range (`[-100_000, 100_000]`).
+
+- **Recursive `vet -d` Session & Budget Hardening (`eval/`, `codec/`, `cli/`, `builtins/`)**:
+  - Added opaque `eval.SchemaSession`, `codec.check_concrete_session`, `codec.export_json_session`, and `codec.export_yaml_session` to retain deferred recursive optional-field templates and aliased pattern bindings across `vet -d`, `export_json`/`export_yaml`, `vet_json`/`vet_yaml`/`vet_json_schema`, and `cuesmith eval`/`export`/`vet` (fixing recursive root `$ref: "#"` checks such as Draft 2020-12 `ref.json`), plus evaluator-aware matching inside `matchN` and 2-arg/3-arg `list.MatchN` with fatal evaluation error propagation, copy-on-merge deferred error preservation across deduplication, detached snapshots, and cumulative AST budgeting.
+  - Added pre-`to_string()` `bit_length()` step budgeting in `math.MultipleOf` normalization (`builtins/math_struct.mbt`) and `Int32::MAX` saturation in `EvalBudget::consume_step`/`enter_depth`.
 
 ## [0.1.2] - 2026-12-04
 

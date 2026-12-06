@@ -2,7 +2,7 @@
 priv enum EvalState {
   Unstarted
   Evaluating
-  Evaluated(Value)
+  Evaluated(Value, Array[CueError]?)
 }
 
 ///|
@@ -189,8 +189,16 @@ priv struct Evaluator {
 
 ///|
 fn Evaluator::new_with_config(config : EvalConfig) -> Evaluator {
+  Evaluator::new_with_config_and_budget(config, EvalBudget::new(config.limits))
+}
+
+///|
+fn Evaluator::new_with_config_and_budget(
+  config : EvalConfig,
+  budget : EvalBudget,
+) -> Evaluator {
   {
-    budget: EvalBudget::new(config.limits),
+    budget,
     pkg_resolver: config.pkg_resolver,
     pkg_value_resolver: config.pkg_value_resolver,
     validator_resolver: config.validator_resolver,
@@ -202,6 +210,42 @@ fn Evaluator::new_with_config(config : EvalConfig) -> Evaluator {
     min_cycle_depth: -1,
     deferred_opt_templates: Map([]),
     aliased_raw_patterns: Map([]),
+  }
+}
+
+///|
+fn[T] Evaluator::with_eval_ctx(self : Evaluator, body : () -> T) -> T {
+  self.budget.with_eval_context(
+    Some({
+      unify_fn: fn(a, b) { self.unify_with_deferred(a, b) },
+      validator: self.validator_resolver,
+    }),
+    body,
+  )
+}
+
+///|
+fn pick_trapped_fatal(trapped : Array[CueError]) -> Array[CueError] {
+  match first_resource_limit_error(trapped) {
+    Some(rl) => [rl]
+    None => dedup_sorted_errors(trapped)
+  }
+}
+
+///|
+fn prefix_trapped_fatal(
+  trapped : Array[CueError],
+  seg : String,
+) -> Array[CueError] {
+  match first_resource_limit_error(trapped) {
+    Some(rl) => [rl]
+    None => {
+      let out : Array[CueError] = []
+      for e in trapped {
+        out.push(e.with_prefix(seg))
+      }
+      dedup_sorted_errors(out)
+    }
   }
 }
 
@@ -457,7 +501,7 @@ fn Evaluator::instantiate_aliased_pattern(
       child.aliases.push({
         name: alias_name,
         target: ValueAlias(String(field_name)),
-        state: Evaluated(String(field_name)),
+        state: Evaluated(String(field_name), None),
       })
     None => ()
   }
@@ -535,10 +579,18 @@ fn Evaluator::close_value_with_deferred(self : Evaluator, v : Value) -> Value {
           None => new_deferred_ids.push(id)
         }
       }
+      let dedup_pats = match
+        dedup_patterns_preserving_deferred(new_patterns, self.budget) {
+        Ok(ps) => ps
+        Err(rl) => {
+          self.budget.leave_depth()
+          return Bottom([rl])
+        }
+      }
       Struct(
         StructValue::normalized(
           new_fields,
-          new_patterns,
+          dedup_pats,
           rules,
           s.allow_ellipsis,
           deferred_ids=new_deferred_ids,
@@ -711,19 +763,25 @@ fn Evaluator::expand_deferred_on_struct(
 }
 
 ///|
+fn Evaluator::unify_bare(self : Evaluator, a : Value, b : Value) -> Value {
+  self.with_eval_ctx(fn() {
+    unify(a, b, self.budget, validator?=self.validator_resolver)
+  })
+}
+
+///|
 fn Evaluator::unify_with_deferred(
   self : Evaluator,
   a : Value,
   b : Value,
 ) -> Value {
   match (a, b) {
-    (Bottom(_), _) | (_, Bottom(_)) =>
-      return unify(a, b, self.budget, validator?=self.validator_resolver)
+    (Bottom(_), _) | (_, Bottom(_)) => return self.unify_bare(a, b)
     (Top, v) | (v, Top) => return v
     _ => ()
   }
   if !self.has_any_deferred_templates() {
-    return unify(a, b, self.budget, validator?=self.validator_resolver)
+    return self.unify_bare(a, b)
   }
   let a_has = match self.value_has_deferred(a) {
     Err(limit_err) => return Bottom([limit_err])
@@ -738,7 +796,7 @@ fn Evaluator::unify_with_deferred(
     }
   }
   if !a_has && !b_has {
-    return unify(a, b, self.budget, validator?=self.validator_resolver)
+    return self.unify_bare(a, b)
   }
   match (a, b) {
     (Disjunction(_), _) | (_, Disjunction(_)) => {
@@ -763,7 +821,15 @@ fn Evaluator::unify_with_deferred(
       let results : Array[Disjunct] = []
       for l in left {
         for r in right {
-          let unified = self.unify_with_deferred(l.value, r.value)
+          let (unified, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+            self.unify_with_deferred(l.value, r.value)
+          })
+          if !trapped.is_empty() {
+            let fatal = pick_trapped_fatal(trapped)
+            self.budget.record_matcher_fatal(fatal)
+            self.budget.leave_depth()
+            return Bottom(fatal)
+          }
           match unified {
             Bottom(errs) if has_resource_limit_error(errs) => {
               self.budget.leave_depth()
@@ -815,12 +881,7 @@ fn Evaluator::unify_with_deferred(
       make_constrained(uv, cb, self.budget)
     }
     (Struct(sa), Struct(sb)) => {
-      let base = unify(
-        Struct(sa),
-        Struct(sb),
-        self.budget,
-        validator?=self.validator_resolver,
-      )
+      let base = self.unify_bare(Struct(sa), Struct(sb))
       let res_s = match base {
         Struct(s) => s
         _ => return base
@@ -853,7 +914,14 @@ fn Evaluator::unify_with_deferred(
                 Err(e) => return bottom_err(ResourceLimit, e.message())
                 Ok(_) => ()
               }
-              let uv = self.unify_with_deferred(va, vb)
+              let uv = if f.constraint == Optional {
+                let (inner_uv, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+                  self.unify_with_deferred(va, vb)
+                })
+                self.budget.mark_deferred_matcher_fatal(inner_uv, trapped)
+              } else {
+                self.unify_with_deferred(va, vb)
+              }
               self.budget.leave_depth()
               match uv {
                 Bottom(ferrs) => {
@@ -861,6 +929,14 @@ fn Evaluator::unify_with_deferred(
                     return Bottom(ferrs)
                   }
                   if f.constraint != Optional {
+                    match
+                      self.budget.replay_deferred_matcher_fatal_prefixed(
+                        ferrs,
+                        f.name,
+                      ) {
+                      Some(rl) => return Bottom([rl])
+                      None => ()
+                    }
                     for err in ferrs {
                       errs = merge_errors(errs, [err.with_prefix(f.name)])
                     }
@@ -909,7 +985,14 @@ fn Evaluator::unify_with_deferred(
                 Err(e) => return bottom_err(ResourceLimit, e.message())
                 Ok(_) => ()
               }
-              cur_val = self.unify_with_deferred(cur_val, pat.value_constraint)
+              cur_val = if f.constraint == Optional {
+                let (inner_uv, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+                  self.unify_with_deferred(cur_val, pat.value_constraint)
+                })
+                self.budget.mark_deferred_matcher_fatal(inner_uv, trapped)
+              } else {
+                self.unify_with_deferred(cur_val, pat.value_constraint)
+              }
               self.budget.leave_depth()
               changed = true
               match cur_val {
@@ -936,8 +1019,20 @@ fn Evaluator::unify_with_deferred(
                   Err(e) => return bottom_err(ResourceLimit, e.message())
                   Ok(_) => ()
                 }
-                let inst_val = self.instantiate_aliased_pattern(rp, f.name)
-                cur_val = self.unify_with_deferred(cur_val, inst_val)
+                cur_val = if f.constraint == Optional {
+                  let (inner_uv, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+                      let inst_val = self.instantiate_aliased_pattern(
+                        rp,
+                        f.name,
+                      )
+                      self.unify_with_deferred(cur_val, inst_val)
+                    },
+                  )
+                  self.budget.mark_deferred_matcher_fatal(inner_uv, trapped)
+                } else {
+                  let inst_val = self.instantiate_aliased_pattern(rp, f.name)
+                  self.unify_with_deferred(cur_val, inst_val)
+                }
                 self.budget.leave_depth()
                 changed = true
                 match cur_val {
@@ -954,6 +1049,14 @@ fn Evaluator::unify_with_deferred(
           match cur_val {
             Bottom(ferrs) => {
               if f.constraint != Optional {
+                match
+                  self.budget.replay_deferred_matcher_fatal_prefixed(
+                    ferrs,
+                    f.name,
+                  ) {
+                  Some(rl) => return Bottom([rl])
+                  None => ()
+                }
                 for err in ferrs {
                   errs = merge_errors(errs, [err.with_prefix(f.name)])
                 }
@@ -971,7 +1074,7 @@ fn Evaluator::unify_with_deferred(
       self.expand_deferred_on_struct(next_s)
     }
     (List(la), List(lb)) => {
-      let base = unify(a, b, self.budget, validator?=self.validator_resolver)
+      let base = self.unify_bare(a, b)
       let rl = match base {
         List(l) => l
         _ => return base
@@ -1013,8 +1116,14 @@ fn Evaluator::unify_with_deferred(
               if has_resource_limit_error(eerrs) {
                 return Bottom(eerrs)
               }
+              let seg = i.to_string()
+              match
+                self.budget.replay_deferred_matcher_fatal_prefixed(eerrs, seg) {
+                Some(rl) => return Bottom([rl])
+                None => ()
+              }
               for err in eerrs {
-                errs = merge_errors(errs, [err.with_prefix(i.to_string())])
+                errs = merge_errors(errs, [err.with_prefix(seg)])
               }
             }
             _ => elems[i] = uv
@@ -1043,12 +1152,15 @@ fn Evaluator::unify_with_deferred(
               Err(e) => return bottom_err(ResourceLimit, e.message())
               Ok(_) => ()
             }
-            let ut = self.unify_with_deferred(ta, tb)
+            let (ut, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+              self.unify_with_deferred(ta, tb)
+            })
             self.budget.leave_depth()
-            match ut {
+            let marked = self.budget.mark_deferred_matcher_fatal(ut, trapped)
+            match marked {
               Bottom(terrs) if has_resource_limit_error(terrs) =>
                 return Bottom(terrs)
-              _ => Some(ut)
+              _ => Some(marked)
             }
           } else {
             rl.tail
@@ -1058,7 +1170,7 @@ fn Evaluator::unify_with_deferred(
       }
       List({ elems, tail, })
     }
-    _ => unify(a, b, self.budget)
+    _ => self.unify_bare(a, b)
   }
 }
 
@@ -1280,7 +1392,14 @@ fn unwrap_constrained(v : Value) -> Value {
 ///|
 fn Evaluator::resolve_for_op(self : Evaluator, v : Value) -> Value {
   unwrap_constrained(
-    resolve_default(v, self.budget, validator?=self.validator_resolver),
+    self.with_eval_ctx(fn() {
+      resolve_default_impl(v, self.budget, validator?=self.validator_resolver, unify_fn=fn(
+        a,
+        b,
+      ) {
+        self.unify_with_deferred(a, b)
+      })
+    }),
   )
 }
 
@@ -1343,21 +1462,34 @@ fn last_path_segment(import_path : String) -> String {
 }
 
 ///|
-fn check_package_ast_budget(
+fn saturate_ast_inc(limit : Int32) -> Int32 {
+  if limit == 2147483647 {
+    2147483647
+  } else {
+    limit + 1
+  }
+}
+
+///|
+fn check_package_ast_budget_count(
   deps : Array[PackageUnit],
   files : Array[@syntax.File],
   expr : @syntax.Expr?,
   max_nodes : Int32,
-) -> Result[Unit, Value] {
+) -> Result[Int32, Value] {
   let mut total_nodes = 0
   let count_file = fn(file : @syntax.File) -> Result[Unit, Value] {
-    let remaining = max_nodes - total_nodes
+    let remaining = if total_nodes >= max_nodes {
+      0
+    } else {
+      max_nodes - total_nodes
+    }
     match count_file_ast_nodes(file, remaining) {
       Err(_) =>
         Err(
           bottom_err(
             ResourceLimit,
-            LimitError::AstNodesExceeded(max_nodes + 1, max_nodes).message(),
+            LimitError::AstNodesExceeded(saturate_ast_inc(max_nodes), max_nodes).message(),
           ),
         )
       Ok(n) => {
@@ -1382,21 +1514,28 @@ fn check_package_ast_budget(
   }
   match expr {
     Some(e) => {
-      let remaining = max_nodes - total_nodes
+      let remaining = if total_nodes >= max_nodes {
+        0
+      } else {
+        max_nodes - total_nodes
+      }
       match count_expr_ast_nodes(e, remaining) {
         Err(_) =>
           return Err(
             bottom_err(
               ResourceLimit,
-              LimitError::AstNodesExceeded(max_nodes + 1, max_nodes).message(),
+              LimitError::AstNodesExceeded(
+                saturate_ast_inc(max_nodes),
+                max_nodes,
+              ).message(),
             ),
           )
-        Ok(_) => ()
+        Ok(n) => total_nodes += n
       }
     }
     None => ()
   }
-  Ok(())
+  Ok(total_nodes)
 }
 
 ///|
@@ -1523,11 +1662,7 @@ fn Evaluator::preload_package_deps(
     } else {
       self.eval_files_impl(dep.files)
     }
-    let checked = validate_determined_constraints(
-      raw_val,
-      self.budget,
-      validator?=self.validator_resolver,
-    )
+    let checked = self.validate_determined_in_eval(raw_val)
     let errs = collect_errors(checked)
     if !errs.is_empty() {
       self.current_pkg_id = 0
@@ -1553,33 +1688,727 @@ fn Evaluator::preload_package_deps(
 }
 
 ///|
+/// Stateful schema evaluation session retaining the originating `Evaluator`
+/// context (deferred recursive optional-field templates and aliased pattern
+/// bindings), cumulative AST node count, and shared `EvalBudget`.
+pub struct SchemaSession {
+  priv ev : Evaluator
+  priv schema : Value
+  priv ast_nodes_used : Int32
+}
+
+///|
+fn build_schema_session(
+  files : Array[@syntax.File],
+  expr : @syntax.Expr?,
+  config : EvalConfig,
+  budget : EvalBudget,
+) -> SchemaSession {
+  let ev = Evaluator::new_with_config_and_budget(config, budget)
+  let ast_nodes_used = match
+    check_package_ast_budget_count(
+      config.package_deps,
+      files,
+      expr,
+      budget.limits().max_ast_nodes,
+    ) {
+    Err(v) => return { ev, schema: v, ast_nodes_used: 0, }
+    Ok(n) => n
+  }
+  match ev.preload_package_deps(config.package_deps) {
+    Err(v) => return { ev, schema: v, ast_nodes_used, }
+    Ok(_) => ()
+  }
+  let schema : Value = match expr {
+    Some(e) => {
+      let eff_files = match
+        rewrite_files_with_tags(files, config.tags, ev.budget) {
+        Ok(fs) => fs
+        Err(err) => return { ev, schema: Bottom([err]), ast_nodes_used, }
+      }
+      ev.eval_files_expr_impl(eff_files, e)
+    }
+    None =>
+      if files.is_empty() {
+        Struct(StructValue::normalized([], [], [], false))
+      } else {
+        let eff_files = match
+          rewrite_files_with_tags(files, config.tags, ev.budget) {
+          Ok(fs) => fs
+          Err(err) => return { ev, schema: Bottom([err]), ast_nodes_used, }
+        }
+        if eff_files.length() == 1 {
+          let scope = ev.new_scope(None)
+          match ev.register_file_imports(scope, eff_files[0]) {
+            Err(v) => v
+            Ok(_) =>
+              ev.eval_struct_decls_in_scope(scope, eff_files[0].decls, None)
+          }
+        } else {
+          ev.eval_files_impl(eff_files)
+        }
+      }
+  }
+  { ev, schema, ast_nodes_used, }
+}
+
+///|
+/// Creates a `SchemaSession` by evaluating multiple `@syntax.File` ASTs in a
+/// shared package scope with `config` and optional shared `budget`.
+pub fn SchemaSession::from_files(
+  files : Array[@syntax.File],
+  config : EvalConfig,
+  budget? : EvalBudget,
+) -> SchemaSession {
+  let eff_budget = budget.unwrap_or(EvalBudget::new(config.limits))
+  build_schema_session(files, None, config, eff_budget)
+}
+
+///|
+/// Creates a `SchemaSession` by evaluating a single `@syntax.File` AST with
+/// `config` and optional shared `budget`.
+pub fn SchemaSession::from_file(
+  file : @syntax.File,
+  config : EvalConfig,
+  budget? : EvalBudget,
+) -> SchemaSession {
+  SchemaSession::from_files([file], config, budget?)
+}
+
+///|
+/// Creates a `SchemaSession` by evaluating `expr` inside the shared package
+/// scope of `files` with `config` and optional shared `budget`.
+pub fn SchemaSession::from_files_expr(
+  files : Array[@syntax.File],
+  expr : @syntax.Expr,
+  config : EvalConfig,
+  budget? : EvalBudget,
+) -> SchemaSession {
+  let eff_budget = budget.unwrap_or(EvalBudget::new(config.limits))
+  build_schema_session(files, Some(expr), config, eff_budget)
+}
+
+///|
+fn Evaluator::snapshot_max_depth(self : Evaluator) -> Int32 {
+  let md = self.budget.limits().max_depth
+  if md < 1024 {
+    1024
+  } else if md > 2147483647 - 64 {
+    2147483647
+  } else {
+    md + 64
+  }
+}
+
+///|
+/// Returns a deeply detached snapshot of the schema `Value` held by this session.
+pub fn SchemaSession::value(self : SchemaSession) -> Value {
+  clone_value_detached(
+    self.schema,
+    self.ev.snapshot_max_depth(),
+    self.ev.budget.limits().max_eval_steps,
+  )
+}
+
+///|
+/// Returns the `EvalBudget` shared by this session.
+pub fn SchemaSession::budget(self : SchemaSession) -> EvalBudget {
+  self.ev.budget
+}
+
+///|
+fn Evaluator::validate_determined_in_eval(
+  self : Evaluator,
+  val : Value,
+) -> Value {
+  self.with_eval_ctx(fn() {
+    validate_determined_constraints_impl(
+      val,
+      self.budget,
+      validator?=self.validator_resolver,
+    )
+  })
+}
+
+///|
+fn Evaluator::resolve_default_in_eval(self : Evaluator, val : Value) -> Value {
+  self.with_eval_ctx(fn() {
+    resolve_default_impl(val, self.budget, validator?=self.validator_resolver, unify_fn=fn(
+      a,
+      b,
+    ) {
+      self.unify_with_deferred(a, b)
+    })
+  })
+}
+
+///|
+fn Evaluator::strip_validated_constraints_in_eval(
+  self : Evaluator,
+  val : Value,
+) -> Result[Value, Array[CueError]] {
+  match self.budget.consume_step() {
+    Err(e) => return Err([CueError::new(ResourceLimit, e.message())])
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) => return Err([CueError::new(ResourceLimit, e.message())])
+    Ok(_) => ()
+  }
+  let res : Result[Value, Array[CueError]] = match val {
+    Constrained(inner, cs) =>
+      match self.strip_validated_constraints_in_eval(inner) {
+        Err(errs) => Err(errs)
+        Ok(inner2) =>
+          match is_deeply_concrete(inner2, self.budget) {
+            Err(rl) => Err([rl])
+            Ok(false) => Ok(Constrained(inner2, cs))
+            Ok(true) =>
+              match
+                self.with_eval_ctx(fn() {
+                  validate_matchn_value_impl(
+                    inner2,
+                    cs,
+                    self.budget,
+                    validator?=self.validator_resolver,
+                    unify_fn=fn(a, b) { self.unify_with_deferred(a, b) },
+                  )
+                }) {
+                Ok(_) => Ok(inner2)
+                Err(errs) =>
+                  if has_resource_limit_error(errs) {
+                    Err(errs)
+                  } else {
+                    match extract_match_fatal_errors(errs) {
+                      Some(fatal) => Err(fatal)
+                      None => Ok(Constrained(inner2, cs))
+                    }
+                  }
+              }
+          }
+      }
+    Struct(s) => {
+      let new_fields : Array[StructField] = []
+      let mut err_opt : Array[CueError]? = None
+      for f in s.fields {
+        match f.kind {
+          Def | HiddenDef => new_fields.push(f)
+          Regular | Hidden =>
+            match f.constraint {
+              Optional | Required => new_fields.push(f)
+              Normal =>
+                match self.strip_validated_constraints_in_eval(f.value) {
+                  Err(errs) => {
+                    err_opt = Some(errs)
+                    break
+                  }
+                  Ok(sv) => new_fields.push({ ..f, value: sv, })
+                }
+            }
+        }
+      }
+      match err_opt {
+        Some(errs) => Err(errs)
+        None => Ok(Struct({ ..s, fields: new_fields, }))
+      }
+    }
+    List(l) => {
+      let new_elems : Array[Value] = []
+      let mut err_opt : Array[CueError]? = None
+      for elem in l.elems {
+        match self.strip_validated_constraints_in_eval(elem) {
+          Err(errs) => {
+            err_opt = Some(errs)
+            break
+          }
+          Ok(se) => new_elems.push(se)
+        }
+      }
+      match err_opt {
+        Some(errs) => Err(errs)
+        None => Ok(List({ elems: new_elems, tail: l.tail, }))
+      }
+    }
+    _ => Ok(val)
+  }
+  self.budget.leave_depth()
+  res
+}
+
+///|
+fn Evaluator::resolve_for_concrete_rec(
+  self : Evaluator,
+  val : Value,
+) -> (Value, Bool) {
+  match self.budget.consume_step() {
+    Err(e) => return (bottom_err(ResourceLimit, e.message()), false)
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) => return (bottom_err(ResourceLimit, e.message()), false)
+    Ok(_) => ()
+  }
+  let scan_depth = resource_scan_depth(self.budget)
+  let scan_val = fn(v : Value) -> Value? {
+    match
+      check_resource_scan(
+        scan_resource_limit(v, RESOURCE_SCAN_MAX_VISITS, scan_depth),
+        "resource limit scan exhausted while inspecting value",
+      ) {
+      Some(rl) => Some(Bottom([rl]))
+      None => None
+    }
+  }
+  let result : (Value, Bool) = match val {
+    Bottom(_) => (val, false)
+    Null | Bool(_) | Int(_) | Float(_) | String(_) | Bytes(_) => (val, true)
+    Top | BoolKind | NumKind(_) | StringKind(_, _) | BytesKind(_) =>
+      (val, false)
+    Disjunction(d) => {
+      let mut rl_opt : Value? = None
+      for item in d.items {
+        match scan_val(item.value) {
+          Some(rl_v) => {
+            rl_opt = Some(rl_v)
+            break
+          }
+          None => ()
+        }
+      }
+      match rl_opt {
+        Some(rl_v) => (rl_v, false)
+        None =>
+          if d.items.length() == 1 {
+            self.resolve_for_concrete_rec(d.items[0].value)
+          } else {
+            let mut first_opt : Value? = None
+            let mut all_equal = true
+            let mut fatal_errs : Array[CueError]? = None
+            for item in d.items {
+              match self.strip_validated_constraints_in_eval(item.value) {
+                Err(errs) => {
+                  fatal_errs = Some(errs)
+                  break
+                }
+                Ok(Bottom(_)) => {
+                  all_equal = false
+                  break
+                }
+                Ok(sv) =>
+                  match first_opt {
+                    None => first_opt = Some(sv)
+                    Some(first) =>
+                      if sv != first {
+                        all_equal = false
+                        break
+                      }
+                  }
+              }
+            }
+            match fatal_errs {
+              Some(errs) => (Bottom(errs), false)
+              None =>
+                match (all_equal, first_opt) {
+                  (true, Some(first)) => self.resolve_for_concrete_rec(first)
+                  _ => (val, false)
+                }
+            }
+          }
+      }
+    }
+    Constrained(inner, cs) =>
+      match
+        check_resource_scan(
+          scan_constraints_resource_limit(
+            cs,
+            RESOURCE_SCAN_MAX_VISITS,
+            scan_depth,
+          ),
+          "resource limit scan exhausted while inspecting validator constraints",
+        ) {
+        Some(rl) => (Bottom([rl]), false)
+        None =>
+          match inner {
+            Top => (val, false)
+            _ => {
+              let (cv, ok) = self.resolve_for_concrete_rec(inner)
+              if !ok {
+                match cv {
+                  Bottom(errs) if has_resource_limit_error(errs) => (cv, false)
+                  _ => (Constrained(cv, cs), false)
+                }
+              } else {
+                match
+                  self.with_eval_ctx(fn() {
+                    validate_matchn_value_impl(
+                      cv,
+                      cs,
+                      self.budget,
+                      validator?=self.validator_resolver,
+                      unify_fn=fn(a, b) { self.unify_with_deferred(a, b) },
+                    )
+                  }) {
+                  Ok(validated) => (validated, true)
+                  Err(val_errs) => (Bottom(val_errs), false)
+                }
+              }
+            }
+          }
+      }
+    Struct(s) => {
+      let concrete_fields : Array[StructField] = []
+      let all_fields : Array[StructField] = []
+      let mut all_ok = true
+      let mut rl_opt : Value? = None
+      for f in s.fields {
+        match f.kind {
+          Def | Hidden | HiddenDef =>
+            match scan_val(f.value) {
+              Some(rl_v) => {
+                rl_opt = Some(rl_v)
+                break
+              }
+              None => all_fields.push(f)
+            }
+          Regular =>
+            match f.constraint {
+              Optional =>
+                match scan_val(f.value) {
+                  Some(rl_v) => {
+                    rl_opt = Some(rl_v)
+                    break
+                  }
+                  None => all_fields.push(f)
+                }
+              Required =>
+                match scan_val(f.value) {
+                  Some(rl_v) => {
+                    rl_opt = Some(rl_v)
+                    break
+                  }
+                  None => {
+                    all_ok = false
+                    all_fields.push(f)
+                  }
+                }
+              Normal => {
+                let (fv, fok) = self.resolve_for_concrete_rec(f.value)
+                match fv {
+                  Bottom(errs) if has_resource_limit_error(errs) => {
+                    rl_opt = Some(Bottom(errs))
+                    break
+                  }
+                  _ => ()
+                }
+                if !fok {
+                  all_ok = false
+                }
+                let nf : StructField = { ..f, value: fv, }
+                concrete_fields.push(nf)
+                all_fields.push(nf)
+              }
+            }
+        }
+      }
+      if rl_opt is None {
+        for p in s.patterns {
+          match scan_val(p.key_constraint) {
+            Some(rl_v) => {
+              rl_opt = Some(rl_v)
+              break
+            }
+            None => ()
+          }
+          match scan_val(p.value_constraint) {
+            Some(rl_v) => {
+              rl_opt = Some(rl_v)
+              break
+            }
+            None => ()
+          }
+        }
+      }
+      if rl_opt is None {
+        for r in s.closed_rules {
+          for pat in r.patterns {
+            match scan_val(pat) {
+              Some(rl_v) => {
+                rl_opt = Some(rl_v)
+                break
+              }
+              None => ()
+            }
+          }
+          if rl_opt is Some(_) {
+            break
+          }
+        }
+      }
+      match rl_opt {
+        Some(rl_v) => (rl_v, false)
+        None =>
+          if all_ok {
+            (
+              Struct(StructValue::normalized(concrete_fields, [], [], false)),
+              true,
+            )
+          } else {
+            (
+              Struct(
+                StructValue::normalized(
+                  all_fields,
+                  s.patterns,
+                  s.closed_rules,
+                  s.allow_ellipsis,
+                  deferred_ids=s.deferred_ids,
+                ),
+              ),
+              false,
+            )
+          }
+      }
+    }
+    List(l) => {
+      let concrete_elems : Array[Value] = []
+      let mut all_ok = true
+      let mut rl_opt : Value? = None
+      for elem in l.elems {
+        let (ev, eok) = self.resolve_for_concrete_rec(elem)
+        match ev {
+          Bottom(errs) if has_resource_limit_error(errs) => {
+            rl_opt = Some(Bottom(errs))
+            break
+          }
+          _ => ()
+        }
+        if !eok {
+          all_ok = false
+        }
+        concrete_elems.push(ev)
+      }
+      if rl_opt is None {
+        match l.tail {
+          Some(t) =>
+            match scan_val(t) {
+              Some(rl_v) => rl_opt = Some(rl_v)
+              None => ()
+            }
+          None => ()
+        }
+      }
+      match rl_opt {
+        Some(rl_v) => (rl_v, false)
+        None => (List({ elems: concrete_elems, tail: None, }), all_ok)
+      }
+    }
+  }
+  self.budget.leave_depth()
+  result
+}
+
+///|
+/// Resolves defaults on the session's active schema using this session's
+/// `Evaluator` context so deferred recursive templates inside `matchN` and
+/// `list.MatchN` are preserved.
+pub fn SchemaSession::resolve_default(self : SchemaSession) -> SchemaSession {
+  { ..self, schema: self.ev.resolve_default_in_eval(self.schema), }
+}
+
+///|
+/// Resolves defaults and evaluates concrete validator constraints (`matchN` and
+/// `list.MatchN`) within this session's `Evaluator` context, returning a value
+/// ready for structural concreteness checking.
+pub fn SchemaSession::resolve_for_concrete(self : SchemaSession) -> Value {
+  let resolved = self.ev.resolve_default_in_eval(self.schema)
+  clone_value_detached(
+    self.ev.resolve_for_concrete_rec(resolved).0,
+    self.ev.snapshot_max_depth(),
+    self.ev.budget.limits().max_eval_steps,
+  )
+}
+
+///|
+/// Validates determined constraints on the session schema and rejects any root
+/// or nested errors before data unification.
+pub fn SchemaSession::validate_schema(
+  self : SchemaSession,
+) -> Result[SchemaSession, Array[CueError]] {
+  let checked = self.ev.validate_determined_in_eval(self.schema)
+  let errs = collect_errors(checked)
+  if !errs.is_empty() {
+    Err(errs)
+  } else {
+    Ok({ ..self, schema: checked, })
+  }
+}
+
+///|
+/// Checks root schema errors first, then selects the exact `(def_name, kind)`
+/// top-level field as the session's active schema while preserving its
+/// `Evaluator` context.
+pub fn SchemaSession::select_def(
+  self : SchemaSession,
+  def_name : String,
+  kind : @syntax.IdentKind,
+) -> Result[SchemaSession, Array[CueError]] {
+  let schema_errs = collect_errors(self.schema)
+  if !schema_errs.is_empty() {
+    return Err(schema_errs)
+  }
+  match self.schema {
+    Struct(s) => {
+      for f in s.fields {
+        if f.name == def_name && f.kind == kind {
+          return Ok({ ..self, schema: f.value, })
+        }
+      }
+      Err([
+        CueError::new(
+          UndefinedRef,
+          "definition `\{def_name}` not found in schema",
+        ),
+      ])
+    }
+    _ =>
+      Err([
+        CueError::new(
+          UndefinedRef,
+          "definition `\{def_name}` not found in schema",
+        ),
+      ])
+  }
+}
+
+///|
+/// Evaluates standalone `data_expr` in an isolated fresh root scope (checking
+/// cumulative AST nodes against `max_ast_nodes`) and unifies it with the
+/// session schema, returning an updated `SchemaSession`.
+pub fn SchemaSession::unify_expr(
+  self : SchemaSession,
+  data_expr : @syntax.Expr,
+) -> SchemaSession {
+  match self.schema {
+    Bottom(errs) if has_resource_limit_error(errs) => return self
+    _ => ()
+  }
+  let max_nodes = self.ev.budget.limits().max_ast_nodes
+  let remaining = if self.ast_nodes_used >= max_nodes {
+    0
+  } else {
+    max_nodes - self.ast_nodes_used
+  }
+  let expr_nodes = match count_expr_ast_nodes(data_expr, remaining) {
+    Err(_) =>
+      return {
+        ..self,
+        schema: bottom_err(
+          ResourceLimit,
+          LimitError::AstNodesExceeded(saturate_ast_inc(max_nodes), max_nodes).message(),
+        ),
+      }
+    Ok(n) => n
+  }
+  let scope = self.ev.new_scope(None)
+  let data_val = self.ev.eval_expr_in_scope(scope, data_expr)
+  {
+    ev: self.ev,
+    schema: self.ev.unify_with_deferred(self.schema, data_val),
+    ast_nodes_used: self.ast_nodes_used + expr_nodes,
+  }
+}
+
+///|
+/// Evaluates `data_file` in an isolated fresh root scope sharing this session's
+/// preloaded `package_deps` (checking cumulative AST nodes against
+/// `max_ast_nodes`) and unifies it with the session schema, returning an
+/// updated `SchemaSession`.
+pub fn SchemaSession::unify_file(
+  self : SchemaSession,
+  data_file : @syntax.File,
+  tags~ : Map[String, String?] = Map([]),
+) -> SchemaSession {
+  match self.schema {
+    Bottom(errs) if has_resource_limit_error(errs) => return self
+    _ => ()
+  }
+  let max_nodes = self.ev.budget.limits().max_ast_nodes
+  let remaining = if self.ast_nodes_used >= max_nodes {
+    0
+  } else {
+    max_nodes - self.ast_nodes_used
+  }
+  let file_nodes = match count_file_ast_nodes(data_file, remaining) {
+    Err(_) =>
+      return {
+        ..self,
+        schema: bottom_err(
+          ResourceLimit,
+          LimitError::AstNodesExceeded(saturate_ast_inc(max_nodes), max_nodes).message(),
+        ),
+      }
+    Ok(n) => n
+  }
+  let eff_file = match rewrite_file_with_tags(data_file, tags, self.ev.budget) {
+    Ok(f) => f
+    Err(err) => return { ..self, schema: Bottom([err]), }
+  }
+  let scope = self.ev.new_scope(None)
+  match self.ev.register_file_imports(scope, eff_file) {
+    Err(v) => return { ..self, schema: v, }
+    Ok(_) => ()
+  }
+  let data_val = self.ev.eval_struct_decls_in_scope(scope, eff_file.decls, None)
+  {
+    ev: self.ev,
+    schema: self.ev.unify_with_deferred(self.schema, data_val),
+    ast_nodes_used: self.ast_nodes_used + file_nodes,
+  }
+}
+
+///|
+/// Creates a `SchemaSession` by parsing and evaluating `sources` in a shared
+/// package scope with `config` and optional shared `budget`, checking
+/// cumulative UTF-8 source bytes against `budget.limits().max_source_bytes`.
+pub fn SchemaSession::from_sources(
+  sources : Array[String],
+  config : EvalConfig,
+  budget? : EvalBudget,
+) -> SchemaSession {
+  let eff_budget = budget.unwrap_or(EvalBudget::new(config.limits))
+  let max_bytes = eff_budget.limits().max_source_bytes
+  let max_i64 = max_bytes.to_int64()
+  let mut total_bytes : Int64 = 0L
+  for src in sources {
+    total_bytes = add_utf8_bytes_bounded(total_bytes, src, max_i64)
+    match check_cumulative_source_bytes(total_bytes, max_bytes) {
+      Some(err_v) =>
+        return {
+          ev: Evaluator::new_with_config_and_budget(config, eff_budget),
+          schema: err_v,
+          ast_nodes_used: 0,
+        }
+      None => ()
+    }
+  }
+  let files : Array[@syntax.File] = []
+  for src in sources {
+    match @syntax.parse_file(src) {
+      Err(err) =>
+        return {
+          ev: Evaluator::new_with_config_and_budget(config, eff_budget),
+          schema: syntax_error_to_bottom(err),
+          ast_nodes_used: 0,
+        }
+      Ok(file) => files.push(file)
+    }
+  }
+  build_schema_session(files, None, config, eff_budget)
+}
+
+///|
 /// Evaluates a parsed `@syntax.File` AST into a CUE `Value` using `config`.
 pub fn eval_file_with_config(file : @syntax.File, config : EvalConfig) -> Value {
-  match
-    check_package_ast_budget(
-      config.package_deps,
-      [file],
-      None,
-      config.limits.max_ast_nodes,
-    ) {
-    Err(v) => return v
-    Ok(_) => ()
-  }
-  let ev = Evaluator::new_with_config(config)
-  match ev.preload_package_deps(config.package_deps) {
-    Err(v) => return v
-    Ok(_) => ()
-  }
-  let eff_file = match rewrite_file_with_tags(file, config.tags, ev.budget) {
-    Ok(f) => f
-    Err(err) => return Bottom([err])
-  }
-  let scope = ev.new_scope(None)
-  match ev.register_file_imports(scope, eff_file) {
-    Err(v) => return v
-    Ok(_) => ()
-  }
-  ev.eval_struct_decls_in_scope(scope, eff_file.decls, None)
+  SchemaSession::from_file(file, config).schema
 }
 
 ///|
@@ -1604,37 +2433,7 @@ pub fn eval_files_with_config(
   files : Array[@syntax.File],
   config : EvalConfig,
 ) -> Value {
-  match
-    check_package_ast_budget(
-      config.package_deps,
-      files,
-      None,
-      config.limits.max_ast_nodes,
-    ) {
-    Err(v) => return v
-    Ok(_) => ()
-  }
-  let ev = Evaluator::new_with_config(config)
-  match ev.preload_package_deps(config.package_deps) {
-    Err(v) => return v
-    Ok(_) => ()
-  }
-  if files.is_empty() {
-    return Struct(StructValue::normalized([], [], [], false))
-  }
-  let eff_files = match rewrite_files_with_tags(files, config.tags, ev.budget) {
-    Ok(fs) => fs
-    Err(err) => return Bottom([err])
-  }
-  if eff_files.length() == 1 {
-    let scope = ev.new_scope(None)
-    match ev.register_file_imports(scope, eff_files[0]) {
-      Err(v) => return v
-      Ok(_) => ()
-    }
-    return ev.eval_struct_decls_in_scope(scope, eff_files[0].decls, None)
-  }
-  ev.eval_files_impl(eff_files)
+  SchemaSession::from_files(files, config).schema
 }
 
 ///|
@@ -1669,26 +2468,7 @@ pub fn eval_files_expr_with_config(
   expr : @syntax.Expr,
   config : EvalConfig,
 ) -> Value {
-  match
-    check_package_ast_budget(
-      config.package_deps,
-      files,
-      Some(expr),
-      config.limits.max_ast_nodes,
-    ) {
-    Err(v) => return v
-    Ok(_) => ()
-  }
-  let ev = Evaluator::new_with_config(config)
-  match ev.preload_package_deps(config.package_deps) {
-    Err(v) => return v
-    Ok(_) => ()
-  }
-  let eff_files = match rewrite_files_with_tags(files, config.tags, ev.budget) {
-    Ok(fs) => fs
-    Err(err) => return Bottom([err])
-  }
-  ev.eval_files_expr_impl(eff_files, expr)
+  SchemaSession::from_files_expr(files, expr, config).schema
 }
 
 ///|
@@ -1834,24 +2614,7 @@ pub fn eval_sources_with_config(
   sources : Array[String],
   config : EvalConfig,
 ) -> Value {
-  let max_bytes = config.limits.max_source_bytes
-  let max_i64 = max_bytes.to_int64()
-  let mut total_bytes : Int64 = 0L
-  for src in sources {
-    total_bytes = add_utf8_bytes_bounded(total_bytes, src, max_i64)
-    match check_cumulative_source_bytes(total_bytes, max_bytes) {
-      Some(err_v) => return err_v
-      None => ()
-    }
-  }
-  let files : Array[@syntax.File] = []
-  for src in sources {
-    match @syntax.parse_file(src) {
-      Err(err) => return syntax_error_to_bottom(err)
-      Ok(file) => files.push(file)
-    }
-  }
-  eval_files_with_config(files, config)
+  SchemaSession::from_sources(sources, config).schema
 }
 
 ///|
@@ -1968,7 +2731,13 @@ fn Evaluator::eval_field_group(
 ) -> Value {
   let key = field_active_key(fg.kind, fg.name)
   match fg.state {
-    Evaluated(v) => return v
+    Evaluated(v, fatal_opt) => {
+      match fatal_opt {
+        Some(fatal) => self.budget.record_matcher_fatal(fatal)
+        None => ()
+      }
+      return v
+    }
     Evaluating => {
       self.record_cycle_target(scope.id, key)
       return bottom_err(
@@ -1987,30 +2756,37 @@ fn Evaluator::eval_field_group(
   let prev_min_cycle = self.min_cycle_depth
   self.min_cycle_depth = -1
   fg.state = Evaluating
-  let mut acc : Value = Top
-  for entry in fg.entries {
-    let ev_val = self.eval_expr_in_scope(entry.scope, entry.expr)
-    acc = self.unify_with_deferred(acc, ev_val)
-    match acc {
-      Bottom(errs) if has_resource_limit_error(errs) => break
-      _ => ()
-    }
-  }
-  let final_val = match fg.kind {
-    Def | HiddenDef =>
-      if acc.is_bottom() {
-        acc
-      } else {
-        self.close_value_with_deferred(acc)
+  let (final_val, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+    let mut acc : Value = Top
+    for entry in fg.entries {
+      let ev_val = self.eval_expr_in_scope(entry.scope, entry.expr)
+      acc = self.unify_with_deferred(acc, ev_val)
+      match acc {
+        Bottom(errs) if has_resource_limit_error(errs) => break
+        _ => ()
       }
-    Regular | Hidden => acc
+    }
+    match fg.kind {
+      Def | HiddenDef =>
+        if acc.is_bottom() {
+          acc
+        } else {
+          self.close_value_with_deferred(acc)
+        }
+      Regular | Hidden => acc
+    }
+  })
+  let fatal_opt : Array[CueError]? = if trapped.is_empty() {
+    None
+  } else {
+    Some(pick_trapped_fatal(trapped))
   }
   let hit_outer_cycle = self.min_cycle_depth >= 0 &&
     self.min_cycle_depth < my_depth
   if hit_outer_cycle {
     fg.state = Unstarted
   } else {
-    fg.state = Evaluated(final_val)
+    fg.state = Evaluated(final_val, fatal_opt)
   }
   if hit_outer_cycle {
     if prev_min_cycle >= 0 && prev_min_cycle < self.min_cycle_depth {
@@ -2020,6 +2796,10 @@ fn Evaluator::eval_field_group(
     self.min_cycle_depth = prev_min_cycle
   }
   self.leave_active()
+  match fatal_opt {
+    Some(fatal) => self.budget.record_matcher_fatal(fatal)
+    None => ()
+  }
   final_val
 }
 
@@ -2032,7 +2812,13 @@ fn Evaluator::eval_let_binding(
 ) -> Value {
   let key = "L:" + lb.name
   match lb.state {
-    Evaluated(v) => return v
+    Evaluated(v, fatal_opt) => {
+      match fatal_opt {
+        Some(fatal) => self.budget.record_matcher_fatal(fatal)
+        None => ()
+      }
+      return v
+    }
     Evaluating => {
       self.record_cycle_target(scope.id, key)
       return bottom_err(
@@ -2051,13 +2837,20 @@ fn Evaluator::eval_let_binding(
   let prev_min_cycle = self.min_cycle_depth
   self.min_cycle_depth = -1
   lb.state = Evaluating
-  let v = self.eval_expr_in_scope(lb.decl_scope, lb.expr)
+  let (v, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+    self.eval_expr_in_scope(lb.decl_scope, lb.expr)
+  })
+  let fatal_opt : Array[CueError]? = if trapped.is_empty() {
+    None
+  } else {
+    Some(pick_trapped_fatal(trapped))
+  }
   let hit_outer_cycle = self.min_cycle_depth >= 0 &&
     self.min_cycle_depth < my_depth
   if hit_outer_cycle {
     lb.state = Unstarted
   } else {
-    lb.state = Evaluated(v)
+    lb.state = Evaluated(v, fatal_opt)
   }
   if hit_outer_cycle {
     if prev_min_cycle >= 0 && prev_min_cycle < self.min_cycle_depth {
@@ -2067,6 +2860,10 @@ fn Evaluator::eval_let_binding(
     self.min_cycle_depth = prev_min_cycle
   }
   self.leave_active()
+  match fatal_opt {
+    Some(fatal) => self.budget.record_matcher_fatal(fatal)
+    None => ()
+  }
   v
 }
 
@@ -2079,7 +2876,13 @@ fn Evaluator::eval_alias_binding(
 ) -> Value {
   let key = "A:" + ab.name
   match ab.state {
-    Evaluated(v) => return v
+    Evaluated(v, fatal_opt) => {
+      match fatal_opt {
+        Some(fatal) => self.budget.record_matcher_fatal(fatal)
+        None => ()
+      }
+      return v
+    }
     Evaluating => {
       self.record_cycle_target(scope.id, key)
       return bottom_err(
@@ -2098,32 +2901,40 @@ fn Evaluator::eval_alias_binding(
   let prev_min_cycle = self.min_cycle_depth
   self.min_cycle_depth = -1
   ab.state = Evaluating
-  let v = match ab.target {
-    ValueAlias(val) => val
-    ExprAlias(target_scope, expr) => self.eval_expr_in_scope(target_scope, expr)
-    SelfStructAlias(_) =>
-      bottom_err(
-        CycleError,
-        "cyclic reference involving `\{ab.name}`",
-        span?=ref_span,
-      )
-    FieldAlias(field_scope, kind, fname) =>
-      match find_field_group(field_scope, kind, fname) {
-        Some(fg) => self.eval_field_group(field_scope, fg, ref_span)
-        None =>
-          bottom_err(
-            UndefinedRef,
-            "undefined reference `\{fname}`",
-            span?=ref_span,
-          )
-      }
+  let (v, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+    match ab.target {
+      ValueAlias(val) => val
+      ExprAlias(target_scope, expr) =>
+        self.eval_expr_in_scope(target_scope, expr)
+      SelfStructAlias(_) =>
+        bottom_err(
+          CycleError,
+          "cyclic reference involving `\{ab.name}`",
+          span?=ref_span,
+        )
+      FieldAlias(field_scope, kind, fname) =>
+        match find_field_group(field_scope, kind, fname) {
+          Some(fg) => self.eval_field_group(field_scope, fg, ref_span)
+          None =>
+            bottom_err(
+              UndefinedRef,
+              "undefined reference `\{fname}`",
+              span?=ref_span,
+            )
+        }
+    }
+  })
+  let fatal_opt : Array[CueError]? = if trapped.is_empty() {
+    None
+  } else {
+    Some(pick_trapped_fatal(trapped))
   }
   let hit_outer_cycle = self.min_cycle_depth >= 0 &&
     self.min_cycle_depth < my_depth
   if hit_outer_cycle {
     ab.state = Unstarted
   } else {
-    ab.state = Evaluated(v)
+    ab.state = Evaluated(v, fatal_opt)
   }
   if hit_outer_cycle {
     if prev_min_cycle >= 0 && prev_min_cycle < self.min_cycle_depth {
@@ -2133,6 +2944,10 @@ fn Evaluator::eval_alias_binding(
     self.min_cycle_depth = prev_min_cycle
   }
   self.leave_active()
+  match fatal_opt {
+    Some(fatal) => self.budget.record_matcher_fatal(fatal)
+    None => ()
+  }
   v
 }
 
@@ -2156,7 +2971,13 @@ fn Evaluator::eval_embed_entry(
   let emb = scope.embeds[idx]
   let key = "E:" + idx.to_string()
   match emb.state {
-    Evaluated(v) => return v
+    Evaluated(v, fatal_opt) => {
+      match fatal_opt {
+        Some(fatal) => self.budget.record_matcher_fatal(fatal)
+        None => ()
+      }
+      return v
+    }
     Evaluating => {
       self.record_cycle_target(scope.id, key)
       return bottom_err(
@@ -2175,11 +2996,18 @@ fn Evaluator::eval_embed_entry(
   let prev_min_cycle = self.min_cycle_depth
   self.min_cycle_depth = -1
   emb.state = Evaluating
-  let raw_v = self.eval_expr_in_scope(emb.scope, emb.expr)
-  let v = if emb.close_result && !raw_v.is_bottom() {
-    self.close_value_with_deferred(raw_v)
+  let (v, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+    let raw_v = self.eval_expr_in_scope(emb.scope, emb.expr)
+    if emb.close_result && !raw_v.is_bottom() {
+      self.close_value_with_deferred(raw_v)
+    } else {
+      raw_v
+    }
+  })
+  let fatal_opt : Array[CueError]? = if trapped.is_empty() {
+    None
   } else {
-    raw_v
+    Some(pick_trapped_fatal(trapped))
   }
   let has_cyc = match v {
     Bottom(errs) => has_cycle_error(errs)
@@ -2190,7 +3018,7 @@ fn Evaluator::eval_embed_entry(
   if has_cyc || hit_outer_cycle {
     emb.state = Unstarted
   } else {
-    emb.state = Evaluated(v)
+    emb.state = Evaluated(v, fatal_opt)
   }
   if hit_outer_cycle {
     if prev_min_cycle >= 0 && prev_min_cycle < self.min_cycle_depth {
@@ -2200,6 +3028,10 @@ fn Evaluator::eval_embed_entry(
     self.min_cycle_depth = prev_min_cycle
   }
   self.leave_active()
+  match fatal_opt {
+    Some(fatal) => self.budget.record_matcher_fatal(fatal)
+    None => ()
+  }
   v
 }
 
@@ -2380,7 +3212,7 @@ fn Evaluator::lookup_field_in_single_scope(
         if !embed_expr_may_provide_field(sc.embeds[i].expr, kind, name) {
           continue
         }
-      Evaluated(_) => ()
+      Evaluated(_, _) => ()
     }
     let ev = self.eval_embed_entry(sc, i, Some(span))
     match extract_embed_field(ev, kind, name, self.budget) {
@@ -2584,7 +3416,18 @@ fn merge_struct_fields_and_patterns(
     match find_field_index(merged_fields, f.kind, f.name) {
       Some(idx) => {
         let prev = merged_fields[idx]
-        let unified_val = ev.unify_with_deferred(prev.value, f.value)
+        let merged_constraint = merge_field_constraint(
+          prev.constraint,
+          f.constraint,
+        )
+        let unified_val = if merged_constraint == Optional {
+          let (uv, trapped) = ev.budget.with_matcher_fatal_trap(fn() {
+            ev.unify_with_deferred(prev.value, f.value)
+          })
+          ev.budget.mark_deferred_matcher_fatal(uv, trapped)
+        } else {
+          ev.unify_with_deferred(prev.value, f.value)
+        }
         match unified_val {
           Bottom(errs) if has_resource_limit_error(errs) => return Bottom(errs)
           _ => ()
@@ -2592,16 +3435,21 @@ fn merge_struct_fields_and_patterns(
         merged_fields[idx] = {
           name: prev.name,
           kind: prev.kind,
-          constraint: merge_field_constraint(prev.constraint, f.constraint),
+          constraint: merged_constraint,
           value: unified_val,
         }
       }
       None => merged_fields.push(f)
     }
   }
+  let dedup_pats = match
+    dedup_patterns_preserving_deferred(patterns, ev.budget) {
+    Ok(ps) => ps
+    Err(rl) => return Bottom([rl])
+  }
   let norm = StructValue::normalized(
     merged_fields,
-    patterns,
+    dedup_pats,
     closed_rules,
     allow_ellipsis,
     deferred_ids~,
@@ -2625,7 +3473,14 @@ fn merge_struct_fields_and_patterns(
         ) {
         Err(limit_err) => return Bottom([limit_err])
         Ok(true) => {
-          cur_val = ev.unify_with_deferred(cur_val, pat.value_constraint)
+          cur_val = if f.constraint == Optional {
+            let (uv, trapped) = ev.budget.with_matcher_fatal_trap(fn() {
+              ev.unify_with_deferred(cur_val, pat.value_constraint)
+            })
+            ev.budget.mark_deferred_matcher_fatal(uv, trapped)
+          } else {
+            ev.unify_with_deferred(cur_val, pat.value_constraint)
+          }
           match cur_val {
             Bottom(errs) if has_resource_limit_error(errs) =>
               return Bottom(errs)
@@ -2646,8 +3501,16 @@ fn merge_struct_fields_and_patterns(
           ) {
           Err(limit_err) => return Bottom([limit_err])
           Ok(true) => {
-            let inst_val = ev.instantiate_aliased_pattern(rp, f.name)
-            cur_val = ev.unify_with_deferred(cur_val, inst_val)
+            cur_val = if f.constraint == Optional {
+              let (uv, trapped) = ev.budget.with_matcher_fatal_trap(fn() {
+                let inst_val = ev.instantiate_aliased_pattern(rp, f.name)
+                ev.unify_with_deferred(cur_val, inst_val)
+              })
+              ev.budget.mark_deferred_matcher_fatal(uv, trapped)
+            } else {
+              let inst_val = ev.instantiate_aliased_pattern(rp, f.name)
+              ev.unify_with_deferred(cur_val, inst_val)
+            }
             match cur_val {
               Bottom(errs) if has_resource_limit_error(errs) =>
                 return Bottom(errs)
@@ -2667,10 +3530,15 @@ fn merge_struct_fields_and_patterns(
       continue
     }
     match f.value {
-      Bottom(ferrs) =>
+      Bottom(ferrs) => {
+        match ev.budget.replay_deferred_matcher_fatal_prefixed(ferrs, f.name) {
+          Some(rl) => return Bottom([rl])
+          None => ()
+        }
         for err in ferrs {
           errs = merge_errors(errs, [err.with_prefix(f.name)])
         }
+      }
       _ => ()
     }
   }
@@ -2786,11 +3654,19 @@ fn Evaluator::combine_struct_with_embeds_raw(
           for j in (i + 1)..<embed_values.length() {
             next_embeds.push(embed_values[j])
           }
-          let inner = match
+          let (inner_res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
             self.combine_struct_with_embeds_raw(
               local_fields, local_patterns, raw_patterns, local_deferred, local_allow_ellipsis,
               next_embeds, 0, structs, saw_embed,
-            ) {
+            )
+          })
+          if !trapped.is_empty() {
+            let fatal = pick_trapped_fatal(trapped)
+            self.budget.record_matcher_fatal(fatal)
+            self.budget.leave_depth()
+            return Err(Bottom(fatal))
+          }
+          let inner = match inner_res {
             Err(limit_v) => {
               self.budget.leave_depth()
               return Err(limit_v)
@@ -3284,7 +4160,7 @@ fn collect_ast_disj_embeds(
   let sources : Array[(Int32, Array[AstBranchChoice], Bool)] = []
   for idx, emb in embeds {
     match emb.state {
-      Evaluated(_) => continue
+      Evaluated(_, _) => continue
       _ => ()
     }
     match
@@ -3374,7 +4250,7 @@ fn Evaluator::eval_struct_decls_raw(
               }
             PinVal(idx, v) =>
               if idx < lookup_field_scope.embeds.length() {
-                lookup_field_scope.embeds[idx].state = Evaluated(v)
+                lookup_field_scope.embeds[idx].state = Evaluated(v, None)
               }
           }
         }
@@ -3431,13 +4307,21 @@ fn Evaluator::eval_struct_decls_raw(
                   _ => ()
                 }
               }
-              let inner = match
+              let (inner_res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
                 self.eval_struct_decls_raw(
                   bscope,
                   decls,
                   None,
                   pinned_embeds=next_pinned,
-                ) {
+                )
+              })
+              if !trapped.is_empty() {
+                let fatal = pick_trapped_fatal(trapped)
+                self.budget.record_matcher_fatal(fatal)
+                self.budget.leave_depth()
+                return Err(Bottom(fatal))
+              }
+              let inner = match inner_res {
                 Err(limit_v) => {
                   self.budget.leave_depth()
                   return Err(limit_v)
@@ -3481,7 +4365,7 @@ fn Evaluator::eval_struct_decls_raw(
             match pin {
               PinVal(idx, v) =>
                 if idx < lookup_field_scope.embeds.length() {
-                  lookup_field_scope.embeds[idx].state = Evaluated(v)
+                  lookup_field_scope.embeds[idx].state = Evaluated(v, None)
                 }
               PinAst(_, _, _, _, _) => ()
             }
@@ -3573,13 +4457,21 @@ fn Evaluator::eval_struct_decls_raw(
                 }
                 let next_pinned = pinned_embeds.copy()
                 next_pinned.push(PinVal(cur_idx, item.value))
-                let inner = match
+                let (inner_res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
                   self.eval_struct_decls_raw(
                     bscope,
                     decls,
                     None,
                     pinned_embeds=next_pinned,
-                  ) {
+                  )
+                })
+                if !trapped.is_empty() {
+                  let fatal = pick_trapped_fatal(trapped)
+                  self.budget.record_matcher_fatal(fatal)
+                  self.budget.leave_depth()
+                  return Err(Bottom(fatal))
+                }
+                let inner = match inner_res {
                   Err(limit_v) => {
                     self.budget.leave_depth()
                     return Err(limit_v)
@@ -3636,10 +4528,29 @@ fn Evaluator::eval_struct_decls_raw(
               Some(fg) if pkg_scope is None => fg.constraint
               _ => decl_constraint
             }
-            let v = match fg_opt {
-              Some(fg) =>
-                self.eval_field_group(lookup_field_scope, fg, Some(span))
-              None => self.eval_expr_in_scope(dscope, rhs)
+            let v = if constraint == Optional {
+              let (ov, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+                match fg_opt {
+                  Some(fg) =>
+                    self.eval_field_group(lookup_field_scope, fg, Some(span))
+                  None => self.eval_expr_in_scope(dscope, rhs)
+                }
+              })
+              self.budget.mark_deferred_matcher_fatal(ov, trapped)
+            } else {
+              let (nv, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+                match fg_opt {
+                  Some(fg) =>
+                    self.eval_field_group(lookup_field_scope, fg, Some(span))
+                  None => self.eval_expr_in_scope(dscope, rhs)
+                }
+              })
+              if !trapped.is_empty() {
+                self.budget.record_matcher_fatal(
+                  prefix_trapped_fatal(trapped, name),
+                )
+              }
+              nv
             }
             match v {
               Bottom(verrs) if has_resource_limit_error(verrs) => {
@@ -3667,13 +4578,27 @@ fn Evaluator::eval_struct_decls_raw(
             match find_field_index(local_fields, kind, name) {
               Some(idx) => {
                 let prev = local_fields[idx]
-                local_fields[idx] = {
-                  ..prev,
-                  constraint: merge_field_constraint(
-                    prev.constraint,
-                    decl_constraint,
-                  ),
+                let next_constraint = merge_field_constraint(
+                  prev.constraint,
+                  decl_constraint,
+                )
+                if prev.constraint == Optional && next_constraint != Optional {
+                  match prev.value {
+                    Bottom(verrs) =>
+                      match
+                        self.budget.replay_deferred_matcher_fatal_prefixed(
+                          verrs, name,
+                        ) {
+                        Some(rl) => {
+                          self.budget.leave_depth()
+                          return Err(Bottom([rl]))
+                        }
+                        None => ()
+                      }
+                    _ => ()
+                  }
                 }
+                local_fields[idx] = { ..prev, constraint: next_constraint, }
               }
               None => ()
             }
@@ -3694,7 +4619,22 @@ fn Evaluator::eval_struct_decls_raw(
                   errs = merge_errors(errs, kerrs)
                 }
                 String(dyn_name) => {
-                  let v = self.eval_expr_in_scope(dscope, rhs)
+                  let v = if first.constraint == Optional {
+                    let (ov, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+                      self.eval_expr_in_scope(dscope, rhs)
+                    })
+                    self.budget.mark_deferred_matcher_fatal(ov, trapped)
+                  } else {
+                    let (nv, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+                      self.eval_expr_in_scope(dscope, rhs)
+                    })
+                    if !trapped.is_empty() {
+                      self.budget.record_matcher_fatal(
+                        prefix_trapped_fatal(trapped, dyn_name),
+                      )
+                    }
+                    nv
+                  }
                   match v {
                     Bottom(verrs) if has_resource_limit_error(verrs) => {
                       self.budget.leave_depth()
@@ -3736,7 +4676,22 @@ fn Evaluator::eval_struct_decls_raw(
                   errs = merge_errors(errs, kerrs)
                 }
                 String(dyn_name) => {
-                  let v = self.eval_expr_in_scope(dscope, rhs)
+                  let v = if first.constraint == Optional {
+                    let (ov, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+                      self.eval_expr_in_scope(dscope, rhs)
+                    })
+                    self.budget.mark_deferred_matcher_fatal(ov, trapped)
+                  } else {
+                    let (nv, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+                      self.eval_expr_in_scope(dscope, rhs)
+                    })
+                    if !trapped.is_empty() {
+                      self.budget.record_matcher_fatal(
+                        prefix_trapped_fatal(trapped, dyn_name),
+                      )
+                    }
+                    nv
+                  }
                   match v {
                     Bottom(verrs) if has_resource_limit_error(verrs) => {
                       self.budget.leave_depth()
@@ -3772,26 +4727,39 @@ fn Evaluator::eval_struct_decls_raw(
             }
             _ => ()
           }
-          let raw_val_constraint = match alias_opt {
-            Some(alias_name) => {
-              let child = self.new_scope(Some(dscope))
-              child.aliases.push({
-                name: alias_name,
-                target: ValueAlias(key_constraint),
-                state: Evaluated(key_constraint),
-              })
-              self.eval_expr_in_scope(child, rhs)
-            }
-            None => self.eval_expr_in_scope(dscope, rhs)
-          }
-          let val_constraint = match raw_val_constraint {
-            Bottom(verrs) if has_resource_limit_error(verrs) => {
+          let (raw_val_constraint, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+              match alias_opt {
+                Some(alias_name) => {
+                  let child = self.new_scope(Some(dscope))
+                  child.aliases.push({
+                    name: alias_name,
+                    target: ValueAlias(key_constraint),
+                    state: Evaluated(key_constraint, None),
+                  })
+                  self.eval_expr_in_scope(child, rhs)
+                }
+                None => self.eval_expr_in_scope(dscope, rhs)
+              }
+            },
+          )
+          let val_constraint = match first_resource_limit_error(trapped) {
+            Some(rl) => {
               self.budget.leave_depth()
-              return Err(Bottom(verrs))
+              return Err(Bottom([rl]))
             }
-            Bottom(verrs) if alias_opt is Some(_) && has_incomplete_error(verrs) =>
-              Top
-            _ => raw_val_constraint
+            None =>
+              match raw_val_constraint {
+                Bottom(verrs) if has_resource_limit_error(verrs) => {
+                  self.budget.leave_depth()
+                  return Err(Bottom(verrs))
+                }
+                Bottom(verrs) if alias_opt is Some(_) &&
+                  has_incomplete_error(verrs) => Top
+                _ =>
+                  self.budget.mark_deferred_matcher_fatal(
+                    raw_val_constraint, trapped,
+                  )
+              }
           }
           local_patterns.push({
             key_constraint,
@@ -3905,7 +4873,7 @@ fn Evaluator::eval_files_raw_with_expr(
         }
       PinVal(idx, v) =>
         if idx < pkg_scope.embeds.length() {
-          pkg_scope.embeds[idx].state = Evaluated(v)
+          pkg_scope.embeds[idx].state = Evaluated(v, None)
         }
     }
   }
@@ -3960,8 +4928,16 @@ fn Evaluator::eval_files_raw_with_expr(
       let branch_results : Array[Disjunct] = []
       for combo in combos {
         let (next_pinned, combo_is_def) = combo
-        let inner = match
-          self.eval_files_raw_with_expr(files, target_expr, next_pinned) {
+        let (inner_res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+          self.eval_files_raw_with_expr(files, target_expr, next_pinned)
+        })
+        if !trapped.is_empty() {
+          let fatal = pick_trapped_fatal(trapped)
+          self.budget.record_matcher_fatal(fatal)
+          self.budget.leave_depth()
+          return Err(Bottom(fatal))
+        }
+        let inner = match inner_res {
           Err(limit_v) => {
             self.budget.leave_depth()
             return Err(limit_v)
@@ -4005,7 +4981,7 @@ fn Evaluator::eval_files_raw_with_expr(
       match pin {
         PinVal(idx, v) =>
           if idx < pkg_scope.embeds.length() {
-            pkg_scope.embeds[idx].state = Evaluated(v)
+            pkg_scope.embeds[idx].state = Evaluated(v, None)
           }
         PinAst(_, _, _, _, _) => ()
       }
@@ -4069,8 +5045,16 @@ fn Evaluator::eval_files_raw_with_expr(
           for item in d.items {
             let next_pinned = pinned_embeds.copy()
             next_pinned.push(PinVal(cur_idx, item.value))
-            let inner = match
-              self.eval_files_raw_with_expr(files, target_expr, next_pinned) {
+            let (inner_res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+              self.eval_files_raw_with_expr(files, target_expr, next_pinned)
+            })
+            if !trapped.is_empty() {
+              let fatal = pick_trapped_fatal(trapped)
+              self.budget.record_matcher_fatal(fatal)
+              self.budget.leave_depth()
+              return Err(Bottom(fatal))
+            }
+            let inner = match inner_res {
               Err(limit_v) => {
                 self.budget.leave_depth()
                 return Err(limit_v)
@@ -4222,7 +5206,7 @@ fn Evaluator::eval_expr_against_root_value(
           kind: f.kind,
           constraint: f.constraint,
           entries: [],
-          state: Evaluated(f.value),
+          state: Evaluated(f.value, None),
         })
       }
       let res = self.eval_expr_in_scope(eval_scope, expr)
@@ -4559,11 +5543,14 @@ fn Evaluator::eval_list_expr(
   let tail : Value? = if has_ellipsis {
     match ellipsis_type {
       Some(ty_expr) => {
-        let tv = self.eval_expr_in_scope(scope, ty_expr)
-        match tv {
+        let (tv, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+          self.eval_expr_in_scope(scope, ty_expr)
+        })
+        let marked = self.budget.mark_deferred_matcher_fatal(tv, trapped)
+        match marked {
           Bottom(terrs) if has_resource_limit_error(terrs) =>
             return Bottom(terrs)
-          _ => Some(tv)
+          _ => Some(marked)
         }
       }
       None => Some(Top)
@@ -4768,7 +5755,17 @@ fn Evaluator::eval_index(
         l.elems[i.to_int()]
       } else {
         match l.tail {
-          Some(t) => t
+          Some(t) => {
+            match t {
+              Bottom(terrs) =>
+                match self.budget.replay_deferred_matcher_fatal(terrs) {
+                  Some(rl) => return Bottom([rl])
+                  None => ()
+                }
+              _ => ()
+            }
+            t
+          }
           None =>
             bottom_err(
               InvalidOp,
@@ -4945,7 +5942,15 @@ fn Evaluator::eval_builtin_call(
           span~,
         )
       }
-      let v = self.resolve_for_op(self.eval_expr_in_scope(scope, args[0]))
+      let (raw_or, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+        self.eval_expr_in_scope(scope, args[0])
+      })
+      if !trapped.is_empty() {
+        let fatal = pick_trapped_fatal(trapped)
+        self.budget.record_matcher_fatal(fatal)
+        return Bottom(fatal)
+      }
+      let v = self.resolve_for_op(raw_or)
       match v {
         Bottom(errs) => Bottom(errs)
         String(s) => Int(BigInt::from_int64(utf8_byte_len(s)))
@@ -4985,7 +5990,15 @@ fn Evaluator::eval_builtin_call(
           span~,
         )
       }
-      let v = self.resolve_for_op(self.eval_expr_in_scope(scope, args[0]))
+      let (raw_or, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+        self.eval_expr_in_scope(scope, args[0])
+      })
+      if !trapped.is_empty() {
+        let fatal = pick_trapped_fatal(trapped)
+        self.budget.record_matcher_fatal(fatal)
+        return Bottom(fatal)
+      }
+      let v = self.resolve_for_op(raw_or)
       match v {
         Bottom(errs) => Bottom(errs)
         List(l) =>
@@ -5025,7 +6038,15 @@ fn Evaluator::eval_builtin_call(
           span~,
         )
       }
-      let v = self.resolve_for_op(self.eval_expr_in_scope(scope, args[0]))
+      let (raw_or, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+        self.eval_expr_in_scope(scope, args[0])
+      })
+      if !trapped.is_empty() {
+        let fatal = pick_trapped_fatal(trapped)
+        self.budget.record_matcher_fatal(fatal)
+        return Bottom(fatal)
+      }
+      let v = self.resolve_for_op(raw_or)
       match v {
         Bottom(errs) => Bottom(errs)
         List(l) =>
@@ -5306,7 +6327,10 @@ fn Evaluator::eval_call(
           }
           match self.pkg_resolver {
             Some(resolver) =>
-              match resolver(full_path, fn_name, eval_args, self.budget) {
+              match
+                self.with_eval_ctx(fn() {
+                  resolver(full_path, fn_name, eval_args, self.budget)
+                }) {
                 Some(v) => return v
                 None =>
                   return bottom_err(
@@ -5603,7 +6627,14 @@ fn Evaluator::eval_disjunction_expr(
   let items : Array[Disjunct] = []
   for pair in branches {
     let (is_default, br_expr) = pair
-    let v = self.eval_expr_in_scope(scope, br_expr)
+    let (v, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+      self.eval_expr_in_scope(scope, br_expr)
+    })
+    if !trapped.is_empty() {
+      let fatal = pick_trapped_fatal(trapped)
+      self.budget.record_matcher_fatal(fatal)
+      return Bottom(fatal)
+    }
     match v {
       Bottom(errs) if has_resource_limit_error(errs) => return Bottom(errs)
       _ => ()

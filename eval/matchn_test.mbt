@@ -566,3 +566,451 @@ test "resolve_default deduplicates satisfied singleton constraints across disjun
   let resolved = @eval.resolve_default(unified, budget)
   assert_eq(resolved, @eval.Value::Int(BigInt::from_int(3)))
 }
+
+///|
+test "matchN propagates evaluation errors (UndefinedRef/CycleError/InvalidOp) instead of counting 0 matches" {
+  let bad_ref_file = @syntax.parse_file(
+    (
+      #|#P: { [K=string]: ({ ok: int })[K] }
+      #|res: matchN(0, [#P]) & { bad: 1 }
+    ),
+  ).unwrap()
+  let root_sess = @eval.SchemaSession::from_file(
+    bad_ref_file,
+    @eval.EvalConfig::default(),
+  )
+  let resolved_bad_ref = root_sess.resolve_default().value()
+  let errs = @eval.collect_errors(resolved_bad_ref)
+  assert_false(errs.is_empty())
+  assert_eq(errs[0].kind, UndefinedRef)
+
+  // Via SchemaSession::select_def as well
+  let sf = @syntax.parse_file(
+    (
+      #|#P: { [K=string]: ({ ok: int })[K] }
+      #|#Check: matchN(0, [#P])
+    ),
+  ).unwrap()
+  let de = @syntax.parse_expr("{ bad: 1 }").unwrap()
+  let session = @eval.SchemaSession::from_file(sf, @eval.EvalConfig::default())
+    .select_def("#Check", Def)
+    .unwrap()
+  let resolved = session.unify_expr(de).resolve_default().value()
+  let session_errs = @eval.collect_errors(resolved)
+  assert_false(session_errs.is_empty())
+  assert_eq(session_errs[0].kind, UndefinedRef)
+
+  // Fatal matcher errors MUST propagate out of default, non-default, and nested disjunction branches
+  let disj_cases = [
+    "#P: { [K=string]: ({ ok: int })[K] }\nres: *(matchN(0, [#P]) & { bad: 1 }) | { ok: 2 }",
+    "#P: { [K=string]: ({ ok: int })[K] }\nres: (matchN(0, [#P]) & { bad: 1 }) | { ok: 2 }",
+    "#P: { [K=string]: ({ ok: int })[K] }\nres: *{ sub: matchN(0, [#P]) & { bad: 1 } } | { ok: 2 }",
+  ]
+  for i, src in disj_cases {
+    let f = @syntax.parse_file(src).unwrap()
+    let rs = @eval.SchemaSession::from_file(f, @eval.EvalConfig::default())
+      .resolve_default()
+      .value()
+    let derrs = @eval.collect_errors(rs)
+    assert_false(derrs.is_empty())
+    assert_eq(derrs[0].kind, UndefinedRef)
+    if i == 2 {
+      assert_true(derrs[0].path.contains("sub"))
+    }
+  }
+
+  // Ordinary constraint conflicts & direct non-matcher bottoms STILL prune default branches cleanly
+  let prune_ok1 = @syntax.parse_file(
+    "res: *(matchN(1, [{ b: int }]) & { a: 1 }) | { ok: 2 }",
+  ).unwrap()
+  let pr1 = @eval.SchemaSession::from_file(
+      prune_ok1,
+      @eval.EvalConfig::default(),
+    )
+    .resolve_default()
+    .value()
+  assert_eq(@eval.collect_errors(pr1), [])
+  let rv1 = lookup_regular_field(pr1, "res").unwrap()
+  assert_eq(lookup_regular_field(rv1, "ok"), Some(Int(BigInt::from_int(2))))
+
+  let prune_ok2 = @syntax.parse_file(
+    "res: *({ a: ({ ok: 1 }).missing }) | { ok: 2 }",
+  ).unwrap()
+  let pr2 = @eval.SchemaSession::from_file(
+      prune_ok2,
+      @eval.EvalConfig::default(),
+    )
+    .resolve_default()
+    .value()
+  assert_eq(@eval.collect_errors(pr2), [])
+  let rv2 = lookup_regular_field(pr2, "res").unwrap()
+  assert_eq(lookup_regular_field(rv2, "ok"), Some(Int(BigInt::from_int(2))))
+}
+
+///|
+test "SchemaSession enforces cumulative AST node budget and recursive matchN expansion" {
+  let sf = @syntax.parse_file(
+    (
+      #|#Node: close({
+      #|  val?: int
+      #|  next?: #Node
+      #|})
+      #|#AnyNode: matchN(>=1, [#Node, string])
+    ),
+  ).unwrap()
+  let schema_nodes = @eval.count_file_ast_nodes(sf, 1000).unwrap()
+  let tiny_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_ast_nodes: schema_nodes + 3,
+  }
+  let tiny_cfg : @eval.EvalConfig = {
+    ..@eval.EvalConfig::default(),
+    limits: tiny_limits,
+  }
+  let session = @eval.SchemaSession::from_file(sf, tiny_cfg)
+    .select_def("#AnyNode", Def)
+    .unwrap()
+  let big_data = @syntax.parse_expr("{ next: { next: { bad: true } } }").unwrap()
+  let lim_res = session.unify_expr(big_data).value()
+  assert_true(lim_res.is_bottom())
+  assert_eq(lim_res.errors()[0].kind, ResourceLimit)
+
+  // Explicit budget overrides config.limits uniformly during from_file construction
+  let wide_cfg : @eval.EvalConfig = {
+    ..@eval.EvalConfig::default(),
+    limits: { ..@eval.EvalLimits::default(), max_ast_nodes: 1000, },
+  }
+  let tight_budget = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_ast_nodes: 5,
+  })
+  let tight_sess = @eval.SchemaSession::from_file(
+    sf,
+    wide_cfg,
+    budget=tight_budget,
+  )
+  assert_true(tight_sess.value().is_bottom())
+  assert_eq(tight_sess.value().errors()[0].kind, ResourceLimit)
+
+  // Default limits: recursive matchN rejects invalid recursive struct inside matchN
+  let full_sess = @eval.SchemaSession::from_file(
+      sf,
+      @eval.EvalConfig::default(),
+    )
+    .select_def("#AnyNode", Def)
+    .unwrap()
+  let bad_rec = @syntax.parse_expr("{ next: { bad: false } }").unwrap()
+  let resolved_bad = full_sess.unify_expr(bad_rec).resolve_default().value()
+  assert_false(@eval.collect_errors(resolved_bad).is_empty())
+  let good_rec = @syntax.parse_expr("{ val: 1, next: { val: 2 } }").unwrap()
+  let resolved_good = full_sess.unify_expr(good_rec).resolve_default().value()
+  assert_eq(@eval.collect_errors(resolved_good), [])
+}
+
+///|
+test "resolve_for_op, preload_package_deps, and custom resolver non-bypass" {
+  // 1. resolve_for_op preserves recursive deferred templates in len(...) and selector
+  let op_bad_len = @eval.eval_source(
+    (
+      #|#Node: close({ bar?: int, foo?: #Node })
+      #|n: len({ foo: { bar: false } } & matchN(1, [#Node]))
+    ),
+  )
+  assert_false(@eval.collect_errors(op_bad_len).is_empty())
+  let op_bad_sel = @eval.eval_source(
+    (
+      #|#Node: close({ bar?: int, foo?: #Node })
+      #|f: ({ foo: { bar: false } } & matchN(1, [#Node])).foo
+    ),
+  )
+  assert_false(@eval.collect_errors(op_bad_sel).is_empty())
+  let op_good = @eval.eval_source(
+    (
+      #|#Node: close({ bar?: int, foo?: #Node })
+      #|n: len({ foo: { bar: 1 } } & matchN(1, [#Node]))
+      #|b: ({ foo: { bar: 7 } } & matchN(1, [#Node])).foo.bar
+    ),
+  )
+  assert_eq(@eval.collect_errors(op_good), [])
+  assert_eq(lookup_regular_field(op_good, "n"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(op_good, "b"), Some(Int(BigInt::from_int(7))))
+
+  // 2. preload_package_deps catches recursive determined constraints inside dependency packages
+  let list_matchn_pkg = fn(
+    pkg : String,
+    name : String,
+    args : Array[@eval.Value],
+    budget : @eval.EvalBudget,
+  ) -> @eval.Value? {
+    if pkg == "list" && name == "MatchN" && args.length() == 2 {
+      Some(
+        @eval.make_constrained(
+          @eval.Value::List({ elems: [], tail: Some(Top), }),
+          [@eval.ValidatorConstraint::Builtin("list", "MatchN", args)],
+          budget,
+        ),
+      )
+    } else {
+      None
+    }
+  }
+  let dep_bad_file = @syntax.parse_file(
+    (
+      #|package dep
+      #|import "list"
+      #|#Node: close({ bar?: int, foo?: #Node })
+      #|bad: [{ foo: { bar: false } }] & list.MatchN(>=1, #Node)
+    ),
+  ).unwrap()
+  let root_file = @syntax.parse_file("package main\nok: true").unwrap()
+  let dep_cfg = @eval.EvalConfig::new(
+    pkg_resolver=list_matchn_pkg,
+    validator_resolver=fn(pkg, name, args, cand, budget) {
+      if pkg == "list" && name == "MatchN" {
+        @eval.eval_list_matchn_validator(cand, args, budget)
+      } else {
+        Unknown
+      }
+    },
+    package_deps=[
+      {
+        import_path: "example.com/dep",
+        pkg_name: "dep",
+        files: [dep_bad_file],
+      },
+    ],
+  )
+  let dep_res = @eval.eval_files_with_config([root_file], dep_cfg)
+  assert_true(dep_res.is_bottom())
+  let dep_errs = @eval.collect_errors(dep_res)
+  assert_false(dep_errs.is_empty())
+  assert_eq(dep_errs[0].kind, ValueConflict)
+
+  let dep_ok_file = @syntax.parse_file(
+    (
+      #|package dep
+      #|import "list"
+      #|#Node: close({ bar?: int, foo?: #Node })
+      #|ok: [{ foo: { bar: 1 } }] & list.MatchN(>=1, #Node)
+    ),
+  ).unwrap()
+  let dep_ok_cfg = @eval.EvalConfig::new(
+    pkg_resolver=list_matchn_pkg,
+    validator_resolver=fn(pkg, name, args, cand, budget) {
+      if pkg == "list" && name == "MatchN" {
+        @eval.eval_list_matchn_validator(cand, args, budget)
+      } else {
+        Unknown
+      }
+    },
+    package_deps=[
+      { import_path: "example.com/dep", pkg_name: "dep", files: [dep_ok_file], },
+    ],
+  )
+  let dep_ok = @eval.eval_files_with_config([root_file], dep_ok_cfg)
+  assert_false(dep_ok.is_bottom())
+  assert_eq(@eval.collect_errors(dep_ok), [])
+
+  let dep_matchn_file = @syntax.parse_file(
+    (
+      #|package dep
+      #|#Node: close({ bar?: int, foo?: #Node })
+      #|bad: { foo: { bar: false } } & matchN(1, [#Node])
+    ),
+  ).unwrap()
+  let root_import_file = @syntax.parse_file(
+    (
+      #|package main
+      #|import "example.com/dep"
+      #|x: dep.bad
+    ),
+  ).unwrap()
+  let dep_matchn_cfg = @eval.EvalConfig::new(package_deps=[
+    {
+      import_path: "example.com/dep",
+      pkg_name: "dep",
+      files: [dep_matchn_file],
+    },
+  ])
+  let dep_matchn_res = @eval.SchemaSession::from_files(
+      [root_import_file],
+      dep_matchn_cfg,
+    )
+    .resolve_default()
+    .value()
+  let dep_matchn_errs = @eval.collect_errors(dep_matchn_res)
+  assert_false(dep_matchn_errs.is_empty())
+  assert_eq(dep_matchn_errs[0].kind, ValueConflict)
+
+  // 3. Caller-supplied pkg_resolver returning None & validator_resolver returning Unknown/Fail are NOT bypassed for list.MatchN
+  let none_pkg_cfg = @eval.EvalConfig::new(pkg_resolver=fn(_p, _n, _a, _b) {
+    None
+  })
+  let pred3_src =
+    #|import "list"
+    #|#Node: close({ bar?: int, foo?: #Node })
+    #|ok: list.MatchN([{ foo: { bar: 1 } }], 1, #Node)
+  let pred3_v = @eval.eval_source_with_config(pred3_src, none_pkg_cfg)
+  assert_eq(@eval.collect_errors(pred3_v)[0].kind, InvalidOp)
+
+  let v2_src = @syntax.parse_file(
+    (
+      #|import "list"
+      #|#Node: close({ bar?: int, foo?: #Node })
+      #|xs: list.MatchN(1, #Node) & [{ foo: { bar: 1 } }]
+    ),
+  ).unwrap()
+  let unk_cfg = @eval.EvalConfig::new(pkg_resolver=list_matchn_pkg, validator_resolver=fn(
+    _p,
+    _n,
+    _a,
+    _c,
+    _b,
+  ) {
+    Unknown
+  })
+  let unk_res = @eval.SchemaSession::from_file(v2_src, unk_cfg)
+    .resolve_default()
+    .value()
+  assert_eq(@eval.collect_errors(unk_res)[0].kind, InvalidOp)
+
+  let custom_fail_cfg = @eval.EvalConfig::new(pkg_resolver=list_matchn_pkg, validator_resolver=fn(
+    _p,
+    _n,
+    _a,
+    _c,
+    _b,
+  ) {
+    Fail([@eval.CueError::new(ValueConflict, "custom fail")])
+  })
+  let cf_res = @eval.SchemaSession::from_file(v2_src, custom_fail_cfg)
+    .resolve_default()
+    .value()
+  let cf_errs = @eval.collect_errors(cf_res)
+  assert_false(cf_errs.is_empty())
+  assert_eq(cf_errs[0].message, "custom fail")
+}
+
+///|
+test "SchemaSession value and resolve_for_concrete return detached immutable snapshots" {
+  let sf_a = @syntax.parse_file(
+    (
+      #|#Node: close({ foo?: #Node, bar?: int })
+      #|#Node
+      #|items: [#Node, 1]
+    ),
+  ).unwrap()
+  let sf_b = @syntax.parse_file(
+    (
+      #|#Other: close({ foo?: #Other, flag?: bool })
+      #|#Other
+    ),
+  ).unwrap()
+  let session_a = @eval.SchemaSession::from_file(
+    sf_a,
+    @eval.EvalConfig::default(),
+  )
+  let session_b = @eval.SchemaSession::from_file(
+    sf_b,
+    @eval.EvalConfig::default(),
+  )
+  let snap_b = session_b.value()
+
+  // Mutate StructValue.fields, deferred_ids, closed_rules, patterns, and ListValue.elems on snap_a
+  let snap_a = session_a.value()
+  match snap_a {
+    Struct(sa) => {
+      sa.deferred_ids.clear()
+      sa.closed_rules.clear()
+      sa.patterns.clear()
+      for i, f in sa.fields {
+        if f.name == "items" {
+          match f.value {
+            List(l) => l.elems.clear()
+            _ => ()
+          }
+        }
+        sa.fields[i] = { ..f, value: snap_b, }
+      }
+      sa.fields.clear()
+    }
+    _ => fail("expected Struct snapshot")
+  }
+  let conc_a = session_a.resolve_for_concrete()
+  match conc_a {
+    Struct(sa) => sa.fields.clear()
+    _ => ()
+  }
+
+  // session_a must be completely unaffected
+  let re_snap = session_a.value()
+  match re_snap {
+    Struct(sa) => {
+      assert_false(sa.fields.is_empty())
+      assert_false(sa.deferred_ids.is_empty())
+    }
+    _ => fail("expected unmodified Struct")
+  }
+  let bad_data = @syntax.parse_expr("{ foo: { bar: false } }").unwrap()
+  let bad_val = session_a.unify_expr(bad_data).resolve_default().value()
+  let bad_errs = @eval.collect_errors(bad_val)
+  assert_false(bad_errs.is_empty())
+  assert_eq(bad_errs[0].kind, TypeConflict)
+
+  let ok_data = @syntax.parse_expr("{ foo: { bar: 42 } }").unwrap()
+  let ok_val = session_a.unify_expr(ok_data).resolve_default().value()
+  assert_eq(@eval.collect_errors(ok_val), [])
+}
+
+///|
+test "SchemaSession snapshot enforces DAG clone budget and saturates max_depth" {
+  // 1. DAG shared subtree snapshot bounds exponential expansion under small max_eval_steps
+  let dag_file = @syntax.parse_file(
+    (
+      #|x0: 0
+      #|x1: [x0, x0]
+      #|x2: [x1, x1]
+      #|x3: [x2, x2]
+      #|x4: [x3, x3]
+      #|x5: [x4, x4]
+      #|x6: [x5, x5]
+      #|x7: [x6, x6]
+      #|x8: [x7, x7]
+      #|x9: [x8, x8]
+      #|x10: [x9, x9]
+      #|x11: [x10, x10]
+      #|x12: [x11, x11]
+    ),
+  ).unwrap()
+  let dag_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 400,
+  }
+  let dag_sess = @eval.SchemaSession::from_file(dag_file, {
+    ..@eval.EvalConfig::default(),
+    limits: dag_limits,
+  })
+  // Normal evaluation finished within 400 steps, while detached DAG snapshot hits ResourceLimit cleanly
+  let dag_snap = dag_sess.value()
+  assert_true(dag_snap.is_bottom())
+  let dag_errs = @eval.collect_errors(dag_snap)
+  assert_false(dag_errs.is_empty())
+  assert_eq(dag_errs[0].kind, ResourceLimit)
+
+  // 2. max_depth = Int32 max (2147483647) does not overflow during snapshot cloning
+  let shallow_file = @syntax.parse_file("a: 1").unwrap()
+  let max_depth_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_depth: 2147483647,
+  }
+  let max_sess = @eval.SchemaSession::from_file(shallow_file, {
+    ..@eval.EvalConfig::default(),
+    limits: max_depth_limits,
+  })
+  let max_snap = max_sess.value()
+  assert_eq(@eval.collect_errors(max_snap), [])
+  assert_eq(lookup_regular_field(max_snap, "a"), Some(Int(BigInt::from_int(1))))
+  let max_conc = max_sess.resolve_for_concrete()
+  assert_eq(@eval.collect_errors(max_conc), [])
+  assert_eq(lookup_regular_field(max_conc, "a"), Some(Int(BigInt::from_int(1))))
+}

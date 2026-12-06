@@ -94,9 +94,18 @@ pub fn make_disjunction_with_flag(
         match key_to_idx.get(key) {
           Some(idx) => {
             let (ek, existing) = live[idx]
-            if item.is_default && !existing.is_default {
-              live[idx] = (ek, { value: existing.value, is_default: true, })
+            let merged_val = match
+              merge_deferred_value_pair(existing.value, item.value, budget) {
+              Ok(v) => v
+              Err(limit_err) => return Bottom([limit_err])
             }
+            live[idx] = (
+              ek,
+              {
+                value: merged_val,
+                is_default: existing.is_default || item.is_default,
+              },
+            )
           }
           None => {
             key_to_idx.set(key, live.length())
@@ -181,10 +190,14 @@ pub fn unify_disjunction(
   validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
 ) -> Value {
   match (a, b) {
-    (Bottom(ea), Bottom(eb)) =>
-      return Bottom(
-        merge_errors(normalize_bottom_errors(ea), normalize_bottom_errors(eb)),
+    (Bottom(ea), Bottom(eb)) => {
+      let merged = merge_errors(
+        normalize_bottom_errors(ea),
+        normalize_bottom_errors(eb),
       )
+      budget.propagate_deferred_matcher_fatal_pair(ea, eb, merged)
+      return Bottom(merged)
+    }
     (Bottom(e), _) | (_, Bottom(e)) => return Bottom(normalize_bottom_errors(e))
     (Top, x) | (x, Top) => return x
     _ => ()
@@ -205,7 +218,14 @@ pub fn unify_disjunction(
   let results : Array[Disjunct] = []
   for l in left {
     for r in right {
-      let unified = unify(l.value, r.value, budget, validator?)
+      let (unified, trapped) = budget.with_matcher_fatal_trap(fn() {
+        unify(l.value, r.value, budget, validator?)
+      })
+      if !trapped.is_empty() {
+        let fatal = pick_trapped_fatal(trapped)
+        budget.record_matcher_fatal(fatal)
+        return Bottom(fatal)
+      }
       match unified {
         Bottom(errs) =>
           match first_resource_limit_error(errs) {
@@ -328,6 +348,29 @@ fn strip_satisfied_singleton_constraints(
 }
 
 ///|
+priv enum ResolveDefaultOut {
+  Resolved(Value)
+  Fatal(Array[CueError])
+}
+
+///|
+fn resolve_default_prefix_fatal(
+  errs : Array[CueError],
+  seg : String,
+) -> ResolveDefaultOut {
+  match first_resource_limit_error(errs) {
+    Some(rl) => Fatal([rl])
+    None => {
+      let out : Array[CueError] = []
+      for e in errs {
+        out.push(e.with_prefix(seg))
+      }
+      Fatal(dedup_sorted_errors(out))
+    }
+  }
+}
+
+///|
 /// Resolves marked default branches in disjunctions recursively across structs,
 /// lists, and constrained values.
 ///
@@ -341,12 +384,38 @@ pub fn resolve_default(
   budget : EvalBudget,
   validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
 ) -> Value {
+  resolve_default_impl(val, budget, validator?)
+}
+
+///|
+fn resolve_default_impl(
+  val : Value,
+  budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
+  unify_fn? : (Value, Value) -> Value,
+) -> Value {
+  match resolve_default_rec(val, budget, validator?, unify_fn?) {
+    Resolved(v) => v
+    Fatal(errs) => {
+      budget.record_matcher_fatal(errs)
+      Bottom(errs)
+    }
+  }
+}
+
+///|
+fn resolve_default_rec(
+  val : Value,
+  budget : EvalBudget,
+  validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
+  unify_fn? : (Value, Value) -> Value,
+) -> ResolveDefaultOut {
   match budget.enter_depth() {
-    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Err(e) => return Fatal([CueError::new(ResourceLimit, e.message())])
     Ok(_) => ()
   }
   let scan_depth = resource_scan_depth(budget)
-  let res = match val {
+  let res : ResolveDefaultOut = match val {
     Disjunction(d) => {
       for item in d.items {
         match
@@ -360,13 +429,13 @@ pub fn resolve_default(
           ) {
           Some(limit_err) => {
             budget.leave_depth()
-            return Bottom([limit_err])
+            return Fatal([limit_err])
           }
           None => ()
         }
       }
       if d.items.length() == 1 {
-        resolve_default(d.items[0].value, budget, validator?)
+        resolve_default_rec(d.items[0].value, budget, validator?, unify_fn?)
       } else {
         let surviving_defaults : Array[Value] = []
         let pruned_default_bottoms : Array[Value] = []
@@ -378,13 +447,20 @@ pub fn resolve_default(
               pruned_default_bottoms.push(item.value)
               continue
             }
-            let rv = resolve_default(item.value, budget, validator?)
+            let rv = match
+              resolve_default_rec(item.value, budget, validator?, unify_fn?) {
+              Fatal(errs) => {
+                budget.leave_depth()
+                return Fatal(errs)
+              }
+              Resolved(v) => v
+            }
             let rv_errs = collect_errors(rv)
             if !rv_errs.is_empty() {
               match first_resource_limit_error(rv_errs) {
                 Some(limit_err) => {
                   budget.leave_depth()
-                  return Bottom([limit_err])
+                  return Fatal([limit_err])
                 }
                 None => ()
               }
@@ -395,36 +471,48 @@ pub fn resolve_default(
           }
         }
         if surviving_defaults.length() == 1 {
-          surviving_defaults[0]
+          Resolved(surviving_defaults[0])
         } else if surviving_defaults.length() > 1 {
           let defaults : Array[Value] = []
-          let seen_default_keys : Map[String, Unit] = Map([])
+          let seen_default_keys : Map[String, Int32] = Map([])
           for v in surviving_defaults {
             let sv = match strip_satisfied_singleton_constraints(v, budget) {
               Ok(stripped) => stripped
               Err(limit_err) => {
                 budget.leave_depth()
-                return Bottom([limit_err])
+                return Fatal([limit_err])
               }
             }
             let key = match value_sort_key_checked(sv, budget) {
               Ok(k) => k
               Err(limit_err) => {
                 budget.leave_depth()
-                return Bottom([limit_err])
+                return Fatal([limit_err])
               }
             }
-            if !seen_default_keys.contains(key) {
-              seen_default_keys.set(key, ())
-              defaults.push(sv)
+            match seen_default_keys.get(key) {
+              Some(idx) =>
+                match merge_deferred_value_pair(defaults[idx], sv, budget) {
+                  Ok(merged_v) => defaults[idx] = merged_v
+                  Err(limit_err) => {
+                    budget.leave_depth()
+                    return Fatal([limit_err])
+                  }
+                }
+              None => {
+                seen_default_keys.set(key, defaults.length())
+                defaults.push(sv)
+              }
             }
           }
           if defaults.length() == 1 {
-            defaults[0]
+            Resolved(defaults[0])
           } else {
-            bottom_err(
-              AmbiguousDefault,
-              "ambiguous disjunction: \{defaults.length()} distinct default values",
+            Resolved(
+              bottom_err(
+                AmbiguousDefault,
+                "ambiguous disjunction: \{defaults.length()} distinct default values",
+              ),
             )
           }
         } else {
@@ -437,13 +525,20 @@ pub fn resolve_default(
             if item.is_default {
               continue
             }
-            let rv = resolve_default(item.value, budget, validator?)
+            let rv = match
+              resolve_default_rec(item.value, budget, validator?, unify_fn?) {
+              Fatal(errs) => {
+                budget.leave_depth()
+                return Fatal(errs)
+              }
+              Resolved(v) => v
+            }
             let rv_errs = collect_errors(rv)
             if !rv_errs.is_empty() {
               match first_resource_limit_error(rv_errs) {
                 Some(limit_err) => {
                   budget.leave_depth()
-                  return Bottom([limit_err])
+                  return Fatal([limit_err])
                 }
                 None => ()
               }
@@ -465,7 +560,7 @@ pub fn resolve_default(
                     mapped.push({ value: sv, is_default: entry.is_default, })
                   Err(limit_err) => {
                     budget.leave_depth()
-                    return Bottom([limit_err])
+                    return Fatal([limit_err])
                   }
                 }
               }
@@ -479,10 +574,12 @@ pub fn resolve_default(
             d.default_eliminated || saw_default,
             budget,
           )
-          match out {
-            Disjunction(od) if od.items.length() == 1 => od.items[0].value
-            _ => out
-          }
+          Resolved(
+            match out {
+              Disjunction(od) if od.items.length() == 1 => od.items[0].value
+              _ => out
+            },
+          )
         }
       }
     }
@@ -498,22 +595,40 @@ pub fn resolve_default(
         ) {
         Some(limit_err) => {
           budget.leave_depth()
-          return Bottom([limit_err])
+          return Fatal([limit_err])
         }
         None => ()
       }
-      let inner_res = resolve_default(inner, budget, validator?)
+      let inner_res = match
+        resolve_default_rec(inner, budget, validator?, unify_fn?) {
+        Fatal(errs) => {
+          budget.leave_depth()
+          return Fatal(errs)
+        }
+        Resolved(v) => v
+      }
       match inner_res {
-        Bottom(errs) => Bottom(normalize_bottom_errors(errs))
+        Bottom(errs) => Resolved(Bottom(normalize_bottom_errors(errs)))
         _ =>
           match is_resolved_deeply_concrete(inner_res, budget) {
-            Err(limit_err) => Bottom([limit_err])
+            Err(limit_err) => Fatal([limit_err])
             Ok(true) =>
-              match validate_matchn_value(inner_res, cs, budget, validator?) {
-                Ok(_) => make_constrained(inner_res, cs, budget)
-                Err(errs) => Bottom(errs)
+              match
+                validate_matchn_value_impl(
+                  inner_res,
+                  cs,
+                  budget,
+                  validator?,
+                  unify_fn?,
+                ) {
+                Ok(_) => Resolved(make_constrained(inner_res, cs, budget))
+                Err(errs) =>
+                  match extract_match_fatal_errors(errs) {
+                    Some(fatal) => Fatal(fatal)
+                    None => Resolved(Bottom(errs))
+                  }
               }
-            Ok(false) => make_constrained(inner_res, cs, budget)
+            Ok(false) => Resolved(make_constrained(inner_res, cs, budget))
           }
       }
     }
@@ -522,62 +637,106 @@ pub fn resolve_default(
       for f in s.fields {
         let resolved_v = match f.kind {
           Def | HiddenDef => f.value
-          Regular | Hidden => {
-            let rv = resolve_default(f.value, budget, validator?)
-            match rv {
+          Regular | Hidden =>
+            match f.constraint {
+              Optional | Required =>
+                match
+                  check_resource_scan(
+                    scan_resource_limit(
+                      f.value,
+                      RESOURCE_SCAN_MAX_VISITS,
+                      scan_depth,
+                    ),
+                    "resource limit scan exhausted while inspecting optional or required field",
+                  ) {
+                  Some(limit_err) => {
+                    budget.leave_depth()
+                    return Fatal([limit_err])
+                  }
+                  None => f.value
+                }
+              Normal =>
+                match
+                  resolve_default_rec(f.value, budget, validator?, unify_fn?) {
+                  Fatal(errs) => {
+                    budget.leave_depth()
+                    return resolve_default_prefix_fatal(errs, f.name)
+                  }
+                  Resolved(rv) =>
+                    match rv {
+                      Bottom(errs) =>
+                        match first_resource_limit_error(errs) {
+                          Some(limit_err) => {
+                            budget.leave_depth()
+                            return Fatal([limit_err])
+                          }
+                          None => rv
+                        }
+                      _ => rv
+                    }
+                }
+            }
+        }
+        new_fields.push({ ..f, value: resolved_v, })
+      }
+      Resolved(Struct({ ..s, fields: new_fields, }))
+    }
+    List(l) => {
+      let new_elems : Array[Value] = []
+      for i, elem in l.elems {
+        let re = match
+          resolve_default_rec(elem, budget, validator?, unify_fn?) {
+          Fatal(errs) => {
+            budget.leave_depth()
+            return resolve_default_prefix_fatal(errs, i.to_string())
+          }
+          Resolved(v) =>
+            match v {
               Bottom(errs) =>
                 match first_resource_limit_error(errs) {
                   Some(limit_err) => {
                     budget.leave_depth()
-                    return Bottom([limit_err])
+                    return Fatal([limit_err])
                   }
-                  None => rv
+                  None => v
                 }
-              _ => rv
+              _ => v
             }
-          }
-        }
-        new_fields.push({ ..f, value: resolved_v, })
-      }
-      Struct({ ..s, fields: new_fields, })
-    }
-    List(l) => {
-      let new_elems : Array[Value] = []
-      for elem in l.elems {
-        let re = resolve_default(elem, budget, validator?)
-        match re {
-          Bottom(errs) =>
-            match first_resource_limit_error(errs) {
-              Some(limit_err) => {
-                budget.leave_depth()
-                return Bottom([limit_err])
-              }
-              None => ()
-            }
-          _ => ()
         }
         new_elems.push(re)
       }
       let new_tail = match l.tail {
         Some(t) => {
-          let rt = resolve_default(t, budget, validator?)
-          match rt {
-            Bottom(errs) =>
-              match first_resource_limit_error(errs) {
-                Some(limit_err) => {
-                  budget.leave_depth()
-                  return Bottom([limit_err])
-                }
-                None => Some(rt)
-              }
-            _ => Some(rt)
+          match budget.enter_depth() {
+            Err(e) => {
+              budget.leave_depth()
+              return Fatal([CueError::new(ResourceLimit, e.message())])
+            }
+            Ok(_) => ()
+          }
+          let tail_rl = check_resource_scan(
+            scan_resource_limit(t, RESOURCE_SCAN_MAX_VISITS, scan_depth),
+            "resource limit scan exhausted while inspecting open list tail",
+          )
+          budget.leave_depth()
+          match tail_rl {
+            Some(limit_err) => {
+              budget.leave_depth()
+              return Fatal([limit_err])
+            }
+            None => Some(t)
           }
         }
         None => None
       }
-      List({ elems: new_elems, tail: new_tail, })
+      Resolved(List({ elems: new_elems, tail: new_tail, }))
     }
-    _ => val
+    Bottom(errs) =>
+      match first_resource_limit_error(errs) {
+        Some(rl) => Fatal([rl])
+        None => Resolved(val)
+      }
+    _ => Resolved(val)
   }
   budget.leave_depth()
   res
