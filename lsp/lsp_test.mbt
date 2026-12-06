@@ -876,4 +876,77 @@ test "lsp server inlay hints capability, range filtering, and validation" {
     bad.get("error").unwrap().get("code").unwrap().as_int32(),
     Some(-32602),
   )
+  // Range ending mid-label (before label end col 5 on line 5 `port:`) omits that hint
+  let mid_label = parse_json_ok(
+    server.handle_json(
+      make_req(
+        5,
+        "textDocument/inlayHint",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("range", lsp_range(5, 0, 5, 3)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(mid_label.get("result").unwrap().as_array().unwrap().length(), 0)
+  // Right-exclusive end boundary & empty range: line 5 `port` has label_range.end at character 5
+  let exact_end = parse_json_ok(
+    server.handle_json(
+      make_req(
+        6,
+        "textDocument/inlayHint",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("range", lsp_range(5, 0, 5, 5)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(exact_end.get("result").unwrap().as_array().unwrap().length(), 0)
+  let empty_rng = parse_json_ok(
+    server.handle_json(
+      make_req(
+        7,
+        "textDocument/inlayHint",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("range", lsp_range(5, 5, 5, 5)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(empty_rng.get("result").unwrap().as_array().unwrap().length(), 0)
+  let past_end = parse_json_ok(
+    server.handle_json(
+      make_req(
+        8,
+        "textDocument/inlayHint",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("range", lsp_range(5, 5, 5, 6)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(past_end.get("result").unwrap().as_array().unwrap().length(), 1)
+  // Large repeated list value hits bounded preview budget and safely omits hint without blowing up
+  let huge_uri = "file:///inlay_huge.cue"
+  let huge_src = "package demo\n\n_chunk: \"abcdefghijklmnopqrstuvwxyz012345\"\nhuge: [_chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk, _chunk]\nok: 1 + 2\n"
+  let _ = did_open(server, huge_uri, 1, huge_src)
+  let huge_resp = parse_json_ok(
+    server.handle_json(
+      make_req(
+        9,
+        "textDocument/inlayHint",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(huge_uri))])),
+          ("range", lsp_range(0, 0, 10, 0)),
+        ]),
+      ),
+    )[0],
+  )
+  let huge_hints = huge_resp.get("result").unwrap().as_array().unwrap()
+  assert_eq(huge_hints.length(), 1)
+  assert_eq(huge_hints[0].get("label"), Some(JString(": 3")))
 }

@@ -63,8 +63,6 @@ pub fn vet(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Re
 
 pub fn vet_json(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
 
-pub fn vet_json_schema(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
-
 pub fn vet_json_schema_with_config(String, String, @eval.EvalConfig, def_name? : String, is_yaml_data? : Bool) -> Result[@eval.Value, Array[@eval.CueError]]
 
 pub fn vet_json_with_config(String, String, @eval.EvalConfig, def_name? : String) -> Result[@eval.Value, Array[@eval.CueError]]

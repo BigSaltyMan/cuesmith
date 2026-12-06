@@ -288,6 +288,10 @@ pub fn vet_yaml(
 ///|
 /// Validates strict JSON or YAML `data` directly against a JSON Schema document
 /// (`Draft-07` or `Draft 2020-12`) compiled in-memory with `config`.
+///
+/// Callers needing stdlib validators (`list.MatchN`, `strings.MinRunes`, etc.)
+/// should pass `@builtins.default_eval_config()` as `config` or call
+/// `@cuesmith.vet_json_schema`.
 pub fn vet_json_schema_with_config(
   schema_json : String,
   data : String,
@@ -305,23 +309,6 @@ pub fn vet_json_schema_with_config(
   } else {
     vet_json_with_config(compiled_cue, data, config, def_name~)
   }
-}
-
-///|
-/// Validates strict JSON `json_data` directly against a JSON Schema document.
-pub fn vet_json_schema(
-  schema_json : String,
-  json_data : String,
-  def_name~ : String = "#Schema",
-  limits? : @eval.EvalLimits,
-) -> Result[@eval.Value, Array[@eval.CueError]] {
-  let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
-  vet_json_schema_with_config(
-    schema_json,
-    json_data,
-    @eval.EvalConfig::new(limits=eff_limits),
-    def_name~,
-  )
 }
 
 ///|

@@ -3559,4 +3559,154 @@ test "import_json_schema propertyNames and contains/minContains/maxContains" {
   assert_true(@codec.export_json_schema(pn_cue, def_name="#Schema") is Err(_))
   let cont_cue = @codec.import_json_schema(bounded_cont).unwrap()
   assert_true(@codec.export_json_schema(cont_cue, def_name="#Schema") is Err(_))
+
+  // Deeply nested propertyNames remains linear without duplicate subschema recompilation
+  let mut deep_pn = "{\"minLength\": 1}"
+  for _i in 0..<18 {
+    deep_pn = "{\"type\":\"object\",\"propertyNames\":" + deep_pn + "}"
+  }
+  let tight_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 10000,
+  }
+  assert_true(@codec.import_json_schema(deep_pn, limits=tight_limits) is Ok(_))
+
+  // Non-object schema still validates and rejects unsupported keywords inside propertyNames
+  match
+    @codec.import_json_schema(
+      "{\"type\":\"string\",\"propertyNames\":{\"unevaluatedProperties\":false}}",
+    ) {
+    Ok(cue) => fail("expected InvalidArg, got:\n\{cue}")
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+}
+
+///|
+test "import_json_schema and export_json_schema handle anyOf via matchN(>=1), shadowing, and nullable fail-closed" {
+  // Overlapping scalar anyOf (previously failed on disjunction `3 | 3 & math.MultipleOf(1)`)
+  // Typeless `{"minimum": 2}` allows non-numbers such as `"a"` per JSON Schema semantics
+  let overlap_scalar = "{\"anyOf\":[{\"type\":\"integer\"},{\"minimum\":2}]}"
+  assert_imported_accepts(overlap_scalar, "1")
+  assert_imported_accepts(overlap_scalar, "2.5")
+  assert_imported_accepts(overlap_scalar, "3")
+  assert_imported_accepts(overlap_scalar, "\"a\"")
+  assert_imported_rejects(overlap_scalar, "0.5")
+  assert_imported_rejects(overlap_scalar, "1.5")
+
+  // Overlapping open structs with required fields (bar! vs foo!)
+  let open_structs =
+    #|{
+    #|  "anyOf": [
+    #|    {"properties": {"bar": {"type": "integer"}}, "required": ["bar"]},
+    #|    {"properties": {"foo": {"type": "string"}}, "required": ["foo"]}
+    #|  ]
+    #|}
+  assert_imported_accepts(open_structs, "{\"bar\": 2}")
+  assert_imported_accepts(open_structs, "{\"foo\": \"baz\"}")
+  assert_imported_accepts(open_structs, "{\"bar\": 2, \"foo\": \"baz\"}")
+  assert_imported_rejects(open_structs, "{\"bar\": \"bad\"}")
+  assert_imported_rejects(open_structs, "{}")
+
+  // Field named `matchN` safely hoists anyOf matchN(>=1, ...)
+  let shadowed_anyof =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "matchN": {"type": "integer"}
+    #|  },
+    #|  "anyOf": [
+    #|    {"required": ["matchN"]},
+    #|    {"required": ["alt"]}
+    #|  ]
+    #|}
+  assert_imported_accepts(shadowed_anyof, "{\"matchN\": 7}")
+  assert_imported_accepts(shadowed_anyof, "{\"alt\": true}")
+  assert_imported_rejects(shadowed_anyof, "{}")
+
+  // Reverse export supports matchN(>=1, ...) and matchN(>0, ...), empty patterns -> false, 2 -> InvalidArg
+  let exp_ge1 = @codec.export_json_schema(
+    "#S: matchN(>=1, [int, string])",
+    def_name="#S",
+  ).unwrap()
+  assert_true(
+    exp_ge1.contains("\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"string\"}]"),
+  )
+  let exp_gt0 = @codec.export_json_schema(
+    "#S: matchN(>0, [int, string])",
+    def_name="#S",
+  ).unwrap()
+  assert_true(
+    exp_gt0.contains("\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"string\"}]"),
+  )
+  assert_eq(
+    @codec.export_json_schema("#S: matchN(>=1, [])", def_name="#S")
+    .unwrap()
+    .contains("false"),
+    true,
+  )
+  match @codec.export_json_schema("#S: matchN(2, [int, >0])", def_name="#S") {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(s) => fail("expected InvalidArg for matchN(2, ...), got \{s}")
+  }
+
+  // Plain JSON Schema (both Draft-07 and Draft 2020-12) MUST still reject `nullable`
+  for
+    bad_nullable in [
+      "{\"type\":\"string\",\"nullable\":true}", "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"string\",\"nullable\":true}",
+    ] {
+    match @codec.import_json_schema(bad_nullable) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+      Ok(s) =>
+        fail("expected InvalidArg for plain JSON Schema nullable, got:\n\{s}")
+    }
+  }
+}
+
+///|
+test "import_json_schema Draft 2020-12 dependentRequired and dependentSchemas regression cases" {
+  // Empty requirement list is always satisfied when key is present or absent
+  let dep_req_empty = "{\"dependentRequired\":{\"a\":[]}}"
+  assert_imported_accepts(dep_req_empty, "{}")
+  assert_imported_accepts(dep_req_empty, "{\"a\": 1}")
+
+  // Multiple triggers + shared dependencies + null-valued trigger + non-object pass-through
+  let dep_req_multi =
+    #|{
+    #|  "dependentRequired": {
+    #|    "card": ["billing", "cvv"],
+    #|    "phone": ["country"]
+    #|  }
+    #|}
+  assert_imported_accepts(dep_req_multi, "{}")
+  assert_imported_accepts(dep_req_multi, "123")
+  assert_imported_accepts(
+    dep_req_multi, "{\"card\": null, \"billing\": \"1 Main\", \"cvv\": \"999\"}",
+  )
+  assert_imported_rejects(
+    dep_req_multi, "{\"card\": null, \"billing\": \"1 Main\"}",
+  )
+  assert_imported_rejects(dep_req_multi, "{\"phone\": \"123\"}")
+  assert_imported_accepts(
+    dep_req_multi, "{\"phone\": \"123\", \"country\": \"US\"}",
+  )
+
+  // dependentSchemas with boolean subschemas + special-character keys
+  let dep_sch_cases =
+    #|{
+    #|  "dependentSchemas": {
+    #|    "k.1": true,
+    #|    "forbid": false,
+    #|    "extra-meta": {
+    #|      "properties": {"v": {"type": "integer", "minimum": 10}},
+    #|      "required": ["v"]
+    #|    }
+    #|  }
+    #|}
+  assert_imported_accepts(dep_sch_cases, "{}")
+  assert_imported_accepts(dep_sch_cases, "[1, 2]")
+  assert_imported_accepts(dep_sch_cases, "{\"k.1\": 1}")
+  assert_imported_rejects(dep_sch_cases, "{\"forbid\": 1}")
+  assert_imported_accepts(dep_sch_cases, "{\"extra-meta\": null, \"v\": 12}")
+  assert_imported_rejects(dep_sch_cases, "{\"extra-meta\": null, \"v\": 5}")
+  assert_imported_rejects(dep_sch_cases, "{\"extra-meta\": 1}")
 }

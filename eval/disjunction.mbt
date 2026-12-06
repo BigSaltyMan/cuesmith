@@ -252,6 +252,82 @@ fn check_resource_scan(
 }
 
 ///|
+fn strip_satisfied_singleton_constraints(
+  val : Value,
+  budget : EvalBudget,
+) -> Result[Value, CueError] {
+  match budget.consume_step() {
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let res : Result[Value, CueError] = match val {
+    Constrained(inner, cs) =>
+      match strip_satisfied_singleton_constraints(inner, budget) {
+        Err(e) => Err(e)
+        Ok(inner2) =>
+          match is_singleton_concrete_for_subsumes(inner2, budget) {
+            Err(e) => Err(e)
+            Ok(true) => Ok(inner2)
+            Ok(false) => Ok(Constrained(inner2, cs))
+          }
+      }
+    Struct(s) => {
+      let new_fields : Array[StructField] = []
+      let mut err_opt : CueError? = None
+      for f in s.fields {
+        match f.kind {
+          Def | HiddenDef => new_fields.push(f)
+          Regular | Hidden =>
+            match strip_satisfied_singleton_constraints(f.value, budget) {
+              Err(e) => {
+                err_opt = Some(e)
+                break
+              }
+              Ok(sv) => new_fields.push({ ..f, value: sv, })
+            }
+        }
+      }
+      match err_opt {
+        Some(e) => Err(e)
+        None => Ok(Struct({ ..s, fields: new_fields, }))
+      }
+    }
+    List(l) => {
+      let new_elems : Array[Value] = []
+      let mut err_opt : CueError? = None
+      for elem in l.elems {
+        match strip_satisfied_singleton_constraints(elem, budget) {
+          Err(e) => {
+            err_opt = Some(e)
+            break
+          }
+          Ok(se) => new_elems.push(se)
+        }
+      }
+      match err_opt {
+        Some(e) => Err(e)
+        None =>
+          match l.tail {
+            Some(t) =>
+              match strip_satisfied_singleton_constraints(t, budget) {
+                Err(e) => Err(e)
+                Ok(st) => Ok(List({ elems: new_elems, tail: Some(st), }))
+              }
+            None => Ok(List({ elems: new_elems, tail: None, }))
+          }
+      }
+    }
+    _ => Ok(val)
+  }
+  budget.leave_depth()
+  res
+}
+
+///|
 /// Resolves marked default branches in disjunctions recursively across structs,
 /// lists, and constrained values.
 ///
@@ -324,7 +400,14 @@ pub fn resolve_default(
           let defaults : Array[Value] = []
           let seen_default_keys : Map[String, Unit] = Map([])
           for v in surviving_defaults {
-            let key = match value_sort_key_checked(v, budget) {
+            let sv = match strip_satisfied_singleton_constraints(v, budget) {
+              Ok(stripped) => stripped
+              Err(limit_err) => {
+                budget.leave_depth()
+                return Bottom([limit_err])
+              }
+            }
+            let key = match value_sort_key_checked(sv, budget) {
               Ok(k) => k
               Err(limit_err) => {
                 budget.leave_depth()
@@ -333,7 +416,7 @@ pub fn resolve_default(
             }
             if !seen_default_keys.contains(key) {
               seen_default_keys.set(key, ())
-              defaults.push(v)
+              defaults.push(sv)
             }
           }
           if defaults.length() == 1 {
@@ -349,6 +432,7 @@ pub fn resolve_default(
           for bv in pruned_default_bottoms {
             resolved.push({ value: bv, is_default: false, })
           }
+          let mut live_count = 0
           for item in d.items {
             if item.is_default {
               continue
@@ -365,11 +449,33 @@ pub fn resolve_default(
               }
               resolved.push({ value: Bottom(rv_errs), is_default: false, })
             } else {
+              live_count += 1
               resolved.push({ value: rv, is_default: false, })
             }
           }
+          let dedup_resolved : Array[Disjunct] = if live_count >= 2 {
+            let mapped : Array[Disjunct] = []
+            for entry in resolved {
+              if entry.value.is_bottom() {
+                mapped.push(entry)
+              } else {
+                match
+                  strip_satisfied_singleton_constraints(entry.value, budget) {
+                  Ok(sv) =>
+                    mapped.push({ value: sv, is_default: entry.is_default, })
+                  Err(limit_err) => {
+                    budget.leave_depth()
+                    return Bottom([limit_err])
+                  }
+                }
+              }
+            }
+            mapped
+          } else {
+            resolved
+          }
           let out = make_disjunction_with_flag(
-            resolved,
+            dedup_resolved,
             d.default_eliminated || saw_default,
             budget,
           )

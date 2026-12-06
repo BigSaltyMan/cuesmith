@@ -1073,20 +1073,34 @@ test "math MultipleOf validator exact decimal and limits" {
     ),
     Pending,
   )
-  // Scale guard against tight output budget
+  // GCD + 2/5 cancellation without constructing 10^delta succeeds even under tight max_output_bytes
   let tight = ta_budget(limits={
     ..@eval.EvalLimits::default(),
     max_output_bytes: 10,
   })
-  match
+  assert_eq(
     @builtins.validate_math_builtin(
       "MultipleOf",
       [@eval.Value::float(1.0e-50)],
       @eval.Value::float(1.0e50),
       tight,
+    ),
+    Pass,
+  )
+  // Step-budget protection on multi-step GCD loop
+  let tiny_steps = ta_budget(limits={
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 2,
+  })
+  match
+    @builtins.validate_math_builtin(
+      "MultipleOf",
+      [@eval.Value::decimal(@eval.Decimal::parse("0.514229").unwrap())],
+      @eval.Value::decimal(@eval.Decimal::parse("0.83204").unwrap()),
+      tiny_steps,
     ) {
     Fail(errs) => assert_eq(errs[0].kind, ResourceLimit)
-    _ => fail("expected ResourceLimit for excessive decimal scale")
+    _ => fail("expected ResourceLimit for exhausted eval steps in MultipleOf")
   }
 }
 
@@ -1553,6 +1567,117 @@ test "batch3 math Pow exact BigInt parity Ceil Floor Round output bytes and huge
     Struct(s) => assert_eq(s.fields[0].value, @eval.Value::float(-1.0))
     _ => fail("expected struct result")
   }
+  // Exact integer-valued Decimal exponents avoid premature Double overflow
+  assert_eq(
+    @builtins.eval_math_call(
+      "Pow",
+      [ta_int(-1), Float(@eval.Decimal::parse("1e400").unwrap())],
+      b,
+    ),
+    Some(@eval.Value::float(1.0)),
+  )
+  assert_eq(
+    @builtins.eval_math_call(
+      "Pow",
+      [ta_int(-1), Float(@eval.Decimal::parse("1e5000").unwrap())],
+      b,
+    ),
+    Some(@eval.Value::float(1.0)),
+  )
+  // Near-1 base values that round to 1.0 in Double must not miscompute (1.00000000000000001^1e400 != 1.0)
+  assert_true(
+    @builtins.eval_math_call(
+      "Pow",
+      [
+        Float(@eval.Decimal::parse("1.00000000000000001").unwrap()),
+        Float(@eval.Decimal::parse("1e400").unwrap()),
+      ],
+      b,
+    )
+    .unwrap()
+    .is_bottom(),
+  )
+  assert_true(
+    @builtins.eval_math_call(
+      "Pow",
+      [
+        Float(@eval.Decimal::parse("-1.00000000000000001").unwrap()),
+        Float(@eval.Decimal::parse("1e400").unwrap()),
+      ],
+      b,
+    )
+    .unwrap()
+    .is_bottom(),
+  )
+  assert_eq(
+    @builtins.eval_math_call(
+      "Pow",
+      [
+        Float(@eval.Decimal::parse("0.99999999999999999").unwrap()),
+        Float(@eval.Decimal::parse("1e400").unwrap()),
+      ],
+      b,
+    ),
+    Some(@eval.Value::float(0.0)),
+  )
+  // Tiny positive/negative exponents on near-1 bases underflow (base-1)*exp toward 0, yielding 1.0
+  assert_eq(
+    @builtins.eval_math_call(
+      "Pow",
+      [
+        Float(@eval.Decimal::parse("1.00000000000000001").unwrap()),
+        Float(@eval.Decimal::parse("-1e-99999").unwrap()),
+      ],
+      b,
+    ),
+    Some(@eval.Value::float(1.0)),
+  )
+  assert_eq(
+    @builtins.eval_math_call(
+      "Pow",
+      [
+        Float(@eval.Decimal::parse("1.00000000000000001").unwrap()),
+        Float(@eval.Decimal::parse("1e-99999").unwrap()),
+      ],
+      b,
+    ),
+    Some(@eval.Value::float(1.0)),
+  )
+  assert_eq(
+    @builtins.eval_math_call(
+      "Pow",
+      [
+        Float(@eval.Decimal::parse("0.99999999999999999").unwrap()),
+        Float(@eval.Decimal::parse("-1e-99999").unwrap()),
+      ],
+      b,
+    ),
+    Some(@eval.Value::float(1.0)),
+  )
+  // Twin sub-double non-zero base cases: tiny exponent yields 1.0; moderate fractional exponent fails closed
+  assert_eq(
+    @builtins.eval_math_call(
+      "Pow",
+      [
+        Float(@eval.Decimal::parse("1e-400").unwrap()),
+        Float(@eval.Decimal::parse("1e-99999").unwrap()),
+      ],
+      b,
+    ),
+    Some(@eval.Value::float(1.0)),
+  )
+  assert_true(
+    @builtins.eval_math_call(
+      "Pow",
+      [
+        Float(@eval.Decimal::parse("1e-400").unwrap()),
+        Float(@eval.Decimal::parse("0.001").unwrap()),
+      ],
+      b,
+    )
+    .unwrap()
+    .is_bottom(),
+  )
   // #7: Exact output-bytes check for Ceil / Floor / Round on both Int and Float branches
   let one_byte_limits = { ..@eval.EvalLimits::default(), max_output_bytes: 1, }
   assert_eq(
@@ -1799,5 +1924,62 @@ test "math: high-precision Decimal MultipleOf and rounding" {
   assert_eq(@builtins.validate_math_builtin("MultipleOf", [m01], ok_v, b), Pass)
   assert_true(
     @builtins.validate_math_builtin("MultipleOf", [m01], bad_v, b) is Fail(_),
+  )
+  // Zero-allocation extreme exponents, Int/Float cross-normalization, negative & zero operands
+  let dec_pos = @eval.Value::decimal(@eval.Decimal::parse("1e10000").unwrap())
+  let dec_neg = @eval.Value::decimal(@eval.Decimal::parse("1e-10000").unwrap())
+  assert_eq(
+    @builtins.validate_math_builtin("MultipleOf", [dec_neg], dec_pos, b),
+    Pass,
+  )
+  match @builtins.validate_math_builtin("MultipleOf", [dec_pos], dec_neg, b) {
+    Fail(errs) => assert_eq(errs[0].kind, ValueConflict)
+    _ => fail("expected ValueConflict for 1e-10000 / 1e10000")
+  }
+  assert_eq(
+    @builtins.validate_math_builtin(
+      "MultipleOf",
+      [dec_neg],
+      @eval.Value::float(0.0),
+      b,
+    ),
+    Pass,
+  )
+  let f10_0 = @eval.Value::decimal(@eval.Decimal::parse("10.0").unwrap())
+  let f0_08 = @eval.Value::decimal(@eval.Decimal::parse("0.08").unwrap())
+  let f0_04 = @eval.Value::decimal(@eval.Decimal::parse("0.04").unwrap())
+  assert_eq(
+    @builtins.validate_math_builtin("MultipleOf", [f10_0], ta_int(10), b),
+    Pass,
+  )
+  assert_eq(
+    @builtins.validate_math_builtin("MultipleOf", [f0_08], ta_int(10), b),
+    Pass,
+  )
+  match @builtins.validate_math_builtin("MultipleOf", [f0_08], ta_int(1), b) {
+    Fail(errs) => assert_eq(errs[0].kind, ValueConflict)
+    _ => fail("expected ValueConflict for 1 / 0.08")
+  }
+  assert_eq(
+    @builtins.validate_math_builtin("MultipleOf", [f0_04], ta_int(1), b),
+    Pass,
+  )
+  assert_eq(
+    @builtins.validate_math_builtin(
+      "MultipleOf",
+      [@eval.Value::decimal(@eval.Decimal::parse("0.1").unwrap())],
+      @eval.Value::decimal(@eval.Decimal::parse("-0.3").unwrap()),
+      b,
+    ),
+    Pass,
+  )
+  assert_eq(
+    @builtins.validate_math_builtin(
+      "MultipleOf",
+      [@eval.Value::decimal(@eval.Decimal::parse("-0.1").unwrap())],
+      @eval.Value::decimal(@eval.Decimal::parse("0.3").unwrap()),
+      b,
+    ),
+    Pass,
   )
 }

@@ -70,7 +70,7 @@ cuesmith lsp
   - 全局内置函数：`len`、`close`、`and`、`or`、`div`、`mod`、`quo`、`rem`、`matchN`。
   - 标准库包：`strings`、`list`（含 `list.MatchN`）、`math`、`struct`、`regexp`、`encoding/json`、`encoding/yaml`、`encoding/base64`、`encoding/hex`、`encoding/csv`、`net`、`time`、`strconv`、`path`。
 - **校验、编解码器、JSON Schema 与 OpenAPI 3.0/3.1（`codec`）**
-  - 严格 RFC 8259 JSON（`vet_json`、`export_json`）、单文档 YAML 1.2 Core Schema（`vet_yaml`、`export_yaml`）、具体性检查（`check_concrete`）、规范值渲染（`format_value`）、严格 fail-closed 的双向 **JSON Schema Draft-07 / Draft 2020-12 ↔ CUE** 转换（`import_json_schema`、`export_json_schema`，完整支持无损高精度 `Decimal` 边界/`multipleOf`、`propertyNames`、`contains`/`minContains`/`maxContains`、Draft 2020-12 `dependentRequired`/`dependentSchemas`、Draft-07 `dependencies` 与 `if`/`then`/`else` 条件分支），以及 fail-closed 的 **OpenAPI 3.0 / 3.1 JSON 与 YAML** `components.schemas` 编译器（`codec/openapi.mbt`：`is_openapi_document`、`import_openapi_schemas`、`import_openapi_schema_map`，规范化 `nullable`、布尔型 `exclusiveMinimum`/`exclusiveMaximum` 与 `#/components/schemas/...` `$ref`），并支持通过 `vet_json_schema` / `cuesmith vet --schema-format` 直接校验数据。明确的目标规范兼容范围、最终交付路线图与其余 fail-closed 边界详见[语言支持矩阵与目标兼容范围](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md)。
+  - 严格 RFC 8259 JSON（`vet_json`、`export_json`）、单文档 YAML 1.2 Core Schema（`vet_yaml`、`export_yaml`）、具体性检查（`check_concrete`）、规范值渲染（`format_value`）、严格 fail-closed 的 **JSON Schema Draft-07 / Draft 2020-12 正向导入**（`import_json_schema`，完整支持无损高精度 `Decimal` 边界/`multipleOf`、`propertyNames`、`contains`/`minContains`/`maxContains`、Draft 2020-12 `dependentRequired`/`dependentSchemas`、Draft-07 `dependencies` 与 `if`/`then`/`else` 条件分支）及面向无损 CUE 子集的 **Draft 2020-12 反向导出**（`export_json_schema`，对 `propertyNames`/`list.MatchN`/`matchN != 0|1|>=1`/`Bytes` 及字符串大小边界 fail-closed 拒绝），以及 fail-closed 的 **OpenAPI 3.0 / 3.1 JSON 与 YAML** `components.schemas` 导入编译（`codec/openapi.mbt`：`is_openapi_document`、`import_openapi_schemas`、`import_openapi_schema_map`，按 OpenAPI 3.0.3 `type` 作用域语义规范化 `nullable`、布尔型 `exclusiveMinimum`/`exclusiveMaximum` 与 `#/components/schemas/...` `$ref`），并支持通过 `@cuesmith.vet_json_schema` / `cuesmith vet --schema-format` 直接校验数据。明确的目标规范兼容范围、最终交付路线图与其余 fail-closed 边界详见[语言支持矩阵与目标兼容范围](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md)。
 - **Schema 兼容性分析、Markdown PR 摘要与 SARIF 2.1.0 门禁（`compat`）**
   - 基于 `@eval.subsumes` 不变量的向后兼容性分析引擎（`diff_schemas`、`diff_values`、`diff_packages`、`format_text`、`format_json`、`format_markdown` GFM PR 摘要、`format_sarif` SARIF 2.1.0、`SchemaFormat`、`ChangeSeverity`、`ChangeKind` `CS001`–`CS022`），统一覆盖 CUE、JSON Schema、OpenAPI 3.0/3.1 与 `cue.mod` 多包目录。
 - **模块系统、跨包导入与依赖图（`modsys`）**
@@ -84,7 +84,7 @@ cuesmith lsp
 - **零后端浏览器 CueSmith Web IDE**
   - 离线 5 视图 ES Module 工作室（`cmd/studio` 13 个 ESM 导出 → `examples/web-ide`，在线体验地址：[bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)），在隔离的 Module Web Worker 中纯客户端运行 `lsp/`、`modsys/`、`trim/` 与 `compat/`：涵盖 **多文件 `cue.mod` IDE**（实时 LSP 3.17 诊断、Markdown 悬停、跨文件 `definition` 跳转、`references`、`documentSymbol`、`completion`、格式化，以及裁剪后统一 Diff 与等价自证）、**跨格式 Schema Diff（人类可读报告 / Markdown PR / SARIF 2.1.0 审计）**（OpenAPI 3.0/3.1、CUE、JSON Schema）、**实时 `vet` 与导出**、**5 状态值格收敛检视器**，以及 **JSON Schema ↔ CUE 互转与 4 个对抗性护栏压测预设**。
 - **差分预言机、红队安全加固与多平台发布自动化**
-  - 312 条结构化差分向量（`286 common`、`22 cuesmith_ext`、`4 known_diff`），在 CI 中与固定版本官方 `cue v0.12.1` 逐项比对，并在 Linux / Windows / macOS 三平台执行自检。
+  - 312 条结构化差分向量（三平台离线 `--mode self` `312/312` 全通；`286/286` `common` 向量在 `--mode oracle` 下与固定版本官方 `cue v0.12.1` 完全一致，另有 `22` 条 `cuesmith_ext` 自检契约与 `4` 条已建档 `known_diff`）。
   - 专用对抗性红队测试套件：[`modsys/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/modsys/redteam_test.mbt)（符号链接逃逸零解引用、路径穿越/NUL 字节、大小写碰撞与 Windows 盘符规范化、`ModLimits` 资源炸弹）、[`lsp/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/lsp/redteam_test.mbt)（畸形分帧攻击、JSON 深嵌套/代理对 `-32700`、高频增量编辑与恢复、覆盖层符号链接拒绝）、[`trim/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/trim/redteam_test.mbt)（24 组语义等价与幂等属性套件、`cue.mod` 跨包裁剪、紧缩预算与 CRLF 组合模糊测试），以及 [`compat/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/compat/redteam_test.mbt)（fail-closed OpenAPI 3.0/3.1 负向压测、18 组 `subsumes_with_options` 健全性对偶与严格 JSON/SARIF 2.1.0 转义校验）。
   - 确定性 4 平台发布打包与工作流：[`scripts/package_release.py`](https://github.com/BigSaltyMan/cuesmith/blob/master/scripts/package_release.py)（支持 `windows-x86_64`、`linux-x86_64`、`linux-arm64`、`macos-arm64` 归档及 `SHA256SUMS`、`build-info.json` 生成与合并校验）、基于标签触发的 [`.github/workflows/release.yml`](https://github.com/BigSaltyMan/cuesmith/blob/master/.github/workflows/release.yml) 以及 [`docs/release-checklist.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md)。
 
@@ -237,15 +237,16 @@ fn demo_format_and_schema() -> Unit {
 | `@cuesmith.tokenize(source)` | 将 CUE 源码词法分析为 `Array[@syntax.Token]` |
 | `@cuesmith.parse(source)` / `@cuesmith.parse_expr(source)` | 解析完整 CUE 文件（`@syntax.File`）或独立表达式（`@syntax.Expr`） |
 | `@cuesmith.format(source)` | 保留注释的规范 CUE 源码格式化 |
-| `@cuesmith.eval(source, limits?)` / `@cuesmith.eval_all(sources, limits?)` | 在完整标准库环境下求值单文件或多文件 CUE |
+| `@cuesmith.eval(source, limits?, tags~)` / `@cuesmith.eval_all(sources, limits?, tags~)` | 在全部 14 个支持的标准库包环境下求值单文件或多文件 CUE（支持确定性 `@tag` 注入） |
 | `@cuesmith.eval_module_package(fs, target_dir, pkg_name?, expr?, cwd~, limits?)` | 基于沙箱化 `@modsys.ModuleFs` 解析并求值 `cue.mod` 包 |
 | `@cuesmith.eval_memory_module(files, target_dir~, pkg_name?, expr?, limits?)` | 从内存 `(path, source)` 列表解析并求值多包 `cue.mod` 模块图 |
 | `@cuesmith.subsumes(a, b, limits?, final_mode~, ignore_closed~)` | 判定 CUE 值格包含关系 `b ⊑ a`（`a` 包含 `b`）并附加标准库校验器 |
 | `@cuesmith.trim(source, path?, options?)` | 移除单个 CUE 源码中的冗余具体字段并执行等价自证 |
 | `@cuesmith.trim_against_schema(schema, data, data_path?, options?)` | 以只读 `schema` 为基准裁剪 `data` 中的冗余具体字段并自证等价 |
-| `@cuesmith.vet(schema, data, def_name?, limits?)` | 按 CUE Schema 校验 CUE 数据并检查具体性 |
-| `@cuesmith.vet_json(schema, json_data, def_name?, limits?)` | 按 CUE Schema 校验严格 RFC 8259 JSON 数据 |
-| `@cuesmith.vet_yaml(schema, yaml_data, def_name?, limits?)` | 按 CUE Schema 校验 YAML 1.2 Core Schema 数据 |
+| `@cuesmith.vet(schema, data, def_name?, limits?, tags~)` | 按 CUE Schema 校验 CUE 数据并检查具体性 |
+| `@cuesmith.vet_json(schema, json_data, def_name?, limits?, tags~)` | 按 CUE Schema 校验严格 RFC 8259 JSON 数据 |
+| `@cuesmith.vet_yaml(schema, yaml_data, def_name?, limits?, tags~)` | 按 CUE Schema 校验 YAML 1.2 Core Schema 数据 |
+| `@cuesmith.vet_json_schema(schema_json, data, def_name?, is_yaml_data~, limits?, tags~)` | 直接使用 Draft-07 / Draft 2020-12 JSON Schema 校验严格 JSON 或 YAML 数据 |
 | `@cuesmith.export_json(sources, limits?, indent?)` | 统一多个 CUE 源码并导出确定性 RFC 8259 JSON |
 | `@cuesmith.export_yaml(sources, limits?)` | 统一多个 CUE 源码并导出确定性 YAML 1.2 Core Schema |
 | `@cuesmith.import_json_schema(schema_json, def_name?, limits?)` | 将 JSON Schema Draft-07 / Draft 2020-12 导入为自包含 CUE |

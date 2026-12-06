@@ -27,9 +27,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `builtins/strconv.mbt`, `builtins/path.mbt`, and `builtins/csv.mbt`, wired into `builtins/registry.mbt`, `modsys/modsys.mbt`, and `lsp/analysis.mbt` completions.
 - **Deterministic `@tag(...)` Injection & Direct JSON Schema/OpenAPI `cuesmith vet`**:
   - Added pure AST tag rewriting (`eval/tags.mbt`, `EvalConfig::with_tags`, `@cuesmith.eval(..., tags~)`, and CLI `-t`/`--inject`) supporting `string`, `int`, `number`, and `bool` tags plus shorthands with fail-closed validation.
-  - Added direct JSON Schema & OpenAPI 3.0/3.1 validation via `codec/vet.mbt` (`vet_json_schema*`) and `cuesmith vet --schema-format auto|cue|json-schema|openapi`.
+  - Added direct JSON Schema & OpenAPI 3.0/3.1 validation via `codec/vet.mbt` (`vet_json_schema_with_config`), `@cuesmith.vet_json_schema`, and `cuesmith vet --schema-format auto|cue|json-schema|openapi` (with strict OpenAPI `-d #<Name>` selector validation and stdlib validator wiring).
 - **LSP 3.17 `textDocument/inlayHint` (`lsp/analysis.mbt`, `lsp/server.mbt`)**:
-  - Added the 8th LSP provider (`inlayHintProvider: true`, `textDocument/inlayHint`) rendering compact range-filtered hints (`= <default>` / `: <value>`) for computed, referenced, defaulted, or constrained fields while omitting noisy plain literals.
+  - Added the 8th LSP provider (`inlayHintProvider: true`, `textDocument/inlayHint`) rendering bounded, insertion-position range-filtered hints (`= <default>` / `: <value>`) via `format_value_with_budget` for computed, referenced, defaulted, or constrained fields while omitting noisy plain literals.
+- **JSON Schema `anyOf` -> `matchN(>=1)`, Disjunction Constraint Dedup & GCD `math.MultipleOf`**:
+  - Switched JSON Schema `anyOf` import (`codec/json_schema.mbt`) to `matchN(>=1, [...])` (aligned with official `cue v0.12.1`, with `matchN` field-shadowing hoisting), added `matchN(>=1, [...])` -> `anyOf` reverse export in `export_json_schema`, and updated OpenAPI 3.0 `nullable: true` (`codec/openapi.mbt`, `codec/json_schema.mbt`) to follow OpenAPI 3.0.3 `type`-scoped semantics (adding `null` to explicit `type` while preserving sibling constraints such as `enum`, `anyOf`, and `$ref`).
+  - Added satisfied-constraint deduplication in `eval/disjunction.mbt` (`resolve_default`) and `codec/export.mbt` (`check_concrete_rec`) so concrete values validated across equivalent disjunction branches (for example `3 & ((number & math.MultipleOf(1)) | >=2)`) collapse deterministically matching `cue v0.12.1`.
+  - Upgraded `math.MultipleOf` (`builtins/math_struct.mbt`) from bounded `10^delta` scaling to exact GCD + `2`/`5` factor cancellation without constructing `10^delta` across the full `Decimal` exponent range (`[-100_000, 100_000]`).
 
 ## [0.1.2] - 2026-12-04
 

@@ -811,4 +811,49 @@ test "root facade @tag injection and direct vet_json_schema" {
     #|{"type":"object","required":["port"],"properties":{"port":{"type":"integer","minimum":1}}}
   assert_true(@cuesmith.vet_json_schema(js_sch, "{\"port\": 8080}") is Ok(_))
   assert_true(@cuesmith.vet_json_schema(js_sch, "{\"port\": 0}") is Err(_))
+
+  // Convenience @cuesmith.vet_json_schema executes compiled stdlib validators such as list.MatchN
+  let contains_sch =
+    #|{"type":"array","contains":{"const":1}}
+  assert_true(@cuesmith.vet_json_schema(contains_sch, "[1]") is Ok(_))
+  assert_true(@cuesmith.vet_json_schema(contains_sch, "[2]") is Err(_))
+}
+
+///|
+test "root facade disjunction satisfied-constraint deduplication parity" {
+  // Positive parity cases with official cue v0.12.1
+  let ok_src =
+    #|import (
+    #|  "math"
+    #|  "struct"
+    #|)
+    #|p1: 3 & ((number & math.MultipleOf(1)) | >=2)
+    #|p2: (*3 | 4) & ((number & math.MultipleOf(1)) | >=2)
+    #|p3: (3 & ((number & math.MultipleOf(1)) | >=2)) + 1
+    #|p4: {bar: 2, foo: "baz"} & ({bar!: number & math.MultipleOf(1), ...} | {foo!: string, ...})
+    #|p5: null & (matchN(>=1, [null, int]) | null)
+    #|p6: (3 & math.MultipleOf(1)) | (3 & math.MultipleOf(3))
+    #|p7: {a: 1} & (struct.MaxFields(1) | {a: int})
+    #|
+  let out_ok = @cuesmith.export_json([ok_src]).unwrap()
+  assert_true(out_ok.contains("\"p1\":3"))
+  assert_true(out_ok.contains("\"p2\":3"))
+  assert_true(out_ok.contains("\"p3\":4"))
+  assert_true(out_ok.contains("\"p4\":{\"bar\":2,\"foo\":\"baz\"}"))
+  assert_true(out_ok.contains("\"p5\":null"))
+  assert_true(out_ok.contains("\"p6\":3"))
+  assert_true(out_ok.contains("\"p7\":{\"a\":1}"))
+
+  // Negative parity cases: MUST remain Incomplete
+  let incomplete_cases = [
+    "x: {a: 1} & (close({a: int}) | {a: int, b?: string})", "x: {a: 1} & ({a: 1, b?: int} | {a: 1, c?: string})",
+    "import \"math\"\nx: {bar: 2} & ({bar!: number & math.MultipleOf(1), ...} | {foo!: string, ...})",
+    "x: 3 | int",
+  ]
+  for bad_src in incomplete_cases {
+    match @cuesmith.export_json([bad_src]) {
+      Err(errs) => assert_eq(errs[0].kind, Incomplete)
+      Ok(s) => fail("expected Incomplete for `\{bad_src}`, got \{s}")
+    }
+  }
 }

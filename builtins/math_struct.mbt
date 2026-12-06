@@ -224,6 +224,73 @@ fn mth_pow10(exp : Int32) -> BigInt {
 }
 
 ///|
+fn mth_normalize_abs_bigint(
+  n : BigInt,
+  budget : @eval.EvalBudget,
+) -> Result[(BigInt, Int64), @eval.CueError] {
+  let abs_n = if n < BigInt::from_int(0) { -n } else { n }
+  if abs_n.is_zero() {
+    return Ok((abs_n, 0L))
+  }
+  let ten = BigInt::from_int(10)
+  if !(abs_n % ten).is_zero() {
+    return Ok((abs_n, 0L))
+  }
+  match budget.consume_step() {
+    Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let s = abs_n.to_string()
+  let mut end = s.length()
+  let mut scanned = 0
+  while end > 0 && s.code_unit_at(end - 1) == '0' {
+    scanned += 1
+    if (scanned & 63) == 0 {
+      match budget.consume_step() {
+        Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
+        Ok(_) => ()
+      }
+    }
+    end -= 1
+  }
+  let tz = s.length() - end
+  let sb = StringBuilder()
+  for i in 0..<end {
+    if (i & 63) == 0 {
+      match budget.consume_step() {
+        Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
+        Ok(_) => ()
+      }
+    }
+    sb.write_char(s.code_unit_at(i).to_int().unsafe_to_char())
+  }
+  match @eval.parse_int_literal(sb.to_string()) {
+    Ok(coeff) => Ok((coeff, tz.to_int64()))
+    Err(msg) => Err(@eval.CueError::new(InvalidOp, msg))
+  }
+}
+
+///|
+fn mth_bigint_gcd(
+  a0 : BigInt,
+  b0 : BigInt,
+  budget : @eval.EvalBudget,
+) -> Result[BigInt, @eval.CueError] {
+  let mut a = a0
+  let mut b = b0
+  while !b.is_zero() {
+    match budget.consume_step() {
+      Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let rem = a % b
+    a = b
+    b = rem
+  }
+  Ok(a)
+}
+
+///|
 fn mth_is_multiple_of(
   cand : @eval.NumValue,
   mult : @eval.NumValue,
@@ -242,15 +309,11 @@ fn mth_is_multiple_of(
       Ok((x % m).is_zero())
     }
     _ => {
-      let (nx, ex) = match cand {
-        Int(x) => (x, 0)
-        Float(d) => (d.coeff(), d.exp())
+      let mult_is_zero = match mult {
+        Int(m) => m.is_zero()
+        Float(d) => d.is_zero()
       }
-      let (nm, em) = match mult {
-        Int(m) => (m, 0)
-        Float(d) => (d.coeff(), d.exp())
-      }
-      if nm.is_zero() {
+      if mult_is_zero {
         return Err(
           @eval.CueError::new(
             InvalidArg,
@@ -258,35 +321,73 @@ fn mth_is_multiple_of(
           ),
         )
       }
-      if nx.is_zero() {
+      let cand_is_zero = match cand {
+        Int(x) => x.is_zero()
+        Float(d) => d.is_zero()
+      }
+      if cand_is_zero {
         return Ok(true)
       }
-      let diff = ex - em
-      let abs_diff = if diff < 0 { -diff } else { diff }
-      let max_scale = if budget.limits().max_output_bytes < 4096 {
-        budget.limits().max_output_bytes
-      } else {
-        4096
+      let (ax, ex) = match cand {
+        Float(d) => {
+          let c = d.coeff()
+          let abs_c = if c < BigInt::from_int(0) { -c } else { c }
+          (abs_c, d.exp().to_int64())
+        }
+        Int(x) =>
+          match mth_normalize_abs_bigint(x, budget) {
+            Ok(pair) => pair
+            Err(e) => return Err(e)
+          }
       }
-      if abs_diff > max_scale {
-        return Err(
-          @eval.CueError::new(
-            ResourceLimit,
-            "math.MultipleOf: decimal scale difference (\{abs_diff}) exceeds limit (\{max_scale})",
-          ),
-        )
+      let (am, em) = match mult {
+        Float(d) => {
+          let c = d.coeff()
+          let abs_c = if c < BigInt::from_int(0) { -c } else { c }
+          (abs_c, d.exp().to_int64())
+        }
+        Int(m) =>
+          match mth_normalize_abs_bigint(m, budget) {
+            Ok(pair) => pair
+            Err(e) => return Err(e)
+          }
       }
-      match budget.check_output_bytes(abs_diff) {
-        Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
-        Ok(_) => ()
+      let delta = ex - em
+      if delta < 0L {
+        return Ok(false)
       }
-      if diff >= 0 {
-        let scaled_x = nx * mth_pow10(diff)
-        Ok((scaled_x % nm).is_zero())
-      } else {
-        let scaled_m = nm * mth_pow10(-diff)
-        Ok((nx % scaled_m).is_zero())
+      let g = match mth_bigint_gcd(ax, am, budget) {
+        Ok(v) => v
+        Err(e) => return Err(e)
       }
+      let mut den = am / g
+      let two = BigInt::from_int(2)
+      let mut c2 = 0L
+      while (den % two).is_zero() {
+        match budget.consume_step() {
+          Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+        den = den / two
+        c2 += 1L
+        if c2 > delta {
+          return Ok(false)
+        }
+      }
+      let five = BigInt::from_int(5)
+      let mut c5 = 0L
+      while (den % five).is_zero() {
+        match budget.consume_step() {
+          Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+        den = den / five
+        c5 += 1L
+        if c5 > delta {
+          return Ok(false)
+        }
+      }
+      Ok(den == BigInt::from_int(1))
     }
   }
 }
@@ -399,51 +500,6 @@ fn mth_pow_uint(base : Double, exp : Int32) -> Double {
 }
 
 ///|
-fn mth_pow_int_exp(x : Double, exp_big : BigInt) -> Double {
-  let is_zero_exp = exp_big.is_zero()
-  if is_zero_exp || x == 1.0 {
-    return 1.0
-  }
-  let one = BigInt::from_int(1)
-  if exp_big == one {
-    return x
-  }
-  let is_odd = !(exp_big & one).is_zero()
-  let is_neg_exp = exp_big < BigInt::from_int(0)
-  if x == 0.0 {
-    return if is_neg_exp { 1.0 / 0.0 } else { 0.0 }
-  }
-  if x == -1.0 {
-    return if is_odd { -1.0 } else { 1.0 }
-  }
-  let sign = if x < 0.0 && is_odd { -1.0 } else { 1.0 }
-  let ax = x.abs()
-  let abs_exp = if is_neg_exp { -exp_big } else { exp_big }
-  if abs_exp <= BigInt::from_int(2048) {
-    let n = abs_exp.to_int()
-    let mag = mth_pow_uint(ax, n)
-    if !mag.is_inf() && mag != 0.0 {
-      return if is_neg_exp { sign / mag } else { sign * mag }
-    }
-  }
-  match mth_bigint_to_finite_double(exp_big) {
-    Ok(y) => sign * mth_exp(y * mth_ln(ax))
-    Err(_) =>
-      if ax > 1.0 {
-        if is_neg_exp {
-          0.0
-        } else {
-          sign * (1.0 / 0.0)
-        }
-      } else if is_neg_exp {
-        sign * (1.0 / 0.0)
-      } else {
-        0.0
-      }
-  }
-}
-
-///|
 fn mth_try_exact_decimal_pow(
   nx : @eval.NumValue,
   ny : @eval.NumValue,
@@ -514,16 +570,191 @@ fn mth_try_exact_decimal_pow(
 }
 
 ///|
-fn mth_pow(x : Double, yd : @eval.Decimal) -> Result[Double, String] {
-  let y = match yd.to_double() {
-    Ok(v) => v
+fn mth_num_to_decimal(nx : @eval.NumValue) -> Result[@eval.Decimal, String] {
+  match nx {
+    Int(n) => @eval.Decimal::from_bigint(n)
+    Float(d) => Ok(d)
+  }
+}
+
+///|
+fn mth_dec_log10_bounds(d : @eval.Decimal) -> (Int64, Int64) {
+  let raw = d.coeff().to_string()
+  let digits_len = if d.is_negative() && raw.length() > 0 {
+    raw.length() - 1
+  } else {
+    raw.length()
+  }
+  let eff_len = if digits_len > 0 { digits_len } else { 1 }
+  let exp64 = d.exp().to_int64()
+  (exp64 + (eff_len - 1).to_int64(), exp64 + eff_len.to_int64())
+}
+
+///|
+fn mth_pow_near_one(
+  nx_dec : @eval.Decimal,
+  ny_dec : @eval.Decimal,
+  is_neg_base : Bool,
+  y_is_int : Bool,
+  y_is_odd : Bool,
+) -> Result[Double, String] {
+  if is_neg_base && !y_is_int {
+    return Ok(0.0 / 0.0)
+  }
+  let one = @eval.Decimal::from_bigint(BigInt::from_int(1)).unwrap()
+  let abs_nx = nx_dec.abs()
+  let diff = match abs_nx.sub(one) {
+    Ok(d) => d
     Err(msg) => return Err(msg)
   }
-  if yd.is_zero() || x == 1.0 {
+  let sign = if is_neg_base && y_is_odd { -1.0 } else { 1.0 }
+  let (lo_d, hi_d) = mth_dec_log10_bounds(diff)
+  let (lo_y, hi_y) = mth_dec_log10_bounds(ny_dec)
+  let prod_lo = lo_d + lo_y
+  let prod_hi = hi_d + hi_y
+  let prod_is_neg = diff.is_negative() != ny_dec.is_negative()
+  if prod_hi <= -20L {
+    // |(|base|-1) * exp| < 10^-20: exp((|base|-1) * exp) rounds cleanly to 1.0 in IEEE-754 Double.
+    return Ok(sign * 1.0)
+  }
+  if prod_lo >= 5L {
+    // |(|base|-1) * exp| >= 10^5: guaranteed overflow/underflow in Double.
+    return Ok(if prod_is_neg { 0.0 } else { sign * (1.0 / 0.0) })
+  }
+  match diff.mul(ny_dec) {
+    Ok(prod) =>
+      match prod.to_double() {
+        Ok(p) => Ok(sign * mth_exp(p))
+        Err(msg) => Err(msg)
+      }
+    Err(msg) => Err(msg)
+  }
+}
+
+///|
+fn mth_pow_exact_num(
+  nx : @eval.NumValue,
+  ny : @eval.NumValue,
+  fn_name : String,
+) -> Result[Double, String] {
+  let nx_dec = match mth_num_to_decimal(nx) {
+    Ok(d) => d
+    Err(msg) => return Err(msg)
+  }
+  let ny_dec = match mth_num_to_decimal(ny) {
+    Ok(d) => d
+    Err(msg) => return Err(msg)
+  }
+  if ny_dec.is_zero() {
     return Ok(1.0)
   }
-  if yd == @eval.Decimal::from_bigint(BigInt::from_int(1)).unwrap() {
-    return Ok(x)
+  let one = @eval.Decimal::from_bigint(BigInt::from_int(1)).unwrap()
+  let neg_one = @eval.Decimal::from_bigint(BigInt::from_int(-1)).unwrap()
+  if nx_dec == one {
+    return Ok(1.0)
+  }
+  if nx_dec.is_zero() {
+    if ny_dec.is_negative() {
+      return Ok(1.0 / 0.0)
+    }
+    return Ok(0.0)
+  }
+  let y_is_int = ny_dec.is_exact_int()
+  let y_is_odd = if !y_is_int || ny_dec.exp() > 0 {
+    false
+  } else {
+    !(ny_dec.coeff() & BigInt::from_int(1)).is_zero()
+  }
+  if nx_dec == neg_one {
+    if !y_is_int {
+      return Ok(0.0 / 0.0)
+    }
+    return Ok(if y_is_odd { -1.0 } else { 1.0 })
+  }
+  if ny_dec == one {
+    return match nx_dec.to_double() {
+      Ok(d) => Ok(d)
+      Err(_) => Err("\{fn_name}: value overflows finite 64-bit float")
+    }
+  }
+  let x = match nx_dec.to_double() {
+    Ok(d) => d
+    Err(_) => return Err("\{fn_name}: value overflows finite 64-bit float")
+  }
+  let is_neg_base = nx_dec.is_negative()
+  if x == 1.0 || x == -1.0 {
+    // Exact nx_dec != ±1 rounded to ±1.0 in Double: evaluate via exact delta |nx|-1.
+    return mth_pow_near_one(nx_dec, ny_dec, is_neg_base, y_is_int, y_is_odd)
+  }
+  if x == 0.0 {
+    // Tiny non-zero |nx| underflowed Double: resolve extreme exponents cleanly or fail closed if indeterminate.
+    if is_neg_base && !y_is_int {
+      return Ok(0.0 / 0.0)
+    }
+    let sign = if is_neg_base && y_is_odd { -1.0 } else { 1.0 }
+    let (lo_y, hi_y) = mth_dec_log10_bounds(ny_dec)
+    if hi_y <= -25L {
+      return Ok(sign * 1.0)
+    }
+    if lo_y >= 1L {
+      return Ok(if ny_dec.is_negative() { sign * (1.0 / 0.0) } else { 0.0 })
+    }
+    return Err("exponentiation underflow/indeterminate for sub-double base")
+  }
+  if y_is_int {
+    match ny_dec.trunc() {
+      Ok(exp_big) => {
+        let sign = if x < 0.0 && y_is_odd { -1.0 } else { 1.0 }
+        let ax = x.abs()
+        let is_neg_exp = exp_big < BigInt::from_int(0)
+        let abs_exp = if is_neg_exp { -exp_big } else { exp_big }
+        if abs_exp <= BigInt::from_int(2048) {
+          let mag = mth_pow_uint(ax, abs_exp.to_int())
+          if !mag.is_inf() && mag != 0.0 {
+            return Ok(if is_neg_exp { sign / mag } else { sign * mag })
+          }
+        }
+        match mth_bigint_to_finite_double(exp_big) {
+          Ok(y) => return Ok(sign * mth_exp(y * mth_ln(ax)))
+          Err(_) =>
+            return Ok(
+              if ax > 1.0 {
+                if is_neg_exp {
+                  0.0
+                } else {
+                  sign * (1.0 / 0.0)
+                }
+              } else if is_neg_exp {
+                sign * (1.0 / 0.0)
+              } else {
+                0.0
+              },
+            )
+        }
+      }
+      Err(_) => {
+        let sign = if x < 0.0 && y_is_odd { -1.0 } else { 1.0 }
+        let ax = x.abs()
+        let is_neg_exp = ny_dec.is_negative()
+        return Ok(
+          if ax > 1.0 {
+            if is_neg_exp {
+              0.0
+            } else {
+              sign * (1.0 / 0.0)
+            }
+          } else if is_neg_exp {
+            sign * (1.0 / 0.0)
+          } else {
+            0.0
+          },
+        )
+      }
+    }
+  }
+  let y = match ny_dec.to_double() {
+    Ok(v) => v
+    Err(msg) => return Err(msg)
   }
   if y == 0.5 && x >= 0.0 {
     return Ok(x.sqrt())
@@ -531,23 +762,10 @@ fn mth_pow(x : Double, yd : @eval.Decimal) -> Result[Double, String] {
   if y == -0.5 && x > 0.0 {
     return Ok(1.0 / x.sqrt())
   }
-  let y_is_int = yd.is_exact_int()
-  if y_is_int {
-    match yd.trunc() {
-      Ok(exp_big) => return Ok(mth_pow_int_exp(x, exp_big))
-      Err(_) => ()
-    }
-  }
-  if x == 0.0 {
-    if yd.is_negative() {
-      return Ok(1.0 / 0.0)
-    }
-    return Ok(0.0)
-  }
-  if x < 0.0 && !y_is_int {
+  if x < 0.0 {
     return Ok(0.0 / 0.0)
   }
-  Ok(mth_exp(y * mth_ln(x.abs())))
+  Ok(mth_exp(y * mth_ln(x)))
 }
 
 ///|
@@ -654,17 +872,9 @@ pub fn eval_math_call(
         Err(rl_err) => return Some(Bottom([rl_err]))
         Ok(None) => ()
       }
-      let x = match mth_num_to_double(nx, fn_name) {
-        Ok(d) => d
-        Err(b) => return Some(b)
-      }
-      match ny {
-        Int(exp_big) => Some(@eval.Value::float(mth_pow_int_exp(x, exp_big)))
-        Float(y) =>
-          match mth_pow(x, y) {
-            Ok(v) => Some(@eval.Value::float(v))
-            Err(msg) => Some(@eval.bottom_err(InvalidOp, "math.Pow: \{msg}"))
-          }
+      match mth_pow_exact_num(nx, ny, fn_name) {
+        Ok(v) => Some(@eval.Value::float(v))
+        Err(msg) => Some(@eval.bottom_err(InvalidOp, "math.Pow: \{msg}"))
       }
     }
     "Sqrt" => {

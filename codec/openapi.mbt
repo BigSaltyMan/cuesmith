@@ -186,17 +186,6 @@ fn is_stripped_openapi_schema_keyword(key : String) -> Bool {
 }
 
 ///|
-fn is_nullable_outer_metadata_keyword(key : String) -> Bool {
-  key == "$schema" ||
-  key == "$id" ||
-  key == "$defs" ||
-  key == "definitions" ||
-  key == "title" ||
-  key == "description" ||
-  key == "$comment"
-}
-
-///|
 fn resolve_oas30_exclusive_bound(
   index : Map[String, JsonNode],
   excl_kw : String,
@@ -344,7 +333,7 @@ fn normalize_openapi_schema_node(
     if is_stripped_openapi_schema_keyword(k) {
       continue
     }
-    if is_oas30 && k == "nullable" {
+    if is_oas30 && k == "nullable" && !nullable_true {
       continue
     }
     if is_oas30 && k == "minimum" && excl_min_override.1 is Some(_) {
@@ -433,31 +422,7 @@ fn normalize_openapi_schema_node(
     clean_entries.push((k, norm_v))
     clean_index[k] = norm_v
   }
-  if !nullable_true {
-    return JObject(clean_entries, clean_index, sp)
-  }
-  let outer_entries : Array[(String, JsonNode)] = []
-  let outer_index : Map[String, JsonNode] = Map([])
-  let inner_entries : Array[(String, JsonNode)] = []
-  let inner_index : Map[String, JsonNode] = Map([])
-  for entry in clean_entries {
-    if is_nullable_outer_metadata_keyword(entry.0) {
-      outer_entries.push(entry)
-      outer_index[entry.0] = entry.1
-    } else {
-      inner_entries.push(entry)
-      inner_index[entry.0] = entry.1
-    }
-  }
-  let inner_obj = JObject(inner_entries, inner_index, sp)
-  let null_index : Map[String, JsonNode] = Map([])
-  let type_null = JString("null", sp)
-  null_index["type"] = type_null
-  let null_obj = JObject([("type", type_null)], null_index, sp)
-  let any_of = JArray([inner_obj, null_obj], sp)
-  outer_entries.push(("anyOf", any_of))
-  outer_index["anyOf"] = any_of
-  JObject(outer_entries, outer_index, sp)
+  JObject(clean_entries, clean_index, sp)
 }
 
 ///|
@@ -611,6 +576,7 @@ fn validate_openapi_pending_defs(
     "#_OpenAPIValidator",
     budget,
     validate_only=true,
+    allow_openapi_nullable=dialect == Draft07,
   )
   validator_imp.ptr_to_name.remove("#")
   validator_imp.used_def_names.remove("#_OpenAPIValidator")
@@ -773,7 +739,13 @@ fn compile_single_openapi_schema(
 ) -> Result[String, Array[@eval.CueError]] {
   try {
     let init_name = fixed_def_name.unwrap_or("#_OpenAPIRoot")
-    let imp = SchemaImporter::new(doc.norm_root, doc.dialect, init_name, budget)
+    let imp = SchemaImporter::new(
+      doc.norm_root,
+      doc.dialect,
+      init_name,
+      budget,
+      allow_openapi_nullable=doc.dialect == Draft07,
+    )
     imp.ptr_to_name.remove("#")
     if fixed_def_name is None {
       imp.used_def_names.remove(init_name)
@@ -830,6 +802,7 @@ fn compile_all_openapi_schemas(
       doc.dialect,
       "#_OpenAPIRoot",
       budget,
+      allow_openapi_nullable=doc.dialect == Draft07,
     )
     imp.ptr_to_name.remove("#")
     imp.used_def_names.remove("#_OpenAPIRoot")

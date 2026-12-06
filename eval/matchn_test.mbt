@@ -538,3 +538,31 @@ test "validate_determined_constraints validates hidden normal fields and skips o
   assert_eq(errs[0].path, ["_x"])
   assert_eq(errs[0].kind, BoundsConflict)
 }
+
+///|
+test "resolve_default deduplicates satisfied singleton constraints across disjunctions" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  // Construct 3 & (matchN(1, [3]) | >=2) -> resolve_default collapses to Int(3)
+  let branch_a = @eval.make_constrained(
+    @eval.Value::NumKind(@eval.NumBounds::of_kind(Int)),
+    [
+      @eval.ValidatorConstraint::MatchN(Int(BigInt::from_int(1)), [
+        Int(BigInt::from_int(3)),
+      ]),
+    ],
+    budget,
+  )
+  let branch_b = @eval.Value::NumKind(
+    @eval.NumBounds::from_bound(Ge, @eval.NumValue::int(BigInt::from_int(2))).unwrap(),
+  )
+  let disj = @eval.make_disjunction(
+    [
+      { value: branch_a, is_default: false, },
+      { value: branch_b, is_default: false, },
+    ],
+    budget,
+  )
+  let unified = @eval.unify(@eval.Value::Int(BigInt::from_int(3)), disj, budget)
+  let resolved = @eval.resolve_default(unified, budget)
+  assert_eq(resolved, @eval.Value::Int(BigInt::from_int(3)))
+}

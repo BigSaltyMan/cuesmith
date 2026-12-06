@@ -2125,6 +2125,42 @@ def test_tags_and_direct_schema_vet(binary: Path, tmp: Path) -> None:
     assert (
         run_cli(binary, ["vet", str(oa_yaml), str(ord_ok)], cwd=tag_dir).returncode == 1
     )
+    # Bypass / non-schema expressions via -d must fail closed on OpenAPI inputs
+    for bad_sel in ["_", "#Order | _", "#Missing"]:
+        bypass = run_cli(
+            binary,
+            ["vet", "--schema-format", "openapi", "-d", bad_sel, str(oa_yaml), str(ord_bad)],
+            cwd=tag_dir,
+        )
+        assert bypass.returncode == 1, f"{bad_sel}: expected rc=1, got {bypass.returncode}"
+
+    # OpenAPI schema names colliding under CUE sanitization (A-B vs A_B) and dotted names (Order.v2)
+    oa_coll = tag_dir / "coll.yaml"
+    oa_coll.write_bytes(
+        b"openapi: '3.1.0'\n"
+        b"components:\n"
+        b"  schemas:\n"
+        b"    A-B:\n"
+        b"      type: string\n"
+        b"    A_B:\n"
+        b"      type: integer\n"
+        b"    Order.v2:\n"
+        b"      type: object\n"
+        b"      required: [code]\n"
+        b"      properties:\n"
+        b"        code: { type: integer }\n"
+    )
+    str_ok = tag_dir / "str_ok.json"
+    str_ok.write_bytes(b'"hello"\n')
+    int_ok = tag_dir / "int_ok.json"
+    int_ok.write_bytes(b'42\n')
+    v2_ok = tag_dir / "v2_ok.json"
+    v2_ok.write_bytes(b'{"code": 7}\n')
+    assert run_cli(binary, ["vet", "--schema-format", "openapi", "-d", "#A-B", str(oa_coll), str(str_ok)], cwd=tag_dir).returncode == 0
+    assert run_cli(binary, ["vet", "--schema-format", "openapi", "-d", "#A-B", str(oa_coll), str(int_ok)], cwd=tag_dir).returncode == 1
+    assert run_cli(binary, ["vet", "--schema-format", "openapi", "-d", "#A_B", str(oa_coll), str(int_ok)], cwd=tag_dir).returncode == 0
+    assert run_cli(binary, ["vet", "--schema-format", "openapi", "-d", "#A_B", str(oa_coll), str(str_ok)], cwd=tag_dir).returncode == 1
+    assert run_cli(binary, ["vet", "--schema-format", "openapi", "-d", "#Order.v2", str(oa_coll), str(v2_ok)], cwd=tag_dir).returncode == 0
 
 
 def main() -> int:

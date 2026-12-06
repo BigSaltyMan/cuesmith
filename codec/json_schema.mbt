@@ -1837,6 +1837,7 @@ priv struct SchemaImporter {
   dialect : JsonSchemaDialect
   budget : @eval.EvalBudget
   mut validate_only : Bool
+  allow_openapi_nullable : Bool
   mut approx_bytes : Int64
   mut need_math : Bool
   mut need_strings : Bool
@@ -1995,6 +1996,7 @@ fn SchemaImporter::new(
   root_def_name : String,
   budget : @eval.EvalBudget,
   validate_only~ : Bool = false,
+  allow_openapi_nullable~ : Bool = false,
 ) -> SchemaImporter raise SchemaError {
   let pkg_aliases : Map[String, String] = Map([])
   if !validate_only {
@@ -2020,6 +2022,7 @@ fn SchemaImporter::new(
     dialect,
     budget,
     validate_only,
+    allow_openapi_nullable,
     approx_bytes: 0L,
     need_math: false,
     need_strings: false,
@@ -3209,7 +3212,8 @@ fn SchemaImporter::compile_schema(
   for entry in entries {
     let (kw, kw_val) = entry
     let kw_path = push_path(path, kw)
-    if !is_supported_schema_keyword(kw, self.dialect) {
+    if !(kw == "nullable" && self.allow_openapi_nullable) &&
+      !is_supported_schema_keyword(kw, self.dialect) {
       let detail = match kw {
         "prefixItems"
         | "dependentRequired"
@@ -3258,6 +3262,17 @@ fn SchemaImporter::compile_schema(
             )
         }
       "$defs" | "definitions" => () // already validated above
+      "nullable" if self.allow_openapi_nullable =>
+        match kw_val {
+          JBool(_, _) => ()
+          _ =>
+            raise_schema_err(
+              kw_path,
+              InvalidArg,
+              "`nullable` must be a boolean",
+              span=kw_val.span(),
+            )
+        }
       _ => ()
     }
   }
@@ -3345,6 +3360,12 @@ fn SchemaImporter::compile_schema(
             "`type` must be a string or non-empty array of unique strings",
             span=type_node.span(),
           )
+      }
+      if has_type_kw && self.allow_openapi_nullable {
+        match index.get("nullable") {
+          Some(JBool(true, _)) => allow_null = true
+          _ => ()
+        }
       }
     }
     None => ()
@@ -4123,13 +4144,6 @@ fn SchemaImporter::compile_schema(
         )
       }
     }
-    match prop_names_node_opt {
-      Some((pn_node, pn_path)) =>
-        self.validate_excluded_subschema(
-          pn_node, pn_path, current_def_key, shadowed,
-        )
-      None => ()
-    }
     for de in dep_schema_entries {
       let (trigger, dnode, dpath) = de
       match dnode {
@@ -4404,20 +4418,46 @@ fn SchemaImporter::compile_schema(
           raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
         Ok(_) => ()
       }
-      let parts : Array[CueChunk] = []
-      for i, item in items {
-        parts.push(
-          self.compile_schema(
-            item,
-            push_path(apath, i.to_string()),
-            false,
-            current_def_key,
-            is_unguarded,
-            shadowed,
-          ),
-        )
+      let wrapper = 15 + (items.length() - 1) * 2
+      self.charge_output(wrapper)
+      let mut total_bytes = wrapper
+      let buf = StringBuilder()
+      if !self.validate_only {
+        buf.write_string("matchN(>=1, [")
       }
-      conjuncts.push(self.combine_disj_chunks(parts))
+      let child_shadowed : Map[String, Bool] = if shadowed.contains("matchN") {
+        Map([])
+      } else {
+        shadowed
+      }
+      for i, item in items {
+        if !self.validate_only && i > 0 {
+          buf.write_string(", ")
+        }
+        let sc = self.compile_schema(
+          item,
+          push_path(apath, i.to_string()),
+          false,
+          current_def_key,
+          is_unguarded,
+          child_shadowed,
+        )
+        total_bytes += sc.bytes
+        if !self.validate_only {
+          buf.write_string(sc.text)
+        }
+      }
+      if self.validate_only {
+        conjuncts.push({ text: "_", prec: Atom, bytes: 0, })
+      } else {
+        buf.write_string("])")
+        let expr_text = buf.to_string()
+        if shadowed.contains("matchN") {
+          conjuncts.push(self.alloc_hoisted_def(expr_text))
+        } else {
+          conjuncts.push({ text: expr_text, prec: Atom, bytes: total_bytes, })
+        }
+      }
     }
     Some(other) =>
       raise_schema_err(
@@ -8481,6 +8521,20 @@ fn intersect_schema_obj_with_type(
 }
 
 ///|
+fn is_matchn_at_least_one(nb : @eval.NumBounds) -> Bool {
+  if nb.kind == Float || nb.upper is Some(_) || !nb.excluded.is_empty() {
+    return false
+  }
+  match nb.lower {
+    Some((v, true)) =>
+      @eval.compare_num(v, @eval.NumValue::int(BigInt::from_int(1))) == 0
+    Some((v, false)) =>
+      @eval.compare_num(v, @eval.NumValue::int(BigInt::from_int(0))) == 0
+    None => false
+  }
+}
+
+///|
 fn SchemaExporter::export_constrained(
   self : SchemaExporter,
   inner : @eval.Value,
@@ -8669,22 +8723,33 @@ fn SchemaExporter::export_constrained(
           push_all_of_entry(obj, JsObject([("multipleOf", m_val)]))
         }
       }
-      MatchN(count_val, pats) =>
-        match count_val {
-          Int(n) if n == BigInt::from_int(1) => {
-            if pats.is_empty() {
-              return JsBool(false)
-            }
-            let out_pats : Array[JsVal] = []
-            for p in pats {
-              out_pats.push(self.export_value(p, None, path, local_scope))
-            }
-            if js_obj_get(obj, "oneOf") is None {
-              js_obj_set(obj, "oneOf", JsArray(out_pats))
-            } else {
-              push_all_of_entry(obj, JsObject([("oneOf", JsArray(out_pats))]))
-            }
+      MatchN(count_val, pats) => {
+        fn push_matchn_list_kw(kw : String) -> JsVal? raise SchemaError {
+          if pats.is_empty() {
+            return Some(JsBool(false))
           }
+          let out_pats : Array[JsVal] = []
+          for p in pats {
+            out_pats.push(self.export_value(p, None, path, local_scope))
+          }
+          if js_obj_get(obj, kw) is None {
+            js_obj_set(obj, kw, JsArray(out_pats))
+          } else {
+            push_all_of_entry(obj, JsObject([(kw, JsArray(out_pats))]))
+          }
+          None
+        }
+        match count_val {
+          Int(n) if n == BigInt::from_int(1) =>
+            match push_matchn_list_kw("oneOf") {
+              Some(b) => return b
+              None => ()
+            }
+          NumKind(nb) if is_matchn_at_least_one(nb) =>
+            match push_matchn_list_kw("anyOf") {
+              Some(b) => return b
+              None => ()
+            }
           Int(n) if n == BigInt::from_int(0) =>
             if !pats.is_empty() {
               let not_target : JsVal = if pats.length() == 1 {
@@ -8706,9 +8771,10 @@ fn SchemaExporter::export_constrained(
             raise_schema_err(
               path,
               InvalidArg,
-              "matchN count constraint `\{format_value(count_val)}` cannot be exported to JSON Schema (only 0 and 1 are supported)",
+              "matchN count constraint `\{format_value(count_val)}` cannot be exported to JSON Schema (only 0, 1, and >=1 are supported)",
             )
         }
+      }
       Builtin(pkg, name, _) =>
         raise_schema_err(
           path,

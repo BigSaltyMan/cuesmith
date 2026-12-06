@@ -2361,15 +2361,40 @@ fn run_vet(
   match resolved_noncue_fmt {
     Some(noncue_fmt) => {
       let schema_item = data_loaded[0]
-      let target_def_name = match schema_expr_opt {
-        Some(expr_src) => expr_src
-        None =>
-          if noncue_fmt == OpenApi {
-            match
-              @codec.import_openapi_schema_map(schema_item.content, limits~) {
-              Ok(pairs) =>
+      let (target_def_name, precompiled_cue_opt) : (String, String?) = if noncue_fmt ==
+        OpenApi {
+        match @codec.import_openapi_schema_map(schema_item.content, limits~) {
+          Ok(pairs) =>
+            match schema_expr_opt {
+              Some(raw_sel) => {
+                let mut matched_cue : String? = None
+                for pair in pairs {
+                  if raw_sel == "#\{pair.0}" {
+                    matched_cue = Some(pair.1)
+                    break
+                  }
+                }
+                match matched_cue {
+                  Some(cue_src) => ("#Schema", Some(cue_src))
+                  None => {
+                    all_errs.push(
+                      vet_error_from_tagged({
+                        file: "-d",
+                        err: @eval.CueError::new(
+                          InvalidArg,
+                          "unknown OpenAPI schema '\{raw_sel}' (expected an exact #<Name> schema from components.schemas)",
+                        ),
+                      }),
+                    )
+                    return finish_vet(
+                      io, json_out, all_errs, has_io_err, limits,
+                    )
+                  }
+                }
+              }
+              None =>
                 if pairs.length() == 1 {
-                  "#\{pairs[0].0}"
+                  ("#Schema", Some(pairs[0].1))
                 } else {
                   all_errs.push(
                     vet_error_from_tagged({
@@ -2382,42 +2407,54 @@ fn run_vet(
                   )
                   return finish_vet(io, json_out, all_errs, has_io_err, limits)
                 }
-              Err(errs) => {
-                for e in errs {
-                  all_errs.push(
-                    vet_error_from_tagged({
-                      file: schema_item.spec.display,
-                      err: e,
-                    }),
-                  )
-                }
-                return finish_vet(io, json_out, all_errs, has_io_err, limits)
-              }
             }
-          } else {
-            "#Schema"
-          }
-      }
-      let compiled_cue_res : Result[String, Array[@eval.CueError]] = match
-        noncue_fmt {
-        JsonSchema => {
-          let json_schema_src : Result[String, Array[@eval.CueError]] = if schema_item.spec.kind ==
-            Yaml {
-            match @codec.parse_yaml_value(schema_item.content, limits~) {
-              Ok(yv) => @codec.export_json_value(yv, limits~)
-              Err(errs) => Err(errs)
+          Err(errs) => {
+            for e in errs {
+              all_errs.push(
+                vet_error_from_tagged({
+                  file: schema_item.spec.display,
+                  err: e,
+                }),
+              )
             }
-          } else {
-            Ok(schema_item.content)
-          }
-          match json_schema_src {
-            Ok(jsrc) =>
-              @codec.import_json_schema(jsrc, def_name=target_def_name, limits~)
-            Err(errs) => Err(errs)
+            return finish_vet(io, json_out, all_errs, has_io_err, limits)
           }
         }
-        OpenApi => @codec.import_openapi_schemas(schema_item.content, limits~)
-        _ => Err([@eval.CueError::new(InvalidOp, "unexpected schema format")])
+      } else {
+        let dn = match schema_expr_opt {
+          Some(expr_src) => expr_src
+          None => "#Schema"
+        }
+        (dn, None)
+      }
+      let compiled_cue_res : Result[String, Array[@eval.CueError]] = match
+        precompiled_cue_opt {
+        Some(cue_src) => Ok(cue_src)
+        None =>
+          match noncue_fmt {
+            JsonSchema => {
+              let json_schema_src : Result[String, Array[@eval.CueError]] = if schema_item.spec.kind ==
+                Yaml {
+                match @codec.parse_yaml_value(schema_item.content, limits~) {
+                  Ok(yv) => @codec.export_json_value(yv, limits~)
+                  Err(errs) => Err(errs)
+                }
+              } else {
+                Ok(schema_item.content)
+              }
+              match json_schema_src {
+                Ok(jsrc) =>
+                  @codec.import_json_schema(
+                    jsrc,
+                    def_name=target_def_name,
+                    limits~,
+                  )
+                Err(errs) => Err(errs)
+              }
+            }
+            _ =>
+              Err([@eval.CueError::new(InvalidOp, "unexpected schema format")])
+          }
       }
       let compiled_cue = match compiled_cue_res {
         Ok(c) => c

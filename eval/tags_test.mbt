@@ -71,4 +71,33 @@ test "@tag deterministic injection supports string, int, number, bool, and short
   )
   assert_true(bad_attr.is_bottom())
   assert_eq(bad_attr.errors()[0].kind, InvalidArg)
+
+  // type=number accepts hex integers containing E/e digits as well as signed hex and scientific floats
+  let hex_num_src =
+    #|h: number @tag(h,type=number)
+    #|neg: number @tag(neg,type=number)
+    #|sci: number @tag(sci,type=number)
+  let hex_num_val = @eval.eval_source_with_config(
+    hex_num_src,
+    @eval.EvalConfig::default().with_tags(
+      Map::from_array([
+        ("h", Some("0xFE")),
+        ("neg", Some("-0x10")),
+        ("sci", Some("1e5")),
+      ]),
+    ),
+  )
+  assert_eq(hex_num_val.errors(), [])
+  assert_eq(
+    lookup_regular_field(hex_num_val, "h"),
+    Some(Int(BigInt::from_int(254))),
+  )
+  assert_eq(
+    lookup_regular_field(hex_num_val, "neg"),
+    Some(Int(BigInt::from_int(-16))),
+  )
+  assert_eq(
+    lookup_regular_field(hex_num_val, "sci"),
+    Some(Float(@eval.Decimal::parse("1e5").unwrap())),
+  )
 }

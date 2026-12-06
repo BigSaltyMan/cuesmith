@@ -225,20 +225,18 @@ fn build_tag_injected_expr(
       } else {
         (false, raw)
       }
-      if !body.contains(".") && !body.contains("e") && !body.contains("E") {
-        match parse_int_literal(body) {
-          Ok(_) => {
-            let lit = @syntax.Expr::Int(body, span)
-            return Ok(
-              if neg {
-                @syntax.Expr::Unary(Minus, lit, span)
-              } else {
-                lit
-              },
-            )
-          }
-          Err(_) => ()
+      match parse_int_literal(body) {
+        Ok(_) => {
+          let lit = @syntax.Expr::Int(body, span)
+          return Ok(
+            if neg {
+              @syntax.Expr::Unary(Minus, lit, span)
+            } else {
+              lit
+            },
+          )
         }
+        Err(_) => ()
       }
       match parse_decimal_literal(body) {
         Ok(_) => {

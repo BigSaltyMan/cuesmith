@@ -214,6 +214,100 @@ fn format_string_kind(
 }
 
 ///|
+fn strip_validated_constraints_exact(
+  val : @eval.Value,
+  budget : @eval.EvalBudget,
+  validator? : (
+    String,
+    String,
+    Array[@eval.Value],
+    @eval.Value,
+    @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  match budget.consume_step() {
+    Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+    Ok(_) => ()
+  }
+  let res : Result[@eval.Value, Array[@eval.CueError]] = match val {
+    Constrained(inner, cs) =>
+      match strip_validated_constraints_exact(inner, budget, validator?) {
+        Err(errs) => Err(errs)
+        Ok(inner2) =>
+          match @eval.is_deeply_concrete(inner2, budget) {
+            Err(rl) => Err([rl])
+            Ok(false) => Ok(@eval.Value::Constrained(inner2, cs))
+            Ok(true) =>
+              match
+                @eval.validate_matchn_value(inner2, cs, budget, validator?) {
+                Ok(_) => Ok(inner2)
+                Err(errs) =>
+                  if has_resource_limit_error(errs) {
+                    Err(errs)
+                  } else {
+                    Ok(@eval.Value::Constrained(inner2, cs))
+                  }
+              }
+          }
+      }
+    Struct(s) => {
+      let new_fields : Array[@eval.StructField] = []
+      let mut err_opt : Array[@eval.CueError]? = None
+      for f in s.fields {
+        match f.kind {
+          Def | HiddenDef => new_fields.push(f)
+          Regular | Hidden =>
+            match
+              strip_validated_constraints_exact(f.value, budget, validator?) {
+              Err(errs) => {
+                err_opt = Some(errs)
+                break
+              }
+              Ok(sv) => new_fields.push({ ..f, value: sv, })
+            }
+        }
+      }
+      match err_opt {
+        Some(errs) => Err(errs)
+        None => Ok(Struct({ ..s, fields: new_fields, }))
+      }
+    }
+    List(l) => {
+      let new_elems : Array[@eval.Value] = []
+      let mut err_opt : Array[@eval.CueError]? = None
+      for elem in l.elems {
+        match strip_validated_constraints_exact(elem, budget, validator?) {
+          Err(errs) => {
+            err_opt = Some(errs)
+            break
+          }
+          Ok(se) => new_elems.push(se)
+        }
+      }
+      match err_opt {
+        Some(errs) => Err(errs)
+        None =>
+          match l.tail {
+            Some(t) =>
+              match strip_validated_constraints_exact(t, budget, validator?) {
+                Err(errs) => Err(errs)
+                Ok(st) => Ok(List({ elems: new_elems, tail: Some(st), }))
+              }
+            None => Ok(List({ elems: new_elems, tail: None, }))
+          }
+      }
+    }
+    _ => Ok(val)
+  }
+  budget.leave_depth()
+  res
+}
+
+///|
 fn check_concrete_rec(
   val : @eval.Value,
   budget : @eval.EvalBudget,
@@ -284,11 +378,40 @@ fn check_concrete_rec(
       if d.items.length() == 1 {
         check_concrete_rec(d.items[0].value, budget, validator?)
       } else {
-        let err = @eval.CueError::new(
-          Incomplete,
-          "incomplete value: unresolved disjunction \{format_value(val)}",
-        )
-        (val, [err])
+        let mut first_opt : @eval.Value? = None
+        let mut all_equal = true
+        for item in d.items {
+          match
+            strip_validated_constraints_exact(item.value, budget, validator?) {
+            Err(errs) => {
+              budget.leave_depth()
+              return (@eval.Bottom(errs), errs)
+            }
+            Ok(Bottom(_)) => {
+              all_equal = false
+              break
+            }
+            Ok(sv) =>
+              match first_opt {
+                None => first_opt = Some(sv)
+                Some(first) =>
+                  if sv != first {
+                    all_equal = false
+                    break
+                  }
+              }
+          }
+        }
+        match (all_equal, first_opt) {
+          (true, Some(first)) => check_concrete_rec(first, budget, validator?)
+          _ => {
+            let err = @eval.CueError::new(
+              Incomplete,
+              "incomplete value: unresolved disjunction \{format_value(val)}",
+            )
+            (val, [err])
+          }
+        }
       }
     }
     Constrained(inner, cs) => {

@@ -230,12 +230,14 @@ test "import_openapi_schemas OpenAPI 3.0 JSON: nullable, boolean bounds, annotat
     #|          "name": { "type": "string", "readOnly": false },
     #|          "status": {
     #|            "type": "string",
-    #|            "enum": ["available", "pending", "sold"],
+    #|            "enum": ["available", "pending", "sold", null],
     #|            "nullable": true
     #|          },
     #|          "tag": {
-    #|            "$ref": "#/components/schemas/Tag",
-    #|            "nullable": true,
+    #|            "anyOf": [
+    #|              { "$ref": "#/components/schemas/Tag" },
+    #|              { "type": "null" }
+    #|            ],
     #|            "description": "Optional tag"
     #|          },
     #|          "score": {
@@ -368,7 +370,11 @@ test "import_openapi_schemas OpenAPI 3.0 YAML & single schema_name selection" {
     #|        username:
     #|          type: string
     #|        home:
-    #|          $ref: "#/components/schemas/Address"
+    #|          anyOf:
+    #|            - $ref: "#/components/schemas/Address"
+    #|            - type: "null"
+    #|        nickname:
+    #|          type: string
     #|          nullable: true
     #|    Unused:
     #|      type: integer
@@ -382,12 +388,12 @@ test "import_openapi_schemas OpenAPI 3.0 YAML & single schema_name selection" {
   assert_false(user_cue.contains("#Unused"))
   oa_vet_accepts(
     user_cue,
-    "{\"username\":\"alice\",\"home\":null}",
+    "{\"username\":\"alice\",\"home\":null,\"nickname\":null}",
     def_name="#User",
   )
   oa_vet_accepts(
     user_cue,
-    "{\"username\":\"alice\",\"home\":{\"city\":\"NYC\"}}",
+    "{\"username\":\"alice\",\"home\":{\"city\":\"NYC\"},\"nickname\":\"ali\"}",
     def_name="#User",
   )
   oa_vet_rejects(
@@ -751,5 +757,98 @@ test "resource limits enforced on OpenAPI import" {
   match @codec.import_openapi_schemas(doc, limits=lim_out) {
     Ok(_) => fail("expected ResourceLimit for max_output_bytes")
     Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+  }
+}
+
+///|
+test "OpenAPI 3.0 nullable with enum, anyOf, $ref, and metadata validation" {
+  let doc =
+    #|{
+    #|  "openapi": "3.0.3",
+    #|  "components": {
+    #|    "schemas": {
+    #|      "RefTarget": {
+    #|        "type": "string"
+    #|      },
+    #|      "EnumWithoutNull": {
+    #|        "type": "string",
+    #|        "nullable": true,
+    #|        "enum": ["ok"]
+    #|      },
+    #|      "EnumWithNull": {
+    #|        "type": "string",
+    #|        "nullable": true,
+    #|        "enum": ["ok", null]
+    #|      },
+    #|      "EnumWithNullNotNullable": {
+    #|        "type": "string",
+    #|        "nullable": false,
+    #|        "enum": ["ok", null]
+    #|      },
+    #|      "AnyOfNoTypeNullable": {
+    #|        "anyOf": [
+    #|          { "type": "string", "minLength": 2 },
+    #|          { "type": "integer", "minimum": 1 }
+    #|        ],
+    #|        "nullable": true
+    #|      },
+    #|      "WithNullBranchNullable": {
+    #|        "anyOf": [
+    #|          { "type": "string" },
+    #|          { "type": "null" }
+    #|        ],
+    #|        "nullable": true
+    #|      },
+    #|      "RefWithNullableSibling": {
+    #|        "$ref": "#/components/schemas/RefTarget",
+    #|        "nullable": true
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  let cue = oa_import_all_ok(doc)
+  oa_vet_accepts(cue, "\"ok\"", def_name="#EnumWithoutNull")
+  oa_vet_rejects(cue, "null", def_name="#EnumWithoutNull")
+
+  oa_vet_accepts(cue, "\"ok\"", def_name="#EnumWithNull")
+  oa_vet_accepts(cue, "null", def_name="#EnumWithNull")
+  oa_vet_rejects(cue, "\"other\"", def_name="#EnumWithNull")
+
+  oa_vet_accepts(cue, "\"ok\"", def_name="#EnumWithNullNotNullable")
+  oa_vet_rejects(cue, "null", def_name="#EnumWithNullNotNullable")
+
+  oa_vet_rejects(cue, "null", def_name="#AnyOfNoTypeNullable")
+  oa_vet_accepts(cue, "\"ok\"", def_name="#AnyOfNoTypeNullable")
+  oa_vet_accepts(cue, "5", def_name="#AnyOfNoTypeNullable")
+  oa_vet_rejects(cue, "\"x\"", def_name="#AnyOfNoTypeNullable")
+  oa_vet_rejects(cue, "0", def_name="#AnyOfNoTypeNullable")
+
+  oa_vet_accepts(cue, "null", def_name="#WithNullBranchNullable")
+  oa_vet_accepts(cue, "\"hi\"", def_name="#WithNullBranchNullable")
+  oa_vet_rejects(cue, "42", def_name="#WithNullBranchNullable")
+
+  oa_vet_accepts(cue, "\"hi\"", def_name="#RefWithNullableSibling")
+  oa_vet_rejects(cue, "null", def_name="#RefWithNullableSibling")
+
+  // Invalid metadata type alongside nullable: true must still fail closed
+  let bad_meta_doc =
+    #|{
+    #|  "openapi": "3.0.3",
+    #|  "components": {
+    #|    "schemas": {
+    #|      "Bad": {
+    #|        "type": "string",
+    #|        "nullable": true,
+    #|        "title": 123
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  match @codec.import_openapi_schemas(bad_meta_doc) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(s) =>
+      fail(
+        "expected InvalidArg for non-string title alongside nullable, got:\n\{s}",
+      )
   }
 }

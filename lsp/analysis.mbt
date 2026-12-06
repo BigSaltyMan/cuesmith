@@ -4416,8 +4416,8 @@ fn pos_le(a : LspPosition, b : LspPosition) -> Bool {
 }
 
 ///|
-fn ranges_overlap(a : LspRange, b : LspRange) -> Bool {
-  pos_le(a.start, b.end) && pos_le(b.start, a.end)
+fn pos_lt(a : LspPosition, b : LspPosition) -> Bool {
+  a.line < b.line || (a.line == b.line && a.character < b.character)
 }
 
 ///|
@@ -4522,7 +4522,25 @@ fn format_inlay_hint_label(
   } else {
     (": ", val)
   }
-  let formatted = @codec.format_value(target_val)
+  let preview_limits : @eval.EvalLimits = {
+    ..limits,
+    max_output_bytes: if limits.max_output_bytes < 512 {
+      limits.max_output_bytes
+    } else {
+      512
+    },
+    max_eval_steps: if limits.max_eval_steps < 10000 {
+      limits.max_eval_steps
+    } else {
+      10000
+    },
+  }
+  let preview_budget = @eval.EvalBudget::new(preview_limits)
+  let formatted = match
+    @codec.format_value_with_budget(target_val, preview_budget) {
+    Ok(s) => s
+    Err(_) => return None
+  }
   match unwrap_constrained_val(target_val) {
     Struct(_) => if formatted.contains("\n") { return None }
     _ => ()
@@ -4611,7 +4629,9 @@ fn collect_inlay_hints_in_decls(
           match leaf {
             Some(fl) => {
               let label_range = unit.line_index.span_to_range(fl.label.span())
-              if ranges_overlap(label_range, range) && expr_is_hint_worthy(expr) {
+              if pos_le(range.start, label_range.end) &&
+                pos_lt(label_range.end, range.end) &&
+                expr_is_hint_worthy(expr) {
                 match lookup_eval_path(eval_root, cur_path) {
                   Some((val, _)) =>
                     match format_inlay_hint_label(val, limits) {

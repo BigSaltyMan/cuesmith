@@ -171,7 +171,7 @@ sub:    list.Slice(["a", "b", "c", "d"], 1, 3)     // ["b", "c"]
 | `math.Round` | `(x: number) -> int` | Function | Exact half-away-from-zero rounding on `Decimal` (matching Go `math.Round`), returned as `BigInt`. |
 | `math.Pow` | `(x: number, y: number) -> float` | Function | Exponentiation `x^y`: uses exact base-10 `Decimal::mul` fast exponentiation for integer exponents `0 <= y <= 256` within `DECIMAL_MAX_SCALE_OP` (`4096`), falling back to finite `Double` approximation converted to `Decimal` otherwise. Overflow, `NaN`, or negative base with non-integer exponent yields `InvalidOp`. |
 | `math.Sqrt` | `(x: number) -> float` | Function | Square root (finite `Double` approximation converted to `Decimal`). Negative `x` yields `InvalidOp`. |
-| `math.MultipleOf` | `(m: number) -> validator(number)` | Validator | Requires non-zero `m`. Uses exact `BigInt` modulo for `(Int, Int)` and exact `Decimal` (`coeff`/`exp`) integer scaling (scale diff bounded by `min(max_output_bytes, 4096)`) when either operand is `Float` — preserving arbitrary decimal precision without IEEE-754 rounding. |
+| `math.MultipleOf` | `(m: number) -> validator(number)` | Validator | Requires non-zero `m`. Uses exact `BigInt` modulo for `(Int, Int)` and exact GCD + `2`/`5` factor cancellation without constructing `10^delta` across normalized base-10 `Decimal`s (`[-100_000, 100_000]` exponent range, bounded by `EvalBudget` steps) when either operand is `Float` — preserving arbitrary decimal precision without IEEE-754 rounding. |
 
 ```cue
 import "math"

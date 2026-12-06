@@ -1526,3 +1526,41 @@ test "format_value_with_budget & export_json_value: exact BigInt digit pre-check
       )
   }
 }
+
+///|
+test "check_concrete: collapses disjunction when open-struct constraints validate identically" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let open_a = mk_struct([mk_field("a", int_val(1))])
+  let constrained_open = @eval.make_constrained(
+    open_a,
+    [@eval.ValidatorConstraint::MatchN(int_val(1), [open_a])],
+    budget,
+  )
+  let disj = @eval.make_disjunction(
+    [
+      { value: constrained_open, is_default: false, },
+      { value: open_a, is_default: false, },
+    ],
+    budget,
+  )
+  assert_eq(@codec.check_concrete(disj), Ok(open_a))
+  // Optional or Required or closed struct differences must still remain Incomplete
+  let open_with_opt = mk_struct([
+    mk_field("a", int_val(1)),
+    mk_field("b", int_val(2), constraint=Optional),
+  ])
+  let diff_disj = @eval.make_disjunction(
+    [
+      { value: open_a, is_default: false, },
+      { value: open_with_opt, is_default: false, },
+    ],
+    budget,
+  )
+  match @codec.check_concrete(diff_disj) {
+    Err(errs) => assert_eq(errs[0].kind, Incomplete)
+    Ok(v) =>
+      fail(
+        "expected Incomplete when optional field differs, got \{@codec.format_value(v)}",
+      )
+  }
+}
