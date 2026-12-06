@@ -63,21 +63,20 @@ moon publish
 - [ ] Verify isolated downstream consumption via `moon add BigSaltyMan/cuesmith` in a fresh temporary directory across all three targets (`wasm-gc`, `js`, `native`):
 
 ```sh
-mkdir -p /tmp/cuesmith-smoke && cd /tmp/cuesmith-smoke
-moon new --name smoke_check .
+cd /tmp && moon new cuesmith_smoke && cd cuesmith_smoke
 moon add BigSaltyMan/cuesmith
 ```
 
-Update `main.mbt` / `moon.pkg` to import `BigSaltyMan/cuesmith`, then verify:
+Update `cmd/main/main.mbt` / `cmd/main/moon.pkg` to import `BigSaltyMan/cuesmith`, then verify:
 
 ```sh
 moon check --deny-warn --target wasm-gc
 moon check --deny-warn --target js
 moon check --deny-warn --target native
-moon run --target wasm-gc .
+moon run --target wasm-gc cmd/main
 ```
 
-Remove `/tmp/cuesmith-smoke` after verification.
+Remove `/tmp/cuesmith_smoke` after verification.
 
 ## 5. Tag `v<X.Y.Z>` & Trigger GitHub Release Workflow
 

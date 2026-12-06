@@ -10,7 +10,7 @@ An offline, zero-backend browser studio powered by CueSmith compiled directly fr
    - Workspace-wide `cuesmith trim` with **Trim Equivalence Proof** (`subsumes` equivalence verification badge + unified diff) and guarded **Apply Trimmed** write-back.
 2. **Cross-Format Schema Diff & SARIF 2.1.0 Audit**:
    - Lattice-backed compatibility analysis (`diff_schemas_api`) across **OpenAPI 3.0/3.1**, **CUE**, and **JSON Schema** (`Auto`, `CUE`, `JSON Schema`, `OpenAPI`) with optional `-d Def` selection.
-   - Built-in presets (`OpenAPI 3.0 Breaking Change`, `CUE Schema Evolution`, `JSON Schema Draft 2020-12 Compat`), structured change severity table (`breaking`, `compatible`, `info`), and **Human Report** / **SARIF 2.1.0** toggle with one-click copy.
+   - Built-in presets (`OpenAPI 3.0 Breaking Change`, `CUE Schema Evolution`, `JSON Schema Draft 2020-12 Compat`), structured change severity table (`breaking`, `compatible`, `info`), and **Human Report** / **Markdown PR** / **SARIF 2.1.0** toggle with one-click copy.
 3. **Live `vet` & Export Workbench**:
    - Built-in templates for **Kubernetes Deployment**, **Microservice Config**, and **API Validation**.
    - Live validation of **JSON**, **YAML**, or **CUE** data against CUE schemas (with optional `-d #Def` target and `-e` expression extraction).

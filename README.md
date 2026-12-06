@@ -14,7 +14,7 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
 
 | Capability | Single-File CUE Port | Official Go `cue` CLI | CueSmith (`BigSaltyMan/cuesmith`) |
 | --- | --- | --- | --- |
-| **Runtime & Build Targets** | Single-target script / toy parser | Go runtime binary only (no MoonBit / `wasm-gc` / JS embedding) | **Pure 3-target MoonBit (`wasm-gc` / `js` / `native`)** — zero C runtime across all 10 library packages (only `moonbitlang/core`) |
+| **Runtime & Build Targets** | Single-target script / toy parser | Go runtime (binary / Go-Wasm playground; no zero-dep MoonBit `wasm-gc` / JS library embedding) | **Pure 3-target MoonBit (`wasm-gc` / `js` / `native`)** — zero C runtime across all 10 library packages (only `moonbitlang/core`) |
 | **Modules & Dependency Graph** | Single-file only; no `cue.mod` | Full `cue.mod` evaluation (no built-in Mermaid/DOT/JSON graph output) | **Sandboxed `cue.mod` + `:pkg` imports + `cuesmith graph`** (`mermaid` / `dot` / `json` + `--include-stdlib`) |
 | **Equivalence-Verified `trim`** | Not supported | `cue trim` (Go-only; no MoonBit library API) | **`cuesmith trim` with Post-Trim Equivalence Self-Proof** (re-parse + re-eval + bidirectional subsumption) |
 | **Cross-Format Schema Diff & CI Gates** | Not supported | Separate `vet`/`export`; no built-in cross-format `diff-schema` CI gate | **OpenAPI 3.0/3.1 + JSON Schema + CUE `diff-schema`** emitting **SARIF 2.1.0 & Markdown PR Summary** CI gates (`--fail-on-breaking`) |
@@ -237,18 +237,18 @@ fn demo_format_and_schema() -> Unit {
 | `@cuesmith.tokenize(source)` | Lex CUE source into `Array[@syntax.Token]` |
 | `@cuesmith.parse(source)` / `@cuesmith.parse_expr(source)` | Parse a CUE file (`@syntax.File`) or standalone expression (`@syntax.Expr`) |
 | `@cuesmith.format(source)` | Format CUE source canonically while preserving comments |
-| `@cuesmith.eval(source, limits?, tags~)` / `@cuesmith.eval_all(sources, limits?, tags~)` | Evaluate single or multi-file CUE into `@eval.Value` with all 14 supported stdlib packages and optional `@tag` injection |
-| `@cuesmith.eval_module_package(fs, target_dir, pkg_name?, expr?, cwd~, limits?)` | Resolve and evaluate a `cue.mod` package against a sandboxed `@modsys.ModuleFs` |
-| `@cuesmith.eval_memory_module(files, target_dir~, pkg_name?, expr?, limits?)` | Resolve and evaluate a multi-package `cue.mod` graph from in-memory `(path, source)` pairs |
-| `@cuesmith.subsumes(a, b, limits?, final_mode~, ignore_closed~)` | Check CUE lattice subsumption `b ⊑ a` (`a` subsumes `b`) with stdlib validators |
+| `@cuesmith.eval(source, limits?, tags?)` / `@cuesmith.eval_all(sources, limits?, tags?)` | Evaluate single or multi-file CUE into `@eval.Value` with all 14 supported stdlib packages and optional `@tag` injection |
+| `@cuesmith.eval_module_package(fs, target_dir, pkg_name?, expr?, cwd?, limits?)` | Resolve and evaluate a `cue.mod` package against a sandboxed `@modsys.ModuleFs` |
+| `@cuesmith.eval_memory_module(files, target_dir?, pkg_name?, expr?, limits?)` | Resolve and evaluate a multi-package `cue.mod` graph from in-memory `(path, source)` pairs |
+| `@cuesmith.subsumes(a, b, limits?, final_mode?, ignore_closed?)` | Check CUE lattice subsumption `b ⊑ a` (`a` subsumes `b`) with stdlib validators |
 | `@cuesmith.trim(source, path?, options?)` | Trim redundant concrete fields from a CUE source with post-trim equivalence self-proof |
 | `@cuesmith.trim_against_schema(schema, data, data_path?, options?)` | Trim redundant concrete fields from `data` against a read-only `schema` |
-| `@cuesmith.vet(schema, data, def_name?, limits?, tags~)` | Validate CUE data against a CUE schema and verify concreteness |
-| `@cuesmith.vet_json(schema, json_data, def_name?, limits?, tags~)` | Validate strict RFC 8259 JSON data against a CUE schema |
-| `@cuesmith.vet_yaml(schema, yaml_data, def_name?, limits?, tags~)` | Validate YAML 1.2 Core Schema data against a CUE schema |
-| `@cuesmith.vet_json_schema(schema_json, data, def_name?, is_yaml_data~, limits?, tags~)` | Validate strict JSON or YAML data directly against a Draft-07 / 2020-12 JSON Schema |
-| `@cuesmith.export_json(sources, limits?, indent?)` | Unify CUE sources and emit deterministic RFC 8259 JSON |
-| `@cuesmith.export_yaml(sources, limits?)` | Unify CUE sources and emit deterministic YAML 1.2 Core Schema |
+| `@cuesmith.vet(schema, data, def_name?, limits?, tags?)` | Validate CUE data against a CUE schema and verify concreteness |
+| `@cuesmith.vet_json(schema, json_data, def_name?, limits?, tags?)` | Validate strict RFC 8259 JSON data against a CUE schema |
+| `@cuesmith.vet_yaml(schema, yaml_data, def_name?, limits?, tags?)` | Validate YAML 1.2 Core Schema data against a CUE schema |
+| `@cuesmith.vet_json_schema(schema_json, data, def_name?, is_yaml_data?, limits?, tags?)` | Validate strict JSON or YAML data directly against a Draft-07 / 2020-12 JSON Schema |
+| `@cuesmith.export_json(sources, limits?, indent?, tags?)` | Unify CUE sources and emit deterministic RFC 8259 JSON |
+| `@cuesmith.export_yaml(sources, limits?, tags?)` | Unify CUE sources and emit deterministic YAML 1.2 Core Schema |
 | `@cuesmith.import_json_schema(schema_json, def_name?, limits?)` | Import JSON Schema Draft-07 / Draft 2020-12 into self-contained CUE |
 | `@cuesmith.import_openapi_schemas(source, schema_name?, limits?)` | Import OpenAPI 3.0 / 3.1 JSON or YAML `components.schemas` into CUE definitions |
 | `@cuesmith.export_json_schema(cue_source, def_name?, limits?, indent?)` | Export CUE definitions/values to JSON Schema Draft 2020-12 |
@@ -256,7 +256,7 @@ fn demo_format_and_schema() -> Unit {
 | `@cuesmith.diff_schema_values(old_val, new_val, old_label?, new_label?, limits?)` | Compare two evaluated `@eval.Value` schemas for backward compatibility (`@compat.CompatReport`) |
 | `@cuesmith.format_compat_text(report)` / `format_compat_json(report, indent?)` | Render a `@compat.CompatReport` as human text or deterministic JSON |
 | `@cuesmith.format_compat_markdown(report)` / `format_compat_sarif(report, indent?)` | Render a `@compat.CompatReport` as a GitHub-Flavored Markdown PR summary or SARIF 2.1.0 |
-| `@cuesmith.dep_graph_package(fs, target_dir, pkg_name?, include_stdlib?, limits?)` / `dep_graph_memory(files, target_dir~, ...)` | Resolve and build a `@modsys.PackageDepGraph` from `ModuleFs` or in-memory files |
+| `@cuesmith.dep_graph_package(fs, target_dir, pkg_name?, cwd?, include_stdlib?, limits?)` / `dep_graph_memory(files, target_dir?, pkg_name?, include_stdlib?, limits?)` | Resolve and build a `@modsys.PackageDepGraph` from `ModuleFs` or in-memory files |
 | `@cuesmith.format_dep_graph_mermaid(graph)` / `format_dep_graph_dot(graph)` / `format_dep_graph_json(graph, indent?)` | Format a `@modsys.PackageDepGraph` as Mermaid `graph TD`, Graphviz DOT, or RFC 8259 JSON |
 | `@cuesmith.format_value(val)` | Render an evaluated `@eval.Value` as canonical CUE text |
 
@@ -321,7 +321,7 @@ Core subcommands (see the full [CLI Reference](https://github.com/BigSaltyMan/cu
 
 ## Zero-Backend CueSmith Web IDE
 
-- **Live GitHub Pages Demo:** [`https://bigsaltyman.github.io/cuesmith/`](https://bigsaltyman.github.io/cuesmith/) — deployed automatically on every push to `master` by [`.github/workflows/pages.yml`](https://github.com/BigSaltyMan/cuesmith/blob/master/.github/workflows/pages.yml) once GitHub Pages **Source = GitHub Actions** is enabled in repository settings.
+- **Live GitHub Pages Demo:** [`https://bigsaltyman.github.io/cuesmith/`](https://bigsaltyman.github.io/cuesmith/) — deployed automatically on every push to `master` by [`.github/workflows/pages.yml`](https://github.com/BigSaltyMan/cuesmith/blob/master/.github/workflows/pages.yml) (live static bundle built directly from `cmd/studio`).
 
 Build the offline static 5-view studio bundle locally into `_build/web-ide/` (compiles `cmd/studio`'s 13 JS ESM exports and assembles HTML/CSS/Worker assets with zero CDN dependencies):
 

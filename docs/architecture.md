@@ -376,10 +376,10 @@ CueSmith implements multi-file package aggregation, `cue.mod/module.cue` module 
 The `trim` package removes redundant concrete fields from CUE sources while guaranteeing semantic equivalence on every accepted edit:
 
 - **Public APIs (`trim/pkg.generated.mbti`)**:
-  - `trim_source(source, path~, options~) -> Result[TrimFileResult, Array[TrimError]]`
-  - `trim_against_schema(schema, data, data_path~, options~) -> Result[TrimFileResult, Array[TrimError]]`
-  - `trim_sources(sources, readonly_sources~, package_deps~, options~) -> Result[TrimResult, Array[TrimError]]`
-  - `trim_package(fs, target_dir, pkg_name?, cwd~, options~, mod_limits?) -> Result[TrimResult, Array[TrimError]]` (treats target-directory files as writable and ancestor-inherited files + imported dependencies as read-only context)
+  - `trim_source(source, path?, options?) -> Result[TrimFileResult, Array[TrimError]]`
+  - `trim_against_schema(schema, data, data_path?, options?) -> Result[TrimFileResult, Array[TrimError]]`
+  - `trim_sources(sources, readonly_sources?, package_deps?, options?) -> Result[TrimResult, Array[TrimError]]`
+  - `trim_package(fs, target_dir, pkg_name?, cwd?, options?, mod_limits?) -> Result[TrimResult, Array[TrimError]]` (treats target-directory files as writable and ancestor-inherited files + imported dependencies as read-only context)
   - `unified_diff(path, original, trimmed) -> String` (deterministic `--- a/<path>` / `+++ b/<path>` unified diff)
   - `TrimOptions { max_probes : Int32, limits : @eval.EvalLimits }` (`DEFAULT_MAX_TRIM_PROBES = 256`), `TrimError` / `TrimErrorKind`, `TrimFileResult`, `TrimResult`, plus root facade wrappers `@cuesmith.trim` and `@cuesmith.trim_against_schema`.
 - **Fail-Closed Parse, Initial Eval & Probe Loop**:
@@ -400,10 +400,10 @@ The `compat` package (`compat/compat.mbt`, `compat/pkg.generated.mbti`) implemen
 
 - **Public Types & Entrypoints**:
   - `SchemaFormat` (`Auto`, `Cue`, `JsonSchema`, `OpenApi`), `ChangeSeverity` (`Breaking`, `Compatible`, `Info`), `ChangeKind` (22 fine-grained variants mapped deterministically to rule IDs `CS001`–`CS022`: `RequiredFieldAdded`..`ValueNarrowed` as `Breaking`, `OptionalFieldAdded`..`ValueWidened` as `Compatible`), `SchemaChange`, `CompatReport`, `DiffOptions` (`DiffOptions::default()`).
-  - `diff_schemas(old_source, new_source, options~) -> Result[CompatReport, Array[@eval.CueError]]`
-  - `diff_values(old_val, new_val, old_label~, new_label~, limits?) -> Result[CompatReport, Array[@eval.CueError]]`
-  - `diff_packages(fs, old_dir, new_dir, def_name?, old_pkg?, new_pkg?, cwd~, limits?) -> Result[CompatReport, Array[@eval.CueError]]`
-  - `format_text(report)`, `format_json(report, indent~)`, `format_markdown(report)`, and `format_sarif(report, indent~)`.
+  - `diff_schemas(old_source, new_source, options?) -> Result[CompatReport, Array[@eval.CueError]]`
+  - `diff_values(old_val, new_val, old_label?, new_label?, limits?) -> Result[CompatReport, Array[@eval.CueError]]`
+  - `diff_packages(fs, old_dir, new_dir, def_name?, old_pkg?, new_pkg?, cwd?, limits?) -> Result[CompatReport, Array[@eval.CueError]]`
+  - `format_text(report)`, `format_json(report, indent?)`, `format_markdown(report)`, and `format_sarif(report, indent?)`.
 - **Backward-Compatibility Soundness Invariant (`@eval.subsumes`)**:
   - At every compared schema node and at the root, `new_val` is backward-compatible with `old_val` iff `@eval.subsumes_with_options(new_val, old_val, budget, validator?)` returns `Ok(true)` (meaning every instance valid under `old_val` remains valid under `new_val`).
   - Recursively classifies structural differences across `Struct` (required/optional fields, `StructClosed`/`StructOpened`, pattern constraints), `List` (`ListLengthTightened`, `ListWidened`, elementwise diffs), `Disjunction` (`EnumValueRemoved`, `EnumValueAdded`, nullable pairs, `DefaultChanged`), `NumKind`/`StringKind`/`BytesKind` bounds & regexes, and `Constrained` validators.
@@ -425,7 +425,7 @@ The `lsp` package (`BigSaltyMan/cuesmith/lsp`, `lsp/pkg.generated.mbti`) impleme
 1. **Position, UTF-16 Offsets & URI Normalization (`lsp/position.mbt`)**:
    - `LspPosition` (0-based `line`, 0-based UTF-16 `character`) and `LspRange`.
    - `LineIndex::new(source)` precomputes UTF-8 byte offsets and UTF-16 code-unit offsets per line (handling `\n` and `\r\n`), converting `@syntax.Span` (`offset_to_position`, `span_to_range`) and cursor positions (`position_to_offset`, `position_to_utf16_offset`) with supplementary Unicode scalar surrogate-pair accounting (code points `>= 0x10000` count as 2 UTF-16 code units) and non-panicking out-of-range clamping.
-   - `apply_text_change(source, range?, new_text)` applies both full-document (`None`) and incremental UTF-16 range (`Some(r)`) edits.
+   - `apply_text_change(source, range : LspRange?, new_text)` applies both full-document (positional `None`) and incremental UTF-16 range (`Some(r)`) edits.
    - `uri_to_path` and `path_to_uri` decode/encode `%XX`, normalize `file:///D:/...`, `file://localhost/...`, and Windows backslashes, while passing virtual non-`file://` URIs (such as `inmemory:///...`) through unchanged.
 2. **Bounded Transport Framing & Strict JSON (`lsp/jsonrpc.mbt`)**:
    - `FrameReader` buffers arbitrary byte chunks (down to 1-byte reads and split multi-byte UTF-8 sequences), scans `\r\n\r\n` headers up to `DEFAULT_MAX_HEADER_BYTES = 8192`, validates case-insensitive `Content-Length` up to `DEFAULT_MAX_FRAME_BYTES = 4194304` (4 MiB), rejects negative/non-digit/overflow/conflicting headers, and decodes payload bytes with strict UTF-8 validation (`LspTransportError`). `encode_frame` emits `Content-Length: <utf8_bytes>\r\n\r\n` frames.

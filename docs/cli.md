@@ -39,7 +39,7 @@ General synopsis:
 cuesmith <command> [flags] [inputs...]
 ```
 
-All subcommands accept `-h` / `--help`, `--flag=value` syntax, and `--` to terminate flag parsing before positional file or package paths.
+Flag-bearing subcommands accept `-h` / `--help`, `--flag=value` syntax, and (where file/package inputs are accepted) `--` to terminate flag parsing (`help [COMMAND]` prints general or subcommand help; `version` and `help` reject unexpected flags or `--` tokens with exit code `2`).
 
 ### Directory & Module Package Targets (`cue.mod`)
 

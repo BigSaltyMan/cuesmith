@@ -14,7 +14,7 @@
 
 | 核心能力 | 单文件 CUE 移植 | 官方 Go `cue` CLI | CueSmith (`BigSaltyMan/cuesmith`) |
 | --- | --- | --- | --- |
-| **运行时与构建目标** | 单一目标脚本 / 玩具解析器 | 仅 Go 运行时二进制（无 MoonBit / `wasm-gc` / JS 库嵌入） | **纯三端 MoonBit（`wasm-gc` / `js` / `native`）**——全部 10 个库包零 C 运行时依赖（仅依赖 `moonbitlang/core`） |
+| **运行时与构建目标** | 单一目标脚本 / 玩具解析器 | 依赖 Go 运行时（原生二进制 / Go-Wasm Playground；无零依赖 MoonBit `wasm-gc` / JS 库嵌入） | **纯三端 MoonBit（`wasm-gc` / `js` / `native`）**——全部 10 个库包零 C 运行时依赖（仅依赖 `moonbitlang/core`） |
 | **模块系统与依赖图** | 仅单文件；无 `cue.mod` 支持 | 完整 `cue.mod` 求值（无内置 Mermaid/DOT/JSON 依赖图导出） | **沙箱化 `cue.mod` + `:pkg` 跨包导入 + `cuesmith graph`**（`mermaid` / `dot` / `json` + `--include-stdlib`） |
 | **等价自证 `trim`** | 不支持 | `cue trim`（仅 Go 工具；无纯 MoonBit 库 API） | **`cuesmith trim` + 强制裁剪后等价自证**（重解析 + 重求值 + 双向 `subsumes` 证明） |
 | **跨格式 Schema Diff 与 CI 门禁** | 不支持 | 分散调用 `vet`/`export`；无内置跨格式 `diff-schema` 门禁 | **OpenAPI 3.0/3.1 + JSON Schema + CUE `diff-schema`**，直接输出 **SARIF 2.1.0 与 Markdown PR 摘要** CI 门禁（`--fail-on-breaking`） |
@@ -237,18 +237,18 @@ fn demo_format_and_schema() -> Unit {
 | `@cuesmith.tokenize(source)` | 将 CUE 源码词法分析为 `Array[@syntax.Token]` |
 | `@cuesmith.parse(source)` / `@cuesmith.parse_expr(source)` | 解析完整 CUE 文件（`@syntax.File`）或独立表达式（`@syntax.Expr`） |
 | `@cuesmith.format(source)` | 保留注释的规范 CUE 源码格式化 |
-| `@cuesmith.eval(source, limits?, tags~)` / `@cuesmith.eval_all(sources, limits?, tags~)` | 在全部 14 个支持的标准库包环境下求值单文件或多文件 CUE（支持确定性 `@tag` 注入） |
-| `@cuesmith.eval_module_package(fs, target_dir, pkg_name?, expr?, cwd~, limits?)` | 基于沙箱化 `@modsys.ModuleFs` 解析并求值 `cue.mod` 包 |
-| `@cuesmith.eval_memory_module(files, target_dir~, pkg_name?, expr?, limits?)` | 从内存 `(path, source)` 列表解析并求值多包 `cue.mod` 模块图 |
-| `@cuesmith.subsumes(a, b, limits?, final_mode~, ignore_closed~)` | 判定 CUE 值格包含关系 `b ⊑ a`（`a` 包含 `b`）并附加标准库校验器 |
+| `@cuesmith.eval(source, limits?, tags?)` / `@cuesmith.eval_all(sources, limits?, tags?)` | 在全部 14 个支持的标准库包环境下求值单文件或多文件 CUE（支持确定性 `@tag` 注入） |
+| `@cuesmith.eval_module_package(fs, target_dir, pkg_name?, expr?, cwd?, limits?)` | 基于沙箱化 `@modsys.ModuleFs` 解析并求值 `cue.mod` 包 |
+| `@cuesmith.eval_memory_module(files, target_dir?, pkg_name?, expr?, limits?)` | 从内存 `(path, source)` 列表解析并求值多包 `cue.mod` 模块图 |
+| `@cuesmith.subsumes(a, b, limits?, final_mode?, ignore_closed?)` | 判定 CUE 值格包含关系 `b ⊑ a`（`a` 包含 `b`）并附加标准库校验器 |
 | `@cuesmith.trim(source, path?, options?)` | 移除单个 CUE 源码中的冗余具体字段并执行等价自证 |
 | `@cuesmith.trim_against_schema(schema, data, data_path?, options?)` | 以只读 `schema` 为基准裁剪 `data` 中的冗余具体字段并自证等价 |
-| `@cuesmith.vet(schema, data, def_name?, limits?, tags~)` | 按 CUE Schema 校验 CUE 数据并检查具体性 |
-| `@cuesmith.vet_json(schema, json_data, def_name?, limits?, tags~)` | 按 CUE Schema 校验严格 RFC 8259 JSON 数据 |
-| `@cuesmith.vet_yaml(schema, yaml_data, def_name?, limits?, tags~)` | 按 CUE Schema 校验 YAML 1.2 Core Schema 数据 |
-| `@cuesmith.vet_json_schema(schema_json, data, def_name?, is_yaml_data~, limits?, tags~)` | 直接使用 Draft-07 / Draft 2020-12 JSON Schema 校验严格 JSON 或 YAML 数据 |
-| `@cuesmith.export_json(sources, limits?, indent?)` | 统一多个 CUE 源码并导出确定性 RFC 8259 JSON |
-| `@cuesmith.export_yaml(sources, limits?)` | 统一多个 CUE 源码并导出确定性 YAML 1.2 Core Schema |
+| `@cuesmith.vet(schema, data, def_name?, limits?, tags?)` | 按 CUE Schema 校验 CUE 数据并检查具体性 |
+| `@cuesmith.vet_json(schema, json_data, def_name?, limits?, tags?)` | 按 CUE Schema 校验严格 RFC 8259 JSON 数据 |
+| `@cuesmith.vet_yaml(schema, yaml_data, def_name?, limits?, tags?)` | 按 CUE Schema 校验 YAML 1.2 Core Schema 数据 |
+| `@cuesmith.vet_json_schema(schema_json, data, def_name?, is_yaml_data?, limits?, tags?)` | 直接使用 Draft-07 / Draft 2020-12 JSON Schema 校验严格 JSON 或 YAML 数据 |
+| `@cuesmith.export_json(sources, limits?, indent?, tags?)` | 统一多个 CUE 源码并导出确定性 RFC 8259 JSON |
+| `@cuesmith.export_yaml(sources, limits?, tags?)` | 统一多个 CUE 源码并导出确定性 YAML 1.2 Core Schema |
 | `@cuesmith.import_json_schema(schema_json, def_name?, limits?)` | 将 JSON Schema Draft-07 / Draft 2020-12 导入为自包含 CUE |
 | `@cuesmith.import_openapi_schemas(source, schema_name?, limits?)` | 将 OpenAPI 3.0 / 3.1 JSON 或 YAML `components.schemas` 编译为 CUE 定义 |
 | `@cuesmith.export_json_schema(cue_source, def_name?, limits?, indent?)` | 将 CUE 定义或值导出为 JSON Schema Draft 2020-12 |
@@ -256,7 +256,7 @@ fn demo_format_and_schema() -> Unit {
 | `@cuesmith.diff_schema_values(old_val, new_val, old_label?, new_label?, limits?)` | 比对两个已求值的 `@eval.Value` Schema 并返回 `@compat.CompatReport` |
 | `@cuesmith.format_compat_text(report)` / `format_compat_json(report, indent?)` | 将 `@compat.CompatReport` 渲染为人类可读报告或确定性 JSON |
 | `@cuesmith.format_compat_markdown(report)` / `format_compat_sarif(report, indent?)` | 将 `@compat.CompatReport` 渲染为 GitHub-Flavored Markdown PR 摘要或 SARIF 2.1.0 |
-| `@cuesmith.dep_graph_package(fs, target_dir, pkg_name?, include_stdlib?, limits?)` / `dep_graph_memory(files, target_dir~, ...)` | 从 `@modsys.ModuleFs` 或内存文件映射解析并构建 `@modsys.PackageDepGraph` |
+| `@cuesmith.dep_graph_package(fs, target_dir, pkg_name?, cwd?, include_stdlib?, limits?)` / `dep_graph_memory(files, target_dir?, pkg_name?, include_stdlib?, limits?)` | 从 `@modsys.ModuleFs` 或内存文件映射解析并构建 `@modsys.PackageDepGraph` |
 | `@cuesmith.format_dep_graph_mermaid(graph)` / `format_dep_graph_dot(graph)` / `format_dep_graph_json(graph, indent?)` | 将 `@modsys.PackageDepGraph` 渲染为 Mermaid `graph TD`、Graphviz DOT 或 RFC 8259 JSON |
 | `@cuesmith.format_value(val)` | 将求值结果 `@eval.Value` 渲染为规范 CUE 文本 |
 
@@ -321,7 +321,7 @@ $BIN = (python scripts/build_cli.py).Trim()
 
 ## 零后端浏览器 CueSmith Web IDE
 
-- **GitHub Pages 在线体验：** [`https://bigsaltyman.github.io/cuesmith/`](https://bigsaltyman.github.io/cuesmith/) —— 在仓库 Settings → Pages 将 **Source** 设为 **GitHub Actions** 后，[`.github/workflows/pages.yml`](https://github.com/BigSaltyMan/cuesmith/blob/master/.github/workflows/pages.yml) 会在每次推送到 `master` 时自动构建并发布静态 Web IDE。
+- **GitHub Pages 在线体验：** [`https://bigsaltyman.github.io/cuesmith/`](https://bigsaltyman.github.io/cuesmith/) —— 由 [`.github/workflows/pages.yml`](https://github.com/BigSaltyMan/cuesmith/blob/master/.github/workflows/pages.yml) 在每次推送到 `master` 时自动从 `cmd/studio` 构建并部署静态 Web IDE。
 
 在本地将 `cmd/studio` 的 13 个 JS ESM 导出编译并打包至 `_build/web-ide/`（5 视图工作室，完全离线，无任何外部 CDN 请求）：
 
