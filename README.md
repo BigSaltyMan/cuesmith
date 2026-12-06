@@ -4,9 +4,9 @@
 
 Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** — a typed configuration, validation, and data constraint language toolchain built on a mathematical value lattice with **zero external library dependencies** beyond `moonbitlang/core`.
 
-> **Release Status (`v0.2.0` — `mooncakes.io`, GitHub Releases & GitHub Pages)**
+> **Release Status (`v0.2.1` — `mooncakes.io`, GitHub Releases & GitHub Pages)**
 >
-> `BigSaltyMan/cuesmith@0.2.0` targets [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`), with 4-platform native CLI archives on [GitHub Releases (`v0.2.0`)](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.2.0) and the zero-backend Web IDE live at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). All 10 library packages pass strict 3-target (`wasm-gc`, `js`, `native`) checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests alongside full native CLI, LSP E2E, Web IDE, `cue v0.12.1` differential oracle, and `Unicode-3.0`/`Apache-2.0` release audits.
+> `BigSaltyMan/cuesmith@0.2.1` targets [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`), with 4-platform native CLI archives on [GitHub Releases (`v0.2.1`)](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.2.1) and the zero-backend Web IDE live at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). All 10 library packages pass strict 3-target (`wasm-gc`, `js`, `native`) checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests alongside full native CLI, LSP E2E, Web IDE, `cue v0.12.1` differential oracle, and `Unicode-3.0`/`Apache-2.0` release audits.
 
 ---
 
@@ -19,7 +19,7 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
 | **Equivalence-Verified `trim`** | Not supported | `cue trim` (Go-only; no MoonBit library API) | **`cuesmith trim` with Post-Trim Equivalence Self-Proof** (re-parse + re-eval + bidirectional subsumption) |
 | **Cross-Format Schema Diff & CI Gates** | Not supported | Separate `vet`/`export`; no built-in cross-format `diff-schema` CI gate | **OpenAPI 3.0/3.1 + JSON Schema + CUE `diff-schema`** emitting **SARIF 2.1.0 & Markdown PR Summary** CI gates (`--fail-on-breaking`) |
 | **LSP 3.17 & Zero-Backend IDE** | None | Go `cue lsp` (native only; no browser Web Worker IDE) | **Single pure-MoonBit LSP 3.17 core** powering BOTH native `cuesmith lsp` (VS Code / Neovim) AND zero-backend Web Worker **[CueSmith Web IDE](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)** |
-| **Regex & Differential Oracle** | Host regex / ad-hoc tests | Reference implementation (`cue v0.12.1`) | **Linear-time RE2 Thompson NFA + UCD 16.0.0** (zero ReDoS) + **312-vector differential oracle** against `cue v0.12.1` |
+| **Regex & Differential Oracle** | Host regex / ad-hoc tests | Reference implementation (`cue v0.12.1`) | **Linear-time RE2-style Thompson NFA + UCD 16.0.0** (zero ReDoS) + **312-vector differential oracle** (`286` `common` matching `cue v0.12.1`, `22` `cuesmith_ext`, `4` `known_diff`) |
 
 ### 30-Second Flagship CLI Showcase
 
@@ -64,13 +64,13 @@ All **10** library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `codec`, 
 - **Equivalence-Verified Trimming (`trim`)**
   - Removes redundant concrete fields implied by schemas, defaults, patterns, or comprehensions across single files, schema+data pairs, multi-file sets, and `cue.mod` packages (`trim_source`, `trim_against_schema`, `trim_sources`, `trim_package`, `unified_diff`, `TrimOptions`).
   - Enforces a Duplicate Concrete Sibling Guard, conservative `#Def`/`_hidden`/`?`/`!`/`@attr`/`& {}` preservation, comment-preserving formatting, and a mandatory fail-closed Post-Trim Equivalence Self-Proof (re-parse + re-eval + bidirectional subsumption).
-- **Linear-Time RE2 NFA Regex Engine (`UCD 16.0.0`)**
-  - Pure-MoonBit Thompson NFA (`O(states * chars)`) with zero catastrophic backtracking, backed by SHA-256-verified Unicode 16.0.0 tables (`eval/regex_unicode.mbt`): Simple Case Folding (`C+S`), all 39 General Categories, all 171 Unicode Scripts, and `\p{^...}` / `\P{^...}` negation.
+- **Linear-Time RE2-Style NFA Regex Engine (`UCD 16.0.0`)**
+  - Pure-MoonBit Thompson NFA (`O(states * chars)`) with zero catastrophic backtracking, backed by SHA-256-verified Unicode 16.0.0 tables (`eval/regex_unicode.mbt`): Simple Case Folding (`C+S`), all 37 General Categories (`30` subcategories + `7` major categories) plus `ASCII`/`Any` (`39` property entries), all 171 Unicode Scripts, `\p{^...}` / `\P{^...}` negation, and `(?i)`/`(?m)`/`(?s)` inline flags.
 - **9 Global Built-ins & 14 Standard Library Packages (`builtins`)**
   - Global built-ins: `len`, `close`, `and`, `or`, `div`, `mod`, `quo`, `rem`, `matchN`.
   - Standard library: `strings`, `list` (including `list.MatchN`), `math`, `struct`, `regexp`, `encoding/json`, `encoding/yaml`, `encoding/base64`, `encoding/hex`, `encoding/csv`, `net`, `time`, `strconv`, and `path`.
 - **Validation, Codecs, JSON Schema & OpenAPI 3.0/3.1 (`codec`)**
-  - Strict RFC 8259 JSON (`vet_json`, `export_json`), single-document YAML 1.2 Core Schema (`vet_yaml`, `export_yaml`), concreteness checking (`check_concrete`), canonical evaluated-value formatting (`format_value`), fail-closed **JSON Schema Draft-07 / Draft 2020-12 import** (`import_json_schema`, supporting exact `Decimal` bounds/`multipleOf`, `propertyNames`, `contains`/`minContains`/`maxContains`, Draft 2020-12 `dependentRequired`/`dependentSchemas`, Draft-07 `dependencies`, and `if`/`then`/`else` conditionals), fail-closed **Draft 2020-12 reverse export** (`export_json_schema` for the lossless CUE subset, rejecting `propertyNames`/`list.MatchN`/`matchN != 0|1|>=1`/`Bytes`/lexicographic string bounds), and fail-closed **OpenAPI 3.0 / 3.1 JSON & YAML** `components.schemas` compilation (`codec/openapi.mbt`: `is_openapi_document`, `import_openapi_schemas`, `import_openapi_schema_map`, normalizing `nullable` per OpenAPI 3.0.3 `type`-scoped semantics, boolean `exclusiveMinimum`/`exclusiveMaximum`, and `#/components/schemas/...` `$ref`s), plus direct JSON Schema / OpenAPI data validation via `@cuesmith.vet_json_schema` / `cuesmith vet --schema-format`. See [Language Support Matrix & Target Compatibility Scope](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) for the full compatibility profile, final delivery roadmap, and remaining fail-closed boundaries.
+  - Strict RFC 8259 JSON (`vet_json`, `export_json`), single-document YAML 1.2 Core Schema (`vet_yaml`, `export_yaml`), concreteness checking (`check_concrete`), canonical evaluated-value formatting (`format_value`), fail-closed **JSON Schema Draft-07 / Draft 2020-12 import** (`import_json_schema`, supporting exact `Decimal` bounds/`multipleOf` within `|exp| <= 1000`, `propertyNames`, `contains`/`minContains`/`maxContains`, Draft 2020-12 `dependentRequired`/`dependentSchemas`, Draft-07 `dependencies`, and `if`/`then`/`else` conditionals), fail-closed **Draft 2020-12 reverse export** (`export_json_schema` for the lossless CUE subset only, rejecting `propertyNames`/`list.MatchN`/`matchN != 0|1|>=1`/`Bytes`/lexicographic string bounds), and fail-closed **OpenAPI 3.0 / 3.1 JSON & YAML import-only** `components.schemas` compilation (`codec/openapi.mbt`: `is_openapi_document`, `import_openapi_schemas`, `import_openapi_schema_map`, normalizing `nullable` per OpenAPI 3.0.3 `type`-scoped semantics, boolean `exclusiveMinimum`/`exclusiveMaximum`, and `#/components/schemas/...` `$ref`s), plus direct JSON Schema / OpenAPI data validation via `@cuesmith.vet_json_schema` / `cuesmith vet --schema-format`. See [Language Support Matrix & Target Compatibility Scope](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) for dialect-split compatibility tables, delivery roadmap, and fail-closed boundaries.
 - **Schema Compatibility, Markdown PR Summary & SARIF 2.1.0 Gate (`compat`)**
   - Subsumes-backed backward-compatibility analyzer (`diff_schemas`, `diff_values`, `diff_packages`, `format_text`, `format_json`, `format_markdown` GFM PR summary, `format_sarif` SARIF 2.1.0, `SchemaFormat`, `ChangeSeverity`, `ChangeKind` `CS001`–`CS022`) across CUE, JSON Schema, OpenAPI 3.0/3.1, and `cue.mod` package directories, enforcing the soundness invariant tied to `@eval.subsumes`.
 - **Module System, Cross-Package Imports & Dependency Graph (`modsys`)**
@@ -92,13 +92,13 @@ All **10** library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `codec`, 
 
 ## Installation
 
-Install the latest `v0.2.0` package directly from [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith):
+Install the latest `v0.2.1` package directly from [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith):
 
 ```sh
 moon add BigSaltyMan/cuesmith
 ```
 
-For local source development against an unreleased checkout, you can also link a cloned repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.2.0` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup):
+For local source development against an unreleased checkout, you can also link a cloned repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.2.1` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup):
 
 ```toml
 # moon.pkg
@@ -183,7 +183,7 @@ fn demo_vet_and_export() -> Unit {
 }
 ```
 
-### 2. Format CUE (`format`) and Convert JSON Schema ↔ CUE (`import_json_schema`, `export_json_schema`)
+### 2. Format CUE (`format`), Import JSON Schema (Draft-07/2020-12), and Export Draft 2020-12 (`import_json_schema`, `export_json_schema`)
 
 ```moonbit
 ///|
@@ -298,7 +298,7 @@ Core subcommands (see the full [CLI Reference](https://github.com/BigSaltyMan/cu
 # Trim redundant concrete fields (--diff to preview, --check for CI, -w for atomic in-place write)
 "$BIN" trim --diff examples/k8s-template/base.cue examples/k8s-template/prod.cue
 
-# Bidirectional JSON Schema <-> CUE conversion
+# JSON Schema forward import (Draft-07/2020-12) and Draft 2020-12 reverse export (lossless subset)
 "$BIN" import-schema examples/json-schema-import/service.schema.json -d "#Service" -o /tmp/service.cue
 "$BIN" vet -d "#Service" /tmp/service.cue examples/json-schema-import/valid.json
 "$BIN" export-schema -d "#Service" /tmp/service.cue
@@ -330,7 +330,7 @@ python3 scripts/build_studio.py
 python3 -m http.server 8080 --directory _build/web-ide
 ```
 
-Open `http://127.0.0.1:8080/` in any modern browser to explore the Multi-File `cue.mod` IDE (LSP 3.17, Post-Trim Diff/Equivalence Proof, and Interactive SVG / Mermaid / DOT / JSON Package Dependency Graph with click-to-jump and `Include stdlib`), Schema Diff (Human Report / Markdown PR / SARIF 2.1.0 Audit), Live `vet` & Export, 5-State Lattice Inspector, and JSON Schema ↔ CUE + Guardrail Stress Lab inside a Module Web Worker. See [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) for details and automated Node ESM verification (`python3 scripts/test_studio.py`).
+Open `http://127.0.0.1:8080/` in any modern browser to explore the Multi-File `cue.mod` IDE (LSP 3.17, Post-Trim Diff/Equivalence Proof, and Interactive SVG / Mermaid / DOT / JSON Package Dependency Graph with click-to-jump and `Include stdlib`), Schema Diff (Human Report / Markdown PR / SARIF 2.1.0 Audit), Live `vet` & Export, 5-State Lattice Inspector, and JSON Schema (`import` Draft-07/2020-12 / `export` Draft 2020-12) + Guardrail Stress Lab inside a Module Web Worker. See [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide) for details and automated Node ESM verification (`python3 scripts/test_studio.py`).
 
 ![CueSmith Web IDE — Multi-File LSP 3.17 Editor & Interactive Package Dependency Graph](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/assets/web-ide-ide.png?raw=true)
 

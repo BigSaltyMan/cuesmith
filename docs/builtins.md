@@ -37,7 +37,7 @@ Global built-ins are available in every CUE file without an `import` statement. 
 | `len(x)` | `(string \| bytes \| [..._] \| {...}) -> int` | Returns the UTF-8 **byte length** for `string`, byte count for `bytes`, element count for a closed `list` (open lists yield `Incomplete`), or the count of regular non-optional fields (normal + required `!`; excludes optional `?`, hidden `_`, definitions `#`, and hidden definitions `_#`) for a `struct`. |
 | `close(x)` | `(_) -> _` | Recursively closes all regular structs inside `x` (including nested structs inside lists, disjunctions, pattern value constraints, and constrained values). Structs containing an explicit `...` remain open; definitions (`#Def`) and hidden fields (`_x`) are left untouched. |
 | `and(list)` | `([..._]) -> _` | Unifies every element of a closed list left-to-right starting from `_` (`Top`). `and([])` evaluates to `_`. Open lists return `Incomplete`. |
-| `or(list)` | `([..._]) -> _` | Builds an unmarked disjunction `e1 \| e2 \| ...` from a closed list. `or([])` evaluates to `_|_` (`ValueConflict`: empty disjunction). Open lists return `Incomplete`. |
+| `or(list)` | `([..._]) -> _` | Builds an unmarked disjunction `e1 \| e2 \| ...` from a closed list. `or([])` evaluates to `_\|_` (`ValueConflict`: empty disjunction). Open lists return `Incomplete`. |
 | `div(a, b)` | `(int, int) -> int` | Euclidean integer division (`b != 0`) paired with `mod(a, b)` such that `a == b * div(a, b) + mod(a, b)` and `0 <= mod(a, b) < \|b\|`. Also available as infix `a div b`. |
 | `mod(a, b)` | `(int, int) -> int` | Non-negative Euclidean integer remainder (`0 <= r < \|b\|`). Also available as infix `a mod b`. |
 | `quo(a, b)` | `(int, int) -> int` | Truncated integer division toward zero (`b != 0`) paired with `rem(a, b)` such that `a == b * quo(a, b) + rem(a, b)`. Also available as infix `a quo b`. |
@@ -212,7 +212,7 @@ Uses CueSmith's pure-MoonBit RE2-compatible Thompson NFA engine (`eval/regex.mbt
 | Symbol | Signature | Kind | Semantics & Notes |
 | --- | --- | --- | --- |
 | `regexp.Match` | `(pattern: string, s: string) -> bool` | Function | Unanchored substring match of `pattern` against `s` (use `^...$` for full-string match). |
-| `regexp.Find` | `(pattern: string, s: string) -> string` | Function | Returns the leftmost-first match substring, or `_|_` (`ValueConflict: "no match"`) if unmatched. |
+| `regexp.Find` | `(pattern: string, s: string) -> string` | Function | Returns the leftmost-first match substring, or `_\|_` (`ValueConflict: "no match"`) if unmatched. |
 | `regexp.Valid` | `validator(string)` / `(pattern: string) -> true \| _\|_` | Validator & Function | Bare validator (`regexp.Valid`) or 1-arg call validating that `pattern` compiles under CueSmith's RE2 NFA compiler. |
 
 ```cue
@@ -233,7 +233,7 @@ token:    regexp.Find("[0-9]+", "release-2026-rc1") // "2026"
 | --- | --- | --- | --- |
 | `encoding/json.Marshal` | `(v: _) -> string` | Function | Concretizes `v` and serializes compact deterministic RFC 8259 JSON (sorted object keys; `bytes` encoded as standard base64 strings). |
 | `encoding/json.Unmarshal` | `(data: string \| bytes) -> _` | Function | Parses strict RFC 8259 JSON (`bytes` decoded as strict UTF-8). Rejects comments, trailing commas, unquoted keys, and non-finite numbers. Duplicate object keys unify under CUE lattice rules. |
-| `encoding/json.Validate` | `(schema: _) -> validator(string \| bytes)` / `(data: string \| bytes, schema: _) -> true \| _\|_` | Validator & Function | 1-arg form returns a `string \| bytes` validator; 2-arg form parses strict JSON `data`, unifies with `schema`, checks concreteness, and returns `true` or `_|_`. |
+| `encoding/json.Validate` | `(schema: _) -> validator(string \| bytes)` / `(data: string \| bytes, schema: _) -> true \| _\|_` | Validator & Function | 1-arg form returns a `string \| bytes` validator; 2-arg form parses strict JSON `data`, unifies with `schema`, checks concreteness, and returns `true` or `_\|_`. |
 | `encoding/json.Indent` | `(src: string \| bytes, prefix: string, indent: string) -> string` | Function | Validates and pretty-prints RFC 8259 JSON `src` using `prefix` and `indent` strings (bounded by `max_output_bytes`). |
 
 ```cue
@@ -258,7 +258,7 @@ Operates on CueSmith's single-document YAML 1.2 Core Schema subset with string m
 | --- | --- | --- | --- |
 | `encoding/yaml.Marshal` | `(v: _) -> string` | Function | Concretizes `v` and serializes deterministic YAML 1.2 Core Schema text (sorted mapping keys; `bytes` exported as base64 strings). Note: output does not append a trailing `\n` (see Known Version Diffs in [`docs/language-support.md`](./language-support.md)). |
 | `encoding/yaml.Unmarshal` | `(data: string \| bytes) -> _` | Function | Parses single-document YAML 1.2 Core Schema (`bytes` decoded as strict UTF-8). Multi-document streams, anchors/aliases, and non-string mapping keys are rejected. |
-| `encoding/yaml.Validate` | `(schema: _) -> validator(string \| bytes)` / `(data: string \| bytes, schema: _) -> true \| _\|_` | Validator & Function | 1-arg form returns a `string \| bytes` validator; 2-arg form parses YAML `data`, unifies with `schema`, checks concreteness, and returns `true` or `_|_`. |
+| `encoding/yaml.Validate` | `(schema: _) -> validator(string \| bytes)` / `(data: string \| bytes, schema: _) -> true \| _\|_` | Validator & Function | 1-arg form returns a `string \| bytes` validator; 2-arg form parses YAML `data`, unifies with `schema`, checks concreteness, and returns `true` or `_\|_`. |
 
 ```cue
 import "encoding/yaml"
@@ -318,7 +318,7 @@ Every member in `net` works both as a bare validator (`host: net.IPv4`) and as a
 | `net.IP` | `string \| bytes \| [...int]` | `false` | Accepts valid IPv4 or IPv6 strings/UTF-8 bytes, or closed lists of 4 (IPv4) or 16 (IPv6) integer octets (`0..=255`). |
 | `net.IPv4` | `string \| bytes \| [...int]` | `false` | Strict dotted-quad IPv4 (`0..=255`, no leading zeros) or closed 4-element octet list (`0..=255`). |
 | `net.IPv6` | `string \| bytes \| [...int]` | `false` | RFC 4291/5952 IPv6 (including `::` compression, embedded IPv4 tail, and optional `%zone`), or closed 16-element octet list (`0..=255`). |
-| `net.IPCIDR` | `string \| bytes` | `_|_` (`InvalidArg`) | IPv4 `/0..32` or IPv6 `/0..128` CIDR notation (no zone ID, no leading zeros in prefix length). Returns `true` when valid or `_|_` when invalid. |
+| `net.IPCIDR` | `string \| bytes` | `_\|_` (`InvalidArg`) | IPv4 `/0..32` or IPv6 `/0..128` CIDR notation (no zone ID, no leading zeros in prefix length). Returns `true` when valid or `_\|_` when invalid. |
 | `net.FQDN` | `string` | `false` | ASCII hostname: total length `1..=253` (excluding optional trailing `.`), at least 2 labels unless terminated by `.`, labels `1..=63` chars `[A-Za-z0-9-]` with no leading/trailing `-`, TLD contains at least one ASCII letter. |
 
 ```cue

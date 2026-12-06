@@ -1,6 +1,6 @@
 name = "BigSaltyMan/cuesmith"
 
-version = "0.2.0"
+version = "0.2.1"
 
 readme = "README.md"
 
@@ -20,4 +20,4 @@ keywords = [
 
 preferred_target = "wasm-gc"
 
-description = "Pure MoonBit CUE engineering toolchain, bidirectional JSON Schema/OpenAPI compiler, and cross-target LSP engine."
+description = "Pure MoonBit CUE toolchain with JSON Schema (Draft-07/2020-12 import, Draft 2020-12 export), OpenAPI 3.0/3.1 import, and cross-target LSP."

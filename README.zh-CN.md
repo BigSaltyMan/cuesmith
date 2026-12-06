@@ -4,9 +4,9 @@
 
 **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** 的纯 MoonBit（`moonc >= 1.0.0-rc1`）实现——基于数学值格（Value Lattice）的配置、校验与数据约束语言工具链，除 `moonbitlang/core` 外**零外部库依赖**，完整支持 `wasm-gc`、`js` 与 `native` 三端目标。
 
-> **发布状态（`v0.2.0` — `mooncakes.io`、GitHub Releases 与 GitHub Pages）**
+> **发布状态（`v0.2.1` — `mooncakes.io`、GitHub Releases 与 GitHub Pages）**
 >
-> `BigSaltyMan/cuesmith@0.2.0` 面向 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（可直接 `moon add BigSaltyMan/cuesmith` 安装）与 [GitHub Releases（`v0.2.0`）](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.2.0) 提供 4 平台原生 CLI 发行包，零后端在线 Web IDE 已部署至 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。全部 10 个库包均通过三端（`wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`、`--frozen --deny-warn`）与测试，并完成原生 CLI、LSP 端到端、Web IDE、官方 `cue v0.12.1` 差分预言机与 `Unicode-3.0`/`Apache-2.0` 发布审计。
+> `BigSaltyMan/cuesmith@0.2.1` 面向 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（可直接 `moon add BigSaltyMan/cuesmith` 安装）与 [GitHub Releases（`v0.2.1`）](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.2.1) 提供 4 平台原生 CLI 发行包，零后端在线 Web IDE 已部署至 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。全部 10 个库包均通过三端（`wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`、`--frozen --deny-warn`）与测试，并完成原生 CLI、LSP 端到端、Web IDE、官方 `cue v0.12.1` 差分预言机与 `Unicode-3.0`/`Apache-2.0` 发布审计。
 
 ---
 
@@ -19,7 +19,7 @@
 | **等价自证 `trim`** | 不支持 | `cue trim`（仅 Go 工具；无纯 MoonBit 库 API） | **`cuesmith trim` + 强制裁剪后等价自证**（重解析 + 重求值 + 双向 `subsumes` 证明） |
 | **跨格式 Schema Diff 与 CI 门禁** | 不支持 | 分散调用 `vet`/`export`；无内置跨格式 `diff-schema` 门禁 | **OpenAPI 3.0/3.1 + JSON Schema + CUE `diff-schema`**，直接输出 **SARIF 2.1.0 与 Markdown PR 摘要** CI 门禁（`--fail-on-breaking`） |
 | **LSP 3.17 与零后端 IDE** | 无 | Go `cue lsp`（仅原生进程；无浏览器 Web Worker IDE） | **单一纯 MoonBit LSP 3.17 内核**同时驱动原生 `cuesmith lsp`（VS Code / Neovim）与零后端 Web Worker **[CueSmith Web IDE](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)** |
-| **正则安全与差分预言机** | 宿主正则 / 零散测试 | 参考实现（`cue v0.12.1`） | **线性时间 RE2 Thompson NFA + UCD 16.0.0**（零 ReDoS）+ 基于 `cue v0.12.1` 的 **312 条差分预言机校验** |
+| **正则安全与差分预言机** | 宿主正则 / 零散测试 | 参考实现（`cue v0.12.1`） | **线性时间 RE2 风格 Thompson NFA + UCD 16.0.0**（零 ReDoS）+ **312 条差分预言机校验**（`286` `common` 对齐 `cue v0.12.1`、`22` `cuesmith_ext`、`4` `known_diff`） |
 
 ### 30 秒旗舰 CLI 速览
 
@@ -64,13 +64,13 @@ cuesmith lsp
 - **语义等价自证裁剪引擎（`trim`）**
   - 自动移除由 Schema、默认值、模式约束或推导式蕴含的冗余具体字段，支持单文件、Schema+数据、多文件集及 `cue.mod` 多包目录（`trim_source`、`trim_against_schema`、`trim_sources`、`trim_package`、`unified_diff`、`TrimOptions`）。
   - 内置重复具体兄弟字段守卫（Duplicate Concrete Sibling Guard）、`#Def`/`_hidden`/`?`/`!`/`@attr`/`& {}` 保守保留规则、注释保留格式化，以及强制 fail-closed 的裁剪后重解析 + 重求值 + 双向等价自证（Post-Trim Equivalence Self-Proof）。
-- **线性时间 RE2 NFA 正则引擎（`UCD 16.0.0`）**
-  - 纯 MoonBit Thompson NFA（`O(states * chars)`），杜绝指数级回溯 ReDoS；内置经 SHA-256 校验的 Unicode 16.0.0 数据表（`eval/regex_unicode.mbt`），支持 Simple Case Folding（`C+S`）、全部 39 个通用分类、全部 171 个 Unicode 脚本及 `\p{^...}` / `\P{^...}` 取反。
+- **线性时间 RE2 风格 NFA 正则引擎（`UCD 16.0.0`）**
+  - 纯 MoonBit Thompson NFA（`O(states * chars)`），杜绝指数级回溯 ReDoS；内置经 SHA-256 校验的 Unicode 16.0.0 数据表（`eval/regex_unicode.mbt`），支持 Simple Case Folding（`C+S`）、全部 37 个通用分类（30 个子类 + 7 个大类）及 `ASCII`/`Any`（共 39 个属性条目）、全部 171 个 Unicode 脚本、`\p{^...}` / `\P{^...}` 取反与 `(?i)`/`(?m)`/`(?s)` 内联标志。
 - **9 个全局内置函数与 14 个标准库包（`builtins`）**
   - 全局内置函数：`len`、`close`、`and`、`or`、`div`、`mod`、`quo`、`rem`、`matchN`。
   - 标准库包：`strings`、`list`（含 `list.MatchN`）、`math`、`struct`、`regexp`、`encoding/json`、`encoding/yaml`、`encoding/base64`、`encoding/hex`、`encoding/csv`、`net`、`time`、`strconv`、`path`。
 - **校验、编解码器、JSON Schema 与 OpenAPI 3.0/3.1（`codec`）**
-  - 严格 RFC 8259 JSON（`vet_json`、`export_json`）、单文档 YAML 1.2 Core Schema（`vet_yaml`、`export_yaml`）、具体性检查（`check_concrete`）、规范值渲染（`format_value`）、严格 fail-closed 的 **JSON Schema Draft-07 / Draft 2020-12 正向导入**（`import_json_schema`，完整支持无损高精度 `Decimal` 边界/`multipleOf`、`propertyNames`、`contains`/`minContains`/`maxContains`、Draft 2020-12 `dependentRequired`/`dependentSchemas`、Draft-07 `dependencies` 与 `if`/`then`/`else` 条件分支）及面向无损 CUE 子集的 **Draft 2020-12 反向导出**（`export_json_schema`，对 `propertyNames`/`list.MatchN`/`matchN != 0|1|>=1`/`Bytes` 及字符串大小边界 fail-closed 拒绝），以及 fail-closed 的 **OpenAPI 3.0 / 3.1 JSON 与 YAML** `components.schemas` 导入编译（`codec/openapi.mbt`：`is_openapi_document`、`import_openapi_schemas`、`import_openapi_schema_map`，按 OpenAPI 3.0.3 `type` 作用域语义规范化 `nullable`、布尔型 `exclusiveMinimum`/`exclusiveMaximum` 与 `#/components/schemas/...` `$ref`），并支持通过 `@cuesmith.vet_json_schema` / `cuesmith vet --schema-format` 直接校验数据。明确的目标规范兼容范围、最终交付路线图与其余 fail-closed 边界详见[语言支持矩阵与目标兼容范围](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md)。
+  - 严格 RFC 8259 JSON（`vet_json`、`export_json`）、单文档 YAML 1.2 Core Schema（`vet_yaml`、`export_yaml`）、具体性检查（`check_concrete`）、规范值渲染（`format_value`）、严格 fail-closed 的 **JSON Schema Draft-07 / Draft 2020-12 正向导入**（`import_json_schema`，支持 `|exp| <= 1000` 内无损高精度 `Decimal` 边界/`multipleOf`、`propertyNames`、`contains`/`minContains`/`maxContains`、Draft 2020-12 `dependentRequired`/`dependentSchemas`、Draft-07 `dependencies` 与 `if`/`then`/`else` 条件分支）及仅限无损 CUE 子集的 **Draft 2020-12 反向导出**（`export_json_schema`，对 `propertyNames`/`list.MatchN`/`matchN != 0|1|>=1`/`Bytes` 及字符串大小边界 fail-closed 拒绝），以及 fail-closed 的 **OpenAPI 3.0 / 3.1 JSON 与 YAML 单向导入** `components.schemas` 编译（`codec/openapi.mbt`：`is_openapi_document`、`import_openapi_schemas`、`import_openapi_schema_map`，按 OpenAPI 3.0.3 `type` 作用域语义规范化 `nullable`、布尔型 `exclusiveMinimum`/`exclusiveMaximum` 与 `#/components/schemas/...` `$ref`），并支持通过 `@cuesmith.vet_json_schema` / `cuesmith vet --schema-format` 直接校验数据。分方言兼容表、后续路线图与其余 fail-closed 边界详见[语言支持矩阵与目标兼容范围](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md)。
 - **Schema 兼容性分析、Markdown PR 摘要与 SARIF 2.1.0 门禁（`compat`）**
   - 基于 `@eval.subsumes` 不变量的向后兼容性分析引擎（`diff_schemas`、`diff_values`、`diff_packages`、`format_text`、`format_json`、`format_markdown` GFM PR 摘要、`format_sarif` SARIF 2.1.0、`SchemaFormat`、`ChangeSeverity`、`ChangeKind` `CS001`–`CS022`），统一覆盖 CUE、JSON Schema、OpenAPI 3.0/3.1 与 `cue.mod` 多包目录。
 - **模块系统、跨包导入与依赖图（`modsys`）**
@@ -92,13 +92,13 @@ cuesmith lsp
 
 ## 安装与引入
 
-可直接从 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) 安装最新 `v0.2.0` 发布版：
+可直接从 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) 安装最新 `v0.2.1` 发布版：
 
 ```sh
 moon add BigSaltyMan/cuesmith
 ```
 
-如需基于本地源码检出做开发联调，也可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.2.0`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）：
+如需基于本地源码检出做开发联调，也可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.2.1`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）：
 
 ```toml
 # moon.pkg
@@ -183,7 +183,7 @@ fn demo_vet_and_export() -> Unit {
 }
 ```
 
-### 2. 格式化 CUE（`format`）与 JSON Schema ↔ CUE 双向转换（`import_json_schema`、`export_json_schema`）
+### 2. 格式化 CUE（`format`）、导入 JSON Schema（Draft-07/2020-12）与导出 Draft 2020-12（`import_json_schema`、`export_json_schema`）
 
 ```moonbit
 ///|
@@ -298,7 +298,7 @@ $BIN = (python scripts/build_cli.py).Trim()
 # 语义等价自证裁剪冗余字段（--diff 预览差异，--check 用于 CI，-w 原子写回）
 "$BIN" trim --diff examples/k8s-template/base.cue examples/k8s-template/prod.cue
 
-# 双向 JSON Schema <-> CUE 转换
+# JSON Schema 正向导入（Draft-07/2020-12）与 Draft 2020-12 反向导出（无损 CUE 子集）
 "$BIN" import-schema examples/json-schema-import/service.schema.json -d "#Service" -o /tmp/service.cue
 "$BIN" vet -d "#Service" /tmp/service.cue examples/json-schema-import/valid.json
 "$BIN" export-schema -d "#Service" /tmp/service.cue
@@ -330,7 +330,7 @@ python3 scripts/build_studio.py
 python3 -m http.server 8080 --directory _build/web-ide
 ```
 
-使用任意现代浏览器访问 `http://127.0.0.1:8080/`，即可在 Module Web Worker 中体验多文件 `cue.mod` IDE（LSP 3.17、裁剪后统一 Diff/等价自证以及交互式 SVG / Mermaid / DOT / JSON 包依赖图与 `Include stdlib` / 点击跳转）、跨格式 Schema Diff（人类可读报告 / Markdown PR / SARIF 2.1.0 审计）、实时 `vet` 与导出、5 状态值格收敛检视器以及 JSON Schema ↔ CUE 护栏压测实验室。详情与自动化 Node ESM 验收测试（`python3 scripts/test_studio.py`）见 [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)。
+使用任意现代浏览器访问 `http://127.0.0.1:8080/`，即可在 Module Web Worker 中体验多文件 `cue.mod` IDE（LSP 3.17、裁剪后统一 Diff/等价自证以及交互式 SVG / Mermaid / DOT / JSON 包依赖图与 `Include stdlib` / 点击跳转）、跨格式 Schema Diff（人类可读报告 / Markdown PR / SARIF 2.1.0 审计）、实时 `vet` 与导出、5 状态值格收敛检视器以及 JSON Schema（Draft-07/2020-12 导入 / Draft 2020-12 导出）与护栏压测实验室。详情与自动化 Node ESM 验收测试（`python3 scripts/test_studio.py`）见 [`examples/web-ide`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)。
 
 ![CueSmith Web IDE — 多文件 LSP 3.17 编辑器与交互式包依赖图](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/assets/web-ide-ide.png?raw=true)
 

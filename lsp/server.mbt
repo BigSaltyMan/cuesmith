@@ -407,7 +407,7 @@ fn initialize_result_json() -> JsonValue {
       "serverInfo",
       JsonValue::obj([
         ("name", JString("cuesmith-lsp")),
-        ("version", JString("0.2.0")),
+        ("version", JString("0.2.1")),
       ]),
     ),
   ])

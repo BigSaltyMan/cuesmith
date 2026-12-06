@@ -5006,7 +5006,7 @@ pub fn run_cli(
         )
         2
       } else {
-        write_stdout_checked(io, "cuesmith 0.2.0\n")
+        write_stdout_checked(io, "cuesmith 0.2.1\n")
       }
     "help" | "--help" | "-h" =>
       if rest.is_empty() {

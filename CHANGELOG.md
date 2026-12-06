@@ -4,6 +4,14 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-06
+
+### Fixed & Changed (Metadata & Documentation Calibration)
+
+- **Package Metadata & Schema Direction Accuracy (`moon.mod`, `README.md`, `README.zh-CN.md`, `docs/`)**:
+  - Updated `moon.mod` description and documentation headings/descriptions to state all three Schema translation directions explicitly without overstating bidirectional OpenAPI/Draft-07 support: JSON Schema forward import (Draft-07 & Draft 2020-12), JSON Schema reverse export (Draft 2020-12 lossless CUE subset only), and OpenAPI 3.0/3.1 import-only + direct `vet`.
+  - Split Draft-07 and Draft 2020-12 compatibility matrix rows explicitly in `docs/language-support.md` (`prefixItems` vs `additionalItems`, Draft-07 `enum: []` fail-closed rejection vs Draft 2020-12 `_|_`, and `JSON_SCHEMA_MAX_ABS_EXP = 1000` import exponent cap vs CUE `Decimal` `|exp| <= 100_000`), aligned RE2-style NFA wording (listing `(?i)/(?m)/(?s)` flags, rejecting `(?U)`/lookarounds/backreferences, and clarifying 37 Unicode General Categories + `ASCII`/`Any` = 39 property entries), anchored baseline equivalence claims cleanly to `cue v0.12.1` (`312` vectors: `286 common`, `22 cuesmith_ext`, `4 known_diff`), and added concise verified CLI examples for `dependentSchemas` and Draft-07 `dependencies`. Zero evaluator or `.mbti` API logic changed relative to `v0.2.0`.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added & Changed

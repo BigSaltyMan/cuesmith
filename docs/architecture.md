@@ -1,6 +1,6 @@
 # CueSmith Architecture Guide
 
-This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2 NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, bidirectional JSON Schema + OpenAPI 3.0/3.1 translation (`codec/`), the sandboxed `cue.mod` module system & dependency graph (`modsys/`), lattice subsumption + equivalence-verified trimming (`eval/subsumes.mbt`, `trim/`), lattice-backed schema compatibility, Markdown PR summary & SARIF 2.1.0 analysis (`compat/`), and the pure 3-target LSP 3.17 language server (`lsp/`).
+This guide describes the internal architecture of **CueSmith (`BigSaltyMan/cuesmith`)**: package layering, the value lattice representation, AND-of-ORs closedness propagation, disjunction distribution and default resolution, two-phase comprehension evaluation, cycle detection, the linear-time RE2-style NFA + Unicode 16.0.0 regex engine, the layered pure-MoonBit CLI + thin native C11 I/O shim, JSON Schema forward import (Draft-07/2020-12), lossless-subset Draft 2020-12 reverse export, and OpenAPI 3.0/3.1 import (`codec/`), the sandboxed `cue.mod` module system & dependency graph (`modsys/`), lattice subsumption + equivalence-verified trimming (`eval/subsumes.mbt`, `trim/`), lattice-backed schema compatibility, Markdown PR summary & SARIF 2.1.0 analysis (`compat/`), and the pure 3-target LSP 3.17 language server (`lsp/`).
 
 ---
 
@@ -268,12 +268,12 @@ When evaluation re-enters an active `(scope_id, key)`:
 
 ---
 
-## 7. RE2 NFA & Unicode 16.0.0 Regex Engine (`eval/regex.mbt`, `eval/regex_unicode.mbt`)
+## 7. RE2-Style NFA & Unicode 16.0.0 Regex Engine (`eval/regex.mbt`, `eval/regex_unicode.mbt`)
 
 Regular expressions (`=~`, `!~`, `regexp.Match`, `regexp.Find`, `regexp.Valid`) are compiled and executed in pure MoonBit with **zero backtracking**:
 
 - **Thompson NFA Architecture**:
-  - Patterns parse into a compact regex AST supporting literals, `.`, character classes `[...]` / `[^...]`, POSIX classes `[:alnum:]`..`[:xdigit:]`, Unicode properties `\p{...}` / `\P{...}` (including `\p{^...}` / `\P{^...}`), inline flags `(?i)`, `(?m)`, `(?s)`, anchors `^`, `$`, `\A`, `\z`, `\b`, `\B`, alternation `|`, non-capturing/capturing groups, and greedy/lazy quantifiers `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`.
+  - Patterns parse into a compact regex AST supporting literals, `.`, character classes `[...]` / `[^...]`, POSIX classes `[:alnum:]`..`[:xdigit:]`, Unicode properties `\p{...}` / `\P{...}` (including `\p{^...}` / `\P{^...}`), inline flags `(?i)`, `(?m)`, `(?s)` (other flags such as `(?U)` fail closed), anchors `^`, `$`, `\A`, `\z`, `\b`, `\B`, alternation `|`, non-capturing/capturing groups, and greedy/lazy quantifiers `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`.
   - Compiled into a flat array of `NfaState` (`Match(Matcher, next)`, `Assert(AnchorKind, next)`, `Split(a, b)`, `Accept`).
   - Simulation advances the active state set one Unicode scalar value at a time in strict `O(states * chars)` time, completely eliminating exponential ReDoS backtracking on patterns like `(a+)+b`.
   - Bounded at compile time by `MAX_PATTERN_CHARS = 4096`, `MAX_NFA_STATES = 4096`, `MAX_REPEAT_COUNT = 1000`, `MAX_GROUP_DEPTH = 64`, `MAX_COMPILE_OPS = 16384`, and charged against `EvalBudget` at runtime (`*_with_budget`).
@@ -281,7 +281,7 @@ Regular expressions (`=~`, `!~`, `regexp.Match`, `regexp.Find`, `regexp.Valid`) 
   - Fetches (or reads from a local UCD directory) and SHA-256-verifies three official Unicode 16.0.0 files: `CaseFolding.txt`, `UnicodeData.txt`, and `Scripts.txt` (under Unicode License v3).
   - Generates `eval/regex_unicode.mbt` containing:
     - Compact step-encoded Simple Case Folding (`C+S` status only) ranges (`unicode_fold_ranges`, `O(log N)` binary search with ASCII fast path).
-    - All **39** Unicode General Category tables (30 subcategories `Cc..Zs`, 7 major categories `C, L, M, N, P, S, Z`, plus `Any` and `ASCII`).
+    - All **37** Unicode General Category tables (30 subcategories `Cc..Zs`, 7 major categories `C, L, M, N, P, S, Z`), plus `Any` and `ASCII` (**39** property tables total).
     - All **171** Unicode Script tables (`Latin`, `Greek`, `Han`, `Hiragana`, `Katakana`, `Arabic`, etc.).
 
 ---
@@ -308,7 +308,7 @@ To keep 100% of CLI argument parsing, command orchestration, formatting, and err
 
 ---
 
-## 9. Bidirectional JSON Schema & OpenAPI 3.0/3.1 Translation (`codec/json_schema.mbt`, `codec/openapi.mbt`)
+## 9. JSON Schema (Draft-07/2020-12 Import, Draft 2020-12 Export) & OpenAPI 3.0/3.1 Import (`codec/json_schema.mbt`, `codec/openapi.mbt`)
 
 1. **JSON Schema -> CUE (`import_json_schema`)**:
    - Runs a dedicated strict RFC 8259 parser inside `codec/json_schema.mbt` enforcing `EvalBudget`, preserving exact decimal lexemes, and rejecting duplicate object keys with JSON Pointer paths.
@@ -472,4 +472,4 @@ Every exported function validates cumulative input UTF-8 bytes against `EvalLimi
 2. **Schema Diff & SARIF** (`panel-compat`): Runs `diff_schemas_api` across OpenAPI 3.0/3.1, CUE, and JSON Schema (`Auto`, `cue`, `json-schema`, `openapi`, `-d` def), displaying severity-tagged diffs, summary counts, and a **Human Report** / **Markdown PR** (`#btn-compat-view-markdown`) / **SARIF 2.1.0** toggle.
 3. **Live `vet` & Export** (`panel-vet`): Validates JSON/YAML/CUE payloads with `-d #Def`, `-e` expression extraction, comment-preserving formatting, and JSON/YAML/CUE export.
 4. **Lattice Inspector** (`panel-lattice`): Inspects `Config A` and `Config B` with independent `import`/`let` scopes across all 5 lattice states.
-5. **JSON Schema & Stress Lab** (`panel-schema`): Bidirectional JSON Schema ↔ CUE conversion with one-click **Load CUE into Live vet**, plus the 4 Web Worker guardrail stress presets.
+5. **JSON Schema & Stress Lab** (`panel-schema`): JSON Schema forward import (Draft-07 / Draft 2020-12) and Draft 2020-12 reverse export from lossless CUE with one-click **Load CUE into Live vet**, plus the 4 Web Worker guardrail stress presets.

@@ -19,7 +19,7 @@ An offline, zero-backend browser studio powered by CueSmith compiled directly fr
    - Side-by-side editors for two independent CUE files (`Config A` and `Config B`), preserving each file's own `import` and `let` bindings.
    - Color-coded field-by-field convergence across all 5 lattice states (`absent`, `top`, `constraint`, `concrete`, `conflict`).
 5. **JSON Schema ↔ CUE & Guardrail Stress Lab**:
-   - Bidirectional conversion between JSON Schema (Draft-07 / Draft 2020-12) and CUE `#Definition`s, with one-click **Load CUE into Live vet**.
+   - JSON Schema forward import (Draft-07 / Draft 2020-12) to CUE `#Definition`s and reverse Draft 2020-12 export from lossless CUE, with one-click **Load CUE into Live vet**.
    - Four built-in adversarial guardrail presets (`Disjunction Bomb`, `Cycle Loop`, `Deep Nesting`, `ReDoS NFA`) executed inside the Web Worker under `EvalLimits::default()`, plus a **Cancel / Restart Worker** control.
 
 ## Build & Run Locally
