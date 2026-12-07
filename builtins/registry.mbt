@@ -1,8 +1,10 @@
 ///|
-/// Dispatches a CUE stdlib package function call across all 14 supported packages:
+/// Dispatches a CUE stdlib package function call across all 22 supported packages:
 /// `strings`, `list`, `math`, `struct`, `regexp`, `strconv`, `path`,
 /// `encoding/json`, `encoding/yaml`, `encoding/base64`, `encoding/hex`,
-/// `encoding/csv`, `net`, and `time`.
+/// `encoding/csv`, `net`, `time`, `crypto/md5`, `crypto/sha1`,
+/// `crypto/sha256`, `crypto/sha512`, `crypto/hmac`, `uuid`, `html`, and
+/// `math/bits`.
 pub fn resolve_call(
   pkg : String,
   fn_name : String,
@@ -21,6 +23,14 @@ pub fn resolve_call(
     "strconv" => eval_strconv_call(fn_name, args, budget)
     "path" => eval_path_call(fn_name, args, budget)
     "encoding/csv" => eval_csv_call(fn_name, args, budget)
+    "crypto/md5"
+    | "crypto/sha1"
+    | "crypto/sha256"
+    | "crypto/sha512"
+    | "crypto/hmac" => eval_crypto_call(pkg, fn_name, args, budget)
+    "uuid" => eval_uuid_call(fn_name, args, budget)
+    "html" => eval_html_call(fn_name, args, budget)
+    "math/bits" => eval_bits_call(fn_name, args, budget)
     _ => None
   }
 }
@@ -39,6 +49,9 @@ pub fn resolve_value(
     "regexp" | "net" | "time" =>
       eval_net_time_regexp_value(pkg, member_name, budget)
     "path" => eval_path_value(member_name, budget)
+    "crypto/md5" | "crypto/sha1" | "crypto/sha256" | "crypto/sha512" =>
+      eval_crypto_value(pkg, member_name, budget)
+    "uuid" => eval_uuid_value(member_name, budget)
     _ => None
   }
 }
@@ -69,6 +82,7 @@ pub fn validate_builtin(
       )
     "regexp" | "net" | "time" =>
       validate_net_time_regexp_builtin(pkg, fn_name, args, candidate, budget)
+    "uuid" => validate_uuid_builtin(fn_name, args, candidate, budget)
     _ => Unknown
   }
 }

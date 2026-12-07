@@ -9,10 +9,11 @@ All standard library packages are wired automatically when using the root facade
 ## Table of Contents
 
 - [Global Built-in Functions (9)](#global-built-in-functions-9)
-- [Standard Library Packages (14)](#standard-library-packages-14)
+- [Standard Library Packages (22)](#standard-library-packages-22)
   - [`strings`](#strings)
   - [`list`](#list)
   - [`math`](#math)
+  - [`math/bits`](#mathbits)
   - [`struct`](#struct)
   - [`regexp`](#regexp)
   - [`encoding/json`](#encodingjson)
@@ -24,6 +25,13 @@ All standard library packages are wired automatically when using the root facade
   - [`time`](#time)
   - [`strconv`](#strconv)
   - [`path`](#path)
+  - [`crypto/md5`](#cryptomd5)
+  - [`crypto/sha1`](#cryptosha1)
+  - [`crypto/sha256`](#cryptosha256)
+  - [`crypto/sha512`](#cryptosha512)
+  - [`crypto/hmac`](#cryptohmac)
+  - [`uuid`](#uuid)
+  - [`html`](#html)
 - [Deferred Validator Semantics](#deferred-validator-semantics)
 
 ---
@@ -69,7 +77,7 @@ rRem: rem(-7, 3) // -1   (-7 == 3*(-2) + (-1))
 
 ---
 
-## Standard Library Packages (14)
+## Standard Library Packages (22)
 
 Import packages by their standard CUE path (for example `import "strings"` or `import j "encoding/json"`). When no explicit alias is written, the default local identifier is the final path segment (e.g. `json` for `"encoding/json"`).
 
@@ -466,9 +474,185 @@ joined: path.Join(["etc", "app", "config.yaml"]) // "etc/app/config.yaml"
 
 ---
 
+### `crypto/md5`
+
+`import "crypto/md5"` (`builtins/crypto.mbt`)
+
+#### Constants (`int`)
+
+| Constant | Value |
+| --- | --- |
+| `crypto/md5.Size` | `16` |
+| `crypto/md5.BlockSize` | `64` |
+
+#### Functions
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `crypto/md5.Sum` | `(data: bytes \| string) -> bytes` | Function | Computes the RFC 1321 MD5 16-byte digest of `data` (`string` encoded as UTF-8). |
+
+---
+
+### `crypto/sha1`
+
+`import "crypto/sha1"` (`builtins/crypto.mbt`)
+
+#### Constants (`int`)
+
+| Constant | Value |
+| --- | --- |
+| `crypto/sha1.Size` | `20` |
+| `crypto/sha1.BlockSize` | `64` |
+
+#### Functions
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `crypto/sha1.Sum` | `(data: bytes \| string) -> bytes` | Function | Computes the FIPS 180-4 SHA-1 20-byte digest of `data` (`string` encoded as UTF-8). |
+
+---
+
+### `crypto/sha256`
+
+`import "crypto/sha256"` (`builtins/crypto.mbt`)
+
+#### Constants (`int`)
+
+| Constant | Value |
+| --- | --- |
+| `crypto/sha256.Size` | `32` |
+| `crypto/sha256.Size224` | `28` |
+| `crypto/sha256.BlockSize` | `64` |
+
+#### Functions
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `crypto/sha256.Sum256` | `(data: bytes \| string) -> bytes` | Function | Computes the FIPS 180-4 SHA-256 32-byte digest of `data`. |
+| `crypto/sha256.Sum224` | `(data: bytes \| string) -> bytes` | Function | Computes the FIPS 180-4 SHA-224 28-byte digest of `data`. |
+
+---
+
+### `crypto/sha512`
+
+`import "crypto/sha512"` (`builtins/crypto.mbt`)
+
+#### Constants (`int`)
+
+| Constant | Value |
+| --- | --- |
+| `crypto/sha512.Size` | `64` |
+| `crypto/sha512.Size224` | `28` |
+| `crypto/sha512.Size256` | `32` |
+| `crypto/sha512.Size384` | `48` |
+| `crypto/sha512.BlockSize` | `128` |
+
+#### Functions
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `crypto/sha512.Sum512` | `(data: bytes \| string) -> bytes` | Function | Computes the FIPS 180-4 SHA-512 64-byte digest of `data`. |
+| `crypto/sha512.Sum384` | `(data: bytes \| string) -> bytes` | Function | Computes the FIPS 180-4 SHA-384 48-byte digest of `data`. |
+| `crypto/sha512.Sum512_224` | `(data: bytes \| string) -> bytes` | Function | Computes the FIPS 180-4 SHA-512/224 28-byte digest of `data`. |
+| `crypto/sha512.Sum512_256` | `(data: bytes \| string) -> bytes` | Function | Computes the FIPS 180-4 SHA-512/256 32-byte digest of `data`. |
+
+---
+
+### `crypto/hmac`
+
+`import "crypto/hmac"` (`builtins/crypto.mbt`)
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `crypto/hmac.Sign` | `(hashName: string, key: bytes \| string, data: bytes \| string) -> bytes` | Function | Computes an RFC 2104 HMAC signature with `key` over `data`. `hashName` must be one of `"MD5"`, `"SHA1"`, `"SHA224"`, `"SHA256"`, `"SHA384"`, `"SHA512"`, `"SHA512_224"`, or `"SHA512_256"` (case-sensitive; unrecognized names fail closed with `unsupported hash function`). |
+
+```cue
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+)
+
+digest: hex.Encode(sha256.Sum256("hello"))
+mac:    hex.Encode(hmac.Sign("SHA256", "secret", "payload"))
+```
+
+---
+
+### `uuid`
+
+`import "uuid"` (`builtins/uuid.mbt`)
+
+Note: CueSmith exports the 9 core `uuid` symbols below (without `uuid.ns.*` namespace constants).
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `uuid.Valid` | `validator(string)` | Validator | Bare string validator (`uuid.Valid & s`) accepting standard `8-4-4-4-12`, 32-hex, `{8-4-4-4-12}`, and `urn:uuid:...` forms case-insensitively. |
+| `uuid.Parse` | `(s: string) -> string` | Function | Validates UUID `s` and returns its canonical lowercase `8-4-4-4-12` representation. |
+| `uuid.URN` | `(s: string) -> string` | Function | Returns `"urn:uuid:" + uuid.Parse(s)`. |
+| `uuid.Variant` | `(s: string) -> int` | Function | Returns the variant of UUID `s`: `1` (RFC 4122), `2` (NCS/Reserved), `3` (Microsoft), or `4` (Future). |
+| `uuid.Version` | `(s: string) -> int` | Function | Returns the 4-bit version number `(byte[6] >> 4) & 0x0f` of UUID `s`. |
+| `uuid.ToInt` | `(s: string) -> int` | Function | Validates `s` and converts the raw UTF-8 bytes of `s` as an unsigned big-endian integer (matching `cue v0.12.1`). |
+| `uuid.FromInt` | `(n: int) -> string` | Function | Formats an integer `0 <= n < 2^128` as a canonical lowercase `8-4-4-4-12` UUID string. |
+| `uuid.SHA1` | `(space: string, data: bytes \| string) -> string` | Function | Generates a version 5 (SHA-1) UUID from namespace UUID `space` and `data`. |
+| `uuid.MD5` | `(space: string, data: bytes \| string) -> string` | Function | Generates a version 3 (MD5) UUID from namespace UUID `space` and `data`. |
+
+```cue
+import "uuid"
+
+#ID: uuid.Valid
+ns:  "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+v5:  uuid.SHA1(ns, "example.com")
+urn: uuid.URN(v5)
+```
+
+---
+
+### `html`
+
+`import "html"` (`builtins/html.mbt`, `builtins/html_entities.mbt`)
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `html.Escape` | `(s: string) -> string` | Function | Escapes `<`, `>`, `&`, `"`, and `'` to `&lt;`, `&gt;`, `&amp;`, `&#34;`, and `&#39;` (matching Go/`cue v0.12.1`). |
+| `html.Unescape` | `(s: string) -> string` | Function | Unescapes WHATWG HTML5 named entities (including 2-codepoint entities and semicolonless legacy entities), numeric decimal/hex entities, Windows-1252 `0x80..0x9F` replacements, and null/surrogate/`>0x10FFFF` -> `U+FFFD`. |
+
+---
+
+### `math/bits`
+
+`import "math/bits"` (`builtins/bits.mbt`)
+
+Arbitrary-precision two's-complement (`BigInt`) bitwise operations matching Go/`cue v0.12.1`.
+
+| Symbol | Signature | Kind | Semantics & Notes |
+| --- | --- | --- | --- |
+| `math/bits.And` | `(a: int, b: int) -> int` | Function | Bitwise AND (`a & b`). |
+| `math/bits.Or` | `(a: int, b: int) -> int` | Function | Bitwise OR (`a \| b`). |
+| `math/bits.Xor` | `(a: int, b: int) -> int` | Function | Bitwise XOR (`a ^ b`). |
+| `math/bits.Clear` | `(a: int, b: int) -> int` | Function | Bitwise AND-NOT (`a &^ b`). |
+| `math/bits.Lsh` | `(x: int, n: int) -> int` | Function | Left shift `x << n` (`n >= 0`, bounded against `EvalLimits` / `max_output_bytes`). |
+| `math/bits.Rsh` | `(x: int, n: int) -> int` | Function | Arithmetic right shift `x >> n` (`n >= 0`). |
+| `math/bits.At` | `(x: int, i: int) -> int` | Function | Returns bit `i` (`0` or `1`, `i >= 0`) of two's-complement `x`. |
+| `math/bits.Len` | `(x: int) -> int` | Function | Minimum number of bits required to represent `x` (`Len(0) == 0`, `Len(-5) == 3`). |
+| `math/bits.Set` | `(x: int, i: int, bit: int) -> int` | Function | Returns `x` with bit `i` (`i >= 0`) set to `bit` (`0` or `1`). |
+
+```cue
+import (
+	"html"
+	"math/bits"
+)
+
+escaped: html.Escape("<a href=\"x\">'hi'</a>")
+masked:  bits.Xor(0b1100, 0b1010) // 6
+bitLen:  bits.Len(-5)             // 3
+```
+
+---
+
 ## Deferred Validator Semantics
 
-Validators (`matchN`, `strings.MinRunes`/`MaxRunes`, `list.MinItems`/`MaxItems`/`UniqueItems`/`MatchN`, `math.MultipleOf`, `struct.MinFields`/`MaxFields`, `regexp.Valid`, `encoding/json.Validate`, `encoding/yaml.Validate`, `net.*`, `time.Time`/`Duration`/`Format`) produce `@eval.Value::Constrained(base, constraints)` values during unification:
+Validators (`matchN`, `strings.MinRunes`/`MaxRunes`, `list.MinItems`/`MaxItems`/`UniqueItems`/`MatchN`, `math.MultipleOf`, `struct.MinFields`/`MaxFields`, `regexp.Valid`, `encoding/json.Validate`, `encoding/yaml.Validate`, `net.*`, `time.Time`/`Duration`/`Format`, `uuid.Valid`) produce `@eval.Value::Constrained(base, constraints)` values during unification:
 
 1. **Non-concrete schemas stay valid**: Unifying a validator with an abstract type (e.g., `name: string & strings.MinRunes(3)`) keeps the constraint pending so incomplete schemas remain inspectable with `cuesmith eval` / `cuesmith def`.
 2. **Determined checks run automatically**: `@cuesmith.eval` and `@cuesmith.eval_all` run `@eval.validate_determined_constraints`, surfacing failures as soon as the constrained value is determined (for example, `"ab" & strings.MinRunes(3)` immediately reports `ValueConflict` at its exact field path).

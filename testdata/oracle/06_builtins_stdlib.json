@@ -557,5 +557,123 @@
       "u_toggle": "axbxbcppp",
       "u_comb": "A"
     }
+  },
+  {
+    "id": "s06_crypto_hashes_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import (\n\t\"encoding/hex\"\n\t\"crypto/md5\"\n\t\"crypto/sha1\"\n\t\"crypto/sha256\"\n\t\"crypto/sha512\"\n\t\"crypto/hmac\"\n)\n\nmd5_size: md5.Size\nmd5_block: md5.BlockSize\nmd5_hex: hex.Encode(md5.Sum(\"hello\"))\nsha1_size: sha1.Size\nsha1_block: sha1.BlockSize\nsha1_hex: hex.Encode(sha1.Sum(\"hello\"))\nsha256_size: sha256.Size\nsha224_size: sha256.Size224\nsha256_block: sha256.BlockSize\nsha256_hex: hex.Encode(sha256.Sum256(\"hello\"))\nsha224_hex: hex.Encode(sha256.Sum224(\"hello\"))\nsha512_size: sha512.Size\nsha512_224_size: sha512.Size224\nsha512_256_size: sha512.Size256\nsha384_size: sha512.Size384\nsha512_block: sha512.BlockSize\nsha512_hex: hex.Encode(sha512.Sum512(\"hello\"))\nsha384_hex: hex.Encode(sha512.Sum384(\"hello\"))\nsha512_224_hex: hex.Encode(sha512.Sum512_224(\"hello\"))\nsha512_256_hex: hex.Encode(sha512.Sum512_256(\"hello\"))\nhmac_sha256: hex.Encode(hmac.Sign(\"SHA256\", \"secret\", \"hello\"))\nhmac_md5: hex.Encode(hmac.Sign(\"MD5\", \"key\", \"The quick brown fox jumps over the lazy dog\"))\n"
+    },
+    "expected_json": {
+      "md5_size": 16,
+      "md5_block": 64,
+      "md5_hex": "5d41402abc4b2a76b9719d911017c592",
+      "sha1_size": 20,
+      "sha1_block": 64,
+      "sha1_hex": "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d",
+      "sha256_size": 32,
+      "sha224_size": 28,
+      "sha256_block": 64,
+      "sha256_hex": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+      "sha224_hex": "ea09ae9cc6768c50fcee903ed054556e5bfc8347907f12598aa24193",
+      "sha512_size": 64,
+      "sha512_224_size": 28,
+      "sha512_256_size": 32,
+      "sha384_size": 48,
+      "sha512_block": 128,
+      "sha512_hex": "9b71d224bd62f3785d96d46ad3ea3d73319bfbc2890caadae2dff72519673ca72323c3d99ba5c11d7c7acc6e14b8c5da0c4663475c2e5c3adef46f73bcdec043",
+      "sha384_hex": "59e1748777448c69de6b800d7a33bbfb9ff1b463e44354c3553bcdb9c666fa90125a3c79f90397bdf5f6a13de828684f",
+      "sha512_224_hex": "fe8509ed1fb7dcefc27e6ac1a80eddbec4cb3d2c6fe565244374061c",
+      "sha512_256_hex": "e30d87cfa2a75db545eac4d61baf970366a8357c7f72fa95b52d0accb698f13a",
+      "hmac_sha256": "88aab3ede8d3adf94d26ab90d3bafd4a2083070c3bcce9c014ee04a443847c0b",
+      "hmac_md5": "80070713463e7749b90c2dc24911e275"
+    }
+  },
+  {
+    "id": "s06_crypto_hmac_lowercase_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"crypto/hmac\"\n\nbad: hmac.Sign(\"sha256\", \"secret\", \"hello\")\n"
+    },
+    "expected_error_paths": ["bad"]
+  },
+  {
+    "id": "s06_uuid_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"uuid\"\n\nvalid: uuid.Valid & \"{7D444840-9DC0-11D1-B245-5FFDCE74FAD2}\"\nparsed: uuid.Parse(\"{7D444840-9DC0-11D1-B245-5FFDCE74FAD2}\")\nurn: uuid.URN(\"urn:uuid:7D444840-9DC0-11D1-B245-5FFDCE74FAD2\")\nver: uuid.Version(\"7d444840-9dc0-11d1-b245-5ffdce74fad2\")\nvariant: uuid.Variant(\"7d444840-9dc0-11d1-b245-5ffdce74fad2\")\ntoint: uuid.ToInt(\"7d444840-9dc0-11d1-b245-5ffdce74fad2\")\ntoint_bad_str: uuid.ToInt(\"bad\")\nfromint: uuid.FromInt(1234567890)\nfromint_neg: uuid.FromInt(-1)\nsha1: uuid.SHA1(\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\", \"python.org\")\nmd5: uuid.MD5(\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\", \"python.org\")\n"
+    },
+    "expected_json": {
+      "valid": "{7D444840-9DC0-11D1-B245-5FFDCE74FAD2}",
+      "parsed": "7d444840-9dc0-11d1-b245-5ffdce74fad2",
+      "urn": "urn:uuid:7d444840-9dc0-11d1-b245-5ffdce74fad2",
+      "ver": 1,
+      "variant": 1,
+      "toint": 107607191577540913564141538017152994198864786724622266153448871797168396243028754392114,
+      "toint_bad_str": 6447460,
+      "fromint": "00000000-0000-0000-0000-0000499602d2",
+      "fromint_neg": "00000000-0000-0000-0000-000000000001",
+      "sha1": "886313e1-3b8a-5372-9b90-0c9aee199e5d",
+      "md5": "6fa459ea-ee8a-3ca4-894e-db77e160355e"
+    }
+  },
+  {
+    "id": "s06_uuid_invalid_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"uuid\"\n\nbad: uuid.Valid & \"not-a-uuid\"\n"
+    },
+    "expected_error_paths": ["bad"]
+  },
+  {
+    "id": "s06_html_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"html\"\n\nesc: html.Escape(\"<>&\\\"'\")\nunesc: html.Unescape(\"&copy&copy;&NotEqualTilde;&#128;&#x0;\")\n"
+    },
+    "expected_json": {
+      "esc": "&lt;&gt;&amp;&#34;&#39;",
+      "unesc": "©©≂̸€\uFFFD"
+    }
+  },
+  {
+    "id": "s06_math_bits_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"math/bits\"\n\na: bits.And(-1, 5)\no: bits.Or(-5, 2)\nx: bits.Xor(-1, 5)\nc: bits.Clear(-1, 5)\nl: bits.Lsh(3, 4)\nr: bits.Rsh(-5, 1)\nat: bits.At(-1, 0)\nln: bits.Len(-5)\ns: bits.Set(-5, 0, 0)\n"
+    },
+    "expected_json": {
+      "a": 5,
+      "o": -5,
+      "x": -6,
+      "c": -6,
+      "l": 48,
+      "r": -3,
+      "at": 1,
+      "ln": 3,
+      "s": -6
+    }
+  },
+  {
+    "id": "s06_math_bits_neg_shift_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"math/bits\"\n\nbad: bits.Lsh(1, -1)\n"
+    },
+    "expected_error_paths": ["bad"]
   }
 ]

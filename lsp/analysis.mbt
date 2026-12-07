@@ -806,6 +806,276 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Encodes rows of strings into RFC 4180 CSV format.",
         },
       ]
+    "crypto/md5" =>
+      [
+        {
+          name: "Size",
+          kind: 21,
+          detail: "crypto/md5.Size: int (16)",
+          doc: "The size of an MD5 checksum in bytes (16).",
+        },
+        {
+          name: "BlockSize",
+          kind: 21,
+          detail: "crypto/md5.BlockSize: int (64)",
+          doc: "The blocksize of MD5 in bytes (64).",
+        },
+        {
+          name: "Sum",
+          kind: 3,
+          detail: "crypto/md5.Sum(data: bytes | string) -> bytes",
+          doc: "Returns the MD5 checksum of `data`.",
+        },
+      ]
+    "crypto/sha1" =>
+      [
+        {
+          name: "Size",
+          kind: 21,
+          detail: "crypto/sha1.Size: int (20)",
+          doc: "The size of a SHA-1 checksum in bytes (20).",
+        },
+        {
+          name: "BlockSize",
+          kind: 21,
+          detail: "crypto/sha1.BlockSize: int (64)",
+          doc: "The blocksize of SHA-1 in bytes (64).",
+        },
+        {
+          name: "Sum",
+          kind: 3,
+          detail: "crypto/sha1.Sum(data: bytes | string) -> bytes",
+          doc: "Returns the SHA-1 checksum of `data`.",
+        },
+      ]
+    "crypto/sha256" =>
+      [
+        {
+          name: "Size",
+          kind: 21,
+          detail: "crypto/sha256.Size: int (32)",
+          doc: "The size of a SHA256 checksum in bytes (32).",
+        },
+        {
+          name: "Size224",
+          kind: 21,
+          detail: "crypto/sha256.Size224: int (28)",
+          doc: "The size of a SHA224 checksum in bytes (28).",
+        },
+        {
+          name: "BlockSize",
+          kind: 21,
+          detail: "crypto/sha256.BlockSize: int (64)",
+          doc: "The blocksize of SHA256 and SHA224 in bytes (64).",
+        },
+        {
+          name: "Sum256",
+          kind: 3,
+          detail: "crypto/sha256.Sum256(data: bytes | string) -> bytes",
+          doc: "Returns the SHA256 checksum of `data`.",
+        },
+        {
+          name: "Sum224",
+          kind: 3,
+          detail: "crypto/sha256.Sum224(data: bytes | string) -> bytes",
+          doc: "Returns the SHA224 checksum of `data`.",
+        },
+      ]
+    "crypto/sha512" =>
+      [
+        {
+          name: "Size",
+          kind: 21,
+          detail: "crypto/sha512.Size: int (64)",
+          doc: "The size of a SHA512 checksum in bytes (64).",
+        },
+        {
+          name: "Size224",
+          kind: 21,
+          detail: "crypto/sha512.Size224: int (28)",
+          doc: "The size of a SHA512/224 checksum in bytes (28).",
+        },
+        {
+          name: "Size256",
+          kind: 21,
+          detail: "crypto/sha512.Size256: int (32)",
+          doc: "The size of a SHA512/256 checksum in bytes (32).",
+        },
+        {
+          name: "Size384",
+          kind: 21,
+          detail: "crypto/sha512.Size384: int (48)",
+          doc: "The size of a SHA384 checksum in bytes (48).",
+        },
+        {
+          name: "BlockSize",
+          kind: 21,
+          detail: "crypto/sha512.BlockSize: int (128)",
+          doc: "The blocksize of SHA512, SHA512/224, SHA512/256, and SHA384 in bytes (128).",
+        },
+        {
+          name: "Sum512",
+          kind: 3,
+          detail: "crypto/sha512.Sum512(data: bytes | string) -> bytes",
+          doc: "Returns the SHA512 checksum of `data`.",
+        },
+        {
+          name: "Sum384",
+          kind: 3,
+          detail: "crypto/sha512.Sum384(data: bytes | string) -> bytes",
+          doc: "Returns the SHA384 checksum of `data`.",
+        },
+        {
+          name: "Sum512_224",
+          kind: 3,
+          detail: "crypto/sha512.Sum512_224(data: bytes | string) -> bytes",
+          doc: "Returns the SHA512/224 checksum of `data`.",
+        },
+        {
+          name: "Sum512_256",
+          kind: 3,
+          detail: "crypto/sha512.Sum512_256(data: bytes | string) -> bytes",
+          doc: "Returns the SHA512/256 checksum of `data`.",
+        },
+      ]
+    "crypto/hmac" =>
+      [
+        {
+          name: "Sign",
+          kind: 3,
+          detail: "crypto/hmac.Sign(hashName: string, key: bytes | string, data: bytes | string) -> bytes",
+          doc: "Computes an RFC 2104 HMAC signature using `key` over `data` with hash `hashName` (\"MD5\", \"SHA1\", \"SHA224\", \"SHA256\", \"SHA384\", \"SHA512\", \"SHA512_224\", or \"SHA512_256\").",
+        },
+      ]
+    "uuid" =>
+      [
+        {
+          name: "Valid",
+          kind: 3,
+          detail: "uuid.Valid -> string validator",
+          doc: "Validates that a string is a properly formatted UUID.",
+        },
+        {
+          name: "Parse",
+          kind: 3,
+          detail: "uuid.Parse(s: string) -> string",
+          doc: "Parses a UUID string into its canonical lowercase 8-4-4-4-12 form.",
+        },
+        {
+          name: "URN",
+          kind: 3,
+          detail: "uuid.URN(s: string) -> string",
+          doc: "Returns the RFC 2141 URN form (`urn:uuid:...`) of UUID `s`.",
+        },
+        {
+          name: "Variant",
+          kind: 3,
+          detail: "uuid.Variant(s: string) -> int",
+          doc: "Returns the variant number of UUID `s` (1=RFC4122, 2=Reserved/NCS, 3=Microsoft, 4=Future).",
+        },
+        {
+          name: "Version",
+          kind: 3,
+          detail: "uuid.Version(s: string) -> int",
+          doc: "Returns the version number of UUID `s`.",
+        },
+        {
+          name: "ToInt",
+          kind: 3,
+          detail: "uuid.ToInt(s: string) -> int",
+          doc: "Returns the integer representation of UUID `s`.",
+        },
+        {
+          name: "FromInt",
+          kind: 3,
+          detail: "uuid.FromInt(n: int) -> string",
+          doc: "Formats an integer in `0..2^128-1` as a canonical lowercase UUID string.",
+        },
+        {
+          name: "SHA1",
+          kind: 3,
+          detail: "uuid.SHA1(space: string, data: bytes | string) -> string",
+          doc: "Generates a version 5 UUID from namespace UUID `space` and `data` using SHA-1.",
+        },
+        {
+          name: "MD5",
+          kind: 3,
+          detail: "uuid.MD5(space: string, data: bytes | string) -> string",
+          doc: "Generates a version 3 UUID from namespace UUID `space` and `data` using MD5.",
+        },
+      ]
+    "html" =>
+      [
+        {
+          name: "Escape",
+          kind: 3,
+          detail: "html.Escape(s: string) -> string",
+          doc: "Escapes special HTML characters (`<`, `>`, `&`, `'`, `\"`) in `s`.",
+        },
+        {
+          name: "Unescape",
+          kind: 3,
+          detail: "html.Unescape(s: string) -> string",
+          doc: "Unescapes HTML5 named and numeric character entities in `s`.",
+        },
+      ]
+    "math/bits" =>
+      [
+        {
+          name: "And",
+          kind: 3,
+          detail: "math/bits.And(a: int, b: int) -> int",
+          doc: "Returns the bitwise AND of `a` and `b`.",
+        },
+        {
+          name: "Or",
+          kind: 3,
+          detail: "math/bits.Or(a: int, b: int) -> int",
+          doc: "Returns the bitwise OR of `a` and `b`.",
+        },
+        {
+          name: "Xor",
+          kind: 3,
+          detail: "math/bits.Xor(a: int, b: int) -> int",
+          doc: "Returns the bitwise XOR of `a` and `b`.",
+        },
+        {
+          name: "Clear",
+          kind: 3,
+          detail: "math/bits.Clear(a: int, b: int) -> int",
+          doc: "Returns `a &^ b` (clears bits in `a` that are set in `b`).",
+        },
+        {
+          name: "Lsh",
+          kind: 3,
+          detail: "math/bits.Lsh(x: int, n: int) -> int",
+          doc: "Returns `x` shifted left by `n` bits (`n >= 0`).",
+        },
+        {
+          name: "Rsh",
+          kind: 3,
+          detail: "math/bits.Rsh(x: int, n: int) -> int",
+          doc: "Returns `x` shifted right by `n` bits (`n >= 0`).",
+        },
+        {
+          name: "At",
+          kind: 3,
+          detail: "math/bits.At(x: int, i: int) -> int",
+          doc: "Returns bit `i` (`0` or `1`) of `x` (`i >= 0`).",
+        },
+        {
+          name: "Len",
+          kind: 3,
+          detail: "math/bits.Len(x: int) -> int",
+          doc: "Returns the minimum number of bits required to represent `x`.",
+        },
+        {
+          name: "Set",
+          kind: 3,
+          detail: "math/bits.Set(x: int, i: int, bit: int) -> int",
+          doc: "Returns `x` with bit `i` (`i >= 0`) set to `bit` (`0` or `1`).",
+        },
+      ]
     _ => []
   }
 }
