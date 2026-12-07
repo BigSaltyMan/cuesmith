@@ -254,8 +254,16 @@ pub fn vet_json_schema_with_config(
   config : @eval.EvalConfig,
   def_name~ : String = "#Schema",
   is_yaml_data~ : Bool = false,
+  external_resources? : Map[String, String],
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  eval_json_schema_direct(schema_json, data, config, def_name~, is_yaml_data~)
+  eval_json_schema_direct(
+    schema_json,
+    data,
+    config,
+    def_name~,
+    is_yaml_data~,
+    external_resources?,
+  )
 }
 
 ///|

@@ -4598,3 +4598,792 @@ test "direct vet_json_schema_with_config unevaluatedItems and upfront/budget/sep
     }
   }
 }
+
+///|
+test "Wave 3 cross-document $ref (Draft 2020-12 and Draft-07) and multi-doc node isolation" {
+  let cfg = @eval.EvalConfig::default()
+
+  // 1. Draft 2020-12 cross-doc $ref with identical `#/$defs/foo` pointers in both docs
+  let root_2020 =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$defs": {
+    #|    "foo": { "type": "integer", "minimum": 10 }
+    #|  },
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "local": { "$ref": "#/$defs/foo" },
+    #|    "remote": { "$ref": "http://localhost:1234/ext.json#/$defs/foo" }
+    #|  },
+    #|  "required": ["local", "remote"]
+    #|}
+  let ext_2020 =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/ext.json",
+    #|  "$defs": {
+    #|    "foo": { "type": "string", "minLength": 2 }
+    #|  }
+    #|}
+  let res_map_1 : Map[String, String] = Map([
+    ("http://localhost:1234/ext.json", ext_2020),
+  ])
+  let cue_2020 = match
+    @codec.import_json_schema(root_2020, external_resources=res_map_1) {
+    Ok(s) => s
+    Err(e) => fail("unexpected import error: \{e[0].message}")
+  }
+  let js_cfg = js_test_eval_config()
+  assert_true(
+    @codec.vet_json_with_config(
+      cue_2020,
+      "{\"local\":12,\"remote\":\"ok\"}",
+      js_cfg,
+      def_name="#Schema",
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_with_config(
+      cue_2020,
+      "{\"local\":12,\"remote\":99}",
+      js_cfg,
+      def_name="#Schema",
+    )
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet_json_with_config(
+      cue_2020,
+      "{\"local\":5,\"remote\":\"ok\"}",
+      js_cfg,
+      def_name="#Schema",
+    )
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      root_2020,
+      "{\"local\":12,\"remote\":\"ok\"}",
+      cfg,
+      external_resources=res_map_1,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      root_2020,
+      "{\"local\":12,\"remote\":99}",
+      cfg,
+      external_resources=res_map_1,
+    )
+    is Err(_),
+  )
+
+  // 2. Draft-07 cross-doc $ref: sibling keywords + $id ignored, $id:"#anchor", "$ref":"#" inside external doc,
+  //    and non-keyword container like `subSchemas.json#/refToInteger`
+  let root_d7 =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "num": { "$ref": "http://localhost:1234/subSchemas.json#/refToInteger" },
+    #|    "node": { "$ref": "http://localhost:1234/d7-node.json" },
+    #|    "sib": { "$ref": "http://localhost:1234/d7-sib.json" }
+    #|  },
+    #|  "required": ["num", "node", "sib"]
+    #|}
+  let sub_schemas_d7 =
+    #|{
+    #|  "integer": { "type": "integer" },
+    #|  "refToInteger": { "$ref": "#/integer" }
+    #|}
+  let d7_node =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "definitions": {
+    #|    "leaf": { "$id": "#leafAnchor", "type": "boolean" }
+    #|  },
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "flag": { "$ref": "#leafAnchor" },
+    #|    "next": { "$ref": "#" }
+    #|  },
+    #|  "required": ["flag"]
+    #|}
+  let d7_sib =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "$id": "http://localhost:1234/ignored-id.json",
+    #|  "$ref": "http://localhost:1234/subSchemas.json#/integer",
+    #|  "type": "string"
+    #|}
+  let res_map_d7 : Map[String, String] = Map([
+    ("http://localhost:1234/subSchemas.json", sub_schemas_d7),
+    ("http://localhost:1234/d7-node.json", d7_node),
+    ("http://localhost:1234/d7-sib.json", d7_sib),
+  ])
+  let cue_d7 = match
+    @codec.import_json_schema(root_d7, external_resources=res_map_d7) {
+    Ok(s) => s
+    Err(e) => fail("unexpected Draft-07 import error: \{e[0].message}")
+  }
+  let ok_d7 = "{\"num\":3,\"node\":{\"flag\":true,\"next\":{\"flag\":false}},\"sib\":7}"
+  let bad_d7 = "{\"num\":3,\"node\":{\"flag\":true,\"next\":{\"flag\":123}},\"sib\":7}"
+  assert_true(
+    @codec.vet_json_with_config(cue_d7, ok_d7, js_cfg, def_name="#Schema")
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_with_config(cue_d7, bad_d7, js_cfg, def_name="#Schema")
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      root_d7,
+      ok_d7,
+      cfg,
+      external_resources=res_map_d7,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      root_d7,
+      bad_d7,
+      cfg,
+      external_resources=res_map_d7,
+    )
+    is Err(_),
+  )
+
+  // 3. Mixed dialect: Draft 2020-12 root referencing Draft-07 external doc (with Draft-07 $ref ignoring sibling)
+  let root_mixed =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$ref": "http://localhost:1234/d7-sib.json",
+    #|  "minimum": 5
+    #|}
+  let cue_mixed = match
+    @codec.import_json_schema(root_mixed, external_resources=res_map_d7) {
+    Ok(s) => s
+    Err(e) => fail("unexpected mixed dialect import error: \{e[0].message}")
+  }
+  assert_true(
+    @codec.vet_json_with_config(cue_mixed, "5", js_cfg, def_name="#Schema")
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_with_config(cue_mixed, "4", js_cfg, def_name="#Schema")
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      root_mixed,
+      "5",
+      cfg,
+      external_resources=res_map_d7,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      root_mixed,
+      "4",
+      cfg,
+      external_resources=res_map_d7,
+    )
+    is Err(_),
+  )
+}
+
+///|
+test "Wave 3 cross-document $dynamicRef (strict-tree, strict-extendible, allOf order, detached-dynamicref)" {
+  let cfg = @eval.EvalConfig::default()
+
+  // 1. tree.json / strict-tree.json with unevaluatedProperties: false: direct vet passes & rejects, import fails closed
+  let base_tree =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/tree.json",
+    #|  "$dynamicAnchor": "node",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "data": true,
+    #|    "children": {
+    #|      "type": "array",
+    #|      "items": { "$dynamicRef": "#node" }
+    #|    }
+    #|  }
+    #|}
+  let strict_tree =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/strict-tree.json",
+    #|  "$dynamicAnchor": "node",
+    #|  "$ref": "http://localhost:1234/tree.json",
+    #|  "unevaluatedProperties": false
+    #|}
+  let extended_tree =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/extended-strict-tree",
+    #|  "$dynamicAnchor": "node",
+    #|  "$ref": "http://localhost:1234/tree.json",
+    #|  "properties": {
+    #|    "tag": { "type": "string" }
+    #|  },
+    #|  "unevaluatedProperties": false
+    #|}
+  let strict_map : Map[String, String] = Map([
+    ("http://localhost:1234/tree.json", base_tree),
+    ("http://localhost:1234/strict-tree.json", strict_tree),
+  ])
+  // Direct evaluator MUST pass with `tag` in root and child, and reject unknown `extra`!
+  let valid_tree = "{\"data\":1,\"tag\":\"root\",\"children\":[{\"data\":2,\"tag\":\"leaf\"}]}"
+  let bad_tree = "{\"data\":1,\"tag\":\"root\",\"children\":[{\"data\":2,\"extra\":true}]}"
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      extended_tree,
+      valid_tree,
+      cfg,
+      external_resources=strict_map,
+    )
+    is Ok(_),
+  )
+  match
+    @codec.vet_json_schema_with_config(
+      extended_tree,
+      bad_tree,
+      cfg,
+      external_resources=strict_map,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, FieldNotAllowed)
+    Ok(_) => fail("expected FieldNotAllowed on unevaluated property `extra`")
+  }
+  // strict-tree.json itself rejects any property beyond `data` and `children`
+  let strict_ref_root = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"http://localhost:1234/strict-tree.json\"}"
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      strict_ref_root,
+      "{\"data\":1,\"children\":[{\"data\":2}]}",
+      cfg,
+      external_resources=strict_map,
+    )
+    is Ok(_),
+  )
+  match
+    @codec.vet_json_schema_with_config(
+      strict_ref_root,
+      "{\"data\":1,\"extra\":2}",
+      cfg,
+      external_resources=strict_map,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, FieldNotAllowed)
+    Ok(_) => fail("expected FieldNotAllowed on strict-tree.json")
+  }
+  // import_json_schema MUST fail closed on unevaluatedProperties in referenced external doc
+  match
+    @codec.import_json_schema(strict_ref_root, external_resources=strict_map) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) =>
+      fail("expected import_json_schema to fail closed on strict-tree.json")
+  }
+
+  // 2. strict-extendible + allOf order independence
+  let strict_extendible =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/strict-extendible.json",
+    #|  "$ref": "http://localhost:1234/extendible.json",
+    #|  "$defs": {
+    #|    "elements": {
+    #|      "$dynamicAnchor": "elements",
+    #|      "properties": { "a": { "type": "integer" } }
+    #|    }
+    #|  },
+    #|  "unevaluatedProperties": false
+    #|}
+  let extendible =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/extendible.json",
+    #|  "type": "object",
+    #|  "$dynamicRef": "#elements",
+    #|  "$defs": {
+    #|    "elements": { "$dynamicAnchor": "elements" }
+    #|  }
+    #|}
+  let ext_allof_1 =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/main",
+    #|  "allOf": [
+    #|    { "$ref": "http://localhost:1234/strict-extendible.json" },
+    #|    { "$defs": { "el": { "$dynamicAnchor": "elements", "properties": { "b": { "type": "string" } } } } }
+    #|  ]
+    #|}
+  let ext_allof_2 =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/main",
+    #|  "allOf": [
+    #|    { "$defs": { "el": { "$dynamicAnchor": "elements", "properties": { "b": { "type": "string" } } } } },
+    #|    { "$ref": "http://localhost:1234/strict-extendible.json" }
+    #|  ]
+    #|}
+  let ext_map : Map[String, String] = Map([
+    ("http://localhost:1234/strict-extendible.json", strict_extendible),
+    ("http://localhost:1234/extendible.json", extendible),
+  ])
+  for s in [ext_allof_1, ext_allof_2] {
+    // Note: in `main`, `elements` overrides `strict-extendible`'s `elements`, so `"b"` is evaluated and `"a"` is NOT
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s,
+        "{\"b\":\"hi\"}",
+        cfg,
+        external_resources=ext_map,
+      )
+      is Ok(_),
+    )
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s,
+        "{\"a\":1}",
+        cfg,
+        external_resources=ext_map,
+      )
+      is Err(_),
+    )
+  }
+
+  // 3. detached-dynamicref.json (both static fallback and outer dynamic override)
+  let detached_doc =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/detached-dynamicref.json",
+    #|  "$defs": {
+    #|    "foo": { "$dynamicAnchor": "detached", "type": "integer" }
+    #|  }
+    #|}
+  let detached_map : Map[String, String] = Map([
+    ("http://localhost:1234/detached-dynamicref.json", detached_doc),
+  ])
+  let schema_no_override =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$dynamicRef": "http://localhost:1234/detached-dynamicref.json#detached"
+    #|}
+  let schema_with_override =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/outer",
+    #|  "$defs": {
+    #|    "bar": { "$dynamicAnchor": "detached", "type": "string" }
+    #|  },
+    #|  "$dynamicRef": "http://localhost:1234/detached-dynamicref.json#detached"
+    #|}
+  let cue_no_ov = match
+    @codec.import_json_schema(
+      schema_no_override,
+      external_resources=detached_map,
+    ) {
+    Ok(s) => s
+    Err(e) => fail("unexpected error: \{e[0].message}")
+  }
+  let js_cfg = js_test_eval_config()
+  match
+    @codec.vet_json_with_config(cue_no_ov, "42", js_cfg, def_name="#Schema") {
+    Ok(_) => ()
+    Err(e) => fail("vet_json failed: \{e[0].message}\nCUE:\n\{cue_no_ov}")
+  }
+  assert_true(
+    @codec.vet_json_with_config(
+      cue_no_ov,
+      "\"str\"",
+      js_cfg,
+      def_name="#Schema",
+    )
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      schema_no_override,
+      "42",
+      cfg,
+      external_resources=detached_map,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      schema_no_override,
+      "\"str\"",
+      cfg,
+      external_resources=detached_map,
+    )
+    is Err(_),
+  )
+
+  let cue_with_ov = match
+    @codec.import_json_schema(
+      schema_with_override,
+      external_resources=detached_map,
+    ) {
+    Ok(s) => s
+    Err(e) => fail("unexpected error: \{e[0].message}")
+  }
+  match
+    @codec.vet_json_with_config(
+      cue_with_ov,
+      "\"str\"",
+      js_cfg,
+      def_name="#Schema",
+    ) {
+    Ok(_) => ()
+    Err(e) => fail("vet_json failed: \{e[0].message}\nCUE:\n\{cue_with_ov}")
+  }
+  assert_true(
+    @codec.vet_json_with_config(cue_with_ov, "42", js_cfg, def_name="#Schema")
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      schema_with_override,
+      "\"str\"",
+      cfg,
+      external_resources=detached_map,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      schema_with_override,
+      "42",
+      cfg,
+      external_resources=detached_map,
+    )
+    is Err(_),
+  )
+}
+
+///|
+test "Wave 3 URI canonicalization: different-id, urn-id, nested relative base, embedded-wins, and stdlib collision" {
+  let cfg = @eval.EvalConfig::default()
+
+  let diff_id_doc =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/canonical-string.json",
+    #|  "type": "string",
+    #|  "minLength": 3
+    #|}
+  let urn_doc =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "urn:uuid:deadbeef-1234-ff00-00ff-4321feebdaed",
+    #|  "type": "integer",
+    #|  "minimum": 1
+    #|}
+  let nested_abs_doc =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$defs": {
+    #|    "inner": {
+    #|      "$id": "http://localhost:1234/the-nested-id.json",
+    #|      "type": "boolean"
+    #|    }
+    #|  },
+    #|  "$ref": "http://localhost:1234/the-nested-id.json"
+    #|}
+  // No $id at root -> base stays retrieval URI `http://localhost:1234/nested/foo-ref-string.json`
+  let nested_rel_doc =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "strings": { "$ref": "string.json" }
+    #|  },
+    #|  "required": ["strings"]
+    #|}
+  let nested_string_doc =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "string",
+    #|  "minLength": 2
+    #|}
+  // Embedded $id in root MUST win over external_resources with the same URI
+  let ext_overridden =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "number"
+    #|}
+  let root_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$defs": {
+    #|    "emb": { "$id": "http://localhost:1234/emb.json", "type": "null" }
+    #|  },
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "a": { "$ref": "http://localhost:1234/different-id-ref-string.json" },
+    #|    "b": { "$ref": "http://localhost:1234/canonical-string.json" },
+    #|    "c": { "$ref": "http://localhost:1234/urn-ref-string.json" },
+    #|    "d": { "$ref": "urn:uuid:deadbeef-1234-ff00-00ff-4321feebdaed" },
+    #|    "e": { "$ref": "http://localhost:1234/nested-absolute-ref-to-string.json" },
+    #|    "f": { "$ref": "http://localhost:1234/nested/foo-ref-string.json" },
+    #|    "g": { "$ref": "http://localhost:1234/emb.json" }
+    #|  },
+    #|  "required": ["a", "b", "c", "d", "e", "f", "g"]
+    #|}
+  let ext_map : Map[String, String] = Map([
+    ("http://localhost:1234/different-id-ref-string.json#", diff_id_doc),
+    ("http://localhost:1234/urn-ref-string.json", urn_doc),
+    ("http://localhost:1234/nested-absolute-ref-to-string.json", nested_abs_doc),
+    ("http://localhost:1234/nested/foo-ref-string.json", nested_rel_doc),
+    ("http://localhost:1234/nested/string.json", nested_string_doc),
+    ("http://localhost:1234/emb.json", ext_overridden),
+  ])
+  // `nested_rel_doc` introduces property `"strings"` alongside `minLength: 2` (which needs `strings.MinRunes(2)`!)
+  let js_cfg = js_test_eval_config()
+  let cue = match
+    @codec.import_json_schema(root_schema, external_resources=ext_map) {
+    Ok(s) => s
+    Err(e) => fail("unexpected import error: \{e[0].message}")
+  }
+  if !cue.contains("std_strings_1 \"strings\"") {
+    fail("expected std_strings_1 alias in CUE:\n\{cue}")
+  }
+  let ok_json = "{\"a\":\"abc\",\"b\":\"xyz\",\"c\":1,\"d\":2,\"e\":true,\"f\":{\"strings\":\"hi\"},\"g\":null}"
+  let bad_json = "{\"a\":\"abc\",\"b\":\"xyz\",\"c\":1,\"d\":2,\"e\":true,\"f\":{\"strings\":\"hi\"},\"g\":123}"
+  assert_true(
+    @codec.vet_json_with_config(cue, ok_json, js_cfg, def_name="#Schema")
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_with_config(cue, bad_json, js_cfg, def_name="#Schema")
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      root_schema,
+      ok_json,
+      cfg,
+      external_resources=ext_map,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      root_schema,
+      bad_json,
+      cfg,
+      external_resources=ext_map,
+    )
+    is Err(_),
+  )
+}
+
+///|
+test "Wave 3 fail-closed security, unguarded cross-doc cycles, lazy catalog, and max_source_bytes" {
+  let cfg = @eval.EvalConfig::default()
+
+  // 1. Missing external URI and unmapped file:/// URI fail closed with InvalidArg
+  for
+    missing_ref in ["http://localhost:1234/missing.json", "file:///etc/passwd"] {
+    let s = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"\{missing_ref}\"}"
+    match @codec.import_json_schema(s) {
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_true(
+          errs[0].message.contains(
+            "not in embedded resources or external_resources",
+          ),
+        )
+      }
+      Ok(_) => fail("expected InvalidArg for unmapped URI \{missing_ref}")
+    }
+    match @codec.vet_json_schema_with_config(s, "1", cfg) {
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_true(
+          errs[0].message.contains(
+            "not in embedded resources or external_resources",
+          ),
+        )
+      }
+      Ok(_) => fail("expected InvalidArg for unmapped URI \{missing_ref}")
+    }
+  }
+
+  // 2. Cross-document unguarded $ref cycle (including via unreferenced $defs) fails closed with CycleError
+  let cyc_root =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$defs": {
+    #|    "entry": { "$ref": "http://localhost:1234/cyc-a.json" }
+    #|  },
+    #|  "type": "string"
+    #|}
+  let cyc_a =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$ref": "http://localhost:1234/cyc-b.json"
+    #|}
+  let cyc_b =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$ref": "http://localhost:1234/cyc-a.json"
+    #|}
+  let cyc_map : Map[String, String] = Map([
+    ("http://localhost:1234/cyc-a.json", cyc_a),
+    ("http://localhost:1234/cyc-b.json", cyc_b),
+  ])
+  match @codec.import_json_schema(cyc_root, external_resources=cyc_map) {
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+    Ok(_) => fail("expected CycleError in import_json_schema")
+  }
+  match
+    @codec.vet_json_schema_with_config(
+      cyc_root,
+      "\"ok\"",
+      cfg,
+      external_resources=cyc_map,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+    Ok(_) => fail("expected CycleError in vet_json_schema_with_config")
+  }
+
+  // 3. Lazy catalog: unused Draft-04, unused $vocabulary, unused invalid JSON, and huge unused entry MUST NOT fail!
+  let valid_ext = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"integer\"}"
+  let huge_unused = String::make(20000, ' ') + "{}"
+  let lazy_map : Map[String, String] = Map([
+    ("http://localhost:1234/ok.json", valid_ext),
+    (
+      "http://localhost:1234/d4.json", "{\"$schema\":\"http://json-schema.org/draft-04/schema#\"}",
+    ),
+    (
+      "http://localhost:1234/vocab.json", "{\"$vocabulary\":{\"https://example.com/v\":true}}",
+    ),
+    ("http://localhost:1234/bad.json", "{not json"),
+    ("http://localhost:1234/huge.json", huge_unused),
+  ])
+  let lazy_root = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"http://localhost:1234/ok.json\"}"
+  let tight_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_source_bytes: 512,
+  }
+  let tight_cfg = @eval.EvalConfig::new(limits=tight_limits)
+  assert_true(
+    @codec.import_json_schema(
+      lazy_root,
+      limits=tight_limits,
+      external_resources=lazy_map,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      lazy_root,
+      "42",
+      tight_cfg,
+      external_resources=lazy_map,
+    )
+    is Ok(_),
+  )
+
+  // 4. max_source_bytes MUST account for root + loaded external docs (+ data for vet)
+  let tighter_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_source_bytes: 120,
+  }
+  let tighter_cfg = @eval.EvalConfig::new(limits=tighter_limits)
+  match
+    @codec.import_json_schema(
+      lazy_root,
+      limits=tighter_limits,
+      external_resources=lazy_map,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) =>
+      fail(
+        "expected ResourceLimit when root + loaded external > max_source_bytes",
+      )
+  }
+  match
+    @codec.vet_json_schema_with_config(
+      lazy_root,
+      "42",
+      tighter_cfg,
+      external_resources=lazy_map,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) =>
+      fail(
+        "expected ResourceLimit in direct vet when total bytes > max_source_bytes",
+      )
+  }
+
+  // 5. Cross-document unguarded $dynamicRef cycle fails closed with CycleError in both paths
+  let dyncyc_root =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/dyncyc-root",
+    #|  "$dynamicAnchor": "loop",
+    #|  "$ref": "http://localhost:1234/dyncyc-ext.json"
+    #|}
+  let dyncyc_ext =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/dyncyc-ext.json",
+    #|  "$dynamicRef": "#loop",
+    #|  "$defs": {
+    #|    "loop": { "$dynamicAnchor": "loop", "type": "string" }
+    #|  }
+    #|}
+  let dyncyc_map : Map[String, String] = Map([
+    ("http://localhost:1234/dyncyc-ext.json", dyncyc_ext),
+  ])
+  match @codec.import_json_schema(dyncyc_root, external_resources=dyncyc_map) {
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+    Ok(_) =>
+      fail("expected CycleError on cross-doc unguarded $dynamicRef cycle")
+  }
+  match
+    @codec.vet_json_schema_with_config(
+      dyncyc_root,
+      "\"ok\"",
+      cfg,
+      external_resources=dyncyc_map,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+    Ok(_) =>
+      fail(
+        "expected CycleError in vet_json_schema_with_config on cross-doc $dynamicRef cycle",
+      )
+  }
+
+  // 6. Invalid external_resources key (non-empty fragment) fails closed with InvalidArg
+  let bad_map : Map[String, String] = Map([
+    ("http://localhost:1234/a.json#frag", "{}"),
+  ])
+  match
+    @codec.import_json_schema(
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"string\"}",
+      external_resources=bad_map,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) => fail("expected InvalidArg on external_resources key with fragment")
+  }
+  match
+    @codec.vet_json_schema_with_config(
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"string\"}",
+      "\"ok\"",
+      cfg,
+      external_resources=bad_map,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) => fail("expected InvalidArg on external_resources key with fragment")
+  }
+}

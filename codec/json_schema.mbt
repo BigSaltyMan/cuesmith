@@ -923,6 +923,14 @@ fn parse_strict_json_schema(
 }
 
 ///|
+fn parse_strict_json_schema_no_byte_check(
+  source : String,
+  budget : @eval.EvalBudget,
+) -> JsonNode raise SchemaError {
+  parse_strict_json_node_with_options(source, budget, check_bytes=false)
+}
+
+///|
 fn is_cue_ident_start_ch(ch : Char) -> Bool {
   (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$'
 }
@@ -2060,6 +2068,16 @@ fn canonical_pointer_key(segs : Array[String]) -> String {
 }
 
 ///|
+fn make_node_key(doc_id : String, segs : Array[String]) -> String {
+  let ptr_key = canonical_pointer_key(segs)
+  if doc_id.is_empty() {
+    ptr_key
+  } else {
+    "\{doc_id}\{ptr_key}"
+  }
+}
+
+///|
 /// Parses a local URI fragment JSON Pointer per RFC 6901 §6:
 /// 1. Strip the leading `#`.
 /// 2. Percent-decode (`%XX`) the ENTIRE fragment string first.
@@ -2313,6 +2331,8 @@ priv enum NumTypeMode {
 
 ///|
 priv struct SchemaResource {
+  doc_id : String
+  dialect : JsonSchemaDialect
   parsed_base : ParsedUri
   root_node : JsonNode
   root_doc_segs : Array[String]
@@ -2321,9 +2341,35 @@ priv struct SchemaResource {
 }
 
 ///|
+priv struct ResolvedSchemaTarget {
+  node : JsonNode
+  segs : Array[String]
+  doc_id : String
+  dialect : JsonSchemaDialect
+}
+
+///|
+priv struct SchemaResourceStore {
+  resources : Map[String, SchemaResource]
+  node_to_resource : Map[String, String]
+  retrieval_aliases : Map[String, String]
+  doc_dialects : Map[String, JsonSchemaDialect]
+  doc_root_resource : Map[String, String]
+  external_sources : Map[String, String]
+  loaded_docs : Map[String, Bool]
+  used_prop_names : Map[String, Bool]
+  allow_unevaluated : Bool
+  collect_props : Bool
+  mut total_source_bytes : Int64
+  mut has_any_dynamic_anchor : Bool
+}
+
+///|
 priv struct RefDefEntry {
   ptr_key : String
   segs : Array[String]
+  doc_id : String
+  dialect : JsonSchemaDialect
   cue_name : String
   node : JsonNode
   scope_stack : Array[String]
@@ -2334,7 +2380,6 @@ priv struct RefDefEntry {
 ///|
 priv struct SchemaImporter {
   root : JsonNode
-  dialect : JsonSchemaDialect
   budget : @eval.EvalBudget
   mut validate_only : Bool
   allow_openapi_nullable : Bool
@@ -2359,14 +2404,15 @@ priv struct SchemaImporter {
   unguarded_graph : Map[String, Array[(String, Array[String], @syntax.Span)]]
   unguarded_edge_set : Map[String, Map[String, Bool]]
   pending_def_validations : Array[(String, Array[String], JsonNode)]
+  pending_def_doc_ids : Map[String, String]
   seen_def_validations : Map[String, Bool]
-  mut resources_indexed : Bool
-  resources : Map[String, SchemaResource]
-  node_to_resource : Map[String, String]
+  resources_indexed : Bool
+  store : SchemaResourceStore
+  mut current_doc_id : String
+  mut current_dialect : JsonSchemaDialect
   mut scope_stack : Array[String]
   memo_to_name : Map[String, String]
   pending_def_scopes : Map[String, Array[String]]
-  mut has_any_dynamic_anchor : Bool
 }
 
 ///|
@@ -2498,34 +2544,142 @@ fn pick_non_colliding_alias(
 }
 
 ///|
-fn SchemaImporter::new(
-  root : JsonNode,
-  dialect : JsonSchemaDialect,
-  root_def_name : String,
-  budget : @eval.EvalBudget,
-  validate_only~ : Bool = false,
-  allow_openapi_nullable~ : Bool = false,
-  allow_unevaluated~ : Bool = false,
-) -> SchemaImporter raise SchemaError {
+fn compute_pkg_aliases(used_props : Map[String, Bool]) -> Map[String, String] {
   let pkg_aliases : Map[String, String] = Map([])
-  if !validate_only {
-    let used_prop_names : Map[String, Bool] = Map([])
-    collect_all_prop_names(root, used_prop_names, budget)
-    let used_aliases : Map[String, Bool] = Map([])
-    for pkg in ["list", "math", "strings", "struct"] {
-      pkg_aliases[pkg] = pick_non_colliding_alias(
-        pkg, used_prop_names, used_aliases,
+  let used_aliases : Map[String, Bool] = Map([])
+  for pkg in ["list", "math", "strings", "struct"] {
+    pkg_aliases[pkg] = pick_non_colliding_alias(pkg, used_props, used_aliases)
+  }
+  pkg_aliases
+}
+
+///|
+fn build_external_sources_map(
+  external_resources : Map[String, String]?,
+  budget : @eval.EvalBudget,
+) -> Map[String, String] raise SchemaError {
+  let out : Map[String, String] = Map([])
+  match external_resources {
+    None => out
+    Some(raw_map) => {
+      let dummy_span : @syntax.Span = {
+        start: @syntax.Position::{ offset: 0, line: 1, column: 1, },
+        end: @syntax.Position::{ offset: 0, line: 1, column: 1, },
+      }
+      for entry in raw_map {
+        match budget.consume_step() {
+          Err(e) =>
+            raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+        let (raw_key, src) = entry
+        if raw_key.is_empty() {
+          raise_schema_err(
+            [],
+            InvalidArg,
+            "external_resources key must not be empty",
+            span=dummy_span,
+          )
+        }
+        let parsed = parse_uri_ref(raw_key, [], dummy_span, budget)
+        if parsed.scheme is None {
+          raise_schema_err(
+            [],
+            InvalidArg,
+            "external_resources key `\{raw_key}` must be an absolute URI with a scheme",
+            span=dummy_span,
+          )
+        }
+        match parsed.fragment {
+          Some(f) if !f.is_empty() =>
+            raise_schema_err(
+              [],
+              InvalidArg,
+              "external_resources key `\{raw_key}` must not contain a non-empty fragment",
+              span=dummy_span,
+            )
+          _ => ()
+        }
+        let norm_path = remove_dot_segments(parsed.path, budget)
+        let canon_uri = recompose_uri_without_fragment({
+          ..parsed,
+          path: norm_path,
+        })
+        if out.contains(canon_uri) {
+          raise_schema_err(
+            [],
+            InvalidArg,
+            "duplicate canonical external_resources URI `\{canon_uri}`",
+            span=dummy_span,
+          )
+        }
+        out[canon_uri] = src
+      }
+      out
+    }
+  }
+}
+
+///|
+fn SchemaResourceStore::new(
+  external_resources : Map[String, String]?,
+  budget : @eval.EvalBudget,
+  allow_unevaluated~ : Bool = false,
+  collect_props~ : Bool = false,
+) -> SchemaResourceStore raise SchemaError {
+  let external_sources = build_external_sources_map(external_resources, budget)
+  {
+    resources: Map([]),
+    node_to_resource: Map([]),
+    retrieval_aliases: Map([]),
+    doc_dialects: Map([]),
+    doc_root_resource: Map([]),
+    external_sources,
+    loaded_docs: Map([]),
+    used_prop_names: Map([]),
+    allow_unevaluated,
+    collect_props,
+    total_source_bytes: 0L,
+    has_any_dynamic_anchor: false,
+  }
+}
+
+///|
+fn SchemaResourceStore::charge_source_bytes(
+  self : SchemaResourceStore,
+  source : String,
+  budget : @eval.EvalBudget,
+) -> Unit raise SchemaError {
+  let add64 = utf8_string_byte_len(source).to_int64()
+  let new_total = self.total_source_bytes + add64
+  let max_int = budget.limits().max_source_bytes
+  let max_bytes = max_int.to_int64()
+  if new_total > 2147483647L {
+    if new_total > max_bytes {
+      raise SchemaError(
+        @eval.CueError::new(
+          ResourceLimit,
+          "source size (>2147483647 bytes) exceeds limit (\{max_int} bytes)",
+        ),
       )
     }
   } else {
-    for pkg in ["list", "math", "strings", "struct"] {
-      pkg_aliases[pkg] = pkg
+    match budget.check_source_bytes(new_total.to_int()) {
+      Err(e) =>
+        raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
     }
   }
-  let ptr_to_name : Map[String, String] = Map([])
-  ptr_to_name["#"] = root_def_name
-  let used_def_names : Map[String, Bool] = Map([])
-  used_def_names[root_def_name] = true
+  self.total_source_bytes = new_total
+}
+
+///|
+fn SchemaResourceStore::init_root(
+  self : SchemaResourceStore,
+  root : JsonNode,
+  dialect : JsonSchemaDialect,
+  budget : @eval.EvalBudget,
+) -> Unit raise SchemaError {
   let empty_uri : ParsedUri = {
     scheme: None,
     authority: None,
@@ -2533,18 +2687,43 @@ fn SchemaImporter::new(
     query: None,
     fragment: None,
   }
-  let resources : Map[String, SchemaResource] = Map([])
-  resources[""] = {
+  self.resources[""] = {
+    doc_id: "",
+    dialect,
     parsed_base: empty_uri,
     root_node: root,
     root_doc_segs: [],
     anchors: Map([]),
     dynamic_anchors: Map([]),
   }
+  self.doc_dialects[""] = dialect
+  self.doc_root_resource[""] = ""
+  self.loaded_docs[""] = true
+  if self.collect_props {
+    collect_all_prop_names(root, self.used_prop_names, budget)
+  }
+}
+
+///|
+fn SchemaImporter::new_with_store(
+  root : JsonNode,
+  dialect : JsonSchemaDialect,
+  root_def_name : String,
+  budget : @eval.EvalBudget,
+  store : SchemaResourceStore,
+  pkg_aliases : Map[String, String],
+  validate_only~ : Bool = false,
+  allow_openapi_nullable~ : Bool = false,
+  allow_unevaluated~ : Bool = false,
+  resources_indexed~ : Bool = false,
+) -> SchemaImporter {
+  let ptr_to_name : Map[String, String] = Map([])
+  ptr_to_name["#"] = root_def_name
+  let used_def_names : Map[String, Bool] = Map([])
+  used_def_names[root_def_name] = true
   let memo_to_name : Map[String, String] = Map([])
   {
     root,
-    dialect,
     budget,
     validate_only,
     allow_openapi_nullable,
@@ -2569,15 +2748,55 @@ fn SchemaImporter::new(
     unguarded_graph: Map([]),
     unguarded_edge_set: Map([]),
     pending_def_validations: [],
+    pending_def_doc_ids: Map([]),
     seen_def_validations: Map([]),
-    resources_indexed: false,
-    resources,
-    node_to_resource: Map([]),
+    resources_indexed,
+    store,
+    current_doc_id: "",
+    current_dialect: dialect,
     scope_stack: [],
     memo_to_name,
     pending_def_scopes: Map([]),
-    has_any_dynamic_anchor: false,
   }
+}
+
+///|
+fn SchemaImporter::new(
+  root : JsonNode,
+  dialect : JsonSchemaDialect,
+  root_def_name : String,
+  budget : @eval.EvalBudget,
+  validate_only~ : Bool = false,
+  allow_openapi_nullable~ : Bool = false,
+  allow_unevaluated~ : Bool = false,
+) -> SchemaImporter raise SchemaError {
+  let store = SchemaResourceStore::new(
+    None,
+    budget,
+    allow_unevaluated~,
+    collect_props=!validate_only,
+  )
+  store.init_root(root, dialect, budget)
+  let pkg_aliases : Map[String, String] = if !validate_only {
+    compute_pkg_aliases(store.used_prop_names)
+  } else {
+    let m : Map[String, String] = Map([])
+    for pkg in ["list", "math", "strings", "struct"] {
+      m[pkg] = pkg
+    }
+    m
+  }
+  SchemaImporter::new_with_store(
+    root,
+    dialect,
+    root_def_name,
+    budget,
+    store,
+    pkg_aliases,
+    validate_only~,
+    allow_openapi_nullable~,
+    allow_unevaluated~,
+  )
 }
 
 ///|
@@ -2931,30 +3150,38 @@ fn SchemaImporter::record_unguarded_edge(
 
 ///|
 fn resolve_owning_resource_in(
-  resources : Map[String, SchemaResource],
-  node_to_resource : Map[String, String],
+  store : SchemaResourceStore,
+  doc_id : String,
   segs : Array[String],
-  doc_ptr_key : String,
 ) -> String {
-  match node_to_resource.get(doc_ptr_key) {
+  let doc_ptr_key = make_node_key(doc_id, segs)
+  match store.node_to_resource.get(doc_ptr_key) {
     Some(uri) => return uri
     None => ()
   }
   let cur = segs.copy()
   while !cur.is_empty() {
     let _ = cur.pop()
-    match node_to_resource.get(canonical_pointer_key(cur)) {
+    match store.node_to_resource.get(make_node_key(doc_id, cur)) {
       Some(uri) => return uri
       None => ()
     }
   }
-  if resources.contains("") {
-    ""
-  } else {
-    match node_to_resource.get("#") {
-      Some(uri) => uri
-      None => ""
-    }
+  match store.doc_root_resource.get(doc_id) {
+    Some(uri) => uri
+    None =>
+      if doc_id.is_empty() {
+        if store.resources.contains("") {
+          ""
+        } else {
+          match store.node_to_resource.get("#") {
+            Some(uri) => uri
+            None => ""
+          }
+        }
+      } else {
+        doc_id
+      }
   }
 }
 
@@ -2962,54 +3189,51 @@ fn resolve_owning_resource_in(
 fn SchemaImporter::resolve_owning_resource(
   self : SchemaImporter,
   segs : Array[String],
-  doc_ptr_key : String,
 ) -> String {
-  resolve_owning_resource_in(
-    self.resources,
-    self.node_to_resource,
-    segs,
-    doc_ptr_key,
-  )
+  resolve_owning_resource_in(self.store, self.current_doc_id, segs)
 }
 
 ///|
-fn SchemaImporter::index_subschema_node(
-  self : SchemaImporter,
+fn index_subschema_node_in(
+  store : SchemaResourceStore,
   node : JsonNode,
   doc_segs : Array[String],
+  doc_id : String,
   current_res_uri : String,
+  dialect : JsonSchemaDialect,
+  budget : @eval.EvalBudget,
 ) -> Unit raise SchemaError {
-  match self.budget.consume_step() {
+  match budget.consume_step() {
     Err(e) => raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  match self.budget.enter_depth() {
+  match budget.enter_depth() {
     Err(e) => raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  defer self.budget.leave_depth()
-  let doc_ptr_key = canonical_pointer_key(doc_segs)
+  defer budget.leave_depth()
+  let doc_ptr_key = make_node_key(doc_id, doc_segs)
   let index = match node {
     JBool(_, _) => {
-      self.node_to_resource[doc_ptr_key] = current_res_uri
+      store.node_to_resource[doc_ptr_key] = current_res_uri
       return
     }
     JObject(_, idx, _) => idx
     _ => {
-      self.node_to_resource[doc_ptr_key] = current_res_uri
+      store.node_to_resource[doc_ptr_key] = current_res_uri
       return
     }
   }
   let is_root = doc_segs.is_empty()
-  let has_d7_ref = self.dialect == Draft07 && index.contains("$ref")
+  let has_d7_ref = dialect == Draft07 && index.contains("$ref")
   let mut next_res_uri = current_res_uri
   if !has_d7_ref {
     match index.get("$id") {
       Some(JString(id_str, sp)) => {
         let id_path = push_path(doc_segs, "$id")
-        let cur_res = self.resources.get(current_res_uri).unwrap()
-        if self.dialect == Draft2020_12 {
-          let parsed_id = parse_uri_ref(id_str, id_path, sp, self.budget)
+        let cur_res = store.resources.get(current_res_uri).unwrap()
+        if dialect == Draft2020_12 {
+          let parsed_id = parse_uri_ref(id_str, id_path, sp, budget)
           match parsed_id.fragment {
             Some(f) if !f.is_empty() =>
               raise_schema_err(
@@ -3021,7 +3245,7 @@ fn SchemaImporter::index_subschema_node(
             _ => ()
           }
           if is_root && (id_str.is_empty() || id_str == "#") {
-            next_res_uri = ""
+            next_res_uri = current_res_uri
           } else if !is_root && (id_str.is_empty() || id_str == "#") {
             raise_schema_err(
               id_path,
@@ -3035,29 +3259,50 @@ fn SchemaImporter::index_subschema_node(
               id_str,
               id_path,
               sp,
-              self.budget,
+              budget,
             )
             let uri = recompose_uri_without_fragment(resolved)
-            if self.resources.contains(uri) {
-              raise_schema_err(
-                id_path,
-                InvalidArg,
-                "duplicate `$id` resource URI `\{uri}`",
-                span=sp,
-              )
+            if is_root && uri == current_res_uri {
+              let parsed_base = parse_uri_ref(uri, id_path, sp, budget)
+              store.resources[uri] = {
+                doc_id,
+                dialect,
+                parsed_base,
+                root_node: node,
+                root_doc_segs: doc_segs.copy(),
+                anchors: Map([]),
+                dynamic_anchors: Map([]),
+              }
+              store.doc_root_resource[doc_id] = uri
+              next_res_uri = uri
+            } else {
+              if store.resources.contains(uri) {
+                raise_schema_err(
+                  id_path,
+                  InvalidArg,
+                  "duplicate `$id` resource URI `\{uri}`",
+                  span=sp,
+                )
+              }
+              if is_root {
+                let _ = store.resources.remove(current_res_uri)
+                store.doc_root_resource[doc_id] = uri
+                if !doc_id.is_empty() {
+                  store.retrieval_aliases[doc_id] = uri
+                }
+              }
+              let parsed_base = parse_uri_ref(uri, id_path, sp, budget)
+              store.resources[uri] = {
+                doc_id,
+                dialect,
+                parsed_base,
+                root_node: node,
+                root_doc_segs: doc_segs.copy(),
+                anchors: Map([]),
+                dynamic_anchors: Map([]),
+              }
+              next_res_uri = uri
             }
-            if is_root {
-              let _ = self.resources.remove("")
-            }
-            let parsed_base = parse_uri_ref(uri, id_path, sp, self.budget)
-            self.resources[uri] = {
-              parsed_base,
-              root_node: node,
-              root_doc_segs: doc_segs.copy(),
-              anchors: Map([]),
-              dynamic_anchors: Map([]),
-            }
-            next_res_uri = uri
           }
           // Draft-07
         } else if id_str.has_prefix("#") {
@@ -3092,7 +3337,7 @@ fn SchemaImporter::index_subschema_node(
             cur_res.anchors[anchor_name] = (node, doc_segs.copy())
           }
         } else {
-          let parsed_id = parse_uri_ref(id_str, id_path, sp, self.budget)
+          let parsed_id = parse_uri_ref(id_str, id_path, sp, budget)
           match parsed_id.fragment {
             Some(f) if !f.is_empty() =>
               raise_schema_err(
@@ -3104,7 +3349,7 @@ fn SchemaImporter::index_subschema_node(
             _ => ()
           }
           if is_root && (id_str.is_empty() || id_str == "#") {
-            next_res_uri = ""
+            next_res_uri = current_res_uri
           } else if !is_root && id_str.is_empty() {
             raise_schema_err(
               id_path,
@@ -3118,29 +3363,50 @@ fn SchemaImporter::index_subschema_node(
               id_str,
               id_path,
               sp,
-              self.budget,
+              budget,
             )
             let uri = recompose_uri_without_fragment(resolved)
-            if self.resources.contains(uri) {
-              raise_schema_err(
-                id_path,
-                InvalidArg,
-                "duplicate `$id` resource URI `\{uri}`",
-                span=sp,
-              )
+            if is_root && uri == current_res_uri {
+              let parsed_base = parse_uri_ref(uri, id_path, sp, budget)
+              store.resources[uri] = {
+                doc_id,
+                dialect,
+                parsed_base,
+                root_node: node,
+                root_doc_segs: doc_segs.copy(),
+                anchors: Map([]),
+                dynamic_anchors: Map([]),
+              }
+              store.doc_root_resource[doc_id] = uri
+              next_res_uri = uri
+            } else {
+              if store.resources.contains(uri) {
+                raise_schema_err(
+                  id_path,
+                  InvalidArg,
+                  "duplicate `$id` resource URI `\{uri}`",
+                  span=sp,
+                )
+              }
+              if is_root {
+                let _ = store.resources.remove(current_res_uri)
+                store.doc_root_resource[doc_id] = uri
+                if !doc_id.is_empty() {
+                  store.retrieval_aliases[doc_id] = uri
+                }
+              }
+              let parsed_base = parse_uri_ref(uri, id_path, sp, budget)
+              store.resources[uri] = {
+                doc_id,
+                dialect,
+                parsed_base,
+                root_node: node,
+                root_doc_segs: doc_segs.copy(),
+                anchors: Map([]),
+                dynamic_anchors: Map([]),
+              }
+              next_res_uri = uri
             }
-            if is_root {
-              let _ = self.resources.remove("")
-            }
-            let parsed_base = parse_uri_ref(uri, id_path, sp, self.budget)
-            self.resources[uri] = {
-              parsed_base,
-              root_node: node,
-              root_doc_segs: doc_segs.copy(),
-              anchors: Map([]),
-              dynamic_anchors: Map([]),
-            }
-            next_res_uri = uri
           }
         }
       }
@@ -3154,9 +3420,9 @@ fn SchemaImporter::index_subschema_node(
       None => ()
     }
   }
-  self.node_to_resource[doc_ptr_key] = next_res_uri
-  if self.dialect == Draft2020_12 {
-    let target_res = self.resources.get(next_res_uri).unwrap()
+  store.node_to_resource[doc_ptr_key] = next_res_uri
+  if dialect == Draft2020_12 {
+    let target_res = store.resources.get(next_res_uri).unwrap()
     match index.get("$anchor") {
       Some(JString(a, sp)) => {
         let apath = push_path(doc_segs, "$anchor")
@@ -3209,7 +3475,7 @@ fn SchemaImporter::index_subschema_node(
           )
         }
         target_res.dynamic_anchors[da] = (node, doc_segs.copy())
-        self.has_any_dynamic_anchor = true
+        store.has_any_dynamic_anchor = true
       }
       Some(other) =>
         raise_schema_err(
@@ -3242,27 +3508,35 @@ fn SchemaImporter::index_subschema_node(
         let sorted = entries.copy()
         sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
         for entry in sorted {
-          self.index_subschema_node(
+          index_subschema_node_in(
+            store,
             entry.1,
             push_path(mpath, entry.0),
+            doc_id,
             next_res_uri,
+            dialect,
+            budget,
           )
         }
       }
       _ => ()
     }
   }
-  if self.dialect == Draft2020_12 {
+  if dialect == Draft2020_12 {
     match index.get("dependentSchemas") {
       Some(JObject(entries, _, _)) => {
         let dpath = push_path(doc_segs, "dependentSchemas")
         let sorted = entries.copy()
         sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
         for entry in sorted {
-          self.index_subschema_node(
+          index_subschema_node_in(
+            store,
             entry.1,
             push_path(dpath, entry.0),
+            doc_id,
             next_res_uri,
+            dialect,
+            budget,
           )
         }
       }
@@ -3277,10 +3551,14 @@ fn SchemaImporter::index_subschema_node(
         for entry in sorted {
           match entry.1 {
             JObject(_, _, _) | JBool(_, _) =>
-              self.index_subschema_node(
+              index_subschema_node_in(
+                store,
                 entry.1,
                 push_path(dpath, entry.0),
+                doc_id,
                 next_res_uri,
+                dialect,
+                budget,
               )
             _ => ()
           }
@@ -3289,7 +3567,7 @@ fn SchemaImporter::index_subschema_node(
       _ => ()
     }
   }
-  let arr_kws : Array[String] = if self.dialect == Draft2020_12 {
+  let arr_kws : Array[String] = if dialect == Draft2020_12 {
     ["allOf", "anyOf", "oneOf", "prefixItems"]
   } else {
     ["allOf", "anyOf", "oneOf"]
@@ -3299,10 +3577,14 @@ fn SchemaImporter::index_subschema_node(
       Some(JArray(elems, _)) => {
         let apath = push_path(doc_segs, arr_kw)
         for i, elem in elems {
-          self.index_subschema_node(
+          index_subschema_node_in(
+            store,
             elem,
             push_path(apath, i.to_string()),
+            doc_id,
             next_res_uri,
+            dialect,
+            budget,
           )
         }
       }
@@ -3310,26 +3592,38 @@ fn SchemaImporter::index_subschema_node(
     }
   }
   match index.get("items") {
-    Some(JArray(elems, _)) if self.dialect == Draft07 => {
+    Some(JArray(elems, _)) if dialect == Draft07 => {
       let ipath = push_path(doc_segs, "items")
       for i, elem in elems {
-        self.index_subschema_node(
+        index_subschema_node_in(
+          store,
           elem,
           push_path(ipath, i.to_string()),
+          doc_id,
           next_res_uri,
+          dialect,
+          budget,
         )
       }
     }
     Some(sub) =>
-      self.index_subschema_node(sub, push_path(doc_segs, "items"), next_res_uri)
+      index_subschema_node_in(
+        store,
+        sub,
+        push_path(doc_segs, "items"),
+        doc_id,
+        next_res_uri,
+        dialect,
+        budget,
+      )
     None => ()
   }
-  let single_kws : Array[String] = if self.dialect == Draft07 {
+  let single_kws : Array[String] = if dialect == Draft07 {
     [
       "additionalProperties", "additionalItems", "contains", "not", "if", "then",
       "else", "propertyNames",
     ]
-  } else if self.allow_unevaluated {
+  } else if store.allow_unevaluated {
     [
       "additionalProperties", "contains", "not", "if", "then", "else", "propertyNames",
       "unevaluatedProperties", "unevaluatedItems",
@@ -3342,18 +3636,97 @@ fn SchemaImporter::index_subschema_node(
   for skw in single_kws {
     match index.get(skw) {
       Some(sub) =>
-        self.index_subschema_node(sub, push_path(doc_segs, skw), next_res_uri)
+        index_subschema_node_in(
+          store,
+          sub,
+          push_path(doc_segs, skw),
+          doc_id,
+          next_res_uri,
+          dialect,
+          budget,
+        )
       None => ()
     }
   }
 }
 
 ///|
-fn SchemaImporter::index_schema_resources(
-  self : SchemaImporter,
+fn load_external_resource(
+  store : SchemaResourceStore,
+  retrieval_uri : String,
+  ref_dialect : JsonSchemaDialect,
+  err_path : Array[String],
+  span : @syntax.Span,
+  budget : @eval.EvalBudget,
 ) -> Unit raise SchemaError {
-  self.resources_indexed = true
-  self.index_subschema_node(self.root, [], "")
+  if store.loaded_docs.contains(retrieval_uri) {
+    return
+  }
+  let ext_src = match store.external_sources.get(retrieval_uri) {
+    Some(s) => s
+    None => {
+      raise_schema_err(
+        err_path,
+        InvalidArg,
+        "external resource `\{retrieval_uri}` is not in external_resources",
+        span~,
+      )
+      ""
+    }
+  }
+  store.charge_source_bytes(ext_src, budget)
+  let ext_node = parse_strict_json_schema_no_byte_check(ext_src, budget)
+  let ext_dialect = match ext_node {
+    JBool(_, _) => ref_dialect
+    JObject(_, idx, _) =>
+      match idx.get("$schema") {
+        None => ref_dialect
+        Some(JString(uri, sp)) => detect_dialect_uri(uri, ["$schema"], sp)
+        Some(other) => {
+          raise_schema_err(
+            ["$schema"],
+            InvalidArg,
+            "`$schema` must be a string",
+            span=other.span(),
+          )
+          ref_dialect
+        }
+      }
+    _ => {
+      raise_schema_err(
+        err_path,
+        InvalidArg,
+        "external JSON Schema `\{retrieval_uri}` root must be a JSON object or boolean",
+        span=ext_node.span(),
+      )
+      ref_dialect
+    }
+  }
+  let parsed_retrieval = parse_uri_ref(retrieval_uri, err_path, span, budget)
+  store.doc_dialects[retrieval_uri] = ext_dialect
+  store.doc_root_resource[retrieval_uri] = retrieval_uri
+  store.resources[retrieval_uri] = {
+    doc_id: retrieval_uri,
+    dialect: ext_dialect,
+    parsed_base: parsed_retrieval,
+    root_node: ext_node,
+    root_doc_segs: [],
+    anchors: Map([]),
+    dynamic_anchors: Map([]),
+  }
+  index_subschema_node_in(
+    store,
+    ext_node,
+    [],
+    retrieval_uri,
+    retrieval_uri,
+    ext_dialect,
+    budget,
+  )
+  if store.collect_props {
+    collect_all_prop_names(ext_node, store.used_prop_names, budget)
+  }
+  store.loaded_docs[retrieval_uri] = true
 }
 
 ///|
@@ -3406,8 +3779,8 @@ fn SchemaImporter::compute_dynamic_bindings_key(
   stack : Array[String],
 ) -> String raise SchemaError {
   compute_dynamic_bindings_key_in(
-    self.resources,
-    self.has_any_dynamic_anchor,
+    self.store.resources,
+    self.store.has_any_dynamic_anchor,
     stack,
     self.budget,
   )
@@ -3415,9 +3788,9 @@ fn SchemaImporter::compute_dynamic_bindings_key(
 
 ///|
 fn resolve_schema_reference_in(
-  resources : Map[String, SchemaResource],
-  node_to_resource : Map[String, String],
-  dialect : JsonSchemaDialect,
+  store : SchemaResourceStore,
+  current_doc_id : String,
+  current_dialect : JsonSchemaDialect,
   scope_stack : Array[String],
   ref_str : String,
   is_dynamic : Bool,
@@ -3425,18 +3798,27 @@ fn resolve_schema_reference_in(
   err_path : Array[String],
   span : @syntax.Span,
   budget : @eval.EvalBudget,
-) -> (JsonNode, Array[String]) raise SchemaError {
+) -> ResolvedSchemaTarget raise SchemaError {
   let cur_res_uri = resolve_owning_resource_in(
-    resources,
-    node_to_resource,
-    schema_path,
-    canonical_pointer_key(schema_path),
+    store, current_doc_id, schema_path,
   )
-  let base_res = match resources.get(cur_res_uri) {
+  let base_res = match store.resources.get(cur_res_uri) {
     Some(r) => r
     None =>
-      match resources.get("") {
-        Some(r) => r
+      match store.doc_root_resource.get(current_doc_id) {
+        Some(ruri) =>
+          match store.resources.get(ruri) {
+            Some(r) => r
+            None => {
+              raise_schema_err(
+                err_path,
+                InvalidArg,
+                "internal error: missing base resource for `\{cur_res_uri}`",
+                span~,
+              )
+              store.resources.get("").unwrap()
+            }
+          }
         None => {
           raise_schema_err(
             err_path,
@@ -3444,7 +3826,7 @@ fn resolve_schema_reference_in(
             "internal error: missing base resource for `\{cur_res_uri}`",
             span~,
           )
-          resources.get("").unwrap()
+          store.resources.get("").unwrap()
         }
       }
   }
@@ -3455,22 +3837,52 @@ fn resolve_schema_reference_in(
     span,
     budget,
   )
-  let target_res_uri = recompose_uri_without_fragment(resolved)
-  let target_res = match resources.get(target_res_uri) {
+  let raw_target_uri = recompose_uri_without_fragment(resolved)
+  let mut target_res_uri = store.retrieval_aliases
+    .get(raw_target_uri)
+    .unwrap_or(raw_target_uri)
+  let target_res = match store.resources.get(target_res_uri) {
     Some(r) => r
-    None => {
-      let kw = if is_dynamic { "$dynamicRef" } else { "$ref" }
-      raise_schema_err(
-        err_path,
-        InvalidArg,
-        "external or unresolved \{kw} target resource `\{target_res_uri}` (from `\{ref_str}`) is not embedded in this schema",
-        span~,
-      )
-      base_res
-    }
+    None =>
+      if store.external_sources.contains(raw_target_uri) &&
+        !store.loaded_docs.contains(raw_target_uri) {
+        load_external_resource(
+          store, raw_target_uri, current_dialect, err_path, span, budget,
+        )
+        target_res_uri = store.retrieval_aliases
+          .get(raw_target_uri)
+          .unwrap_or(raw_target_uri)
+        match store.resources.get(target_res_uri) {
+          Some(r) => r
+          None => {
+            raise_schema_err(
+              err_path,
+              InvalidArg,
+              "internal error: failed to register external resource `\{raw_target_uri}`",
+              span~,
+            )
+            base_res
+          }
+        }
+      } else {
+        let kw = if is_dynamic { "$dynamicRef" } else { "$ref" }
+        raise_schema_err(
+          err_path,
+          InvalidArg,
+          "external or unresolved \{kw} target resource `\{raw_target_uri}` (from `\{ref_str}`) is not in embedded resources or external_resources",
+          span~,
+        )
+        base_res
+      }
   }
   match resolved.fragment {
-    None | Some("") => (target_res.root_node, target_res.root_doc_segs.copy())
+    None | Some("") =>
+      {
+        node: target_res.root_node,
+        segs: target_res.root_doc_segs.copy(),
+        doc_id: target_res.doc_id,
+        dialect: target_res.dialect,
+      }
     Some(frag) =>
       if frag.has_prefix("/") {
         let ptr_segs = parse_ref_pointer("#\{frag}", err_path, span, budget)
@@ -3486,7 +3898,12 @@ fn resolve_schema_reference_in(
         for s in ptr_segs {
           full_segs.push(s)
         }
-        (target_node, full_segs)
+        {
+          node: target_node,
+          segs: full_segs,
+          doc_id: target_res.doc_id,
+          dialect: target_res.dialect,
+        }
       } else {
         let anchor_name = match percent_decode_fragment(frag, budget) {
           Ok(s) => s
@@ -3496,7 +3913,12 @@ fn resolve_schema_reference_in(
           }
         }
         if anchor_name.is_empty() {
-          return (target_res.root_node, target_res.root_doc_segs.copy())
+          return {
+            node: target_res.root_node,
+            segs: target_res.root_doc_segs.copy(),
+            doc_id: target_res.doc_id,
+            dialect: target_res.dialect,
+          }
         }
         if anchor_name.has_prefix("/") {
           // e.g. percent-encoded `%2F...` decoded to leading `/` -> JSON Pointer
@@ -3513,15 +3935,31 @@ fn resolve_schema_reference_in(
           for s in ptr_segs {
             full_segs.push(s)
           }
-          return (target_node, full_segs)
+          return {
+            node: target_node,
+            segs: full_segs,
+            doc_id: target_res.doc_id,
+            dialect: target_res.dialect,
+          }
         }
         if !is_dynamic {
           match target_res.anchors.get(anchor_name) {
-            Some((tnode, tsegs)) => (tnode, tsegs.copy())
+            Some((tnode, tsegs)) =>
+              {
+                node: tnode,
+                segs: tsegs.copy(),
+                doc_id: target_res.doc_id,
+                dialect: target_res.dialect,
+              }
             None =>
               match target_res.dynamic_anchors.get(anchor_name) {
-                Some((tnode, tsegs)) if dialect == Draft2020_12 =>
-                  (tnode, tsegs.copy())
+                Some((tnode, tsegs)) if target_res.dialect == Draft2020_12 =>
+                  {
+                    node: tnode,
+                    segs: tsegs.copy(),
+                    doc_id: target_res.doc_id,
+                    dialect: target_res.dialect,
+                  }
                 _ => {
                   raise_schema_err(
                     err_path,
@@ -3529,7 +3967,12 @@ fn resolve_schema_reference_in(
                     "unresolved anchor `$ref` `\{ref_str}` in resource `\{target_res_uri}`",
                     span~,
                   )
-                  (target_res.root_node, target_res.root_doc_segs.copy())
+                  {
+                    node: target_res.root_node,
+                    segs: target_res.root_doc_segs.copy(),
+                    doc_id: target_res.doc_id,
+                    dialect: target_res.dialect,
+                  }
                 }
               }
           }
@@ -3545,22 +3988,37 @@ fn resolve_schema_reference_in(
                     )
                   Ok(_) => ()
                 }
-                match resources.get(scope_uri) {
+                match store.resources.get(scope_uri) {
                   Some(scope_res) =>
                     match scope_res.dynamic_anchors.get(anchor_name) {
                       Some((dyn_node, dyn_segs)) =>
-                        return (dyn_node, dyn_segs.copy())
+                        return {
+                          node: dyn_node,
+                          segs: dyn_segs.copy(),
+                          doc_id: scope_res.doc_id,
+                          dialect: scope_res.dialect,
+                        }
                       None => ()
                     }
                   None => ()
                 }
               }
-              (static_node, static_segs.copy())
+              {
+                node: static_node,
+                segs: static_segs.copy(),
+                doc_id: target_res.doc_id,
+                dialect: target_res.dialect,
+              }
             }
             None =>
               match target_res.anchors.get(anchor_name) {
                 Some((static_node, static_segs)) =>
-                  (static_node, static_segs.copy())
+                  {
+                    node: static_node,
+                    segs: static_segs.copy(),
+                    doc_id: target_res.doc_id,
+                    dialect: target_res.dialect,
+                  }
                 None => {
                   raise_schema_err(
                     err_path,
@@ -3568,7 +4026,12 @@ fn resolve_schema_reference_in(
                     "unresolved `$dynamicRef` `\{ref_str}` in resource `\{target_res_uri}`",
                     span~,
                   )
-                  (target_res.root_node, target_res.root_doc_segs.copy())
+                  {
+                    node: target_res.root_node,
+                    segs: target_res.root_doc_segs.copy(),
+                    doc_id: target_res.doc_id,
+                    dialect: target_res.dialect,
+                  }
                 }
               }
           }
@@ -3585,11 +4048,11 @@ fn SchemaImporter::resolve_reference(
   schema_path : Array[String],
   err_path : Array[String],
   span : @syntax.Span,
-) -> (JsonNode, Array[String]) raise SchemaError {
+) -> ResolvedSchemaTarget raise SchemaError {
   resolve_schema_reference_in(
-    self.resources,
-    self.node_to_resource,
-    self.dialect,
+    self.store,
+    self.current_doc_id,
+    self.current_dialect,
     self.scope_stack,
     ref_str,
     is_dynamic,
@@ -3638,7 +4101,7 @@ fn SchemaImporter::register_ref(
         None => ()
       }
       let segs = parse_ref_pointer(ref_str, path, span, self.budget)
-      let ptr_key = canonical_pointer_key(segs)
+      let ptr_key = make_node_key(self.current_doc_id, segs)
       if is_unguarded {
         self.record_unguarded_edge(current_def_key, ptr_key, path, span)
       }
@@ -3659,12 +4122,14 @@ fn SchemaImporter::register_ref(
       self.validated_raw_refs[ref_str] = ptr_key
       return ptr_key
     }
-    let (target_node, target_segs) = self.resolve_reference(
+    let target = self.resolve_reference(
       ref_str, is_dynamic, schema_path, path, span,
     )
-    let target_ptr_key = canonical_pointer_key(target_segs)
-    let target_res_uri = self.resolve_owning_resource(
-      target_segs, target_ptr_key,
+    let target_ptr_key = make_node_key(target.doc_id, target.segs)
+    let target_res_uri = resolve_owning_resource_in(
+      self.store,
+      target.doc_id,
+      target.segs,
     )
     let target_scope = self.scope_stack.copy()
     if !target_scope.contains(target_res_uri) {
@@ -3687,7 +4152,8 @@ fn SchemaImporter::register_ref(
       return memo_key
     }
     self.pending_def_scopes[memo_key] = target_scope
-    self.enqueue_def_validation_keyed(memo_key, target_segs, target_node)
+    self.pending_def_doc_ids[memo_key] = target.doc_id
+    self.enqueue_def_validation_keyed(memo_key, target.segs, target.node)
     return memo_key
   }
   if fast_single_root {
@@ -3701,7 +4167,7 @@ fn SchemaImporter::register_ref(
       None => ()
     }
     let segs = parse_ref_pointer(ref_str, path, span, self.budget)
-    let ptr_key = canonical_pointer_key(segs)
+    let ptr_key = make_node_key(self.current_doc_id, segs)
     if is_unguarded {
       self.record_unguarded_edge(current_def_key, ptr_key, path, span)
     }
@@ -3725,6 +4191,8 @@ fn SchemaImporter::register_ref(
         self.def_queue.push({
           ptr_key,
           segs,
+          doc_id: self.current_doc_id,
+          dialect: self.current_dialect,
           cue_name: name,
           node: target_node,
           scope_stack: [],
@@ -3735,16 +4203,20 @@ fn SchemaImporter::register_ref(
       }
     }
   }
-  let (target_node, target_segs) = self.resolve_reference(
+  let target = self.resolve_reference(
     ref_str, is_dynamic, schema_path, path, span,
   )
-  match target_node {
+  match target.node {
     JBool(true, _) => return "_"
     JBool(false, _) => return "_|_"
     _ => ()
   }
-  let target_ptr_key = canonical_pointer_key(target_segs)
-  let target_res_uri = self.resolve_owning_resource(target_segs, target_ptr_key)
+  let target_ptr_key = make_node_key(target.doc_id, target.segs)
+  let target_res_uri = resolve_owning_resource_in(
+    self.store,
+    target.doc_id,
+    target.segs,
+  )
   let target_scope = self.scope_stack.copy()
   if !target_scope.contains(target_res_uri) {
     target_scope.push(target_res_uri)
@@ -3757,16 +4229,18 @@ fn SchemaImporter::register_ref(
   match self.memo_to_name.get(memo_key) {
     Some(existing) => existing
     None => {
-      let name = self.alloc_def_name(target_segs)
+      let name = self.alloc_def_name(target.segs)
       self.memo_to_name[memo_key] = name
       if bindings_key.is_empty() && !self.ptr_to_name.contains(target_ptr_key) {
         self.ptr_to_name[target_ptr_key] = name
       }
       self.def_queue.push({
         ptr_key: target_ptr_key,
-        segs: target_segs,
+        segs: target.segs,
+        doc_id: target.doc_id,
+        dialect: target.dialect,
         cue_name: name,
-        node: target_node,
+        node: target.node,
         scope_stack: target_scope,
         memo_key,
         bindings_key,
@@ -3795,7 +4269,8 @@ fn SchemaImporter::enqueue_def_validation(
   segs : Array[String],
   node : JsonNode,
 ) -> Unit {
-  let ptr_key = canonical_pointer_key(segs)
+  let ptr_key = make_node_key(self.current_doc_id, segs)
+  self.pending_def_doc_ids[ptr_key] = self.current_doc_id
   self.enqueue_def_validation_keyed(ptr_key, segs, node)
 }
 
@@ -4402,10 +4877,7 @@ fn SchemaImporter::compile_schema(
   defer self.budget.leave_depth()
   let mut pushed_scope = false
   if self.resources_indexed {
-    let cur_res_uri = self.resolve_owning_resource(
-      path,
-      canonical_pointer_key(path),
-    )
+    let cur_res_uri = self.resolve_owning_resource(path)
     if !self.scope_stack.contains(cur_res_uri) {
       self.scope_stack.push(cur_res_uri)
       pushed_scope = true
@@ -4430,7 +4902,7 @@ fn SchemaImporter::compile_schema(
   match index.get("$schema") {
     Some(JString(uri, sp)) => {
       let d = detect_dialect_uri(uri, push_path(path, "$schema"), sp)
-      if !is_root && d != self.dialect {
+      if !is_root && d != self.current_dialect {
         raise_schema_err(
           push_path(path, "$schema"),
           InvalidArg,
@@ -4502,7 +4974,7 @@ fn SchemaImporter::compile_schema(
   // Draft-07: $ref ignores all sibling validation keywords for emission,
   // while still scanning sibling subtrees to enqueue nested `$defs`/`definitions`.
   match index.get("$ref") {
-    Some(JString(ref_str, sp)) if self.dialect == Draft07 => {
+    Some(JString(ref_str, sp)) if self.current_dialect == Draft07 => {
       self.scan_draft07_ref_siblings(node, path, skip_self_defs=true)
       let ref_name = self.register_ref(
         ref_str,
@@ -4515,7 +4987,7 @@ fn SchemaImporter::compile_schema(
       )
       return self.chunk_leaf(ref_name)
     }
-    Some(other) if self.dialect == Draft07 =>
+    Some(other) if self.current_dialect == Draft07 =>
       raise_schema_err(
         push_path(path, "$ref"),
         InvalidArg,
@@ -4531,7 +5003,7 @@ fn SchemaImporter::compile_schema(
     if !(kw == "nullable" && self.allow_openapi_nullable) &&
       !is_supported_schema_keyword(
         kw,
-        self.dialect,
+        self.current_dialect,
         allow_unevaluated=self.allow_unevaluated,
       ) {
       let detail = match kw {
@@ -4545,7 +5017,7 @@ fn SchemaImporter::compile_schema(
         | "$dynamicRef" =>
           "`\{kw}` is a Draft 2020-12 keyword and is not supported in Draft-07"
         "unevaluatedProperties" | "unevaluatedItems" =>
-          if self.dialect == Draft07 {
+          if self.current_dialect == Draft07 {
             "`\{kw}` is a Draft 2020-12 keyword and is not supported in Draft-07"
           } else {
             "lossless static CUE AST conversion of `\{kw}` is unsupported; use direct validation (`@cuesmith.vet_json_schema` or `cuesmith vet --schema-format json-schema`)"
@@ -4865,7 +5337,7 @@ fn SchemaImporter::compile_schema(
     }
     None => None
   }
-  let min_contains_opt : BigInt? = if self.dialect == Draft2020_12 {
+  let min_contains_opt : BigInt? = if self.current_dialect == Draft2020_12 {
     match index.get("minContains") {
       Some(n) => {
         let v = expect_non_neg_int_keyword(
@@ -4883,7 +5355,7 @@ fn SchemaImporter::compile_schema(
   } else {
     None
   }
-  let max_contains_opt : BigInt? = if self.dialect == Draft2020_12 {
+  let max_contains_opt : BigInt? = if self.current_dialect == Draft2020_12 {
     match index.get("maxContains") {
       Some(n) => {
         let v = expect_non_neg_int_keyword(
@@ -4906,7 +5378,7 @@ fn SchemaImporter::compile_schema(
   let mut single_items_node : (JsonNode, Array[String])? = None
   let mut tail_schema_node : (JsonNode, Array[String])? = None
   let mut ignored_addl_items_node : (JsonNode, Array[String])? = None
-  if self.dialect == Draft2020_12 {
+  if self.current_dialect == Draft2020_12 {
     match index.get("prefixItems") {
       Some(JArray(elems, sp)) => {
         let ppath = push_path(path, "prefixItems")
@@ -5208,7 +5680,7 @@ fn SchemaImporter::compile_schema(
     keys.sort_by(fn(a, b) { @eval.compare_cue_string(a, b) })
     keys
   }
-  if self.dialect == Draft2020_12 {
+  if self.current_dialect == Draft2020_12 {
     match index.get("dependentRequired") {
       Some(JObject(deps, _, _)) => {
         has_obj_kw = true
@@ -5528,7 +6000,7 @@ fn SchemaImporter::compile_schema(
       self.validate_excluded_subschema(dnode, dpath, current_def_key, shadowed)
     }
   }
-  if self.allow_unevaluated && self.dialect == Draft2020_12 {
+  if self.allow_unevaluated && self.current_dialect == Draft2020_12 {
     for un_kw in ["unevaluatedProperties", "unevaluatedItems"] {
       match index.get(un_kw) {
         Some(un_node) => {
@@ -5625,7 +6097,7 @@ fn SchemaImporter::compile_schema(
   }
   // 7. Type-independent conjuncts ($ref in 2020-12, typed_expr, const, enum, allOf, anyOf, oneOf, not)
   let conjuncts : Array[CueChunk] = []
-  if self.dialect == Draft2020_12 {
+  if self.current_dialect == Draft2020_12 {
     match index.get("$ref") {
       Some(JString(ref_str, sp)) => {
         let ref_name = self.register_ref(
@@ -5686,7 +6158,7 @@ fn SchemaImporter::compile_schema(
     Some(JArray(items, sp)) => {
       let epath = push_path(path, "enum")
       if items.is_empty() {
-        if self.dialect == Draft07 {
+        if self.current_dialect == Draft07 {
           raise_schema_err(
             epath,
             InvalidArg,
@@ -5701,7 +6173,7 @@ fn SchemaImporter::compile_schema(
             raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
           Ok(_) => ()
         }
-        if self.dialect == Draft07 {
+        if self.current_dialect == Draft07 {
           let buckets : Map[Int32, Array[JsonNode]] = Map([])
           for i, item in items {
             let h = json_node_hash(item, self.budget)
@@ -6773,6 +7245,7 @@ pub fn import_json_schema(
   schema_json : String,
   def_name~ : String = "#Schema",
   limits? : @eval.EvalLimits,
+  external_resources? : Map[String, String],
 ) -> Result[String, Array[@eval.CueError]] {
   if !is_valid_cue_def_name(def_name) {
     return Err([
@@ -6785,63 +7258,111 @@ pub fn import_json_schema(
   let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
   let budget = @eval.EvalBudget::new(eff_limits)
   try {
-    let root = parse_strict_json_schema(schema_json, budget)
-    let dialect = detect_root_schema_dialect(root)
-    let imp = SchemaImporter::new(root, dialect, def_name, budget)
-    imp.index_schema_resources()
-    let root_res_uri = imp.resolve_owning_resource([], "#")
-    let root_scope_stack = [root_res_uri]
-    let root_bindings_key = imp.compute_dynamic_bindings_key(root_scope_stack)
-    let root_memo_key = make_memo_key("#", root_bindings_key)
-    imp.memo_to_name[root_memo_key] = def_name
-    let root_chunk = imp.compile_schema(
-      root,
-      [],
-      true,
-      root_memo_key,
-      true,
-      Map([]),
+    let store = SchemaResourceStore::new(
+      external_resources,
+      budget,
+      allow_unevaluated=false,
+      collect_props=true,
     )
-    let compiled_defs : Array[(String, Array[String], String)] = []
-    let mut qi = 0
-    while qi < imp.def_queue.length() {
-      let entry = imp.def_queue[qi]
-      qi += 1
-      let saved_stack = imp.scope_stack
-      imp.scope_stack = entry.scope_stack.copy()
-      let def_chunk = imp.compile_schema(
-        entry.node,
-        entry.segs,
-        false,
-        entry.memo_key,
-        true,
-        Map([]),
-      )
-      imp.scope_stack = saved_stack
-      let comments = extract_schema_doc_comments(entry.node)
-      compiled_defs.push((entry.cue_name, comments, def_chunk.text))
-    }
-    imp.check_unguarded_cycles()
-    // Validate ALL `$defs` / `definitions` entries even when unreferenced,
-    // keyed directly by canonical memo key without allocating `#Def` names,
-    // polluting emitted CUE definitions, imports, or output bytes.
-    if !imp.pending_def_validations.is_empty() {
-      let validator_imp = SchemaImporter::new(
+    store.charge_source_bytes(schema_json, budget)
+    let root = parse_strict_json_schema_no_byte_check(schema_json, budget)
+    let dialect = detect_root_schema_dialect(root)
+    store.init_root(root, dialect, budget)
+    index_subschema_node_in(store, root, [], "", "", dialect, budget)
+    let root_res_uri = resolve_owning_resource_in(store, "", [])
+    let root_scope_stack = [root_res_uri]
+    let root_bindings_key = compute_dynamic_bindings_key_in(
+      store.resources,
+      store.has_any_dynamic_anchor,
+      root_scope_stack,
+      budget,
+    )
+    let root_memo_key = make_memo_key("#", root_bindings_key)
+    let mut final_imp_opt : SchemaImporter? = None
+    let mut final_root_chunk_opt : CueChunk? = None
+    let mut final_compiled_defs : Array[(String, Array[String], String)] = []
+    for _pass in 0..<6 {
+      let pass_aliases = compute_pkg_aliases(store.used_prop_names)
+      let imp = SchemaImporter::new_with_store(
         root,
         dialect,
         def_name,
         budget,
-        validate_only=true,
+        store,
+        pass_aliases,
+        resources_indexed=true,
       )
-      validator_imp.resources_indexed = imp.resources_indexed
-      validator_imp.resources.clear()
-      for entry in imp.resources {
-        validator_imp.resources[entry.0] = entry.1
+      imp.memo_to_name[root_memo_key] = def_name
+      let root_chunk = imp.compile_schema(
+        root,
+        [],
+        true,
+        root_memo_key,
+        true,
+        Map([]),
+      )
+      let compiled_defs : Array[(String, Array[String], String)] = []
+      let mut qi = 0
+      while qi < imp.def_queue.length() {
+        let entry = imp.def_queue[qi]
+        qi += 1
+        let saved_stack = imp.scope_stack
+        let saved_doc_id = imp.current_doc_id
+        let saved_dialect = imp.current_dialect
+        imp.scope_stack = entry.scope_stack.copy()
+        imp.current_doc_id = entry.doc_id
+        imp.current_dialect = entry.dialect
+        let def_chunk = imp.compile_schema(
+          entry.node,
+          entry.segs,
+          false,
+          entry.memo_key,
+          true,
+          Map([]),
+        )
+        imp.scope_stack = saved_stack
+        imp.current_doc_id = saved_doc_id
+        imp.current_dialect = saved_dialect
+        let comments = extract_schema_doc_comments(entry.node)
+        compiled_defs.push((entry.cue_name, comments, def_chunk.text))
       }
-      for entry in imp.node_to_resource {
-        validator_imp.node_to_resource[entry.0] = entry.1
+      imp.check_unguarded_cycles()
+      let after_aliases = compute_pkg_aliases(store.used_prop_names)
+      let mut alias_changed = false
+      for pkg in ["list", "math", "strings", "struct"] {
+        if pass_aliases.get(pkg) != after_aliases.get(pkg) {
+          alias_changed = true
+          break
+        }
       }
-      validator_imp.has_any_dynamic_anchor = imp.has_any_dynamic_anchor
+      final_imp_opt = Some(imp)
+      final_root_chunk_opt = Some(root_chunk)
+      final_compiled_defs = compiled_defs
+      if !alias_changed {
+        break
+      }
+    }
+    let imp = final_imp_opt.unwrap()
+    let root_chunk = final_root_chunk_opt.unwrap()
+    let compiled_defs = final_compiled_defs
+    // Validate ALL `$defs` / `definitions` entries even when unreferenced,
+    // keyed directly by canonical memo key without allocating `#Def` names,
+    // polluting emitted CUE definitions, imports, or output bytes.
+    if !imp.pending_def_validations.is_empty() {
+      let dummy_aliases : Map[String, String] = Map([])
+      for pkg in ["list", "math", "strings", "struct"] {
+        dummy_aliases[pkg] = pkg
+      }
+      let validator_imp = SchemaImporter::new_with_store(
+        root,
+        dialect,
+        def_name,
+        budget,
+        store,
+        dummy_aliases,
+        validate_only=true,
+        resources_indexed=true,
+      )
       validator_imp.seen_def_validations[root_memo_key] = true
       validator_imp.seen_def_validations["#"] = true
       for entry in imp.def_queue {
@@ -6859,6 +7380,10 @@ pub fn import_json_schema(
           Some(ss) => validator_imp.pending_def_scopes[vkey] = ss.copy()
           None => ()
         }
+        match imp.pending_def_doc_ids.get(vkey) {
+          Some(did) => validator_imp.pending_def_doc_ids[vkey] = did
+          None => ()
+        }
         validator_imp.enqueue_def_validation_keyed(vkey, item.1, item.2)
       }
       let mut vi = 0
@@ -6866,16 +7391,19 @@ pub fn import_json_schema(
         let (vkey, vsegs, vnode) = validator_imp.pending_def_validations[vi]
         vi += 1
         let saved_stack = validator_imp.scope_stack
+        let saved_doc_id = validator_imp.current_doc_id
+        let saved_dialect = validator_imp.current_dialect
+        let target_doc_id = validator_imp.pending_def_doc_ids
+          .get(vkey)
+          .unwrap_or("")
+        validator_imp.current_doc_id = target_doc_id
+        validator_imp.current_dialect = store.doc_dialects
+          .get(target_doc_id)
+          .unwrap_or(dialect)
         validator_imp.scope_stack = match
           validator_imp.pending_def_scopes.get(vkey) {
           Some(ss) => ss.copy()
-          None => {
-            let ow = validator_imp.resolve_owning_resource(
-              vsegs,
-              canonical_pointer_key(vsegs),
-            )
-            [ow]
-          }
+          None => [resolve_owning_resource_in(store, target_doc_id, vsegs)]
         }
         let _ = validator_imp.compile_schema(
           vnode,
@@ -6886,6 +7414,8 @@ pub fn import_json_schema(
           Map([]),
         )
         validator_imp.scope_stack = saved_stack
+        validator_imp.current_doc_id = saved_doc_id
+        validator_imp.current_dialect = saved_dialect
       }
       validator_imp.check_unguarded_cycles()
     }

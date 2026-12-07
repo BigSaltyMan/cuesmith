@@ -972,7 +972,7 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
     "vet" =>
       Some(
         (
-          #|Usage: cuesmith vet [-d|--schema EXPR] [--schema-format auto|cue|json-schema|openapi] [-t|--inject TAG] [--json] [files|dir...]
+          #|Usage: cuesmith vet [-d|--schema EXPR] [--schema-format auto|cue|json-schema|openapi] [--schema-resource URI=PATH] [--schema-resource-map FILE.json] [-t|--inject TAG] [--json] [files|dir...]
           #|
         ),
       )
@@ -1007,7 +1007,7 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
     "import-schema" =>
       Some(
         (
-          #|Usage: cuesmith import-schema [-d|--def NAME] [-o|--out FILE] <SCHEMA.json | ->
+          #|Usage: cuesmith import-schema [-d|--def NAME] [-o|--out FILE] [--schema-resource URI=PATH] [--schema-resource-map FILE.json] <SCHEMA.json | ->
           #|
         ),
       )
@@ -1985,6 +1985,11 @@ fn struct_looks_like_json_schema(s : @eval.StructValue) -> Bool {
       | "allOf"
       | "anyOf"
       | "oneOf" => return true
+      "$id" | "$ref" =>
+        match f.value {
+          String(_) => return true
+          _ => ()
+        }
       "type" => if is_json_schema_type_value(f.value) { return true }
       _ => ()
     }
@@ -2079,6 +2084,479 @@ fn all_items_json_or_yaml(
 }
 
 ///|
+priv enum SchemaResourceSource {
+  InlineMapping(String)
+  MapFile(String)
+}
+
+///|
+priv enum ResourceLoadFailure {
+  UsageErr(String)
+  VetErr(Int32, VetError)
+}
+
+///|
+fn is_uri_scheme_char(ch : Char) -> Bool {
+  is_ascii_alpha(ch) ||
+  (ch >= '0' && ch <= '9') ||
+  ch == '+' ||
+  ch == '-' ||
+  ch == '.'
+}
+
+///|
+fn is_disallowed_uri_char(ch : Char) -> Bool {
+  let code = ch.to_int()
+  if code <= 0x20 || code == 0x7F {
+    return true
+  }
+  match ch {
+    '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`' => true
+    _ => false
+  }
+}
+
+///|
+fn is_hex_digit_char(ch : Char) -> Bool {
+  (ch >= '0' && ch <= '9') ||
+  (ch >= 'a' && ch <= 'f') ||
+  (ch >= 'A' && ch <= 'F')
+}
+
+///|
+fn validate_and_normalize_resource_uri(
+  raw_uri : String,
+) -> Result[String, String] {
+  if raw_uri.is_empty() {
+    return Err("empty schema resource URI")
+  }
+  if has_nul_byte(raw_uri) {
+    return Err("invalid schema resource URI containing NUL byte")
+  }
+  let chars = raw_uri.to_array()
+  let len = chars.length()
+  let mut hash_idx = -1
+  for i in 0..<len {
+    let ch = chars[i]
+    if is_disallowed_uri_char(ch) {
+      return Err("invalid character in schema resource URI '\{raw_uri}'")
+    }
+    if ch == '%' {
+      if i + 2 >= len ||
+        !is_hex_digit_char(chars[i + 1]) ||
+        !is_hex_digit_char(chars[i + 2]) {
+        return Err(
+          "invalid percent-encoding in schema resource URI '\{raw_uri}'",
+        )
+      }
+    }
+    if ch == '#' {
+      if hash_idx >= 0 {
+        return Err(
+          "invalid schema resource URI '\{raw_uri}': multiple '#' characters",
+        )
+      }
+      hash_idx = i
+    }
+  }
+  let base_end = if hash_idx >= 0 { hash_idx } else { len }
+  if hash_idx >= 0 && hash_idx + 1 < len {
+    return Err(
+      "invalid schema resource URI '\{raw_uri}': non-empty fragment is not allowed",
+    )
+  }
+  let mut colon_idx = -1
+  let mut delim_idx = -1
+  for j in 0..<base_end {
+    let ch = chars[j]
+    if (ch == '/' || ch == '?') && delim_idx < 0 {
+      delim_idx = j
+    } else if ch == ':' && colon_idx < 0 {
+      colon_idx = j
+    }
+  }
+  if colon_idx <= 0 || (delim_idx >= 0 && colon_idx >= delim_idx) {
+    return Err(
+      "invalid schema resource URI '\{raw_uri}': missing or invalid scheme",
+    )
+  }
+  if !is_ascii_alpha(chars[0]) {
+    return Err("invalid schema resource URI '\{raw_uri}': invalid scheme")
+  }
+  for j in 1..<colon_idx {
+    if !is_uri_scheme_char(chars[j]) {
+      return Err("invalid schema resource URI '\{raw_uri}': invalid scheme")
+    }
+  }
+  if hash_idx < 0 {
+    Ok(raw_uri)
+  } else {
+    let buf = StringBuilder()
+    for j in 0..<base_end {
+      buf.write_char(chars[j])
+    }
+    Ok(buf.to_string())
+  }
+}
+
+///|
+fn resolve_cli_resource_path(
+  cwd : String,
+  raw_path : String,
+) -> Result[String, String] {
+  if raw_path.is_empty() {
+    return Err("empty schema resource file path")
+  }
+  if has_nul_byte(raw_path) {
+    return Err("invalid schema resource file path containing NUL byte")
+  }
+  if is_absolute_path(raw_path) {
+    Ok(raw_path)
+  } else {
+    if has_nul_byte(cwd) {
+      return Err("cwd contains NUL byte")
+    }
+    Ok(resolve_against_cwd(cwd, raw_path))
+  }
+}
+
+///|
+fn dirname_of_resource_path(path : String) -> String {
+  let slash = normalize_slashes(path)
+  let chars = slash.to_array()
+  let mut last_slash = -1
+  for i, ch in chars {
+    if ch == '/' {
+      last_slash = i
+    }
+  }
+  if last_slash < 0 {
+    return "."
+  }
+  if last_slash == 0 {
+    return "/"
+  }
+  if last_slash == 2 &&
+    chars.length() >= 3 &&
+    is_ascii_alpha(chars[0]) &&
+    chars[1] == ':' {
+    let p = StringBuilder()
+    p.write_char(chars[0])
+    p.write_string(":/")
+    return p.to_string()
+  }
+  let buf = StringBuilder()
+  for i in 0..<last_slash {
+    buf.write_char(chars[i])
+  }
+  buf.to_string()
+}
+
+///|
+fn parse_inline_schema_resource(
+  raw : String,
+) -> Result[(String, String), String] {
+  let (raw_uri, path_opt) = split_flag_eq(raw)
+  let raw_path = match path_opt {
+    Some(p) => p
+    None => return Err("invalid --schema-resource '\{raw}' (expected URI=PATH)")
+  }
+  let norm_uri = match validate_and_normalize_resource_uri(raw_uri) {
+    Ok(u) => u
+    Err(msg) => return Err(msg)
+  }
+  if raw_path.is_empty() {
+    return Err("invalid --schema-resource '\{raw}': empty file path")
+  }
+  if has_nul_byte(raw_path) {
+    return Err("invalid --schema-resource: file path contains NUL byte")
+  }
+  Ok((norm_uri, raw_path))
+}
+
+///|
+fn read_resource_file_with_budget(
+  path : String,
+  io : CliIo,
+  budget : ByteBudget,
+) -> Result[String, (Int32, VetError)] {
+  let rem = budget.remaining_int()
+  match (io.read_file)(path, rem) {
+    Err(io_err) => {
+      let code : Int32 = match io_err {
+        TooLarge(_, _) => {
+          budget.remaining = 0L
+          1
+        }
+        InvalidUtf8(_, bytes_read) => {
+          let consumed = if bytes_read > 0 { bytes_read.to_int64() } else { 0L }
+          if consumed >= budget.remaining {
+            budget.remaining = 0L
+          } else {
+            budget.remaining -= consumed
+          }
+          2
+        }
+        NotFound(_) | IoFailure(_) => 2
+      }
+      Err((code, vet_error_from_io(path, io_err)))
+    }
+    Ok(content) => {
+      let bytes = utf8_byte_len(content)
+      if bytes > budget.remaining {
+        let used = budget.limit - budget.remaining
+        let actual = if used > 2147483647L - bytes {
+          2147483647
+        } else {
+          (used + bytes).to_int()
+        }
+        budget.remaining = 0L
+        let err = TooLarge(actual, clamp_int64_to_int(budget.limit))
+        Err((1, vet_error_from_io(path, err)))
+      } else {
+        budget.remaining -= bytes
+        Ok(content)
+      }
+    }
+  }
+}
+
+///|
+fn external_resource_limit_failure(count : Int32) -> ResourceLoadFailure {
+  VetErr(
+    1,
+    vet_error_from_tagged({
+      file: "",
+      err: @eval.CueError::new(
+        ResourceLimit,
+        "external schema resource count (\{count}) exceeds limit (\{MAX_CLI_FILES})",
+      ),
+    }),
+  )
+}
+
+///|
+fn parse_schema_resource_map_json(
+  map_path : String,
+  content : String,
+  eval_budget : @eval.EvalBudget,
+) -> Result[Array[(String, String)], ResourceLoadFailure] {
+  let expr = match
+    @codec.validate_strict_json_with_budget(content, eval_budget) {
+    Ok(e) => e
+    Err(errs) => {
+      for e in errs {
+        if e.kind == ResourceLimit {
+          return Err(
+            VetErr(1, vet_error_from_tagged({ file: map_path, err: e, })),
+          )
+        }
+      }
+      let msg = if errs.is_empty() { "invalid JSON" } else { errs[0].format() }
+      return Err(
+        UsageErr("\{map_path}: invalid schema resource map JSON: \{msg}"),
+      )
+    }
+  }
+  let decls = match expr {
+    @syntax.Expr::Struct(decls, _) => decls
+    _ =>
+      return Err(
+        UsageErr(
+          "\{map_path}: schema resource map must be a top-level JSON object",
+        ),
+      )
+  }
+  let seen_raw_keys : Map[String, Bool] = Map([])
+  let entries : Array[(String, String)] = []
+  let map_dir = dirname_of_resource_path(map_path)
+  for decl in decls {
+    match decl {
+      @syntax.Decl::Field([lbl], val_expr, _, _) =>
+        match (lbl.label, val_expr) {
+          (
+            @syntax.Label::StringLit(raw_key, _),
+            @syntax.Expr::String(raw_val, _),
+          ) => {
+            if seen_raw_keys.contains(raw_key) {
+              return Err(
+                UsageErr(
+                  "\{map_path}: duplicate key '\{raw_key}' in schema resource map",
+                ),
+              )
+            }
+            seen_raw_keys[raw_key] = true
+            let norm_uri = match validate_and_normalize_resource_uri(raw_key) {
+              Ok(u) => u
+              Err(msg) => return Err(UsageErr("\{map_path}: \{msg}"))
+            }
+            let resolved_val = match
+              resolve_cli_resource_path(map_dir, raw_val) {
+              Ok(p) => p
+              Err(msg) =>
+                return Err(
+                  UsageErr("\{map_path}: invalid path for '\{raw_key}': \{msg}"),
+                )
+            }
+            entries.push((norm_uri, resolved_val))
+          }
+          (@syntax.Label::StringLit(raw_key, _), _) =>
+            return Err(
+              UsageErr(
+                "\{map_path}: value for '\{raw_key}' in schema resource map must be a non-empty string path",
+              ),
+            )
+          _ =>
+            return Err(
+              UsageErr("\{map_path}: invalid key in schema resource map"),
+            )
+        }
+      _ =>
+        return Err(
+          UsageErr("\{map_path}: invalid entry in schema resource map"),
+        )
+    }
+  }
+  Ok(entries)
+}
+
+///|
+fn load_external_schema_resources(
+  sources : Array[SchemaResourceSource],
+  io : CliIo,
+  byte_budget : ByteBudget,
+  eval_budget : @eval.EvalBudget,
+  cwd : String,
+) -> Result[Map[String, String], ResourceLoadFailure] {
+  if sources.is_empty() {
+    return Ok(Map([]))
+  }
+  let inline_seen : Map[String, Bool] = Map([])
+  let mut inline_count : Int32 = 0
+  let resolved_inline : Array[(String, String)] = []
+  let resolved_maps : Array[String] = []
+  for src in sources {
+    match src {
+      InlineMapping(raw) => {
+        let (norm_uri, raw_path) = match parse_inline_schema_resource(raw) {
+          Ok(pair) => pair
+          Err(msg) => return Err(UsageErr(msg))
+        }
+        if inline_seen.contains(norm_uri) {
+          return Err(UsageErr("duplicate schema resource URI '\{norm_uri}'"))
+        }
+        inline_seen[norm_uri] = true
+        inline_count += 1
+        if inline_count > MAX_CLI_FILES {
+          return Err(external_resource_limit_failure(inline_count))
+        }
+        let resolved_path = match resolve_cli_resource_path(cwd, raw_path) {
+          Ok(p) => p
+          Err(msg) => return Err(UsageErr(msg))
+        }
+        resolved_inline.push((norm_uri, resolved_path))
+      }
+      MapFile(raw_map_path) => {
+        if raw_map_path.is_empty() {
+          return Err(UsageErr("empty path for flag '--schema-resource-map'"))
+        }
+        if has_nul_byte(raw_map_path) {
+          return Err(
+            UsageErr("invalid '--schema-resource-map' path containing NUL byte"),
+          )
+        }
+        let resolved_map_path = match
+          resolve_cli_resource_path(cwd, raw_map_path) {
+          Ok(p) => p
+          Err(msg) => return Err(UsageErr(msg))
+        }
+        resolved_maps.push(resolved_map_path)
+      }
+    }
+  }
+  let external_resources : Map[String, String] = Map([])
+  let file_cache : Map[String, String] = Map([])
+  let read_cached = fn(path : String) -> Result[String, ResourceLoadFailure] {
+    match file_cache.get(path) {
+      Some(content) => Ok(content)
+      None =>
+        match read_resource_file_with_budget(path, io, byte_budget) {
+          Ok(content) => {
+            file_cache[path] = content
+            Ok(content)
+          }
+          Err((code, ve)) => Err(VetErr(code, ve))
+        }
+    }
+  }
+  let mut inline_idx = 0
+  let mut map_idx = 0
+  for src in sources {
+    match src {
+      InlineMapping(_) => {
+        let (norm_uri, resolved_path) = resolved_inline[inline_idx]
+        inline_idx += 1
+        if external_resources.contains(norm_uri) {
+          return Err(UsageErr("duplicate schema resource URI '\{norm_uri}'"))
+        }
+        if external_resources.length() >= MAX_CLI_FILES {
+          return Err(
+            external_resource_limit_failure(external_resources.length() + 1),
+          )
+        }
+        let content = match read_cached(resolved_path) {
+          Ok(c) => c
+          Err(fail) => return Err(fail)
+        }
+        external_resources[norm_uri] = content
+      }
+      MapFile(_) => {
+        let resolved_map_path = resolved_maps[map_idx]
+        map_idx += 1
+        let map_content = match
+          read_resource_file_with_budget(resolved_map_path, io, byte_budget) {
+          Ok(c) => c
+          Err((code, ve)) => return Err(VetErr(code, ve))
+        }
+        let entries = match
+          parse_schema_resource_map_json(
+            resolved_map_path, map_content, eval_budget,
+          ) {
+          Ok(es) => es
+          Err(fail) => return Err(fail)
+        }
+        let map_seen : Map[String, Bool] = Map([])
+        for entry in entries {
+          let (norm_uri, _) = entry
+          if map_seen.contains(norm_uri) ||
+            external_resources.contains(norm_uri) {
+            return Err(
+              UsageErr(
+                "\{resolved_map_path}: duplicate schema resource URI '\{norm_uri}'",
+              ),
+            )
+          }
+          map_seen[norm_uri] = true
+        }
+        let new_total = external_resources.length() + entries.length()
+        if new_total > MAX_CLI_FILES {
+          return Err(external_resource_limit_failure(new_total))
+        }
+        for entry in entries {
+          let (norm_uri, resolved_entry_path) = entry
+          let content = match read_cached(resolved_entry_path) {
+            Ok(c) => c
+            Err(fail) => return Err(fail)
+          }
+          external_resources[norm_uri] = content
+        }
+      }
+    }
+  }
+  Ok(external_resources)
+}
+
+///|
 fn vet_direct_json_schema(
   io : CliIo,
   json_out : Bool,
@@ -2087,6 +2565,7 @@ fn vet_direct_json_schema(
   all_errs : Array[VetError],
   has_io_err : Bool,
   limits : @eval.EvalLimits,
+  external_resources : Map[String, String],
 ) -> Int32 {
   let jsrc = if schema_item.spec.kind == Yaml {
     let json_res : Result[String, Array[@eval.CueError]] = match
@@ -2112,8 +2591,12 @@ fn vet_direct_json_schema(
   // errors (syntax, duplicate keys, invalid dialect/keywords, cycles, schema
   // resource limits) report `schema_item.spec.display` and stop immediately
   // without repeating per data file.
+  let mut schema_and_res_bytes = utf8_byte_len(jsrc)
+  external_resources.each(fn(_, res_src) {
+    schema_and_res_bytes += utf8_byte_len(res_src)
+  })
   let probe_limits : @eval.EvalLimits = if limits.max_source_bytes >= 0 &&
-    utf8_byte_len(jsrc) <= limits.max_source_bytes.to_int64() {
+    schema_and_res_bytes <= limits.max_source_bytes.to_int64() {
     let bumped = if limits.max_source_bytes <= 2147483646 {
       limits.max_source_bytes + 1
     } else {
@@ -2131,6 +2614,7 @@ fn vet_direct_json_schema(
       probe_cfg,
       def_name="#Schema",
       is_yaml_data=false,
+      external_resources~,
     ) {
     Ok(_) => ()
     Err(errs) => {
@@ -2162,6 +2646,7 @@ fn vet_direct_json_schema(
         schema_cfg,
         def_name="#Schema",
         is_yaml_data=item.spec.kind == Yaml,
+        external_resources~,
       ) {
       Ok(_) => ()
       Err(errs) => {
@@ -2274,6 +2759,7 @@ fn run_vet(
   let mut json_out = false
   let mut schema_fmt : @compat.SchemaFormat = Auto
   let tags : Map[String, String?] = Map([])
+  let resource_sources : Array[SchemaResourceSource] = []
   let raw_files : Array[String] = []
   let mut end_flags = false
   let idx : Ref[Int32] = { val: 0, }
@@ -2337,6 +2823,22 @@ fn run_vet(
               return 2
             }
           }
+        "--schema-resource" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) => resource_sources.push(InlineMapping(v))
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--schema-resource-map" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) => resource_sources.push(MapFile(v))
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
         _ => {
           let _ = write_stderr_line(io, "unknown flag '\{flag}' for vet")
           return 2
@@ -2372,6 +2874,36 @@ fn run_vet(
       return exit_with_stderr(io, msg, code)
     }
   }
+  if !resource_sources.is_empty() {
+    match schema_fmt {
+      Cue | OpenApi =>
+        return exit_with_stderr(
+          io, "--schema-resource and --schema-resource-map are only supported for JSON Schema",
+          2,
+        )
+      Auto | JsonSchema => ()
+    }
+    if classified.pkg_target is Some(_) {
+      return exit_with_stderr(
+        io, "--schema-resource and --schema-resource-map cannot be combined with CUE packages",
+        2,
+      )
+    }
+    for spec in classified.file_specs {
+      if spec.kind == Cue {
+        return exit_with_stderr(
+          io, "--schema-resource and --schema-resource-map cannot be combined with CUE schema files",
+          2,
+        )
+      }
+    }
+    if classified.file_specs.length() < 2 {
+      return exit_with_stderr(
+        io, "vet with --schema-resource or --schema-resource-map requires a schema file followed by at least one data file",
+        2,
+      )
+    }
+  }
   let byte_budget = ByteBudget::new(limits.max_source_bytes)
   match schema_expr_opt {
     Some(expr_src) =>
@@ -2390,6 +2922,25 @@ fn run_vet(
   }
   let all_errs : Array[VetError] = []
   let mut has_io_err = false
+  let eval_budget = @eval.EvalBudget::new(limits)
+  let external_resources : Map[String, String] = if resource_sources.is_empty() {
+    Map([])
+  } else {
+    match
+      load_external_schema_resources(
+        resource_sources, io, byte_budget, eval_budget, cwd,
+      ) {
+      Ok(m) => m
+      Err(UsageErr(msg)) => return exit_with_stderr(io, msg, 2)
+      Err(VetErr(code, ve)) => {
+        all_errs.push(ve)
+        if code == 2 {
+          has_io_err = true
+        }
+        return finish_vet(io, json_out, all_errs, has_io_err, limits)
+      }
+    }
+  }
   match (classified.pkg_target, fs) {
     (Some(pkg), Some(mfs)) =>
       match check_target_dir_ready(mfs, pkg, cwd) {
@@ -2465,7 +3016,6 @@ fn run_vet(
       }
     None => None
   }
-  let eval_budget = @eval.EvalBudget::new(limits)
   let mut deps : Array[@eval.PackageUnit] = []
   let mut single_cue_tag = if cue_loaded.length() == 1 {
     cue_loaded[0].spec.display
@@ -2540,7 +3090,28 @@ fn run_vet(
       Some(schema_fmt)
     }
     Auto =>
-      if classified.pkg_target is None &&
+      if !resource_sources.is_empty() {
+        if has_io_err {
+          return finish_vet(io, json_out, all_errs, true, limits)
+        }
+        if data_loaded.length() < 2 {
+          if !all_errs.is_empty() {
+            return finish_vet(io, json_out, all_errs, has_io_err, limits)
+          }
+          return exit_with_stderr(
+            io, "vet with --schema-resource or --schema-resource-map requires a schema file followed by at least one data file",
+            2,
+          )
+        }
+        match detect_vet_noncue_schema(data_loaded[0], limits, eval_budget) {
+          Some(OpenApi) =>
+            return exit_with_stderr(
+              io, "--schema-resource and --schema-resource-map cannot be combined with OpenAPI schemas",
+              2,
+            )
+          _ => Some(JsonSchema)
+        }
+      } else if classified.pkg_target is None &&
         cue_loaded.is_empty() &&
         !has_io_err &&
         data_loaded.length() >= 2 {
@@ -2561,7 +3132,7 @@ fn run_vet(
         tags.is_empty() &&
         all_items_json_or_yaml(data_loaded, 1) {
         return vet_direct_json_schema(
-          io, json_out, schema_item, data_loaded, all_errs, has_io_err, limits,
+          io, json_out, schema_item, data_loaded, all_errs, has_io_err, limits, external_resources,
         )
       }
       let (target_def_name, precompiled_cue_opt) : (String, String?) = if noncue_fmt ==
@@ -2651,6 +3222,7 @@ fn run_vet(
                     jsrc,
                     def_name=target_def_name,
                     limits~,
+                    external_resources~,
                   )
                 Err(errs) => Err(errs)
               }
@@ -3516,9 +4088,11 @@ fn run_import_schema(
   args : Array[String],
   io : CliIo,
   limits : @eval.EvalLimits,
+  cwd : String,
 ) -> Int32 {
   let mut def_name : String = "#Schema"
   let mut out_path_opt : String? = None
+  let resource_sources : Array[SchemaResourceSource] = []
   let raw_files : Array[String] = []
   let mut end_flags = false
   let idx : Ref[Int32] = { val: 0, }
@@ -3568,6 +4142,22 @@ fn run_import_schema(
               } else {
                 out_path_opt = Some(v)
               }
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--schema-resource" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) => resource_sources.push(InlineMapping(v))
+            Err(msg) => {
+              let _ = write_stderr_line(io, msg)
+              return 2
+            }
+          }
+        "--schema-resource-map" =>
+          match take_flag_value(args, idx, inline_val, flag) {
+            Ok(v) => resource_sources.push(MapFile(v))
             Err(msg) => {
               let _ = write_stderr_line(io, msg)
               return 2
@@ -3651,12 +4241,31 @@ fn run_import_schema(
       }
   }
   let byte_budget = ByteBudget::new(limits.max_source_bytes)
+  let eval_budget = @eval.EvalBudget::new(limits)
+  let external_resources : Map[String, String] = if resource_sources.is_empty() {
+    Map([])
+  } else {
+    match
+      load_external_schema_resources(
+        resource_sources, io, byte_budget, eval_budget, cwd,
+      ) {
+      Ok(m) => m
+      Err(UsageErr(msg)) => return exit_with_stderr(io, msg, 2)
+      Err(VetErr(code, ve)) => return exit_with_stderr(io, ve.text_line, code)
+    }
+  }
   let loaded = match read_input_with_budget(spec, io, byte_budget) {
     Ok(item) => item
     Err((code, io_err)) =>
       return exit_with_stderr(io, format_io_error(spec.display, io_err), code)
   }
-  match @codec.import_json_schema(loaded.content, def_name~, limits~) {
+  match
+    @codec.import_json_schema(
+      loaded.content,
+      def_name~,
+      limits~,
+      external_resources~,
+    ) {
     Ok(cue_text) => {
       let output = if cue_text.has_suffix("\n") {
         cue_text
@@ -5136,7 +5745,7 @@ pub fn run_cli(
     "vet" => run_vet(rest, io, eff_limits, fs, cwd)
     "fmt" => run_fmt(rest, io, eff_limits)
     "trim" => run_trim(rest, io, eff_limits, fs, cwd)
-    "import-schema" => run_import_schema(rest, io, eff_limits)
+    "import-schema" => run_import_schema(rest, io, eff_limits, cwd)
     "export-schema" => run_export_schema(rest, io, eff_limits, fs, cwd)
     "diff-schema" => run_diff_schema(rest, io, eff_limits, fs, cwd)
     "graph" => run_graph(rest, io, eff_limits, fs, cwd)

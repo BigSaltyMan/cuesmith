@@ -43,7 +43,7 @@ pub fn format_value(@eval.Value) -> String
 
 pub fn format_value_with_budget(@eval.Value, @eval.EvalBudget, include_imports? : Bool) -> Result[String, Array[@eval.CueError]]
 
-pub fn import_json_schema(String, def_name? : String, limits? : @eval.EvalLimits) -> Result[String, Array[@eval.CueError]]
+pub fn import_json_schema(String, def_name? : String, limits? : @eval.EvalLimits, external_resources? : Map[String, String]) -> Result[String, Array[@eval.CueError]]
 
 pub fn import_openapi_schema_map(String, limits? : @eval.EvalLimits) -> Result[Array[(String, String)], Array[@eval.CueError]]
 
@@ -69,7 +69,7 @@ pub fn vet(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Re
 
 pub fn vet_json(String, String, def_name? : String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
 
-pub fn vet_json_schema_with_config(String, String, @eval.EvalConfig, def_name? : String, is_yaml_data? : Bool) -> Result[@eval.Value, Array[@eval.CueError]]
+pub fn vet_json_schema_with_config(String, String, @eval.EvalConfig, def_name? : String, is_yaml_data? : Bool, external_resources? : Map[String, String]) -> Result[@eval.Value, Array[@eval.CueError]]
 
 pub fn vet_json_with_config(String, String, @eval.EvalConfig, def_name? : String) -> Result[@eval.Value, Array[@eval.CueError]]
 

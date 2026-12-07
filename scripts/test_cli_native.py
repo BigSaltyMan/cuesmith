@@ -2338,6 +2338,305 @@ def test_tags_and_direct_schema_vet(binary: Path, tmp: Path) -> None:
     assert all(e["kind"] == "InvalidArg" for e in d07_json["errors"]), d07_json
 
 
+def _verify_cross_doc_resmap_e2e(binary: Path, res_dir: Path, ok_data: Path) -> None:
+    xref_sch = res_dir / "xref.schema.json"
+    xref_sch.write_bytes(
+        json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "required": ["id"],
+                "properties": {"id": {"$ref": "http://example.com/schemas/a.json"}},
+                "additionalProperties": False,
+            }
+        ).encode("utf-8")
+    )
+    bad_xref = res_dir / "bad_xref.json"
+    bad_xref.write_bytes(b'{"id": "not-an-int"}\n')
+    assert (
+        run_cli(
+            binary,
+            ["vet", "--schema-format", "json-schema", "--schema-resource-map", "maps/manifest.json", str(xref_sch), str(ok_data)],
+            cwd=res_dir,
+        ).returncode
+        == 0
+    )
+    assert (
+        run_cli(
+            binary,
+            ["vet", "--schema-format", "json-schema", "--schema-resource-map", "maps/manifest.json", str(xref_sch), str(bad_xref)],
+            cwd=res_dir,
+        ).returncode
+        == 1
+    )
+    p_imp_xref = run_cli(
+        binary,
+        ["import-schema", "--schema-resource-map", "maps/manifest.json", str(xref_sch)],
+        cwd=res_dir,
+    )
+    assert p_imp_xref.returncode == 0, p_imp_xref.stderr
+    imp_cue = res_dir / "xref_imported.cue"
+    imp_cue.write_bytes(p_imp_xref.stdout)
+    assert run_cli(binary, ["vet", "-d", "#Schema", str(imp_cue), str(ok_data)], cwd=res_dir).returncode == 0
+    assert run_cli(binary, ["vet", "-d", "#Schema", str(imp_cue), str(bad_xref)], cwd=res_dir).returncode == 1
+
+    # Cross-doc unguarded cycle -> CycleError (exit 1)
+    cyc_a = res_dir / "cyc_a.json"
+    cyc_b = res_dir / "cyc_b.json"
+    cyc_a.write_bytes(json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", "$ref": "http://example.com/cyc_b"}).encode("utf-8"))
+    cyc_b.write_bytes(json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", "$ref": "http://example.com/cyc_a"}).encode("utf-8"))
+    p_cyc = run_cli(
+        binary,
+        [
+            "vet",
+            "--schema-format",
+            "json-schema",
+            "--json",
+            "--schema-resource",
+            f"http://example.com/cyc_a={cyc_a}",
+            "--schema-resource",
+            f"http://example.com/cyc_b={cyc_b}",
+            str(cyc_a),
+            str(ok_data),
+        ],
+        cwd=res_dir,
+    )
+    assert p_cyc.returncode == 1, p_cyc.stderr
+    assert json.loads(p_cyc.stdout.decode("utf-8"))["errors"][0]["kind"] == "CycleError"
+    assert (
+        run_cli(
+            binary,
+            [
+                "import-schema",
+                "--schema-resource",
+                f"http://example.com/cyc_a={cyc_a}",
+                "--schema-resource",
+                f"http://example.com/cyc_b={cyc_b}",
+                str(cyc_a),
+            ],
+            cwd=res_dir,
+        ).returncode
+        == 1
+    )
+
+
+def test_schema_resource_maps(binary: Path, tmp: Path) -> None:
+    res_dir = tmp / "schema_resmap"
+    res_dir.mkdir()
+    sub_dir = res_dir / "maps" / "nested"
+    sub_dir.mkdir(parents=True)
+
+    # 1. Help text exposes --schema-resource and --schema-resource-map
+    for subcmd in ["vet", "import-schema"]:
+        ph = run_cli(binary, ["help", subcmd], cwd=res_dir)
+        assert ph.returncode == 0, ph.stderr
+        assert b"--schema-resource" in ph.stdout, ph.stdout
+        assert b"--schema-resource-map" in ph.stdout, ph.stdout
+
+    # 2. Valid repeatable --schema-resource and --schema-resource-map with relative paths
+    res_a = sub_dir / "a.json"
+    res_a.write_bytes(b'{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"integer"}\n')
+    res_b = res_dir / "b=val.json"
+    res_b.write_bytes(b'{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string"}\n')
+    manifest = res_dir / "maps" / "manifest.json"
+    manifest.write_bytes(
+        json.dumps(
+            {
+                "http://example.com/schemas/a.json#": "nested/a.json",
+            }
+        ).encode("utf-8")
+    )
+    main_sch = res_dir / "main.schema.json"
+    main_sch.write_bytes(
+        json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "required": ["id"],
+                "properties": {"id": {"type": "integer"}},
+            }
+        ).encode("utf-8")
+    )
+    ok_data = res_dir / "ok.json"
+    ok_data.write_bytes(b'{"id": 7}\n')
+    bad_data = res_dir / "bad.json"
+    bad_data.write_bytes(b'{"id": "bad"}\n')
+
+    p_vet_ok = run_cli(
+        binary,
+        [
+            "vet",
+            "--schema-format",
+            "json-schema",
+            "--schema-resource",
+            f"urn:example:b={res_b.name}",
+            "--schema-resource-map",
+            "maps/manifest.json",
+            "--json",
+            str(main_sch),
+            str(ok_data),
+        ],
+        cwd=res_dir,
+    )
+    assert p_vet_ok.returncode == 0, p_vet_ok.stderr
+    assert json.loads(p_vet_ok.stdout.decode("utf-8")) == {"ok": True, "errors": []}
+
+    p_vet_bad = run_cli(
+        binary,
+        [
+            "vet",
+            "--schema-format",
+            "json-schema",
+            f"--schema-resource=urn:example:b={res_b.name}",
+            "--schema-resource-map=maps/manifest.json",
+            str(main_sch),
+            str(bad_data),
+        ],
+        cwd=res_dir,
+    )
+    assert p_vet_bad.returncode == 1, p_vet_bad.stderr
+
+    p_imp_ok = run_cli(
+        binary,
+        [
+            "import-schema",
+            "--schema-resource",
+            f"urn:example:b={res_b.name}",
+            "--schema-resource-map",
+            "maps/manifest.json",
+            str(main_sch),
+        ],
+        cwd=res_dir,
+    )
+    assert p_imp_ok.returncode == 0, p_imp_ok.stderr
+    assert b"#Schema:" in p_imp_ok.stdout
+
+    # 3. CLI flag validation errors -> exit 2
+    bad_inline = [
+        "missing-eq",
+        "=b=val.json",
+        "http://example.com/a=",
+        "relative/path=b=val.json",
+        "http://example.com/a#frag=b=val.json",
+    ]
+    for val in bad_inline:
+        pv = run_cli(
+            binary,
+            ["vet", "--schema-resource", val, str(main_sch), str(ok_data)],
+            cwd=res_dir,
+        )
+        assert pv.returncode == 2, f"vet {val}: got {pv.returncode}"
+        assert len(pv.stderr) > 0
+        pi = run_cli(
+            binary,
+            ["import-schema", "--schema-resource", val, str(main_sch)],
+            cwd=res_dir,
+        )
+        assert pi.returncode == 2, f"import-schema {val}: got {pi.returncode}"
+        assert len(pi.stderr) > 0
+
+    # Duplicate URI across --schema-resource and --schema-resource-map -> exit 2
+    p_dup = run_cli(
+        binary,
+        [
+            "vet",
+            "--schema-resource",
+            f"http://example.com/schemas/a.json={res_b.name}",
+            "--schema-resource-map",
+            "maps/manifest.json",
+            str(main_sch),
+            str(ok_data),
+        ],
+        cwd=res_dir,
+    )
+    assert p_dup.returncode == 2, p_dup.stderr
+
+    # Missing map file and missing mapped file -> exit 2 (with valid JSON under --json)
+    p_miss_map = run_cli(
+        binary,
+        [
+            "vet",
+            "--json",
+            "--schema-resource-map",
+            "maps/no_such_map.json",
+            str(main_sch),
+            str(ok_data),
+        ],
+        cwd=res_dir,
+    )
+    assert p_miss_map.returncode == 2, p_miss_map.stderr
+    miss_map_json = json.loads(p_miss_map.stdout.decode("utf-8"))
+    assert not miss_map_json["ok"]
+    assert miss_map_json["errors"][0]["kind"] == "IoError"
+
+    bad_ref_map = res_dir / "maps" / "bad_ref_map.json"
+    bad_ref_map.write_bytes(json.dumps({"http://example.com/miss": "nested/missing.json"}).encode("utf-8"))
+    p_miss_entry = run_cli(
+        binary,
+        ["import-schema", "--schema-resource-map", "maps/bad_ref_map.json", str(main_sch)],
+        cwd=res_dir,
+    )
+    assert p_miss_entry.returncode == 2, p_miss_entry.stderr
+
+    # Invalid manifest JSON & duplicate keys -> exit 2
+    for name, raw in [
+        ("bad_json.json", b"{not valid json"),
+        ("not_obj.json", b"[\"a.json\"]"),
+        ("dup_key.json", b'{"http://example.com/a":"nested/a.json","http://example.com/a":"nested/a.json"}'),
+        ("bad_uri.json", b'{"http://example.com/a#frag":"nested/a.json"}'),
+        ("empty_val.json", b'{"http://example.com/a":""}'),
+    ]:
+        mf = res_dir / "maps" / name
+        mf.write_bytes(raw)
+        p_mf = run_cli(
+            binary,
+            ["vet", "--schema-resource-map", f"maps/{name}", str(main_sch), str(ok_data)],
+            cwd=res_dir,
+        )
+        assert p_mf.returncode == 2, f"{name}: expected 2, got {p_mf.returncode}"
+
+    # 4. Incompatibilities in vet -> exit 2
+    cue_sch = res_dir / "s.cue"
+    cue_sch.write_bytes(b"id: int\n")
+    oa_sch = res_dir / "api.yaml"
+    oa_sch.write_bytes(b"openapi: '3.1.0'\ncomponents:\n  schemas:\n    A:\n      type: integer\n")
+    for incompat_args in [
+        ["vet", "--schema-format", "cue", "--schema-resource", f"urn:example:b={res_b.name}", str(main_sch), str(ok_data)],
+        ["vet", "--schema-format", "openapi", "--schema-resource", f"urn:example:b={res_b.name}", str(oa_sch), str(ok_data)],
+        ["vet", "--schema-resource", f"urn:example:b={res_b.name}", str(cue_sch), str(ok_data)],
+        ["vet", "--schema-resource", f"urn:example:b={res_b.name}", str(oa_sch), str(ok_data)],
+    ]:
+        p_inc = run_cli(binary, incompat_args, cwd=res_dir)
+        assert p_inc.returncode == 2, f"{incompat_args}: got {p_inc.returncode}"
+
+    # 5. Fail-closed security: unmapped remote / file:// URI must NOT fetch network or read local disk
+    secret_file = res_dir / "secret.json"
+    secret_file.write_bytes(b'{"type":"integer"}\n')
+    for uri in ["http://localhost:1234/secret.json", secret_file.as_uri()]:
+        unmapped_sch = res_dir / "unmapped_ref.schema.json"
+        unmapped_sch.write_bytes(
+            json.dumps(
+                {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$ref": uri,
+                }
+            ).encode("utf-8")
+        )
+        p_sec_vet = run_cli(
+            binary,
+            ["vet", "--schema-format", "json-schema", "--json", str(unmapped_sch), str(ok_data)],
+            cwd=res_dir,
+        )
+        assert p_sec_vet.returncode == 1, p_sec_vet.stderr
+        sec_json = json.loads(p_sec_vet.stdout.decode("utf-8"))
+        assert sec_json["errors"][0]["kind"] == "InvalidArg", sec_json
+
+        p_sec_imp = run_cli(binary, ["import-schema", str(unmapped_sch)], cwd=res_dir)
+        assert p_sec_imp.returncode == 1, p_sec_imp.stderr
+
+    _verify_cross_doc_resmap_e2e(binary, res_dir, ok_data)
+
+
 def main() -> int:
     binary = build_native_cli()
     tests = [
@@ -2354,6 +2653,7 @@ def main() -> int:
         test_diff_schema_command,
         test_graph_command,
         test_tags_and_direct_schema_vet,
+        test_schema_resource_maps,
     ]
     with tempfile.TemporaryDirectory(prefix="cuesmith_cli_e2e_") as td:
         tmp = Path(td)

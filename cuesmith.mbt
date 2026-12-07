@@ -129,6 +129,7 @@ pub fn vet_json_schema(
   is_yaml_data~ : Bool = false,
   limits? : @eval.EvalLimits,
   tags~ : Map[String, String?] = Map([]),
+  external_resources? : Map[String, String],
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
   let cfg = @builtins.default_eval_config(limits?, tags~)
   @codec.vet_json_schema_with_config(
@@ -137,6 +138,7 @@ pub fn vet_json_schema(
     cfg,
     def_name~,
     is_yaml_data~,
+    external_resources?,
   )
 }
 
@@ -177,8 +179,14 @@ pub fn import_json_schema(
   schema_json : String,
   def_name~ : String = "#Schema",
   limits? : @eval.EvalLimits,
+  external_resources? : Map[String, String],
 ) -> Result[String, Array[@eval.CueError]] {
-  @codec.import_json_schema(schema_json, def_name~, limits?)
+  @codec.import_json_schema(
+    schema_json,
+    def_name~,
+    limits?,
+    external_resources?,
+  )
 }
 
 ///|

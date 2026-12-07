@@ -74,11 +74,13 @@ cuesmith eval [-c|--concrete] [-e|--expression EXPR] [-t|--inject K=V|K ...] [--
 Validate CUE, JSON, or YAML data inputs against CUE schemas, module package targets, or JSON Schema / OpenAPI documents directly, and check concreteness.
 
 ```text
-cuesmith vet [-d|--schema EXPR] [--schema-format auto|cue|json-schema|openapi] [-t|--inject K=V|K ...] [--json] [INPUTS...]
+cuesmith vet [-d|--schema EXPR] [--schema-format auto|cue|json-schema|openapi] [--schema-resource URI=PATH ...] [--schema-resource-map FILE.json ...] [-t|--inject K=V|K ...] [--json] [INPUTS...]
 ```
 
 - `-d`, `--schema EXPR`: validate data inputs against a specific schema/definition expression (e.g. `-d "#Server"`, `-d "#Order"` for OpenAPI `components.schemas`).
-- `--schema-format auto|cue|json-schema|openapi`: control how the first schema input is interpreted (`auto` detects JSON Schema `$schema`/schema keywords or OpenAPI 3.0/3.1 `components.schemas` JSON/YAML and compiles them directly before validating subsequent data inputs).
+- `--schema-format auto|cue|json-schema|openapi`: control how the first schema input is interpreted (`auto` detects JSON Schema `$schema`/schema keywords or OpenAPI 3.0/3.1 `components.schemas` JSON/YAML and compiles them directly before validating subsequent data inputs; passing `--schema-resource`/`--schema-resource-map` defaults `auto` to `json-schema` unless the schema is OpenAPI).
+- `--schema-resource URI=PATH`: bind an explicit external schema document URI (no non-empty `#fragment`) to a local file path for cross-document `$ref`/`$dynamicRef` resolution (repeatable; split on the first `=`).
+- `--schema-resource-map FILE.json`: load an explicit caller-provided JSON object mapping external schema URIs (`{ "<uri>": "<file_path>" }`) to local files (relative paths resolve against the manifest directory; repeatable). CueSmith never fetches network URLs or infers local paths from URIs (including `file:///`); unmapped external URIs fail closed with `InvalidArg`. Rejects combining resource maps with CUE/OpenAPI schemas (exit `2`) or duplicate URI keys (exit `2`).
 - `-t`, `--inject K=V|K`: deterministically inject `@tag(...)` field values (repeatable).
 - `--json`: emit structured validation results as JSON on stdout (see [Structured `--json` Error Schema](#structured---json-error-schema)).
 - `INPUTS...`: at least one file, directory/package target, or `-` is required (missing inputs exit `2`). On success without `--json`, stdout and stderr are silent and exit code is `0`.
@@ -137,14 +139,16 @@ cuesmith trim [--diff] [--check] [-w|--write] [INPUTS...]
 
 ### `cuesmith import-schema`
 
-Import a JSON Schema (Draft-07 or Draft 2020-12, including lossless base-10 `Decimal` numeric bounds/`multipleOf`, Draft 2020-12 `dependentRequired`/`dependentSchemas`, Draft-07 `dependencies`, and `if`/`then`/`else` conditionals) into a canonical, self-contained CUE definition. Fails closed with exit code `1` on unknown dialects, unsupported validation keywords (`unevaluatedProperties`, `contains`, `$dynamicRef`, etc.), external/dangling `$ref`s, or malformed JSON. See [`docs/language-support.md`](./language-support.md) for the exact compatibility matrix.
+Import a JSON Schema (Draft-07 or Draft 2020-12, including lossless base-10 `Decimal` numeric bounds/`multipleOf`, Draft 2020-12 `dependentRequired`/`dependentSchemas`, Draft-07 `dependencies`, `if`/`then`/`else` conditionals, and explicit offline cross-document `$ref`/`$dynamicRef`) into a canonical, self-contained CUE definition. Fails closed with exit code `1` on unknown dialects, `unevaluatedProperties`/`unevaluatedItems` (use `cuesmith vet --schema-format json-schema` for direct validation), unmapped external/dangling `$ref`s, unguarded `$ref` cycles, or malformed JSON. See [`docs/language-support.md`](./language-support.md) for the exact compatibility matrix.
 
 ```text
-cuesmith import-schema [-d|--def NAME] [-o|--out FILE] <SCHEMA.json | ->
+cuesmith import-schema [-d|--def NAME] [-o|--out FILE] [--schema-resource URI=PATH ...] [--schema-resource-map FILE.json ...] <SCHEMA.json | ->
 ```
 
 - `-d`, `--def NAME`: target CUE definition name (default: `#Schema`; must be a valid `#Ident` or `_#Ident`).
 - `-o`, `--out FILE`: write the generated CUE schema atomically to `FILE` only after translation succeeds (leaving any existing file at `FILE` completely untouched on error). When omitted, writes to stdout.
+- `--schema-resource URI=PATH`: bind an explicit external schema URI to a local file path for offline cross-document `$ref`/`$dynamicRef` resolution (repeatable).
+- `--schema-resource-map FILE.json`: load an explicit `{ "<uri>": "<file_path>" }` JSON manifest for offline cross-document `$ref`/`$dynamicRef` resolution (repeatable; relative paths resolve relative to `FILE.json`).
 - `<SCHEMA.json | ->`: accepts exactly one JSON Schema input (`<path>`, `json:<path>`, `-`, or `json:-`). Passing 0 inputs, >1 inputs, duplicate stdin, or `cue:`/`yaml:` inputs exits `2`.
 
 Examples:
@@ -153,6 +157,10 @@ Examples:
 # Import a JSON Schema into a #Service definition and validate payloads
 cuesmith import-schema examples/json-schema-import/service.schema.json -d "#Service" -o service.cue
 cuesmith vet -d "#Service" service.cue examples/json-schema-import/valid.json
+
+# Validate or import a multi-file JSON Schema using an explicit offline resource map
+cuesmith vet --schema-format json-schema --schema-resource-map remotes.json root.schema.json data.json
+cuesmith import-schema --schema-resource http://example.com/common.json=./common.json root.schema.json -o out.cue
 
 # Read JSON Schema from stdin and print generated CUE to stdout
 cat schema.json | cuesmith import-schema -

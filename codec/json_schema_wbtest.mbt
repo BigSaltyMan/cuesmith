@@ -193,3 +193,71 @@ test "direct JSON Schema evaluator numeric comparison, multipleOf, and annotatio
   assert_true(a.eval_items.contains(0))
   assert_true(a.all_items)
 }
+
+///|
+test "Wave 3 multi-doc node keys, external_sources canonicalization, and owning resource isolation" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+
+  // 1. make_node_key isolates root ("") from external doc_id
+  assert_eq(make_node_key("", []), "#")
+  assert_eq(make_node_key("", ["$defs", "foo"]), "#/$defs/foo")
+  assert_eq(
+    make_node_key("http://localhost:1234/a.json", []),
+    "http://localhost:1234/a.json#",
+  )
+  assert_eq(
+    make_node_key("http://localhost:1234/a.json", ["$defs", "foo"]),
+    "http://localhost:1234/a.json#/$defs/foo",
+  )
+
+  // 2. build_external_sources_map strips empty `#` and normalizes dot segments,
+  //    without parsing JSON values; rejects bad keys cleanly.
+  let raw : Map[String, String] = Map([
+    ("HTTP://localhost:1234/dir/../a.json#", "{not valid json at all!"),
+    (
+      "urn:uuid:1111", "{\"$schema\":\"http://json-schema.org/draft-04/schema#\"}",
+    ),
+  ])
+  let canon = build_external_sources_map(Some(raw), budget)
+  assert_true(canon.contains("http://localhost:1234/a.json"))
+  assert_true(canon.contains("urn:uuid:1111"))
+
+  let bad_frag : Map[String, String] = Map([
+    ("http://localhost:1234/a.json#foo", "{}"),
+  ])
+  let mut got_bad_frag = false
+  try {
+    let _ = build_external_sources_map(Some(bad_frag), budget)
+  } catch {
+    SchemaError(err) => {
+      assert_eq(err.kind, InvalidArg)
+      got_bad_frag = true
+    }
+  }
+  assert_true(got_bad_frag)
+
+  let bad_rel : Map[String, String] = Map([("a/b.json", "{}")])
+  let mut got_bad_rel = false
+  try {
+    let _ = build_external_sources_map(Some(bad_rel), budget)
+  } catch {
+    SchemaError(err) => {
+      assert_eq(err.kind, InvalidArg)
+      got_bad_rel = true
+    }
+  }
+  assert_true(got_bad_rel)
+
+  // 3. resolve_owning_resource_in never leaks root ("") when inside an external doc
+  let store = SchemaResourceStore::new(None, budget)
+  store.doc_root_resource[""] = "https://example.com/root.json"
+  store.doc_root_resource["http://localhost:1234/ext.json"] = "http://localhost:1234/ext-canon.json"
+  store.node_to_resource["#"] = "https://example.com/root.json"
+  store.node_to_resource["http://localhost:1234/ext.json#"] = "http://localhost:1234/ext-canon.json"
+  assert_eq(
+    resolve_owning_resource_in(store, "http://localhost:1234/ext.json", [
+      "unindexed", "sub",
+    ]),
+    "http://localhost:1234/ext-canon.json",
+  )
+}

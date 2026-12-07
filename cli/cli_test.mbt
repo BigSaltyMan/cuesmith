@@ -4002,3 +4002,644 @@ test "cli vet --schema-format json-schema validates unevaluatedProperties, uneva
   assert_false(out_dyn.contains("\"file\":\"dyn_ok.json\""))
   assert_false(out_dyn.contains("\"file\":\"dyn.schema.json\""))
 }
+
+///|
+test "cli vet & import-schema: --schema-resource and --schema-resource-map validation, paths, and help" {
+  // 1. Help text mentions new flags on both vet and import-schema
+  let env_hv = MockEnv::new()
+  assert_eq(@cli.run_cli(["help", "vet"], env_hv.io()), 0)
+  let hv = env_hv.stdout.to_string()
+  assert_true(hv.contains("--schema-resource"))
+  assert_true(hv.contains("--schema-resource-map"))
+
+  let env_hi = MockEnv::new()
+  assert_eq(@cli.run_cli(["help", "import-schema"], env_hi.io()), 0)
+  let hi = env_hi.stdout.to_string()
+  assert_true(hi.contains("--schema-resource"))
+  assert_true(hi.contains("--schema-resource-map"))
+
+  // 2. Valid schemas pass with repeatable --schema-resource / --schema-resource-map (including `=`, trailing `#`, and `./` normalization)
+  let simple_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "object",
+    #|  "required": ["id"],
+    #|  "properties": { "id": { "type": "integer" } }
+    #|}
+  let base_files : Array[(String, String)] = [
+    ("schema.json", simple_schema),
+    ("ok.json", "{\"id\": 1}\n"),
+    ("bad.json", "{\"id\": \"no\"}\n"),
+    ("res/a=b.json", "{\"type\": \"string\"}"),
+    ("dir/sub/c.json", "{\"type\": \"integer\"}"),
+    ("dir/d.json", "{\"type\": \"boolean\"}"),
+    ("shared/e.json", "{\"type\": \"number\"}"),
+    (
+      "dir/map.json", "{\"http://example.com/c\":\"sub/c.json\",\"http://example.com/d#\":\"./d.json\",\"http://example.com/e\":\"../shared/e.json\"}",
+    ),
+    ("C:\\abs\\abs.json", "{\"type\": \"null\"}"),
+  ]
+  let env_ok = MockEnv::new(files=base_files)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-resource=http://example.com/ab#=res/a=b.json", "--schema-resource",
+        "urn:example:abs", "--schema-resource-map", "./dir/map.json", "schema.json",
+        "ok.json",
+      ],
+      env_ok.io(),
+    ),
+    2,
+  )
+  // Missing `=` in second --schema-resource above exited 2; now pass valid `URI=PATH` on all flags
+  let env_pass = MockEnv::new(files=base_files)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-resource=http://example.com/ab#=./res/a=b.json", "--schema-resource",
+        "urn:example:abs=C:\\abs\\abs.json", "--schema-resource-map=./dir/map.json",
+        "--json", "schema.json", "ok.json",
+      ],
+      env_pass.io(),
+    ),
+    0,
+  )
+  assert_eq(env_pass.stdout.to_string(), "{\"ok\":true,\"errors\":[]}\n")
+
+  // `import-schema` also accepts both repeatable flags + cwd relative resolution
+  let env_imp = MockEnv::new(files=[
+    ("work/schema.json", simple_schema),
+    ("work/dir/map.json", "{\"http://example.com/c\":\"sub/c.json\"}"),
+    ("work/dir/sub/c.json", "{\"type\":\"integer\"}"),
+    ("work/extra.json", "{\"type\":\"string\"}"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "import-schema", "--schema-resource", "http://example.com/extra=extra.json",
+        "--schema-resource-map=dir/map.json", "work/schema.json",
+      ],
+      env_imp.io(),
+      cwd="work",
+    ),
+    0,
+  )
+  assert_true(env_imp.stdout.to_string().contains("#Schema:"))
+
+  // 3. Invalid --schema-resource flag values -> exit 2
+  let bad_inline_flags : Array[String] = [
+    "not-an-assignment", "=a.json", "http://example.com/a=", "not-a-uri=a.json",
+    "1bad://example.com/a=a.json", "bad_scheme://example.com/a=a.json", "path/foo:bar=a.json",
+    "http://example.com/a b=a.json", "http://example.com/a%ZZ=a.json", "http://example.com/a#frag=a.json",
+    "http://example.com/a##=a.json", "http://example.com/a\u{0000}=a.json", "http://example.com/a=a\u{0000}.json",
+  ]
+  for bad in bad_inline_flags {
+    let e_vet = MockEnv::new(files=base_files)
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--schema-resource", bad, "schema.json", "ok.json"],
+        e_vet.io(),
+      ),
+      2,
+    )
+    assert_true(e_vet.stderr.to_string().length() > 0)
+
+    let e_imp = MockEnv::new(files=base_files)
+    assert_eq(
+      @cli.run_cli(
+        ["import-schema", "--schema-resource", bad, "schema.json"],
+        e_imp.io(),
+      ),
+      2,
+    )
+    assert_true(e_imp.stderr.to_string().length() > 0)
+  }
+
+  // Missing argument for --schema-resource / --schema-resource-map
+  for flag in ["--schema-resource", "--schema-resource-map"] {
+    let e_miss = MockEnv::new(files=base_files)
+    assert_eq(@cli.run_cli(["vet", flag], e_miss.io()), 2)
+    let e_dash = MockEnv::new(files=base_files)
+    assert_eq(
+      @cli.run_cli(["import-schema", flag, "--", "schema.json"], e_dash.io()),
+      2,
+    )
+  }
+  let e_empty_map = MockEnv::new(files=base_files)
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--schema-resource-map=", "schema.json", "ok.json"],
+      e_empty_map.io(),
+    ),
+    2,
+  )
+  let e_nul_map = MockEnv::new(files=base_files)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "import-schema", "--schema-resource-map", "m\u{0000}.json", "schema.json",
+      ],
+      e_nul_map.io(),
+    ),
+    2,
+  )
+
+  // 4. Duplicate URIs (including normalized trailing `#`) across flags and manifests -> exit 2
+  let e_dup1 = MockEnv::new(files=base_files)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-resource", "http://example.com/x=dir/d.json", "--schema-resource",
+        "http://example.com/x#=dir/d.json", "schema.json", "ok.json",
+      ],
+      e_dup1.io(),
+    ),
+    2,
+  )
+  let e_dup2 = MockEnv::new(files=base_files)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-resource", "http://example.com/d=dir/d.json", "--schema-resource-map",
+        "dir/map.json", "schema.json", "ok.json",
+      ],
+      e_dup2.io(),
+    ),
+    2,
+  )
+  let e_dup3 = MockEnv::new(files=base_files)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "import-schema", "--schema-resource-map", "dir/map.json", "--schema-resource",
+        "http://example.com/c=dir/sub/c.json", "schema.json",
+      ],
+      e_dup3.io(),
+    ),
+    2,
+  )
+}
+
+///|
+test "cli vet & import-schema: resource map JSON errors, IO errors, deduplicated reads, budgets, and incompatibilities" {
+  let simple_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "integer"
+    #|}
+  // 1. Manifest JSON syntax/structure/value validation -> exit 2
+  let bad_manifests : Array[(String, String)] = [
+    ("bad_json.json", "{not json"),
+    ("trailing.json", "{\"http://example.com/a\":\"a.json\",}"),
+    ("not_obj.json", "[\"a.json\"]"),
+    ("bad_val_num.json", "{\"http://example.com/a\":123}"),
+    ("bad_val_empty.json", "{\"http://example.com/a\":\"\"}"),
+    ("bad_val_nul.json", "{\"http://example.com/a\":\"a\\u0000.json\"}"),
+    ("bad_uri.json", "{\"relative.json\":\"a.json\"}"),
+    ("bad_frag.json", "{\"http://example.com/a#def\":\"a.json\"}"),
+    (
+      "dup_same.json", "{\"http://example.com/a\":\"a.json\",\"http://example.com/a\":\"a.json\"}",
+    ),
+    (
+      "dup_norm.json", "{\"http://example.com/a\":\"a.json\",\"http://example.com/a#\":\"a.json\"}",
+    ),
+  ]
+  for pair in bad_manifests {
+    let e_v = MockEnv::new(files=[
+      ("schema.json", simple_schema),
+      ("ok.json", "1\n"),
+      ("a.json", "{}"),
+      pair,
+    ])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--schema-resource-map", pair.0, "schema.json", "ok.json"],
+        e_v.io(),
+      ),
+      2,
+    )
+    assert_true(e_v.stderr.to_string().length() > 0)
+
+    let e_i = MockEnv::new(files=[
+      ("schema.json", simple_schema),
+      ("a.json", "{}"),
+      pair,
+    ])
+    assert_eq(
+      @cli.run_cli(
+        ["import-schema", "--schema-resource-map", pair.0, "schema.json"],
+        e_i.io(),
+      ),
+      2,
+    )
+    assert_true(e_i.stderr.to_string().length() > 0)
+  }
+
+  // 2. IO failures on manifest and mapped resource files (NotFound / IoFailure / InvalidUtf8 -> exit 2, --json emits JSON)
+  let e_miss_map = MockEnv::new(files=[
+    ("schema.json", simple_schema),
+    ("ok.json", "1\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--json", "--schema-resource-map", "missing_map.json", "schema.json",
+        "ok.json",
+      ],
+      e_miss_map.io(),
+    ),
+    2,
+  )
+  assert_true(e_miss_map.stdout.to_string().contains("\"kind\":\"IoError\""))
+  assert_true(
+    e_miss_map.stdout.to_string().contains("\"file\":\"missing_map.json\""),
+  )
+
+  let e_miss_res = MockEnv::new(files=[
+    ("schema.json", simple_schema),
+    ("ok.json", "1\n"),
+    ("map.json", "{\"http://example.com/a\":\"sub/missing.json\"}"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--json", "--schema-resource-map", "map.json", "schema.json", "ok.json",
+      ],
+      e_miss_res.io(),
+    ),
+    2,
+  )
+  assert_true(
+    e_miss_res.stdout.to_string().contains("\"file\":\"sub/missing.json\""),
+  )
+
+  let e_utf8_res = MockEnv::new(files=[
+    ("schema.json", simple_schema),
+    ("ok.json", "1\n"),
+  ])
+  e_utf8_res.bad_utf8["bad_utf8.json"] = "invalid byte at 0"
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--json", "--schema-resource", "http://example.com/a=bad_utf8.json",
+        "schema.json", "ok.json",
+      ],
+      e_utf8_res.io(),
+    ),
+    2,
+  )
+  assert_true(
+    e_utf8_res.stdout.to_string().contains("\"file\":\"bad_utf8.json\""),
+  )
+
+  let e_iof_imp = MockEnv::new(files=[("schema.json", simple_schema)])
+  e_iof_imp.io_fail["err.json"] = "permission denied"
+  assert_eq(
+    @cli.run_cli(
+      [
+        "import-schema", "--schema-resource", "http://example.com/a=err.json", "schema.json",
+      ],
+      e_iof_imp.io(),
+    ),
+    2,
+  )
+  assert_true(e_iof_imp.stderr.to_string().contains("err.json"))
+
+  // 3. Each unique resolved path is read once even when multiple URIs map to it, and cumulative byte budget is enforced
+  let read_counts : Map[String, Int32] = Map([])
+  let env_once = MockEnv::new(files=[
+    ("schema.json", simple_schema),
+    ("ok.json", "42\n"),
+    ("shared.json", "{\"type\":\"string\"}"),
+    (
+      "map.json", "{\"http://example.com/a\":\"./shared.json\",\"http://example.com/b\":\"shared.json\"}",
+    ),
+  ])
+  let base_io = env_once.io()
+  let counted_io : @cli.CliIo = {
+    ..base_io,
+    read_file: fn(path, limit) {
+      read_counts[path] = read_counts.get(path).unwrap_or(0) + 1
+      (base_io.read_file)(path, limit)
+    },
+  }
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-resource-map", "map.json", "--schema-resource", "http://example.com/c=shared.json",
+        "schema.json", "ok.json",
+      ],
+      counted_io,
+    ),
+    0,
+  )
+  assert_eq(read_counts.get("shared.json"), Some(1))
+
+  // Cumulative budget TooLarge across manifest + resources + schema -> exit 1 ResourceLimit
+  let tight_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_source_bytes: 120,
+  }
+  let e_big_res = MockEnv::new(files=[
+    ("schema.json", simple_schema),
+    ("ok.json", "1\n"),
+    ("big.json", "{\"description\":\"" + "x".repeat(120) + "\"}"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--json", "--schema-resource", "http://example.com/big=big.json",
+        "schema.json", "ok.json",
+      ],
+      e_big_res.io(),
+      limits=tight_limits,
+    ),
+    1,
+  )
+  assert_true(
+    e_big_res.stdout.to_string().contains("\"kind\":\"ResourceLimit\""),
+  )
+
+  let e_big_imp = MockEnv::new(files=[
+    ("schema.json", simple_schema),
+    ("r1.json", "{\"type\":\"string\",\"minLength\":1}"),
+    ("r2.json", "{\"type\":\"string\",\"maxLength\":5}"),
+  ])
+  let lim_imp : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_source_bytes: 90,
+  }
+  assert_eq(
+    @cli.run_cli(
+      [
+        "import-schema", "--schema-resource", "http://example.com/1=r1.json", "--schema-resource",
+        "http://example.com/2=r2.json", "schema.json",
+      ],
+      e_big_imp.io(),
+      limits=lim_imp,
+    ),
+    1,
+  )
+  assert_true(e_big_imp.stderr.to_string().contains("exceeds limit"))
+
+  // 4. MAX_CLI_FILES (256) limit on combined external resource map
+  let big_map_buf = StringBuilder()
+  big_map_buf.write_char('{')
+  let map_files_256 : Array[(String, String)] = [
+    ("schema.json", simple_schema),
+    ("ok.json", "1\n"),
+    ("unit.json", "{}"),
+  ]
+  for i in 0..<@cli.MAX_CLI_FILES {
+    if i > 0 {
+      big_map_buf.write_char(',')
+    }
+    big_map_buf.write_string("\"http://example.com/r\{i}\":\"unit.json\"")
+  }
+  big_map_buf.write_char('}')
+  map_files_256.push(("m256.json", big_map_buf.to_string()))
+  let e_256 = MockEnv::new(files=map_files_256)
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--schema-resource-map", "m256.json", "schema.json", "ok.json"],
+      e_256.io(),
+    ),
+    0,
+  )
+  let e_257 = MockEnv::new(files=map_files_256)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--json", "--schema-resource-map", "m256.json", "--schema-resource",
+        "http://example.com/extra=unit.json", "schema.json", "ok.json",
+      ],
+      e_257.io(),
+    ),
+    1,
+  )
+  assert_true(e_257.stdout.to_string().contains("\"kind\":\"ResourceLimit\""))
+
+  // 5. Incompatibilities in vet -> exit 2
+  let (e_pkg, mfs_pkg) = make_mem_env([
+    (
+      "cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    ("app/main.cue", "package app\nx: 1\n"),
+    ("unit.json", "{}"),
+    ("ok.json", "1\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-resource", "http://example.com/u=unit.json", "./app", "ok.json",
+      ],
+      e_pkg.io(),
+      fs=mfs_pkg.to_module_fs(),
+    ),
+    2,
+  )
+  let incompat_files : Array[(String, String)] = [
+    ("s.cue", "x: int\n"),
+    ("s.json", simple_schema),
+    (
+      "oa.yaml", "openapi: '3.1.0'\ncomponents:\n  schemas:\n    A:\n      type: integer\n",
+    ),
+    ("unit.json", "{}"),
+    ("ok.json", "1\n"),
+  ]
+  for
+    args in (
+      [
+        [
+          "vet", "--schema-format", "cue", "--schema-resource", "http://example.com/u=unit.json",
+          "s.json", "ok.json",
+        ],
+        [
+          "vet", "--schema-format", "openapi", "--schema-resource", "http://example.com/u=unit.json",
+          "oa.yaml", "ok.json",
+        ],
+        [
+          "vet", "--schema-resource", "http://example.com/u=unit.json", "s.cue",
+          "ok.json",
+        ],
+        [
+          "vet", "--schema-resource", "http://example.com/u=unit.json", "oa.yaml",
+          "ok.json",
+        ],
+        ["vet", "--schema-resource", "http://example.com/u=unit.json", "s.json"],
+      ] : Array[Array[String]]) {
+    let e_inc = MockEnv::new(files=incompat_files)
+    assert_eq(@cli.run_cli(args, e_inc.io()), 2)
+    assert_true(e_inc.stderr.to_string().length() > 0)
+  }
+
+  // 6. Auto-detection of $ref/$id-only schema and non-keyword schema with --schema-resource
+  let e_auto_enum = MockEnv::new(files=[
+    ("enum.json", "{\"enum\":[1,2]}"),
+    ("unit.json", "{}"),
+    ("ok.json", "1\n"),
+    ("bad.json", "3\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-resource", "http://example.com/u=unit.json", "enum.json",
+        "ok.json",
+      ],
+      e_auto_enum.io(),
+    ),
+    0,
+  )
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-resource", "http://example.com/u=unit.json", "enum.json",
+        "bad.json",
+      ],
+      e_auto_enum.io(),
+    ),
+    1,
+  )
+  let e_auto_ref = MockEnv::new(files=[
+    ("ref_only.json", "{\"$ref\":\"https://example.com/unmapped\"}"),
+    ("ok.json", "{}\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(["vet", "--json", "ref_only.json", "ok.json"], e_auto_ref.io()),
+    1,
+  )
+  assert_true(e_auto_ref.stdout.to_string().contains("\"kind\":\"InvalidArg\""))
+}
+
+///|
+test "cli vet & import-schema: end-to-end cross-document $ref/$dynamicRef and fail-closed file://" {
+  let tree_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/draft2020-12/tree.json",
+    #|  "$dynamicAnchor": "node",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "data": true,
+    #|    "children": { "type": "array", "items": { "$dynamicRef": "#node" } }
+    #|  }
+    #|}
+  let strict_tree =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/draft2020-12/strict-tree.json",
+    #|  "$dynamicAnchor": "node",
+    #|  "$ref": "tree.json",
+    #|  "unevaluatedProperties": false
+    #|}
+  let files : Array[(String, String)] = [
+    ("remotes/tree.json", tree_schema),
+    (
+      "remotes/map.json", "{\"http://localhost:1234/draft2020-12/tree.json\":\"tree.json\"}",
+    ),
+    ("strict-tree.schema.json", strict_tree),
+    ("ok_tree.json", "{\"data\":1,\"children\":[{\"data\":2}]}\n"),
+    ("bad_tree.json", "{\"data\":1,\"children\":[{\"daat\":2}]}\n"),
+    ("draft7_num.json", "{\"type\":\"integer\",\"minimum\":10}"),
+    (
+      "draft7_main.schema.json", "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"required\":[\"n\"],\"properties\":{\"n\":{\"$ref\":\"http://example.com/d7/num.json\"}}}",
+    ),
+    ("ok_d7.json", "{\"n\":12}\n"),
+    ("bad_d7.json", "{\"n\":5}\n"),
+    ("secret.json", "{\"type\":\"integer\"}"),
+    (
+      "file_ref.schema.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"file:///secret.json\"}",
+    ),
+  ]
+
+  // 1. Direct vet passes & rejects cross-doc strict-tree (with unevaluatedProperties)
+  let e1 = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--schema-resource-map", "remotes/map.json",
+        "strict-tree.schema.json", "ok_tree.json",
+      ],
+      e1.io(),
+    ),
+    0,
+  )
+  let e2 = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "--schema-resource-map",
+        "remotes/map.json", "strict-tree.schema.json", "bad_tree.json",
+      ],
+      e2.io(),
+    ),
+    1,
+  )
+  assert_true(e2.stdout.to_string().contains("\"kind\":\"FieldNotAllowed\""))
+
+  // 2. import-schema fails closed on cross-doc unevaluatedProperties (exit 1 InvalidArg)
+  let e_imp_fail = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "import-schema", "--schema-resource-map", "remotes/map.json", "strict-tree.schema.json",
+      ],
+      e_imp_fail.io(),
+    ),
+    1,
+  )
+  assert_true(e_imp_fail.stderr.to_string().contains("unevaluatedProperties"))
+
+  // 3. Draft-07 cross-doc import-schema + vet -t path both work via --schema-resource
+  let e_imp_d7 = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "import-schema", "--schema-resource", "http://example.com/d7/num.json=draft7_num.json",
+        "draft7_main.schema.json",
+      ],
+      e_imp_d7.io(),
+    ),
+    0,
+  )
+  assert_true(e_imp_d7.stdout.to_string().contains("#Schema:"))
+
+  let e_vet_d7_import = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "-t", "env=ok", "--schema-resource",
+        "http://example.com/d7/num.json=draft7_num.json", "draft7_main.schema.json",
+        "ok_d7.json",
+      ],
+      e_vet_d7_import.io(),
+    ),
+    0,
+  )
+  let e_vet_d7_bad = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "-t", "env=ok", "--schema-resource",
+        "http://example.com/d7/num.json=draft7_num.json", "draft7_main.schema.json",
+        "bad_d7.json",
+      ],
+      e_vet_d7_bad.io(),
+    ),
+    1,
+  )
+
+  // 4. Real local file exists at `secret.json`, but unmapped `file:///secret.json` MUST fail closed (`InvalidArg`)
+  let e_file_sec = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "file_ref.schema.json",
+        "ok_tree.json",
+      ],
+      e_file_sec.io(),
+    ),
+    1,
+  )
+  assert_true(e_file_sec.stdout.to_string().contains("\"kind\":\"InvalidArg\""))
+}

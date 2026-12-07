@@ -44,9 +44,7 @@ fn EvalAnnotations::merge(
 priv struct ValidatedDirectSchema {
   root : JsonNode
   dialect : JsonSchemaDialect
-  resources : Map[String, SchemaResource]
-  node_to_resource : Map[String, String]
-  has_any_dynamic_anchor : Bool
+  store : SchemaResourceStore
 }
 
 ///|
@@ -54,19 +52,28 @@ fn validate_schema_for_direct_eval(
   schema_json : String,
   def_name : String,
   budget : @eval.EvalBudget,
+  store : SchemaResourceStore,
 ) -> ValidatedDirectSchema raise SchemaError {
-  let root = parse_strict_json_schema(schema_json, budget)
+  let root = parse_strict_json_schema_no_byte_check(schema_json, budget)
   let dialect = detect_root_schema_dialect(root)
-  let imp = SchemaImporter::new(
+  store.init_root(root, dialect, budget)
+  index_subschema_node_in(store, root, [], "", "", dialect, budget)
+  let dummy_aliases : Map[String, String] = Map([])
+  for pkg in ["list", "math", "strings", "struct"] {
+    dummy_aliases[pkg] = pkg
+  }
+  let imp = SchemaImporter::new_with_store(
     root,
     dialect,
     def_name,
     budget,
+    store,
+    dummy_aliases,
     validate_only=true,
     allow_unevaluated=true,
+    resources_indexed=true,
   )
-  imp.index_schema_resources()
-  let root_res_uri = imp.resolve_owning_resource([], "#")
+  let root_res_uri = resolve_owning_resource_in(store, "", [])
   let root_scope_stack = [root_res_uri]
   let root_bindings_key = imp.compute_dynamic_bindings_key(root_scope_stack)
   let root_memo_key = make_memo_key("#", root_bindings_key)
@@ -80,27 +87,24 @@ fn validate_schema_for_direct_eval(
     let (vkey, vsegs, vnode) = imp.pending_def_validations[vi]
     vi += 1
     let saved_stack = imp.scope_stack
+    let saved_doc_id = imp.current_doc_id
+    let saved_dialect = imp.current_dialect
+    let target_doc_id = imp.pending_def_doc_ids.get(vkey).unwrap_or("")
+    imp.current_doc_id = target_doc_id
+    imp.current_dialect = store.doc_dialects
+      .get(target_doc_id)
+      .unwrap_or(dialect)
     imp.scope_stack = match imp.pending_def_scopes.get(vkey) {
       Some(ss) => ss.copy()
-      None => {
-        let ow = imp.resolve_owning_resource(
-          vsegs,
-          canonical_pointer_key(vsegs),
-        )
-        [ow]
-      }
+      None => [resolve_owning_resource_in(store, target_doc_id, vsegs)]
     }
     let _ = imp.compile_schema(vnode, vsegs, false, vkey, true, Map([]))
     imp.scope_stack = saved_stack
+    imp.current_doc_id = saved_doc_id
+    imp.current_dialect = saved_dialect
   }
   imp.check_unguarded_cycles()
-  {
-    root,
-    dialect,
-    resources: imp.resources,
-    node_to_resource: imp.node_to_resource,
-    has_any_dynamic_anchor: imp.has_any_dynamic_anchor,
-  }
+  { root, dialect, store, }
 }
 
 ///|
@@ -363,12 +367,11 @@ fn json_node_to_eval_value(
 
 ///|
 priv struct DirectSchemaEvaluator {
-  dialect : JsonSchemaDialect
-  resources : Map[String, SchemaResource]
-  node_to_resource : Map[String, String]
-  has_any_dynamic_anchor : Bool
+  store : SchemaResourceStore
   budget : @eval.EvalBudget
   scope_stack : Array[String]
+  mut current_doc_id : String
+  mut current_dialect : JsonSchemaDialect
   active_evals : Map[String, Bool]
   regex_cache : Map[String, @eval.CompiledRegex]
 }
@@ -379,12 +382,11 @@ fn DirectSchemaEvaluator::new(
   budget : @eval.EvalBudget,
 ) -> DirectSchemaEvaluator {
   {
-    dialect: schema.dialect,
-    resources: schema.resources,
-    node_to_resource: schema.node_to_resource,
-    has_any_dynamic_anchor: schema.has_any_dynamic_anchor,
+    store: schema.store,
     budget,
     scope_stack: [],
+    current_doc_id: "",
+    current_dialect: schema.dialect,
     active_evals: Map([]),
     regex_cache: Map([]),
   }
@@ -665,7 +667,7 @@ fn DirectSchemaEvaluator::eval_array_keywords(
     }
     _ => ()
   }
-  if self.dialect == Draft2020_12 {
+  if self.current_dialect == Draft2020_12 {
     let mut prefix_len = 0
     match index.get("prefixItems") {
       Some(JArray(p_schemas, _)) => {
@@ -807,7 +809,7 @@ fn DirectSchemaEvaluator::eval_array_keywords(
         }
       }
       let match_count = BigInt::from_int(matched_indices.length())
-      let min_req = if self.dialect == Draft2020_12 {
+      let min_req = if self.current_dialect == Draft2020_12 {
         match index.get("minContains") {
           Some(n) => expect_non_neg_int_keyword(n, "minContains", schema_path)
           None => 1N
@@ -815,7 +817,7 @@ fn DirectSchemaEvaluator::eval_array_keywords(
       } else {
         1N
       }
-      let max_req_opt : BigInt? = if self.dialect == Draft2020_12 {
+      let max_req_opt : BigInt? = if self.current_dialect == Draft2020_12 {
         match index.get("maxContains") {
           Some(n) =>
             Some(expect_non_neg_int_keyword(n, "maxContains", schema_path))
@@ -914,7 +916,7 @@ fn DirectSchemaEvaluator::eval_object_keywords(
       }
     _ => ()
   }
-  if self.dialect == Draft2020_12 {
+  if self.current_dialect == Draft2020_12 {
     match index.get("dependentRequired") {
       Some(JObject(deps, _, _)) =>
         for dep in deps {
@@ -1090,7 +1092,7 @@ fn DirectSchemaEvaluator::eval_object_keywords(
     }
     None => ()
   }
-  if self.dialect == Draft2020_12 {
+  if self.current_dialect == Draft2020_12 {
     match index.get("dependentSchemas") {
       Some(JObject(deps, _, _)) => {
         let dpath = push_path(schema_path, "dependentSchemas")
@@ -1142,6 +1144,24 @@ fn DirectSchemaEvaluator::eval_object_keywords(
 }
 
 ///|
+fn DirectSchemaEvaluator::eval_target_subschema(
+  self : DirectSchemaEvaluator,
+  target : ResolvedSchemaTarget,
+  instance : JsonNode,
+  instance_path : Array[String],
+) -> Result[EvalAnnotations, Array[@eval.CueError]] raise SchemaError {
+  let saved_doc_id = self.current_doc_id
+  let saved_dialect = self.current_dialect
+  self.current_doc_id = target.doc_id
+  self.current_dialect = target.dialect
+  defer {
+    self.current_doc_id = saved_doc_id
+    self.current_dialect = saved_dialect
+  }
+  self.eval_subschema(target.node, target.segs, instance, instance_path)
+}
+
+///|
 fn DirectSchemaEvaluator::eval_subschema(
   self : DirectSchemaEvaluator,
   node : JsonNode,
@@ -1152,12 +1172,11 @@ fn DirectSchemaEvaluator::eval_subschema(
   charge_eval_step(self.budget)
   enter_eval_depth(self.budget)
   defer self.budget.leave_depth()
-  let schema_ptr_key = canonical_pointer_key(schema_path)
+  let schema_ptr_key = make_node_key(self.current_doc_id, schema_path)
   let cur_res_uri = resolve_owning_resource_in(
-    self.resources,
-    self.node_to_resource,
+    self.store,
+    self.current_doc_id,
     schema_path,
-    schema_ptr_key,
   )
   let mut pushed_scope = false
   if !self.scope_stack.contains(cur_res_uri) {
@@ -1166,8 +1185,8 @@ fn DirectSchemaEvaluator::eval_subschema(
   }
   defer (if pushed_scope { let _ = self.scope_stack.pop() })
   let dyn_key = compute_dynamic_bindings_key_in(
-    self.resources,
-    self.has_any_dynamic_anchor,
+    self.store.resources,
+    self.store.has_any_dynamic_anchor,
     self.scope_stack,
     self.budget,
   )
@@ -1210,13 +1229,13 @@ fn DirectSchemaEvaluator::eval_subschema(
       )
   }
   // Draft-07 `$ref` ignores all sibling keywords.
-  if self.dialect == Draft07 {
+  if self.current_dialect == Draft07 {
     match index.get("$ref") {
       Some(JString(ref_str, sp)) => {
-        let (target_node, target_segs) = resolve_schema_reference_in(
-          self.resources,
-          self.node_to_resource,
-          self.dialect,
+        let target = resolve_schema_reference_in(
+          self.store,
+          self.current_doc_id,
+          self.current_dialect,
           self.scope_stack,
           ref_str,
           false,
@@ -1225,9 +1244,7 @@ fn DirectSchemaEvaluator::eval_subschema(
           sp,
           self.budget,
         )
-        return self.eval_subschema(
-          target_node, target_segs, instance, instance_path,
-        )
+        return self.eval_target_subschema(target, instance, instance_path)
       }
       _ => ()
     }
@@ -1336,13 +1353,13 @@ fn DirectSchemaEvaluator::eval_subschema(
     _ => ()
   }
   // 4. Draft 2020-12 `$ref` & `$dynamicRef` (apply alongside sibling keywords)
-  if self.dialect == Draft2020_12 {
+  if self.current_dialect == Draft2020_12 {
     match index.get("$ref") {
       Some(JString(ref_str, sp)) => {
-        let (target_node, target_segs) = resolve_schema_reference_in(
-          self.resources,
-          self.node_to_resource,
-          self.dialect,
+        let target = resolve_schema_reference_in(
+          self.store,
+          self.current_doc_id,
+          self.current_dialect,
           self.scope_stack,
           ref_str,
           false,
@@ -1351,8 +1368,7 @@ fn DirectSchemaEvaluator::eval_subschema(
           sp,
           self.budget,
         )
-        match
-          self.eval_subschema(target_node, target_segs, instance, instance_path) {
+        match self.eval_target_subschema(target, instance, instance_path) {
           Ok(ref_ann) => ann.merge(ref_ann)
           Err(ce) => append_cue_errors(errs, ce)
         }
@@ -1361,10 +1377,10 @@ fn DirectSchemaEvaluator::eval_subschema(
     }
     match index.get("$dynamicRef") {
       Some(JString(dref_str, sp)) => {
-        let (target_node, target_segs) = resolve_schema_reference_in(
-          self.resources,
-          self.node_to_resource,
-          self.dialect,
+        let target = resolve_schema_reference_in(
+          self.store,
+          self.current_doc_id,
+          self.current_dialect,
           self.scope_stack,
           dref_str,
           true,
@@ -1373,8 +1389,7 @@ fn DirectSchemaEvaluator::eval_subschema(
           sp,
           self.budget,
         )
-        match
-          self.eval_subschema(target_node, target_segs, instance, instance_path) {
+        match self.eval_target_subschema(target, instance, instance_path) {
           Ok(dref_ann) => ann.merge(dref_ann)
           Err(ce) => append_cue_errors(errs, ce)
         }
@@ -1559,7 +1574,7 @@ fn DirectSchemaEvaluator::eval_subschema(
   }
   // 6. `unevaluatedProperties` & `unevaluatedItems` (Draft 2020-12 only,
   //    evaluated strictly AFTER all sibling keywords + `$ref` + `$dynamicRef`).
-  if self.dialect == Draft2020_12 {
+  if self.current_dialect == Draft2020_12 {
     match index.get("unevaluatedProperties") {
       Some(up_schema) =>
         match instance {
@@ -1662,6 +1677,7 @@ fn eval_json_schema_direct(
   config : @eval.EvalConfig,
   def_name~ : String = "#Schema",
   is_yaml_data~ : Bool = false,
+  external_resources? : Map[String, String],
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
   if !is_valid_cue_def_name(def_name) {
     return Err([
@@ -1676,12 +1692,23 @@ fn eval_json_schema_direct(
     Ok(_) => ()
   }
   let budget = @eval.EvalBudget::new(config.limits)
-  let validated = validate_schema_for_direct_eval(schema_json, def_name, budget) catch {
+  let store = SchemaResourceStore::new(
+    external_resources,
+    budget,
+    allow_unevaluated=true,
+  ) catch {
     SchemaError(err) => return Err([err])
   }
-  match check_total_source_bytes([schema_json, data], config.limits) {
-    Err(errs) => return Err(errs)
-    Ok(_) => ()
+  store.charge_source_bytes(schema_json, budget) catch {
+    SchemaError(err) => return Err([err])
+  }
+  let validated = validate_schema_for_direct_eval(
+    schema_json, def_name, budget, store,
+  ) catch {
+    SchemaError(err) => return Err([err])
+  }
+  store.charge_source_bytes(data, budget) catch {
+    SchemaError(err) => return Err([err])
   }
   let (instance_node, eval_val) : (JsonNode, @eval.Value) = if is_yaml_data {
     let yaml_node = match parse_yaml_node_with_budget(data, budget) {
