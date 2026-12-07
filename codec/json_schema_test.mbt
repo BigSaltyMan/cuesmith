@@ -539,6 +539,10 @@ test "import_json_schema fails closed on unsupported keywords, invalid ranges, a
       Err(errs) => {
         assert_eq(errs[0].kind, InvalidArg)
         assert_eq(errs[0].path, expected_path)
+        if expected_path == ["contentEncoding"] ||
+          expected_path == ["contentSchema"] {
+          assert_true(errs[0].message.contains("lossless static CUE AST"))
+        }
       }
     }
   }
@@ -4566,10 +4570,19 @@ test "direct vet_json_schema_with_config unevaluatedItems and upfront/budget/sep
   }
   match
     @codec.vet_json_schema_with_config(
-      "{\"contentMediaType\":\"application/json\"}", "1", cfg,
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"contentMediaType\":\"application/json\"}",
+      "1", cfg,
     ) {
     Err(errs) => assert_eq(errs[0].kind, InvalidArg)
-    Ok(_) => fail("expected InvalidArg on contentMediaType")
+    Ok(_) =>
+      fail(
+        "expected InvalidArg on Draft-07 contentMediaType when assert_content=false",
+      )
+  }
+  match
+    @codec.vet_json_schema_with_config("{\"contentMediaType\":123}", "1", cfg) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) => fail("expected InvalidArg on non-string contentMediaType")
   }
   match
     @codec.vet_json_schema_with_config(
@@ -5852,6 +5865,403 @@ test "ECMA-262 /u Unicode property and control escapes across import and direct 
         assert_eq(errs[0].kind, InvalidArg)
         assert_eq(errs[0].path, ["a"])
       }
+    }
+  }
+}
+
+///|
+test "Wave 6 JSON Schema Draft 2020-12 content keywords: default annotation mode, opt-in assert_content, Draft-07, and fail-closed import" {
+  let cfg = @eval.EvalConfig::default()
+
+  // 1. Default annotation mode (assert_content=false):
+  //    Draft 2020-12 accepts invalid JSON, invalid base64, contentSchema mismatches, and non-strings
+  let s_all_2020 =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "contentEncoding": "base64",
+    #|  "contentMediaType": "application/json",
+    #|  "contentSchema": {
+    #|    "type": "object",
+    #|    "required": ["foo"],
+    #|    "properties": { "foo": { "type": "string" } }
+    #|  }
+    #|}
+  for
+    inst in [
+      "\"!not-base64!\"", "\"e30=\"", "\"eyJmb28iOjEyM30=\"", "100", "null", "{}",
+    ] {
+    assert_true(
+      @codec.vet_json_schema_with_config(s_all_2020, inst, cfg) is Ok(_),
+    )
+  }
+  // Arbitrary encoding/media-type strings are valid annotations in default mode
+  let s_custom_ann = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"contentEncoding\":\"quoted-printable\",\"contentMediaType\":\"text/plain\"}"
+  assert_true(
+    @codec.vet_json_schema_with_config(s_custom_ann, "\"anything\"", cfg)
+    is Ok(_),
+  )
+
+  // 2. Upfront validation of content* keywords (even when instance is non-string or unused)
+  for
+    bad_shape in [
+      "{\"contentEncoding\":123}", "{\"contentMediaType\":true}", "{\"contentSchema\":123}",
+      "{\"contentSchema\":{\"minLength\":-1}}", "{\"contentSchema\":{\"pattern\":\"[unclosed\"}}",
+      "{\"contentSchema\":{\"$ref\":\"#/$defs/missing\"}}", "{\"$defs\":{\"unused\":{\"contentSchema\":{\"type\":\"bogus\"}}},\"type\":\"integer\"}",
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"contentSchema\":{\"type\":\"string\"}}",
+    ] {
+    match @codec.vet_json_schema_with_config(bad_shape, "100", cfg) {
+      Ok(_) => fail("expected InvalidArg for \{bad_shape}")
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    }
+    match
+      @codec.vet_json_schema_with_config(
+        bad_shape,
+        "100",
+        cfg,
+        assert_content=true,
+      ) {
+      Ok(_) =>
+        fail("expected InvalidArg (assert_content=true) for \{bad_shape}")
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    }
+  }
+  // Duplicate $anchor inside contentSchema caught upfront
+  let dup_anchor_cs =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "contentMediaType": "application/json",
+    #|  "contentSchema": { "$id": "https://example.com/sub.json", "$anchor": "a", "type": "object" },
+    #|  "$defs": { "other": { "$id": "https://example.com/sub.json", "$anchor": "a" } }
+    #|}
+  match @codec.vet_json_schema_with_config(dup_anchor_cs, "100", cfg) {
+    Ok(_) =>
+      fail("expected InvalidArg for duplicate $id/$anchor inside contentSchema")
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+  // Unsupported encoding / media type fails upfront in assert_content=true even on non-strings
+  for
+    bad_assert_meta in [
+      "{\"contentEncoding\":\"quoted-printable\"}", "{\"contentMediaType\":\"text/plain\"}",
+      "{\"contentMediaType\":\"application/json; charset=latin1\"}", "{\"contentMediaType\":\"application/+json\"}",
+      "{\"contentMediaType\":\"application/json; \"}",
+    ] {
+    match
+      @codec.vet_json_schema_with_config(
+        bad_assert_meta,
+        "100",
+        cfg,
+        assert_content=true,
+      ) {
+      Ok(_) =>
+        fail(
+          "expected InvalidArg in assert_content=true for \{bad_assert_meta}",
+        )
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    }
+  }
+
+  // 3. Opt-in assert_content=true: base64, base64url, 7bit, UTF-8, JSON, +json, contentSchema
+  // 3a. base64 binary (without contentMediaType) allows arbitrary binary bytes, checks strict padding & pad bits
+  let s_b64 = "{\"contentEncoding\":\"BASE64\"}"
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      s_b64,
+      "\"/+8=\"",
+      cfg,
+      assert_content=true,
+    )
+    is Ok(_),
+  ) // [0xFF, 0xEF] non-UTF8 binary OK!
+  assert_true(
+    @codec.vet_json_schema_with_config(s_b64, "\"\"", cfg, assert_content=true)
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      s_b64,
+      "\"Zg==\"",
+      cfg,
+      assert_content=true,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(s_b64, "100", cfg, assert_content=true)
+    is Ok(_),
+  ) // non-string ignored
+  for
+    bad_b64 in [
+      "\"!not!\"", "\"Zg\"", "\"Zh==\"", "\"Zm9=\"", "\"ab cd\"", "\"Zg=a\"", "\"-_==\"",
+    ] {
+    match
+      @codec.vet_json_schema_with_config(
+        s_b64,
+        bad_b64,
+        cfg,
+        assert_content=true,
+      ) {
+      Ok(_) => fail("expected ValueConflict on bad base64 \{bad_b64}")
+      Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    }
+  }
+
+  // 3b. base64url (unpadded and padded, rejects + and /, checks pad bits)
+  let s_b64url = "{\"contentEncoding\":\"base64url\"}"
+  for ok_u in ["\"\"", "\"Zg\"", "\"Zg==\"", "\"Zm8\"", "\"Zm8=\"", "\"_-8\""] {
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s_b64url,
+        ok_u,
+        cfg,
+        assert_content=true,
+      )
+      is Ok(_),
+    )
+  }
+  for bad_u in ["\"Z\"", "\"Zg=\"", "\"Zh\"", "\"+/==\"", "\"Zm9\""] {
+    match
+      @codec.vet_json_schema_with_config(
+        s_b64url,
+        bad_u,
+        cfg,
+        assert_content=true,
+      ) {
+      Ok(_) => fail("expected ValueConflict on bad base64url \{bad_u}")
+      Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    }
+  }
+
+  // 3c. 7bit ASCII
+  let s_7bit = "{\"contentEncoding\":\"7bit\"}"
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      s_7bit,
+      "\"hello ASCII!\"",
+      cfg,
+      assert_content=true,
+    )
+    is Ok(_),
+  )
+  match
+    @codec.vet_json_schema_with_config(
+      s_7bit,
+      "\"héllo\"",
+      cfg,
+      assert_content=true,
+    ) {
+    Ok(_) => fail("expected ValueConflict on non-7bit string")
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+  }
+
+  // 3d. base64 + JSON checks UTF-8 validity and JSON parsing
+  let s_b64_json = "{\"contentEncoding\":\"base64\",\"contentMediaType\":\"application/problem+json; charset=utf-8\"}"
+  // {"foo":"bar"} -> eyJmb28iOiJiYXIifQ==
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      s_b64_json,
+      "\"eyJmb28iOiJiYXIifQ==\"",
+      cfg,
+      assert_content=true,
+    )
+    is Ok(_),
+  )
+  // Valid base64 but invalid UTF-8 bytes (/+8= -> [0xFF, 0xEF])
+  match
+    @codec.vet_json_schema_with_config(
+      s_b64_json,
+      "\"/+8=\"",
+      cfg,
+      assert_content=true,
+    ) {
+    Ok(_) => fail("expected ValueConflict on invalid UTF-8 in JSON base64")
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+  }
+  // Valid base64 & UTF-8 ("aGVsbG8=" -> "hello") but invalid JSON
+  match
+    @codec.vet_json_schema_with_config(
+      s_b64_json,
+      "\"aGVsbG8=\"",
+      cfg,
+      assert_content=true,
+    ) {
+    Ok(_) => fail("expected ValueConflict on non-JSON UTF-8 in JSON base64")
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+  }
+
+  // 3e. Full pipeline with contentSchema
+  // {"foo":"bar"} -> eyJmb28iOiJiYXIifQ==
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      s_all_2020,
+      "\"eyJmb28iOiJiYXIifQ==\"",
+      cfg,
+      assert_content=true,
+    )
+    is Ok(_),
+  )
+  // {"foo":123} -> eyJmb28iOjEyM30= (fails contentSchema foo: string)
+  match
+    @codec.vet_json_schema_with_config(
+      s_all_2020,
+      "\"eyJmb28iOjEyM30=\"",
+      cfg,
+      assert_content=true,
+    ) {
+    Ok(_) => fail("expected contentSchema rejection for foo=123")
+    Err(errs) => assert_eq(errs[0].kind, TypeConflict)
+  }
+  // {} -> e30= (fails contentSchema required foo)
+  match
+    @codec.vet_json_schema_with_config(
+      s_all_2020,
+      "\"e30=\"",
+      cfg,
+      assert_content=true,
+    ) {
+    Ok(_) => fail("expected contentSchema rejection for missing foo")
+    Err(errs) => assert_eq(errs[0].kind, MissingRequired)
+  }
+
+  // 3f. contentSchema WITHOUT contentMediaType MUST be ignored per Draft 2020-12 §8.5
+  let s_cs_no_mt = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"contentSchema\":{\"type\":\"integer\"}}"
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      s_cs_no_mt,
+      "\"not-even-json\"",
+      cfg,
+      assert_content=true,
+    )
+    is Ok(_),
+  )
+  let s_enc_cs_no_mt = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"contentEncoding\":\"base64\",\"contentSchema\":{\"type\":\"integer\"}}"
+  // "aGVsbG8=" is valid base64 for "hello", would fail integer if contentSchema were run
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      s_enc_cs_no_mt,
+      "\"aGVsbG8=\"",
+      cfg,
+      assert_content=true,
+    )
+    is Ok(_),
+  )
+
+  // 3g. Recursive JSON-in-JSON via contentSchema: {"$ref": "#"}
+  let s_rec_json =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "anyOf": [
+    #|    { "type": "integer", "minimum": 1 },
+    #|    {
+    #|      "type": "string",
+    #|      "contentMediaType": "application/json",
+    #|      "contentSchema": { "$ref": "#" }
+    #|    }
+    #|  ]
+    #|}
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      s_rec_json,
+      "\"\\\"42\\\"\"",
+      cfg,
+      assert_content=true,
+    )
+    is Ok(_),
+  )
+  match
+    @codec.vet_json_schema_with_config(
+      s_rec_json,
+      "\"\\\"0\\\"\"",
+      cfg,
+      assert_content=true,
+    ) {
+    Ok(_) =>
+      fail("expected recursive contentSchema rejection for 0 < minimum 1")
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+  }
+
+  // 4. Draft-07 behavior: default fails closed on contentEncoding/contentMediaType; assert_content=true opts in
+  let d7_b64_json = "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"contentEncoding\":\"base64\",\"contentMediaType\":\"application/json\"}"
+  match @codec.vet_json_schema_with_config(d7_b64_json, "\"e30=\"", cfg) {
+    Ok(_) => fail("expected Draft-07 contentEncoding to fail closed by default")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_true(errs[0].message.contains("unsupported JSON Schema keyword"))
+    }
+  }
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d7_b64_json,
+      "\"e30=\"",
+      cfg,
+      assert_content=true,
+    )
+    is Ok(_),
+  )
+  match
+    @codec.vet_json_schema_with_config(
+      d7_b64_json,
+      "\"!bad!\"",
+      cfg,
+      assert_content=true,
+    ) {
+    Ok(_) =>
+      fail(
+        "expected Draft-07 invalid base64 rejection when assert_content=true",
+      )
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+  }
+
+  // 5. import_json_schema fails closed across Draft 2020-12, Draft-07, and cross-doc $ref
+  for kw in ["contentEncoding", "contentMediaType", "contentSchema"] {
+    match @codec.import_json_schema("{\"\{kw}\":\"base64\"}") {
+      Ok(_) =>
+        fail("expected import_json_schema to fail on Draft 2020-12 \{kw}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_true(errs[0].message.contains("lossless static CUE AST"))
+        assert_true(errs[0].message.contains("--content-assertion"))
+      }
+    }
+  }
+  for kw in ["contentEncoding", "contentMediaType"] {
+    match
+      @codec.import_json_schema(
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"\{kw}\":\"base64\"}",
+      ) {
+      Ok(_) => fail("expected import_json_schema to fail on Draft-07 \{kw}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_true(errs[0].message.contains("lossless static CUE AST"))
+        assert_true(errs[0].message.contains("assert_content=true"))
+      }
+    }
+  }
+  match
+    @codec.import_json_schema(
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"contentSchema\":true}",
+    ) {
+    Ok(_) =>
+      fail("expected import_json_schema to fail on Draft-07 contentSchema")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_true(errs[0].message.contains("Draft 2020-12 keyword"))
+    }
+  }
+  let ext_res : Map[String, String] = Map([
+    (
+      "https://example.com/ext.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"string\",\"contentMediaType\":\"application/json\"}",
+    ),
+  ])
+  match
+    @codec.import_json_schema(
+      "{\"$ref\":\"https://example.com/ext.json\"}",
+      external_resources=ext_res,
+    ) {
+    Ok(_) =>
+      fail("expected import_json_schema to fail on cross-doc contentMediaType")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_true(errs[0].message.contains("lossless static CUE AST"))
     }
   }
 }

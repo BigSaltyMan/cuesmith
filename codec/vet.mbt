@@ -246,8 +246,10 @@ pub fn vet_yaml(
 /// (`Draft-07` or `Draft 2020-12`) using `config.limits`.
 ///
 /// Supports Draft 2020-12 annotation propagation (`unevaluatedProperties` and
-/// `unevaluatedItems`) as well as embedded `$id`, `$anchor`, and `$dynamicRef`
-/// / `$dynamicAnchor` while validating the schema document upfront.
+/// `unevaluatedItems`), embedded `$id`, `$anchor`, `$dynamicRef`/`$dynamicAnchor`,
+/// and Draft 2020-12 content keywords (`contentEncoding`, `contentMediaType`,
+/// `contentSchema`) as annotations by default or enforced when `assert_content=true`
+/// (which also opts into Draft-07 `contentEncoding`/`contentMediaType` assertion).
 pub fn vet_json_schema_with_config(
   schema_json : String,
   data : String,
@@ -255,6 +257,7 @@ pub fn vet_json_schema_with_config(
   def_name~ : String = "#Schema",
   is_yaml_data~ : Bool = false,
   external_resources? : Map[String, String],
+  assert_content~ : Bool = false,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
   eval_json_schema_direct(
     schema_json,
@@ -263,6 +266,7 @@ pub fn vet_json_schema_with_config(
     def_name~,
     is_yaml_data~,
     external_resources?,
+    assert_content~,
   )
 }
 

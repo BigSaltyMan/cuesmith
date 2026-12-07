@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -2915,6 +2916,285 @@ def wave5_ecmascript_regex_e2e_checks(cuesmith_exe: Path | str) -> None:
     print("PASS wave5_ecmascript_regex_e2e_checks")
 
 
+def test_content_assertion_guardrails(binary: Path, tmp: Path) -> None:
+    wdir = tmp / "content_assertion_guardrails"
+    wdir.mkdir(parents=True, exist_ok=True)
+    p_help = run_cli(binary, ["help", "vet"], cwd=wdir)
+    assert p_help.returncode == 0, p_help.stderr
+    assert b"--content-assertion" in p_help.stdout, p_help.stdout
+
+    schema_cue = wdir / "schema.cue"
+    schema_cue.write_text("x: string\n", encoding="utf-8")
+    data_cue = wdir / "data.cue"
+    data_cue.write_text('x: "ok"\n', encoding="utf-8")
+    schema_json = wdir / "schema.json"
+    schema_json.write_text('{"type":"string"}\n', encoding="utf-8")
+    data_json = wdir / "data.json"
+    data_json.write_text('"ok"\n', encoding="utf-8")
+    oa_yaml = wdir / "oa.yaml"
+    oa_yaml.write_text(
+        "openapi: '3.1.0'\ncomponents:\n  schemas:\n    A:\n      type: string\n",
+        encoding="utf-8",
+    )
+
+    pkg_dir = wdir / "pkg_mod"
+    (pkg_dir / "cue.mod").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "cue.mod" / "module.cue").write_text(
+        'module: "example.com/app@v0"\nlanguage: {\n\tversion: "v0.9.0"\n}\n',
+        encoding="utf-8",
+    )
+    (pkg_dir / "app").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "app" / "main.cue").write_text("package app\nx: 1\n", encoding="utf-8")
+
+    exit2_cases = [
+        ["vet", "--content-assertion=foo", str(schema_json), str(data_json)],
+        ["vet", "--content-assertion"],
+        ["vet", "--content-assertion", str(schema_json)],
+        ["vet", "--content-assertion", str(schema_cue), str(data_cue)],
+        ["vet", "--content-assertion", str(schema_cue), str(data_json)],
+        ["vet", "--content-assertion", str(schema_json), str(data_cue)],
+        ["vet", "--schema-format", "cue", "--content-assertion"],
+        [
+            "vet",
+            "--schema-format",
+            "cue",
+            "--content-assertion",
+            str(schema_json),
+            str(data_json),
+        ],
+        ["vet", "--schema-format", "openapi", "--content-assertion"],
+        [
+            "vet",
+            "--schema-format",
+            "openapi",
+            "--content-assertion",
+            str(oa_yaml),
+            str(data_json),
+        ],
+        ["vet", "--content-assertion", str(oa_yaml), str(data_json)],
+        ["vet", "--content-assertion", str(pkg_dir / "app"), str(data_json)],
+        ["import-schema", "--content-assertion", str(schema_json)],
+    ]
+    for args in exit2_cases:
+        p = run_cli(binary, args, cwd=wdir)
+        assert p.returncode == 2, (
+            f"expected exit 2 for {args}, got {p.returncode}\nstdout={p.stdout}\nstderr={p.stderr}"
+        )
+        assert len(p.stderr) > 0, f"expected stderr for {args}"
+
+    # import-schema fails closed (exit 1) on contentEncoding / contentMediaType / contentSchema
+    for idx, sch_obj in enumerate(
+        [
+            {"contentEncoding": "base64"},
+            {"contentMediaType": "application/json"},
+            {"contentSchema": {"type": "object"}},
+            {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "contentEncoding": "base64",
+            },
+            {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "contentMediaType": "application/json",
+            },
+        ]
+    ):
+        sf = wdir / f"content_imp_{idx}.schema.json"
+        sf.write_text(json.dumps(sch_obj), encoding="utf-8")
+        p_imp = run_cli(binary, ["import-schema", str(sf)], cwd=wdir)
+        assert p_imp.returncode == 1, (
+            f"expected exit 1 for import-schema {sch_obj}, got {p_imp.returncode}\n{p_imp.stderr}"
+        )
+        assert len(p_imp.stderr) > 0
+
+
+def wave6_content_keywords_e2e_checks(cuesmith_exe: Path | str) -> None:
+    exe = Path(cuesmith_exe)
+    d20_dialect = "https://json-schema.org/draft/2020-12/schema"
+    d07_dialect = "http://json-schema.org/draft-07/schema#"
+
+    with tempfile.TemporaryDirectory(prefix="cuesmith_wave6_content_") as td:
+        wdir = Path(td)
+
+        def write_json(name: str, val: object) -> Path:
+            p = wdir / name
+            p.write_bytes(json.dumps(val, ensure_ascii=False).encode("utf-8"))
+            return p
+
+        # 1. Draft 2020-12 default mode (annotation-only): invalid base64, invalid JSON, schema mismatch, non-strings all PASS
+        d20_sch = write_json(
+            "d20_content.schema.json",
+            {
+                "$schema": d20_dialect,
+                "contentEncoding": "base64",
+                "contentMediaType": "application/json",
+                "contentSchema": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {"id": {"type": "integer"}},
+                },
+            },
+        )
+        valid_b64_json = base64.b64encode(b'{"id": 42}').decode("ascii")
+        mismatch_b64_json = base64.b64encode(b'{"id": "oops"}').decode("ascii")
+        invalid_json_b64 = base64.b64encode(b"{not-json").decode("ascii")
+        invalid_utf8_b64 = base64.b64encode(b"\xff\xfe").decode("ascii")
+
+        for tag, payload in [
+            ("valid", valid_b64_json),
+            ("bad_b64", "not-base64!"),
+            ("bad_json", invalid_json_b64),
+            ("bad_schema", mismatch_b64_json),
+            ("non_str_int", 123),
+            ("non_str_obj", {"raw": True}),
+        ]:
+            df = write_json(f"d20_{tag}.json", payload)
+            p_def = run_cli(exe, ["vet", str(d20_sch), str(df)], cwd=wdir)
+            assert p_def.returncode == 0, (
+                f"default mode rejected {tag}: {p_def.stderr}"
+            )
+
+        # 2. Draft 2020-12 --content-assertion: pass valid & non-strings, reject invalid base64/JSON/contentSchema/UTF-8
+        for tag, payload in [
+            ("ok", valid_b64_json),
+            ("int_ignored", 123),
+            ("obj_ignored", {"raw": True}),
+        ]:
+            df = write_json(f"d20_assert_{tag}.json", payload)
+            p_ok = run_cli(
+                exe,
+                ["vet", "--content-assertion", str(d20_sch), str(df)],
+                cwd=wdir,
+            )
+            assert p_ok.returncode == 0, (
+                f"--content-assertion rejected {tag}: {p_ok.stderr}"
+            )
+
+        for tag, payload in [
+            ("bad_b64", "not-base64!"),
+            ("bad_pad_bits", "AR=="),
+            ("bad_utf8", invalid_utf8_b64),
+            ("bad_json", invalid_json_b64),
+            ("bad_schema", mismatch_b64_json),
+        ]:
+            df = write_json(f"d20_fail_{tag}.json", payload)
+            p_fail = run_cli(
+                exe,
+                ["vet", "--content-assertion", "--json", str(d20_sch), str(df)],
+                cwd=wdir,
+            )
+            assert p_fail.returncode == 1, (
+                f"--content-assertion accepted {tag}: rc={p_fail.returncode}"
+            )
+            out = json.loads(p_fail.stdout.decode("utf-8"))
+            assert out["ok"] is False and len(out["errors"]) > 0, out
+
+        # 2b. base64url, 7bit, and +json media type with charset=utf-8
+        b64url_sch = write_json(
+            "b64url.schema.json",
+            {
+                "$schema": d20_dialect,
+                "contentEncoding": "base64url",
+                "contentMediaType": "application/problem+json; charset=utf-8",
+                "contentSchema": {"type": "object", "required": ["title"]},
+            },
+        )
+        b64url_ok = write_json(
+            "b64url_ok.json",
+            base64.urlsafe_b64encode(b'{"title":"ok>>?"}').decode("ascii").rstrip("="),
+        )
+        p_url_ok = run_cli(
+            exe, ["vet", "--content-assertion", str(b64url_sch), str(b64url_ok)], cwd=wdir
+        )
+        assert p_url_ok.returncode == 0, p_url_ok.stderr
+
+        sevenbit_sch = write_json(
+            "sevenbit.schema.json",
+            {"$schema": d20_dialect, "contentEncoding": "7bit"},
+        )
+        sevenbit_ok = write_json("sevenbit_ok.json", "plain-ascii-123")
+        sevenbit_bad = write_json("sevenbit_bad.json", "caf\u00e9")
+        assert (
+            run_cli(
+                exe, ["vet", "--content-assertion", str(sevenbit_sch), str(sevenbit_ok)], cwd=wdir
+            ).returncode
+            == 0
+        )
+        assert (
+            run_cli(
+                exe, ["vet", "--content-assertion", str(sevenbit_sch), str(sevenbit_bad)], cwd=wdir
+            ).returncode
+            == 1
+        )
+
+        # 2c. Unsupported media type / encoding fails with InvalidArg under --content-assertion
+        bad_mt_sch = write_json(
+            "bad_mt.schema.json",
+            {"$schema": d20_dialect, "contentMediaType": "text/plain"},
+        )
+        str_df = write_json("plain.json", "hello")
+        p_bad_mt = run_cli(
+            exe,
+            ["vet", "--content-assertion", "--json", str(bad_mt_sch), str(str_df)],
+            cwd=wdir,
+        )
+        assert p_bad_mt.returncode == 1, p_bad_mt.stdout
+        assert json.loads(p_bad_mt.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+
+        # 3. Draft-07 default fail-closed vs --content-assertion pass/fail
+        d07_sch = write_json(
+            "d07_content.schema.json",
+            {
+                "$schema": d07_dialect,
+                "contentEncoding": "base64",
+                "contentMediaType": "application/json",
+            },
+        )
+        d07_ok = write_json("d07_ok.json", base64.b64encode(b'{"a":"b"}').decode("ascii"))
+        d07_bad = write_json("d07_bad.json", "not-base64!")
+        p_d07_def = run_cli(exe, ["vet", "--json", str(d07_sch), str(d07_ok)], cwd=wdir)
+        assert p_d07_def.returncode == 1, p_d07_def.stdout
+        assert json.loads(p_d07_def.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+
+        p_d07_ok = run_cli(
+            exe, ["vet", "--content-assertion", str(d07_sch), str(d07_ok)], cwd=wdir
+        )
+        assert p_d07_ok.returncode == 0, p_d07_ok.stderr
+        p_d07_fail = run_cli(
+            exe, ["vet", "--content-assertion", "--json", str(d07_sch), str(d07_bad)], cwd=wdir
+        )
+        assert p_d07_fail.returncode == 1, p_d07_fail.stdout
+        assert json.loads(p_d07_fail.stdout.decode("utf-8"))["errors"][0]["kind"] == "ValueConflict"
+
+        d07_cs_sch = write_json(
+            "d07_cs.schema.json",
+            {"$schema": d07_dialect, "contentSchema": {"type": "object"}},
+        )
+        p_d07_cs = run_cli(
+            exe, ["vet", "--content-assertion", "--json", str(d07_cs_sch), str(str_df)], cwd=wdir
+        )
+        assert p_d07_cs.returncode == 1
+        assert json.loads(p_d07_cs.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+
+        # 4. import-schema non-lossless InvalidArg rejection
+        for idx, sch_obj in enumerate(
+            [
+                {"$schema": d20_dialect, "contentEncoding": "base64"},
+                {"$schema": d20_dialect, "contentMediaType": "application/json"},
+                {"$schema": d20_dialect, "contentSchema": {"type": "object"}},
+                {"$schema": d07_dialect, "contentEncoding": "base64"},
+            ]
+        ):
+            sf = write_json(f"imp_reject_{idx}.schema.json", sch_obj)
+            p_imp = run_cli(exe, ["import-schema", str(sf)], cwd=wdir)
+            assert p_imp.returncode == 1, f"expected exit 1 for {sch_obj}"
+            err_txt = p_imp.stderr.decode("utf-8", errors="replace")
+            assert "lossless static CUE AST" in err_txt, err_txt
+
+        # 5. Exit-2 flag misuse
+        test_content_assertion_guardrails(exe, wdir)
+    print("PASS wave6_content_keywords_e2e_checks")
+
+
 def main() -> int:
     binary = build_native_cli()
     exe = binary
@@ -2934,6 +3214,7 @@ def main() -> int:
         test_tags_and_direct_schema_vet,
         test_schema_resource_maps,
         test_regex_fail_closed,
+        test_content_assertion_guardrails,
     ]
     with tempfile.TemporaryDirectory(prefix="cuesmith_cli_e2e_") as td:
         tmp = Path(td)
@@ -2941,6 +3222,7 @@ def main() -> int:
             fn(binary, tmp)
             print(f"PASS {fn.__name__}")
     wave5_ecmascript_regex_e2e_checks(binary)
+    wave6_content_keywords_e2e_checks(binary)
     print(f"ALL {len(tests)} E2E TEST GROUPS PASSED ({binary})")
     return 0
 

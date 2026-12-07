@@ -70,7 +70,7 @@ pub fn vet(String, String, def_name? : String, limits? : @eval.EvalLimits, tags?
 
 pub fn vet_json(String, String, def_name? : String, limits? : @eval.EvalLimits, tags? : Map[String, String?]) -> Result[@eval.Value, Array[@eval.CueError]]
 
-pub fn vet_json_schema(String, String, def_name? : String, is_yaml_data? : Bool, limits? : @eval.EvalLimits, tags? : Map[String, String?], external_resources? : Map[String, String]) -> Result[@eval.Value, Array[@eval.CueError]]
+pub fn vet_json_schema(String, String, def_name? : String, is_yaml_data? : Bool, limits? : @eval.EvalLimits, tags? : Map[String, String?], external_resources? : Map[String, String], assert_content? : Bool) -> Result[@eval.Value, Array[@eval.CueError]]
 
 pub fn vet_yaml(String, String, def_name? : String, limits? : @eval.EvalLimits, tags? : Map[String, String?]) -> Result[@eval.Value, Array[@eval.CueError]]
 

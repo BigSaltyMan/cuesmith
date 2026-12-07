@@ -972,7 +972,7 @@ fn subcommand_help_text_opt(subcmd : String) -> String? {
     "vet" =>
       Some(
         (
-          #|Usage: cuesmith vet [-d|--schema EXPR] [--schema-format auto|cue|json-schema|openapi] [--schema-resource URI=PATH] [--schema-resource-map FILE.json] [-t|--inject TAG] [--json] [files|dir...]
+          #|Usage: cuesmith vet [-d|--schema EXPR] [--schema-format auto|cue|json-schema|openapi] [--schema-resource URI=PATH] [--schema-resource-map FILE.json] [--content-assertion] [-t|--inject TAG] [--json] [files|dir...]
           #|
         ),
       )
@@ -1984,7 +1984,10 @@ fn struct_looks_like_json_schema(s : @eval.StructValue) -> Bool {
       | "maxContains"
       | "allOf"
       | "anyOf"
-      | "oneOf" => return true
+      | "oneOf"
+      | "contentEncoding"
+      | "contentMediaType"
+      | "contentSchema" => return true
       "$id" | "$ref" =>
         match f.value {
           String(_) => return true
@@ -2566,6 +2569,7 @@ fn vet_direct_json_schema(
   has_io_err : Bool,
   limits : @eval.EvalLimits,
   external_resources : Map[String, String],
+  assert_content : Bool,
 ) -> Int32 {
   let jsrc = if schema_item.spec.kind == Yaml {
     let json_res : Result[String, Array[@eval.CueError]] = match
@@ -2615,6 +2619,7 @@ fn vet_direct_json_schema(
       def_name="#Schema",
       is_yaml_data=false,
       external_resources~,
+      assert_content~,
     ) {
     Ok(_) => ()
     Err(errs) => {
@@ -2647,6 +2652,7 @@ fn vet_direct_json_schema(
         def_name="#Schema",
         is_yaml_data=item.spec.kind == Yaml,
         external_resources~,
+        assert_content~,
       ) {
       Ok(_) => ()
       Err(errs) => {
@@ -2757,6 +2763,7 @@ fn run_vet(
 ) -> Int32 {
   let mut schema_expr_opt : String? = None
   let mut json_out = false
+  let mut assert_content = false
   let mut schema_fmt : @compat.SchemaFormat = Auto
   let tags : Map[String, String?] = Map([])
   let resource_sources : Array[SchemaResourceSource] = []
@@ -2789,6 +2796,15 @@ fn run_vet(
             return 2
           }
           json_out = true
+        }
+        "--content-assertion" => {
+          if inline_val is Some(_) {
+            let _ = write_stderr_line(
+              io, "flag '--content-assertion' does not take a value",
+            )
+            return 2
+          }
+          assert_content = true
         }
         "-t" | "--inject" =>
           match take_flag_value(args, idx, inline_val, flag) {
@@ -2900,6 +2916,33 @@ fn run_vet(
     if classified.file_specs.length() < 2 {
       return exit_with_stderr(
         io, "vet with --schema-resource or --schema-resource-map requires a schema file followed by at least one data file",
+        2,
+      )
+    }
+  }
+  if assert_content {
+    match schema_fmt {
+      Cue | OpenApi =>
+        return exit_with_stderr(
+          io, "--content-assertion is only supported for JSON Schema", 2,
+        )
+      Auto | JsonSchema => ()
+    }
+    if classified.pkg_target is Some(_) {
+      return exit_with_stderr(
+        io, "--content-assertion cannot be combined with CUE packages", 2,
+      )
+    }
+    for spec in classified.file_specs {
+      if spec.kind == Cue {
+        return exit_with_stderr(
+          io, "--content-assertion cannot be combined with CUE schema files", 2,
+        )
+      }
+    }
+    if classified.file_specs.length() < 2 {
+      return exit_with_stderr(
+        io, "vet with --content-assertion requires a schema file followed by at least one data file",
         2,
       )
     }
@@ -3111,6 +3154,27 @@ fn run_vet(
             )
           _ => Some(JsonSchema)
         }
+      } else if assert_content {
+        if has_io_err {
+          return finish_vet(io, json_out, all_errs, true, limits)
+        }
+        if data_loaded.length() < 2 {
+          if !all_errs.is_empty() {
+            return finish_vet(io, json_out, all_errs, has_io_err, limits)
+          }
+          return exit_with_stderr(
+            io, "vet with --content-assertion requires a schema file followed by at least one data file",
+            2,
+          )
+        }
+        match detect_vet_noncue_schema(data_loaded[0], limits, eval_budget) {
+          Some(OpenApi) =>
+            return exit_with_stderr(
+              io, "--content-assertion cannot be combined with OpenAPI schemas",
+              2,
+            )
+          _ => Some(JsonSchema)
+        }
       } else if classified.pkg_target is None &&
         cue_loaded.is_empty() &&
         !has_io_err &&
@@ -3133,6 +3197,7 @@ fn run_vet(
         all_items_json_or_yaml(data_loaded, 1) {
         return vet_direct_json_schema(
           io, json_out, schema_item, data_loaded, all_errs, has_io_err, limits, external_resources,
+          assert_content,
         )
       }
       let (target_def_name, precompiled_cue_opt) : (String, String?) = if noncue_fmt ==

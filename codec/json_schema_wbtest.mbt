@@ -446,3 +446,104 @@ test "ECMA-262 /u regex lowering, class rules, script aliases, and export strict
     assert_true(got_err)
   }
 }
+
+///|
+test "Wave 6 content annotations collection, valid-only branch propagation, and contentSchema omission without contentMediaType" {
+  let cfg = @eval.EvalConfig::default()
+
+  // 1. Collect exact ContentAnnotation fields across nested properties
+  let s_props =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "blob": {
+    #|      "type": "string",
+    #|      "contentEncoding": "base64",
+    #|      "contentMediaType": "application/json",
+    #|      "contentSchema": { "type": "object" }
+    #|    },
+    #|    "encOnly": {
+    #|      "type": "string",
+    #|      "contentEncoding": "base64",
+    #|      "contentSchema": { "type": "integer" }
+    #|    },
+    #|    "csOnly": {
+    #|      "type": "string",
+    #|      "contentSchema": { "type": "integer" }
+    #|    }
+    #|  }
+    #|}
+  let inst_props = "{\"blob\":\"not-json\",\"encOnly\":\"!not-b64!\",\"csOnly\":\"ignored\"}"
+  match eval_json_schema_direct_with_annotations(s_props, inst_props, cfg) {
+    Err(errs) => fail("unexpected error: \{errs[0].message}")
+    Ok((_, ann)) => {
+      // Only `blob` and `encOnly` emit annotations; `csOnly` emits NONE.
+      assert_eq(ann.content_annotations.length(), 2)
+      let a0 = ann.content_annotations[0]
+      assert_eq(a0.instance_path, ["blob"])
+      assert_eq(a0.schema_path, ["properties", "blob"])
+      assert_eq(a0.content_encoding, Some("base64"))
+      assert_eq(a0.content_media_type, Some("application/json"))
+      assert_true(a0.content_schema is Some(_))
+
+      let a1 = ann.content_annotations[1]
+      assert_eq(a1.instance_path, ["encOnly"])
+      assert_eq(a1.schema_path, ["properties", "encOnly"])
+      assert_eq(a1.content_encoding, Some("base64"))
+      assert_eq(a1.content_media_type, None)
+      // contentSchema MUST be omitted when sibling contentMediaType is absent
+      assert_true(a1.content_schema is None)
+    }
+  }
+
+  // 2. Valid-only branch propagation across anyOf / oneOf / not / if-then-else
+  let s_branches =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "anyOf": [
+    #|    { "type": "integer", "contentEncoding": "base64" },
+    #|    { "type": "string", "minLength": 100, "contentEncoding": "base64" },
+    #|    { "type": "string", "minLength": 2, "contentMediaType": "application/json" }
+    #|  ],
+    #|  "oneOf": [
+    #|    { "type": "string", "maxLength": 1, "contentEncoding": "7bit" },
+    #|    { "type": "string", "minLength": 2, "contentEncoding": "base64url" }
+    #|  ],
+    #|  "not": { "type": "integer", "contentEncoding": "base64" },
+    #|  "if": { "type": "string", "minLength": 2, "contentEncoding": "7bit" },
+    #|  "then": { "contentMediaType": "application/problem+json" },
+    #|  "else": { "contentMediaType": "application/octet-stream" }
+    #|}
+  match eval_json_schema_direct_with_annotations(s_branches, "\"ok\"", cfg) {
+    Err(errs) => fail("unexpected error: \{errs[0].message}")
+    Ok((_, ann)) => {
+      // Only anyOf[2], oneOf[1], if, then should remain (4 annotations)
+      assert_eq(ann.content_annotations.length(), 4)
+      assert_eq(ann.content_annotations[0].schema_path, ["anyOf", "2"])
+      assert_eq(
+        ann.content_annotations[0].content_media_type,
+        Some("application/json"),
+      )
+      assert_eq(ann.content_annotations[1].schema_path, ["oneOf", "1"])
+      assert_eq(ann.content_annotations[1].content_encoding, Some("base64url"))
+      assert_eq(ann.content_annotations[2].schema_path, ["if"])
+      assert_eq(ann.content_annotations[2].content_encoding, Some("7bit"))
+      assert_eq(ann.content_annotations[3].schema_path, ["then"])
+      assert_eq(
+        ann.content_annotations[3].content_media_type,
+        Some("application/problem+json"),
+      )
+    }
+  }
+
+  // 3. Non-string instances do not emit content annotations
+  match
+    eval_json_schema_direct_with_annotations(
+      "{\"contentEncoding\":\"base64\",\"contentMediaType\":\"application/json\"}",
+      "42", cfg,
+    ) {
+    Err(errs) => fail("unexpected error: \{errs[0].message}")
+    Ok((_, ann)) => assert_eq(ann.content_annotations.length(), 0)
+  }
+}

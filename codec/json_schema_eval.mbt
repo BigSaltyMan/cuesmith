@@ -4,11 +4,21 @@
 /// (`$anchor` / `$dynamicAnchor` / `$dynamicRef`), and budgeted execution.
 
 ///|
+priv struct ContentAnnotation {
+  instance_path : Array[String]
+  schema_path : Array[String]
+  content_encoding : String?
+  content_media_type : String?
+  content_schema : JsonNode?
+}
+
+///|
 priv struct EvalAnnotations {
   eval_props : Map[String, Bool]
   mut all_props : Bool
   eval_items : Map[Int32, Bool]
   mut all_items : Bool
+  content_annotations : Array[ContentAnnotation]
 }
 
 ///|
@@ -18,6 +28,23 @@ fn EvalAnnotations::empty() -> EvalAnnotations {
     all_props: false,
     eval_items: Map([]),
     all_items: false,
+    content_annotations: [],
+  }
+}
+
+///|
+fn EvalAnnotations::merge_content(
+  self : EvalAnnotations,
+  other : EvalAnnotations,
+) -> Unit {
+  for ca in other.content_annotations {
+    self.content_annotations.push({
+      instance_path: ca.instance_path.copy(),
+      schema_path: ca.schema_path.copy(),
+      content_encoding: ca.content_encoding,
+      content_media_type: ca.content_media_type,
+      content_schema: ca.content_schema,
+    })
   }
 }
 
@@ -38,6 +65,7 @@ fn EvalAnnotations::merge(
   for entry in other.eval_items {
     self.eval_items[entry.0] = true
   }
+  self.merge_content(other)
 }
 
 ///|
@@ -53,6 +81,7 @@ fn validate_schema_for_direct_eval(
   def_name : String,
   budget : @eval.EvalBudget,
   store : SchemaResourceStore,
+  assert_content~ : Bool = false,
 ) -> ValidatedDirectSchema raise SchemaError {
   let root = parse_strict_json_schema_no_byte_check(schema_json, budget)
   let dialect = detect_root_schema_dialect(root)
@@ -71,6 +100,9 @@ fn validate_schema_for_direct_eval(
     dummy_aliases,
     validate_only=true,
     allow_unevaluated=true,
+    allow_content=true,
+    allow_draft07_content=assert_content,
+    assert_content~,
     resources_indexed=true,
   )
   let root_res_uri = resolve_owning_resource_in(store, "", [])
@@ -374,12 +406,15 @@ priv struct DirectSchemaEvaluator {
   mut current_dialect : JsonSchemaDialect
   active_evals : Map[String, Bool]
   regex_cache : Map[String, @eval.CompiledRegex]
+  assert_content : Bool
+  mut content_depth : Int32
 }
 
 ///|
 fn DirectSchemaEvaluator::new(
   schema : ValidatedDirectSchema,
   budget : @eval.EvalBudget,
+  assert_content~ : Bool = false,
 ) -> DirectSchemaEvaluator {
   {
     store: schema.store,
@@ -389,6 +424,8 @@ fn DirectSchemaEvaluator::new(
     current_dialect: schema.dialect,
     active_evals: Map([]),
     regex_cache: Map([]),
+    assert_content,
+    content_depth: 0,
   }
 }
 
@@ -525,6 +562,131 @@ fn DirectSchemaEvaluator::eval_number_keywords(
 }
 
 ///|
+fn b64_char_value(ch : Char, is_url : Bool) -> Int32 {
+  if ch >= 'A' && ch <= 'Z' {
+    ch.to_int() - 'A'.to_int()
+  } else if ch >= 'a' && ch <= 'z' {
+    26 + (ch.to_int() - 'a'.to_int())
+  } else if ch >= '0' && ch <= '9' {
+    52 + (ch.to_int() - '0'.to_int())
+  } else if !is_url && ch == '+' {
+    62
+  } else if !is_url && ch == '/' {
+    63
+  } else if is_url && ch == '-' {
+    62
+  } else if is_url && ch == '_' {
+    63
+  } else {
+    -1
+  }
+}
+
+///|
+fn decode_base64_bytes(
+  s : String,
+  is_url : Bool,
+  budget : @eval.EvalBudget,
+) -> Result[Array[Int32], String] raise SchemaError {
+  charge_eval_step(budget)
+  let chars = s.to_array()
+  let len = chars.length()
+  if len == 0 {
+    return Ok([])
+  }
+  let mut pad = 0
+  if chars[len - 1] == '=' {
+    pad = 1
+    if len >= 2 && chars[len - 2] == '=' {
+      pad = 2
+    }
+  }
+  for i in 0..<(len - pad) {
+    if chars[i] == '=' {
+      return Err("unexpected '=' padding in base64 data")
+    }
+  }
+  if !is_url {
+    if len % 4 != 0 {
+      return Err("base64 length must be a multiple of 4")
+    }
+  } else if pad > 0 {
+    if len % 4 != 0 {
+      return Err("padded base64url length must be a multiple of 4")
+    }
+  } else if len % 4 == 1 {
+    return Err("invalid unpadded base64url length")
+  }
+  let data_len = len - pad
+  let out : Array[Int32] = []
+  let mut i = 0
+  let mut ticks = 0
+  while i + 4 <= data_len {
+    ticks += 4
+    if ticks >= JSON_SCAN_STEP_STRIDE {
+      ticks = 0
+      charge_eval_step(budget)
+    }
+    let v0 = b64_char_value(chars[i], is_url)
+    let v1 = b64_char_value(chars[i + 1], is_url)
+    let v2 = b64_char_value(chars[i + 2], is_url)
+    let v3 = b64_char_value(chars[i + 3], is_url)
+    if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
+      return Err("invalid base64 character")
+    }
+    out.push((v0 << 2) | (v1 >> 4))
+    out.push(((v1 & 0x0F) << 4) | (v2 >> 2))
+    out.push(((v2 & 0x03) << 6) | v3)
+    i += 4
+  }
+  let rem = data_len - i
+  if rem == 2 {
+    let v0 = b64_char_value(chars[i], is_url)
+    let v1 = b64_char_value(chars[i + 1], is_url)
+    if v0 < 0 || v1 < 0 {
+      return Err("invalid base64 character")
+    }
+    if (v1 & 0x0F) != 0 {
+      return Err("non-zero unused base64 padding bits")
+    }
+    out.push((v0 << 2) | (v1 >> 4))
+  } else if rem == 3 {
+    let v0 = b64_char_value(chars[i], is_url)
+    let v1 = b64_char_value(chars[i + 1], is_url)
+    let v2 = b64_char_value(chars[i + 2], is_url)
+    if v0 < 0 || v1 < 0 || v2 < 0 {
+      return Err("invalid base64 character")
+    }
+    if (v2 & 0x03) != 0 {
+      return Err("non-zero unused base64 padding bits")
+    }
+    out.push((v0 << 2) | (v1 >> 4))
+    out.push(((v1 & 0x0F) << 4) | (v2 >> 2))
+  }
+  Ok(out)
+}
+
+///|
+fn validate_7bit_string(
+  s : String,
+  budget : @eval.EvalBudget,
+) -> Bool raise SchemaError {
+  charge_eval_step(budget)
+  let mut ticks = 0
+  for ch in s {
+    ticks += 1
+    if ticks >= JSON_SCAN_STEP_STRIDE {
+      ticks = 0
+      charge_eval_step(budget)
+    }
+    if ch.to_int() > 0x7F {
+      return false
+    }
+  }
+  true
+}
+
+///|
 fn DirectSchemaEvaluator::eval_string_keywords(
   self : DirectSchemaEvaluator,
   index : Map[String, JsonNode],
@@ -532,6 +694,7 @@ fn DirectSchemaEvaluator::eval_string_keywords(
   s : String,
   span : @syntax.Span,
   instance_path : Array[String],
+  ann : EvalAnnotations,
   errs : Array[@eval.CueError],
 ) -> Unit raise SchemaError {
   let min_opt = match index.get("minLength") {
@@ -584,6 +747,168 @@ fn DirectSchemaEvaluator::eval_string_keywords(
       }
     }
     _ => ()
+  }
+  let ce_opt : String? = match index.get("contentEncoding") {
+    Some(JString(ce, _)) => Some(ce)
+    _ => None
+  }
+  let cmt_opt : String? = match index.get("contentMediaType") {
+    Some(JString(cmt, _)) => Some(cmt)
+    _ => None
+  }
+  let cs_opt : JsonNode? = if self.current_dialect == Draft2020_12 {
+    match index.get("contentSchema") {
+      Some(JBool(_, _) as cs) | Some(JObject(_, _, _) as cs) => Some(cs)
+      _ => None
+    }
+  } else {
+    None
+  }
+  if ce_opt is None && cmt_opt is None {
+    return
+  }
+  let ann_cs : JsonNode? = match cmt_opt {
+    Some(_) => cs_opt
+    None => None
+  }
+  ann.content_annotations.push({
+    instance_path: instance_path.copy(),
+    schema_path: schema_path.copy(),
+    content_encoding: ce_opt,
+    content_media_type: cmt_opt,
+    content_schema: ann_cs,
+  })
+  if !self.assert_content {
+    return
+  }
+  let mut payload_str = s
+  match ce_opt {
+    Some(enc) => {
+      let enc_lower = ascii_lower_string(enc)
+      if enc_lower == "base64" || enc_lower == "base64url" {
+        let is_url = enc_lower == "base64url"
+        match decode_base64_bytes(s, is_url, self.budget) {
+          Err(msg) => {
+            errs.push(
+              js_error_at(
+                instance_path,
+                ValueConflict,
+                "string is not valid \{enc_lower}: \{msg}",
+                span~,
+              ),
+            )
+            return
+          }
+          Ok(bytes) =>
+            if cmt_opt is Some(_) {
+              match decode_utf8_bytes(bytes) {
+                Err(uerr) => {
+                  errs.push(
+                    js_error_at(
+                      instance_path,
+                      ValueConflict,
+                      "decoded `contentEncoding` payload is not valid UTF-8: \{uerr}",
+                      span~,
+                    ),
+                  )
+                  return
+                }
+                Ok(decoded) => payload_str = decoded
+              }
+            }
+        }
+      } else if enc_lower == "7bit" {
+        if !validate_7bit_string(s, self.budget) {
+          errs.push(
+            js_error_at(
+              instance_path,
+              ValueConflict,
+              "string contains non-7bit ASCII character",
+              span~,
+            ),
+          )
+          return
+        }
+      } else {
+        raise SchemaError(
+          js_error_at(
+            push_path(schema_path, "contentEncoding"),
+            InvalidArg,
+            "unsupported `contentEncoding` `\{enc}` (supported: base64, base64url, 7bit)",
+            span~,
+          ),
+        )
+      }
+    }
+    None => ()
+  }
+  match cmt_opt {
+    Some(mt) => {
+      if !is_supported_json_media_type(mt) {
+        raise SchemaError(
+          js_error_at(
+            push_path(schema_path, "contentMediaType"),
+            InvalidArg,
+            "unsupported `contentMediaType` `\{mt}` (supported: application/json or <type>/<subtype>+json with optional `; charset=utf-8`)",
+            span~,
+          ),
+        )
+      }
+      charge_eval_step(self.budget)
+      match self.budget.check_source_bytes(utf8_string_byte_len(payload_str)) {
+        Err(e) =>
+          raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+        Ok(_) => ()
+      }
+      let decoded_opt : JsonNode? = Some(
+        parse_strict_json_node_with_options(
+          payload_str,
+          self.budget,
+          max_abs_exp=100_000,
+          exp_err_kind=ResourceLimit,
+          check_bytes=false,
+        ),
+      ) catch {
+        SchemaError(err) =>
+          if err.kind == ResourceLimit {
+            raise SchemaError(err)
+          } else {
+            errs.push(
+              js_error_at(
+                instance_path,
+                ValueConflict,
+                "string content is not valid `\{mt}`: \{err.message}",
+                span~,
+              ),
+            )
+            None
+          }
+      }
+      match decoded_opt {
+        None => return
+        Some(decoded_node) =>
+          match cs_opt {
+            Some(cs_node) => {
+              self.content_depth += 1
+              defer {
+                self.content_depth -= 1
+              }
+              match
+                self.eval_subschema(
+                  cs_node,
+                  push_path(schema_path, "contentSchema"),
+                  decoded_node,
+                  instance_path,
+                ) {
+                Ok(decoded_ann) => ann.merge_content(decoded_ann)
+                Err(ce) => append_cue_errors(errs, ce)
+              }
+            }
+            None => ()
+          }
+      }
+    }
+    None => ()
   }
 }
 
@@ -678,6 +1003,7 @@ fn DirectSchemaEvaluator::eval_array_keywords(
         } else {
           prefix_len
         }
+        let prefix_anns : Array[EvalAnnotations] = []
         let mut prefix_ok = true
         for i in 0..<limit {
           match
@@ -687,7 +1013,7 @@ fn DirectSchemaEvaluator::eval_array_keywords(
               elems[i],
               push_path(instance_path, i.to_string()),
             ) {
-            Ok(_) => ()
+            Ok(ca) => prefix_anns.push(ca)
             Err(ce) => {
               prefix_ok = false
               append_cue_errors(errs, ce)
@@ -698,6 +1024,9 @@ fn DirectSchemaEvaluator::eval_array_keywords(
           for i in 0..<limit {
             ann.eval_items[i] = true
           }
+          for ca in prefix_anns {
+            ann.merge_content(ca)
+          }
         }
       }
       _ => ()
@@ -705,6 +1034,7 @@ fn DirectSchemaEvaluator::eval_array_keywords(
     match index.get("items") {
       Some(items_schema) => {
         let ipath = push_path(schema_path, "items")
+        let item_anns : Array[EvalAnnotations] = []
         let mut items_ok = true
         for i in prefix_len..<elems.length() {
           match
@@ -714,7 +1044,7 @@ fn DirectSchemaEvaluator::eval_array_keywords(
               elems[i],
               push_path(instance_path, i.to_string()),
             ) {
-            Ok(_) => ()
+            Ok(ca) => item_anns.push(ca)
             Err(ce) => {
               items_ok = false
               append_cue_errors(errs, ce)
@@ -727,6 +1057,9 @@ fn DirectSchemaEvaluator::eval_array_keywords(
           }
           if prefix_len == 0 || elems.length() > prefix_len {
             ann.all_items = true
+          }
+          for ca in item_anns {
+            ann.merge_content(ca)
           }
         }
       }
@@ -751,7 +1084,7 @@ fn DirectSchemaEvaluator::eval_array_keywords(
               elems[i],
               push_path(instance_path, i.to_string()),
             ) {
-            Ok(_) => ()
+            Ok(ca) => ann.merge_content(ca)
             Err(ce) => append_cue_errors(errs, ce)
           }
         }
@@ -766,7 +1099,7 @@ fn DirectSchemaEvaluator::eval_array_keywords(
                   elems[i],
                   push_path(instance_path, i.to_string()),
                 ) {
-                Ok(_) => ()
+                Ok(ca) => ann.merge_content(ca)
                 Err(ce) => append_cue_errors(errs, ce)
               }
             }
@@ -784,7 +1117,7 @@ fn DirectSchemaEvaluator::eval_array_keywords(
               elem,
               push_path(instance_path, i.to_string()),
             ) {
-            Ok(_) => ()
+            Ok(ca) => ann.merge_content(ca)
             Err(ce) => append_cue_errors(errs, ce)
           }
         }
@@ -796,6 +1129,7 @@ fn DirectSchemaEvaluator::eval_array_keywords(
     Some(c_schema) => {
       let cpath = push_path(schema_path, "contains")
       let matched_indices : Array[Int32] = []
+      let matched_anns : Array[EvalAnnotations] = []
       for i, elem in elems {
         match
           self.eval_subschema(
@@ -804,7 +1138,10 @@ fn DirectSchemaEvaluator::eval_array_keywords(
             elem,
             push_path(instance_path, i.to_string()),
           ) {
-          Ok(_) => matched_indices.push(i)
+          Ok(ca) => {
+            matched_indices.push(i)
+            matched_anns.push(ca)
+          }
           Err(_) => ()
         }
       }
@@ -834,6 +1171,9 @@ fn DirectSchemaEvaluator::eval_array_keywords(
       if min_ok && max_ok {
         for idx in matched_indices {
           ann.eval_items[idx] = true
+        }
+        for ca in matched_anns {
+          ann.merge_content(ca)
         }
       } else {
         errs.push(
@@ -990,7 +1330,7 @@ fn DirectSchemaEvaluator::eval_object_keywords(
             JString(key, span),
             push_path(instance_path, key),
           ) {
-          Ok(_) => ()
+          Ok(ca) => ann.merge_content(ca)
           Err(ce) => append_cue_errors(errs, ce)
         }
       }
@@ -1013,7 +1353,10 @@ fn DirectSchemaEvaluator::eval_object_keywords(
                 val_node,
                 push_path(instance_path, pk),
               ) {
-              Ok(_) => ann.eval_props[pk] = true
+              Ok(ca) => {
+                ann.eval_props[pk] = true
+                ann.merge_content(ca)
+              }
               Err(ce) => append_cue_errors(errs, ce)
             }
           None => ()
@@ -1041,7 +1384,10 @@ fn DirectSchemaEvaluator::eval_object_keywords(
                 iv,
                 push_path(instance_path, ik),
               ) {
-              Ok(_) => ann.eval_props[ik] = true
+              Ok(ca) => {
+                ann.eval_props[ik] = true
+                ann.merge_content(ca)
+              }
               Err(ce) => append_cue_errors(errs, ce)
             }
           }
@@ -1072,7 +1418,10 @@ fn DirectSchemaEvaluator::eval_object_keywords(
               iv,
               push_path(instance_path, ik),
             ) {
-            Ok(_) => ann.eval_props[ik] = true
+            Ok(ca) => {
+              ann.eval_props[ik] = true
+              ann.merge_content(ca)
+            }
             Err(ce) =>
               match ap_schema {
                 JBool(false, _) =>
@@ -1191,7 +1540,7 @@ fn DirectSchemaEvaluator::eval_subschema(
     self.budget,
   )
   let inst_ptr_key = canonical_pointer_key(instance_path)
-  let active_key = "\{schema_ptr_key}|\{dyn_key}|\{inst_ptr_key}"
+  let active_key = "\{schema_ptr_key}|\{dyn_key}|\{inst_ptr_key}|c\{self.content_depth}"
   if self.active_evals.contains(active_key) {
     raise SchemaError(
       js_error_at(
@@ -1340,7 +1689,9 @@ fn DirectSchemaEvaluator::eval_subschema(
     JNumber(num, sp) =>
       self.eval_number_keywords(index, num, sp, instance_path, errs)
     JString(s, sp) =>
-      self.eval_string_keywords(index, schema_path, s, sp, instance_path, errs)
+      self.eval_string_keywords(
+        index, schema_path, s, sp, instance_path, ann, errs,
+      )
     JArray(elems, sp) =>
       self.eval_array_keywords(
         index, schema_path, elems, sp, instance_path, ann, errs,
@@ -1592,7 +1943,10 @@ fn DirectSchemaEvaluator::eval_subschema(
                       iv,
                       push_path(instance_path, ik),
                     ) {
-                    Ok(_) => ann.eval_props[ik] = true
+                    Ok(ca) => {
+                      ann.eval_props[ik] = true
+                      ann.merge_content(ca)
+                    }
                     Err(ce) => {
                       up_ok = false
                       match up_schema {
@@ -1635,7 +1989,10 @@ fn DirectSchemaEvaluator::eval_subschema(
                       elem,
                       push_path(instance_path, i.to_string()),
                     ) {
-                    Ok(_) => ann.eval_items[i] = true
+                    Ok(ca) => {
+                      ann.eval_items[i] = true
+                      ann.merge_content(ca)
+                    }
                     Err(ce) => {
                       ui_ok = false
                       match ui_schema {
@@ -1671,14 +2028,15 @@ fn DirectSchemaEvaluator::eval_subschema(
 }
 
 ///|
-fn eval_json_schema_direct(
+fn eval_json_schema_direct_with_annotations(
   schema_json : String,
   data : String,
   config : @eval.EvalConfig,
   def_name~ : String = "#Schema",
   is_yaml_data~ : Bool = false,
   external_resources? : Map[String, String],
-) -> Result[@eval.Value, Array[@eval.CueError]] {
+  assert_content~ : Bool = false,
+) -> Result[(@eval.Value, EvalAnnotations), Array[@eval.CueError]] {
   if !is_valid_cue_def_name(def_name) {
     return Err([
       @eval.CueError::new(
@@ -1696,6 +2054,8 @@ fn eval_json_schema_direct(
     external_resources,
     budget,
     allow_unevaluated=true,
+    allow_content=true,
+    allow_draft07_content=assert_content,
   ) catch {
     SchemaError(err) => return Err([err])
   }
@@ -1703,7 +2063,11 @@ fn eval_json_schema_direct(
     SchemaError(err) => return Err([err])
   }
   let validated = validate_schema_for_direct_eval(
-    schema_json, def_name, budget, store,
+    schema_json,
+    def_name,
+    budget,
+    store,
+    assert_content~,
   ) catch {
     SchemaError(err) => return Err([err])
   }
@@ -1734,13 +2098,38 @@ fn eval_json_schema_direct(
     }
     (jnode, v)
   }
-  let evaluator = DirectSchemaEvaluator::new(validated, budget)
+  let evaluator = DirectSchemaEvaluator::new(validated, budget, assert_content~)
   try {
     match evaluator.eval_subschema(validated.root, [], instance_node, []) {
-      Ok(_) => Ok(eval_val)
+      Ok(ann) => Ok((eval_val, ann))
       Err(errs) => Err(errs)
     }
   } catch {
     SchemaError(err) => Err([err])
+  }
+}
+
+///|
+fn eval_json_schema_direct(
+  schema_json : String,
+  data : String,
+  config : @eval.EvalConfig,
+  def_name~ : String = "#Schema",
+  is_yaml_data~ : Bool = false,
+  external_resources? : Map[String, String],
+  assert_content~ : Bool = false,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  match
+    eval_json_schema_direct_with_annotations(
+      schema_json,
+      data,
+      config,
+      def_name~,
+      is_yaml_data~,
+      external_resources?,
+      assert_content~,
+    ) {
+    Ok((v, _)) => Ok(v)
+    Err(errs) => Err(errs)
   }
 }

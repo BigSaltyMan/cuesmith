@@ -2908,6 +2908,8 @@ priv struct SchemaResourceStore {
   loaded_docs : Map[String, Bool]
   used_prop_names : Map[String, Bool]
   allow_unevaluated : Bool
+  allow_content : Bool
+  allow_draft07_content : Bool
   collect_props : Bool
   mut total_source_bytes : Int64
   mut has_any_dynamic_anchor : Bool
@@ -2933,6 +2935,9 @@ priv struct SchemaImporter {
   mut validate_only : Bool
   allow_openapi_nullable : Bool
   allow_unevaluated : Bool
+  allow_content : Bool
+  allow_draft07_content : Bool
+  assert_content : Bool
   mut approx_bytes : Int64
   mut need_math : Bool
   mut need_strings : Bool
@@ -3174,6 +3179,8 @@ fn SchemaResourceStore::new(
   external_resources : Map[String, String]?,
   budget : @eval.EvalBudget,
   allow_unevaluated~ : Bool = false,
+  allow_content~ : Bool = false,
+  allow_draft07_content~ : Bool = false,
   collect_props~ : Bool = false,
 ) -> SchemaResourceStore raise SchemaError {
   let external_sources = build_external_sources_map(external_resources, budget)
@@ -3187,6 +3194,8 @@ fn SchemaResourceStore::new(
     loaded_docs: Map([]),
     used_prop_names: Map([]),
     allow_unevaluated,
+    allow_content,
+    allow_draft07_content,
     collect_props,
     total_source_bytes: 0L,
     has_any_dynamic_anchor: false,
@@ -3264,6 +3273,9 @@ fn SchemaImporter::new_with_store(
   validate_only~ : Bool = false,
   allow_openapi_nullable~ : Bool = false,
   allow_unevaluated~ : Bool = false,
+  allow_content~ : Bool = false,
+  allow_draft07_content~ : Bool = false,
+  assert_content~ : Bool = false,
   resources_indexed~ : Bool = false,
 ) -> SchemaImporter {
   let ptr_to_name : Map[String, String] = Map([])
@@ -3277,6 +3289,9 @@ fn SchemaImporter::new_with_store(
     validate_only,
     allow_openapi_nullable,
     allow_unevaluated,
+    allow_content,
+    allow_draft07_content,
+    assert_content,
     approx_bytes: 0L,
     need_math: false,
     need_strings: false,
@@ -3318,11 +3333,16 @@ fn SchemaImporter::new(
   validate_only~ : Bool = false,
   allow_openapi_nullable~ : Bool = false,
   allow_unevaluated~ : Bool = false,
+  allow_content~ : Bool = false,
+  allow_draft07_content~ : Bool = false,
+  assert_content~ : Bool = false,
 ) -> SchemaImporter raise SchemaError {
   let store = SchemaResourceStore::new(
     None,
     budget,
     allow_unevaluated~,
+    allow_content~,
+    allow_draft07_content~,
     collect_props=!validate_only,
   )
   store.init_root(root, dialect, budget)
@@ -3345,6 +3365,9 @@ fn SchemaImporter::new(
     validate_only~,
     allow_openapi_nullable~,
     allow_unevaluated~,
+    allow_content~,
+    allow_draft07_content~,
+    assert_content~,
   )
 }
 
@@ -4172,15 +4195,18 @@ fn index_subschema_node_in(
       "additionalProperties", "additionalItems", "contains", "not", "if", "then",
       "else", "propertyNames",
     ]
-  } else if store.allow_unevaluated {
-    [
-      "additionalProperties", "contains", "not", "if", "then", "else", "propertyNames",
-      "unevaluatedProperties", "unevaluatedItems",
-    ]
   } else {
-    [
+    let kws = [
       "additionalProperties", "contains", "not", "if", "then", "else", "propertyNames",
     ]
+    if store.allow_unevaluated {
+      kws.push("unevaluatedProperties")
+      kws.push("unevaluatedItems")
+    }
+    if store.allow_content {
+      kws.push("contentSchema")
+    }
+    kws
   }
   for skw in single_kws {
     match index.get(skw) {
@@ -5232,10 +5258,118 @@ fn expect_non_neg_int_keyword(
 }
 
 ///|
+
+///|
+fn is_supported_content_encoding(enc : String) -> Bool {
+  match ascii_lower_string(enc) {
+    "base64" | "base64url" | "7bit" => true
+    _ => false
+  }
+}
+
+///|
+fn is_media_type_token_char(ch : Char) -> Bool {
+  (ch >= 'a' && ch <= 'z') ||
+  (ch >= '0' && ch <= '9') ||
+  ch == '!' ||
+  ch == '#' ||
+  ch == '$' ||
+  ch == '&' ||
+  ch == '^' ||
+  ch == '_' ||
+  ch == '.' ||
+  ch == '-'
+}
+
+///|
+fn is_non_empty_media_type_token(s : String) -> Bool {
+  if s.is_empty() {
+    return false
+  }
+  for ch in s {
+    if !is_media_type_token_char(ch) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn trim_ascii_ows(chars : Array[Char], start0 : Int32, end0 : Int32) -> String {
+  let mut s = start0
+  let mut e = end0
+  while s < e && (chars[s] == ' ' || chars[s] == '\t') {
+    s += 1
+  }
+  while e > s && (chars[e - 1] == ' ' || chars[e - 1] == '\t') {
+    e -= 1
+  }
+  chars_slice_to_string(chars, s, e)
+}
+
+///|
+fn is_supported_json_media_type(mt : String) -> Bool {
+  let chars = mt.to_array()
+  let len = chars.length()
+  let mut semi_idx = -1
+  for i in 0..<len {
+    if chars[i] == ';' {
+      if semi_idx >= 0 {
+        return false
+      }
+      semi_idx = i
+    }
+  }
+  let essence_end = if semi_idx >= 0 { semi_idx } else { len }
+  if semi_idx >= 0 {
+    let param = ascii_lower_string(trim_ascii_ows(chars, semi_idx + 1, len))
+    if param != "charset=utf-8" && param != "charset=\"utf-8\"" {
+      return false
+    }
+  }
+  let essence = ascii_lower_string(trim_ascii_ows(chars, 0, essence_end))
+  if essence == "application/json" {
+    return true
+  }
+  let ech = essence.to_array()
+  let elen = ech.length()
+  let mut slash_idx = -1
+  for i in 0..<elen {
+    if ech[i] == '/' {
+      if slash_idx >= 0 {
+        return false
+      }
+      slash_idx = i
+    }
+  }
+  if slash_idx <= 0 || slash_idx >= elen - 1 {
+    return false
+  }
+  let mtype = chars_slice_to_string(ech, 0, slash_idx)
+  let msubtype = chars_slice_to_string(ech, slash_idx + 1, elen)
+  if !is_non_empty_media_type_token(mtype) {
+    return false
+  }
+  let sub_len = msubtype.length()
+  if sub_len <= 5 {
+    return false
+  }
+  let sub_chars = msubtype.to_array()
+  let suffix = chars_slice_to_string(sub_chars, sub_len - 5, sub_len)
+  if suffix != "+json" {
+    return false
+  }
+  let sub_prefix = chars_slice_to_string(sub_chars, 0, sub_len - 5)
+  is_non_empty_media_type_token(sub_prefix)
+}
+
+///|
 fn is_supported_schema_keyword(
   kw : String,
   dialect : JsonSchemaDialect,
   allow_unevaluated~ : Bool = false,
+  allow_content~ : Bool = false,
+  allow_draft07_content~ : Bool = false,
 ) -> Bool {
   match kw {
     "$schema"
@@ -5294,6 +5428,15 @@ fn is_supported_schema_keyword(
     | "$vocabulary" => dialect == Draft2020_12
     "unevaluatedProperties" | "unevaluatedItems" =>
       dialect == Draft2020_12 && allow_unevaluated
+    "contentEncoding" | "contentMediaType" =>
+      if !allow_content {
+        false
+      } else if dialect == Draft2020_12 {
+        true
+      } else {
+        allow_draft07_content
+      }
+    "contentSchema" => allow_content && dialect == Draft2020_12
     "additionalItems" | "dependencies" => dialect == Draft07
     _ => false
   }
@@ -5573,6 +5716,9 @@ fn SchemaImporter::compile_schema(
         kw,
         self.current_dialect,
         allow_unevaluated=self.allow_unevaluated,
+        allow_content=self.allow_content,
+        allow_draft07_content=self.allow_draft07_content &&
+          self.store.allow_draft07_content,
       ) {
       let detail = match kw {
         "prefixItems"
@@ -5590,6 +5736,22 @@ fn SchemaImporter::compile_schema(
             "`\{kw}` is a Draft 2020-12 keyword and is not supported in Draft-07"
           } else {
             "lossless static CUE AST conversion of `\{kw}` is unsupported; use direct validation (`@cuesmith.vet_json_schema` or `cuesmith vet --schema-format json-schema`)"
+          }
+        "contentSchema" =>
+          if self.current_dialect == Draft07 {
+            "`contentSchema` is a Draft 2020-12 keyword and is not supported in Draft-07"
+          } else {
+            "lossless static CUE AST conversion of `\{kw}` is unsupported (CUE AST cannot preserve JSON Schema content annotations or optional content decoding/validation semantics); use direct validation (`@cuesmith.vet_json_schema` or `cuesmith vet --schema-format json-schema`, optionally with `--content-assertion`)"
+          }
+        "contentEncoding" | "contentMediaType" =>
+          if self.current_dialect == Draft07 {
+            if self.allow_content {
+              "unsupported JSON Schema keyword `\{kw}`"
+            } else {
+              "lossless static CUE AST conversion of `\{kw}` is unsupported; use direct validation with `--content-assertion` (`@cuesmith.vet_json_schema(..., assert_content=true)`)"
+            }
+          } else {
+            "lossless static CUE AST conversion of `\{kw}` is unsupported (CUE AST cannot preserve JSON Schema content annotations or optional content decoding/validation semantics); use direct validation (`@cuesmith.vet_json_schema` or `cuesmith vet --schema-format json-schema`, optionally with `--content-assertion`)"
           }
         "additionalItems" | "dependencies" =>
           "`\{kw}` is a Draft-07 keyword and is not supported in Draft 2020-12"
@@ -5686,6 +5848,44 @@ fn SchemaImporter::compile_schema(
               kw_path,
               InvalidArg,
               "`nullable` must be a boolean",
+              span=kw_val.span(),
+            )
+        }
+      "contentEncoding" =>
+        match kw_val {
+          JString(enc_str, sp) =>
+            if self.assert_content && !is_supported_content_encoding(enc_str) {
+              raise_schema_err(
+                kw_path,
+                InvalidArg,
+                "unsupported `contentEncoding` `\{enc_str}` (supported: base64, base64url, 7bit)",
+                span=sp,
+              )
+            }
+          _ =>
+            raise_schema_err(
+              kw_path,
+              InvalidArg,
+              "`contentEncoding` must be a string",
+              span=kw_val.span(),
+            )
+        }
+      "contentMediaType" =>
+        match kw_val {
+          JString(mt_str, sp) =>
+            if self.assert_content && !is_supported_json_media_type(mt_str) {
+              raise_schema_err(
+                kw_path,
+                InvalidArg,
+                "unsupported `contentMediaType` `\{mt_str}` (supported: application/json or <type>/<subtype>+json with optional `; charset=utf-8`)",
+                span=sp,
+              )
+            }
+          _ =>
+            raise_schema_err(
+              kw_path,
+              InvalidArg,
+              "`contentMediaType` must be a string",
               span=kw_val.span(),
             )
         }
@@ -6636,6 +6836,27 @@ fn SchemaImporter::compile_schema(
         }
         None => ()
       }
+    }
+  }
+  if self.allow_content && self.current_dialect == Draft2020_12 {
+    match index.get("contentSchema") {
+      Some(cs_node) => {
+        let cs_path = push_path(path, "contentSchema")
+        match cs_node {
+          JBool(_, _) | JObject(_, _, _) =>
+            self.validate_excluded_subschema(
+              cs_node, cs_path, current_def_key, shadowed,
+            )
+          _ =>
+            raise_schema_err(
+              cs_path,
+              InvalidArg,
+              "`contentSchema` must be a schema object or boolean",
+              span=cs_node.span(),
+            )
+        }
+      }
+      None => ()
     }
   }
   let all_six_unconstrained = !has_type_kw &&

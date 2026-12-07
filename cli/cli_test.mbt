@@ -4860,3 +4860,233 @@ test "wave5 ecmascript regex vet and import" {
     }
   }
 }
+
+///|
+test "cli vet --content-assertion exit-2 guardrails and import-schema fail-closed" {
+  // 1. Help text mentions --content-assertion on vet only
+  let e_hv = MockEnv::new()
+  assert_eq(@cli.run_cli(["help", "vet"], e_hv.io()), 0)
+  assert_true(e_hv.stdout.to_string().contains("--content-assertion"))
+
+  // 2. Exit-2 guardrails on vet --content-assertion misuse and import-schema unknown flag
+  let files : Array[(String, String)] = [
+    ("schema.cue", "x: string\n"),
+    ("data.cue", "x: \"ok\"\n"),
+    ("schema.json", "{\"type\":\"string\"}\n"),
+    ("data.json", "\"ok\"\n"),
+    (
+      "oa.yaml", "openapi: '3.1.0'\ncomponents:\n  schemas:\n    A:\n      type: string\n",
+    ),
+  ]
+  for
+    args in (
+      [
+        ["vet", "--content-assertion=foo", "schema.json", "data.json"],
+        ["vet", "--content-assertion=true", "schema.json", "data.json"],
+        ["vet", "--content-assertion"],
+        ["vet", "--content-assertion", "schema.json"],
+        ["vet", "--content-assertion", "schema.cue", "data.cue"],
+        ["vet", "--content-assertion", "schema.cue", "data.json"],
+        ["vet", "--content-assertion", "schema.json", "data.cue"],
+        ["vet", "--schema-format", "cue", "--content-assertion"],
+        [
+          "vet", "--schema-format", "cue", "--content-assertion", "schema.json",
+          "data.json",
+        ],
+        ["vet", "--schema-format", "openapi", "--content-assertion"],
+        [
+          "vet", "--schema-format", "openapi", "--content-assertion", "oa.yaml",
+          "data.json",
+        ],
+        ["vet", "--content-assertion", "oa.yaml", "data.json"],
+        ["import-schema", "--content-assertion", "schema.json"],
+      ] : Array[Array[String]]) {
+    let env = MockEnv::new(files~)
+    assert_eq(@cli.run_cli(args, env.io()), 2)
+    assert_true(env.stderr.to_string().length() > 0)
+  }
+
+  // 3. CUE package target with --content-assertion -> exit 2
+  let (e_pkg, mfs_pkg) = make_mem_env([
+    (
+      "cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    ("app/main.cue", "package app\nx: 1\n"),
+    ("data.json", "1\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--content-assertion", "./app", "data.json"],
+      e_pkg.io(),
+      fs=mfs_pkg.to_module_fs(),
+    ),
+    2,
+  )
+  assert_true(e_pkg.stderr.to_string().length() > 0)
+
+  // 4. import-schema still fails closed (exit 1) on contentEncoding / contentMediaType / contentSchema
+  for
+    sch in [
+      "{\"contentEncoding\":\"base64\"}", "{\"contentMediaType\":\"application/json\"}",
+      "{\"contentSchema\":{\"type\":\"object\"}}", "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"contentEncoding\":\"base64\"}",
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"contentMediaType\":\"application/json\"}",
+    ] {
+    let e_imp = MockEnv::new(files=[("s.json", sch)])
+    assert_eq(@cli.run_cli(["import-schema", "s.json"], e_imp.io()), 1)
+    assert_true(e_imp.stderr.to_string().length() > 0)
+  }
+}
+
+///|
+test "wave6 vet content annotations and --content-assertion" {
+  let d20_content_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "contentEncoding": "base64",
+    #|  "contentMediaType": "application/json",
+    #|  "contentSchema": {
+    #|    "type": "object",
+    #|    "required": ["id"],
+    #|    "properties": { "id": { "type": "integer" } }
+    #|  }
+    #|}
+  // 1. Draft 2020-12 default annotation mode accepts invalid base64, invalid JSON, schema mismatch, and non-strings
+  for
+    payload in [
+      "\"not-base64!\"", "\"bm90LWpzb24=\"", "\"e30=\"", "123", "{\"raw\":true}",
+    ] {
+    let e_def = MockEnv::new(files=[
+      ("schema.json", d20_content_schema),
+      ("data.json", payload),
+    ])
+    assert_eq(@cli.run_cli(["vet", "schema.json", "data.json"], e_def.io()), 0)
+  }
+  // Auto-detection without $schema works for contentEncoding-only schema too
+  let e_auto_enc = MockEnv::new(files=[
+    ("enc.json", "{\"contentEncoding\":\"base64\"}"),
+    ("bad.json", "\"not-base64!\""),
+  ])
+  assert_eq(@cli.run_cli(["vet", "enc.json", "bad.json"], e_auto_enc.io()), 0)
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--content-assertion", "--json", "enc.json", "bad.json"],
+      e_auto_enc.io(),
+    ),
+    1,
+  )
+  assert_true(
+    e_auto_enc.stdout.to_string().contains("\"kind\":\"ValueConflict\""),
+  )
+
+  // 2. Draft 2020-12 --content-assertion: valid vs invalid base64, JSON, contentSchema, and non-strings ignored
+  for ok_payload in ["\"eyJpZCI6MX0=\"", "123", "true", "{}"] {
+    let e_ok = MockEnv::new(files=[
+      ("schema.json", d20_content_schema),
+      ("ok.json", ok_payload),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--content-assertion", "schema.json", "ok.json"],
+        e_ok.io(),
+      ),
+      0,
+    )
+  }
+  for
+    bad_payload in [
+      "\"not-base64!\"", "\"AR==\"", "\"bm90LWpzb24=\"", "\"e30=\"", "\"eyJpZCI6ImJhZCJ9\"",
+    ] {
+    let e_bad = MockEnv::new(files=[
+      ("schema.json", d20_content_schema),
+      ("bad.json", bad_payload),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--content-assertion", "--json", "schema.json", "bad.json"],
+        e_bad.io(),
+      ),
+      1,
+    )
+    assert_true(e_bad.stdout.to_string().contains("\"ok\":false"))
+  }
+
+  // 3. contentSchema without contentMediaType is ignored even under --content-assertion; invalid media type fails InvalidArg
+  let e_no_mt = MockEnv::new(files=[
+    (
+      "no_mt.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"contentSchema\":{\"type\":\"integer\"}}",
+    ),
+    ("str.json", "\"not-an-integer\""),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--content-assertion", "no_mt.json", "str.json"],
+      e_no_mt.io(),
+    ),
+    0,
+  )
+  let e_bad_mt = MockEnv::new(files=[
+    (
+      "bad_mt.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"contentMediaType\":\"text/plain\"}",
+    ),
+    ("str.json", "\"hello\""),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--content-assertion", "--json", "bad_mt.json", "str.json"],
+      e_bad_mt.io(),
+    ),
+    1,
+  )
+  assert_true(e_bad_mt.stdout.to_string().contains("\"kind\":\"InvalidArg\""))
+
+  // 4. Draft-07 optional/content.json semantics: default fails closed, --content-assertion passes valid & rejects invalid
+  let d07_content_schema =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "contentEncoding": "base64",
+    #|  "contentMediaType": "application/json"
+    #|}
+  let e_d07_def = MockEnv::new(files=[
+    ("d07.json", d07_content_schema),
+    ("ok.json", "\"eyJhIjoiYiJ9\""),
+  ])
+  assert_eq(
+    @cli.run_cli(["vet", "--json", "d07.json", "ok.json"], e_d07_def.io()),
+    1,
+  )
+  assert_true(e_d07_def.stdout.to_string().contains("\"kind\":\"InvalidArg\""))
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--content-assertion", "d07.json", "ok.json"],
+      e_d07_def.io(),
+    ),
+    0,
+  )
+  let e_d07_bad = MockEnv::new(files=[
+    ("d07.json", d07_content_schema),
+    ("bad.json", "\"not-base64!\""),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--content-assertion", "--json", "d07.json", "bad.json"],
+      e_d07_bad.io(),
+    ),
+    1,
+  )
+  assert_true(
+    e_d07_bad.stdout.to_string().contains("\"kind\":\"ValueConflict\""),
+  )
+
+  // 5. import-schema explicit non-lossless InvalidArg message
+  for
+    sch in [
+      "{\"contentEncoding\":\"base64\"}", "{\"contentMediaType\":\"application/json\"}",
+      "{\"contentSchema\":{\"type\":\"object\"}}",
+    ] {
+    let e_imp = MockEnv::new(files=[("s.json", sch)])
+    assert_eq(@cli.run_cli(["import-schema", "s.json"], e_imp.io()), 1)
+    let err = e_imp.stderr.to_string()
+    assert_true(err.contains("lossless static CUE AST"))
+    assert_true(err.contains("vet --schema-format json-schema"))
+  }
+}
