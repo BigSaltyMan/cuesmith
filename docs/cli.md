@@ -139,7 +139,7 @@ cuesmith trim [--diff] [--check] [-w|--write] [INPUTS...]
 
 ### `cuesmith import-schema`
 
-Import a JSON Schema (Draft-07 or Draft 2020-12, including lossless base-10 `Decimal` numeric bounds/`multipleOf`, Draft 2020-12 `dependentRequired`/`dependentSchemas`, Draft-07 `dependencies`, `if`/`then`/`else` conditionals, and explicit offline cross-document `$ref`/`$dynamicRef`) into a canonical, self-contained CUE definition. Fails closed with exit code `1` on unknown dialects, `unevaluatedProperties`/`unevaluatedItems` (use `cuesmith vet --schema-format json-schema` for direct validation), unmapped external/dangling `$ref`s, unguarded `$ref` cycles, or malformed JSON. See [`docs/language-support.md`](./language-support.md) for the exact compatibility matrix.
+Import a JSON Schema (Draft-07 or Draft 2020-12, including lossless base-10 `Decimal` numeric bounds/`multipleOf`, Draft 2020-12 `dependentRequired`/`dependentSchemas`, Draft-07 `dependencies`, `if`/`then`/`else` conditionals, built-in offline official Draft-07/2020-12 meta-schemas, and explicit offline cross-document `$ref`/`$dynamicRef`) into a canonical, self-contained CUE definition. Fails closed with exit code `1` on unknown dialects, `unevaluatedProperties`/`unevaluatedItems` (use `cuesmith vet --schema-format json-schema` for direct validation), unmapped external/dangling `$ref`s, unguarded `$ref` cycles, or malformed JSON. See [`docs/language-support.md`](./language-support.md) for the exact compatibility matrix.
 
 ```text
 cuesmith import-schema [-d|--def NAME] [-o|--out FILE] [--schema-resource URI=PATH ...] [--schema-resource-map FILE.json ...] <SCHEMA.json | ->

@@ -4552,10 +4552,11 @@ test "direct vet_json_schema_with_config unevaluatedItems and upfront/budget/sep
   }
   match
     @codec.vet_json_schema_with_config(
-      "{\"$vocabulary\":{\"https://example.com/v\":true}}", "1", cfg,
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$vocabulary\":{\"https://example.com/v\":true}}",
+      "1", cfg,
     ) {
     Err(errs) => assert_eq(errs[0].kind, InvalidArg)
-    Ok(_) => fail("expected InvalidArg on $vocabulary")
+    Ok(_) => fail("expected InvalidArg on $vocabulary in Draft-07")
   }
   match
     @codec.vet_json_schema_with_config(
@@ -5385,5 +5386,296 @@ test "Wave 3 fail-closed security, unguarded cross-doc cycles, lazy catalog, and
     ) {
     Err(errs) => assert_eq(errs[0].kind, InvalidArg)
     Ok(_) => fail("expected InvalidArg on external_resources key with fragment")
+  }
+}
+
+///|
+test "Wave 4 offline built-in Draft-07 and Draft 2020-12 meta-schemas without external_resources" {
+  let cfg = @eval.EvalConfig::default()
+
+  // 1. Draft-07 definitions.json / ref.json G07 style (`http://` and `https://`)
+  let d7_http =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "$ref": "http://json-schema.org/draft-07/schema#"
+    #|}
+  let d7_https =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "$ref": "https://json-schema.org/draft-07/schema#"
+    #|}
+  for s in [d7_http, d7_https] {
+    match @codec.import_json_schema(s) {
+      Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
+      Err(errs) =>
+        fail("Draft-07 offline meta-schema import failed: \{errs[0].message}")
+    }
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s, "{\"definitions\":{\"foo\":{\"type\":\"integer\"}}}", cfg,
+      )
+      is Ok(_),
+    )
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s, "{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"a\"]}",
+        cfg,
+      )
+      is Ok(_),
+    )
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s, "{\"definitions\":{\"foo\":{\"type\":1}}}", cfg,
+      )
+      is Err(_),
+    )
+    assert_true(
+      @codec.vet_json_schema_with_config(s, "{\"minLength\":-1}", cfg) is Err(_),
+    )
+  }
+
+  // Both http:// and https:// Draft-07 meta-schema refs in the same schema (both orders)
+  let d7_both_1 =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "s": {"$ref": "http://json-schema.org/draft-07/schema#"},
+    #|    "n": {"$ref": "https://json-schema.org/draft-07/schema#/definitions/nonNegativeInteger"}
+    #|  }
+    #|}
+  let d7_both_2 =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "s": {"$ref": "https://json-schema.org/draft-07/schema#"},
+    #|    "n": {"$ref": "http://json-schema.org/draft-07/schema#/definitions/nonNegativeInteger"}
+    #|  }
+    #|}
+  for s in [d7_both_1, d7_both_2] {
+    match @codec.import_json_schema(s) {
+      Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
+      Err(errs) =>
+        fail("Draft-07 http+https dual ref import failed: \{errs[0].message}")
+    }
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s, "{\"s\":{\"type\":\"string\"},\"n\":0}", cfg,
+      )
+      is Ok(_),
+    )
+    assert_true(
+      @codec.vet_json_schema_with_config(s, "{\"s\":{\"type\":1},\"n\":0}", cfg)
+      is Err(_),
+    )
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s, "{\"s\":{\"type\":\"string\"},\"n\":-1}", cfg,
+      )
+      is Err(_),
+    )
+  }
+
+  // 2. Draft 2020-12 defs.json / ref.json G06 style + all 9 official documents
+  let d20_root =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$ref": "https://json-schema.org/draft/2020-12/schema"
+    #|}
+  match @codec.import_json_schema(d20_root) {
+    Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
+    Err(errs) =>
+      fail(
+        "Draft 2020-12 offline meta-schema import failed: \{errs[0].message}",
+      )
+  }
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d20_root, "{\"$defs\":{\"foo\":{\"type\":\"integer\"}},\"properties\":{\"x\":{\"$ref\":\"#/$defs/foo\"}}}",
+      cfg,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d20_root, "{\"$defs\":{\"foo\":{\"type\":1}}}", cfg,
+    )
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d20_root, "{\"properties\":{\"a\":{\"minLength\":-1}}}", cfg,
+    )
+    is Err(_),
+  )
+
+  // Every individual 2020-12 vocabulary meta-schema URI resolves offline
+  for
+    sub_uri in [
+      "https://json-schema.org/draft/2020-12/meta/core", "https://json-schema.org/draft/2020-12/meta/applicator",
+      "https://json-schema.org/draft/2020-12/meta/unevaluated", "https://json-schema.org/draft/2020-12/meta/validation",
+      "https://json-schema.org/draft/2020-12/meta/meta-data", "https://json-schema.org/draft/2020-12/meta/format-annotation",
+      "https://json-schema.org/draft/2020-12/meta/format-assertion", "https://json-schema.org/draft/2020-12/meta/content",
+    ] {
+    let sub_schema = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"\{sub_uri}\"}"
+    match @codec.import_json_schema(sub_schema) {
+      Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
+      Err(errs) =>
+        fail(
+          "Draft 2020-12 vocab meta-schema `\{sub_uri}` import failed: \{errs[0].message}",
+        )
+    }
+    assert_true(
+      @codec.vet_json_schema_with_config(sub_schema, "{}", cfg) is Ok(_),
+    )
+  }
+
+  // 3. Explicit caller external_resources override MUST win over built-in meta-schema
+  let override_map : Map[String, String] = Map([
+    (
+      "https://json-schema.org/draft/2020-12/schema", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"string\"}",
+    ),
+    (
+      "http://json-schema.org/draft-07/schema", "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"integer\"}",
+    ),
+  ])
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d20_root,
+      "\"hello\"",
+      cfg,
+      external_resources=override_map,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d20_root,
+      "{}",
+      cfg,
+      external_resources=override_map,
+    )
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d7_http,
+      "42",
+      cfg,
+      external_resources=override_map,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d7_http,
+      "{}",
+      cfg,
+      external_resources=override_map,
+    )
+    is Err(_),
+  )
+  match @codec.import_json_schema(d20_root, external_resources=override_map) {
+    Ok(cue_src) => {
+      assert_true(@syntax.parse_file(cue_src) is Ok(_))
+      assert_true(cue_src.contains("string"))
+    }
+    Err(errs) =>
+      fail(
+        "expected caller external_resources override import to succeed: \{errs[0].message}",
+      )
+  }
+}
+
+///|
+test "Wave 4 Draft 2020-12 $vocabulary validation and fail-closed security checks" {
+  let cfg = @eval.EvalConfig::default()
+
+  // 1. Valid Draft 2020-12 $vocabulary object-of-booleans (non-asserting on data)
+  let valid_vocab =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    #|    "urn:example:optional-vocab": false
+    #|  },
+    #|  "type": "string"
+    #|}
+  match @codec.import_json_schema(valid_vocab) {
+    Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
+    Err(errs) => fail("valid $vocabulary import failed: \{errs[0].message}")
+  }
+  assert_true(
+    @codec.vet_json_schema_with_config(valid_vocab, "\"ok\"", cfg) is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(valid_vocab, "123", cfg) is Err(_),
+  )
+
+  // 2. Invalid $vocabulary shapes & Draft-07 rejection -> InvalidArg
+  let invalid_vocabs = [
+    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":[]}",
+    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":\"bad\"}",
+    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://example.com/v\":\"yes\"}}",
+    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://example.com/v\":1}}",
+    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"relative/vocab\":true}}",
+    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"\":true}}",
+    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"not a uri\":true}}",
+  ]
+  for s in invalid_vocabs {
+    match @codec.import_json_schema(s) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+      Ok(_) => fail("expected InvalidArg for invalid $vocabulary: \{s}")
+    }
+    match @codec.vet_json_schema_with_config(s, "\"ok\"", cfg) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+      Ok(_) => fail("expected InvalidArg in vet for invalid $vocabulary: \{s}")
+    }
+  }
+
+  let d7_vocab = "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true}}"
+  match @codec.import_json_schema(d7_vocab) {
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_true(
+        errs[0].message.contains(
+          "is a Draft 2020-12 keyword and is not supported in Draft-07",
+        ),
+      )
+    }
+    Ok(_) => fail("expected InvalidArg for $vocabulary in Draft-07")
+  }
+  match @codec.vet_json_schema_with_config(d7_vocab, "{}", cfg) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) => fail("expected InvalidArg in vet for $vocabulary in Draft-07")
+  }
+
+  // 3. Unknown custom $schema URI (e.g. vocabulary.json custom metaschema) stays fail-closed
+  let custom_dialect = "{\"$schema\":\"http://localhost:1234/draft2020-12/metaschema-no-validation.json\",\"minimum\":5}"
+  match @codec.import_json_schema(custom_dialect) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) => fail("expected InvalidArg for unknown custom $schema")
+  }
+  match @codec.vet_json_schema_with_config(custom_dialect, "1", cfg) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) => fail("expected InvalidArg in vet for unknown custom $schema")
+  }
+
+  // 4. Unmapped remote URI & unmapped file:/// URI stay fail-closed with InvalidArg
+  for
+    unmapped in [
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"https://example.com/unknown.json\"}",
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"http://localhost:1234/missing.json\"}",
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"file:///tmp/secret.json\"}",
+    ] {
+    match @codec.import_json_schema(unmapped) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+      Ok(_) => fail("expected InvalidArg for unmapped URI: \{unmapped}")
+    }
+    match @codec.vet_json_schema_with_config(unmapped, "{}", cfg) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+      Ok(_) => fail("expected InvalidArg in vet for unmapped URI: \{unmapped}")
+    }
   }
 }

@@ -3662,19 +3662,34 @@ fn load_external_resource(
   if store.loaded_docs.contains(retrieval_uri) {
     return
   }
-  let ext_src = match store.external_sources.get(retrieval_uri) {
-    Some(s) => s
-    None => {
-      raise_schema_err(
-        err_path,
-        InvalidArg,
-        "external resource `\{retrieval_uri}` is not in external_resources",
-        span~,
-      )
-      ""
-    }
+  let (ext_src, is_builtin) = match store.external_sources.get(retrieval_uri) {
+    Some(s) => (s, false)
+    None =>
+      match lookup_builtin_metaschema(retrieval_uri) {
+        Some(s) => (s, true)
+        None => {
+          raise_schema_err(
+            err_path,
+            InvalidArg,
+            "external resource `\{retrieval_uri}` is not in external_resources",
+            span~,
+          )
+          ("", false)
+        }
+      }
   }
-  store.charge_source_bytes(ext_src, budget)
+  if is_builtin &&
+    retrieval_uri == "https://json-schema.org/draft-07/schema" &&
+    store.resources.contains("http://json-schema.org/draft-07/schema") {
+    store.retrieval_aliases[retrieval_uri] = "http://json-schema.org/draft-07/schema"
+    store.doc_dialects[retrieval_uri] = Draft07
+    store.doc_root_resource[retrieval_uri] = "http://json-schema.org/draft-07/schema"
+    store.loaded_docs[retrieval_uri] = true
+    return
+  }
+  if !is_builtin {
+    store.charge_source_bytes(ext_src, budget)
+  }
   let ext_node = parse_strict_json_schema_no_byte_check(ext_src, budget)
   let ext_dialect = match ext_node {
     JBool(_, _) => ref_dialect
@@ -3844,7 +3859,10 @@ fn resolve_schema_reference_in(
   let target_res = match store.resources.get(target_res_uri) {
     Some(r) => r
     None =>
-      if store.external_sources.contains(raw_target_uri) &&
+      if (
+          store.external_sources.contains(raw_target_uri) ||
+          lookup_builtin_metaschema(raw_target_uri) is Some(_)
+        ) &&
         !store.loaded_docs.contains(raw_target_uri) {
         load_external_resource(
           store, raw_target_uri, current_dialect, err_path, span, budget,
@@ -4723,7 +4741,8 @@ fn is_supported_schema_keyword(
     | "maxContains"
     | "$anchor"
     | "$dynamicAnchor"
-    | "$dynamicRef" => dialect == Draft2020_12
+    | "$dynamicRef"
+    | "$vocabulary" => dialect == Draft2020_12
     "unevaluatedProperties" | "unevaluatedItems" =>
       dialect == Draft2020_12 && allow_unevaluated
     "additionalItems" | "dependencies" => dialect == Draft07
@@ -5014,7 +5033,8 @@ fn SchemaImporter::compile_schema(
         | "maxContains"
         | "$anchor"
         | "$dynamicAnchor"
-        | "$dynamicRef" =>
+        | "$dynamicRef"
+        | "$vocabulary" =>
           "`\{kw}` is a Draft 2020-12 keyword and is not supported in Draft-07"
         "unevaluatedProperties" | "unevaluatedItems" =>
           if self.current_dialect == Draft07 {
@@ -5063,6 +5083,52 @@ fn SchemaImporter::compile_schema(
             )
         }
       "$defs" | "definitions" => () // already validated above
+      "$vocabulary" =>
+        match kw_val {
+          JObject(vocab_entries, _, _) =>
+            for ve in vocab_entries {
+              match self.budget.consume_step() {
+                Err(e) =>
+                  raise SchemaError(
+                    @eval.CueError::new(ResourceLimit, e.message()),
+                  )
+                Ok(_) => ()
+              }
+              let (vocab_uri, vocab_req) = ve
+              let vpath = push_path(kw_path, vocab_uri)
+              let parsed_vocab = parse_uri_ref(
+                vocab_uri,
+                vpath,
+                kw_val.span(),
+                self.budget,
+              )
+              if parsed_vocab.scheme is None {
+                raise_schema_err(
+                  vpath,
+                  InvalidArg,
+                  "`$vocabulary` key `\{vocab_uri}` must be a valid URI with a scheme",
+                  span=kw_val.span(),
+                )
+              }
+              match vocab_req {
+                JBool(_, _) => ()
+                _ =>
+                  raise_schema_err(
+                    vpath,
+                    InvalidArg,
+                    "`$vocabulary` entry `\{vocab_uri}` value must be a boolean",
+                    span=vocab_req.span(),
+                  )
+              }
+            }
+          _ =>
+            raise_schema_err(
+              kw_path,
+              InvalidArg,
+              "`$vocabulary` must be a JSON object",
+              span=kw_val.span(),
+            )
+        }
       "nullable" if self.allow_openapi_nullable =>
         match kw_val {
           JBool(_, _) => ()

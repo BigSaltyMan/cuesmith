@@ -183,6 +183,7 @@ priv struct Evaluator {
   mut next_template_id : Int32
   active_keys : Array[(Int32, String)]
   mut min_cycle_depth : Int32
+  mut optional_cycle_depth : Int32
   deferred_opt_templates : Map[Int32, Array[DeferredOptField]]
   aliased_raw_patterns : Map[Int32, Array[RawPattern]]
 }
@@ -208,6 +209,7 @@ fn Evaluator::new_with_config_and_budget(
     next_template_id: 1,
     active_keys: [],
     min_cycle_depth: -1,
+    optional_cycle_depth: 0,
     deferred_opt_templates: Map([]),
     aliased_raw_patterns: Map([]),
   }
@@ -2962,6 +2964,230 @@ fn has_cycle_error(errs : Array[CueError]) -> Bool {
 }
 
 ///|
+priv enum OptionalCycleScan {
+  NoCycle
+  DeferredCycle
+  HasResourceLimit(Array[CueError])
+}
+
+///|
+/// Scans a field value produced while evaluating an optional field inside an
+/// active definition. Always inspects the entire bounded subtree before
+/// reporting `DeferredCycle` so any nested `ResourceLimit` fails closed
+/// immediately.
+fn Evaluator::inspect_optional_cycle(
+  self : Evaluator,
+  v : Value,
+) -> OptionalCycleScan {
+  match v {
+    Bottom(errs) =>
+      match first_resource_limit_error(errs) {
+        Some(rl) => HasResourceLimit([rl])
+        None => if has_cycle_error(errs) { DeferredCycle } else { NoCycle }
+      }
+    Top
+    | Null
+    | BoolKind
+    | Bool(_)
+    | NumKind(_)
+    | Int(_)
+    | Float(_)
+    | StringKind(_, _)
+    | String(_)
+    | BytesKind(_)
+    | Bytes(_) => NoCycle
+    Struct(_) | List(_) | Disjunction(_) | Constrained(_, _) => {
+      match self.budget.consume_step() {
+        Err(e) =>
+          return HasResourceLimit([CueError::new(ResourceLimit, e.message())])
+        Ok(_) => ()
+      }
+      match self.budget.enter_depth() {
+        Err(e) =>
+          return HasResourceLimit([CueError::new(ResourceLimit, e.message())])
+        Ok(_) => ()
+      }
+      let mut saw_cycle = false
+      let check = fn(child : Value) -> Array[CueError]? {
+        match self.inspect_optional_cycle(child) {
+          HasResourceLimit(errs) => Some(errs)
+          DeferredCycle => {
+            saw_cycle = true
+            None
+          }
+          NoCycle => None
+        }
+      }
+      let rl_opt : Array[CueError]? = match v {
+        Struct(s) => {
+          let mut rl : Array[CueError]? = None
+          for f in s.fields {
+            rl = check(f.value)
+            if rl is Some(_) {
+              break
+            }
+          }
+          if rl is None {
+            for p in s.patterns {
+              rl = check(p.key_constraint)
+              if rl is Some(_) {
+                break
+              }
+              rl = check(p.value_constraint)
+              if rl is Some(_) {
+                break
+              }
+            }
+          }
+          if rl is None {
+            for r in s.closed_rules {
+              for pat in r.patterns {
+                rl = check(pat)
+                if rl is Some(_) {
+                  break
+                }
+              }
+              if rl is Some(_) {
+                break
+              }
+            }
+          }
+          rl
+        }
+        List(l) => {
+          let mut rl : Array[CueError]? = None
+          for elem in l.elems {
+            rl = check(elem)
+            if rl is Some(_) {
+              break
+            }
+          }
+          if rl is None {
+            match l.tail {
+              Some(t) => rl = check(t)
+              None => ()
+            }
+          }
+          rl
+        }
+        Disjunction(d) => {
+          let mut rl : Array[CueError]? = None
+          for item in d.items {
+            rl = check(item.value)
+            if rl is Some(_) {
+              break
+            }
+          }
+          rl
+        }
+        Constrained(inner, cs) => {
+          let mut rl = check(inner)
+          if rl is None {
+            for c in cs {
+              match c {
+                MatchN(count_c, pats) => {
+                  rl = check(count_c)
+                  if rl is Some(_) {
+                    break
+                  }
+                  for p in pats {
+                    rl = check(p)
+                    if rl is Some(_) {
+                      break
+                    }
+                  }
+                }
+                Builtin(_, _, args) =>
+                  for arg in args {
+                    rl = check(arg)
+                    if rl is Some(_) {
+                      break
+                    }
+                  }
+              }
+              if rl is Some(_) {
+                break
+              }
+            }
+          }
+          rl
+        }
+        _ => None
+      }
+      self.budget.leave_depth()
+      match rl_opt {
+        Some(errs) => HasResourceLimit(errs)
+        None => if saw_cycle { DeferredCycle } else { NoCycle }
+      }
+    }
+  }
+}
+
+///|
+fn Evaluator::eval_field_rhs_for_constraint(
+  self : Evaluator,
+  constraint : @syntax.FieldConstraint,
+  field_name : String,
+  eval_fn : () -> Value,
+) -> Value {
+  if constraint == Optional {
+    let track_cycle = self.has_active_def()
+    if track_cycle {
+      self.optional_cycle_depth += 1
+    }
+    let (ov, trapped) = self.budget.with_matcher_fatal_trap(eval_fn)
+    if track_cycle {
+      self.optional_cycle_depth -= 1
+    }
+    self.budget.mark_deferred_matcher_fatal(ov, trapped)
+  } else {
+    let (nv, trapped) = self.budget.with_matcher_fatal_trap(eval_fn)
+    if !trapped.is_empty() {
+      self.budget.record_matcher_fatal(
+        prefix_trapped_fatal(trapped, field_name),
+      )
+    }
+    nv
+  }
+}
+
+///|
+fn Evaluator::push_evaluated_field(
+  self : Evaluator,
+  local_fields : Array[StructField],
+  local_deferred : Array[DeferredOptField],
+  name : String,
+  kind : @syntax.IdentKind,
+  constraint : @syntax.FieldConstraint,
+  v : Value,
+  entries_fn : () -> Array[FieldEntry],
+) -> Result[Unit, Value] {
+  match v {
+    Bottom(verrs) if has_resource_limit_error(verrs) =>
+      return Err(Bottom(verrs))
+    _ => ()
+  }
+  if constraint == Optional && self.has_active_def() {
+    match self.inspect_optional_cycle(v) {
+      HasResourceLimit(verrs) => return Err(Bottom(verrs))
+      DeferredCycle => {
+        local_deferred.push({
+          name,
+          kind,
+          entries: entries_fn(),
+          owner_pkg_id: self.current_pkg_id,
+        })
+        local_fields.push({ name, kind, constraint, value: Top, })
+        return Ok(())
+      }
+      NoCycle => ()
+    }
+  }
+  local_fields.push({ name, kind, constraint, value: v, })
+  Ok(())
+}
+
+///|
 fn Evaluator::eval_embed_entry(
   self : Evaluator,
   scope : Scope,
@@ -4528,51 +4754,33 @@ fn Evaluator::eval_struct_decls_raw(
               Some(fg) if pkg_scope is None => fg.constraint
               _ => decl_constraint
             }
-            let v = if constraint == Optional {
-              let (ov, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-                match fg_opt {
-                  Some(fg) =>
-                    self.eval_field_group(lookup_field_scope, fg, Some(span))
-                  None => self.eval_expr_in_scope(dscope, rhs)
-                }
-              })
-              self.budget.mark_deferred_matcher_fatal(ov, trapped)
-            } else {
-              let (nv, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-                match fg_opt {
-                  Some(fg) =>
-                    self.eval_field_group(lookup_field_scope, fg, Some(span))
-                  None => self.eval_expr_in_scope(dscope, rhs)
-                }
-              })
-              if !trapped.is_empty() {
-                self.budget.record_matcher_fatal(
-                  prefix_trapped_fatal(trapped, name),
-                )
+            let v = self.eval_field_rhs_for_constraint(constraint, name, fn() {
+              match fg_opt {
+                Some(fg) =>
+                  self.eval_field_group(lookup_field_scope, fg, Some(span))
+                None => self.eval_expr_in_scope(dscope, rhs)
               }
-              nv
-            }
-            match v {
-              Bottom(verrs) if has_resource_limit_error(verrs) => {
+            })
+            match
+              self.push_evaluated_field(
+                local_fields,
+                local_deferred,
+                name,
+                kind,
+                constraint,
+                v,
+                fn() {
+                  match fg_opt {
+                    Some(fg) => fg.entries.copy()
+                    None => [{ scope: dscope, expr: rhs, }]
+                  }
+                },
+              ) {
+              Err(limit_v) => {
                 self.budget.leave_depth()
-                return Err(Bottom(verrs))
+                return Err(limit_v)
               }
-              Bottom(verrs) if constraint == Optional &&
-                has_cycle_error(verrs) &&
-                self.has_active_def() => {
-                let entries = match fg_opt {
-                  Some(fg) => fg.entries.copy()
-                  None => [{ scope: dscope, expr: rhs, }]
-                }
-                local_deferred.push({
-                  name,
-                  kind,
-                  entries,
-                  owner_pkg_id: self.current_pkg_id,
-                })
-                local_fields.push({ name, kind, constraint, value: Top, })
-              }
-              _ => local_fields.push({ name, kind, constraint, value: v, })
+              Ok(_) => ()
             }
           } else if pkg_scope is Some(_) {
             match find_field_index(local_fields, kind, name) {
@@ -4619,35 +4827,27 @@ fn Evaluator::eval_struct_decls_raw(
                   errs = merge_errors(errs, kerrs)
                 }
                 String(dyn_name) => {
-                  let v = if first.constraint == Optional {
-                    let (ov, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-                      self.eval_expr_in_scope(dscope, rhs)
-                    })
-                    self.budget.mark_deferred_matcher_fatal(ov, trapped)
-                  } else {
-                    let (nv, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-                      self.eval_expr_in_scope(dscope, rhs)
-                    })
-                    if !trapped.is_empty() {
-                      self.budget.record_matcher_fatal(
-                        prefix_trapped_fatal(trapped, dyn_name),
-                      )
-                    }
-                    nv
-                  }
-                  match v {
-                    Bottom(verrs) if has_resource_limit_error(verrs) => {
+                  let v = self.eval_field_rhs_for_constraint(
+                    first.constraint,
+                    dyn_name,
+                    fn() { self.eval_expr_in_scope(dscope, rhs) },
+                  )
+                  match
+                    self.push_evaluated_field(
+                      local_fields,
+                      local_deferred,
+                      dyn_name,
+                      Regular,
+                      first.constraint,
+                      v,
+                      fn() { [{ scope: dscope, expr: rhs, }] },
+                    ) {
+                    Err(limit_v) => {
                       self.budget.leave_depth()
-                      return Err(Bottom(verrs))
+                      return Err(limit_v)
                     }
-                    _ => ()
+                    Ok(_) => ()
                   }
-                  local_fields.push({
-                    name: dyn_name,
-                    kind: Regular,
-                    constraint: first.constraint,
-                    value: v,
-                  })
                 }
                 _ => {
                   let kind = if is_concrete_value(key_val) {
@@ -4676,35 +4876,27 @@ fn Evaluator::eval_struct_decls_raw(
                   errs = merge_errors(errs, kerrs)
                 }
                 String(dyn_name) => {
-                  let v = if first.constraint == Optional {
-                    let (ov, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-                      self.eval_expr_in_scope(dscope, rhs)
-                    })
-                    self.budget.mark_deferred_matcher_fatal(ov, trapped)
-                  } else {
-                    let (nv, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-                      self.eval_expr_in_scope(dscope, rhs)
-                    })
-                    if !trapped.is_empty() {
-                      self.budget.record_matcher_fatal(
-                        prefix_trapped_fatal(trapped, dyn_name),
-                      )
-                    }
-                    nv
-                  }
-                  match v {
-                    Bottom(verrs) if has_resource_limit_error(verrs) => {
+                  let v = self.eval_field_rhs_for_constraint(
+                    first.constraint,
+                    dyn_name,
+                    fn() { self.eval_expr_in_scope(dscope, rhs) },
+                  )
+                  match
+                    self.push_evaluated_field(
+                      local_fields,
+                      local_deferred,
+                      dyn_name,
+                      Regular,
+                      first.constraint,
+                      v,
+                      fn() { [{ scope: dscope, expr: rhs, }] },
+                    ) {
+                    Err(limit_v) => {
                       self.budget.leave_depth()
-                      return Err(Bottom(verrs))
+                      return Err(limit_v)
                     }
-                    _ => ()
+                    Ok(_) => ()
                   }
-                  local_fields.push({
-                    name: dyn_name,
-                    kind: Regular,
-                    constraint: first.constraint,
-                    value: v,
-                  })
                 }
                 _ =>
                   errs = merge_errors(errs, [
@@ -6625,6 +6817,7 @@ fn Evaluator::eval_disjunction_expr(
     Ok(_) => ()
   }
   let items : Array[Disjunct] = []
+  let mut cycle_errs : Array[CueError] = []
   for pair in branches {
     let (is_default, br_expr) = pair
     let (v, trapped) = self.budget.with_matcher_fatal_trap(fn() {
@@ -6636,10 +6829,22 @@ fn Evaluator::eval_disjunction_expr(
       return Bottom(fatal)
     }
     match v {
-      Bottom(errs) if has_resource_limit_error(errs) => return Bottom(errs)
+      Bottom(errs) => {
+        if has_resource_limit_error(errs) {
+          return Bottom(errs)
+        }
+        if self.optional_cycle_depth > 0 &&
+          self.has_active_def() &&
+          has_cycle_error(errs) {
+          cycle_errs = merge_errors(cycle_errs, errs)
+        }
+      }
       _ => ()
     }
     items.push({ value: v, is_default, })
+  }
+  if !cycle_errs.is_empty() {
+    return Bottom(cycle_errs)
   }
   make_disjunction(items, self.budget)
 }

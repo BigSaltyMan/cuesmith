@@ -2579,3 +2579,389 @@ test "eval_package_graph_with_config: blocks hidden fields in patterns, aliased 
   assert_true(stdlib_as_val.is_bottom())
   assert_eq(stdlib_as_val.errors()[0].kind, InvalidOp)
 }
+
+///|
+test "wave 4: recursive optional-field cycle deferral for structured Draft-07 and cross-def meta-schemas" {
+  let list_pkg_resolver = fn(
+    pkg : String,
+    name : String,
+    args : Array[@eval.Value],
+    budget : @eval.EvalBudget,
+  ) -> @eval.Value? {
+    match (pkg, name) {
+      ("list", "MinItems") =>
+        Some(
+          @eval.make_constrained(
+            Top,
+            [@eval.ValidatorConstraint::Builtin("list", "MinItems", args)],
+            budget,
+          ),
+        )
+      ("list", "MatchN") =>
+        Some(
+          @eval.make_constrained(
+            Top,
+            [@eval.ValidatorConstraint::Builtin("list", "MatchN", args)],
+            budget,
+          ),
+        )
+      _ => None
+    }
+  }
+  let list_validator_resolver = fn(
+    pkg : String,
+    name : String,
+    args : Array[@eval.Value],
+    candidate : @eval.Value,
+    budget : @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult {
+    match (pkg, name) {
+      ("list", "MinItems") =>
+        match (args, candidate) {
+          ([Int(min_n)], List(l)) =>
+            if l.tail is Some(_) {
+              Pending
+            } else if BigInt::from_int(l.elems.length()) >= min_n {
+              Pass
+            } else {
+              Fail([
+                @eval.CueError::new(
+                  BoundsConflict,
+                  "list length \{l.elems.length()} is less than MinItems(\{min_n.to_string()})",
+                ),
+              ])
+            }
+          ([Int(_)], Top) => Pending
+          _ => Fail([@eval.CueError::new(TypeConflict, "expected list")])
+        }
+      ("list", "MatchN") =>
+        match (args, candidate) {
+          ([count_v, List(pats)], List(l)) =>
+            if l.tail is Some(_) {
+              Pending
+            } else {
+              let mut matched = 0
+              for elem in l.elems {
+                let mut ok_elem = false
+                for pat in pats.elems {
+                  let u = @eval.unify(elem, pat, budget)
+                  if !u.is_bottom() && @eval.collect_errors(u).is_empty() {
+                    ok_elem = true
+                    break
+                  }
+                }
+                if ok_elem {
+                  matched += 1
+                }
+              }
+              let cnt_u = @eval.unify(
+                Int(BigInt::from_int(matched)),
+                count_v,
+                budget,
+              )
+              if cnt_u.is_bottom() {
+                Fail([
+                  @eval.CueError::new(
+                    ValueConflict,
+                    "list.MatchN matched \{matched} elements",
+                  ),
+                ])
+              } else {
+                Pass
+              }
+            }
+          _ => Pending
+        }
+      _ => Unknown
+    }
+  }
+  let cfg = @eval.EvalConfig::new(
+    pkg_resolver=list_pkg_resolver,
+    validator_resolver=list_validator_resolver,
+  )
+  let check_concrete = fn(
+    schema_src : String,
+    def_name : String,
+    data_src : String,
+  ) -> Result[@eval.Value, Array[@eval.CueError]] {
+    let sf = @syntax.parse_file(schema_src).unwrap()
+    let sess = match @eval.SchemaSession::from_file(sf, cfg).validate_schema() {
+      Err(errs) => return Err(errs)
+      Ok(s) => s
+    }
+    let def_sess = match sess.select_def(def_name, Def) {
+      Err(errs) => return Err(errs)
+      Ok(s) => s
+    }
+    let de = @syntax.parse_expr(data_src).unwrap()
+    let concrete = def_sess.unify_expr(de).resolve_for_concrete()
+    let errs = @eval.collect_errors(concrete)
+    if !errs.is_empty() {
+      return Err(errs)
+    }
+    match @eval.is_deeply_concrete(concrete, def_sess.budget()) {
+      Ok(true) => Ok(concrete)
+      Ok(false) =>
+        Err([@eval.CueError::new(Incomplete, "expected deeply concrete value")])
+      Err(rl) => Err([rl])
+    }
+  }
+
+  // 1. Exact Draft-07 meta-schema recursive #Def shape with #schemaArray
+  let draft7_schema =
+    #|import "list"
+    #|#Def: bool | close({
+    #|  additionalProperties?: #Def
+    #|  definitions?: {
+    #|    [string]: #Def
+    #|  }
+    #|  properties?: {
+    #|    [string]: #Def
+    #|  }
+    #|  items?: matchN(>=1, [#Def, #schemaArray])
+    #|  allOf?: #schemaArray
+    #|  not?: #Def
+    #|  type?: string | [...string]
+    #|})
+    #|#schemaArray: [...#Def] & list.MinItems(1)
+  for
+    ok_data in [
+      "true", "{}", "{ definitions: { foo: { type: \"integer\" } } }", "{ definitions: { foo: { properties: { bar: { type: \"string\" } } } } }",
+      "{ definitions: { foo: { items: [{ additionalProperties: { type: \"boolean\" } }] } } }",
+      "{ items: { definitions: { nested: { allOf: [{ not: false }] } } } }",
+    ] {
+    match check_concrete(draft7_schema, "#Def", ok_data) {
+      Ok(_) => ()
+      Err(errs) =>
+        fail(
+          "expected Draft-07 instance \{ok_data} to pass, got \{errs[0].message}",
+        )
+    }
+  }
+
+  // Reversed declaration order (#schemaArray before #Def) and selecting #schemaArray directly
+  let draft7_reversed =
+    #|import "list"
+    #|#schemaArray: [...#Def] & list.MinItems(1)
+    #|#Def: bool | close({
+    #|  definitions?: {
+    #|    [string]: #Def
+    #|  }
+    #|  items?: matchN(>=1, [#Def, #schemaArray])
+    #|})
+  match
+    check_concrete(
+      draft7_reversed, "#schemaArray", "[{ definitions: { a: { items: [true] } } }]",
+    ) {
+    Ok(_) => ()
+    Err(errs) =>
+      fail("expected reversed #schemaArray to pass, got \{errs[0].message}")
+  }
+
+  // Invalid Draft-07 instances at depth 1, 2, 3 must fail with conflict, never CycleError
+  for
+    bad_case in [
+      (
+        "{ definitions: { foo: { type: 1 } } }",
+        @eval.CueErrorKind::TypeConflict,
+      ),
+      (
+        "{ definitions: { foo: { properties: { bar: { type: 1 } } } } }",
+        @eval.CueErrorKind::TypeConflict,
+      ),
+      (
+        "{ definitions: { foo: { items: [{ additionalProperties: { type: 1 } }] } } }",
+        @eval.CueErrorKind::ValueConflict,
+      ),
+      ("{ items: [] }", @eval.CueErrorKind::ValueConflict),
+      (
+        "{ definitions: { foo: { unknown_kw: 1 } } }",
+        @eval.CueErrorKind::FieldNotAllowed,
+      ),
+    ] {
+    let (bad_data, expected_kind) = bad_case
+    match check_concrete(draft7_schema, "#Def", bad_data) {
+      Ok(_) => fail("expected \{bad_data} to fail")
+      Err(errs) => {
+        let mut saw_expected = false
+        for e in errs {
+          assert_true(e.kind != CycleError)
+          if e.kind == expected_kind {
+            saw_expected = true
+          }
+        }
+        assert_true(saw_expected)
+      }
+    }
+  }
+  let closed_obj_schema =
+    #|#ObjDef: close({
+    #|  definitions?: {
+    #|    [string]: #ObjDef
+    #|  }
+    #|  type?: string
+    #|})
+  match
+    check_concrete(
+      closed_obj_schema, "#ObjDef", "{ definitions: { foo: { unknown_kw: 1 } } }",
+    ) {
+    Ok(_) => fail("expected unknown_kw to fail closedness")
+    Err(errs) => assert_eq(errs[0].kind, FieldNotAllowed)
+  }
+
+  // 2. Cross-definition mutual recursion (#Meta = #Core & #App, {#Core, #App}, and #Core <-> #App)
+  let mutual_schema =
+    #|#Meta: #Core & #App
+    #|#Core: {
+    #|  $defs?: {
+    #|    [string]: #Meta
+    #|  }
+    #|  type?: string
+    #|  ...
+    #|}
+    #|#App: {
+    #|  properties?: {
+    #|    [string]: #Meta
+    #|  }
+    #|  allOf?: [...#Meta]
+    #|  ...
+    #|}
+  for
+    ok_mutual in [
+      "{}", "{ $defs: { a: { type: \"string\" } } }", "{ properties: { p: { allOf: [{ type: \"integer\" }] } } }",
+      "{ $defs: { a: { properties: { b: { allOf: [{ $defs: { c: { type: \"boolean\" } } }] } } } } }",
+    ] {
+    match check_concrete(mutual_schema, "#Meta", ok_mutual) {
+      Ok(_) => ()
+      Err(errs) =>
+        fail(
+          "expected mutual recursion \{ok_mutual} to pass, got \{errs[0].message}",
+        )
+    }
+  }
+  let mutual_embed_closed =
+    #|#Meta: {
+    #|  #Core
+    #|  #App
+    #|}
+    #|#Core: {
+    #|  $defs?: {
+    #|    [string]: #Meta
+    #|  }
+    #|  type?: string
+    #|}
+    #|#App: {
+    #|  properties?: {
+    #|    [string]: #Meta
+    #|  }
+    #|  allOf?: [...#Meta]
+    #|}
+  match
+    check_concrete(
+      mutual_embed_closed, "#Meta", "{ $defs: { a: { properties: { b: { allOf: [{ $defs: { c: { type: \"boolean\" } } }] } } } } }",
+    ) {
+    Ok(_) => ()
+    Err(errs) =>
+      fail(
+        "expected closed embed mutual recursion to pass, got \{errs[0].message}",
+      )
+  }
+  match
+    check_concrete(
+      mutual_schema, "#Meta", "{ $defs: { a: { properties: { b: { allOf: [{ $defs: { c: { type: 123 } } }] } } } } }",
+    ) {
+    Ok(_) => fail("expected mutual depth-3 invalid type to fail")
+    Err(errs) => {
+      for e in errs {
+        assert_true(e.kind != CycleError)
+      }
+      assert_eq(errs[0].kind, TypeConflict)
+    }
+  }
+
+  let direct_mutual =
+    #|#Core: {
+    #|  $defs?: {
+    #|    [string]: #App
+    #|  }
+    #|  type?: string
+    #|}
+    #|#App: {
+    #|  properties?: {
+    #|    [string]: #Core
+    #|  }
+    #|}
+  match
+    check_concrete(
+      direct_mutual, "#Core", "{ $defs: { a: { properties: { b: { $defs: { c: { properties: { d: { type: \"ok\" } } } } } } } } }",
+    ) {
+    Ok(_) => ()
+    Err(errs) =>
+      fail("expected direct #Core<->#App to pass, got \{errs[0].message}")
+  }
+
+  // 3. Structured optional cycle wrappers: matchN with non-Bottom items, list.MatchN,
+  //    disjunction with cyclic branch, and dynamic optional field
+  let wrapped_schema =
+    #|import "list"
+    #|#Def: bool | {
+    #|  wrapped_matchn?: matchN(>=1, [{ [string]: #Def }, [...#Def]])
+    #|  list_matchn?: list.MatchN(1, [{ [string]: #Def }, [...#Def]])
+    #|  disj_opt?: #Def | int
+    #|  ("dyn_opt")?: {
+    #|    [string]: #Def
+    #|  }
+    #|  tag?: string
+    #|}
+  match
+    check_concrete(
+      wrapped_schema, "#Def", "{ wrapped_matchn: { a: { tag: \"ok\" } }, list_matchn: [[{ tag: \"x\" }]], disj_opt: { disj_opt: 7 }, dyn_opt: { k: { tag: \"v\" } } }",
+    ) {
+    Ok(_) => ()
+    Err(errs) =>
+      fail("expected wrapped optional cycles to pass, got \{errs[0].message}")
+  }
+  match
+    check_concrete(
+      wrapped_schema, "#Def", "{ disj_opt: { disj_opt: \"bad\" } }",
+    ) {
+    Ok(_) => fail("expected invalid disj_opt to fail")
+    Err(errs) => {
+      for e in errs {
+        assert_true(e.kind != CycleError)
+      }
+      assert_eq(errs[0].kind, TypeConflict)
+    }
+  }
+
+  // 4. True unguarded cycles MUST still return CycleError
+  for
+    bad_cycle_src in [
+      "#Bad: #Bad", "a: b\nb: a", "#Req: { next!: #Req }", "#Req: { next!: #Req }\nx: #Req",
+      "#Bad: #Bad\nx: #Bad",
+    ] {
+    let res = @eval.eval_source(bad_cycle_src)
+    let errs = @eval.collect_errors(res)
+    assert_false(errs.is_empty())
+    assert_eq(errs[0].kind, CycleError)
+  }
+
+  // 5. ResourceLimit inside optional field (including sibling of CycleError and DAG)
+  //    must fail closed immediately instead of deferring as DeferredCycle
+  let rl_sibling_buf = StringBuilder()
+  rl_sibling_buf.write_string("#Def: {\n")
+  rl_sibling_buf.write_string("  a0: [0]\n")
+  for i in 1..<=25 {
+    rl_sibling_buf.write_string("  a\{i}: [a\{i - 1}, a\{i - 1}]\n")
+  }
+  rl_sibling_buf.write_string(
+    "  opt?: { cyc: { [string]: #Def }, boom: a25 }\n",
+  )
+  rl_sibling_buf.write_string("}\n")
+  let rl_res = @eval.eval_source(rl_sibling_buf.to_string(), limits={
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 400,
+  })
+  assert_true(rl_res.is_bottom())
+  assert_eq(rl_res.errors()[0].kind, ResourceLimit)
+}

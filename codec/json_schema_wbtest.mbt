@@ -261,3 +261,111 @@ test "Wave 3 multi-doc node keys, external_sources canonicalization, and owning 
     "http://localhost:1234/ext-canon.json",
   )
 }
+
+///|
+test "Wave 4 built-in meta-schemas lookup, zero-byte-charge, budget limits, and http/https Draft-07 aliasing" {
+  // 1. All 11 official URIs resolve offline; unknown URIs return None
+  let builtin_uris = [
+    "http://json-schema.org/draft-07/schema", "https://json-schema.org/draft-07/schema",
+    "https://json-schema.org/draft/2020-12/schema", "https://json-schema.org/draft/2020-12/meta/core",
+    "https://json-schema.org/draft/2020-12/meta/applicator", "https://json-schema.org/draft/2020-12/meta/unevaluated",
+    "https://json-schema.org/draft/2020-12/meta/validation", "https://json-schema.org/draft/2020-12/meta/meta-data",
+    "https://json-schema.org/draft/2020-12/meta/format-annotation", "https://json-schema.org/draft/2020-12/meta/format-assertion",
+    "https://json-schema.org/draft/2020-12/meta/content",
+  ]
+  for u in builtin_uris {
+    assert_true(lookup_builtin_metaschema(u) is Some(_))
+  }
+  assert_true(
+    lookup_builtin_metaschema("http://json-schema.org/draft-04/schema") is None,
+  )
+  assert_true(
+    lookup_builtin_metaschema("https://json-schema.org/draft/2019-09/schema")
+    is None,
+  )
+  assert_true(lookup_builtin_metaschema("file:///etc/passwd") is None)
+  assert_true(
+    lookup_builtin_metaschema("https://example.com/custom.json") is None,
+  )
+
+  // 2. Built-in meta-schemas are NOT charged against caller max_source_bytes
+  let tiny_source_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_source_bytes: 200,
+  }
+  let tiny_cfg = @eval.EvalConfig::new(limits=tiny_source_limits)
+  let d7_probe = "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"https://json-schema.org/draft-07/schema#\"}"
+  let d20_probe = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"https://json-schema.org/draft/2020-12/schema\"}"
+  assert_true(
+    vet_json_schema_with_config(d7_probe, "{\"type\":\"string\"}", tiny_cfg)
+    is Ok(_),
+  )
+  assert_true(
+    vet_json_schema_with_config(d20_probe, "{\"type\":\"string\"}", tiny_cfg)
+    is Ok(_),
+  )
+  match import_json_schema(d7_probe, limits=tiny_source_limits) {
+    Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
+    Err(errs) =>
+      fail(
+        "expected import_json_schema with tight max_source_bytes to succeed: \{errs[0].message}",
+      )
+  }
+
+  // 3. Built-in meta-schemas still respect max_depth and max_eval_steps
+  let shallow_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_depth: 2,
+  }
+  let shallow_cfg = @eval.EvalConfig::new(limits=shallow_limits)
+  match
+    vet_json_schema_with_config(d20_probe, "{\"type\":\"string\"}", shallow_cfg) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit under max_depth=2")
+  }
+  let few_steps_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 20,
+  }
+  let few_steps_cfg = @eval.EvalConfig::new(limits=few_steps_limits)
+  match
+    vet_json_schema_with_config(
+      d20_probe, "{\"type\":\"string\"}", few_steps_cfg,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit under max_eval_steps=20")
+  }
+
+  // 4. Direct import_json_schema & vet on canonical official meta-schema texts
+  for
+    meta_src in [
+      DRAFT07_METASCHEMA_JSON,
+      DRAFT2020_12_METASCHEMA_JSON,
+      DRAFT2020_12_META_UNEVALUATED_JSON,
+    ] {
+    match import_json_schema(meta_src) {
+      Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
+      Err(errs) =>
+        fail(
+          "expected import_json_schema on built-in meta-schema to succeed: \{errs[0].message}",
+        )
+    }
+    assert_true(
+      vet_json_schema_with_config(
+        meta_src,
+        "{\"type\":\"integer\",\"minimum\":0}",
+        @eval.EvalConfig::default(),
+      )
+      is Ok(_),
+    )
+    match
+      vet_json_schema_with_config(
+        meta_src,
+        "{\"type\":1,\"unevaluatedProperties\":1}",
+        @eval.EvalConfig::default(),
+      ) {
+      Err(errs) => assert_true(!errs.is_empty())
+      Ok(_) => fail("expected invalid schema instance to fail meta-schema vet")
+    }
+  }
+}
