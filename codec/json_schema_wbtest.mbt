@@ -81,3 +81,64 @@ test "wide struct exporter scope arena stays strictly O(N) without parent map co
   // With parent-linked delta scopes, total entries stay strictly linear (~10 * N).
   assert_true(total_entries2 <= 12 * n_local)
 }
+
+///|
+test "RFC 3986 URI parsing, resolution, and plain-name anchor validators" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let dummy_span : @syntax.Span = {
+    start: @syntax.Position::{ offset: 0, line: 1, column: 1, },
+    end: @syntax.Position::{ offset: 0, line: 1, column: 1, },
+  }
+  fn resolve_str(base_str : String, rel : String) -> String raise SchemaError {
+    let base = parse_uri_ref(base_str, [], dummy_span, budget)
+    let resolved = resolve_uri_reference(base, rel, [], dummy_span, budget)
+    let no_frag = recompose_uri_without_fragment(resolved)
+    match resolved.fragment {
+      Some(f) => "\{no_frag}#\{f}"
+      None => no_frag
+    }
+  }
+
+  assert_eq(
+    resolve_str("http://localhost:1234/draft2020-12/root", "nested.json#foo"),
+    "http://localhost:1234/draft2020-12/nested.json#foo",
+  )
+  assert_eq(
+    resolve_str("https://example.com/a/b/c.json", "./../d.json#/$defs/x"),
+    "https://example.com/a/d.json#/$defs/x",
+  )
+  assert_eq(
+    resolve_str("http://example.com/ref/absref.json", "/absref/foobar.json"),
+    "http://example.com/absref/foobar.json",
+  )
+  assert_eq(
+    resolve_str("http://example.com", "child.json"),
+    "http://example.com/child.json",
+  )
+  assert_eq(
+    resolve_str("urn:uuid:deadbeef-1234-ff00-00ff-4321feebdaed", "#something"),
+    "urn:uuid:deadbeef-1234-ff00-00ff-4321feebdaed#something",
+  )
+  assert_eq(
+    resolve_str("urn:example:foo?+CCResolve:cc=uk", "#/$defs/bar"),
+    "urn:example:foo?+CCResolve:cc=uk#/$defs/bar",
+  )
+  assert_eq(
+    resolve_str("file:///c:/folder/file.json", "#/$defs/foo"),
+    "file:///c:/folder/file.json#/$defs/foo",
+  )
+  assert_eq(resolve_str("", "sub.json#a"), "sub.json#a")
+
+  // Plain-name anchor validators
+  assert_true(is_valid_2020_plain_anchor("_foo.bar-1"))
+  assert_false(is_valid_2020_plain_anchor(""))
+  assert_false(is_valid_2020_plain_anchor("1abc"))
+  assert_false(is_valid_2020_plain_anchor("foo:bar"))
+  assert_false(is_valid_2020_plain_anchor("foo/bar"))
+
+  assert_true(is_valid_draft07_plain_anchor("foo:bar.baz-1_2"))
+  assert_false(is_valid_draft07_plain_anchor(""))
+  assert_false(is_valid_draft07_plain_anchor("_foo"))
+  assert_false(is_valid_draft07_plain_anchor("1abc"))
+  assert_false(is_valid_draft07_plain_anchor("foo/bar"))
+}

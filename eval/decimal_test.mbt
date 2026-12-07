@@ -63,12 +63,12 @@ test "decimal: lossless high-precision conflicts and arithmetic" {
     dec_field(v, "mul_exact"),
     Some(@eval.Value::decimal(@eval.Decimal::parse("0.02").unwrap())),
   )
-  // 24 significant digits half-to-even (aligned with Go CUE apd.Decimal)
+  // 34 significant digits half-away-from-zero (aligned with Go CUE)
   assert_eq(
     dec_field(v, "div_1_3"),
     Some(
       @eval.Value::decimal(
-        @eval.Decimal::parse("0.333333333333333333333333").unwrap(),
+        @eval.Decimal::parse("0.3333333333333333333333333333333333").unwrap(),
       ),
     ),
   )
@@ -76,7 +76,7 @@ test "decimal: lossless high-precision conflicts and arithmetic" {
     dec_field(v, "div_2_3"),
     Some(
       @eval.Value::decimal(
-        @eval.Decimal::parse("0.666666666666666666666667").unwrap(),
+        @eval.Decimal::parse("0.6666666666666666666666666666666667").unwrap(),
       ),
     ),
   )
@@ -159,4 +159,66 @@ test "decimal: extreme exponents, rounding, and float32/float64 bounds" {
     Ok(d) => assert_eq(d.format_cue(), ok_sig)
     Err(msg) => fail("unexpected error: \{msg}")
   }
+}
+
+///|
+test "decimal: 34-digit half-away-from-zero division and formatting parity" {
+  let src =
+    #|d_third: 1 / 3
+    #|d_pos_tie: 2000000000000000000000000000000001 / 2
+    #|d_neg_tie: -2000000000000000000000000000000001 / 2
+    #|d_pos_odd: 2000000000000000000000000000000003 / 2
+    #|d_neg_odd: -2000000000000000000000000000000003 / 2
+    #|
+  let v = dec_eval(src)
+  assert_false(v.is_bottom())
+
+  let d_third = match dec_field(v, "d_third") {
+    Some(Float(d)) => d
+    _ => fail("expected Float for d_third")
+  }
+  assert_eq(d_third.format_cue(), "0.3333333333333333333333333333333333")
+  assert_eq(d_third.format_json(), "0.3333333333333333333333333333333333")
+
+  let d_pos_tie = match dec_field(v, "d_pos_tie") {
+    Some(Float(d)) => d
+    _ => fail("expected Float for d_pos_tie")
+  }
+  assert_eq(
+    d_pos_tie,
+    @eval.Decimal::parse("1000000000000000000000000000000001").unwrap(),
+  )
+  assert_eq(d_pos_tie.format_cue(), "1000000000000000000000000000000001.0")
+  assert_eq(d_pos_tie.format_json(), "1000000000000000000000000000000001.0")
+
+  let d_neg_tie = match dec_field(v, "d_neg_tie") {
+    Some(Float(d)) => d
+    _ => fail("expected Float for d_neg_tie")
+  }
+  assert_eq(
+    d_neg_tie,
+    @eval.Decimal::parse("-1000000000000000000000000000000001").unwrap(),
+  )
+  assert_eq(d_neg_tie.format_cue(), "-1000000000000000000000000000000001.0")
+  assert_eq(d_neg_tie.format_json(), "-1000000000000000000000000000000001.0")
+
+  assert_eq(
+    dec_field(v, "d_pos_odd"),
+    Some(
+      @eval.Value::decimal(
+        @eval.Decimal::parse("1000000000000000000000000000000002").unwrap(),
+      ),
+    ),
+  )
+  assert_eq(
+    dec_field(v, "d_neg_odd"),
+    Some(
+      @eval.Value::decimal(
+        @eval.Decimal::parse("-1000000000000000000000000000000002").unwrap(),
+      ),
+    ),
+  )
+
+  let big_frac = @eval.Decimal::parse("123456789012345678901234567890123.5").unwrap()
+  assert_eq(big_frac.format_cue(), "123456789012345678901234567890123.5")
 }

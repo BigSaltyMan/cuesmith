@@ -355,5 +355,34 @@
       "diff_gt53": true,
       "prec_gt": true
     }
+  },
+  {
+    "id": "s01_decimal_div_34_digits_half_away_from_zero",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "third: 1 / 3\nposTie: 2000000000000000000000000000000001 / 2\nnegTie: -2000000000000000000000000000000001 / 2\n"
+    },
+    "expected_json": {
+      "third": 0.3333333333333333333333333333333333,
+      "posTie": 1000000000000000000000000000000001,
+      "negTie": -1000000000000000000000000000000001
+    }
+  },
+  {
+    "id": "s01_regex_re2_ungreedy_and_combined_flags",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "u_match: \"aabb\" =~ \"^(?U:a+)(b+)$\"\nu_toggle: \"abbb\" =~ \"^(?U)a+(?-U)b+$\"\ncomb_ok: \"AAb\" =~ \"^(?iU-ms:a+)b$\"\ni_neg_ok: !(\"A\" =~ \"(?i)a(?-i)b\")\n"
+    },
+    "expected_json": {
+      "u_match": true,
+      "u_toggle": true,
+      "comb_ok": true,
+      "i_neg_ok": true
+    }
   }
 ]

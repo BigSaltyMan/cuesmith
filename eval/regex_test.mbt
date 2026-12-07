@@ -1170,3 +1170,46 @@ test "fast giant-range (?i) folding and compile budget guardrails for Unicode cl
       fail("expected ResourceLimit folding (?i)[\\p{Any}] under tight budget")
   }
 }
+
+///|
+test "RE2 ungreedy flag (?U), (?-U), (?U:...), and combined flags" {
+  // Polarity flipping on +, +?, *, *?, ?, ??, {m,n}, {m,n}?
+  assert_eq(@eval.regex_find("(?U)a+", "aaa"), Ok(Some("a")))
+  assert_eq(@eval.regex_find("(?U)a+?", "aaa"), Ok(Some("aaa")))
+  assert_eq(@eval.regex_find("(?U)a*", "aaa"), Ok(Some("")))
+  assert_eq(@eval.regex_find("(?U)a*?", "aaa"), Ok(Some("aaa")))
+  assert_eq(@eval.regex_find("(?U)a?", "aaa"), Ok(Some("")))
+  assert_eq(@eval.regex_find("(?U)a??", "aaa"), Ok(Some("a")))
+  assert_eq(@eval.regex_find("(?U)a{2,4}", "aaaaa"), Ok(Some("aa")))
+  assert_eq(@eval.regex_find("(?U)a{2,4}?", "aaaaa"), Ok(Some("aaaa")))
+
+  // Lazy vs greedy interaction with trailing atoms and (?-U) toggle
+  assert_eq(@eval.regex_find("(?U:a+)b", "aaab"), Ok(Some("aaab")))
+  assert_eq(@eval.regex_find("(?U)a.*b", "axbxb"), Ok(Some("axb")))
+  assert_eq(
+    @eval.regex_find("(?U)a.*b(?-U)c.*", "axbxbcppp"),
+    Ok(Some("axbxbcppp")),
+  )
+  assert_eq(@eval.regex_find("(?U-U)a+", "aaa"), Ok(Some("aaa")))
+  assert_eq(@eval.regex_find("((?U)a+)b+", "aaabbb"), Ok(Some("aaabbb")))
+  assert_eq(@eval.regex_find("(?U)(a??)*", "a"), Ok(Some("")))
+  assert_eq(@eval.regex_find("(?U)(a??)+", "a"), Ok(Some("a")))
+
+  // Combined flags (?iU-ms:...)
+  assert_eq(@eval.regex_find("(?iU-ms:^a+)", "AA\naa"), Ok(Some("A")))
+  assert_eq(@eval.regex_find("(?ms)(?iU-ms:^a.*b$)", "A\nB"), Ok(None))
+
+  // =~ matching with (?U) and (?i)/(?-i)
+  assert_matches("^(?U:a+)(b+)$", "aabb")
+  assert_matches("(?i)a(?-i)b", "Ab")
+  assert_not_matches("(?i)a(?-i)b", "AB")
+  assert_not_matches("(?i)a(?-i)b", "A")
+
+  // Invalid / unsupported flags & PCRE-only features remain fail-closed
+  assert_compile_err("(?U-)")
+  assert_compile_err("(?--U)")
+  assert_compile_err("(?u)a")
+  assert_compile_err("(a)\\1")
+  assert_compile_err("(?=a)a")
+  assert_compile_err("(?!b)a")
+}

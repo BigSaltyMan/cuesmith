@@ -439,22 +439,19 @@ test "import_json_schema strict parser rejects duplicate keys, huge exponents, i
       assert_eq(errs[0].path, ["$schema"])
     }
   }
-  // Base-changing $id at root and in subschema
+  // Base-changing $id at root succeeds; Draft 2020-12 subschema fragment `$id` fails closed
   match
     @codec.import_json_schema(
       "{\"$id\":\"https://example.com/user.json\",\"type\":\"object\"}",
     ) {
-    Ok(_) => fail("expected base-changing $id error")
-    Err(errs) => {
-      assert_eq(errs[0].kind, InvalidArg)
-      assert_eq(errs[0].path, ["$id"])
-    }
+    Ok(cue) => assert_true(cue.contains("#Schema: {"))
+    Err(errs) => fail("unexpected error for root $id: \{format_errs(errs)}")
   }
   match
     @codec.import_json_schema(
       "{\"type\":\"object\",\"properties\":{\"sub\":{\"$id\":\"#local\",\"type\":\"string\"}}}",
     ) {
-    Ok(_) => fail("expected subschema $id error")
+    Ok(_) => fail("expected subschema fragment $id error in Draft 2020-12")
     Err(errs) => {
       assert_eq(errs[0].kind, InvalidArg)
       assert_eq(errs[0].path, ["properties", "sub", "$id"])
@@ -483,7 +480,18 @@ test "import_json_schema fails closed on unsupported keywords, invalid ranges, a
     ("{\"contentEncoding\":\"base64\"}", ["contentEncoding"]),
     ("{\"contentSchema\":{\"type\":\"object\"}}", ["contentSchema"]),
     ("{\"$dynamicRef\":\"#meta\"}", ["$dynamicRef"]),
-    ("{\"$dynamicAnchor\":\"meta\"}", ["$dynamicAnchor"]),
+    (
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$anchor\":\"meta\"}",
+      ["$anchor"],
+    ),
+    (
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$dynamicAnchor\":\"meta\"}",
+      ["$dynamicAnchor"],
+    ),
+    (
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$dynamicRef\":\"#meta\"}",
+      ["$dynamicRef"],
+    ),
     ("{\"$recursiveRef\":\"#\"}", ["$recursiveRef"]),
     ("{\"$recursiveAnchor\":true}", ["$recursiveAnchor"]),
     ("{\"exclusiveMinimum\":true,\"minimum\":5}", ["exclusiveMinimum"]),
@@ -3709,4 +3717,353 @@ test "import_json_schema Draft 2020-12 dependentRequired and dependentSchemas re
   assert_imported_accepts(dep_sch_cases, "{\"extra-meta\": null, \"v\": 12}")
   assert_imported_rejects(dep_sch_cases, "{\"extra-meta\": null, \"v\": 5}")
   assert_imported_rejects(dep_sch_cases, "{\"extra-meta\": 1}")
+}
+
+///|
+test "import_json_schema Draft 2020-12 $anchor and embedded $id relative URI resolution" {
+  // 1. Local $anchor + embedded $id with relative URI + same $anchor across distinct base URIs
+  let s_anchors =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/draft2020-12/foobar",
+    #|  "$defs": {
+    #|    "A": {
+    #|      "$id": "child1",
+    #|      "allOf": [
+    #|        {
+    #|          "$id": "child2",
+    #|          "$anchor": "my_anchor",
+    #|          "type": "number"
+    #|        },
+    #|        {
+    #|          "$anchor": "my_anchor",
+    #|          "type": "string"
+    #|        }
+    #|      ]
+    #|    },
+    #|    "ignored_in_enum": {
+    #|      "enum": [
+    #|        { "$anchor": "my_anchor", "$id": "child1", "type": "null" }
+    #|      ]
+    #|    }
+    #|  },
+    #|  "$ref": "child1#my_anchor"
+    #|}
+  assert_imported_accepts(s_anchors, "\"hello\"")
+  assert_imported_rejects(s_anchors, "42")
+
+  // 2. Nearest parent $id + $id before $ref evaluation order + URN/file URIs
+  let s_nearest_id =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://example.com/a.json",
+    #|  "$defs": {
+    #|    "x": {
+    #|      "$id": "http://example.com/b/c.json",
+    #|      "not": {
+    #|        "$defs": {
+    #|          "y": { "$id": "d.json", "type": "number" }
+    #|        }
+    #|      }
+    #|    }
+    #|  },
+    #|  "$ref": "http://example.com/b/d.json"
+    #|}
+  assert_imported_accepts(s_nearest_id, "3.14")
+  assert_imported_rejects(s_nearest_id, "\"not-num\"")
+
+  let s_urn =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "urn:uuid:deadbeef-1234-ff00-00ff-4321feebdaed",
+    #|  "properties": {
+    #|    "foo": { "$ref": "urn:uuid:deadbeef-1234-ff00-00ff-4321feebdaed#something" }
+    #|  },
+    #|  "$defs": {
+    #|    "bar": { "$anchor": "something", "type": "string" }
+    #|  }
+    #|}
+  assert_imported_accepts(s_urn, "{\"foo\": \"ok\"}")
+  assert_imported_rejects(s_urn, "{\"foo\": 12}")
+}
+
+///|
+test "import_json_schema Draft 2020-12 $dynamicRef and $dynamicAnchor cross-resource scopes" {
+  // 1. Bookending satisfied + intermediate scope without $dynamicAnchor skipped
+  let s_bookend =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://test.json-schema.org/interm/root",
+    #|  "$ref": "interm",
+    #|  "$defs": {
+    #|    "foo": { "$dynamicAnchor": "items", "type": "string" },
+    #|    "interm": { "$id": "interm", "$ref": "list" },
+    #|    "list": {
+    #|      "$id": "list",
+    #|      "type": "array",
+    #|      "items": { "$dynamicRef": "#items" },
+    #|      "$defs": {
+    #|        "items": { "$dynamicAnchor": "items" }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  assert_imported_accepts(s_bookend, "[\"a\", \"b\"]")
+  assert_imported_rejects(s_bookend, "[\"a\", 42]")
+
+  // 2. Bookending NOT satisfied ($anchor only, or mismatched $dynamicAnchor) -> static fallback
+  let s_no_bookend =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://test.json-schema.org/nobook/root",
+    #|  "$ref": "list",
+    #|  "$defs": {
+    #|    "foo": { "$dynamicAnchor": "items", "type": "string" },
+    #|    "list": {
+    #|      "$id": "list",
+    #|      "type": "array",
+    #|      "items": { "$dynamicRef": "#items" },
+    #|      "$defs": {
+    #|        "items": { "$anchor": "items", "$dynamicAnchor": "other", "type": "integer" }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  assert_imported_accepts(s_no_bookend, "[1, 2]")
+  assert_imported_rejects(s_no_bookend, "[\"a\"]")
+
+  // 3. Multiple dynamic paths specialize #Def independently + leaving scope pops if-branch
+  let s_multi_paths =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://test.json-schema.org/multi/main",
+    #|  "if": {
+    #|    "$id": "if_only_scope",
+    #|    "properties": { "kind": { "const": "num" } },
+    #|    "required": ["kind"],
+    #|    "$defs": {
+    #|      "unused": { "$dynamicAnchor": "itemType", "type": "boolean" }
+    #|    }
+    #|  },
+    #|  "then": { "$ref": "numList" },
+    #|  "else": { "$ref": "strList" },
+    #|  "$defs": {
+    #|    "genericList": {
+    #|      "$id": "genericList",
+    #|      "properties": {
+    #|        "list": { "type": "array", "items": { "$dynamicRef": "#itemType" } }
+    #|      },
+    #|      "$defs": {
+    #|        "defaultItemType": { "$dynamicAnchor": "itemType" }
+    #|      }
+    #|    },
+    #|    "numList": {
+    #|      "$id": "numList",
+    #|      "$defs": { "t": { "$dynamicAnchor": "itemType", "type": "number" } },
+    #|      "$ref": "genericList"
+    #|    },
+    #|    "strList": {
+    #|      "$id": "strList",
+    #|      "$defs": { "t": { "$dynamicAnchor": "itemType", "type": "string" } },
+    #|      "$ref": "genericList"
+    #|    }
+    #|  }
+    #|}
+  assert_imported_accepts(
+    s_multi_paths, "{\"kind\": \"num\", \"list\": [1.5, 2]}",
+  )
+  assert_imported_rejects(
+    s_multi_paths, "{\"kind\": \"num\", \"list\": [\"bad\"]}",
+  )
+  assert_imported_accepts(
+    s_multi_paths, "{\"kind\": \"str\", \"list\": [\"ok\"]}",
+  )
+  assert_imported_rejects(s_multi_paths, "{\"kind\": \"str\", \"list\": [1.5]}")
+
+  // 4. Pointer ref across resource boundary skips intermediate resource + root $dynamicAnchor recursion
+  let s_skip_interm =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://test.json-schema.org/skip/main",
+    #|  "type": "object",
+    #|  "properties": { "bar-item": { "$ref": "bar#/$defs/item" } },
+    #|  "$defs": {
+    #|    "bar": {
+    #|      "$id": "bar",
+    #|      "$defs": {
+    #|        "item": {
+    #|          "$id": "item",
+    #|          "type": "object",
+    #|          "properties": { "content": { "$dynamicRef": "#content" } },
+    #|          "$defs": {
+    #|            "defaultContent": { "$dynamicAnchor": "content", "type": "integer" }
+    #|          }
+    #|        },
+    #|        "content": { "$dynamicAnchor": "content", "type": "string" }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  assert_imported_accepts(s_skip_interm, "{\"bar-item\": {\"content\": 42}}")
+  assert_imported_rejects(
+    s_skip_interm, "{\"bar-item\": {\"content\": \"str\"}}",
+  )
+
+  let s_root_dyn =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://test.json-schema.org/rec/root",
+    #|  "$dynamicAnchor": "meta",
+    #|  "type": "object",
+    #|  "properties": { "foo": { "const": "pass" } },
+    #|  "$ref": "extended",
+    #|  "$defs": {
+    #|    "extended": {
+    #|      "$id": "extended",
+    #|      "$dynamicAnchor": "meta",
+    #|      "type": "object",
+    #|      "properties": { "bar": { "$ref": "bar" } }
+    #|    },
+    #|    "bar": {
+    #|      "$id": "bar",
+    #|      "type": "object",
+    #|      "properties": { "baz": { "$dynamicRef": "extended#meta" } }
+    #|    }
+    #|  }
+    #|}
+  assert_imported_accepts(
+    s_root_dyn, "{\"foo\": \"pass\", \"bar\": {\"baz\": {\"foo\": \"pass\"}}}",
+  )
+  assert_imported_rejects(
+    s_root_dyn, "{\"foo\": \"pass\", \"bar\": {\"baz\": {\"foo\": \"fail\"}}}",
+  )
+
+  // 5. $dynamicRef to JSON Pointer & boolean schemas (true / false)
+  let s_bool_dyn =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$defs": { "t": true, "f": false },
+    #|  "properties": {
+    #|    "ok": { "$dynamicRef": "#/$defs/t" },
+    #|    "no": { "$dynamicRef": "#/$defs/f" }
+    #|  }
+    #|}
+  assert_imported_accepts(s_bool_dyn, "{\"ok\": 1}")
+  assert_imported_rejects(s_bool_dyn, "{\"no\": 1}")
+}
+
+///|
+test "import_json_schema Draft-07 $id anchors vs Draft 2020-12 dynamic keyword rejection and fail-closed cycles" {
+  // 1. Draft-07 $id "#anchor", <uri>#anchor, and $ref suppressing sibling $id
+  let s_d7_anchor =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "$id": "http://localhost:1234/d7/root",
+    #|  "allOf": [
+    #|    { "$ref": "http://localhost:1234/d7/nested.json#foo" }
+    #|  ],
+    #|  "definitions": {
+    #|    "A": {
+    #|      "$id": "nested.json",
+    #|      "definitions": {
+    #|        "B": { "$id": "#foo", "type": "integer" }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  assert_imported_accepts(s_d7_anchor, "7")
+  assert_imported_rejects(s_d7_anchor, "\"bad\"")
+
+  let s_d7_sibling_id =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "$id": "http://localhost:1234/sib/base/",
+    #|  "definitions": {
+    #|    "outer": { "$id": "http://localhost:1234/sib/foo.json", "type": "string" },
+    #|    "base": { "$id": "foo.json", "type": "number" }
+    #|  },
+    #|  "allOf": [
+    #|    { "$id": "http://localhost:1234/sib/", "$ref": "foo.json" }
+    #|  ]
+    #|}
+  assert_imported_accepts(s_d7_sibling_id, "12")
+  assert_imported_rejects(s_d7_sibling_id, "\"str\"")
+
+  // 2. Draft-07 MUST reject $anchor, $dynamicAnchor, $dynamicRef cleanly (even in definitions)
+  for
+    bad_d7 in [
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$anchor\":\"a\"}",
+        ["$anchor"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$dynamicAnchor\":\"a\"}",
+        ["$dynamicAnchor"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$dynamicRef\":\"#a\"}",
+        ["$dynamicRef"],
+      ),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"definitions\":{\"x\":{\"$dynamicAnchor\":\"a\"}}}",
+        ["definitions", "x", "$dynamicAnchor"],
+      ),
+    ] {
+    match @codec.import_json_schema(bad_d7.0) {
+      Ok(c) => fail("expected Draft-07 rejection for \{bad_d7.0}, got:\n\{c}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path, bad_d7.1)
+      }
+    }
+  }
+
+  // 3. Fail-closed errors: invalid plain-name anchors, duplicate resource/anchor, external URI, dangling $dynamicRef
+  for
+    bad_schema in [
+      ("{\"$anchor\":\"1invalid\"}", ["$anchor"]),
+      ("{\"$dynamicAnchor\":\"bad/name\"}", ["$dynamicAnchor"]),
+      (
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"definitions\":{\"a\":{\"$id\":\"#1bad\"}}}",
+        ["definitions", "a", "$id"],
+      ),
+      (
+        "{\"$defs\":{\"a\":{\"$anchor\":\"dup\"},\"b\":{\"$anchor\":\"dup\"}}}",
+        ["$defs", "b", "$anchor"],
+      ),
+      (
+        "{\"$id\":\"https://example.com/a\",\"$defs\":{\"x\":{\"$id\":\"https://example.com/a\"}}}",
+        ["$defs", "x", "$id"],
+      ),
+      ("{\"$ref\":\"https://remote.example.com/other.json\"}", ["$ref"]),
+      (
+        "{\"$id\":\"https://example.com/m\",\"$ref\":\"sub\",\"$defs\":{\"a\":{\"$dynamicAnchor\":\"x\"},\"sub\":{\"$id\":\"sub\",\"$dynamicRef\":\"#x\"}}}",
+        ["$defs", "sub", "$dynamicRef"],
+      ),
+    ] {
+    match @codec.import_json_schema(bad_schema.0) {
+      Ok(c) => fail("expected InvalidArg for \{bad_schema.0}, got:\n\{c}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path, bad_schema.1)
+      }
+    }
+  }
+
+  // 4. Unguarded $dynamicRef cycles (self and cross-resource) fail closed with CycleError
+  match
+    @codec.import_json_schema(
+      "{\"$id\":\"https://example.com/loop\",\"$dynamicAnchor\":\"self\",\"$dynamicRef\":\"#self\"}",
+    ) {
+    Ok(_) => fail("expected CycleError on unguarded self $dynamicRef")
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+  }
+  match
+    @codec.import_json_schema(
+      "{\"$id\":\"https://example.com/main\",\"$dynamicAnchor\":\"a\",\"$ref\":\"sub\",\"$defs\":{\"sub\":{\"$id\":\"sub\",\"$dynamicRef\":\"#a\",\"$defs\":{\"a\":{\"$dynamicAnchor\":\"a\",\"type\":\"string\"}}}}}",
+    ) {
+    Ok(_) =>
+      fail("expected CycleError on cross-resource unguarded $dynamicRef cycle")
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+  }
 }

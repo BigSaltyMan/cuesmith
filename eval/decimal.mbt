@@ -5,7 +5,7 @@ pub const DECIMAL_MAX_EXP : Int32 = 100_000
 pub const DECIMAL_MIN_EXP : Int32 = -100_000
 
 ///|
-pub const DECIMAL_DIV_PRECISION : Int32 = 24
+pub const DECIMAL_DIV_PRECISION : Int32 = 34
 
 ///|
 pub const DECIMAL_MAX_SCALE_OP : Int32 = 4096
@@ -536,8 +536,8 @@ pub fn Decimal::mul(
 }
 
 ///|
-/// Base-10 division `self / other` rounded half-to-even to `precision` significant
-/// digits (default `DECIMAL_DIV_PRECISION = 24`, aligned with Go CUE's `apd`).
+/// Base-10 division `self / other` rounded half-away-from-zero to `precision`
+/// significant digits (default `DECIMAL_DIV_PRECISION = 34`, aligned with Go CUE).
 pub fn Decimal::div(
   self : Decimal,
   other : Decimal,
@@ -600,7 +600,7 @@ pub fn Decimal::div(
     rem = num % eff_den
     q = q_exact
     let twice_rem = rem << 1
-    if twice_rem > eff_den || (twice_rem == eff_den && !(q & one).is_zero()) {
+    if twice_rem >= eff_den {
       q = q + one
     }
     final_exp64 = self.exp.to_int64() -
@@ -609,7 +609,7 @@ pub fn Decimal::div(
       extra.to_int64()
   } else {
     let twice_rem = rem << 1
-    if twice_rem > abs_b || (twice_rem == abs_b && !(q & one).is_zero()) {
+    if twice_rem >= abs_b {
       q = q + one
     }
   }
@@ -764,7 +764,7 @@ pub fn Decimal::format_cue(self : Decimal) -> String {
     sb.write_char('-')
   }
   if self.exp >= 0 {
-    if self.exp <= 15 && adj_exp <= 20 {
+    if self.exp == 0 || (self.exp <= 15 && adj_exp <= 20) {
       sb.write_string(digits)
       for _ in 0..<self.exp {
         sb.write_char('0')
@@ -785,7 +785,7 @@ pub fn Decimal::format_cue(self : Decimal) -> String {
   }
   // self.exp < 0
   let frac_digits = -self.exp
-  if adj_exp >= -6 && adj_exp <= 20 {
+  if adj_exp >= -6 {
     if frac_digits >= len {
       sb.write_string("0.")
       for _ in 0..<(frac_digits - len) {

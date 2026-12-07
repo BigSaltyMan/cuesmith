@@ -540,5 +540,22 @@
       "rows": [["a", "b"], ["x,y", "z"]],
       "encoded": "a,b\n\"x,y\",z\n"
     }
+  },
+  {
+    "id": "s06_regexp_re2_ungreedy_find_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"regexp\"\n\nu_plus: regexp.Find(\"(?U)a+\", \"aaa\")\nu_plus_q: regexp.Find(\"(?U)a+?\", \"aaa\")\nu_scoped: regexp.Find(\"(?U:a+)b\", \"aaab\")\nu_dot: regexp.Find(\"(?U)a.*b\", \"axbxb\")\nu_toggle: regexp.Find(\"(?U)a.*b(?-U)c.*\", \"axbxbcppp\")\nu_comb: regexp.Find(\"(?iU-ms:^a+)\", \"AA\\naa\")\n"
+    },
+    "expected_json": {
+      "u_plus": "a",
+      "u_plus_q": "aaa",
+      "u_scoped": "aaab",
+      "u_dot": "axb",
+      "u_toggle": "axbxbcppp",
+      "u_comb": "A"
+    }
   }
 ]

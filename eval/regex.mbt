@@ -79,11 +79,12 @@ priv struct Flags {
   mut case_insensitive : Bool
   mut multiline : Bool
   mut dotall : Bool
+  mut ungreedy : Bool
 }
 
 ///|
 fn Flags::default() -> Flags {
-  { case_insensitive: false, multiline: false, dotall: false, }
+  { case_insensitive: false, multiline: false, dotall: false, ungreedy: false, }
 }
 
 ///|
@@ -92,6 +93,7 @@ fn Flags::copy(self : Flags) -> Flags {
     case_insensitive: self.case_insensitive,
     multiline: self.multiline,
     dotall: self.dotall,
+    ungreedy: self.ungreedy,
   }
 }
 
@@ -1292,6 +1294,14 @@ fn Parser::parse_group(self : Parser) -> Result[PieceResult, String] {
                 saw_flag_after_minus = true
               }
             }
+            Some('U') => {
+              ignore(self.advance())
+              new_flags.ungreedy = !negating
+              saw_flag = true
+              if negating {
+                saw_flag_after_minus = true
+              }
+            }
             Some(ch) =>
               return Err("invalid regex flag '" + ch.to_string() + "'")
           }
@@ -1316,6 +1326,19 @@ fn Parser::parse_group(self : Parser) -> Result[PieceResult, String] {
       }
     }
   }
+}
+
+///|
+/// Consumes an optional lazy `?` quantifier modifier and resolves effective
+/// greediness accounting for RE2's inline `(?U)` ungreedy flag.
+fn Parser::parse_greedy_flag(self : Parser) -> Bool {
+  let has_lazy_suffix = if self.peek() == Some('?') {
+    ignore(self.advance())
+    true
+  } else {
+    false
+  }
+  has_lazy_suffix == self.flags.ungreedy
 }
 
 ///|
@@ -1384,45 +1407,20 @@ fn Parser::parse_piece(self : Parser) -> Result[PieceResult, String] {
   match self.peek() {
     Some('*') => {
       ignore(self.advance())
-      let greedy = if self.peek() == Some('?') {
-        ignore(self.advance())
-        false
-      } else {
-        true
-      }
-      Ok(Node(Repeat(atom, 0, None, greedy)))
+      Ok(Node(Repeat(atom, 0, None, self.parse_greedy_flag())))
     }
     Some('+') => {
       ignore(self.advance())
-      let greedy = if self.peek() == Some('?') {
-        ignore(self.advance())
-        false
-      } else {
-        true
-      }
-      Ok(Node(Repeat(atom, 1, None, greedy)))
+      Ok(Node(Repeat(atom, 1, None, self.parse_greedy_flag())))
     }
     Some('?') => {
       ignore(self.advance())
-      let greedy = if self.peek() == Some('?') {
-        ignore(self.advance())
-        false
-      } else {
-        true
-      }
-      Ok(Node(Repeat(atom, 0, Some(1), greedy)))
+      Ok(Node(Repeat(atom, 0, Some(1), self.parse_greedy_flag())))
     }
     Some('{') =>
       match self.try_parse_counted_quantifier() {
-        Ok(Some((min_val, max_val))) => {
-          let greedy = if self.peek() == Some('?') {
-            ignore(self.advance())
-            false
-          } else {
-            true
-          }
-          Ok(Node(Repeat(atom, min_val, max_val, greedy)))
-        }
+        Ok(Some((min_val, max_val))) =>
+          Ok(Node(Repeat(atom, min_val, max_val, self.parse_greedy_flag())))
         Ok(None) => Ok(Node(atom))
         Err(e) => Err(e)
       }

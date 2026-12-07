@@ -390,7 +390,7 @@ python3 scripts/test_lsp_e2e.py
 
 ### Differential Oracle (`scripts/differential_oracle.py`)
 
-Runs the **312** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `10_trim.json`: `286 common`, `22 cuesmith_ext`, `4 known_diff`) covering scalars/bounds, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, builtins/stdlib, `vet`/JSON/YAML, comment-preserving `fmt` idempotence & semantic invariance, `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows, and `trim` semantic-equivalence verification:
+Runs the **315** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `10_trim.json`: `289 common`, `22 cuesmith_ext`, `4 known_diff`) covering scalars/bounds, 34-digit half-away-from-zero `Decimal` division, RE2 `(?U)`/`(?-U)`/`(?U:...)` inline flags, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, builtins/stdlib, `vet`/JSON/YAML, comment-preserving `fmt` idempotence & semantic invariance, `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows, and `trim` semantic-equivalence verification:
 
 ```sh
 # Offline self-check (no Go or official `cue` binary required;

@@ -8,7 +8,7 @@ import {
 }
 
 // Values
-pub const DECIMAL_DIV_PRECISION : Int32 = 24
+pub const DECIMAL_DIV_PRECISION : Int32 = 34
 
 pub const DECIMAL_MAX_EXP : Int32 = 100_000
 
