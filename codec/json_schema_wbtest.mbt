@@ -740,15 +740,12 @@ test "Wave 7 offline $schema resolution, Draft2020VocabSet defaults, cycle detec
 test "Wave 8 pure-MoonBit format validators, Draft-07 vs 2020-12, IDNA guard, and budget" {
   let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
 
-  // IDNA Wave 9 boundary
-  for f in ["hostname", "idn-hostname", "idn-email"] {
-    assert_true(is_unimplemented_idna_format(f))
-  }
+  // IDNA Wave 9 implemented: is_unimplemented_idna_format returns false for all formats
   for
     f in [
-      "date", "time", "date-time", "duration", "uuid", "ipv4", "ipv6", "email", "uri",
-      "uri-reference", "iri", "iri-reference", "uri-template", "json-pointer", "relative-json-pointer",
-      "regex", "unknown",
+      "hostname", "idn-hostname", "idn-email", "date", "time", "date-time", "duration",
+      "uuid", "ipv4", "ipv6", "email", "uri", "uri-reference", "iri", "iri-reference",
+      "uri-template", "json-pointer", "relative-json-pointer", "regex", "unknown",
     ] {
     assert_false(is_unimplemented_idna_format(f))
   }
@@ -1114,5 +1111,326 @@ test "Wave 8 pure-MoonBit format validators, Draft-07 vs 2020-12, IDNA guard, an
   match b_res {
     Err(SchemaError(e)) => assert_eq(e.kind, ResourceLimit)
     _ => fail("expected ResourceLimit under tiny EvalBudget")
+  }
+}
+
+///|
+test "Wave 9 IDNA 2008 / UTS #46 / NFC / Punycode / Bidi / RFC 6531 suite" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+
+  // 1. NFC unit checks (Hangul, recursive NFD->NFC, CCC ordering, non-starter exclusion)
+  assert_eq(to_nfc([0x1100, 0x1161], budget), [0xAC00])
+  assert_eq(to_nfc([0x1100, 0x1161, 0x11A8], budget), [0xAC01])
+  assert_eq(to_nfc([0x01FA], budget), [0x01FA])
+  assert_eq(to_nfc([0x0041, 0x030A, 0x0301], budget), [0x01FA])
+  assert_eq(to_nfc([0x0061, 0x0302, 0x0323], budget), [0x1EAD])
+  assert_eq(to_nfc([0x0061, 0x0323, 0x0302], budget), [0x1EAD])
+  // U+0344 decomposes to U+0308 U+0301 and must NOT recompose (non-starter exclusion)
+  assert_eq(to_nfc([0x0344], budget), [0x0308, 0x0301])
+
+  // 2. Punycode unit checks (roundtrip, errors)
+  let hangul_u = [0xC2E4, 0xB840]
+  let hangul_enc = match punycode_encode(hangul_u, budget) {
+    Ok(v) => v
+    Err(e) => fail("unexpected punycode_encode error: \{e}")
+  }
+  assert_eq(punycode_decode(hangul_enc, budget), Ok(hangul_u))
+  assert_true(punycode_decode([0x58], budget) is Err(_))
+  assert_true(punycode_decode([0x80], budget) is Err(_))
+  assert_true(punycode_decode([0x21], budget) is Err(_))
+  assert_true(
+    punycode_decode([0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x61], budget)
+    is Err(_),
+  )
+  assert_true(
+    punycode_decode(
+      [0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x61],
+      budget,
+    )
+    is Err(_),
+  )
+
+  // 3. Full JSON Schema Test Suite `hostname.json` string cases (58)
+  let hostname_cases : Array[(String, Bool)] = [
+    ("www.example.com", true),
+    ("hostname", true),
+    ("h0stn4me", true),
+    ("1host", true),
+    ("hostnam3", true),
+    ("", false),
+    (".", false),
+    (".example", false),
+    ("example.", false),
+    ("example\u{FF0E}com", false),
+    ("host-name", true),
+    ("-hostname", false),
+    ("hostname-", false),
+    ("host_name", false),
+    (
+      "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk.abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk.abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk.abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk.com",
+      false,
+    ),
+    (
+      "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk.com", true,
+    ),
+    (
+      "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl.com", false,
+    ),
+    ("example.com\n", false),
+    ("\u{212A}elvin.example.com", false),
+    ("a--b.com", true),
+    ("xn--X", false),
+    ("xn--9n2bp8q.xn--9t4b11yi5a", true),
+    ("xn--07jt112bpxg.xn--9t4b11yi5a", false),
+    ("xn--hello-txk", false),
+    ("xn--hello-zed", false),
+    ("xn--hello-6bf", false),
+    ("xn--zca29lwxobi7a", true),
+    ("xn--qmbc", true),
+    ("xn--chb89f", false),
+    ("xn--07jceefgh4c", false),
+    ("xn--al-0ea", false),
+    ("xn--l-fda", false),
+    ("xn--la-0ea", false),
+    ("xn--l-gda", false),
+    ("xn--ll-0ea", true),
+    ("xn--S-jib3p", false),
+    ("xn--wva3j", false),
+    ("xn--wva3je", true),
+    ("xn--A-2hc5h", false),
+    ("xn--5db1e", false),
+    ("xn--4dbc5h", true),
+    ("xn--A-2hc8h", false),
+    ("xn--5db3e", false),
+    ("xn--4dbc8h", true),
+    ("xn--defabc-k64e", false),
+    ("xn--vek", false),
+    ("xn--k8j5u", true),
+    ("xn--bck0j", true),
+    ("xn--vek778f", true),
+    ("xn--ngb6iyr", false),
+    ("xn--ngba1o", true),
+    ("xn--0-gyc", true),
+    ("xn--11b2er09f", false),
+    ("xn--02b508i", false),
+    ("xn--11b2ezcw70k", true),
+    ("xn--11b2ezcs70k", true),
+    ("xn--ngba5hb2804a", true),
+    ("XN--aa---o47jg78q", false),
+  ]
+  for pair in hostname_cases {
+    let (data, expected) = pair
+    let res = validate_json_schema_format(
+      "hostname",
+      data,
+      Draft2020_12,
+      budget,
+    )
+    if (res is Ok(_)) != expected {
+      fail("hostname mismatch for `\{data}`: expected \{expected}")
+    }
+    let res7 = validate_json_schema_format("hostname", data, Draft07, budget)
+    if (res7 is Ok(_)) != expected {
+      fail("Draft-07 hostname mismatch for `\{data}`: expected \{expected}")
+    }
+  }
+
+  // 4. Full JSON Schema Test Suite `idn-hostname.json` string cases (92)
+  let idn_hostname_cases : Array[(String, Bool)] = [
+    ("\u{C2E4}\u{B840}.\u{D14C}\u{C2A4}\u{D2B8}", true),
+    ("\u{302E}\u{C2E4}\u{B840}.\u{D14C}\u{C2A4}\u{D2B8}", false),
+    ("\u{C2E4}\u{302E}\u{B840}.\u{D14C}\u{C2A4}\u{D2B8}", false),
+    ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true),
+    ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false),
+    ("-> $1.00 <--", false),
+    ("xn--ihqwcrb4cv8a8dqg056pqjye", true),
+    ("xn--X", false),
+    ("XN--aa---o47jg78q", false),
+    ("-hello", false),
+    ("hello-", false),
+    ("-hello-", false),
+    ("\u{903}hello", false),
+    ("\u{300}hello", false),
+    ("\u{488}hello", false),
+    ("\u{DF}\u{3C2}\u{F0B}\u{3007}", true),
+    ("\u{6FD}\u{6FE}", true),
+    ("\u{640}\u{7FA}", false),
+    ("\u{3031}\u{3032}\u{3033}\u{3034}\u{3035}\u{302E}\u{302F}\u{303B}", false),
+    ("a\u{B7}l", false),
+    ("\u{B7}l", false),
+    ("l\u{B7}a", false),
+    ("l\u{B7}", false),
+    ("l\u{B7}l", true),
+    ("\u{3B1}\u{375}S", false),
+    ("\u{3B1}\u{375}", false),
+    ("\u{3B1}\u{375}\u{3B2}", true),
+    ("A\u{5F3}\u{5D1}", false),
+    ("\u{5F3}\u{5D1}", false),
+    ("\u{5D0}\u{5F3}\u{5D1}", true),
+    ("A\u{5F4}\u{5D1}", false),
+    ("\u{5F4}\u{5D1}", false),
+    ("\u{5D0}\u{5F4}\u{5D1}", true),
+    ("def\u{30FB}abc", false),
+    ("\u{30FB}", false),
+    ("\u{30FB}\u{3041}", true),
+    ("\u{30FB}\u{30A1}", true),
+    ("\u{30FB}\u{4E08}", true),
+    ("\u{628}\u{660}\u{6F0}", false),
+    ("\u{628}\u{660}\u{628}", true),
+    ("\u{6F0}0", true),
+    ("\u{915}\u{200D}\u{937}", false),
+    ("\u{200D}\u{937}", false),
+    ("\u{915}\u{94D}\u{200D}\u{937}", true),
+    ("\u{915}\u{94D}\u{200C}\u{937}", true),
+    ("\u{628}\u{64A}\u{200C}\u{628}\u{64A}", true),
+    ("hostname", true),
+    ("host-name", true),
+    ("h0stn4me", true),
+    ("1host", true),
+    ("hostnam3", true),
+    ("", false),
+    ("\u{FF11}\u{FF12}\u{FF13}", true),
+    ("a\u{200B}b", true),
+    ("xn--NXASMQ6B", true),
+    ("\u{628}\u{660}.\u{628}\u{6F0}", true),
+    ("\u{660}\u{661}", false),
+    ("cafe\u{301}.com", true),
+    (
+      "\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}\u{FF41}",
+      true,
+    ),
+    ("\u{FF58}\u{FF4E}--nxasmq6b", true),
+    ("\u{915}\u{94D}\u{200C}\u{937}x\u{200C}y", false),
+    ("0a.\u{5D0}", false),
+    ("0\u{627}", false),
+    ("a\u{5D0}", false),
+    ("\u{5D0}0\u{660}", false),
+    ("xn--7a", false),
+    ("xn--0ca24w", false),
+    (
+      "\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}\u{FC}",
+      false,
+    ),
+    ("a..b", false),
+    (
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      false,
+    ),
+    ("xn--example-", false),
+    ("xn---9uc", false),
+    (".", false),
+    ("\u{3002}", false),
+    ("\u{FF0E}", false),
+    ("\u{FF61}", false),
+    ("a.b", true),
+    ("a\u{3002}b", true),
+    ("a\u{FF0E}b", true),
+    ("a\u{FF61}b", true),
+    (".example", false),
+    ("\u{3002}example", false),
+    ("\u{FF0E}example", false),
+    ("\u{FF61}example", false),
+    ("example.", false),
+    ("example\u{3002}", false),
+    ("example\u{FF0E}", false),
+    ("example\u{FF61}", false),
+    (
+      "\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}.com",
+      true,
+    ),
+    (
+      "\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3002}com",
+      true,
+    ),
+    (
+      "\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{FF0E}com",
+      true,
+    ),
+    (
+      "\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{3C1}\u{3AC}\u{3B4}\u{3B5}\u{3B9}\u{3B3}\u{3BC}\u{3B1}\u{3C0}\u{3B1}\u{FF61}com",
+      true,
+    ),
+  ]
+  for pair in idn_hostname_cases {
+    let (data, expected) = pair
+    let res = validate_json_schema_format(
+      "idn-hostname",
+      data,
+      Draft2020_12,
+      budget,
+    )
+    if (res is Ok(_)) != expected {
+      fail("idn-hostname mismatch for `\{data}`: expected \{expected}")
+    }
+  }
+
+  // 5. Full JSON Schema Test Suite `idn-email.json` string cases (18) + RFC 6531 extras
+  let idn_email_cases : Array[(String, Bool)] = [
+    ("\u{C2E4}\u{B840}@\u{C2E4}\u{B840}.\u{D14C}\u{C2A4}\u{D2B8}", true),
+    ("2962", false),
+    ("joe.bloggs@example.com", true),
+    ("\u{3B4}\u{3BF}\u{3BA}\u{3B9}\u{3BC}\u{3AE}@example.com", true),
+    ("\"\u{3B4}\u{3BF}\u{3BA}\u{3B9}\u{3BC}\u{3AE}\"@example.com", true),
+    ("user@cafe\u{301}.com", true),
+    ("cafe\u{301}@example.com", true),
+    ("\u{85}@example.com", true),
+    ("\u{FFFF}@example.com", true),
+    (
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
+      true,
+    ),
+    ("user\u{FF20}example.com", false),
+    ("\u{1D54F}@example.com", true),
+    ("\u{3B4}\u{3BF}\u{3BA}\u{3B9}\u{3BC}\u{3AE}@-example.com", false),
+    ("\u{3B4}\u{3BF}\u{3BA}\u{3B9}\u{3BC}\u{3AE}@example-.com", false),
+    ("\u{3B4}\u{3BF}\u{3BA}\u{3B9}\u{3BC}\u{3AE}@.example.com", false),
+    ("\u{3B4}\u{3BF}\u{3BA}\u{3B9}\u{3BC}\u{3AE}@example.com.", false),
+    ("\u{3B4}\u{3BF}\u{3BA}\u{3B9}\u{3BC}\u{3AE}@example..com", false),
+    ("\u{3B4}\u{3BF}\u{3BA}\u{3B9}\u{3BC}\u{3AE}@", false),
+    // Additional RFC 6531 boundary & literal checks
+    ("\"\"@example.com", true),
+    ("\"a\\ \u{1D54F}\"@example.com", true),
+    ("user@[192.0.2.1]", true),
+    ("user@[IPv6:2001:db8::1]", true),
+    ("user@[999.0.0.1]", false),
+    (
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
+      false,
+    ),
+    (String::make(16, '\u{1D54F}') + "@example.com", true),
+    (String::make(17, '\u{1D54F}') + "@example.com", false),
+  ]
+  for pair in idn_email_cases {
+    let (data, expected) = pair
+    let res = validate_json_schema_format(
+      "idn-email",
+      data,
+      Draft2020_12,
+      budget,
+    )
+    if (res is Ok(_)) != expected {
+      fail("idn-email mismatch for `\{data}`: expected \{expected}")
+    }
+  }
+
+  // 6. EvalBudget exhaustion under tiny step limit on IDNA validators
+  let tiny_budget = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 2,
+  })
+  let long_idn = String::make(500, 'a')
+  let idn_b_res : Result[Result[Unit, String], SchemaError] = Ok(
+    validate_json_schema_format(
+      "idn-hostname",
+      long_idn,
+      Draft2020_12,
+      tiny_budget,
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  match idn_b_res {
+    Err(SchemaError(e)) => assert_eq(e.kind, ResourceLimit)
+    _ => fail("expected ResourceLimit for idn-hostname under tiny EvalBudget")
   }
 }

@@ -3325,7 +3325,6 @@ priv struct SchemaImporter {
   allow_content : Bool
   allow_draft07_content : Bool
   assert_content : Bool
-  assert_format : Bool
   mut approx_bytes : Int64
   mut need_math : Bool
   mut need_strings : Bool
@@ -3714,6 +3713,7 @@ fn SchemaImporter::new_with_store(
   let used_def_names : Map[String, Bool] = Map([])
   used_def_names[root_def_name] = true
   let memo_to_name : Map[String, String] = Map([])
+  ignore(assert_format)
   {
     root,
     budget,
@@ -3724,7 +3724,6 @@ fn SchemaImporter::new_with_store(
     allow_content,
     allow_draft07_content,
     assert_content,
-    assert_format,
     approx_bytes: 0L,
     need_math: false,
     need_strings: false,
@@ -6441,33 +6440,14 @@ fn SchemaImporter::compile_schema(
         if self.current_vocab.format_annotation ||
           self.current_vocab.format_assertion {
           match kw_val {
-            JString(fmt_name, fmt_sp) =>
-              if !self.direct_eval_mode {
-                if self.current_vocab.format_assertion {
-                  raise_schema_err(
-                    kw_path,
-                    InvalidArg,
-                    "lossless static CUE AST conversion of `format` under `vocab/format-assertion` is unsupported; use direct validation (`@cuesmith.vet_json_schema` or `cuesmith vet --schema-format json-schema`)",
-                    span=fmt_sp,
-                  )
-                }
-              } else {
-                let format_asserting = self.current_vocab.format_assertion ||
-                  (
-                    self.assert_format &&
-                    (
-                      self.current_dialect == Draft07 ||
-                      self.current_vocab.format_annotation
-                    )
-                  )
-                if format_asserting && is_unimplemented_idna_format(fmt_name) {
-                  raise_schema_err(
-                    kw_path,
-                    InvalidArg,
-                    "format assertion for `\{fmt_name}` requires IDNA 2008 / UTS #46 tables (scheduled for Wave 9); default annotation-only mode accepts it without assertion",
-                    span=fmt_sp,
-                  )
-                }
+            JString(_, fmt_sp) =>
+              if !self.direct_eval_mode && self.current_vocab.format_assertion {
+                raise_schema_err(
+                  kw_path,
+                  InvalidArg,
+                  "lossless static CUE AST conversion of `format` under `vocab/format-assertion` is unsupported; use direct validation (`@cuesmith.vet_json_schema` or `cuesmith vet --schema-format json-schema`)",
+                  span=fmt_sp,
+                )
               }
             _ =>
               raise_schema_err(

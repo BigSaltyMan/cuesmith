@@ -6758,32 +6758,116 @@ test "Wave 8 vocab/format-assertion, assert_format opt-in, Draft-07 vs 2020-12, 
       fail("expected ValueConflict in contentSchema with assert_format=true")
   }
 
-  // 6. IDNA formats fail closed (InvalidArg) at schema validation time under assertion,
-  //    even for non-string instances, while default annotation-only accepts them
-  for idna_fmt in ["hostname", "idn-hostname", "idn-email"] {
+  // 6. IDNA formats validate under assertion (both assert_format=true and vocab/format-assertion),
+  //    ignore non-strings, accept anything in default annotation-only mode, and fail closed in import_json_schema
+  //    when vocab/format-assertion is active
+  let idna_test_pairs : Array[(String, String, String)] = [
+    (
+      "hostname", "\"xn--9n2bp8q.xn--9t4b11yi5a\"", "\"xn--07jt112bpxg.xn--9t4b11yi5a\"",
+    ),
+    (
+      "idn-hostname", "\"\u{C2E4}\u{B840}.\u{D14C}\u{C2A4}\u{D2B8}\"", "\"\u{302E}\u{C2E4}\u{B840}.\u{D14C}\u{C2A4}\u{D2B8}\"",
+    ),
+    (
+      "idn-email", "\"\u{C2E4}\u{B840}@\u{C2E4}\u{B840}.\u{D14C}\u{C2A4}\u{D2B8}\"",
+      "\"user\u{FF20}example.com\"",
+    ),
+  ]
+  for pair in idna_test_pairs {
+    let (idna_fmt, ok_inst, bad_inst) = pair
     let s_std = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"format\":\"\{idna_fmt}\"}"
     let s_vfa = "{\"$schema\":\"https://example.com/fmt-true.json\",\"format\":\"\{idna_fmt}\"}"
+    let s_d07 = "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"format\":\"\{idna_fmt}\"}"
+    // Annotation-only mode accepts invalid strings
     assert_true(
-      @codec.vet_json_schema_with_config(s_std, "\"anything\"", cfg) is Ok(_),
+      @codec.vet_json_schema_with_config(s_std, bad_inst, cfg) is Ok(_),
     )
     assert_true(@codec.import_json_schema(s_std) is Ok(_))
-    match
-      @codec.vet_json_schema_with_config(s_std, "123", cfg, assert_format=true) {
-      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
-      Ok(_) =>
-        fail("expected InvalidArg for `\{idna_fmt}` with assert_format=true")
-    }
-    match
-      @codec.vet_json_schema_with_config(
-        s_vfa,
-        "123",
-        cfg,
-        external_resources=ext_fmt,
-      ) {
+    // Lossless import_json_schema stays fail-closed on vocab/format-assertion
+    match @codec.import_json_schema(s_vfa, external_resources=ext_fmt) {
       Err(errs) => assert_eq(errs[0].kind, InvalidArg)
       Ok(_) =>
         fail(
-          "expected InvalidArg for `\{idna_fmt}` with vocab/format-assertion",
+          "expected InvalidArg in import_json_schema for `\{idna_fmt}` with vocab/format-assertion",
+        )
+    }
+    // Non-string instances pass under assertion
+    for non_str in ["12", "13.7", "{}", "[]", "false", "null"] {
+      assert_true(
+        @codec.vet_json_schema_with_config(
+          s_std,
+          non_str,
+          cfg,
+          assert_format=true,
+        )
+        is Ok(_),
+      )
+    }
+    // Draft 2020-12 assert_format=true
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s_std,
+        ok_inst,
+        cfg,
+        assert_format=true,
+      )
+      is Ok(_),
+    )
+    match
+      @codec.vet_json_schema_with_config(
+        s_std,
+        bad_inst,
+        cfg,
+        assert_format=true,
+      ) {
+      Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+      Ok(_) =>
+        fail("expected ValueConflict for `\{idna_fmt}` with assert_format=true")
+    }
+    // Draft-07 assert_format=true
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s_d07,
+        ok_inst,
+        cfg,
+        assert_format=true,
+      )
+      is Ok(_),
+    )
+    match
+      @codec.vet_json_schema_with_config(
+        s_d07,
+        bad_inst,
+        cfg,
+        assert_format=true,
+      ) {
+      Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+      Ok(_) =>
+        fail(
+          "expected ValueConflict for Draft-07 `\{idna_fmt}` with assert_format=true",
+        )
+    }
+    // Draft 2020-12 vocab/format-assertion
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s_vfa,
+        ok_inst,
+        cfg,
+        external_resources=ext_fmt,
+      )
+      is Ok(_),
+    )
+    match
+      @codec.vet_json_schema_with_config(
+        s_vfa,
+        bad_inst,
+        cfg,
+        external_resources=ext_fmt,
+      ) {
+      Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+      Ok(_) =>
+        fail(
+          "expected ValueConflict for `\{idna_fmt}` with vocab/format-assertion",
         )
     }
   }

@@ -9,13 +9,11 @@
 const FORMAT_REGEX_MAX_DEPTH : Int32 = 128
 
 ///|
-/// Returns `true` if `fmt_name` is an IDNA 2008 / UTS #46 format deferred to
-/// Wave 9 (`hostname`, `idn-hostname`, `idn-email`).
-fn is_unimplemented_idna_format(fmt_name : String) -> Bool {
-  match fmt_name {
-    "hostname" | "idn-hostname" | "idn-email" => true
-    _ => false
-  }
+/// Retained as `false` now that Wave 9 IDNA 2008 / UTS #46 validators
+/// (`hostname`, `idn-hostname`, `idn-email`) are implemented in
+/// `codec/json_schema_idna.mbt`.
+fn is_unimplemented_idna_format(_fmt_name : String) -> Bool {
+  false
 }
 
 ///|
@@ -2261,6 +2259,9 @@ fn validate_json_schema_format(
       let chars = value.to_array()
       validate_format_ipv6_chars(chars, 0, chars.length(), budget)
     }
+    "hostname" => validate_format_hostname(value, budget)
+    "idn-hostname" => validate_format_idn_hostname(value, budget)
+    "idn-email" => validate_format_idn_email(value, budget)
     "email" => validate_format_email(value, budget)
     "uri" => validate_format_uri_or_iri(value, true, false, budget)
     "uri-reference" => validate_format_uri_or_iri(value, false, false, budget)

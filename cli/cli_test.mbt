@@ -5625,19 +5625,24 @@ test "wave8 vet format annotations, --format-assertion, and vocab/format-asserti
     ),
     1,
   )
-  // (d) --format-assertion fails closed (exit 1 InvalidArg) on hostname/idn-hostname/idn-email
-  // while default annotation-only mode accepts them (exit 0)
-  for idna_fmt in ["hostname", "idn-hostname", "idn-email"] {
+  // (d) --format-assertion enforces hostname/idn-hostname/idn-email (0 valid, 1 ValueConflict invalid)
+  // while default annotation-only mode accepts invalid instances cleanly (exit 0)
+  for
+    pair in [
+      ("hostname", "\"example.com\"", "\"-bad\""),
+      ("idn-hostname", "\"example.com\"", "\"-bad\""),
+      ("idn-email", "\"a@b.com\"", "\"not_an_email\""),
+    ] {
+    let (idna_fmt, ok_val, bad_val) = pair
     let sch = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"format\":\"\{idna_fmt}\"}"
-    let e_def = MockEnv::new(files=[
-      ("s.json", sch),
-      ("d.json", "\"example.com\""),
-    ])
+    let e_def = MockEnv::new(files=[("s.json", sch), ("d.json", bad_val)])
     assert_eq(@cli.run_cli(["vet", "s.json", "d.json"], e_def.io()), 0)
-    let e_fa = MockEnv::new(files=[
-      ("s.json", sch),
-      ("d.json", "\"example.com\""),
-    ])
+    let e_ok = MockEnv::new(files=[("s.json", sch), ("d.json", ok_val)])
+    assert_eq(
+      @cli.run_cli(["vet", "--format-assertion", "s.json", "d.json"], e_ok.io()),
+      0,
+    )
+    let e_fa = MockEnv::new(files=[("s.json", sch), ("d.json", bad_val)])
     assert_eq(
       @cli.run_cli(
         ["vet", "--format-assertion", "--json", "s.json", "d.json"],
@@ -5645,6 +5650,177 @@ test "wave8 vet format annotations, --format-assertion, and vocab/format-asserti
       ),
       1,
     )
-    assert_true(e_fa.stdout.to_string().contains("\"kind\":\"InvalidArg\""))
+    assert_true(e_fa.stdout.to_string().contains("\"kind\":\"ValueConflict\""))
   }
+}
+
+///|
+test "wave9 vet idna hostname, idn-hostname, and idn-email formats" {
+  // (a) hostname (RFC 1123 / RFC 5890)
+  let host_sch = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"format\":\"hostname\"}"
+  for ok_host in ["\"www.example.com\"", "\"xn--9n2bp8q.xn--9t4b11yi5a\""] {
+    let e_ok = MockEnv::new(files=[("s.json", host_sch), ("ok.json", ok_host)])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--format-assertion", "s.json", "ok.json"],
+        e_ok.io(),
+      ),
+      0,
+    )
+  }
+  for
+    bad_host in [
+      "\"xn--X\"", "\"xn--07jt112bpxg.xn--9t4b11yi5a\"", "\"host_name\"",
+    ] {
+    let e_def = MockEnv::new(files=[
+      ("s.json", host_sch),
+      ("bad.json", bad_host),
+    ])
+    assert_eq(@cli.run_cli(["vet", "s.json", "bad.json"], e_def.io()), 0)
+    let e_bad = MockEnv::new(files=[
+      ("s.json", host_sch),
+      ("bad.json", bad_host),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--format-assertion", "--json", "s.json", "bad.json"],
+        e_bad.io(),
+      ),
+      1,
+    )
+    assert_true(e_bad.stdout.to_string().contains("\"kind\":\"ValueConflict\""))
+  }
+
+  // (b) idn-hostname (UTS #46 + NFC + IDNA 2008 + Bidi)
+  let idn_host_sch = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"format\":\"idn-hostname\"}"
+  for
+    ok_idn in [
+      "\"실례.테스트\"", "\"cafe\u{0301}.com\"", "\"a\u{3002}b\"", "\"\u{ff11}\u{ff12}\u{ff13}\"",
+      "\"a\u{200b}b\"",
+    ] {
+    let e_ok = MockEnv::new(files=[
+      ("s.json", idn_host_sch),
+      ("ok.json", ok_idn),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--format-assertion", "s.json", "ok.json"],
+        e_ok.io(),
+      ),
+      0,
+    )
+  }
+  for
+    bad_idn in [
+      "\"\u{302e}실례.테스트\"", "\"0a.\u{05d0}\"", "\"a..b\"", "\"xn---9uc\"",
+    ] {
+    let e_def = MockEnv::new(files=[
+      ("s.json", idn_host_sch),
+      ("bad.json", bad_idn),
+    ])
+    assert_eq(@cli.run_cli(["vet", "s.json", "bad.json"], e_def.io()), 0)
+    let e_bad = MockEnv::new(files=[
+      ("s.json", idn_host_sch),
+      ("bad.json", bad_idn),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--format-assertion", "--json", "s.json", "bad.json"],
+        e_bad.io(),
+      ),
+      1,
+    )
+    assert_true(e_bad.stdout.to_string().contains("\"kind\":\"ValueConflict\""))
+  }
+
+  // (c) idn-email (RFC 6531)
+  let idn_email_sch = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"format\":\"idn-email\"}"
+  for
+    ok_email in [
+      "\"실례@실례.테스트\"", "\"user@cafe\u{0301}.com\"", "\"\u{1d54f}@example.com\"",
+    ] {
+    let e_ok = MockEnv::new(files=[
+      ("s.json", idn_email_sch),
+      ("ok.json", ok_email),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--format-assertion", "s.json", "ok.json"],
+        e_ok.io(),
+      ),
+      0,
+    )
+  }
+  for
+    bad_email in [
+      "\"user\u{ff20}example.com\"", "\"\u{03b4}\u{03bf}\u{03ba}\u{03b9}\u{03bc}\u{03ae}@-example.com\"",
+    ] {
+    let e_def = MockEnv::new(files=[
+      ("s.json", idn_email_sch),
+      ("bad.json", bad_email),
+    ])
+    assert_eq(@cli.run_cli(["vet", "s.json", "bad.json"], e_def.io()), 0)
+    let e_bad = MockEnv::new(files=[
+      ("s.json", idn_email_sch),
+      ("bad.json", bad_email),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--format-assertion", "--json", "s.json", "bad.json"],
+        e_bad.io(),
+      ),
+      1,
+    )
+    assert_true(e_bad.stdout.to_string().contains("\"kind\":\"ValueConflict\""))
+  }
+
+  // (d) vocab/format-assertion (true) with format: "idn-hostname" succeeds in vet
+  // and stays fail-closed InvalidArg (exit 1) in import-schema
+  let meta_uri = "http://example.com/meta/wave9-idna-fmt.json"
+  let meta_doc = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$id\":\"\{meta_uri}\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://json-schema.org/draft/2020-12/vocab/format-assertion\":true}}"
+  let vocab_sch = "{\"$schema\":\"\{meta_uri}\",\"format\":\"idn-hostname\"}"
+  let e_v_ok = MockEnv::new(files=[
+    ("meta.json", meta_doc),
+    ("s.json", vocab_sch),
+    ("ok.json", "\"실례.테스트\"\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--schema-resource", "\{meta_uri}=meta.json", "s.json", "ok.json"],
+      e_v_ok.io(),
+    ),
+    0,
+  )
+  let e_v_bad = MockEnv::new(files=[
+    ("meta.json", meta_doc),
+    ("s.json", vocab_sch),
+    ("bad.json", "\"\u{302e}실례.테스트\"\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet",
+        "--json",
+        "--schema-resource",
+        "\{meta_uri}=meta.json",
+        "s.json",
+        "bad.json",
+      ],
+      e_v_bad.io(),
+    ),
+    1,
+  )
+  assert_true(e_v_bad.stdout.to_string().contains("\"kind\":\"ValueConflict\""))
+  let e_imp = MockEnv::new(files=[
+    ("meta.json", meta_doc),
+    ("s.json", vocab_sch),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["import-schema", "--schema-resource", "\{meta_uri}=meta.json", "s.json"],
+      e_imp.io(),
+    ),
+    1,
+  )
+  assert_true(e_imp.stderr.to_string().contains("vocab/format-assertion"))
 }

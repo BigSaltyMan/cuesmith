@@ -3702,15 +3702,126 @@ def wave8_format_assertion_e2e_checks(cuesmith_exe: Path | str) -> None:
         assert run_cli(exe, ["vet", "--format-assertion", "--content-assertion", str(combo_sch), str(combo_bad_fmt)], cwd=wdir).returncode == 1
         assert run_cli(exe, ["vet", "--format-assertion", str(combo_sch), str(combo_bad_cnt)], cwd=wdir).returncode == 0
         assert run_cli(exe, ["vet", "--format-assertion", "--content-assertion", str(combo_sch), str(combo_bad_cnt)], cwd=wdir).returncode == 1
-        # 4. Fail-closed IDNA 2008 boundary (hostname, idn-hostname, idn-email)
-        idna_df = write_json("idna_sample.json", "example.com")
-        for idna_fmt in ("hostname", "idn-hostname", "idn-email"):
+        # 4. IDNA 2008 formats (hostname, idn-hostname, idn-email): annotation-only default vs --format-assertion
+        for idna_fmt, ok_v, bad_v in (
+            ("hostname", "example.com", "-bad"),
+            ("idn-hostname", "example.com", "-bad"),
+            ("idn-email", "a@b.com", "not_an_email"),
+        ):
             idna_sch = write_json(f"idna_{idna_fmt}.schema.json", {"$schema": d20_dialect, "format": idna_fmt})
-            assert run_cli(exe, ["vet", str(idna_sch), str(idna_df)], cwd=wdir).returncode == 0
-            p_idna = run_cli(exe, ["vet", "--format-assertion", "--json", str(idna_sch), str(idna_df)], cwd=wdir)
+            idna_ok = write_json(f"idna_{idna_fmt}_ok.json", ok_v)
+            idna_bad = write_json(f"idna_{idna_fmt}_bad.json", bad_v)
+            assert run_cli(exe, ["vet", str(idna_sch), str(idna_bad)], cwd=wdir).returncode == 0
+            assert run_cli(exe, ["vet", "--format-assertion", str(idna_sch), str(idna_ok)], cwd=wdir).returncode == 0
+            p_idna = run_cli(exe, ["vet", "--format-assertion", "--json", str(idna_sch), str(idna_bad)], cwd=wdir)
             assert p_idna.returncode == 1, p_idna.stdout
-            assert json.loads(p_idna.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+            assert json.loads(p_idna.stdout.decode("utf-8"))["errors"][0]["kind"] == "ValueConflict"
     print("PASS wave8_format_assertion_e2e_checks")
+
+
+def wave9_idna_format_e2e_checks(cuesmith_exe: Path | str) -> None:
+    exe = Path(cuesmith_exe)
+    d20_dialect = "https://json-schema.org/draft/2020-12/schema"
+    with tempfile.TemporaryDirectory(prefix="cuesmith_wave9_idna_") as td:
+        wdir = Path(td)
+
+        def write_json(name: str, val: object) -> Path:
+            p = wdir / name
+            p.write_bytes(json.dumps(val, ensure_ascii=False).encode("utf-8"))
+            return p
+
+        idna_cases: list[tuple[str, list[str], list[str]]] = [
+            (
+                "hostname",
+                ["www.example.com", "xn--9n2bp8q.xn--9t4b11yi5a"],
+                ["xn--X", "xn--07jt112bpxg.xn--9t4b11yi5a", "host_name"],
+            ),
+            (
+                "idn-hostname",
+                [
+                    "\uc2e4\ub840.\ud14c\uc2a4\ud2b8",
+                    "cafe\u0301.com",
+                    "a\u3002b",
+                    "\uff11\uff12\uff13",
+                    "a\u200bb",
+                ],
+                [
+                    "\u302e\uc2e4\ub840.\ud14c\uc2a4\ud2b8",
+                    "0a.\u05d0",
+                    "a..b",
+                    "xn---9uc",
+                ],
+            ),
+            (
+                "idn-email",
+                [
+                    "\uc2e4\ub840@\uc2e4\ub840.\ud14c\uc2a4\ud2b8",
+                    "user@cafe\u0301.com",
+                    "\U0001d54f@example.com",
+                ],
+                [
+                    "user\uff20example.com",
+                    "\u03b4\u03bf\u03ba\u03b9\u03bc\u03ae@-example.com",
+                ],
+            ),
+        ]
+        for fmt_name, valid_vals, invalid_vals in idna_cases:
+            sch = write_json(
+                f"idna_{fmt_name}.schema.json",
+                {"$schema": d20_dialect, "format": fmt_name},
+            )
+            for idx, ok_val in enumerate(valid_vals):
+                ok_df = write_json(f"idna_{fmt_name}_ok_{idx}.json", ok_val)
+                p_ok = run_cli(exe, ["vet", "--format-assertion", str(sch), str(ok_df)], cwd=wdir)
+                assert p_ok.returncode == 0, f"{fmt_name} valid {ok_val!r} failed: {p_ok.stderr}"
+            for idx, bad_val in enumerate(invalid_vals):
+                bad_df = write_json(f"idna_{fmt_name}_bad_{idx}.json", bad_val)
+                p_def = run_cli(exe, ["vet", str(sch), str(bad_df)], cwd=wdir)
+                assert p_def.returncode == 0, f"{fmt_name} default mode rejected {bad_val!r}: {p_def.stderr}"
+                p_bad = run_cli(exe, ["vet", "--format-assertion", "--json", str(sch), str(bad_df)], cwd=wdir)
+                assert p_bad.returncode == 1, f"{fmt_name} accepted invalid {bad_val!r}"
+                out_bad = json.loads(p_bad.stdout.decode("utf-8"))
+                assert out_bad["errors"][0]["kind"] == "ValueConflict", out_bad
+
+        meta_uri = "http://example.com/meta/wave9-idna-fmt.json"
+        meta_path = write_json(
+            "wave9_idna_meta.json",
+            {
+                "$schema": d20_dialect,
+                "$id": meta_uri,
+                "$vocabulary": {
+                    "https://json-schema.org/draft/2020-12/vocab/core": True,
+                    "https://json-schema.org/draft/2020-12/vocab/format-assertion": True,
+                },
+            },
+        )
+        vocab_sch = write_json(
+            "wave9_idna_vocab.schema.json",
+            {"$schema": meta_uri, "format": "idn-hostname"},
+        )
+        ok_idn_df = write_json("wave9_vocab_ok.json", "\uc2e4\ub840.\ud14c\uc2a4\ud2b8")
+        bad_idn_df = write_json("wave9_vocab_bad.json", "\u302e\uc2e4\ub840.\ud14c\uc2a4\ud2b8")
+        p_v_ok = run_cli(
+            exe,
+            ["vet", "--schema-resource", f"{meta_uri}={meta_path}", str(vocab_sch), str(ok_idn_df)],
+            cwd=wdir,
+        )
+        assert p_v_ok.returncode == 0, p_v_ok.stderr
+        p_v_bad = run_cli(
+            exe,
+            ["vet", "--json", "--schema-resource", f"{meta_uri}={meta_path}", str(vocab_sch), str(bad_idn_df)],
+            cwd=wdir,
+        )
+        assert p_v_bad.returncode == 1, p_v_bad.stdout
+        assert json.loads(p_v_bad.stdout.decode("utf-8"))["errors"][0]["kind"] == "ValueConflict"
+        p_imp = run_cli(
+            exe,
+            ["import-schema", "--schema-resource", f"{meta_uri}={meta_path}", str(vocab_sch)],
+            cwd=wdir,
+        )
+        assert p_imp.returncode == 1, p_imp.stdout
+        assert "vocab/format-assertion" in p_imp.stderr.decode("utf-8", errors="replace")
+    print("PASS wave9_idna_format_e2e_checks")
 
 
 def main() -> int:
@@ -3745,6 +3856,7 @@ def main() -> int:
     wave6_content_keywords_e2e_checks(binary)
     wave7_custom_schema_vocab_e2e_checks(binary)
     wave8_format_assertion_e2e_checks(binary)
+    wave9_idna_format_e2e_checks(binary)
     print(f"ALL {len(tests)} E2E TEST GROUPS PASSED ({binary})")
     return 0
 
