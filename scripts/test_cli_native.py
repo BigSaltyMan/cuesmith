@@ -3195,6 +3195,307 @@ def wave6_content_keywords_e2e_checks(cuesmith_exe: Path | str) -> None:
     print("PASS wave6_content_keywords_e2e_checks")
 
 
+def test_custom_schema_vocab_fail_closed(binary: Path, tmp: Path) -> None:
+    wdir = tmp / "wave7_fail_closed"
+    wdir.mkdir(parents=True, exist_ok=True)
+    ok_data = wdir / "ok.json"
+    ok_data.write_text('{"id": 1}\n', encoding="utf-8")
+
+    # (a) Unmapped custom $schema without --schema-resource / --schema-resource-map -> exit 1 (InvalidArg)
+    unmapped_sch = wdir / "unmapped_custom.schema.json"
+    unmapped_sch.write_text(
+        json.dumps(
+            {
+                "$schema": "https://example.com/meta/custom-2020-12.json",
+                "type": "object",
+                "properties": {"id": {"type": "integer", "minimum": 10}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    p_uv = run_cli(
+        binary, ["vet", "--json", str(unmapped_sch), str(ok_data)], cwd=wdir
+    )
+    assert p_uv.returncode == 1, f"expected exit 1 for unmapped custom $schema vet, got {p_uv.returncode}: {p_uv.stderr}"
+    assert json.loads(p_uv.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+
+    p_ui = run_cli(binary, ["import-schema", str(unmapped_sch)], cwd=wdir)
+    assert p_ui.returncode == 1, f"expected exit 1 for unmapped custom $schema import-schema, got {p_ui.returncode}"
+    assert len(p_ui.stderr) > 0
+
+    # (b) Unmapped file:/// custom $schema (even when file exists on disk) -> exit 1 (InvalidArg)
+    local_meta = wdir / "local_meta.json"
+    local_meta.write_text(
+        json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$vocabulary": {
+                    "https://json-schema.org/draft/2020-12/vocab/core": True,
+                    "https://json-schema.org/draft/2020-12/vocab/applicator": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    file_sch = wdir / "file_custom.schema.json"
+    file_sch.write_text(
+        json.dumps(
+            {
+                "$schema": local_meta.as_uri(),
+                "type": "object",
+            }
+        ),
+        encoding="utf-8",
+    )
+    p_fv = run_cli(binary, ["vet", "--json", str(file_sch), str(ok_data)], cwd=wdir)
+    assert p_fv.returncode == 1, f"expected exit 1 for unmapped file:// $schema vet, got {p_fv.returncode}: {p_fv.stderr}"
+    assert json.loads(p_fv.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+
+    p_fi = run_cli(binary, ["import-schema", str(file_sch)], cwd=wdir)
+    assert p_fi.returncode == 1, f"expected exit 1 for unmapped file:// $schema import-schema, got {p_fi.returncode}"
+    assert len(p_fi.stderr) > 0
+
+    # (c) Custom meta-schema declaring an unrecognized required vocabulary (`true`) via --schema-resource -> exit 1
+    unrec_uri = "http://example.com/meta/unrec-required.json"
+    unrec_meta = wdir / "unrec_meta.json"
+    unrec_meta.write_text(
+        json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": unrec_uri,
+                "$vocabulary": {
+                    "https://json-schema.org/draft/2020-12/vocab/core": True,
+                    "https://example.com/vocab/unknown-required": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    unrec_sch = wdir / "unrec.schema.json"
+    unrec_sch.write_text(json.dumps({"$schema": unrec_uri, "type": "object"}), encoding="utf-8")
+    p_rv = run_cli(
+        binary,
+        ["vet", "--json", "--schema-resource", f"{unrec_uri}={unrec_meta}", str(unrec_sch), str(ok_data)],
+        cwd=wdir,
+    )
+    assert p_rv.returncode == 1, p_rv.stderr
+    assert json.loads(p_rv.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+    p_ri = run_cli(
+        binary,
+        ["import-schema", "--schema-resource", f"{unrec_uri}={unrec_meta}", str(unrec_sch)],
+        cwd=wdir,
+    )
+    assert p_ri.returncode == 1, p_ri.stderr
+    assert len(p_ri.stderr) > 0
+
+    # (d) Custom meta-schema declaring vocab/format-assertion (`true` and `false`) -> exit 1
+    for flag_val in (True, False):
+        tag = "true" if flag_val else "false"
+        fmt_uri = f"http://example.com/meta/fmt-assert-{tag}.json"
+        fmt_meta = wdir / f"fmt_meta_{tag}.json"
+        fmt_meta.write_text(
+            json.dumps(
+                {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$id": fmt_uri,
+                    "$vocabulary": {
+                        "https://json-schema.org/draft/2020-12/vocab/core": True,
+                        "https://json-schema.org/draft/2020-12/vocab/format-assertion": flag_val,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        fmt_sch = wdir / f"fmt_{tag}.schema.json"
+        fmt_sch.write_text(json.dumps({"$schema": fmt_uri, "format": "email"}), encoding="utf-8")
+        p_fmv = run_cli(
+            binary,
+            ["vet", "--json", "--schema-resource", f"{fmt_uri}={fmt_meta}", str(fmt_sch), str(ok_data)],
+            cwd=wdir,
+        )
+        assert p_fmv.returncode == 1, p_fmv.stderr
+        assert json.loads(p_fmv.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+        p_fmi = run_cli(
+            binary,
+            ["import-schema", "--schema-resource", f"{fmt_uri}={fmt_meta}", str(fmt_sch)],
+            cwd=wdir,
+        )
+        assert p_fmi.returncode == 1, p_fmi.stderr
+        assert len(p_fmi.stderr) > 0
+
+
+def wave7_custom_schema_vocab_e2e_checks(cuesmith_exe: Path | str) -> None:
+    exe = Path(cuesmith_exe)
+    with tempfile.TemporaryDirectory(prefix="cuesmith_wave7_vocab_") as td:
+        wdir = Path(td)
+
+        def write_json(name: str, val: object) -> Path:
+            p = wdir / name
+            p.write_bytes(json.dumps(val, ensure_ascii=False).encode("utf-8"))
+            return p
+
+        # 1. metaschema-no-validation style: applicator=true, core=true, validation=false
+        no_val_uri = "http://localhost:1234/draft2020-12/metaschema-no-validation.json"
+        no_val_meta = write_json(
+            "metaschema-no-validation.json",
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": no_val_uri,
+                "$vocabulary": {
+                    "https://json-schema.org/draft/2020-12/vocab/core": True,
+                    "https://json-schema.org/draft/2020-12/vocab/applicator": True,
+                    "https://json-schema.org/draft/2020-12/vocab/validation": False,
+                },
+            },
+        )
+        no_val_schema = write_json(
+            "no_val.schema.json",
+            {
+                "$schema": no_val_uri,
+                "properties": {
+                    "badProperty": False,
+                    "numberProperty": {"minimum": 10},
+                },
+            },
+        )
+        ok_num_5 = write_json("ok_num_5.json", {"numberProperty": 5})
+        bad_prop = write_json("bad_prop.json", {"badProperty": "nope"})
+
+        p_nv_ok = run_cli(
+            exe,
+            ["vet", "--schema-resource", f"{no_val_uri}={no_val_meta}", str(no_val_schema), str(ok_num_5)],
+            cwd=wdir,
+        )
+        assert p_nv_ok.returncode == 0, p_nv_ok.stderr
+        p_nv_bad = run_cli(
+            exe,
+            ["vet", "--schema-resource", f"{no_val_uri}={no_val_meta}", str(no_val_schema), str(bad_prop)],
+            cwd=wdir,
+        )
+        assert p_nv_bad.returncode == 1, p_nv_bad.stderr
+
+        imp_no_val_cue = wdir / "no_val.cue"
+        p_nv_imp = run_cli(
+            exe,
+            [
+                "import-schema",
+                "--schema-resource",
+                f"{no_val_uri}={no_val_meta}",
+                "-o",
+                str(imp_no_val_cue),
+                str(no_val_schema),
+            ],
+            cwd=wdir,
+        )
+        assert p_nv_imp.returncode == 0, p_nv_imp.stderr
+        cue_text = imp_no_val_cue.read_text(encoding="utf-8")
+        assert ">=10" not in cue_text, cue_text
+        assert run_cli(exe, ["vet", "-d", "#Schema", str(imp_no_val_cue), str(ok_num_5)], cwd=wdir).returncode == 0
+        assert run_cli(exe, ["vet", "-d", "#Schema", str(imp_no_val_cue), str(bad_prop)], cwd=wdir).returncode == 1
+
+        # 2. metaschema-optional-vocabulary style via --schema-resource-map
+        opt_uri = "http://localhost:1234/draft2020-12/metaschema-optional-vocabulary.json"
+        opt_meta = write_json(
+            "metaschema-optional-vocabulary.json",
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": opt_uri,
+                "$vocabulary": {
+                    "https://json-schema.org/draft/2020-12/vocab/core": True,
+                    "https://json-schema.org/draft/2020-12/vocab/validation": True,
+                    "http://localhost:1234/draft/2020-12/vocab/custom": False,
+                },
+            },
+        )
+        res_map = write_json("vocab_map.json", {opt_uri: opt_meta.name})
+        opt_schema = write_json(
+            "opt_vocab.schema.json",
+            {"$schema": opt_uri, "type": "number", "minimum": 5},
+        )
+        opt_ok = write_json("opt_ok.json", 10)
+        opt_bad_type = write_json("opt_bad_type.json", "bad")
+        opt_bad_min = write_json("opt_bad_min.json", 2)
+
+        assert (
+            run_cli(
+                exe,
+                ["vet", "--schema-resource-map", str(res_map), str(opt_schema), str(opt_ok)],
+                cwd=wdir,
+            ).returncode
+            == 0
+        )
+        for bad_f in (opt_bad_type, opt_bad_min):
+            assert (
+                run_cli(
+                    exe,
+                    ["vet", "--schema-resource-map", str(res_map), str(opt_schema), str(bad_f)],
+                    cwd=wdir,
+                ).returncode
+                == 1
+            )
+        imp_opt_cue = wdir / "opt_vocab.cue"
+        p_opt_imp = run_cli(
+            exe,
+            [
+                "import-schema",
+                "--schema-resource-map",
+                str(res_map),
+                "-o",
+                str(imp_opt_cue),
+                str(opt_schema),
+            ],
+            cwd=wdir,
+        )
+        assert p_opt_imp.returncode == 0, p_opt_imp.stderr
+        assert run_cli(exe, ["vet", "-d", "#Schema", str(imp_opt_cue), str(opt_ok)], cwd=wdir).returncode == 0
+        assert run_cli(exe, ["vet", "-d", "#Schema", str(imp_opt_cue), str(opt_bad_type)], cwd=wdir).returncode == 1
+        assert run_cli(exe, ["vet", "-d", "#Schema", str(imp_opt_cue), str(opt_bad_min)], cwd=wdir).returncode == 1
+
+        # 3. Fail-closed InvalidArg (exit 1) for vocab/core: false and missing vocab/core, plus exit 2 for missing resource file
+        core_false_uri = "http://example.com/meta/core-false.json"
+        core_false_meta = write_json(
+            "core_false_meta.json",
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": core_false_uri,
+                "$vocabulary": {
+                    "https://json-schema.org/draft/2020-12/vocab/core": False,
+                    "https://json-schema.org/draft/2020-12/vocab/validation": True,
+                },
+            },
+        )
+        core_false_sch = write_json("core_false.schema.json", {"$schema": core_false_uri, "type": "number"})
+        p_cf_v = run_cli(
+            exe,
+            ["vet", "--json", "--schema-resource", f"{core_false_uri}={core_false_meta}", str(core_false_sch), str(opt_ok)],
+            cwd=wdir,
+        )
+        assert p_cf_v.returncode == 1, p_cf_v.stderr
+        assert json.loads(p_cf_v.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+        assert (
+            run_cli(
+                exe,
+                ["import-schema", "--schema-resource", f"{core_false_uri}={core_false_meta}", str(core_false_sch)],
+                cwd=wdir,
+            ).returncode
+            == 1
+        )
+
+        p_miss_res = run_cli(
+            exe,
+            ["vet", "--schema-resource", f"{no_val_uri}=missing_meta.json", str(no_val_schema), str(ok_num_5)],
+            cwd=wdir,
+        )
+        assert p_miss_res.returncode == 2, p_miss_res.stderr
+        p_miss_imp = run_cli(
+            exe,
+            ["import-schema", "--schema-resource-map", "missing_map.json", str(no_val_schema)],
+            cwd=wdir,
+        )
+        assert p_miss_imp.returncode == 2, p_miss_imp.stderr
+    print("PASS wave7_custom_schema_vocab_e2e_checks")
+
+
 def main() -> int:
     binary = build_native_cli()
     exe = binary
@@ -3215,6 +3516,7 @@ def main() -> int:
         test_schema_resource_maps,
         test_regex_fail_closed,
         test_content_assertion_guardrails,
+        test_custom_schema_vocab_fail_closed,
     ]
     with tempfile.TemporaryDirectory(prefix="cuesmith_cli_e2e_") as td:
         tmp = Path(td)
@@ -3223,6 +3525,7 @@ def main() -> int:
             print(f"PASS {fn.__name__}")
     wave5_ecmascript_regex_e2e_checks(binary)
     wave6_content_keywords_e2e_checks(binary)
+    wave7_custom_schema_vocab_e2e_checks(binary)
     print(f"ALL {len(tests)} E2E TEST GROUPS PASSED ({binary})")
     return 0
 

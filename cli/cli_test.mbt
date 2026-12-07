@@ -5090,3 +5090,303 @@ test "wave6 vet content annotations and --content-assertion" {
     assert_true(err.contains("vet --schema-format json-schema"))
   }
 }
+
+///|
+test "wave7 fail-closed custom $schema and $vocabulary rejections" {
+  // (a) Unmapped custom $schema without --schema-resource / --schema-resource-map -> exit 1 (InvalidArg)
+  let unmapped_schema =
+    #|{
+    #|  "$schema": "https://example.com/meta/custom-2020-12.json",
+    #|  "type": "integer",
+    #|  "minimum": 10
+    #|}
+  let e_unmapped_vet = MockEnv::new(files=[
+    ("schema.json", unmapped_schema),
+    ("data.json", "5\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--json", "schema.json", "data.json"],
+      e_unmapped_vet.io(),
+    ),
+    1,
+  )
+  assert_true(
+    e_unmapped_vet.stdout.to_string().contains("\"kind\":\"InvalidArg\""),
+  )
+
+  let e_unmapped_imp = MockEnv::new(files=[("schema.json", unmapped_schema)])
+  assert_eq(
+    @cli.run_cli(["import-schema", "schema.json"], e_unmapped_imp.io()),
+    1,
+  )
+  assert_true(e_unmapped_imp.stderr.to_string().length() > 0)
+
+  // (b) Unmapped file:///... custom $schema (even when local file exists) -> exit 1 (InvalidArg)
+  let file_meta =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true
+    #|  }
+    #|}
+  let file_uri_schema =
+    #|{
+    #|  "$schema": "file:///secret_meta.json",
+    #|  "properties": { "ok": true }
+    #|}
+  let e_file_vet = MockEnv::new(files=[
+    ("secret_meta.json", file_meta),
+    ("schema.json", file_uri_schema),
+    ("data.json", "{}\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(["vet", "--json", "schema.json", "data.json"], e_file_vet.io()),
+    1,
+  )
+  assert_true(e_file_vet.stdout.to_string().contains("\"kind\":\"InvalidArg\""))
+
+  let e_file_imp = MockEnv::new(files=[
+    ("secret_meta.json", file_meta),
+    ("schema.json", file_uri_schema),
+  ])
+  assert_eq(@cli.run_cli(["import-schema", "schema.json"], e_file_imp.io()), 1)
+  assert_true(e_file_imp.stderr.to_string().length() > 0)
+
+  // (c) Custom meta-schema declaring an unrecognized required vocabulary (`true`) via --schema-resource -> exit 1 (InvalidArg)
+  let unrec_meta_uri = "http://example.com/meta/unrec-required.json"
+  let unrec_meta =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://example.com/meta/unrec-required.json",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    #|    "https://example.com/vocab/unknown-required": true
+    #|  }
+    #|}
+  let unrec_schema =
+    #|{
+    #|  "$schema": "http://example.com/meta/unrec-required.json",
+    #|  "type": "string"
+    #|}
+  let e_unrec_vet = MockEnv::new(files=[
+    ("unrec_meta.json", unrec_meta),
+    ("schema.json", unrec_schema),
+    ("data.json", "\"ok\"\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet",
+        "--json",
+        "--schema-resource",
+        "\{unrec_meta_uri}=unrec_meta.json",
+        "schema.json",
+        "data.json",
+      ],
+      e_unrec_vet.io(),
+    ),
+    1,
+  )
+  assert_true(
+    e_unrec_vet.stdout.to_string().contains("\"kind\":\"InvalidArg\""),
+  )
+
+  let e_unrec_imp = MockEnv::new(files=[
+    ("unrec_meta.json", unrec_meta),
+    ("schema.json", unrec_schema),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "import-schema",
+        "--schema-resource",
+        "\{unrec_meta_uri}=unrec_meta.json",
+        "schema.json",
+      ],
+      e_unrec_imp.io(),
+    ),
+    1,
+  )
+  assert_true(e_unrec_imp.stderr.to_string().length() > 0)
+
+  // (d) Custom meta-schema declaring vocab/format-assertion (`true` and `false`) via --schema-resource -> exit 1 (InvalidArg)
+  for flag_val in ["true", "false"] {
+    let fmt_meta_uri = "http://example.com/meta/format-assertion-\{flag_val}.json"
+    let fmt_meta = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$id\":\"\{fmt_meta_uri}\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://json-schema.org/draft/2020-12/vocab/format-assertion\":\{flag_val}}}"
+    let fmt_schema = "{\"$schema\":\"\{fmt_meta_uri}\",\"format\":\"email\"}"
+    let e_fmt_vet = MockEnv::new(files=[
+      ("fmt_meta.json", fmt_meta),
+      ("schema.json", fmt_schema),
+      ("data.json", "\"a@b.com\"\n"),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        [
+          "vet",
+          "--json",
+          "--schema-resource",
+          "\{fmt_meta_uri}=fmt_meta.json",
+          "schema.json",
+          "data.json",
+        ],
+        e_fmt_vet.io(),
+      ),
+      1,
+    )
+    assert_true(
+      e_fmt_vet.stdout.to_string().contains("\"kind\":\"InvalidArg\""),
+    )
+
+    let e_fmt_imp = MockEnv::new(files=[
+      ("fmt_meta.json", fmt_meta),
+      ("schema.json", fmt_schema),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        [
+          "import-schema",
+          "--schema-resource",
+          "\{fmt_meta_uri}=fmt_meta.json",
+          "schema.json",
+        ],
+        e_fmt_imp.io(),
+      ),
+      1,
+    )
+    assert_true(e_fmt_imp.stderr.to_string().length() > 0)
+  }
+}
+
+///|
+test "wave7 custom $schema and $vocabulary direct vet and import-schema" {
+  let meta_uri = "http://localhost:1234/draft2020-12/metaschema-no-validation.json"
+  let meta_no_val =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/draft2020-12/metaschema-no-validation.json",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/validation": false
+    #|  }
+    #|}
+  let custom_schema =
+    #|{
+    #|  "$schema": "http://localhost:1234/draft2020-12/metaschema-no-validation.json",
+    #|  "properties": {
+    #|    "badProperty": false,
+    #|    "numberProperty": {
+    #|      "minimum": 10
+    #|    }
+    #|  }
+    #|}
+  // (a) vet auto-detects JSON Schema from custom $schema: enforces enabled applicator (badProperty: false)
+  // while ignoring disabled validation (minimum: 10 on value 5)
+  let e_ok = MockEnv::new(files=[
+    ("meta.json", meta_no_val),
+    ("schema.json", custom_schema),
+    ("ok_5.json", "{\"numberProperty\":5}\n"),
+    ("bad_prop.json", "{\"badProperty\":\"x\"}\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet",
+        "--schema-resource",
+        "\{meta_uri}=meta.json",
+        "schema.json",
+        "ok_5.json",
+      ],
+      e_ok.io(),
+    ),
+    0,
+  )
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet",
+        "--schema-resource",
+        "\{meta_uri}=meta.json",
+        "schema.json",
+        "bad_prop.json",
+      ],
+      e_ok.io(),
+    ),
+    1,
+  )
+
+  // (b) import-schema imports cleanly without lowering disabled minimum: 10, and rejects vocab/core: false
+  let e_imp = MockEnv::new(files=[
+    ("meta.json", meta_no_val),
+    ("schema.json", custom_schema),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "import-schema",
+        "--schema-resource",
+        "\{meta_uri}=meta.json",
+        "schema.json",
+      ],
+      e_imp.io(),
+    ),
+    0,
+  )
+  let imported_cue = e_imp.stdout.to_string()
+  assert_true(imported_cue.contains("#Schema:"))
+  assert_false(imported_cue.contains(">=10"))
+  let e_imp_vet = MockEnv::new(files=[
+    ("imported.cue", imported_cue),
+    ("ok_5.json", "{\"numberProperty\":5}\n"),
+    ("bad_prop.json", "{\"badProperty\":\"x\"}\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "-d", "#Schema", "imported.cue", "ok_5.json"],
+      e_imp_vet.io(),
+    ),
+    0,
+  )
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "-d", "#Schema", "imported.cue", "bad_prop.json"],
+      e_imp_vet.io(),
+    ),
+    1,
+  )
+
+  let core_false_uri = "http://example.com/meta/core-false.json"
+  let core_false_meta =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://example.com/meta/core-false.json",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": false,
+    #|    "https://json-schema.org/draft/2020-12/vocab/validation": true
+    #|  }
+    #|}
+  let core_false_schema =
+    #|{
+    #|  "$schema": "http://example.com/meta/core-false.json",
+    #|  "type": "integer"
+    #|}
+  let e_core_false = MockEnv::new(files=[
+    ("core_false.json", core_false_meta),
+    ("schema.json", core_false_schema),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "import-schema",
+        "--schema-resource",
+        "\{core_false_uri}=core_false.json",
+        "schema.json",
+      ],
+      e_core_false.io(),
+    ),
+    1,
+  )
+  assert_true(e_core_false.stderr.to_string().length() > 0)
+}

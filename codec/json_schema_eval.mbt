@@ -72,6 +72,7 @@ fn EvalAnnotations::merge(
 priv struct ValidatedDirectSchema {
   root : JsonNode
   dialect : JsonSchemaDialect
+  vocab : Draft2020VocabSet
   store : SchemaResourceStore
 }
 
@@ -84,9 +85,9 @@ fn validate_schema_for_direct_eval(
   assert_content~ : Bool = false,
 ) -> ValidatedDirectSchema raise SchemaError {
   let root = parse_strict_json_schema_no_byte_check(schema_json, budget)
-  let dialect = detect_root_schema_dialect(root)
-  store.init_root(root, dialect, budget)
-  index_subschema_node_in(store, root, [], "", "", dialect, budget)
+  let (dialect, vocab) = resolve_root_dialect_and_vocab_in(store, root, budget)
+  store.init_root(root, dialect, budget, vocab~)
+  index_subschema_node_in(store, root, [], "", "", dialect, vocab, budget)
   let dummy_aliases : Map[String, String] = Map([])
   for pkg in ["list", "math", "strings", "struct"] {
     dummy_aliases[pkg] = pkg
@@ -98,6 +99,7 @@ fn validate_schema_for_direct_eval(
     budget,
     store,
     dummy_aliases,
+    vocab~,
     validate_only=true,
     allow_unevaluated=true,
     allow_content=true,
@@ -121,11 +123,24 @@ fn validate_schema_for_direct_eval(
     let saved_stack = imp.scope_stack
     let saved_doc_id = imp.current_doc_id
     let saved_dialect = imp.current_dialect
+    let saved_vocab = imp.current_vocab
     let target_doc_id = imp.pending_def_doc_ids.get(vkey).unwrap_or("")
+    let (target_dialect, target_vocab) = match
+      imp.pending_def_vocabs.get(vkey) {
+      Some(pair) => pair
+      None => {
+        let fallback_d = store.doc_dialects
+          .get(target_doc_id)
+          .unwrap_or(dialect)
+        let fallback_v = store.doc_vocabs.get(target_doc_id).unwrap_or(vocab)
+        resolve_owning_dialect_vocab_in(
+          store, target_doc_id, vsegs, fallback_d, fallback_v,
+        )
+      }
+    }
     imp.current_doc_id = target_doc_id
-    imp.current_dialect = store.doc_dialects
-      .get(target_doc_id)
-      .unwrap_or(dialect)
+    imp.current_dialect = target_dialect
+    imp.current_vocab = target_vocab
     imp.scope_stack = match imp.pending_def_scopes.get(vkey) {
       Some(ss) => ss.copy()
       None => [resolve_owning_resource_in(store, target_doc_id, vsegs)]
@@ -134,9 +149,10 @@ fn validate_schema_for_direct_eval(
     imp.scope_stack = saved_stack
     imp.current_doc_id = saved_doc_id
     imp.current_dialect = saved_dialect
+    imp.current_vocab = saved_vocab
   }
   imp.check_unguarded_cycles()
-  { root, dialect, store, }
+  { root, dialect, vocab, store, }
 }
 
 ///|
@@ -404,6 +420,7 @@ priv struct DirectSchemaEvaluator {
   scope_stack : Array[String]
   mut current_doc_id : String
   mut current_dialect : JsonSchemaDialect
+  mut current_vocab : Draft2020VocabSet
   active_evals : Map[String, Bool]
   regex_cache : Map[String, @eval.CompiledRegex]
   assert_content : Bool
@@ -422,6 +439,7 @@ fn DirectSchemaEvaluator::new(
     scope_stack: [],
     current_doc_id: "",
     current_dialect: schema.dialect,
+    current_vocab: schema.vocab,
     active_evals: Map([]),
     regex_cache: Map([]),
     assert_content,
@@ -489,6 +507,9 @@ fn DirectSchemaEvaluator::eval_number_keywords(
   instance_path : Array[String],
   errs : Array[@eval.CueError],
 ) -> Unit raise SchemaError {
+  if !self.current_vocab.validation {
+    return
+  }
   match index.get("minimum") {
     Some(JNumber(min_n, _)) =>
       if compare_json_numbers(num, min_n) < 0 {
@@ -697,56 +718,61 @@ fn DirectSchemaEvaluator::eval_string_keywords(
   ann : EvalAnnotations,
   errs : Array[@eval.CueError],
 ) -> Unit raise SchemaError {
-  let min_opt = match index.get("minLength") {
-    Some(n) => Some(expect_non_neg_int_keyword(n, "minLength", schema_path))
-    None => None
-  }
-  let max_opt = match index.get("maxLength") {
-    Some(n) => Some(expect_non_neg_int_keyword(n, "maxLength", schema_path))
-    None => None
-  }
-  if min_opt is Some(_) || max_opt is Some(_) {
-    let len = count_string_codepoints(s, self.budget)
-    match min_opt {
-      Some(mn) if len < mn =>
-        errs.push(
-          js_error_at(
-            instance_path,
-            BoundsConflict,
-            "string length \{len} is less than minLength \{mn}",
-            span~,
-          ),
-        )
-      _ => ()
+  if self.current_vocab.validation {
+    let min_opt = match index.get("minLength") {
+      Some(n) => Some(expect_non_neg_int_keyword(n, "minLength", schema_path))
+      None => None
     }
-    match max_opt {
-      Some(mx) if len > mx =>
-        errs.push(
-          js_error_at(
-            instance_path,
-            BoundsConflict,
-            "string length \{len} is greater than maxLength \{mx}",
-            span~,
-          ),
-        )
-      _ => ()
+    let max_opt = match index.get("maxLength") {
+      Some(n) => Some(expect_non_neg_int_keyword(n, "maxLength", schema_path))
+      None => None
     }
-  }
-  match index.get("pattern") {
-    Some(JString(raw_pat, psp)) => {
-      let re = self.get_regex(raw_pat, push_path(schema_path, "pattern"), psp)
-      if !self.regex_matches(re, s) {
-        errs.push(
-          js_error_at(
-            instance_path,
-            RegexConflict,
-            "string does not match pattern `\{raw_pat}`",
-            span~,
-          ),
-        )
+    if min_opt is Some(_) || max_opt is Some(_) {
+      let len = count_string_codepoints(s, self.budget)
+      match min_opt {
+        Some(mn) if len < mn =>
+          errs.push(
+            js_error_at(
+              instance_path,
+              BoundsConflict,
+              "string length \{len} is less than minLength \{mn}",
+              span~,
+            ),
+          )
+        _ => ()
+      }
+      match max_opt {
+        Some(mx) if len > mx =>
+          errs.push(
+            js_error_at(
+              instance_path,
+              BoundsConflict,
+              "string length \{len} is greater than maxLength \{mx}",
+              span~,
+            ),
+          )
+        _ => ()
       }
     }
-    _ => ()
+    match index.get("pattern") {
+      Some(JString(raw_pat, psp)) => {
+        let re = self.get_regex(raw_pat, push_path(schema_path, "pattern"), psp)
+        if !self.regex_matches(re, s) {
+          errs.push(
+            js_error_at(
+              instance_path,
+              RegexConflict,
+              "string does not match pattern `\{raw_pat}`",
+              span~,
+            ),
+          )
+        }
+      }
+      _ => ()
+    }
+  }
+  if !self.current_vocab.content {
+    return
   }
   let ce_opt : String? = match index.get("contentEncoding") {
     Some(JString(ce, _)) => Some(ce)
@@ -923,270 +949,276 @@ fn DirectSchemaEvaluator::eval_array_keywords(
   ann : EvalAnnotations,
   errs : Array[@eval.CueError],
 ) -> Unit raise SchemaError {
-  let count_bi = BigInt::from_int(elems.length())
-  match index.get("minItems") {
-    Some(n) => {
-      let mn = expect_non_neg_int_keyword(n, "minItems", schema_path)
-      if count_bi < mn {
-        errs.push(
-          js_error_at(
-            instance_path,
-            BoundsConflict,
-            "array has \{elems.length()} items, expected at least \{mn}",
-            span~,
-          ),
-        )
-      }
-    }
-    None => ()
-  }
-  match index.get("maxItems") {
-    Some(n) => {
-      let mx = expect_non_neg_int_keyword(n, "maxItems", schema_path)
-      if count_bi > mx {
-        errs.push(
-          js_error_at(
-            instance_path,
-            BoundsConflict,
-            "array has \{elems.length()} items, expected at most \{mx}",
-            span~,
-          ),
-        )
-      }
-    }
-    None => ()
-  }
-  match index.get("uniqueItems") {
-    Some(JBool(true, _)) => {
-      let buckets : Map[Int32, Array[JsonNode]] = Map([])
-      let mut dup_found = false
-      for elem in elems {
-        if dup_found {
-          break
+  if self.current_vocab.validation {
+    let count_bi = BigInt::from_int(elems.length())
+    match index.get("minItems") {
+      Some(n) => {
+        let mn = expect_non_neg_int_keyword(n, "minItems", schema_path)
+        if count_bi < mn {
+          errs.push(
+            js_error_at(
+              instance_path,
+              BoundsConflict,
+              "array has \{elems.length()} items, expected at least \{mn}",
+              span~,
+            ),
+          )
         }
-        charge_eval_step(self.budget)
-        let h = json_node_hash(elem, self.budget)
-        match buckets.get(h) {
-          Some(arr) => {
-            for prev in arr {
-              if json_nodes_equal(prev, elem, self.budget) {
-                errs.push(
-                  js_error_at(
-                    instance_path,
-                    ValueConflict,
-                    "array items must be unique",
-                    span=elem.span(),
-                  ),
-                )
-                dup_found = true
-                break
+      }
+      None => ()
+    }
+    match index.get("maxItems") {
+      Some(n) => {
+        let mx = expect_non_neg_int_keyword(n, "maxItems", schema_path)
+        if count_bi > mx {
+          errs.push(
+            js_error_at(
+              instance_path,
+              BoundsConflict,
+              "array has \{elems.length()} items, expected at most \{mx}",
+              span~,
+            ),
+          )
+        }
+      }
+      None => ()
+    }
+    match index.get("uniqueItems") {
+      Some(JBool(true, _)) => {
+        let buckets : Map[Int32, Array[JsonNode]] = Map([])
+        let mut dup_found = false
+        for elem in elems {
+          if dup_found {
+            break
+          }
+          charge_eval_step(self.budget)
+          let h = json_node_hash(elem, self.budget)
+          match buckets.get(h) {
+            Some(arr) => {
+              for prev in arr {
+                if json_nodes_equal(prev, elem, self.budget) {
+                  errs.push(
+                    js_error_at(
+                      instance_path,
+                      ValueConflict,
+                      "array items must be unique",
+                      span=elem.span(),
+                    ),
+                  )
+                  dup_found = true
+                  break
+                }
+              }
+              if !dup_found {
+                arr.push(elem)
               }
             }
-            if !dup_found {
-              arr.push(elem)
-            }
-          }
-          None => buckets[h] = [elem]
-        }
-      }
-    }
-    _ => ()
-  }
-  if self.current_dialect == Draft2020_12 {
-    let mut prefix_len = 0
-    match index.get("prefixItems") {
-      Some(JArray(p_schemas, _)) => {
-        prefix_len = p_schemas.length()
-        let ppath = push_path(schema_path, "prefixItems")
-        let limit = if elems.length() < prefix_len {
-          elems.length()
-        } else {
-          prefix_len
-        }
-        let prefix_anns : Array[EvalAnnotations] = []
-        let mut prefix_ok = true
-        for i in 0..<limit {
-          match
-            self.eval_subschema(
-              p_schemas[i],
-              push_path(ppath, i.to_string()),
-              elems[i],
-              push_path(instance_path, i.to_string()),
-            ) {
-            Ok(ca) => prefix_anns.push(ca)
-            Err(ce) => {
-              prefix_ok = false
-              append_cue_errors(errs, ce)
-            }
-          }
-        }
-        if prefix_ok {
-          for i in 0..<limit {
-            ann.eval_items[i] = true
-          }
-          for ca in prefix_anns {
-            ann.merge_content(ca)
+            None => buckets[h] = [elem]
           }
         }
       }
       _ => ()
     }
-    match index.get("items") {
-      Some(items_schema) => {
-        let ipath = push_path(schema_path, "items")
-        let item_anns : Array[EvalAnnotations] = []
-        let mut items_ok = true
-        for i in prefix_len..<elems.length() {
-          match
-            self.eval_subschema(
-              items_schema,
-              ipath,
-              elems[i],
-              push_path(instance_path, i.to_string()),
-            ) {
-            Ok(ca) => item_anns.push(ca)
-            Err(ce) => {
-              items_ok = false
-              append_cue_errors(errs, ce)
-            }
+  }
+  if self.current_vocab.applicator {
+    if self.current_dialect == Draft2020_12 {
+      let mut prefix_len = 0
+      match index.get("prefixItems") {
+        Some(JArray(p_schemas, _)) => {
+          prefix_len = p_schemas.length()
+          let ppath = push_path(schema_path, "prefixItems")
+          let limit = if elems.length() < prefix_len {
+            elems.length()
+          } else {
+            prefix_len
           }
-        }
-        if items_ok {
-          for i in prefix_len..<elems.length() {
-            ann.eval_items[i] = true
-          }
-          if prefix_len == 0 || elems.length() > prefix_len {
-            ann.all_items = true
-          }
-          for ca in item_anns {
-            ann.merge_content(ca)
-          }
-        }
-      }
-      None => ()
-    }
-  } else {
-    // Draft-07
-    match index.get("items") {
-      Some(JArray(tuple_schemas, _)) => {
-        let ipath = push_path(schema_path, "items")
-        let tuple_len = tuple_schemas.length()
-        let limit = if elems.length() < tuple_len {
-          elems.length()
-        } else {
-          tuple_len
-        }
-        for i in 0..<limit {
-          match
-            self.eval_subschema(
-              tuple_schemas[i],
-              push_path(ipath, i.to_string()),
-              elems[i],
-              push_path(instance_path, i.to_string()),
-            ) {
-            Ok(ca) => ann.merge_content(ca)
-            Err(ce) => append_cue_errors(errs, ce)
-          }
-        }
-        match index.get("additionalItems") {
-          Some(addl_schema) => {
-            let apath = push_path(schema_path, "additionalItems")
-            for i in tuple_len..<elems.length() {
-              match
-                self.eval_subschema(
-                  addl_schema,
-                  apath,
-                  elems[i],
-                  push_path(instance_path, i.to_string()),
-                ) {
-                Ok(ca) => ann.merge_content(ca)
-                Err(ce) => append_cue_errors(errs, ce)
+          let prefix_anns : Array[EvalAnnotations] = []
+          let mut prefix_ok = true
+          for i in 0..<limit {
+            match
+              self.eval_subschema(
+                p_schemas[i],
+                push_path(ppath, i.to_string()),
+                elems[i],
+                push_path(instance_path, i.to_string()),
+              ) {
+              Ok(ca) => prefix_anns.push(ca)
+              Err(ce) => {
+                prefix_ok = false
+                append_cue_errors(errs, ce)
               }
             }
           }
-          None => ()
+          if prefix_ok {
+            for i in 0..<limit {
+              ann.eval_items[i] = true
+            }
+            for ca in prefix_anns {
+              ann.merge_content(ca)
+            }
+          }
         }
+        _ => ()
       }
-      Some(single_schema) => {
-        let ipath = push_path(schema_path, "items")
+      match index.get("items") {
+        Some(items_schema) => {
+          let ipath = push_path(schema_path, "items")
+          let item_anns : Array[EvalAnnotations] = []
+          let mut items_ok = true
+          for i in prefix_len..<elems.length() {
+            match
+              self.eval_subschema(
+                items_schema,
+                ipath,
+                elems[i],
+                push_path(instance_path, i.to_string()),
+              ) {
+              Ok(ca) => item_anns.push(ca)
+              Err(ce) => {
+                items_ok = false
+                append_cue_errors(errs, ce)
+              }
+            }
+          }
+          if items_ok {
+            for i in prefix_len..<elems.length() {
+              ann.eval_items[i] = true
+            }
+            if prefix_len == 0 || elems.length() > prefix_len {
+              ann.all_items = true
+            }
+            for ca in item_anns {
+              ann.merge_content(ca)
+            }
+          }
+        }
+        None => ()
+      }
+    } else {
+      // Draft-07
+      match index.get("items") {
+        Some(JArray(tuple_schemas, _)) => {
+          let ipath = push_path(schema_path, "items")
+          let tuple_len = tuple_schemas.length()
+          let limit = if elems.length() < tuple_len {
+            elems.length()
+          } else {
+            tuple_len
+          }
+          for i in 0..<limit {
+            match
+              self.eval_subschema(
+                tuple_schemas[i],
+                push_path(ipath, i.to_string()),
+                elems[i],
+                push_path(instance_path, i.to_string()),
+              ) {
+              Ok(ca) => ann.merge_content(ca)
+              Err(ce) => append_cue_errors(errs, ce)
+            }
+          }
+          match index.get("additionalItems") {
+            Some(addl_schema) => {
+              let apath = push_path(schema_path, "additionalItems")
+              for i in tuple_len..<elems.length() {
+                match
+                  self.eval_subschema(
+                    addl_schema,
+                    apath,
+                    elems[i],
+                    push_path(instance_path, i.to_string()),
+                  ) {
+                  Ok(ca) => ann.merge_content(ca)
+                  Err(ce) => append_cue_errors(errs, ce)
+                }
+              }
+            }
+            None => ()
+          }
+        }
+        Some(single_schema) => {
+          let ipath = push_path(schema_path, "items")
+          for i, elem in elems {
+            match
+              self.eval_subschema(
+                single_schema,
+                ipath,
+                elem,
+                push_path(instance_path, i.to_string()),
+              ) {
+              Ok(ca) => ann.merge_content(ca)
+              Err(ce) => append_cue_errors(errs, ce)
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    match index.get("contains") {
+      Some(c_schema) => {
+        let cpath = push_path(schema_path, "contains")
+        let matched_indices : Array[Int32] = []
+        let matched_anns : Array[EvalAnnotations] = []
         for i, elem in elems {
           match
             self.eval_subschema(
-              single_schema,
-              ipath,
+              c_schema,
+              cpath,
               elem,
               push_path(instance_path, i.to_string()),
             ) {
-            Ok(ca) => ann.merge_content(ca)
-            Err(ce) => append_cue_errors(errs, ce)
+            Ok(ca) => {
+              matched_indices.push(i)
+              matched_anns.push(ca)
+            }
+            Err(_) => ()
           }
+        }
+        let match_count = BigInt::from_int(matched_indices.length())
+        let min_req = if self.current_dialect == Draft2020_12 &&
+          self.current_vocab.validation {
+          match index.get("minContains") {
+            Some(n) => expect_non_neg_int_keyword(n, "minContains", schema_path)
+            None => 1N
+          }
+        } else {
+          1N
+        }
+        let max_req_opt : BigInt? = if self.current_dialect == Draft2020_12 &&
+          self.current_vocab.validation {
+          match index.get("maxContains") {
+            Some(n) =>
+              Some(expect_non_neg_int_keyword(n, "maxContains", schema_path))
+            None => None
+          }
+        } else {
+          None
+        }
+        let min_ok = match_count >= min_req
+        let max_ok = match max_req_opt {
+          Some(mx) => match_count <= mx
+          None => true
+        }
+        if min_ok && max_ok {
+          for idx in matched_indices {
+            ann.eval_items[idx] = true
+          }
+          for ca in matched_anns {
+            ann.merge_content(ca)
+          }
+        } else {
+          errs.push(
+            js_error_at(
+              instance_path,
+              ValueConflict,
+              "array matched \{match_count} elements for `contains` (min=\{min_req})",
+              span~,
+            ),
+          )
         }
       }
       None => ()
     }
-  }
-  match index.get("contains") {
-    Some(c_schema) => {
-      let cpath = push_path(schema_path, "contains")
-      let matched_indices : Array[Int32] = []
-      let matched_anns : Array[EvalAnnotations] = []
-      for i, elem in elems {
-        match
-          self.eval_subschema(
-            c_schema,
-            cpath,
-            elem,
-            push_path(instance_path, i.to_string()),
-          ) {
-          Ok(ca) => {
-            matched_indices.push(i)
-            matched_anns.push(ca)
-          }
-          Err(_) => ()
-        }
-      }
-      let match_count = BigInt::from_int(matched_indices.length())
-      let min_req = if self.current_dialect == Draft2020_12 {
-        match index.get("minContains") {
-          Some(n) => expect_non_neg_int_keyword(n, "minContains", schema_path)
-          None => 1N
-        }
-      } else {
-        1N
-      }
-      let max_req_opt : BigInt? = if self.current_dialect == Draft2020_12 {
-        match index.get("maxContains") {
-          Some(n) =>
-            Some(expect_non_neg_int_keyword(n, "maxContains", schema_path))
-          None => None
-        }
-      } else {
-        None
-      }
-      let min_ok = match_count >= min_req
-      let max_ok = match max_req_opt {
-        Some(mx) => match_count <= mx
-        None => true
-      }
-      if min_ok && max_ok {
-        for idx in matched_indices {
-          ann.eval_items[idx] = true
-        }
-        for ca in matched_anns {
-          ann.merge_content(ca)
-        }
-      } else {
-        errs.push(
-          js_error_at(
-            instance_path,
-            ValueConflict,
-            "array matched \{match_count} elements for `contains` (min=\{min_req})",
-            span~,
-          ),
-        )
-      }
-    }
-    None => ()
   }
 }
 
@@ -1203,184 +1235,221 @@ fn DirectSchemaEvaluator::eval_object_keywords(
   ann : EvalAnnotations,
   errs : Array[@eval.CueError],
 ) -> Unit raise SchemaError {
-  let prop_count = BigInt::from_int(inst_entries.length())
-  match index.get("minProperties") {
-    Some(n) => {
-      let mn = expect_non_neg_int_keyword(n, "minProperties", schema_path)
-      if prop_count < mn {
-        errs.push(
-          js_error_at(
-            instance_path,
-            BoundsConflict,
-            "object has \{inst_entries.length()} properties, expected at least \{mn}",
-            span~,
-          ),
-        )
-      }
-    }
-    None => ()
-  }
-  match index.get("maxProperties") {
-    Some(n) => {
-      let mx = expect_non_neg_int_keyword(n, "maxProperties", schema_path)
-      if prop_count > mx {
-        errs.push(
-          js_error_at(
-            instance_path,
-            BoundsConflict,
-            "object has \{inst_entries.length()} properties, expected at most \{mx}",
-            span~,
-          ),
-        )
-      }
-    }
-    None => ()
-  }
-  match index.get("required") {
-    Some(JArray(req_items, _)) =>
-      for req_item in req_items {
-        match req_item {
-          JString(req_k, _) =>
-            if !inst_index.contains(req_k) {
-              errs.push(
-                js_error_at(
-                  push_path(instance_path, req_k),
-                  MissingRequired,
-                  "missing required property `\{req_k}`",
-                  span~,
-                ),
-              )
-            }
-          _ => ()
+  if self.current_vocab.validation {
+    let prop_count = BigInt::from_int(inst_entries.length())
+    match index.get("minProperties") {
+      Some(n) => {
+        let mn = expect_non_neg_int_keyword(n, "minProperties", schema_path)
+        if prop_count < mn {
+          errs.push(
+            js_error_at(
+              instance_path,
+              BoundsConflict,
+              "object has \{inst_entries.length()} properties, expected at least \{mn}",
+              span~,
+            ),
+          )
         }
       }
-    _ => ()
-  }
-  if self.current_dialect == Draft2020_12 {
-    match index.get("dependentRequired") {
-      Some(JObject(deps, _, _)) =>
-        for dep in deps {
-          let (trigger, req_arr) = dep
-          if inst_index.contains(trigger) {
-            match req_arr {
-              JArray(reqs, _) =>
-                for r in reqs {
-                  match r {
-                    JString(rk, _) =>
-                      if !inst_index.contains(rk) {
-                        errs.push(
-                          js_error_at(
-                            push_path(instance_path, rk),
-                            MissingRequired,
-                            "missing dependentRequired property `\{rk}` (triggered by `\{trigger}`)",
-                            span~,
-                          ),
-                        )
-                      }
-                    _ => ()
-                  }
-                }
-              _ => ()
-            }
-          }
-        }
-      _ => ()
+      None => ()
     }
-  } else {
-    match index.get("dependencies") {
-      Some(JObject(deps, _, _)) =>
-        for dep in deps {
-          let (trigger, dep_val) = dep
-          if inst_index.contains(trigger) {
-            match dep_val {
-              JArray(reqs, _) =>
-                for r in reqs {
-                  match r {
-                    JString(rk, _) =>
-                      if !inst_index.contains(rk) {
-                        errs.push(
-                          js_error_at(
-                            push_path(instance_path, rk),
-                            MissingRequired,
-                            "missing dependent property `\{rk}` (triggered by `\{trigger}`)",
-                            span~,
-                          ),
-                        )
-                      }
-                    _ => ()
-                  }
-                }
-              _ => ()
-            }
-          }
-        }
-      _ => ()
-    }
-  }
-  match index.get("propertyNames") {
-    Some(pn_schema) => {
-      let pn_path = push_path(schema_path, "propertyNames")
-      for entry in inst_entries {
-        let key = entry.0
-        // propertyNames validates keys in fresh scope without marking properties as evaluated.
-        match
-          self.eval_subschema(
-            pn_schema,
-            pn_path,
-            JString(key, span),
-            push_path(instance_path, key),
-          ) {
-          Ok(ca) => ann.merge_content(ca)
-          Err(ce) => append_cue_errors(errs, ce)
+    match index.get("maxProperties") {
+      Some(n) => {
+        let mx = expect_non_neg_int_keyword(n, "maxProperties", schema_path)
+        if prop_count > mx {
+          errs.push(
+            js_error_at(
+              instance_path,
+              BoundsConflict,
+              "object has \{inst_entries.length()} properties, expected at most \{mx}",
+              span~,
+            ),
+          )
         }
       }
+      None => ()
     }
-    None => ()
-  }
-  let sib_props : Map[String, Bool] = Map([])
-  match index.get("properties") {
-    Some(JObject(prop_entries, _, _)) => {
-      let ppath = push_path(schema_path, "properties")
-      for pe in prop_entries {
-        let (pk, p_schema) = pe
-        sib_props[pk] = true
-        match inst_index.get(pk) {
-          Some(val_node) =>
-            match
-              self.eval_subschema(
-                p_schema,
-                push_path(ppath, pk),
-                val_node,
-                push_path(instance_path, pk),
-              ) {
-              Ok(ca) => {
-                ann.eval_props[pk] = true
-                ann.merge_content(ca)
+    match index.get("required") {
+      Some(JArray(req_items, _)) =>
+        for req_item in req_items {
+          match req_item {
+            JString(req_k, _) =>
+              if !inst_index.contains(req_k) {
+                errs.push(
+                  js_error_at(
+                    push_path(instance_path, req_k),
+                    MissingRequired,
+                    "missing required property `\{req_k}`",
+                    span~,
+                  ),
+                )
               }
-              Err(ce) => append_cue_errors(errs, ce)
-            }
-          None => ()
+            _ => ()
+          }
         }
+      _ => ()
+    }
+    if self.current_dialect == Draft2020_12 {
+      match index.get("dependentRequired") {
+        Some(JObject(deps, _, _)) =>
+          for dep in deps {
+            let (trigger, req_arr) = dep
+            if inst_index.contains(trigger) {
+              match req_arr {
+                JArray(reqs, _) =>
+                  for r in reqs {
+                    match r {
+                      JString(rk, _) =>
+                        if !inst_index.contains(rk) {
+                          errs.push(
+                            js_error_at(
+                              push_path(instance_path, rk),
+                              MissingRequired,
+                              "missing dependentRequired property `\{rk}` (triggered by `\{trigger}`)",
+                              span~,
+                            ),
+                          )
+                        }
+                      _ => ()
+                    }
+                  }
+                _ => ()
+              }
+            }
+          }
+        _ => ()
+      }
+    } else {
+      match index.get("dependencies") {
+        Some(JObject(deps, _, _)) =>
+          for dep in deps {
+            let (trigger, dep_val) = dep
+            if inst_index.contains(trigger) {
+              match dep_val {
+                JArray(reqs, _) =>
+                  for r in reqs {
+                    match r {
+                      JString(rk, _) =>
+                        if !inst_index.contains(rk) {
+                          errs.push(
+                            js_error_at(
+                              push_path(instance_path, rk),
+                              MissingRequired,
+                              "missing dependent property `\{rk}` (triggered by `\{trigger}`)",
+                              span~,
+                            ),
+                          )
+                        }
+                      _ => ()
+                    }
+                  }
+                _ => ()
+              }
+            }
+          }
+        _ => ()
       }
     }
-    _ => ()
   }
-  let sib_pat_regexes : Array[@eval.CompiledRegex] = []
-  match index.get("patternProperties") {
-    Some(JObject(pp_entries, _, _)) => {
-      let pppath = push_path(schema_path, "patternProperties")
-      for pe in pp_entries {
-        let (raw_pat, pp_schema) = pe
-        let pe_path = push_path(pppath, raw_pat)
-        let re = self.get_regex(raw_pat, pe_path, pp_schema.span())
-        sib_pat_regexes.push(re)
+  if self.current_vocab.applicator {
+    match index.get("propertyNames") {
+      Some(pn_schema) => {
+        let pn_path = push_path(schema_path, "propertyNames")
+        for entry in inst_entries {
+          let key = entry.0
+          // propertyNames validates keys in fresh scope without marking properties as evaluated.
+          match
+            self.eval_subschema(
+              pn_schema,
+              pn_path,
+              JString(key, span),
+              push_path(instance_path, key),
+            ) {
+            Ok(ca) => ann.merge_content(ca)
+            Err(ce) => append_cue_errors(errs, ce)
+          }
+        }
+      }
+      None => ()
+    }
+    let sib_props : Map[String, Bool] = Map([])
+    match index.get("properties") {
+      Some(JObject(prop_entries, _, _)) => {
+        let ppath = push_path(schema_path, "properties")
+        for pe in prop_entries {
+          let (pk, p_schema) = pe
+          sib_props[pk] = true
+          match inst_index.get(pk) {
+            Some(val_node) =>
+              match
+                self.eval_subschema(
+                  p_schema,
+                  push_path(ppath, pk),
+                  val_node,
+                  push_path(instance_path, pk),
+                ) {
+                Ok(ca) => {
+                  ann.eval_props[pk] = true
+                  ann.merge_content(ca)
+                }
+                Err(ce) => append_cue_errors(errs, ce)
+              }
+            None => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    let sib_pat_regexes : Array[@eval.CompiledRegex] = []
+    match index.get("patternProperties") {
+      Some(JObject(pp_entries, _, _)) => {
+        let pppath = push_path(schema_path, "patternProperties")
+        for pe in pp_entries {
+          let (raw_pat, pp_schema) = pe
+          let pe_path = push_path(pppath, raw_pat)
+          let re = self.get_regex(raw_pat, pe_path, pp_schema.span())
+          sib_pat_regexes.push(re)
+          for inst_entry in inst_entries {
+            let (ik, iv) = inst_entry
+            if self.regex_matches(re, ik) {
+              match
+                self.eval_subschema(
+                  pp_schema,
+                  pe_path,
+                  iv,
+                  push_path(instance_path, ik),
+                ) {
+                Ok(ca) => {
+                  ann.eval_props[ik] = true
+                  ann.merge_content(ca)
+                }
+                Err(ce) => append_cue_errors(errs, ce)
+              }
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+    match index.get("additionalProperties") {
+      Some(ap_schema) => {
+        let ap_path = push_path(schema_path, "additionalProperties")
         for inst_entry in inst_entries {
           let (ik, iv) = inst_entry
-          if self.regex_matches(re, ik) {
+          let mut covered = sib_props.contains(ik)
+          if !covered {
+            for re in sib_pat_regexes {
+              if self.regex_matches(re, ik) {
+                covered = true
+                break
+              }
+            }
+          }
+          if !covered {
             match
               self.eval_subschema(
-                pp_schema,
-                pe_path,
+                ap_schema,
+                ap_path,
                 iv,
                 push_path(instance_path, ik),
               ) {
@@ -1388,106 +1457,73 @@ fn DirectSchemaEvaluator::eval_object_keywords(
                 ann.eval_props[ik] = true
                 ann.merge_content(ca)
               }
-              Err(ce) => append_cue_errors(errs, ce)
-            }
-          }
-        }
-      }
-    }
-    _ => ()
-  }
-  match index.get("additionalProperties") {
-    Some(ap_schema) => {
-      let ap_path = push_path(schema_path, "additionalProperties")
-      for inst_entry in inst_entries {
-        let (ik, iv) = inst_entry
-        let mut covered = sib_props.contains(ik)
-        if !covered {
-          for re in sib_pat_regexes {
-            if self.regex_matches(re, ik) {
-              covered = true
-              break
-            }
-          }
-        }
-        if !covered {
-          match
-            self.eval_subschema(
-              ap_schema,
-              ap_path,
-              iv,
-              push_path(instance_path, ik),
-            ) {
-            Ok(ca) => {
-              ann.eval_props[ik] = true
-              ann.merge_content(ca)
-            }
-            Err(ce) =>
-              match ap_schema {
-                JBool(false, _) =>
-                  errs.push(
-                    js_error_at(
-                      push_path(instance_path, ik),
-                      FieldNotAllowed,
-                      "additional property `\{ik}` is not allowed",
-                      span=iv.span(),
-                    ),
-                  )
-                _ => append_cue_errors(errs, ce)
-              }
-          }
-        }
-      }
-    }
-    None => ()
-  }
-  if self.current_dialect == Draft2020_12 {
-    match index.get("dependentSchemas") {
-      Some(JObject(deps, _, _)) => {
-        let dpath = push_path(schema_path, "dependentSchemas")
-        for dep in deps {
-          let (trigger, d_schema) = dep
-          if inst_index.contains(trigger) {
-            match
-              self.eval_subschema(
-                d_schema,
-                push_path(dpath, trigger),
-                instance,
-                instance_path,
-              ) {
-              Ok(dep_ann) => ann.merge(dep_ann)
-              Err(ce) => append_cue_errors(errs, ce)
-            }
-          }
-        }
-      }
-      _ => ()
-    }
-  } else {
-    match index.get("dependencies") {
-      Some(JObject(deps, _, _)) => {
-        let dpath = push_path(schema_path, "dependencies")
-        for dep in deps {
-          let (trigger, d_val) = dep
-          if inst_index.contains(trigger) {
-            match d_val {
-              JBool(_, _) | JObject(_, _, _) =>
-                match
-                  self.eval_subschema(
-                    d_val,
-                    push_path(dpath, trigger),
-                    instance,
-                    instance_path,
-                  ) {
-                  Ok(dep_ann) => ann.merge(dep_ann)
-                  Err(ce) => append_cue_errors(errs, ce)
+              Err(ce) =>
+                match ap_schema {
+                  JBool(false, _) =>
+                    errs.push(
+                      js_error_at(
+                        push_path(instance_path, ik),
+                        FieldNotAllowed,
+                        "additional property `\{ik}` is not allowed",
+                        span=iv.span(),
+                      ),
+                    )
+                  _ => append_cue_errors(errs, ce)
                 }
-              _ => ()
             }
           }
         }
       }
-      _ => ()
+      None => ()
+    }
+    if self.current_dialect == Draft2020_12 {
+      match index.get("dependentSchemas") {
+        Some(JObject(deps, _, _)) => {
+          let dpath = push_path(schema_path, "dependentSchemas")
+          for dep in deps {
+            let (trigger, d_schema) = dep
+            if inst_index.contains(trigger) {
+              match
+                self.eval_subschema(
+                  d_schema,
+                  push_path(dpath, trigger),
+                  instance,
+                  instance_path,
+                ) {
+                Ok(dep_ann) => ann.merge(dep_ann)
+                Err(ce) => append_cue_errors(errs, ce)
+              }
+            }
+          }
+        }
+        _ => ()
+      }
+    } else {
+      match index.get("dependencies") {
+        Some(JObject(deps, _, _)) => {
+          let dpath = push_path(schema_path, "dependencies")
+          for dep in deps {
+            let (trigger, d_val) = dep
+            if inst_index.contains(trigger) {
+              match d_val {
+                JBool(_, _) | JObject(_, _, _) =>
+                  match
+                    self.eval_subschema(
+                      d_val,
+                      push_path(dpath, trigger),
+                      instance,
+                      instance_path,
+                    ) {
+                    Ok(dep_ann) => ann.merge(dep_ann)
+                    Err(ce) => append_cue_errors(errs, ce)
+                  }
+                _ => ()
+              }
+            }
+          }
+        }
+        _ => ()
+      }
     }
   }
 }
@@ -1501,11 +1537,14 @@ fn DirectSchemaEvaluator::eval_target_subschema(
 ) -> Result[EvalAnnotations, Array[@eval.CueError]] raise SchemaError {
   let saved_doc_id = self.current_doc_id
   let saved_dialect = self.current_dialect
+  let saved_vocab = self.current_vocab
   self.current_doc_id = target.doc_id
   self.current_dialect = target.dialect
+  self.current_vocab = target.vocab
   defer {
     self.current_doc_id = saved_doc_id
     self.current_dialect = saved_dialect
+    self.current_vocab = saved_vocab
   }
   self.eval_subschema(target.node, target.segs, instance, instance_path)
 }
@@ -1577,6 +1616,36 @@ fn DirectSchemaEvaluator::eval_subschema(
         ),
       )
   }
+  let saved_dialect = self.current_dialect
+  let saved_vocab = self.current_vocab
+  defer {
+    self.current_dialect = saved_dialect
+    self.current_vocab = saved_vocab
+  }
+  match index.get("$schema") {
+    Some(JString(uri, sp)) => {
+      let cur_base : ParsedUri? = if schema_path.is_empty() {
+        None
+      } else {
+        match self.store.resources.get(cur_res_uri) {
+          Some(r) => Some(r.parsed_base)
+          None => None
+        }
+      }
+      let (d, v) = resolve_dialect_and_vocab_in(
+        self.store,
+        uri,
+        push_path(schema_path, "$schema"),
+        sp,
+        self.budget,
+        [],
+        base_uri=cur_base,
+      )
+      self.current_dialect = d
+      self.current_vocab = v
+    }
+    _ => ()
+  }
   // Draft-07 `$ref` ignores all sibling keywords.
   if self.current_dialect == Draft07 {
     match index.get("$ref") {
@@ -1585,6 +1654,7 @@ fn DirectSchemaEvaluator::eval_subschema(
           self.store,
           self.current_doc_id,
           self.current_dialect,
+          self.current_vocab,
           self.scope_stack,
           ref_str,
           false,
@@ -1601,88 +1671,90 @@ fn DirectSchemaEvaluator::eval_subschema(
   let ann = EvalAnnotations::empty()
   let errs : Array[@eval.CueError] = []
   let inst_span = instance.span()
-  // 1. `type`
-  match index.get("type") {
-    Some(type_node) => {
-      fn matches_type_name(name : String, inst : JsonNode) -> Bool {
-        match (name, inst) {
-          ("null", JNull(_)) => true
-          ("boolean", JBool(_, _)) => true
-          ("integer", JNumber(n, _)) => n.is_integer()
-          ("number", JNumber(_, _)) => true
-          ("string", JString(_, _)) => true
-          ("array", JArray(_, _)) => true
-          ("object", JObject(_, _, _)) => true
+  if self.current_vocab.validation {
+    // 1. `type`
+    match index.get("type") {
+      Some(type_node) => {
+        fn matches_type_name(name : String, inst : JsonNode) -> Bool {
+          match (name, inst) {
+            ("null", JNull(_)) => true
+            ("boolean", JBool(_, _)) => true
+            ("integer", JNumber(n, _)) => n.is_integer()
+            ("number", JNumber(_, _)) => true
+            ("string", JString(_, _)) => true
+            ("array", JArray(_, _)) => true
+            ("object", JObject(_, _, _)) => true
+            _ => false
+          }
+        }
+        let matched = match type_node {
+          JString(tname, _) => matches_type_name(tname, instance)
+          JArray(tlist, _) => {
+            let mut ok = false
+            for item in tlist {
+              match item {
+                JString(tname, _) =>
+                  if matches_type_name(tname, instance) {
+                    ok = true
+                    break
+                  }
+                _ => ()
+              }
+            }
+            ok
+          }
           _ => false
         }
+        if !matched {
+          errs.push(
+            js_error_at(
+              instance_path,
+              TypeConflict,
+              "value does not match JSON Schema `type` constraint",
+              span=inst_span,
+            ),
+          )
+        }
       }
-      let matched = match type_node {
-        JString(tname, _) => matches_type_name(tname, instance)
-        JArray(tlist, _) => {
-          let mut ok = false
-          for item in tlist {
-            match item {
-              JString(tname, _) =>
-                if matches_type_name(tname, instance) {
-                  ok = true
-                  break
-                }
-              _ => ()
-            }
+      None => ()
+    }
+    // 2. `const` & `enum`
+    match index.get("const") {
+      Some(cval) =>
+        if !json_nodes_equal(instance, cval, self.budget) {
+          errs.push(
+            js_error_at(
+              instance_path,
+              ValueConflict,
+              "value does not match `const`",
+              span=inst_span,
+            ),
+          )
+        }
+      None => ()
+    }
+    match index.get("enum") {
+      Some(JArray(enum_items, _)) => {
+        let mut found = false
+        for item in enum_items {
+          if json_nodes_equal(instance, item, self.budget) {
+            found = true
+            break
           }
-          ok
         }
-        _ => false
-      }
-      if !matched {
-        errs.push(
-          js_error_at(
-            instance_path,
-            TypeConflict,
-            "value does not match JSON Schema `type` constraint",
-            span=inst_span,
-          ),
-        )
-      }
-    }
-    None => ()
-  }
-  // 2. `const` & `enum`
-  match index.get("const") {
-    Some(cval) =>
-      if !json_nodes_equal(instance, cval, self.budget) {
-        errs.push(
-          js_error_at(
-            instance_path,
-            ValueConflict,
-            "value does not match `const`",
-            span=inst_span,
-          ),
-        )
-      }
-    None => ()
-  }
-  match index.get("enum") {
-    Some(JArray(enum_items, _)) => {
-      let mut found = false
-      for item in enum_items {
-        if json_nodes_equal(instance, item, self.budget) {
-          found = true
-          break
+        if !found {
+          errs.push(
+            js_error_at(
+              instance_path,
+              ValueConflict,
+              "value does not match any element of `enum`",
+              span=inst_span,
+            ),
+          )
         }
       }
-      if !found {
-        errs.push(
-          js_error_at(
-            instance_path,
-            ValueConflict,
-            "value does not match any element of `enum`",
-            span=inst_span,
-          ),
-        )
-      }
+      _ => ()
     }
-    _ => ()
   }
   // 3. Type-specific keywords (ignored when instance has a different JSON type)
   match instance {
@@ -1711,6 +1783,7 @@ fn DirectSchemaEvaluator::eval_subschema(
           self.store,
           self.current_doc_id,
           self.current_dialect,
+          self.current_vocab,
           self.scope_stack,
           ref_str,
           false,
@@ -1732,6 +1805,7 @@ fn DirectSchemaEvaluator::eval_subschema(
           self.store,
           self.current_doc_id,
           self.current_dialect,
+          self.current_vocab,
           self.scope_stack,
           dref_str,
           true,
@@ -1749,183 +1823,185 @@ fn DirectSchemaEvaluator::eval_subschema(
     }
   }
   // 5. Combinators & Conditionals (`allOf`, `anyOf`, `oneOf`, `not`, `if`/`then`/`else`)
-  match index.get("allOf") {
-    Some(JArray(branches, _)) => {
-      let apath = push_path(schema_path, "allOf")
-      let branch_anns : Array[EvalAnnotations] = []
-      let mut all_ok = true
-      for i, br in branches {
-        match
-          self.eval_subschema(
-            br,
-            push_path(apath, i.to_string()),
-            instance,
-            instance_path,
-          ) {
-          Ok(ba) => branch_anns.push(ba)
-          Err(ce) => {
-            all_ok = false
-            append_cue_errors(errs, ce)
-          }
-        }
-      }
-      if all_ok {
-        for ba in branch_anns {
-          ann.merge(ba)
-        }
-      }
-    }
-    _ => ()
-  }
-  match index.get("anyOf") {
-    Some(JArray(branches, _)) => {
-      // Evaluate ALL branches (no short-circuit) so all passing annotations merge.
-      let apath = push_path(schema_path, "anyOf")
-      let pass_anns : Array[EvalAnnotations] = []
-      for i, br in branches {
-        match
-          self.eval_subschema(
-            br,
-            push_path(apath, i.to_string()),
-            instance,
-            instance_path,
-          ) {
-          Ok(ba) => pass_anns.push(ba)
-          Err(_) => ()
-        }
-      }
-      if pass_anns.is_empty() {
-        errs.push(
-          js_error_at(
-            instance_path,
-            ValueConflict,
-            "value does not match any schema in `anyOf`",
-            span=inst_span,
-          ),
-        )
-      } else {
-        for ba in pass_anns {
-          ann.merge(ba)
-        }
-      }
-    }
-    _ => ()
-  }
-  match index.get("oneOf") {
-    Some(JArray(branches, _)) => {
-      // Evaluate ALL branches; merge ONLY if exact match count == 1.
-      let opath = push_path(schema_path, "oneOf")
-      let mut pass_count = 0
-      let mut sole_ann : EvalAnnotations? = None
-      for i, br in branches {
-        match
-          self.eval_subschema(
-            br,
-            push_path(opath, i.to_string()),
-            instance,
-            instance_path,
-          ) {
-          Ok(ba) => {
-            pass_count += 1
-            if pass_count == 1 {
-              sole_ann = Some(ba)
-            } else {
-              sole_ann = None
+  if self.current_vocab.applicator {
+    match index.get("allOf") {
+      Some(JArray(branches, _)) => {
+        let apath = push_path(schema_path, "allOf")
+        let branch_anns : Array[EvalAnnotations] = []
+        let mut all_ok = true
+        for i, br in branches {
+          match
+            self.eval_subschema(
+              br,
+              push_path(apath, i.to_string()),
+              instance,
+              instance_path,
+            ) {
+            Ok(ba) => branch_anns.push(ba)
+            Err(ce) => {
+              all_ok = false
+              append_cue_errors(errs, ce)
             }
           }
-          Err(_) => ()
+        }
+        if all_ok {
+          for ba in branch_anns {
+            ann.merge(ba)
+          }
         }
       }
-      if pass_count == 1 {
-        match sole_ann {
-          Some(sa) => ann.merge(sa)
-          None => ()
-        }
-      } else {
-        errs.push(
-          js_error_at(
-            instance_path,
-            ValueConflict,
-            "value matched \{pass_count} schemas in `oneOf`, expected exactly 1",
-            span=inst_span,
-          ),
-        )
-      }
+      _ => ()
     }
-    _ => ()
-  }
-  match index.get("not") {
-    Some(not_schema) =>
-      match
-        self.eval_subschema(
-          not_schema,
-          push_path(schema_path, "not"),
-          instance,
-          instance_path,
-        ) {
-        Ok(_) =>
+    match index.get("anyOf") {
+      Some(JArray(branches, _)) => {
+        // Evaluate ALL branches (no short-circuit) so all passing annotations merge.
+        let apath = push_path(schema_path, "anyOf")
+        let pass_anns : Array[EvalAnnotations] = []
+        for i, br in branches {
+          match
+            self.eval_subschema(
+              br,
+              push_path(apath, i.to_string()),
+              instance,
+              instance_path,
+            ) {
+            Ok(ba) => pass_anns.push(ba)
+            Err(_) => ()
+          }
+        }
+        if pass_anns.is_empty() {
           errs.push(
             js_error_at(
               instance_path,
               ValueConflict,
-              "value must not match `not` schema",
+              "value does not match any schema in `anyOf`",
               span=inst_span,
             ),
           )
-        Err(_) => ()
-      }
-    None => ()
-  }
-  match index.get("if") {
-    Some(if_schema) =>
-      match
-        self.eval_subschema(
-          if_schema,
-          push_path(schema_path, "if"),
-          instance,
-          instance_path,
-        ) {
-        Ok(if_ann) => {
-          ann.merge(if_ann)
-          match index.get("then") {
-            Some(then_schema) =>
-              match
-                self.eval_subschema(
-                  then_schema,
-                  push_path(schema_path, "then"),
-                  instance,
-                  instance_path,
-                ) {
-                Ok(then_ann) => ann.merge(then_ann)
-                Err(ce) => append_cue_errors(errs, ce)
-              }
-            None => ()
+        } else {
+          for ba in pass_anns {
+            ann.merge(ba)
           }
         }
-        Err(_) =>
-          match index.get("else") {
-            Some(else_schema) =>
-              match
-                self.eval_subschema(
-                  else_schema,
-                  push_path(schema_path, "else"),
-                  instance,
-                  instance_path,
-                ) {
-                Ok(else_ann) => ann.merge(else_ann)
-                Err(ce) => append_cue_errors(errs, ce)
+      }
+      _ => ()
+    }
+    match index.get("oneOf") {
+      Some(JArray(branches, _)) => {
+        // Evaluate ALL branches; merge ONLY if exact match count == 1.
+        let opath = push_path(schema_path, "oneOf")
+        let mut pass_count = 0
+        let mut sole_ann : EvalAnnotations? = None
+        for i, br in branches {
+          match
+            self.eval_subschema(
+              br,
+              push_path(opath, i.to_string()),
+              instance,
+              instance_path,
+            ) {
+            Ok(ba) => {
+              pass_count += 1
+              if pass_count == 1 {
+                sole_ann = Some(ba)
+              } else {
+                sole_ann = None
               }
+            }
+            Err(_) => ()
+          }
+        }
+        if pass_count == 1 {
+          match sole_ann {
+            Some(sa) => ann.merge(sa)
             None => ()
           }
+        } else {
+          errs.push(
+            js_error_at(
+              instance_path,
+              ValueConflict,
+              "value matched \{pass_count} schemas in `oneOf`, expected exactly 1",
+              span=inst_span,
+            ),
+          )
+        }
       }
-    None => ()
+      _ => ()
+    }
+    match index.get("not") {
+      Some(not_schema) =>
+        match
+          self.eval_subschema(
+            not_schema,
+            push_path(schema_path, "not"),
+            instance,
+            instance_path,
+          ) {
+          Ok(_) =>
+            errs.push(
+              js_error_at(
+                instance_path,
+                ValueConflict,
+                "value must not match `not` schema",
+                span=inst_span,
+              ),
+            )
+          Err(_) => ()
+        }
+      None => ()
+    }
+    match index.get("if") {
+      Some(if_schema) =>
+        match
+          self.eval_subschema(
+            if_schema,
+            push_path(schema_path, "if"),
+            instance,
+            instance_path,
+          ) {
+          Ok(if_ann) => {
+            ann.merge(if_ann)
+            match index.get("then") {
+              Some(then_schema) =>
+                match
+                  self.eval_subschema(
+                    then_schema,
+                    push_path(schema_path, "then"),
+                    instance,
+                    instance_path,
+                  ) {
+                  Ok(then_ann) => ann.merge(then_ann)
+                  Err(ce) => append_cue_errors(errs, ce)
+                }
+              None => ()
+            }
+          }
+          Err(_) =>
+            match index.get("else") {
+              Some(else_schema) =>
+                match
+                  self.eval_subschema(
+                    else_schema,
+                    push_path(schema_path, "else"),
+                    instance,
+                    instance_path,
+                  ) {
+                  Ok(else_ann) => ann.merge(else_ann)
+                  Err(ce) => append_cue_errors(errs, ce)
+                }
+              None => ()
+            }
+        }
+      None => ()
+    }
   }
   if !errs.is_empty() {
     return Err(errs)
   }
   // 6. `unevaluatedProperties` & `unevaluatedItems` (Draft 2020-12 only,
   //    evaluated strictly AFTER all sibling keywords + `$ref` + `$dynamicRef`).
-  if self.current_dialect == Draft2020_12 {
+  if self.current_dialect == Draft2020_12 && self.current_vocab.unevaluated {
     match index.get("unevaluatedProperties") {
       Some(up_schema) =>
         match instance {

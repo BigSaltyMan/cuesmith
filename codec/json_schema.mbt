@@ -35,6 +35,46 @@ priv enum JsonSchemaDialect {
 }
 
 ///|
+priv struct Draft2020VocabSet {
+  is_custom : Bool
+  core : Bool
+  applicator : Bool
+  unevaluated : Bool
+  validation : Bool
+  meta_data : Bool
+  format_annotation : Bool
+  content : Bool
+}
+
+///|
+fn default_draft2020_vocab_set() -> Draft2020VocabSet {
+  {
+    is_custom: false,
+    core: true,
+    applicator: true,
+    unevaluated: true,
+    validation: true,
+    meta_data: true,
+    format_annotation: true,
+    content: true,
+  }
+}
+
+///|
+fn default_draft07_vocab_set() -> Draft2020VocabSet {
+  {
+    is_custom: false,
+    core: true,
+    applicator: true,
+    unevaluated: true,
+    validation: true,
+    meta_data: true,
+    format_annotation: true,
+    content: true,
+  }
+}
+
+///|
 priv struct JsonNumber {
   raw : String
   negative : Bool
@@ -963,28 +1003,368 @@ fn is_valid_cue_def_name(name : String) -> Bool {
 }
 
 ///|
-fn detect_dialect_uri(
+const MAX_METASCHEMA_CHAIN_DEPTH : Int32 = 16
+
+///|
+fn match_standard_dialect_uri(
+  canonical_uri : String,
+) -> (JsonSchemaDialect, Draft2020VocabSet)? {
+  match canonical_uri {
+    "http://json-schema.org/draft-07/schema"
+    | "https://json-schema.org/draft-07/schema" =>
+      Some((Draft07, default_draft07_vocab_set()))
+    "https://json-schema.org/draft/2020-12/schema"
+    | "http://json-schema.org/draft/2020-12/schema" =>
+      Some((Draft2020_12, default_draft2020_vocab_set()))
+    _ => None
+  }
+}
+
+///|
+fn normalize_schema_dialect_uri(
+  raw_uri : String,
+  base_uri : ParsedUri?,
+  path : Array[String],
+  span : @syntax.Span,
+  budget : @eval.EvalBudget,
+) -> (String, ParsedUri) raise SchemaError {
+  if raw_uri.is_empty() {
+    raise_schema_err(path, InvalidArg, "`$schema` URI must not be empty", span~)
+  }
+  let parsed = parse_uri_ref(raw_uri, path, span, budget)
+  match parsed.fragment {
+    Some(f) if !f.is_empty() =>
+      raise_schema_err(
+        path,
+        InvalidArg,
+        "`$schema` URI `\{raw_uri}` must not contain a non-empty fragment",
+        span~,
+      )
+    _ => ()
+  }
+  let resolved : ParsedUri = match parsed.scheme {
+    Some(_) => {
+      let norm_path = remove_dot_segments(parsed.path, budget)
+      { ..parsed, path: norm_path, fragment: None, }
+    }
+    None =>
+      match base_uri {
+        Some(base) if base.scheme is Some(_) => {
+          let r = resolve_uri_reference(base, raw_uri, path, span, budget)
+          { ..r, fragment: None, }
+        }
+        _ => {
+          raise_schema_err(
+            path,
+            InvalidArg,
+            "`$schema` URI `\{raw_uri}` must be an absolute URI with a scheme",
+            span~,
+          )
+          parsed
+        }
+      }
+  }
+  (recompose_uri_without_fragment(resolved), resolved)
+}
+
+///|
+fn parse_metaschema_vocabulary(
+  vocab_node : JsonNode,
+  vocab_path : Array[String],
+  budget : @eval.EvalBudget,
+) -> Draft2020VocabSet raise SchemaError {
+  let vocab_entries = match vocab_node {
+    JObject(entries, _, _) => entries
+    _ => {
+      raise_schema_err(
+        vocab_path,
+        InvalidArg,
+        "`$vocabulary` must be a JSON object",
+        span=vocab_node.span(),
+      )
+      []
+    }
+  }
+  let mut has_core = false
+  let mut applicator = false
+  let mut unevaluated = false
+  let mut validation = false
+  let mut meta_data = false
+  let mut format_annotation = false
+  let mut content = false
+  for ve in vocab_entries {
+    match budget.consume_step() {
+      Err(e) =>
+        raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let (vocab_uri, vocab_req) = ve
+    let vpath = push_path(vocab_path, vocab_uri)
+    let parsed_vocab = parse_uri_ref(
+      vocab_uri,
+      vpath,
+      vocab_node.span(),
+      budget,
+    )
+    if parsed_vocab.scheme is None {
+      raise_schema_err(
+        vpath,
+        InvalidArg,
+        "`$vocabulary` key `\{vocab_uri}` must be a valid URI with a scheme",
+        span=vocab_node.span(),
+      )
+    }
+    let required = match vocab_req {
+      JBool(b, _) => b
+      _ => {
+        raise_schema_err(
+          vpath,
+          InvalidArg,
+          "`$vocabulary` entry `\{vocab_uri}` value must be a boolean",
+          span=vocab_req.span(),
+        )
+        false
+      }
+    }
+    match vocab_uri {
+      "https://json-schema.org/draft/2020-12/vocab/core" => {
+        if !required {
+          raise_schema_err(
+            vpath,
+            InvalidArg,
+            "`$vocabulary` entry `\{vocab_uri}` must be `true`",
+            span=vocab_req.span(),
+          )
+        }
+        has_core = true
+      }
+      "https://json-schema.org/draft/2020-12/vocab/applicator" =>
+        applicator = required
+      "https://json-schema.org/draft/2020-12/vocab/unevaluated" =>
+        unevaluated = required
+      "https://json-schema.org/draft/2020-12/vocab/validation" =>
+        validation = required
+      "https://json-schema.org/draft/2020-12/vocab/meta-data" =>
+        meta_data = required
+      "https://json-schema.org/draft/2020-12/vocab/format-annotation" =>
+        format_annotation = required
+      "https://json-schema.org/draft/2020-12/vocab/content" =>
+        content = required
+      "https://json-schema.org/draft/2020-12/vocab/format-assertion" =>
+        raise_schema_err(
+          vpath,
+          InvalidArg,
+          "unsupported `$vocabulary` `\{vocab_uri}` (format-assertion is not implemented)",
+          span=vocab_req.span(),
+        )
+      _ =>
+        if required {
+          raise_schema_err(
+            vpath,
+            InvalidArg,
+            "unsupported required vocabulary `\{vocab_uri}`",
+            span=vocab_req.span(),
+          )
+        }
+    }
+  }
+  if !has_core {
+    raise_schema_err(
+      vocab_path,
+      InvalidArg,
+      "`$vocabulary` must declare `https://json-schema.org/draft/2020-12/vocab/core: true`",
+      span=vocab_node.span(),
+    )
+  }
+  {
+    is_custom: true,
+    core: true,
+    applicator,
+    unevaluated,
+    validation,
+    meta_data,
+    format_annotation,
+    content,
+  }
+}
+
+///|
+fn resolve_dialect_and_vocab_in(
+  store : SchemaResourceStore,
   uri : String,
   path : Array[String],
   span : @syntax.Span,
-) -> JsonSchemaDialect raise SchemaError {
-  match uri {
-    "http://json-schema.org/draft-07/schema"
-    | "http://json-schema.org/draft-07/schema#"
-    | "https://json-schema.org/draft-07/schema"
-    | "https://json-schema.org/draft-07/schema#" => Draft07
-    "https://json-schema.org/draft/2020-12/schema"
-    | "https://json-schema.org/draft/2020-12/schema#"
-    | "http://json-schema.org/draft/2020-12/schema"
-    | "http://json-schema.org/draft/2020-12/schema#" => Draft2020_12
+  budget : @eval.EvalBudget,
+  seen_stack : Array[String],
+  base_uri~ : ParsedUri? = None,
+) -> (JsonSchemaDialect, Draft2020VocabSet) raise SchemaError {
+  match budget.consume_step() {
+    Err(e) => raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  defer budget.leave_depth()
+  let (canonical_uri, parsed_canonical) = normalize_schema_dialect_uri(
+    uri, base_uri, path, span, budget,
+  )
+  match match_standard_dialect_uri(canonical_uri) {
+    Some(pair) => return pair
+    None => ()
+  }
+  if seen_stack.contains(canonical_uri) {
+    raise_schema_err(
+      path,
+      CycleError,
+      "cyclic `$schema` meta-schema reference `\{canonical_uri}`",
+      span~,
+    )
+  }
+  if seen_stack.length() >= MAX_METASCHEMA_CHAIN_DEPTH {
+    raise_schema_err(
+      path,
+      InvalidArg,
+      "`$schema` meta-schema resolution exceeded maximum chain depth (\{MAX_METASCHEMA_CHAIN_DEPTH})",
+      span~,
+    )
+  }
+  match store.metaschema_cache.get(canonical_uri) {
+    Some(cached) => return cached
+    None => ()
+  }
+  let (meta_src, is_builtin) = match store.external_sources.get(canonical_uri) {
+    Some(s) => (s, false)
+    None =>
+      match lookup_builtin_metaschema(canonical_uri) {
+        Some(s) => (s, true)
+        None => {
+          raise_schema_err(
+            path,
+            InvalidArg,
+            "unsupported or unknown $schema dialect `\{uri}` (supported: Draft-07 and Draft 2020-12)",
+            span~,
+          )
+          ("", false)
+        }
+      }
+  }
+  if !is_builtin {
+    store.charge_external_once(canonical_uri, meta_src, budget)
+  }
+  let meta_node = parse_strict_json_schema_no_byte_check(meta_src, budget)
+  let meta_idx = match meta_node {
+    JObject(_, idx, _) => idx
     _ => {
       raise_schema_err(
         path,
         InvalidArg,
-        "unsupported or unknown $schema dialect `\{uri}` (supported: Draft-07 and Draft 2020-12)",
-        span~,
+        "meta-schema `\{canonical_uri}` must be a JSON object",
+        span=meta_node.span(),
       )
-      Draft2020_12
+      Map([])
+    }
+  }
+  let next_seen = seen_stack.copy()
+  next_seen.push(canonical_uri)
+  let parent_pair_opt : (JsonSchemaDialect, Draft2020VocabSet)? = match
+    meta_idx.get("$schema") {
+    Some(JString(parent_uri, psp)) =>
+      Some(
+        resolve_dialect_and_vocab_in(
+          store,
+          parent_uri,
+          push_path(path, "$schema"),
+          psp,
+          budget,
+          next_seen,
+          base_uri=Some(parsed_canonical),
+        ),
+      )
+    Some(other) => {
+      raise_schema_err(
+        push_path(path, "$schema"),
+        InvalidArg,
+        "`$schema` must be a string",
+        span=other.span(),
+      )
+      None
+    }
+    None => None
+  }
+  let result : (JsonSchemaDialect, Draft2020VocabSet) = match
+    meta_idx.get("$vocabulary") {
+    Some(vocab_node) => {
+      match parent_pair_opt {
+        Some((Draft07, _)) =>
+          raise_schema_err(
+            push_path(path, "$vocabulary"),
+            InvalidArg,
+            "`$vocabulary` is a Draft 2020-12 keyword and is not supported in Draft-07",
+            span=vocab_node.span(),
+          )
+        _ => ()
+      }
+      let vocab = parse_metaschema_vocabulary(
+        vocab_node,
+        push_path(path, "$vocabulary"),
+        budget,
+      )
+      (Draft2020_12, vocab)
+    }
+    None =>
+      match parent_pair_opt {
+        Some((Draft07, _)) =>
+          (Draft07, { ..default_draft07_vocab_set(), is_custom: true, })
+        Some((Draft2020_12, parent_vocab)) =>
+          (Draft2020_12, { ..parent_vocab, is_custom: true, })
+        None => {
+          raise_schema_err(
+            path,
+            InvalidArg,
+            "custom meta-schema `\{canonical_uri}` must declare `$schema` or `$vocabulary`",
+            span=meta_node.span(),
+          )
+          (Draft2020_12, default_draft2020_vocab_set())
+        }
+      }
+  }
+  store.metaschema_cache[canonical_uri] = result
+  result
+}
+
+///|
+fn resolve_root_dialect_and_vocab_in(
+  store : SchemaResourceStore,
+  root : JsonNode,
+  budget : @eval.EvalBudget,
+) -> (JsonSchemaDialect, Draft2020VocabSet) raise SchemaError {
+  match root {
+    JBool(_, _) => (Draft2020_12, default_draft2020_vocab_set())
+    JObject(_, index, _) =>
+      match index.get("$schema") {
+        None => (Draft2020_12, default_draft2020_vocab_set())
+        Some(JString(uri, sp)) =>
+          resolve_dialect_and_vocab_in(store, uri, ["$schema"], sp, budget, [])
+        Some(other) => {
+          raise_schema_err(
+            ["$schema"],
+            InvalidArg,
+            "`$schema` must be a string",
+            span=other.span(),
+          )
+          (Draft2020_12, default_draft2020_vocab_set())
+        }
+      }
+    _ => {
+      raise_schema_err(
+        [],
+        InvalidArg,
+        "JSON Schema root must be a JSON object or boolean",
+        span=root.span(),
+      )
+      (Draft2020_12, default_draft2020_vocab_set())
     }
   }
 }
@@ -2882,6 +3262,7 @@ priv enum NumTypeMode {
 priv struct SchemaResource {
   doc_id : String
   dialect : JsonSchemaDialect
+  vocab : Draft2020VocabSet
   parsed_base : ParsedUri
   root_node : JsonNode
   root_doc_segs : Array[String]
@@ -2895,16 +3276,21 @@ priv struct ResolvedSchemaTarget {
   segs : Array[String]
   doc_id : String
   dialect : JsonSchemaDialect
+  vocab : Draft2020VocabSet
 }
 
 ///|
 priv struct SchemaResourceStore {
   resources : Map[String, SchemaResource]
   node_to_resource : Map[String, String]
+  node_to_vocab : Map[String, (JsonSchemaDialect, Draft2020VocabSet)]
   retrieval_aliases : Map[String, String]
   doc_dialects : Map[String, JsonSchemaDialect]
+  doc_vocabs : Map[String, Draft2020VocabSet]
   doc_root_resource : Map[String, String]
   external_sources : Map[String, String]
+  metaschema_cache : Map[String, (JsonSchemaDialect, Draft2020VocabSet)]
+  charged_external_uris : Map[String, Bool]
   loaded_docs : Map[String, Bool]
   used_prop_names : Map[String, Bool]
   allow_unevaluated : Bool
@@ -2921,6 +3307,7 @@ priv struct RefDefEntry {
   segs : Array[String]
   doc_id : String
   dialect : JsonSchemaDialect
+  vocab : Draft2020VocabSet
   cue_name : String
   node : JsonNode
   scope_stack : Array[String]
@@ -2959,11 +3346,13 @@ priv struct SchemaImporter {
   unguarded_edge_set : Map[String, Map[String, Bool]]
   pending_def_validations : Array[(String, Array[String], JsonNode)]
   pending_def_doc_ids : Map[String, String]
+  pending_def_vocabs : Map[String, (JsonSchemaDialect, Draft2020VocabSet)]
   seen_def_validations : Map[String, Bool]
   resources_indexed : Bool
   store : SchemaResourceStore
   mut current_doc_id : String
   mut current_dialect : JsonSchemaDialect
+  mut current_vocab : Draft2020VocabSet
   mut scope_stack : Array[String]
   memo_to_name : Map[String, String]
   pending_def_scopes : Map[String, Array[String]]
@@ -3187,10 +3576,14 @@ fn SchemaResourceStore::new(
   {
     resources: Map([]),
     node_to_resource: Map([]),
+    node_to_vocab: Map([]),
     retrieval_aliases: Map([]),
     doc_dialects: Map([]),
+    doc_vocabs: Map([]),
     doc_root_resource: Map([]),
     external_sources,
+    metaschema_cache: Map([]),
+    charged_external_uris: Map([]),
     loaded_docs: Map([]),
     used_prop_names: Map([]),
     allow_unevaluated,
@@ -3199,6 +3592,19 @@ fn SchemaResourceStore::new(
     collect_props,
     total_source_bytes: 0L,
     has_any_dynamic_anchor: false,
+  }
+}
+
+///|
+fn SchemaResourceStore::charge_external_once(
+  self : SchemaResourceStore,
+  canonical_uri : String,
+  source : String,
+  budget : @eval.EvalBudget,
+) -> Unit raise SchemaError {
+  if !self.charged_external_uris.contains(canonical_uri) {
+    self.charged_external_uris[canonical_uri] = true
+    self.charge_source_bytes(source, budget)
   }
 }
 
@@ -3237,7 +3643,17 @@ fn SchemaResourceStore::init_root(
   root : JsonNode,
   dialect : JsonSchemaDialect,
   budget : @eval.EvalBudget,
+  vocab? : Draft2020VocabSet,
 ) -> Unit raise SchemaError {
+  let eff_vocab = match vocab {
+    Some(v) => v
+    None =>
+      if dialect == Draft07 {
+        default_draft07_vocab_set()
+      } else {
+        default_draft2020_vocab_set()
+      }
+  }
   let empty_uri : ParsedUri = {
     scheme: None,
     authority: None,
@@ -3248,6 +3664,7 @@ fn SchemaResourceStore::init_root(
   self.resources[""] = {
     doc_id: "",
     dialect,
+    vocab: eff_vocab,
     parsed_base: empty_uri,
     root_node: root,
     root_doc_segs: [],
@@ -3255,6 +3672,7 @@ fn SchemaResourceStore::init_root(
     dynamic_anchors: Map([]),
   }
   self.doc_dialects[""] = dialect
+  self.doc_vocabs[""] = eff_vocab
   self.doc_root_resource[""] = ""
   self.loaded_docs[""] = true
   if self.collect_props {
@@ -3270,6 +3688,7 @@ fn SchemaImporter::new_with_store(
   budget : @eval.EvalBudget,
   store : SchemaResourceStore,
   pkg_aliases : Map[String, String],
+  vocab? : Draft2020VocabSet,
   validate_only~ : Bool = false,
   allow_openapi_nullable~ : Bool = false,
   allow_unevaluated~ : Bool = false,
@@ -3278,6 +3697,15 @@ fn SchemaImporter::new_with_store(
   assert_content~ : Bool = false,
   resources_indexed~ : Bool = false,
 ) -> SchemaImporter {
+  let eff_vocab = match vocab {
+    Some(v) => v
+    None =>
+      if dialect == Draft07 {
+        default_draft07_vocab_set()
+      } else {
+        default_draft2020_vocab_set()
+      }
+  }
   let ptr_to_name : Map[String, String] = Map([])
   ptr_to_name["#"] = root_def_name
   let used_def_names : Map[String, Bool] = Map([])
@@ -3313,11 +3741,13 @@ fn SchemaImporter::new_with_store(
     unguarded_edge_set: Map([]),
     pending_def_validations: [],
     pending_def_doc_ids: Map([]),
+    pending_def_vocabs: Map([]),
     seen_def_validations: Map([]),
     resources_indexed,
     store,
     current_doc_id: "",
     current_dialect: dialect,
+    current_vocab: eff_vocab,
     scope_stack: [],
     memo_to_name,
     pending_def_scopes: Map([]),
@@ -3766,6 +4196,30 @@ fn SchemaImporter::resolve_owning_resource(
 }
 
 ///|
+fn resolve_owning_dialect_vocab_in(
+  store : SchemaResourceStore,
+  doc_id : String,
+  segs : Array[String],
+  fallback_dialect : JsonSchemaDialect,
+  fallback_vocab : Draft2020VocabSet,
+) -> (JsonSchemaDialect, Draft2020VocabSet) {
+  let doc_ptr_key = make_node_key(doc_id, segs)
+  match store.node_to_vocab.get(doc_ptr_key) {
+    Some(pair) => return pair
+    None => ()
+  }
+  let cur = segs.copy()
+  while !cur.is_empty() {
+    let _ = cur.pop()
+    match store.node_to_vocab.get(make_node_key(doc_id, cur)) {
+      Some(pair) => return pair
+      None => ()
+    }
+  }
+  (fallback_dialect, fallback_vocab)
+}
+
+///|
 fn index_subschema_node_in(
   store : SchemaResourceStore,
   node : JsonNode,
@@ -3773,6 +4227,7 @@ fn index_subschema_node_in(
   doc_id : String,
   current_res_uri : String,
   dialect : JsonSchemaDialect,
+  vocab : Draft2020VocabSet,
   budget : @eval.EvalBudget,
 ) -> Unit raise SchemaError {
   match budget.consume_step() {
@@ -3798,13 +4253,43 @@ fn index_subschema_node_in(
   }
   let is_root = doc_segs.is_empty()
   let has_d7_ref = dialect == Draft07 && index.contains("$ref")
+  let cur_res = store.resources.get(current_res_uri).unwrap()
+  let (eff_dialect, eff_vocab) : (JsonSchemaDialect, Draft2020VocabSet) = if !is_root &&
+    !has_d7_ref {
+    match index.get("$schema") {
+      Some(JString(s_uri, s_sp)) => {
+        let pair = resolve_dialect_and_vocab_in(
+          store,
+          s_uri,
+          push_path(doc_segs, "$schema"),
+          s_sp,
+          budget,
+          [],
+          base_uri=Some(cur_res.parsed_base),
+        )
+        store.node_to_vocab[doc_ptr_key] = pair
+        pair
+      }
+      Some(other) => {
+        raise_schema_err(
+          push_path(doc_segs, "$schema"),
+          InvalidArg,
+          "`$schema` must be a string",
+          span=other.span(),
+        )
+        (dialect, vocab)
+      }
+      None => (dialect, vocab)
+    }
+  } else {
+    (dialect, vocab)
+  }
   let mut next_res_uri = current_res_uri
   if !has_d7_ref {
     match index.get("$id") {
       Some(JString(id_str, sp)) => {
         let id_path = push_path(doc_segs, "$id")
-        let cur_res = store.resources.get(current_res_uri).unwrap()
-        if dialect == Draft2020_12 {
+        if eff_dialect == Draft2020_12 {
           let parsed_id = parse_uri_ref(id_str, id_path, sp, budget)
           match parsed_id.fragment {
             Some(f) if !f.is_empty() =>
@@ -3838,7 +4323,8 @@ fn index_subschema_node_in(
               let parsed_base = parse_uri_ref(uri, id_path, sp, budget)
               store.resources[uri] = {
                 doc_id,
-                dialect,
+                dialect: eff_dialect,
+                vocab: eff_vocab,
                 parsed_base,
                 root_node: node,
                 root_doc_segs: doc_segs.copy(),
@@ -3866,7 +4352,8 @@ fn index_subschema_node_in(
               let parsed_base = parse_uri_ref(uri, id_path, sp, budget)
               store.resources[uri] = {
                 doc_id,
-                dialect,
+                dialect: eff_dialect,
+                vocab: eff_vocab,
                 parsed_base,
                 root_node: node,
                 root_doc_segs: doc_segs.copy(),
@@ -3942,7 +4429,8 @@ fn index_subschema_node_in(
               let parsed_base = parse_uri_ref(uri, id_path, sp, budget)
               store.resources[uri] = {
                 doc_id,
-                dialect,
+                dialect: eff_dialect,
+                vocab: eff_vocab,
                 parsed_base,
                 root_node: node,
                 root_doc_segs: doc_segs.copy(),
@@ -3970,7 +4458,8 @@ fn index_subschema_node_in(
               let parsed_base = parse_uri_ref(uri, id_path, sp, budget)
               store.resources[uri] = {
                 doc_id,
-                dialect,
+                dialect: eff_dialect,
+                vocab: eff_vocab,
                 parsed_base,
                 root_node: node,
                 root_doc_segs: doc_segs.copy(),
@@ -3993,7 +4482,7 @@ fn index_subschema_node_in(
     }
   }
   store.node_to_resource[doc_ptr_key] = next_res_uri
-  if dialect == Draft2020_12 {
+  if eff_dialect == Draft2020_12 {
     let target_res = store.resources.get(next_res_uri).unwrap()
     match index.get("$anchor") {
       Some(JString(a, sp)) => {
@@ -4073,7 +4562,13 @@ fn index_subschema_node_in(
     }
   }
   // Recurse strictly into subschema positions (never into enum/const/examples/default)
-  for map_kw in ["$defs", "definitions", "properties", "patternProperties"] {
+  let app_enabled = eff_dialect == Draft07 || eff_vocab.applicator
+  let map_kws : Array[String] = if app_enabled {
+    ["$defs", "definitions", "properties", "patternProperties"]
+  } else {
+    ["$defs", "definitions"]
+  }
+  for map_kw in map_kws {
     match index.get(map_kw) {
       Some(JObject(entries, _, _)) => {
         let mpath = push_path(doc_segs, map_kw)
@@ -4086,7 +4581,8 @@ fn index_subschema_node_in(
             push_path(mpath, entry.0),
             doc_id,
             next_res_uri,
-            dialect,
+            eff_dialect,
+            eff_vocab,
             budget,
           )
         }
@@ -4094,116 +4590,127 @@ fn index_subschema_node_in(
       _ => ()
     }
   }
-  if dialect == Draft2020_12 {
-    match index.get("dependentSchemas") {
-      Some(JObject(entries, _, _)) => {
-        let dpath = push_path(doc_segs, "dependentSchemas")
-        let sorted = entries.copy()
-        sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
-        for entry in sorted {
-          index_subschema_node_in(
-            store,
-            entry.1,
-            push_path(dpath, entry.0),
-            doc_id,
-            next_res_uri,
-            dialect,
-            budget,
-          )
-        }
-      }
-      _ => ()
-    }
-  } else {
-    match index.get("dependencies") {
-      Some(JObject(entries, _, _)) => {
-        let dpath = push_path(doc_segs, "dependencies")
-        let sorted = entries.copy()
-        sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
-        for entry in sorted {
-          match entry.1 {
-            JObject(_, _, _) | JBool(_, _) =>
-              index_subschema_node_in(
-                store,
-                entry.1,
-                push_path(dpath, entry.0),
-                doc_id,
-                next_res_uri,
-                dialect,
-                budget,
-              )
-            _ => ()
+  if app_enabled {
+    if eff_dialect == Draft2020_12 {
+      match index.get("dependentSchemas") {
+        Some(JObject(entries, _, _)) => {
+          let dpath = push_path(doc_segs, "dependentSchemas")
+          let sorted = entries.copy()
+          sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
+          for entry in sorted {
+            index_subschema_node_in(
+              store,
+              entry.1,
+              push_path(dpath, entry.0),
+              doc_id,
+              next_res_uri,
+              eff_dialect,
+              eff_vocab,
+              budget,
+            )
           }
         }
+        _ => ()
       }
-      _ => ()
+    } else {
+      match index.get("dependencies") {
+        Some(JObject(entries, _, _)) => {
+          let dpath = push_path(doc_segs, "dependencies")
+          let sorted = entries.copy()
+          sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
+          for entry in sorted {
+            match entry.1 {
+              JObject(_, _, _) | JBool(_, _) =>
+                index_subschema_node_in(
+                  store,
+                  entry.1,
+                  push_path(dpath, entry.0),
+                  doc_id,
+                  next_res_uri,
+                  eff_dialect,
+                  eff_vocab,
+                  budget,
+                )
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
     }
-  }
-  let arr_kws : Array[String] = if dialect == Draft2020_12 {
-    ["allOf", "anyOf", "oneOf", "prefixItems"]
-  } else {
-    ["allOf", "anyOf", "oneOf"]
-  }
-  for arr_kw in arr_kws {
-    match index.get(arr_kw) {
-      Some(JArray(elems, _)) => {
-        let apath = push_path(doc_segs, arr_kw)
+    let arr_kws : Array[String] = if eff_dialect == Draft2020_12 {
+      ["allOf", "anyOf", "oneOf", "prefixItems"]
+    } else {
+      ["allOf", "anyOf", "oneOf"]
+    }
+    for arr_kw in arr_kws {
+      match index.get(arr_kw) {
+        Some(JArray(elems, _)) => {
+          let apath = push_path(doc_segs, arr_kw)
+          for i, elem in elems {
+            index_subschema_node_in(
+              store,
+              elem,
+              push_path(apath, i.to_string()),
+              doc_id,
+              next_res_uri,
+              eff_dialect,
+              eff_vocab,
+              budget,
+            )
+          }
+        }
+        _ => ()
+      }
+    }
+    match index.get("items") {
+      Some(JArray(elems, _)) if eff_dialect == Draft07 => {
+        let ipath = push_path(doc_segs, "items")
         for i, elem in elems {
           index_subschema_node_in(
             store,
             elem,
-            push_path(apath, i.to_string()),
+            push_path(ipath, i.to_string()),
             doc_id,
             next_res_uri,
-            dialect,
+            eff_dialect,
+            eff_vocab,
             budget,
           )
         }
       }
-      _ => ()
-    }
-  }
-  match index.get("items") {
-    Some(JArray(elems, _)) if dialect == Draft07 => {
-      let ipath = push_path(doc_segs, "items")
-      for i, elem in elems {
+      Some(sub) =>
         index_subschema_node_in(
           store,
-          elem,
-          push_path(ipath, i.to_string()),
+          sub,
+          push_path(doc_segs, "items"),
           doc_id,
           next_res_uri,
-          dialect,
+          eff_dialect,
+          eff_vocab,
           budget,
         )
-      }
+      None => ()
     }
-    Some(sub) =>
-      index_subschema_node_in(
-        store,
-        sub,
-        push_path(doc_segs, "items"),
-        doc_id,
-        next_res_uri,
-        dialect,
-        budget,
-      )
-    None => ()
   }
-  let single_kws : Array[String] = if dialect == Draft07 {
+  let single_kws : Array[String] = if eff_dialect == Draft07 {
     [
       "additionalProperties", "additionalItems", "contains", "not", "if", "then",
       "else", "propertyNames",
     ]
   } else {
-    let kws = [
-      "additionalProperties", "contains", "not", "if", "then", "else", "propertyNames",
-    ]
-    if store.allow_unevaluated {
+    let kws : Array[String] = if eff_vocab.applicator {
+      [
+        "additionalProperties", "contains", "not", "if", "then", "else", "propertyNames",
+      ]
+    } else {
+      []
+    }
+    if store.allow_unevaluated && eff_vocab.unevaluated {
       kws.push("unevaluatedProperties")
       kws.push("unevaluatedItems")
     }
-    if store.allow_content {
+    if store.allow_content && eff_vocab.content {
       kws.push("contentSchema")
     }
     kws
@@ -4217,7 +4724,8 @@ fn index_subschema_node_in(
           push_path(doc_segs, skw),
           doc_id,
           next_res_uri,
-          dialect,
+          eff_dialect,
+          eff_vocab,
           budget,
         )
       None => ()
@@ -4230,6 +4738,7 @@ fn load_external_resource(
   store : SchemaResourceStore,
   retrieval_uri : String,
   ref_dialect : JsonSchemaDialect,
+  ref_vocab : Draft2020VocabSet,
   err_path : Array[String],
   span : @syntax.Span,
   budget : @eval.EvalBudget,
@@ -4258,20 +4767,31 @@ fn load_external_resource(
     store.resources.contains("http://json-schema.org/draft-07/schema") {
     store.retrieval_aliases[retrieval_uri] = "http://json-schema.org/draft-07/schema"
     store.doc_dialects[retrieval_uri] = Draft07
+    store.doc_vocabs[retrieval_uri] = default_draft07_vocab_set()
     store.doc_root_resource[retrieval_uri] = "http://json-schema.org/draft-07/schema"
     store.loaded_docs[retrieval_uri] = true
     return
   }
   if !is_builtin {
-    store.charge_source_bytes(ext_src, budget)
+    store.charge_external_once(retrieval_uri, ext_src, budget)
   }
+  let parsed_retrieval = parse_uri_ref(retrieval_uri, err_path, span, budget)
   let ext_node = parse_strict_json_schema_no_byte_check(ext_src, budget)
-  let ext_dialect = match ext_node {
-    JBool(_, _) => ref_dialect
+  let (ext_dialect, ext_vocab) = match ext_node {
+    JBool(_, _) => (ref_dialect, ref_vocab)
     JObject(_, idx, _) =>
       match idx.get("$schema") {
-        None => ref_dialect
-        Some(JString(uri, sp)) => detect_dialect_uri(uri, ["$schema"], sp)
+        None => (ref_dialect, ref_vocab)
+        Some(JString(uri, sp)) =>
+          resolve_dialect_and_vocab_in(
+            store,
+            uri,
+            ["$schema"],
+            sp,
+            budget,
+            [],
+            base_uri=Some(parsed_retrieval),
+          )
         Some(other) => {
           raise_schema_err(
             ["$schema"],
@@ -4279,7 +4799,7 @@ fn load_external_resource(
             "`$schema` must be a string",
             span=other.span(),
           )
-          ref_dialect
+          (ref_dialect, ref_vocab)
         }
       }
     _ => {
@@ -4289,15 +4809,16 @@ fn load_external_resource(
         "external JSON Schema `\{retrieval_uri}` root must be a JSON object or boolean",
         span=ext_node.span(),
       )
-      ref_dialect
+      (ref_dialect, ref_vocab)
     }
   }
-  let parsed_retrieval = parse_uri_ref(retrieval_uri, err_path, span, budget)
   store.doc_dialects[retrieval_uri] = ext_dialect
+  store.doc_vocabs[retrieval_uri] = ext_vocab
   store.doc_root_resource[retrieval_uri] = retrieval_uri
   store.resources[retrieval_uri] = {
     doc_id: retrieval_uri,
     dialect: ext_dialect,
+    vocab: ext_vocab,
     parsed_base: parsed_retrieval,
     root_node: ext_node,
     root_doc_segs: [],
@@ -4311,6 +4832,7 @@ fn load_external_resource(
     retrieval_uri,
     retrieval_uri,
     ext_dialect,
+    ext_vocab,
     budget,
   )
   if store.collect_props {
@@ -4381,6 +4903,7 @@ fn resolve_schema_reference_in(
   store : SchemaResourceStore,
   current_doc_id : String,
   current_dialect : JsonSchemaDialect,
+  current_vocab : Draft2020VocabSet,
   scope_stack : Array[String],
   ref_str : String,
   is_dynamic : Bool,
@@ -4440,7 +4963,8 @@ fn resolve_schema_reference_in(
         ) &&
         !store.loaded_docs.contains(raw_target_uri) {
         load_external_resource(
-          store, raw_target_uri, current_dialect, err_path, span, budget,
+          store, raw_target_uri, current_dialect, current_vocab, err_path, span,
+          budget,
         )
         target_res_uri = store.retrieval_aliases
           .get(raw_target_uri)
@@ -4469,13 +4993,22 @@ fn resolve_schema_reference_in(
       }
   }
   match resolved.fragment {
-    None | Some("") =>
+    None | Some("") => {
+      let (eff_d, eff_v) = resolve_owning_dialect_vocab_in(
+        store,
+        target_res.doc_id,
+        target_res.root_doc_segs,
+        target_res.dialect,
+        target_res.vocab,
+      )
       {
         node: target_res.root_node,
         segs: target_res.root_doc_segs.copy(),
         doc_id: target_res.doc_id,
-        dialect: target_res.dialect,
+        dialect: eff_d,
+        vocab: eff_v,
       }
+    }
     Some(frag) =>
       if frag.has_prefix("/") {
         let ptr_segs = parse_ref_pointer("#\{frag}", err_path, span, budget)
@@ -4491,11 +5024,19 @@ fn resolve_schema_reference_in(
         for s in ptr_segs {
           full_segs.push(s)
         }
+        let (eff_d, eff_v) = resolve_owning_dialect_vocab_in(
+          store,
+          target_res.doc_id,
+          full_segs,
+          target_res.dialect,
+          target_res.vocab,
+        )
         {
           node: target_node,
           segs: full_segs,
           doc_id: target_res.doc_id,
-          dialect: target_res.dialect,
+          dialect: eff_d,
+          vocab: eff_v,
         }
       } else {
         let anchor_name = match percent_decode_fragment(frag, budget) {
@@ -4506,11 +5047,19 @@ fn resolve_schema_reference_in(
           }
         }
         if anchor_name.is_empty() {
+          let (eff_d, eff_v) = resolve_owning_dialect_vocab_in(
+            store,
+            target_res.doc_id,
+            target_res.root_doc_segs,
+            target_res.dialect,
+            target_res.vocab,
+          )
           return {
             node: target_res.root_node,
             segs: target_res.root_doc_segs.copy(),
             doc_id: target_res.doc_id,
-            dialect: target_res.dialect,
+            dialect: eff_d,
+            vocab: eff_v,
           }
         }
         if anchor_name.has_prefix("/") {
@@ -4528,31 +5077,57 @@ fn resolve_schema_reference_in(
           for s in ptr_segs {
             full_segs.push(s)
           }
+          let (eff_d, eff_v) = resolve_owning_dialect_vocab_in(
+            store,
+            target_res.doc_id,
+            full_segs,
+            target_res.dialect,
+            target_res.vocab,
+          )
           return {
             node: target_node,
             segs: full_segs,
             doc_id: target_res.doc_id,
-            dialect: target_res.dialect,
+            dialect: eff_d,
+            vocab: eff_v,
           }
         }
         if !is_dynamic {
           match target_res.anchors.get(anchor_name) {
-            Some((tnode, tsegs)) =>
+            Some((tnode, tsegs)) => {
+              let (eff_d, eff_v) = resolve_owning_dialect_vocab_in(
+                store,
+                target_res.doc_id,
+                tsegs,
+                target_res.dialect,
+                target_res.vocab,
+              )
               {
                 node: tnode,
                 segs: tsegs.copy(),
                 doc_id: target_res.doc_id,
-                dialect: target_res.dialect,
+                dialect: eff_d,
+                vocab: eff_v,
               }
+            }
             None =>
               match target_res.dynamic_anchors.get(anchor_name) {
-                Some((tnode, tsegs)) if target_res.dialect == Draft2020_12 =>
+                Some((tnode, tsegs)) if target_res.dialect == Draft2020_12 => {
+                  let (eff_d, eff_v) = resolve_owning_dialect_vocab_in(
+                    store,
+                    target_res.doc_id,
+                    tsegs,
+                    target_res.dialect,
+                    target_res.vocab,
+                  )
                   {
                     node: tnode,
                     segs: tsegs.copy(),
                     doc_id: target_res.doc_id,
-                    dialect: target_res.dialect,
+                    dialect: eff_d,
+                    vocab: eff_v,
                   }
+                }
                 _ => {
                   raise_schema_err(
                     err_path,
@@ -4565,6 +5140,7 @@ fn resolve_schema_reference_in(
                     segs: target_res.root_doc_segs.copy(),
                     doc_id: target_res.doc_id,
                     dialect: target_res.dialect,
+                    vocab: target_res.vocab,
                   }
                 }
               }
@@ -4584,34 +5160,60 @@ fn resolve_schema_reference_in(
                 match store.resources.get(scope_uri) {
                   Some(scope_res) =>
                     match scope_res.dynamic_anchors.get(anchor_name) {
-                      Some((dyn_node, dyn_segs)) =>
+                      Some((dyn_node, dyn_segs)) => {
+                        let (eff_d, eff_v) = resolve_owning_dialect_vocab_in(
+                          store,
+                          scope_res.doc_id,
+                          dyn_segs,
+                          scope_res.dialect,
+                          scope_res.vocab,
+                        )
                         return {
                           node: dyn_node,
                           segs: dyn_segs.copy(),
                           doc_id: scope_res.doc_id,
-                          dialect: scope_res.dialect,
+                          dialect: eff_d,
+                          vocab: eff_v,
                         }
+                      }
                       None => ()
                     }
                   None => ()
                 }
               }
+              let (eff_d, eff_v) = resolve_owning_dialect_vocab_in(
+                store,
+                target_res.doc_id,
+                static_segs,
+                target_res.dialect,
+                target_res.vocab,
+              )
               {
                 node: static_node,
                 segs: static_segs.copy(),
                 doc_id: target_res.doc_id,
-                dialect: target_res.dialect,
+                dialect: eff_d,
+                vocab: eff_v,
               }
             }
             None =>
               match target_res.anchors.get(anchor_name) {
-                Some((static_node, static_segs)) =>
+                Some((static_node, static_segs)) => {
+                  let (eff_d, eff_v) = resolve_owning_dialect_vocab_in(
+                    store,
+                    target_res.doc_id,
+                    static_segs,
+                    target_res.dialect,
+                    target_res.vocab,
+                  )
                   {
                     node: static_node,
                     segs: static_segs.copy(),
                     doc_id: target_res.doc_id,
-                    dialect: target_res.dialect,
+                    dialect: eff_d,
+                    vocab: eff_v,
                   }
+                }
                 None => {
                   raise_schema_err(
                     err_path,
@@ -4624,6 +5226,7 @@ fn resolve_schema_reference_in(
                     segs: target_res.root_doc_segs.copy(),
                     doc_id: target_res.doc_id,
                     dialect: target_res.dialect,
+                    vocab: target_res.vocab,
                   }
                 }
               }
@@ -4646,6 +5249,7 @@ fn SchemaImporter::resolve_reference(
     self.store,
     self.current_doc_id,
     self.current_dialect,
+    self.current_vocab,
     self.scope_stack,
     ref_str,
     is_dynamic,
@@ -4746,6 +5350,7 @@ fn SchemaImporter::register_ref(
     }
     self.pending_def_scopes[memo_key] = target_scope
     self.pending_def_doc_ids[memo_key] = target.doc_id
+    self.pending_def_vocabs[memo_key] = (target.dialect, target.vocab)
     self.enqueue_def_validation_keyed(memo_key, target.segs, target.node)
     return memo_key
   }
@@ -4786,6 +5391,7 @@ fn SchemaImporter::register_ref(
           segs,
           doc_id: self.current_doc_id,
           dialect: self.current_dialect,
+          vocab: self.current_vocab,
           cue_name: name,
           node: target_node,
           scope_stack: [],
@@ -4832,6 +5438,7 @@ fn SchemaImporter::register_ref(
         segs: target.segs,
         doc_id: target.doc_id,
         dialect: target.dialect,
+        vocab: target.vocab,
         cue_name: name,
         node: target.node,
         scope_stack: target_scope,
@@ -4864,6 +5471,7 @@ fn SchemaImporter::enqueue_def_validation(
 ) -> Unit {
   let ptr_key = make_node_key(self.current_doc_id, segs)
   self.pending_def_doc_ids[ptr_key] = self.current_doc_id
+  self.pending_def_vocabs[ptr_key] = (self.current_dialect, self.current_vocab)
   self.enqueue_def_validation_keyed(ptr_key, segs, node)
 }
 
@@ -4959,8 +5567,14 @@ fn sanitize_comment_lines(text : String) -> Array[String] {
 }
 
 ///|
-fn extract_schema_doc_comments(node : JsonNode) -> Array[String] {
+fn extract_schema_doc_comments(
+  node : JsonNode,
+  allow_meta_data~ : Bool = true,
+) -> Array[String] {
   let lines : Array[String] = []
+  if !allow_meta_data {
+    return lines
+  }
   match node {
     JObject(_, index, _) => {
       match index.get("title") {
@@ -5367,6 +5981,7 @@ fn is_supported_json_media_type(mt : String) -> Bool {
 fn is_supported_schema_keyword(
   kw : String,
   dialect : JsonSchemaDialect,
+  vocab~ : Draft2020VocabSet = default_draft2020_vocab_set(),
   allow_unevaluated~ : Bool = false,
   allow_content~ : Bool = false,
   allow_draft07_content~ : Bool = false,
@@ -5427,16 +6042,17 @@ fn is_supported_schema_keyword(
     | "$dynamicRef"
     | "$vocabulary" => dialect == Draft2020_12
     "unevaluatedProperties" | "unevaluatedItems" =>
-      dialect == Draft2020_12 && allow_unevaluated
+      dialect == Draft2020_12 &&
+      (allow_unevaluated || (vocab.is_custom && !vocab.unevaluated))
     "contentEncoding" | "contentMediaType" =>
-      if !allow_content {
-        false
-      } else if dialect == Draft2020_12 {
-        true
+      if dialect == Draft2020_12 {
+        allow_content || (vocab.is_custom && !vocab.content)
       } else {
-        allow_draft07_content
+        allow_content && allow_draft07_content
       }
-    "contentSchema" => allow_content && dialect == Draft2020_12
+    "contentSchema" =>
+      dialect == Draft2020_12 &&
+      (allow_content || (vocab.is_custom && !vocab.content))
     "additionalItems" | "dependencies" => dialect == Draft07
     _ => false
   }
@@ -5609,11 +6225,34 @@ fn SchemaImporter::compile_schema(
       ([], Map([]))
     }
   }
-  // Validate $schema if present on subschema
+  // Validate $schema if present on subschema and scope dialect/vocab
+  let saved_dialect = self.current_dialect
+  let saved_vocab = self.current_vocab
+  defer {
+    self.current_dialect = saved_dialect
+    self.current_vocab = saved_vocab
+  }
   match index.get("$schema") {
     Some(JString(uri, sp)) => {
-      let d = detect_dialect_uri(uri, push_path(path, "$schema"), sp)
-      if !is_root && d != self.current_dialect {
+      let cur_base : ParsedUri? = if !is_root && self.resources_indexed {
+        let cur_res_uri = self.resolve_owning_resource(path)
+        match self.store.resources.get(cur_res_uri) {
+          Some(r) => Some(r.parsed_base)
+          None => None
+        }
+      } else {
+        None
+      }
+      let (d, v) = resolve_dialect_and_vocab_in(
+        self.store,
+        uri,
+        push_path(path, "$schema"),
+        sp,
+        self.budget,
+        [],
+        base_uri=cur_base,
+      )
+      if !is_root && d != self.current_dialect && !index.contains("$id") {
         raise_schema_err(
           push_path(path, "$schema"),
           InvalidArg,
@@ -5621,6 +6260,8 @@ fn SchemaImporter::compile_schema(
           span=sp,
         )
       }
+      self.current_dialect = d
+      self.current_vocab = v
     }
     Some(other) =>
       raise_schema_err(
@@ -5662,24 +6303,26 @@ fn SchemaImporter::compile_schema(
   }
   // Always validate `$defs` / `definitions` container shape and enqueue every
   // entry for validation (even when unreferenced or alongside a Draft-07 `$ref`).
-  for def_kw in ["$defs", "definitions"] {
-    match index.get(def_kw) {
-      Some(JObject(def_entries, _, _)) => {
-        let dpath = push_path(path, def_kw)
-        let sorted_defs = def_entries.copy()
-        sorted_defs.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
-        for de in sorted_defs {
-          self.enqueue_def_validation(push_path(dpath, de.0), de.1)
+  if self.current_vocab.core {
+    for def_kw in ["$defs", "definitions"] {
+      match index.get(def_kw) {
+        Some(JObject(def_entries, _, _)) => {
+          let dpath = push_path(path, def_kw)
+          let sorted_defs = def_entries.copy()
+          sorted_defs.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
+          for de in sorted_defs {
+            self.enqueue_def_validation(push_path(dpath, de.0), de.1)
+          }
         }
+        Some(other) =>
+          raise_schema_err(
+            push_path(path, def_kw),
+            InvalidArg,
+            "`\{def_kw}` must be a JSON object",
+            span=other.span(),
+          )
+        None => ()
       }
-      Some(other) =>
-        raise_schema_err(
-          push_path(path, def_kw),
-          InvalidArg,
-          "`\{def_kw}` must be a JSON object",
-          span=other.span(),
-        )
-      None => ()
     }
   }
   // Draft-07: $ref ignores all sibling validation keywords for emission,
@@ -5715,6 +6358,7 @@ fn SchemaImporter::compile_schema(
       !is_supported_schema_keyword(
         kw,
         self.current_dialect,
+        vocab=self.current_vocab,
         allow_unevaluated=self.allow_unevaluated,
         allow_content=self.allow_content,
         allow_draft07_content=self.allow_draft07_content &&
@@ -5760,7 +6404,7 @@ fn SchemaImporter::compile_schema(
       raise_schema_err(kw_path, InvalidArg, detail, span=kw_val.span())
     }
     match kw {
-      "title" | "description" | "$comment" | "format" =>
+      "$comment" =>
         match kw_val {
           JString(_, _) => ()
           _ =>
@@ -5771,27 +6415,57 @@ fn SchemaImporter::compile_schema(
               span=kw_val.span(),
             )
         }
+      "title" | "description" =>
+        if self.current_vocab.meta_data {
+          match kw_val {
+            JString(_, _) => ()
+            _ =>
+              raise_schema_err(
+                kw_path,
+                InvalidArg,
+                "`\{kw}` annotation must be a string",
+                span=kw_val.span(),
+              )
+          }
+        }
+      "format" =>
+        if self.current_vocab.format_annotation {
+          match kw_val {
+            JString(_, _) => ()
+            _ =>
+              raise_schema_err(
+                kw_path,
+                InvalidArg,
+                "`\{kw}` annotation must be a string",
+                span=kw_val.span(),
+              )
+          }
+        }
       "readOnly" | "writeOnly" | "deprecated" =>
-        match kw_val {
-          JBool(_, _) => ()
-          _ =>
-            raise_schema_err(
-              kw_path,
-              InvalidArg,
-              "`\{kw}` annotation must be a boolean",
-              span=kw_val.span(),
-            )
+        if self.current_vocab.meta_data {
+          match kw_val {
+            JBool(_, _) => ()
+            _ =>
+              raise_schema_err(
+                kw_path,
+                InvalidArg,
+                "`\{kw}` annotation must be a boolean",
+                span=kw_val.span(),
+              )
+          }
         }
       "examples" =>
-        match kw_val {
-          JArray(_, _) => ()
-          _ =>
-            raise_schema_err(
-              kw_path,
-              InvalidArg,
-              "`examples` annotation must be an array",
-              span=kw_val.span(),
-            )
+        if self.current_vocab.meta_data {
+          match kw_val {
+            JArray(_, _) => ()
+            _ =>
+              raise_schema_err(
+                kw_path,
+                InvalidArg,
+                "`examples` annotation must be an array",
+                span=kw_val.span(),
+              )
+          }
         }
       "$defs" | "definitions" => () // already validated above
       "$vocabulary" =>
@@ -5852,42 +6526,46 @@ fn SchemaImporter::compile_schema(
             )
         }
       "contentEncoding" =>
-        match kw_val {
-          JString(enc_str, sp) =>
-            if self.assert_content && !is_supported_content_encoding(enc_str) {
+        if self.current_vocab.content {
+          match kw_val {
+            JString(enc_str, sp) =>
+              if self.assert_content && !is_supported_content_encoding(enc_str) {
+                raise_schema_err(
+                  kw_path,
+                  InvalidArg,
+                  "unsupported `contentEncoding` `\{enc_str}` (supported: base64, base64url, 7bit)",
+                  span=sp,
+                )
+              }
+            _ =>
               raise_schema_err(
                 kw_path,
                 InvalidArg,
-                "unsupported `contentEncoding` `\{enc_str}` (supported: base64, base64url, 7bit)",
-                span=sp,
+                "`contentEncoding` must be a string",
+                span=kw_val.span(),
               )
-            }
-          _ =>
-            raise_schema_err(
-              kw_path,
-              InvalidArg,
-              "`contentEncoding` must be a string",
-              span=kw_val.span(),
-            )
+          }
         }
       "contentMediaType" =>
-        match kw_val {
-          JString(mt_str, sp) =>
-            if self.assert_content && !is_supported_json_media_type(mt_str) {
+        if self.current_vocab.content {
+          match kw_val {
+            JString(mt_str, sp) =>
+              if self.assert_content && !is_supported_json_media_type(mt_str) {
+                raise_schema_err(
+                  kw_path,
+                  InvalidArg,
+                  "unsupported `contentMediaType` `\{mt_str}` (supported: application/json or <type>/<subtype>+json with optional `; charset=utf-8`)",
+                  span=sp,
+                )
+              }
+            _ =>
               raise_schema_err(
                 kw_path,
                 InvalidArg,
-                "unsupported `contentMediaType` `\{mt_str}` (supported: application/json or <type>/<subtype>+json with optional `; charset=utf-8`)",
-                span=sp,
+                "`contentMediaType` must be a string",
+                span=kw_val.span(),
               )
-            }
-          _ =>
-            raise_schema_err(
-              kw_path,
-              InvalidArg,
-              "`contentMediaType` must be a string",
-              span=kw_val.span(),
-            )
+          }
         }
       _ => ()
     }
@@ -5900,259 +6578,275 @@ fn SchemaImporter::compile_schema(
   let mut allow_array = true
   let mut allow_object = true
   let mut has_type_kw = false
-  match index.get("type") {
-    Some(type_node) => {
-      has_type_kw = true
-      allow_null = false
-      allow_bool = false
-      num_mode = NumNone
-      allow_string = false
-      allow_array = false
-      allow_object = false
-      let type_path = push_path(path, "type")
-      fn apply_type_name(
-        name : String,
-        sp : @syntax.Span,
-        tpath : Array[String],
-      ) -> Unit raise SchemaError {
-        match name {
-          "null" => allow_null = true
-          "boolean" => allow_bool = true
-          "integer" => if num_mode == NumNone { num_mode = NumInteger }
-          "number" => num_mode = NumAny
-          "string" => allow_string = true
-          "array" => allow_array = true
-          "object" => allow_object = true
-          _ =>
-            raise_schema_err(
-              tpath,
-              InvalidArg,
-              "invalid JSON Schema type `\{name}`",
-              span=sp,
-            )
-        }
-      }
-      match type_node {
-        JString(name, sp) => apply_type_name(name, sp, type_path)
-        JArray(items, sp) => {
-          if items.is_empty() {
-            raise_schema_err(
-              type_path,
-              InvalidArg,
-              "`type` array must not be empty",
-              span=sp,
-            )
+  let num_parts : Array[CueChunk] = []
+  let mut has_num_kw = false
+  let mut multiple_of_lex : (String, Bool)? = None
+  let str_parts : Array[CueChunk] = []
+  let mut has_str_kw = false
+  if self.current_vocab.validation {
+    match index.get("type") {
+      Some(type_node) => {
+        has_type_kw = true
+        allow_null = false
+        allow_bool = false
+        num_mode = NumNone
+        allow_string = false
+        allow_array = false
+        allow_object = false
+        let type_path = push_path(path, "type")
+        fn apply_type_name(
+          name : String,
+          sp : @syntax.Span,
+          tpath : Array[String],
+        ) -> Unit raise SchemaError {
+          match name {
+            "null" => allow_null = true
+            "boolean" => allow_bool = true
+            "integer" => if num_mode == NumNone { num_mode = NumInteger }
+            "number" => num_mode = NumAny
+            "string" => allow_string = true
+            "array" => allow_array = true
+            "object" => allow_object = true
+            _ =>
+              raise_schema_err(
+                tpath,
+                InvalidArg,
+                "invalid JSON Schema type `\{name}`",
+                span=sp,
+              )
           }
-          let seen_types : Map[String, Bool] = Map([])
-          for i, item in items {
-            let ipath = push_path(type_path, i.to_string())
-            match item {
-              JString(name, isp) => {
-                if seen_types.contains(name) {
+        }
+        match type_node {
+          JString(name, sp) => apply_type_name(name, sp, type_path)
+          JArray(items, sp) => {
+            if items.is_empty() {
+              raise_schema_err(
+                type_path,
+                InvalidArg,
+                "`type` array must not be empty",
+                span=sp,
+              )
+            }
+            let seen_types : Map[String, Bool] = Map([])
+            for i, item in items {
+              let ipath = push_path(type_path, i.to_string())
+              match item {
+                JString(name, isp) => {
+                  if seen_types.contains(name) {
+                    raise_schema_err(
+                      ipath,
+                      InvalidArg,
+                      "duplicate type `\{name}` in `type` array",
+                      span=isp,
+                    )
+                  }
+                  seen_types[name] = true
+                  apply_type_name(name, isp, ipath)
+                }
+                _ =>
                   raise_schema_err(
                     ipath,
                     InvalidArg,
-                    "duplicate type `\{name}` in `type` array",
-                    span=isp,
+                    "`type` array elements must be strings",
+                    span=item.span(),
                   )
-                }
-                seen_types[name] = true
-                apply_type_name(name, isp, ipath)
               }
-              _ =>
-                raise_schema_err(
-                  ipath,
-                  InvalidArg,
-                  "`type` array elements must be strings",
-                  span=item.span(),
-                )
             }
           }
+          _ =>
+            raise_schema_err(
+              type_path,
+              InvalidArg,
+              "`type` must be a string or non-empty array of unique strings",
+              span=type_node.span(),
+            )
         }
-        _ =>
-          raise_schema_err(
-            type_path,
-            InvalidArg,
-            "`type` must be a string or non-empty array of unique strings",
-            span=type_node.span(),
-          )
+        if has_type_kw && self.allow_openapi_nullable {
+          match index.get("nullable") {
+            Some(JBool(true, _)) => allow_null = true
+            _ => ()
+          }
+        }
       }
-      if has_type_kw && self.allow_openapi_nullable {
-        match index.get("nullable") {
-          Some(JBool(true, _)) => allow_null = true
-          _ => ()
+      None => ()
+    }
+    // 2. Parse & validate numeric keywords (always validate even if number disallowed)
+    let num_kw_specs : Array[(String, String)] = [
+      ("minimum", ">="),
+      ("exclusiveMinimum", ">"),
+      ("maximum", "<="),
+      ("exclusiveMaximum", "<"),
+    ]
+    for spec in num_kw_specs {
+      let (kw, op) = spec
+      match index.get(kw) {
+        Some(JNumber(num, sp)) => {
+          has_num_kw = true
+          let (lex, _) = num.to_cue_lexeme(push_path(path, kw), sp)
+          if !self.validate_only && num_mode != NumNone {
+            num_parts.push(self.chunk_leaf("\{op}\{lex}"))
+          }
         }
+        Some(other) =>
+          raise_schema_err(
+            push_path(path, kw),
+            InvalidArg,
+            "`\{kw}` must be a number",
+            span=other.span(),
+          )
+        None => ()
       }
     }
-    None => ()
-  }
-  // 2. Parse & validate numeric keywords (always validate even if number disallowed)
-  let num_parts : Array[CueChunk] = []
-  let mut has_num_kw = false
-  let num_kw_specs : Array[(String, String)] = [
-    ("minimum", ">="),
-    ("exclusiveMinimum", ">"),
-    ("maximum", "<="),
-    ("exclusiveMaximum", "<"),
-  ]
-  for spec in num_kw_specs {
-    let (kw, op) = spec
-    match index.get(kw) {
+    match index.get("multipleOf") {
       Some(JNumber(num, sp)) => {
+        let mpath = push_path(path, "multipleOf")
+        if num.is_zero() || num.is_negative() {
+          raise_schema_err(
+            mpath,
+            InvalidArg,
+            "`multipleOf` must be strictly greater than 0, got `\{num.raw}`",
+            span=sp,
+          )
+        }
+        let (lex, is_int) = num.to_cue_lexeme(mpath, sp)
         has_num_kw = true
-        let (lex, _) = num.to_cue_lexeme(push_path(path, kw), sp)
-        if !self.validate_only && num_mode != NumNone {
-          num_parts.push(self.chunk_leaf("\{op}\{lex}"))
+        multiple_of_lex = Some((lex, is_int))
+      }
+      Some(other) =>
+        raise_schema_err(
+          push_path(path, "multipleOf"),
+          InvalidArg,
+          "`multipleOf` must be a positive number",
+          span=other.span(),
+        )
+      None => ()
+    }
+    // 3. Parse & validate string keywords
+    match index.get("minLength") {
+      Some(n) => {
+        let v = expect_non_neg_int_keyword(
+          n,
+          "minLength",
+          push_path(path, "minLength"),
+        )
+        has_str_kw = true
+        if !self.validate_only && allow_string && v > BigInt::from_int(0) {
+          let s_pkg = self.pkg_ident("strings")
+          str_parts.push(self.chunk_leaf("\{s_pkg}.MinRunes(\{v})"))
+        }
+      }
+      None => ()
+    }
+    match index.get("maxLength") {
+      Some(n) => {
+        let v = expect_non_neg_int_keyword(
+          n,
+          "maxLength",
+          push_path(path, "maxLength"),
+        )
+        has_str_kw = true
+        if !self.validate_only && allow_string {
+          let s_pkg = self.pkg_ident("strings")
+          str_parts.push(self.chunk_leaf("\{s_pkg}.MaxRunes(\{v})"))
+        }
+      }
+      None => ()
+    }
+    match index.get("pattern") {
+      Some(JString(pat, sp)) => {
+        let re2_pat = import_portable_regex(
+          pat,
+          push_path(path, "pattern"),
+          self.budget,
+          span=sp,
+        )
+        has_str_kw = true
+        if !self.validate_only && allow_string {
+          str_parts.push(self.chunk_leaf("=~\{format_cue_string_val(re2_pat)}"))
         }
       }
       Some(other) =>
         raise_schema_err(
-          push_path(path, kw),
+          push_path(path, "pattern"),
           InvalidArg,
-          "`\{kw}` must be a number",
+          "`pattern` must be a string",
           span=other.span(),
         )
       None => ()
     }
   }
-  let mut multiple_of_lex : (String, Bool)? = None
-  match index.get("multipleOf") {
-    Some(JNumber(num, sp)) => {
-      let mpath = push_path(path, "multipleOf")
-      if num.is_zero() || num.is_negative() {
-        raise_schema_err(
-          mpath,
-          InvalidArg,
-          "`multipleOf` must be strictly greater than 0, got `\{num.raw}`",
-          span=sp,
-        )
-      }
-      let (lex, is_int) = num.to_cue_lexeme(mpath, sp)
-      has_num_kw = true
-      multiple_of_lex = Some((lex, is_int))
-    }
-    Some(other) =>
-      raise_schema_err(
-        push_path(path, "multipleOf"),
-        InvalidArg,
-        "`multipleOf` must be a positive number",
-        span=other.span(),
-      )
-    None => ()
-  }
-  // 3. Parse & validate string keywords
-  let str_parts : Array[CueChunk] = []
-  let mut has_str_kw = false
-  match index.get("minLength") {
-    Some(n) => {
-      let v = expect_non_neg_int_keyword(
-        n,
-        "minLength",
-        push_path(path, "minLength"),
-      )
-      has_str_kw = true
-      if !self.validate_only && allow_string && v > BigInt::from_int(0) {
-        let s_pkg = self.pkg_ident("strings")
-        str_parts.push(self.chunk_leaf("\{s_pkg}.MinRunes(\{v})"))
-      }
-    }
-    None => ()
-  }
-  match index.get("maxLength") {
-    Some(n) => {
-      let v = expect_non_neg_int_keyword(
-        n,
-        "maxLength",
-        push_path(path, "maxLength"),
-      )
-      has_str_kw = true
-      if !self.validate_only && allow_string {
-        let s_pkg = self.pkg_ident("strings")
-        str_parts.push(self.chunk_leaf("\{s_pkg}.MaxRunes(\{v})"))
-      }
-    }
-    None => ()
-  }
-  match index.get("pattern") {
-    Some(JString(pat, sp)) => {
-      let re2_pat = import_portable_regex(
-        pat,
-        push_path(path, "pattern"),
-        self.budget,
-        span=sp,
-      )
-      has_str_kw = true
-      if !self.validate_only && allow_string {
-        str_parts.push(self.chunk_leaf("=~\{format_cue_string_val(re2_pat)}"))
-      }
-    }
-    Some(other) =>
-      raise_schema_err(
-        push_path(path, "pattern"),
-        InvalidArg,
-        "`pattern` must be a string",
-        span=other.span(),
-      )
-    None => ()
-  }
   // 4. Parse & validate array keywords
   let mut has_arr_kw = false
-  let min_items_opt : BigInt? = match index.get("minItems") {
-    Some(n) => {
-      has_arr_kw = true
-      Some(
-        expect_non_neg_int_keyword(n, "minItems", push_path(path, "minItems")),
-      )
+  let min_items_opt : BigInt? = if self.current_vocab.validation {
+    match index.get("minItems") {
+      Some(n) => {
+        has_arr_kw = true
+        Some(
+          expect_non_neg_int_keyword(n, "minItems", push_path(path, "minItems")),
+        )
+      }
+      None => None
     }
-    None => None
+  } else {
+    None
   }
-  let max_items_opt : BigInt? = match index.get("maxItems") {
-    Some(n) => {
-      has_arr_kw = true
-      Some(
-        expect_non_neg_int_keyword(n, "maxItems", push_path(path, "maxItems")),
-      )
+  let max_items_opt : BigInt? = if self.current_vocab.validation {
+    match index.get("maxItems") {
+      Some(n) => {
+        has_arr_kw = true
+        Some(
+          expect_non_neg_int_keyword(n, "maxItems", push_path(path, "maxItems")),
+        )
+      }
+      None => None
     }
-    None => None
+  } else {
+    None
   }
   let mut unique_items = false
-  match index.get("uniqueItems") {
-    Some(JBool(b, _)) => {
-      has_arr_kw = true
-      unique_items = b
+  if self.current_vocab.validation {
+    match index.get("uniqueItems") {
+      Some(JBool(b, _)) => {
+        has_arr_kw = true
+        unique_items = b
+      }
+      Some(other) =>
+        raise_schema_err(
+          push_path(path, "uniqueItems"),
+          InvalidArg,
+          "`uniqueItems` must be a boolean",
+          span=other.span(),
+        )
+      None => ()
     }
-    Some(other) =>
-      raise_schema_err(
-        push_path(path, "uniqueItems"),
-        InvalidArg,
-        "`uniqueItems` must be a boolean",
-        span=other.span(),
-      )
-    None => ()
   }
-  let contains_node_opt : (JsonNode, Array[String])? = match
-    index.get("contains") {
-    Some(cnode) => {
-      let cpath = push_path(path, "contains")
-      match cnode {
-        JBool(_, _) | JObject(_, _, _) => {
-          has_arr_kw = true
-          Some((cnode, cpath))
-        }
-        _ => {
-          raise_schema_err(
-            cpath,
-            InvalidArg,
-            "`contains` must be a schema object or boolean",
-            span=cnode.span(),
-          )
-          None
+  let contains_node_opt : (JsonNode, Array[String])? = if self.current_vocab.applicator {
+    match index.get("contains") {
+      Some(cnode) => {
+        let cpath = push_path(path, "contains")
+        match cnode {
+          JBool(_, _) | JObject(_, _, _) => {
+            has_arr_kw = true
+            Some((cnode, cpath))
+          }
+          _ => {
+            raise_schema_err(
+              cpath,
+              InvalidArg,
+              "`contains` must be a schema object or boolean",
+              span=cnode.span(),
+            )
+            None
+          }
         }
       }
+      None => None
     }
-    None => None
+  } else {
+    None
   }
-  let min_contains_opt : BigInt? = if self.current_dialect == Draft2020_12 {
+  let min_contains_opt : BigInt? = if self.current_vocab.validation &&
+    self.current_dialect == Draft2020_12 {
     match index.get("minContains") {
       Some(n) => {
         let v = expect_non_neg_int_keyword(
@@ -6170,7 +6864,8 @@ fn SchemaImporter::compile_schema(
   } else {
     None
   }
-  let max_contains_opt : BigInt? = if self.current_dialect == Draft2020_12 {
+  let max_contains_opt : BigInt? = if self.current_vocab.validation &&
+    self.current_dialect == Draft2020_12 {
     match index.get("maxContains") {
       Some(n) => {
         let v = expect_non_neg_int_keyword(
@@ -6193,271 +6888,286 @@ fn SchemaImporter::compile_schema(
   let mut single_items_node : (JsonNode, Array[String])? = None
   let mut tail_schema_node : (JsonNode, Array[String])? = None
   let mut ignored_addl_items_node : (JsonNode, Array[String])? = None
-  if self.current_dialect == Draft2020_12 {
-    match index.get("prefixItems") {
-      Some(JArray(elems, sp)) => {
-        let ppath = push_path(path, "prefixItems")
-        if elems.is_empty() {
+  if self.current_vocab.applicator {
+    if self.current_dialect == Draft2020_12 {
+      match index.get("prefixItems") {
+        Some(JArray(elems, sp)) => {
+          let ppath = push_path(path, "prefixItems")
+          if elems.is_empty() {
+            raise_schema_err(
+              ppath,
+              InvalidArg,
+              "`prefixItems` must be a non-empty array",
+              span=sp,
+            )
+          }
+          has_arr_kw = true
+          is_tuple_mode = true
+          for i, elem in elems {
+            prefix_items_nodes.push((elem, push_path(ppath, i.to_string())))
+          }
+        }
+        Some(other) =>
           raise_schema_err(
-            ppath,
+            push_path(path, "prefixItems"),
             InvalidArg,
-            "`prefixItems` must be a non-empty array",
-            span=sp,
+            "`prefixItems` must be a non-empty array of schemas",
+            span=other.span(),
           )
-        }
-        has_arr_kw = true
-        is_tuple_mode = true
-        for i, elem in elems {
-          prefix_items_nodes.push((elem, push_path(ppath, i.to_string())))
-        }
+        None => ()
       }
-      Some(other) =>
-        raise_schema_err(
-          push_path(path, "prefixItems"),
-          InvalidArg,
-          "`prefixItems` must be a non-empty array of schemas",
-          span=other.span(),
-        )
-      None => ()
-    }
-    match index.get("items") {
-      Some(items_node) => {
-        let ipath = push_path(path, "items")
-        match items_node {
-          JBool(_, _) | JObject(_, _, _) => {
-            has_arr_kw = true
-            if is_tuple_mode {
-              tail_schema_node = Some((items_node, ipath))
-            } else {
+      match index.get("items") {
+        Some(items_node) => {
+          let ipath = push_path(path, "items")
+          match items_node {
+            JBool(_, _) | JObject(_, _, _) => {
+              has_arr_kw = true
+              if is_tuple_mode {
+                tail_schema_node = Some((items_node, ipath))
+              } else {
+                single_items_node = Some((items_node, ipath))
+              }
+            }
+            _ =>
+              raise_schema_err(
+                ipath,
+                InvalidArg,
+                "in Draft 2020-12 `items` must be a schema object or boolean (use `prefixItems` for tuple schemas)",
+                span=items_node.span(),
+              )
+          }
+        }
+        None => ()
+      }
+    } else {
+      // Draft-07
+      match index.get("items") {
+        Some(JArray(elems, sp)) => {
+          let ipath = push_path(path, "items")
+          if elems.is_empty() {
+            raise_schema_err(
+              ipath,
+              InvalidArg,
+              "in Draft-07 array `items` must not be empty",
+              span=sp,
+            )
+          }
+          has_arr_kw = true
+          is_tuple_mode = true
+          for i, elem in elems {
+            prefix_items_nodes.push((elem, push_path(ipath, i.to_string())))
+          }
+        }
+        Some(items_node) => {
+          let ipath = push_path(path, "items")
+          match items_node {
+            JBool(_, _) | JObject(_, _, _) => {
+              has_arr_kw = true
               single_items_node = Some((items_node, ipath))
             }
+            _ =>
+              raise_schema_err(
+                ipath,
+                InvalidArg,
+                "`items` must be a schema or array of schemas",
+                span=items_node.span(),
+              )
           }
-          _ =>
-            raise_schema_err(
-              ipath,
-              InvalidArg,
-              "in Draft 2020-12 `items` must be a schema object or boolean (use `prefixItems` for tuple schemas)",
-              span=items_node.span(),
-            )
         }
+        None => ()
       }
-      None => ()
-    }
-  } else {
-    // Draft-07
-    match index.get("items") {
-      Some(JArray(elems, sp)) => {
-        let ipath = push_path(path, "items")
-        if elems.is_empty() {
-          raise_schema_err(
-            ipath,
-            InvalidArg,
-            "in Draft-07 array `items` must not be empty",
-            span=sp,
-          )
-        }
-        has_arr_kw = true
-        is_tuple_mode = true
-        for i, elem in elems {
-          prefix_items_nodes.push((elem, push_path(ipath, i.to_string())))
-        }
-      }
-      Some(items_node) => {
-        let ipath = push_path(path, "items")
-        match items_node {
-          JBool(_, _) | JObject(_, _, _) => {
-            has_arr_kw = true
-            single_items_node = Some((items_node, ipath))
+      match index.get("additionalItems") {
+        Some(addl_node) => {
+          let apath = push_path(path, "additionalItems")
+          match addl_node {
+            JBool(_, _) | JObject(_, _, _) =>
+              if is_tuple_mode {
+                has_arr_kw = true
+                tail_schema_node = Some((addl_node, apath))
+              } else {
+                ignored_addl_items_node = Some((addl_node, apath))
+              }
+            _ =>
+              raise_schema_err(
+                apath,
+                InvalidArg,
+                "`additionalItems` must be a schema object or boolean",
+                span=addl_node.span(),
+              )
           }
-          _ =>
-            raise_schema_err(
-              ipath,
-              InvalidArg,
-              "`items` must be a schema or array of schemas",
-              span=items_node.span(),
-            )
         }
+        None => ()
       }
-      None => ()
-    }
-    match index.get("additionalItems") {
-      Some(addl_node) => {
-        let apath = push_path(path, "additionalItems")
-        match addl_node {
-          JBool(_, _) | JObject(_, _, _) =>
-            if is_tuple_mode {
-              has_arr_kw = true
-              tail_schema_node = Some((addl_node, apath))
-            } else {
-              ignored_addl_items_node = Some((addl_node, apath))
-            }
-          _ =>
-            raise_schema_err(
-              apath,
-              InvalidArg,
-              "`additionalItems` must be a schema object or boolean",
-              span=addl_node.span(),
-            )
-        }
-      }
-      None => ()
     }
   }
   // 5. Parse & validate object keywords
   let mut has_obj_kw = false
   let prop_entries : Array[(String, JsonNode)] = []
   let prop_set : Map[String, Bool] = Map([])
-  match index.get("properties") {
-    Some(JObject(props, _, _)) => {
-      has_obj_kw = true
-      let sorted = props.copy()
-      sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
-      for pe in sorted {
-        prop_entries.push(pe)
-        prop_set[pe.0] = true
-      }
-    }
-    Some(other) =>
-      raise_schema_err(
-        push_path(path, "properties"),
-        InvalidArg,
-        "`properties` must be a JSON object",
-        span=other.span(),
-      )
-    None => ()
-  }
   let pat_prop_entries : Array[(String, String, JsonNode)] = []
-  match index.get("patternProperties") {
-    Some(JObject(pprops, _, _)) => {
-      has_obj_kw = true
-      let ppath = push_path(path, "patternProperties")
-      let sorted = pprops.copy()
-      sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
-      for pe in sorted {
-        let (raw_pat, pnode) = pe
-        let re2_pat = import_portable_regex(
-          raw_pat,
-          push_path(ppath, raw_pat),
-          self.budget,
-          span=pnode.span(),
+  let mut addl_props_node : JsonNode? = None
+  let mut prop_names_node_opt : (JsonNode, Array[String])? = None
+  if self.current_vocab.applicator {
+    match index.get("properties") {
+      Some(JObject(props, _, _)) => {
+        has_obj_kw = true
+        let sorted = props.copy()
+        sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
+        for pe in sorted {
+          prop_entries.push(pe)
+          prop_set[pe.0] = true
+        }
+      }
+      Some(other) =>
+        raise_schema_err(
+          push_path(path, "properties"),
+          InvalidArg,
+          "`properties` must be a JSON object",
+          span=other.span(),
         )
-        pat_prop_entries.push((raw_pat, re2_pat, pnode))
-      }
+      None => ()
     }
-    Some(other) =>
-      raise_schema_err(
-        push_path(path, "patternProperties"),
-        InvalidArg,
-        "`patternProperties` must be a JSON object",
-        span=other.span(),
-      )
-    None => ()
-  }
-  let addl_props_node : JsonNode? = match index.get("additionalProperties") {
-    Some(ap_node) => {
-      match ap_node {
-        JBool(_, _) | JObject(_, _, _) => ()
-        _ =>
-          raise_schema_err(
-            push_path(path, "additionalProperties"),
-            InvalidArg,
-            "`additionalProperties` must be a schema object or boolean",
-            span=ap_node.span(),
+    match index.get("patternProperties") {
+      Some(JObject(pprops, _, _)) => {
+        has_obj_kw = true
+        let ppath = push_path(path, "patternProperties")
+        let sorted = pprops.copy()
+        sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
+        for pe in sorted {
+          let (raw_pat, pnode) = pe
+          let re2_pat = import_portable_regex(
+            raw_pat,
+            push_path(ppath, raw_pat),
+            self.budget,
+            span=pnode.span(),
           )
-      }
-      has_obj_kw = true
-      Some(ap_node)
-    }
-    None => None
-  }
-  let prop_names_node_opt : (JsonNode, Array[String])? = match
-    index.get("propertyNames") {
-    Some(pn_node) => {
-      let pn_path = push_path(path, "propertyNames")
-      match pn_node {
-        JBool(_, _) | JObject(_, _, _) => {
-          has_obj_kw = true
-          Some((pn_node, pn_path))
-        }
-        _ => {
-          raise_schema_err(
-            pn_path,
-            InvalidArg,
-            "`propertyNames` must be a schema object or boolean",
-            span=pn_node.span(),
-          )
-          None
+          pat_prop_entries.push((raw_pat, re2_pat, pnode))
         }
       }
+      Some(other) =>
+        raise_schema_err(
+          push_path(path, "patternProperties"),
+          InvalidArg,
+          "`patternProperties` must be a JSON object",
+          span=other.span(),
+        )
+      None => ()
     }
-    None => None
+    addl_props_node = match index.get("additionalProperties") {
+      Some(ap_node) => {
+        match ap_node {
+          JBool(_, _) | JObject(_, _, _) => ()
+          _ =>
+            raise_schema_err(
+              push_path(path, "additionalProperties"),
+              InvalidArg,
+              "`additionalProperties` must be a schema object or boolean",
+              span=ap_node.span(),
+            )
+        }
+        has_obj_kw = true
+        Some(ap_node)
+      }
+      None => None
+    }
+    prop_names_node_opt = match index.get("propertyNames") {
+      Some(pn_node) => {
+        let pn_path = push_path(path, "propertyNames")
+        match pn_node {
+          JBool(_, _) | JObject(_, _, _) => {
+            has_obj_kw = true
+            Some((pn_node, pn_path))
+          }
+          _ => {
+            raise_schema_err(
+              pn_path,
+              InvalidArg,
+              "`propertyNames` must be a schema object or boolean",
+              span=pn_node.span(),
+            )
+            None
+          }
+        }
+      }
+      None => None
+    }
   }
   let req_keys : Array[String] = []
   let req_set : Map[String, Bool] = Map([])
-  match index.get("required") {
-    Some(JArray(elems, _)) => {
-      has_obj_kw = true
-      let rpath = push_path(path, "required")
-      for i, elem in elems {
-        let ipath = push_path(rpath, i.to_string())
-        match elem {
-          JString(k, sp) => {
-            if req_set.contains(k) {
+  if self.current_vocab.validation {
+    match index.get("required") {
+      Some(JArray(elems, _)) => {
+        has_obj_kw = true
+        let rpath = push_path(path, "required")
+        for i, elem in elems {
+          let ipath = push_path(rpath, i.to_string())
+          match elem {
+            JString(k, sp) => {
+              if req_set.contains(k) {
+                raise_schema_err(
+                  ipath,
+                  InvalidArg,
+                  "duplicate property `\{k}` in `required` array",
+                  span=sp,
+                )
+              }
+              req_set[k] = true
+              req_keys.push(k)
+            }
+            _ =>
               raise_schema_err(
                 ipath,
                 InvalidArg,
-                "duplicate property `\{k}` in `required` array",
-                span=sp,
+                "`required` array elements must be strings",
+                span=elem.span(),
               )
-            }
-            req_set[k] = true
-            req_keys.push(k)
           }
-          _ =>
-            raise_schema_err(
-              ipath,
-              InvalidArg,
-              "`required` array elements must be strings",
-              span=elem.span(),
-            )
         }
+        req_keys.sort_by(fn(a, b) { @eval.compare_cue_string(a, b) })
       }
-      req_keys.sort_by(fn(a, b) { @eval.compare_cue_string(a, b) })
+      Some(other) =>
+        raise_schema_err(
+          push_path(path, "required"),
+          InvalidArg,
+          "`required` must be an array of unique strings",
+          span=other.span(),
+        )
+      None => ()
     }
-    Some(other) =>
-      raise_schema_err(
-        push_path(path, "required"),
-        InvalidArg,
-        "`required` must be an array of unique strings",
-        span=other.span(),
-      )
-    None => ()
   }
-  let min_props_opt : BigInt? = match index.get("minProperties") {
-    Some(n) => {
-      has_obj_kw = true
-      Some(
-        expect_non_neg_int_keyword(
-          n,
-          "minProperties",
-          push_path(path, "minProperties"),
-        ),
-      )
+  let min_props_opt : BigInt? = if self.current_vocab.validation {
+    match index.get("minProperties") {
+      Some(n) => {
+        has_obj_kw = true
+        Some(
+          expect_non_neg_int_keyword(
+            n,
+            "minProperties",
+            push_path(path, "minProperties"),
+          ),
+        )
+      }
+      None => None
     }
-    None => None
+  } else {
+    None
   }
-  let max_props_opt : BigInt? = match index.get("maxProperties") {
-    Some(n) => {
-      has_obj_kw = true
-      Some(
-        expect_non_neg_int_keyword(
-          n,
-          "maxProperties",
-          push_path(path, "maxProperties"),
-        ),
-      )
+  let max_props_opt : BigInt? = if self.current_vocab.validation {
+    match index.get("maxProperties") {
+      Some(n) => {
+        has_obj_kw = true
+        Some(
+          expect_non_neg_int_keyword(
+            n,
+            "maxProperties",
+            push_path(path, "maxProperties"),
+          ),
+        )
+      }
+      None => None
     }
-    None => None
+  } else {
+    None
   }
   let dep_req_entries : Array[(String, Array[String])] = []
   let dep_schema_entries : Array[(String, JsonNode, Array[String])] = []
@@ -6496,72 +7206,76 @@ fn SchemaImporter::compile_schema(
     keys
   }
   if self.current_dialect == Draft2020_12 {
-    match index.get("dependentRequired") {
-      Some(JObject(deps, _, _)) => {
-        has_obj_kw = true
-        let dpath = push_path(path, "dependentRequired")
-        let sorted = deps.copy()
-        sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
-        for de in sorted {
-          let (trigger, val) = de
-          let tpath = push_path(dpath, trigger)
-          match val {
-            JArray(elems, _) =>
-              dep_req_entries.push(
-                (
-                  trigger,
-                  parse_dep_req_array(elems, tpath, "dependentRequired"),
-                ),
-              )
-            _ =>
-              raise_schema_err(
-                tpath,
-                InvalidArg,
-                "`dependentRequired` property values must be arrays of unique strings",
-                span=val.span(),
-              )
+    if self.current_vocab.validation {
+      match index.get("dependentRequired") {
+        Some(JObject(deps, _, _)) => {
+          has_obj_kw = true
+          let dpath = push_path(path, "dependentRequired")
+          let sorted = deps.copy()
+          sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
+          for de in sorted {
+            let (trigger, val) = de
+            let tpath = push_path(dpath, trigger)
+            match val {
+              JArray(elems, _) =>
+                dep_req_entries.push(
+                  (
+                    trigger,
+                    parse_dep_req_array(elems, tpath, "dependentRequired"),
+                  ),
+                )
+              _ =>
+                raise_schema_err(
+                  tpath,
+                  InvalidArg,
+                  "`dependentRequired` property values must be arrays of unique strings",
+                  span=val.span(),
+                )
+            }
           }
         }
+        Some(other) =>
+          raise_schema_err(
+            push_path(path, "dependentRequired"),
+            InvalidArg,
+            "`dependentRequired` must be a JSON object",
+            span=other.span(),
+          )
+        None => ()
       }
-      Some(other) =>
-        raise_schema_err(
-          push_path(path, "dependentRequired"),
-          InvalidArg,
-          "`dependentRequired` must be a JSON object",
-          span=other.span(),
-        )
-      None => ()
     }
-    match index.get("dependentSchemas") {
-      Some(JObject(deps, _, _)) => {
-        has_obj_kw = true
-        let dpath = push_path(path, "dependentSchemas")
-        let sorted = deps.copy()
-        sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
-        for de in sorted {
-          let (trigger, val) = de
-          let tpath = push_path(dpath, trigger)
-          match val {
-            JBool(_, _) | JObject(_, _, _) =>
-              dep_schema_entries.push((trigger, val, tpath))
-            _ =>
-              raise_schema_err(
-                tpath,
-                InvalidArg,
-                "`dependentSchemas` property values must be schema objects or booleans",
-                span=val.span(),
-              )
+    if self.current_vocab.applicator {
+      match index.get("dependentSchemas") {
+        Some(JObject(deps, _, _)) => {
+          has_obj_kw = true
+          let dpath = push_path(path, "dependentSchemas")
+          let sorted = deps.copy()
+          sorted.sort_by(fn(a, b) { @eval.compare_cue_string(a.0, b.0) })
+          for de in sorted {
+            let (trigger, val) = de
+            let tpath = push_path(dpath, trigger)
+            match val {
+              JBool(_, _) | JObject(_, _, _) =>
+                dep_schema_entries.push((trigger, val, tpath))
+              _ =>
+                raise_schema_err(
+                  tpath,
+                  InvalidArg,
+                  "`dependentSchemas` property values must be schema objects or booleans",
+                  span=val.span(),
+                )
+            }
           }
         }
+        Some(other) =>
+          raise_schema_err(
+            push_path(path, "dependentSchemas"),
+            InvalidArg,
+            "`dependentSchemas` must be a JSON object",
+            span=other.span(),
+          )
+        None => ()
       }
-      Some(other) =>
-        raise_schema_err(
-          push_path(path, "dependentSchemas"),
-          InvalidArg,
-          "`dependentSchemas` must be a JSON object",
-          span=other.span(),
-        )
-      None => ()
     }
   } else {
     match index.get("dependencies") {
@@ -6713,7 +7427,10 @@ fn SchemaImporter::compile_schema(
         false,
         obj_shadowed,
       )
-      let comments = extract_schema_doc_comments(pnode)
+      let comments = extract_schema_doc_comments(
+        pnode,
+        allow_meta_data=self.current_vocab.meta_data,
+      )
       compiled_props.push((k, pc, comments))
     }
     for pe in pat_prop_entries {
@@ -6815,7 +7532,9 @@ fn SchemaImporter::compile_schema(
       self.validate_excluded_subschema(dnode, dpath, current_def_key, shadowed)
     }
   }
-  if self.allow_unevaluated && self.current_dialect == Draft2020_12 {
+  if self.allow_unevaluated &&
+    self.current_dialect == Draft2020_12 &&
+    self.current_vocab.unevaluated {
     for un_kw in ["unevaluatedProperties", "unevaluatedItems"] {
       match index.get(un_kw) {
         Some(un_node) => {
@@ -6838,7 +7557,9 @@ fn SchemaImporter::compile_schema(
       }
     }
   }
-  if self.allow_content && self.current_dialect == Draft2020_12 {
+  if self.allow_content &&
+    self.current_dialect == Draft2020_12 &&
+    self.current_vocab.content {
     match index.get("contentSchema") {
       Some(cs_node) => {
         let cs_path = push_path(path, "contentSchema")
@@ -6983,205 +7704,250 @@ fn SchemaImporter::compile_schema(
     Some(te) => conjuncts.push(te)
     None => ()
   }
-  match index.get("const") {
-    Some(cval) =>
-      conjuncts.push(
-        self.emit_json_const_cue(cval, push_path(path, "const"), shadowed),
-      )
-    None => ()
+  if self.current_vocab.validation {
+    match index.get("const") {
+      Some(cval) =>
+        conjuncts.push(
+          self.emit_json_const_cue(cval, push_path(path, "const"), shadowed),
+        )
+      None => ()
+    }
+    match index.get("enum") {
+      Some(JArray(items, sp)) => {
+        let epath = push_path(path, "enum")
+        if items.is_empty() {
+          if self.current_dialect == Draft07 {
+            raise_schema_err(
+              epath,
+              InvalidArg,
+              "in Draft-07 `enum` must not be empty",
+              span=sp,
+            )
+          }
+          conjuncts.push(self.chunk_leaf("_|_"))
+        } else {
+          match self.budget.check_branches(items.length()) {
+            Err(e) =>
+              raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+            Ok(_) => ()
+          }
+          if self.current_dialect == Draft07 {
+            let buckets : Map[Int32, Array[JsonNode]] = Map([])
+            for i, item in items {
+              let h = json_node_hash(item, self.budget)
+              match buckets.get(h) {
+                Some(arr) => {
+                  for prev in arr {
+                    if json_nodes_equal(prev, item, self.budget) {
+                      raise_schema_err(
+                        push_path(epath, i.to_string()),
+                        InvalidArg,
+                        "in Draft-07 `enum` elements must be unique",
+                        span=item.span(),
+                      )
+                    }
+                  }
+                  arr.push(item)
+                }
+                None => buckets[h] = [item]
+              }
+            }
+          }
+          let eparts : Array[CueChunk] = []
+          for i, item in items {
+            eparts.push(
+              self.emit_json_const_cue(
+                item,
+                push_path(epath, i.to_string()),
+                shadowed,
+              ),
+            )
+          }
+          conjuncts.push(self.combine_disj_chunks(eparts))
+        }
+      }
+      Some(other) =>
+        raise_schema_err(
+          push_path(path, "enum"),
+          InvalidArg,
+          "`enum` must be an array",
+          span=other.span(),
+        )
+      None => ()
+    }
   }
-  match index.get("enum") {
-    Some(JArray(items, sp)) => {
-      let epath = push_path(path, "enum")
-      if items.is_empty() {
-        if self.current_dialect == Draft07 {
+  if self.current_vocab.applicator {
+    match index.get("allOf") {
+      Some(JArray(items, sp)) => {
+        let apath = push_path(path, "allOf")
+        if items.is_empty() {
           raise_schema_err(
-            epath,
+            apath,
             InvalidArg,
-            "in Draft-07 `enum` must not be empty",
+            "`allOf` must be a non-empty array",
             span=sp,
           )
         }
-        conjuncts.push(self.chunk_leaf("_|_"))
-      } else {
+        for i, item in items {
+          conjuncts.push(
+            self.compile_schema(
+              item,
+              push_path(apath, i.to_string()),
+              false,
+              current_def_key,
+              is_unguarded,
+              shadowed,
+            ),
+          )
+        }
+      }
+      Some(other) =>
+        raise_schema_err(
+          push_path(path, "allOf"),
+          InvalidArg,
+          "`allOf` must be a non-empty array of schemas",
+          span=other.span(),
+        )
+      None => ()
+    }
+    match index.get("anyOf") {
+      Some(JArray(items, sp)) => {
+        let apath = push_path(path, "anyOf")
+        if items.is_empty() {
+          raise_schema_err(
+            apath,
+            InvalidArg,
+            "`anyOf` must be a non-empty array",
+            span=sp,
+          )
+        }
         match self.budget.check_branches(items.length()) {
           Err(e) =>
             raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
           Ok(_) => ()
         }
-        if self.current_dialect == Draft07 {
-          let buckets : Map[Int32, Array[JsonNode]] = Map([])
-          for i, item in items {
-            let h = json_node_hash(item, self.budget)
-            match buckets.get(h) {
-              Some(arr) => {
-                for prev in arr {
-                  if json_nodes_equal(prev, item, self.budget) {
-                    raise_schema_err(
-                      push_path(epath, i.to_string()),
-                      InvalidArg,
-                      "in Draft-07 `enum` elements must be unique",
-                      span=item.span(),
-                    )
-                  }
-                }
-                arr.push(item)
-              }
-              None => buckets[h] = [item]
-            }
-          }
+        let wrapper = 15 + (items.length() - 1) * 2
+        self.charge_output(wrapper)
+        let mut total_bytes = wrapper
+        let buf = StringBuilder()
+        if !self.validate_only {
+          buf.write_string("matchN(>=1, [")
         }
-        let eparts : Array[CueChunk] = []
+        let child_shadowed : Map[String, Bool] = if shadowed.contains("matchN") {
+          Map([])
+        } else {
+          shadowed
+        }
         for i, item in items {
-          eparts.push(
-            self.emit_json_const_cue(
-              item,
-              push_path(epath, i.to_string()),
-              shadowed,
-            ),
-          )
-        }
-        conjuncts.push(self.combine_disj_chunks(eparts))
-      }
-    }
-    Some(other) =>
-      raise_schema_err(
-        push_path(path, "enum"),
-        InvalidArg,
-        "`enum` must be an array",
-        span=other.span(),
-      )
-    None => ()
-  }
-  match index.get("allOf") {
-    Some(JArray(items, sp)) => {
-      let apath = push_path(path, "allOf")
-      if items.is_empty() {
-        raise_schema_err(
-          apath,
-          InvalidArg,
-          "`allOf` must be a non-empty array",
-          span=sp,
-        )
-      }
-      for i, item in items {
-        conjuncts.push(
-          self.compile_schema(
+          if !self.validate_only && i > 0 {
+            buf.write_string(", ")
+          }
+          let sc = self.compile_schema(
             item,
             push_path(apath, i.to_string()),
             false,
             current_def_key,
             is_unguarded,
-            shadowed,
-          ),
-        )
-      }
-    }
-    Some(other) =>
-      raise_schema_err(
-        push_path(path, "allOf"),
-        InvalidArg,
-        "`allOf` must be a non-empty array of schemas",
-        span=other.span(),
-      )
-    None => ()
-  }
-  match index.get("anyOf") {
-    Some(JArray(items, sp)) => {
-      let apath = push_path(path, "anyOf")
-      if items.is_empty() {
-        raise_schema_err(
-          apath,
-          InvalidArg,
-          "`anyOf` must be a non-empty array",
-          span=sp,
-        )
-      }
-      match self.budget.check_branches(items.length()) {
-        Err(e) =>
-          raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
-        Ok(_) => ()
-      }
-      let wrapper = 15 + (items.length() - 1) * 2
-      self.charge_output(wrapper)
-      let mut total_bytes = wrapper
-      let buf = StringBuilder()
-      if !self.validate_only {
-        buf.write_string("matchN(>=1, [")
-      }
-      let child_shadowed : Map[String, Bool] = if shadowed.contains("matchN") {
-        Map([])
-      } else {
-        shadowed
-      }
-      for i, item in items {
-        if !self.validate_only && i > 0 {
-          buf.write_string(", ")
+            child_shadowed,
+          )
+          total_bytes += sc.bytes
+          if !self.validate_only {
+            buf.write_string(sc.text)
+          }
         }
-        let sc = self.compile_schema(
-          item,
-          push_path(apath, i.to_string()),
-          false,
-          current_def_key,
-          is_unguarded,
-          child_shadowed,
-        )
-        total_bytes += sc.bytes
-        if !self.validate_only {
-          buf.write_string(sc.text)
-        }
-      }
-      if self.validate_only {
-        conjuncts.push({ text: "_", prec: Atom, bytes: 0, })
-      } else {
-        buf.write_string("])")
-        let expr_text = buf.to_string()
-        if shadowed.contains("matchN") {
-          conjuncts.push(self.alloc_hoisted_def(expr_text))
+        if self.validate_only {
+          conjuncts.push({ text: "_", prec: Atom, bytes: 0, })
         } else {
-          conjuncts.push({ text: expr_text, prec: Atom, bytes: total_bytes, })
+          buf.write_string("])")
+          let expr_text = buf.to_string()
+          if shadowed.contains("matchN") {
+            conjuncts.push(self.alloc_hoisted_def(expr_text))
+          } else {
+            conjuncts.push({ text: expr_text, prec: Atom, bytes: total_bytes, })
+          }
         }
       }
-    }
-    Some(other) =>
-      raise_schema_err(
-        push_path(path, "anyOf"),
-        InvalidArg,
-        "`anyOf` must be a non-empty array of schemas",
-        span=other.span(),
-      )
-    None => ()
-  }
-  match index.get("oneOf") {
-    Some(JArray(items, sp)) => {
-      let opath = push_path(path, "oneOf")
-      if items.is_empty() {
+      Some(other) =>
         raise_schema_err(
-          opath,
+          push_path(path, "anyOf"),
           InvalidArg,
-          "`oneOf` must be a non-empty array",
-          span=sp,
+          "`anyOf` must be a non-empty array of schemas",
+          span=other.span(),
         )
-      }
-      match self.budget.check_branches(items.length()) {
-        Err(e) =>
-          raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
-        Ok(_) => ()
-      }
-      let wrapper = 13 + (items.length() - 1) * 2
-      self.charge_output(wrapper)
-      let mut total_bytes = wrapper
-      let buf = StringBuilder()
-      if !self.validate_only {
-        buf.write_string("matchN(1, [")
-      }
-      for i, item in items {
-        if !self.validate_only && i > 0 {
-          buf.write_string(", ")
+      None => ()
+    }
+    match index.get("oneOf") {
+      Some(JArray(items, sp)) => {
+        let opath = push_path(path, "oneOf")
+        if items.is_empty() {
+          raise_schema_err(
+            opath,
+            InvalidArg,
+            "`oneOf` must be a non-empty array",
+            span=sp,
+          )
         }
-        let sc = self.compile_schema(
-          item,
-          push_path(opath, i.to_string()),
+        match self.budget.check_branches(items.length()) {
+          Err(e) =>
+            raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+        let wrapper = 13 + (items.length() - 1) * 2
+        self.charge_output(wrapper)
+        let mut total_bytes = wrapper
+        let buf = StringBuilder()
+        if !self.validate_only {
+          buf.write_string("matchN(1, [")
+        }
+        for i, item in items {
+          if !self.validate_only && i > 0 {
+            buf.write_string(", ")
+          }
+          let sc = self.compile_schema(
+            item,
+            push_path(opath, i.to_string()),
+            false,
+            current_def_key,
+            is_unguarded,
+            if shadowed.contains("matchN") {
+              Map([])
+            } else {
+              shadowed
+            },
+          )
+          total_bytes += sc.bytes
+          if !self.validate_only {
+            buf.write_string(sc.text)
+          }
+        }
+        if self.validate_only {
+          conjuncts.push({ text: "_", prec: Atom, bytes: 0, })
+        } else {
+          buf.write_string("])")
+          let expr_text = buf.to_string()
+          if shadowed.contains("matchN") {
+            conjuncts.push(self.alloc_hoisted_def(expr_text))
+          } else {
+            conjuncts.push({ text: expr_text, prec: Atom, bytes: total_bytes, })
+          }
+        }
+      }
+      Some(other) =>
+        raise_schema_err(
+          push_path(path, "oneOf"),
+          InvalidArg,
+          "`oneOf` must be a non-empty array of schemas",
+          span=other.span(),
+        )
+      None => ()
+    }
+    match index.get("not") {
+      Some(not_node) => {
+        let npath = push_path(path, "not")
+        self.charge_output(13)
+        let nc = self.compile_schema(
+          not_node,
+          npath,
           false,
           current_def_key,
           is_unguarded,
@@ -7191,199 +7957,162 @@ fn SchemaImporter::compile_schema(
             shadowed
           },
         )
-        total_bytes += sc.bytes
-        if !self.validate_only {
-          buf.write_string(sc.text)
-        }
-      }
-      if self.validate_only {
-        conjuncts.push({ text: "_", prec: Atom, bytes: 0, })
-      } else {
-        buf.write_string("])")
-        let expr_text = buf.to_string()
-        if shadowed.contains("matchN") {
-          conjuncts.push(self.alloc_hoisted_def(expr_text))
+        if self.validate_only {
+          conjuncts.push({ text: "_", prec: Atom, bytes: 0, })
         } else {
-          conjuncts.push({ text: expr_text, prec: Atom, bytes: total_bytes, })
-        }
-      }
-    }
-    Some(other) =>
-      raise_schema_err(
-        push_path(path, "oneOf"),
-        InvalidArg,
-        "`oneOf` must be a non-empty array of schemas",
-        span=other.span(),
-      )
-    None => ()
-  }
-  match index.get("not") {
-    Some(not_node) => {
-      let npath = push_path(path, "not")
-      self.charge_output(13)
-      let nc = self.compile_schema(
-        not_node,
-        npath,
-        false,
-        current_def_key,
-        is_unguarded,
-        if shadowed.contains("matchN") {
-          Map([])
-        } else {
-          shadowed
-        },
-      )
-      if self.validate_only {
-        conjuncts.push({ text: "_", prec: Atom, bytes: 0, })
-      } else {
-        let expr_text = "matchN(0, [\{nc.text}])"
-        if shadowed.contains("matchN") {
-          conjuncts.push(self.alloc_hoisted_def(expr_text))
-        } else {
-          conjuncts.push({ text: expr_text, prec: Atom, bytes: 13 + nc.bytes, })
-        }
-      }
-    }
-    None => ()
-  }
-  fn check_cond_schema_node(
-    kw_name : String,
-    n_opt : JsonNode?,
-  ) -> (JsonNode, Array[String])? raise SchemaError {
-    match n_opt {
-      None => None
-      Some(n) => {
-        let npath = push_path(path, kw_name)
-        match n {
-          JBool(_, _) | JObject(_, _, _) => Some((n, npath))
-          _ => {
-            raise_schema_err(
-              npath,
-              InvalidArg,
-              "`\{kw_name}` must be a schema object or boolean",
-              span=n.span(),
-            )
-            None
+          let expr_text = "matchN(0, [\{nc.text}])"
+          if shadowed.contains("matchN") {
+            conjuncts.push(self.alloc_hoisted_def(expr_text))
+          } else {
+            conjuncts.push({
+              text: expr_text,
+              prec: Atom,
+              bytes: 13 + nc.bytes,
+            })
           }
         }
       }
+      None => ()
     }
-  }
-  let if_opt = check_cond_schema_node("if", index.get("if"))
-  let then_opt = check_cond_schema_node("then", index.get("then"))
-  let else_opt = check_cond_schema_node("else", index.get("else"))
-  match if_opt {
-    None => {
-      match then_opt {
-        Some((tnode, tpath)) =>
-          self.validate_excluded_subschema(
-            tnode, tpath, current_def_key, shadowed,
-          )
-        None => ()
-      }
-      match else_opt {
-        Some((enode, epath)) =>
-          self.validate_excluded_subschema(
-            enode, epath, current_def_key, shadowed,
-          )
-        None => ()
-      }
-    }
-    Some((if_node, if_path)) =>
-      match (then_opt, else_opt) {
-        (None, None) =>
-          self.validate_excluded_subschema(
-            if_node, if_path, current_def_key, shadowed,
-          )
-        _ =>
-          match if_node {
-            JBool(true, _) => {
-              match then_opt {
-                Some((tnode, tpath)) =>
-                  conjuncts.push(
-                    self.compile_schema(
-                      tnode, tpath, false, current_def_key, is_unguarded, shadowed,
-                    ),
-                  )
-                None => ()
-              }
-              match else_opt {
-                Some((enode, epath)) =>
-                  self.validate_excluded_subschema(
-                    enode, epath, current_def_key, shadowed,
-                  )
-                None => ()
-              }
-            }
-            JBool(false, _) => {
-              match then_opt {
-                Some((tnode, tpath)) =>
-                  self.validate_excluded_subschema(
-                    tnode, tpath, current_def_key, shadowed,
-                  )
-                None => ()
-              }
-              match else_opt {
-                Some((enode, epath)) =>
-                  conjuncts.push(
-                    self.compile_schema(
-                      enode, epath, false, current_def_key, is_unguarded, shadowed,
-                    ),
-                  )
-                None => ()
-              }
-            }
+    fn check_cond_schema_node(
+      kw_name : String,
+      n_opt : JsonNode?,
+    ) -> (JsonNode, Array[String])? raise SchemaError {
+      match n_opt {
+        None => None
+        Some(n) => {
+          let npath = push_path(path, kw_name)
+          match n {
+            JBool(_, _) | JObject(_, _, _) => Some((n, npath))
             _ => {
-              // Compile `if` once at unshadowed top-level scope and hoist it so
-              // nested `if`/`then`/`else` chains stay linear in output size.
-              let raw_if = self.compile_schema(
-                if_node,
-                if_path,
-                false,
-                current_def_key,
-                is_unguarded,
-                Map([]),
+              raise_schema_err(
+                npath,
+                InvalidArg,
+                "`\{kw_name}` must be a schema object or boolean",
+                span=n.span(),
               )
-              let if_ref : CueChunk = if self.validate_only {
-                raw_if
-              } else {
-                self.alloc_hoisted_def(raw_if.text)
-              }
-              let then_chunk_opt = match then_opt {
-                Some((tnode, tpath)) =>
-                  Some(
-                    self.compile_schema(
-                      tnode, tpath, false, current_def_key, is_unguarded, shadowed,
-                    ),
-                  )
-                None => None
-              }
-              let else_chunk_opt = match else_opt {
-                Some((enode, epath)) =>
-                  Some(
-                    self.compile_schema(
-                      enode, epath, false, current_def_key, is_unguarded, shadowed,
-                    ),
-                  )
-                None => None
-              }
-              if !self.validate_only {
-                let not_if = self.make_matchn0_chunk(if_ref, shadowed)
-                let branch1 = match then_chunk_opt {
-                  Some(tc) => self.combine_conj_chunks([if_ref, tc])
-                  None => if_ref
-                }
-                let branch2 = match else_chunk_opt {
-                  Some(ec) => self.combine_conj_chunks([not_if, ec])
-                  None => not_if
-                }
-                conjuncts.push(
-                  self.make_matchn1_pair(branch1, branch2, shadowed),
-                )
-              }
+              None
             }
           }
+        }
       }
+    }
+    let if_opt = check_cond_schema_node("if", index.get("if"))
+    let then_opt = check_cond_schema_node("then", index.get("then"))
+    let else_opt = check_cond_schema_node("else", index.get("else"))
+    match if_opt {
+      None => {
+        match then_opt {
+          Some((tnode, tpath)) =>
+            self.validate_excluded_subschema(
+              tnode, tpath, current_def_key, shadowed,
+            )
+          None => ()
+        }
+        match else_opt {
+          Some((enode, epath)) =>
+            self.validate_excluded_subschema(
+              enode, epath, current_def_key, shadowed,
+            )
+          None => ()
+        }
+      }
+      Some((if_node, if_path)) =>
+        match (then_opt, else_opt) {
+          (None, None) =>
+            self.validate_excluded_subschema(
+              if_node, if_path, current_def_key, shadowed,
+            )
+          _ =>
+            match if_node {
+              JBool(true, _) => {
+                match then_opt {
+                  Some((tnode, tpath)) =>
+                    conjuncts.push(
+                      self.compile_schema(
+                        tnode, tpath, false, current_def_key, is_unguarded, shadowed,
+                      ),
+                    )
+                  None => ()
+                }
+                match else_opt {
+                  Some((enode, epath)) =>
+                    self.validate_excluded_subschema(
+                      enode, epath, current_def_key, shadowed,
+                    )
+                  None => ()
+                }
+              }
+              JBool(false, _) => {
+                match then_opt {
+                  Some((tnode, tpath)) =>
+                    self.validate_excluded_subschema(
+                      tnode, tpath, current_def_key, shadowed,
+                    )
+                  None => ()
+                }
+                match else_opt {
+                  Some((enode, epath)) =>
+                    conjuncts.push(
+                      self.compile_schema(
+                        enode, epath, false, current_def_key, is_unguarded, shadowed,
+                      ),
+                    )
+                  None => ()
+                }
+              }
+              _ => {
+                // Compile `if` once at unshadowed top-level scope and hoist it so
+                // nested `if`/`then`/`else` chains stay linear in output size.
+                let raw_if = self.compile_schema(
+                  if_node,
+                  if_path,
+                  false,
+                  current_def_key,
+                  is_unguarded,
+                  Map([]),
+                )
+                let if_ref : CueChunk = if self.validate_only {
+                  raw_if
+                } else {
+                  self.alloc_hoisted_def(raw_if.text)
+                }
+                let then_chunk_opt = match then_opt {
+                  Some((tnode, tpath)) =>
+                    Some(
+                      self.compile_schema(
+                        tnode, tpath, false, current_def_key, is_unguarded, shadowed,
+                      ),
+                    )
+                  None => None
+                }
+                let else_chunk_opt = match else_opt {
+                  Some((enode, epath)) =>
+                    Some(
+                      self.compile_schema(
+                        enode, epath, false, current_def_key, is_unguarded, shadowed,
+                      ),
+                    )
+                  None => None
+                }
+                if !self.validate_only {
+                  let not_if = self.make_matchn0_chunk(if_ref, shadowed)
+                  let branch1 = match then_chunk_opt {
+                    Some(tc) => self.combine_conj_chunks([if_ref, tc])
+                    None => if_ref
+                  }
+                  let branch2 = match else_chunk_opt {
+                    Some(ec) => self.combine_conj_chunks([not_if, ec])
+                    None => not_if
+                  }
+                  conjuncts.push(
+                    self.make_matchn1_pair(branch1, branch2, shadowed),
+                  )
+                }
+              }
+            }
+        }
+    }
   }
   self.combine_conj_chunks(conjuncts)
 }
@@ -8045,38 +8774,6 @@ fn SchemaImporter::build_object_branch(
 /// and fails closed on unknown dialects, external/dangling `$ref` / `$dynamicRef`
 /// targets, unsupported validation keywords, and unguarded reference cycles
 /// while enforcing `limits`.
-fn detect_root_schema_dialect(
-  root : JsonNode,
-) -> JsonSchemaDialect raise SchemaError {
-  match root {
-    JBool(_, _) => Draft2020_12
-    JObject(_, index, _) =>
-      match index.get("$schema") {
-        None => Draft2020_12
-        Some(JString(uri, sp)) => detect_dialect_uri(uri, ["$schema"], sp)
-        Some(other) => {
-          raise_schema_err(
-            ["$schema"],
-            InvalidArg,
-            "`$schema` must be a string",
-            span=other.span(),
-          )
-          Draft2020_12
-        }
-      }
-    _ => {
-      raise_schema_err(
-        [],
-        InvalidArg,
-        "JSON Schema root must be a JSON object or boolean",
-        span=root.span(),
-      )
-      Draft2020_12
-    }
-  }
-}
-
-///|
 pub fn import_json_schema(
   schema_json : String,
   def_name~ : String = "#Schema",
@@ -8102,9 +8799,11 @@ pub fn import_json_schema(
     )
     store.charge_source_bytes(schema_json, budget)
     let root = parse_strict_json_schema_no_byte_check(schema_json, budget)
-    let dialect = detect_root_schema_dialect(root)
-    store.init_root(root, dialect, budget)
-    index_subschema_node_in(store, root, [], "", "", dialect, budget)
+    let (dialect, vocab) = resolve_root_dialect_and_vocab_in(
+      store, root, budget,
+    )
+    store.init_root(root, dialect, budget, vocab~)
+    index_subschema_node_in(store, root, [], "", "", dialect, vocab, budget)
     let root_res_uri = resolve_owning_resource_in(store, "", [])
     let root_scope_stack = [root_res_uri]
     let root_bindings_key = compute_dynamic_bindings_key_in(
@@ -8126,6 +8825,7 @@ pub fn import_json_schema(
         budget,
         store,
         pass_aliases,
+        vocab~,
         resources_indexed=true,
       )
       imp.memo_to_name[root_memo_key] = def_name
@@ -8145,9 +8845,11 @@ pub fn import_json_schema(
         let saved_stack = imp.scope_stack
         let saved_doc_id = imp.current_doc_id
         let saved_dialect = imp.current_dialect
+        let saved_vocab = imp.current_vocab
         imp.scope_stack = entry.scope_stack.copy()
         imp.current_doc_id = entry.doc_id
         imp.current_dialect = entry.dialect
+        imp.current_vocab = entry.vocab
         let def_chunk = imp.compile_schema(
           entry.node,
           entry.segs,
@@ -8159,7 +8861,11 @@ pub fn import_json_schema(
         imp.scope_stack = saved_stack
         imp.current_doc_id = saved_doc_id
         imp.current_dialect = saved_dialect
-        let comments = extract_schema_doc_comments(entry.node)
+        imp.current_vocab = saved_vocab
+        let comments = extract_schema_doc_comments(
+          entry.node,
+          allow_meta_data=entry.vocab.meta_data,
+        )
         compiled_defs.push((entry.cue_name, comments, def_chunk.text))
       }
       imp.check_unguarded_cycles()
@@ -8196,6 +8902,7 @@ pub fn import_json_schema(
         budget,
         store,
         dummy_aliases,
+        vocab~,
         validate_only=true,
         resources_indexed=true,
       )
@@ -8220,6 +8927,10 @@ pub fn import_json_schema(
           Some(did) => validator_imp.pending_def_doc_ids[vkey] = did
           None => ()
         }
+        match imp.pending_def_vocabs.get(vkey) {
+          Some(pair) => validator_imp.pending_def_vocabs[vkey] = pair
+          None => ()
+        }
         validator_imp.enqueue_def_validation_keyed(vkey, item.1, item.2)
       }
       let mut vi = 0
@@ -8229,13 +8940,28 @@ pub fn import_json_schema(
         let saved_stack = validator_imp.scope_stack
         let saved_doc_id = validator_imp.current_doc_id
         let saved_dialect = validator_imp.current_dialect
+        let saved_vocab = validator_imp.current_vocab
         let target_doc_id = validator_imp.pending_def_doc_ids
           .get(vkey)
           .unwrap_or("")
+        let (target_dialect, target_vocab) = match
+          validator_imp.pending_def_vocabs.get(vkey) {
+          Some(pair) => pair
+          None => {
+            let fallback_d = store.doc_dialects
+              .get(target_doc_id)
+              .unwrap_or(dialect)
+            let fallback_v = store.doc_vocabs
+              .get(target_doc_id)
+              .unwrap_or(vocab)
+            resolve_owning_dialect_vocab_in(
+              store, target_doc_id, vsegs, fallback_d, fallback_v,
+            )
+          }
+        }
         validator_imp.current_doc_id = target_doc_id
-        validator_imp.current_dialect = store.doc_dialects
-          .get(target_doc_id)
-          .unwrap_or(dialect)
+        validator_imp.current_dialect = target_dialect
+        validator_imp.current_vocab = target_vocab
         validator_imp.scope_stack = match
           validator_imp.pending_def_scopes.get(vkey) {
           Some(ss) => ss.copy()
@@ -8252,6 +8978,7 @@ pub fn import_json_schema(
         validator_imp.scope_stack = saved_stack
         validator_imp.current_doc_id = saved_doc_id
         validator_imp.current_dialect = saved_dialect
+        validator_imp.current_vocab = saved_vocab
       }
       validator_imp.check_unguarded_cycles()
     }
@@ -8311,7 +9038,8 @@ pub fn import_json_schema(
       imp.hidden_bool_name is Some(_) {
       out.write_char('\n')
     }
-    for line in extract_schema_doc_comments(root) {
+    for
+      line in extract_schema_doc_comments(root, allow_meta_data=vocab.meta_data) {
       out.write_string("// ")
       out.write_string(line)
       out.write_char('\n')

@@ -547,3 +547,172 @@ test "Wave 6 content annotations collection, valid-only branch propagation, and 
     Ok((_, ann)) => assert_eq(ann.content_annotations.length(), 0)
   }
 }
+
+///|
+test "Wave 7 offline $schema resolution, Draft2020VocabSet defaults, cycle detection, and fail-closed checks" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let dummy_span : @syntax.Span = {
+    start: @syntax.Position::{ offset: 0, line: 1, column: 1, },
+    end: @syntax.Position::{ offset: 0, line: 1, column: 1, },
+  }
+
+  let def20 = default_draft2020_vocab_set()
+  assert_false(def20.is_custom)
+  assert_true(
+    def20.core &&
+    def20.applicator &&
+    def20.unevaluated &&
+    def20.validation &&
+    def20.meta_data &&
+    def20.format_annotation &&
+    def20.content,
+  )
+  let def07 = default_draft07_vocab_set()
+  assert_false(def07.is_custom)
+  assert_true(
+    def07.core &&
+    def07.applicator &&
+    def07.unevaluated &&
+    def07.validation &&
+    def07.meta_data &&
+    def07.format_annotation &&
+    def07.content,
+  )
+
+  let no_val_meta =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/draft2020-12/metaschema-no-validation.json",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true
+    #|  }
+    #|}
+  let opt_vocab_meta =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/draft2020-12/metaschema-optional-vocabulary.json",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/validation": true,
+    #|    "http://localhost:1234/draft/2020-12/vocab/custom": false
+    #|  }
+    #|}
+  let chained_meta =
+    #|{
+    #|  "$schema": "http://localhost:1234/draft2020-12/metaschema-no-validation.json"
+    #|}
+  let cycle_a = "{\"$schema\":\"https://example.com/cycle-b.json\"}"
+  let cycle_b = "{\"$schema\":\"https://example.com/cycle-a.json\"}"
+  let fmt_true = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://json-schema.org/draft/2020-12/vocab/format-assertion\":true}}"
+  let fmt_false = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://json-schema.org/draft/2020-12/vocab/format-assertion\":false}}"
+  let no_core = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/validation\":true}}"
+  let false_core = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":false}}"
+  let req_unknown = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://example.com/unknown\":true}}"
+  let bad_bool_meta = "true"
+  let d7_with_vocab = "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true}}"
+
+  let ext : Map[String, String] = Map([
+    (
+      "http://localhost:1234/draft2020-12/metaschema-no-validation.json", no_val_meta,
+    ),
+    (
+      "http://localhost:1234/draft2020-12/metaschema-optional-vocabulary.json", opt_vocab_meta,
+    ),
+    ("https://example.com/chained.json", chained_meta),
+    ("https://example.com/cycle-a.json", cycle_a),
+    ("https://example.com/cycle-b.json", cycle_b),
+    ("https://example.com/fmt-true.json", fmt_true),
+    ("https://example.com/fmt-false.json", fmt_false),
+    ("https://example.com/no-core.json", no_core),
+    ("https://example.com/false-core.json", false_core),
+    ("https://example.com/req-unknown.json", req_unknown),
+    ("https://example.com/bool-meta.json", bad_bool_meta),
+    ("https://example.com/d7-vocab.json", d7_with_vocab),
+  ])
+  let store = SchemaResourceStore::new(Some(ext), budget)
+
+  // Trailing '#' normalizes and resolves to the same custom meta-schema
+  let (d1, v1) = resolve_dialect_and_vocab_in(
+    store,
+    "http://localhost:1234/draft2020-12/metaschema-no-validation.json#",
+    ["$schema"],
+    dummy_span,
+    budget,
+    [],
+  )
+  assert_true(d1 == Draft2020_12)
+  assert_true(v1.is_custom)
+  assert_true(v1.core && v1.applicator)
+  assert_false(v1.validation || v1.unevaluated || v1.content)
+
+  let (d2, v2) = resolve_dialect_and_vocab_in(
+    store,
+    "http://localhost:1234/draft2020-12/metaschema-optional-vocabulary.json",
+    ["$schema"],
+    dummy_span,
+    budget,
+    [],
+  )
+  assert_true(d2 == Draft2020_12)
+  assert_true(v2.is_custom && v2.core && v2.validation)
+  assert_false(v2.applicator)
+
+  // Chained meta-schema without $vocabulary inherits parent vocab set
+  let (d3, v3) = resolve_dialect_and_vocab_in(
+    store,
+    "https://example.com/chained.json",
+    ["$schema"],
+    dummy_span,
+    budget,
+    [],
+  )
+  assert_true(d3 == Draft2020_12)
+  assert_true(v3.is_custom && v3.core && v3.applicator)
+  assert_false(v3.validation)
+
+  // Cyclic $schema raises CycleError
+  let cyc_res : Result[(JsonSchemaDialect, Draft2020VocabSet), SchemaError] = Ok(
+    resolve_dialect_and_vocab_in(
+      store,
+      "https://example.com/cycle-a.json",
+      ["$schema"],
+      dummy_span,
+      budget,
+      [],
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  match cyc_res {
+    Err(SchemaError(e)) => assert_eq(e.kind, CycleError)
+    Ok(_) => fail("expected CycleError for cyclic $schema")
+  }
+
+  // Fail-closed InvalidArg cases
+  for
+    bad_uri in [
+      "https://example.com/fmt-true.json", "https://example.com/fmt-false.json",
+      "https://example.com/no-core.json", "https://example.com/false-core.json",
+      "https://example.com/req-unknown.json", "https://example.com/bool-meta.json",
+      "https://example.com/d7-vocab.json", "file:///etc/passwd", "https://example.com/unmapped.json",
+      "https://json-schema.org/draft/2020-12/schema#frag",
+    ] {
+    let res : Result[(JsonSchemaDialect, Draft2020VocabSet), SchemaError] = Ok(
+      resolve_dialect_and_vocab_in(
+        store,
+        bad_uri,
+        ["$schema"],
+        dummy_span,
+        budget,
+        [],
+      ),
+    ) catch {
+      e => Err(e)
+    }
+    match res {
+      Err(SchemaError(e)) => assert_eq(e.kind, InvalidArg)
+      Ok(_) => fail("expected InvalidArg for `\{bad_uri}`")
+    }
+  }
+}

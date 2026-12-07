@@ -6265,3 +6265,291 @@ test "Wave 6 JSON Schema Draft 2020-12 content keywords: default annotation mode
     }
   }
 }
+
+///|
+test "Wave 7 custom $schema and $vocabulary execution across Direct Validation and Lossless CUE Import" {
+  let cfg = @eval.EvalConfig::default()
+  let js_cfg = js_test_eval_config()
+
+  fn assert_both_ext_accept(
+    schema : String,
+    instance : String,
+    ext : Map[String, String],
+  ) -> Unit raise {
+    let cue = match @codec.import_json_schema(schema, external_resources=ext) {
+      Ok(s) => s
+      Err(errs) =>
+        fail(
+          "import_json_schema failed: \{format_errs(errs)}\nschema:\{schema}",
+        )
+    }
+    match
+      @codec.vet_json_with_config(cue, instance, js_cfg, def_name="#Schema") {
+      Ok(_) => ()
+      Err(errs) =>
+        fail(
+          "imported CUE rejected valid instance \{instance}: \{format_errs(errs)}\nCUE:\n\{cue}",
+        )
+    }
+    match
+      @codec.vet_json_schema_with_config(
+        schema,
+        instance,
+        cfg,
+        external_resources=ext,
+      ) {
+      Ok(_) => ()
+      Err(errs) =>
+        fail(
+          "direct vet rejected valid instance \{instance}: \{format_errs(errs)}",
+        )
+    }
+  }
+
+  fn assert_both_ext_reject(
+    schema : String,
+    instance : String,
+    ext : Map[String, String],
+  ) -> Unit raise {
+    let cue = match @codec.import_json_schema(schema, external_resources=ext) {
+      Ok(s) => s
+      Err(errs) =>
+        fail(
+          "import_json_schema failed: \{format_errs(errs)}\nschema:\{schema}",
+        )
+    }
+    match
+      @codec.vet_json_with_config(cue, instance, js_cfg, def_name="#Schema") {
+      Ok(_) =>
+        fail("imported CUE unexpectedly accepted \{instance}\nCUE:\n\{cue}")
+      Err(_) => ()
+    }
+    match
+      @codec.vet_json_schema_with_config(
+        schema,
+        instance,
+        cfg,
+        external_resources=ext,
+      ) {
+      Ok(_) => fail("direct vet unexpectedly accepted \{instance}")
+      Err(_) => ()
+    }
+  }
+
+  // 1. Draft 2020-12 vocabulary.json G0: metaschema-no-validation.json
+  let metaschema_no_validation =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/draft2020-12/metaschema-no-validation.json",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true
+    #|  },
+    #|  "$dynamicAnchor": "meta",
+    #|  "allOf": [
+    #|    { "$ref": "https://json-schema.org/draft/2020-12/meta/core" },
+    #|    { "$ref": "https://json-schema.org/draft/2020-12/meta/applicator" }
+    #|  ]
+    #|}
+  let metaschema_optional_vocab =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "http://localhost:1234/draft2020-12/metaschema-optional-vocabulary.json",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/validation": true,
+    #|    "http://localhost:1234/draft/2020-12/vocab/custom": false
+    #|  }
+    #|}
+  let chained_no_val =
+    #|{
+    #|  "$schema": "http://localhost:1234/draft2020-12/metaschema-no-validation.json"
+    #|}
+  let no_uneval_meta =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/validation": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/unevaluated": false
+    #|  }
+    #|}
+  let core_only_meta =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true
+    #|  }
+    #|}
+  let ext_map : Map[String, String] = Map([
+    (
+      "http://localhost:1234/draft2020-12/metaschema-no-validation.json", metaschema_no_validation,
+    ),
+    (
+      "http://localhost:1234/draft2020-12/metaschema-optional-vocabulary.json", metaschema_optional_vocab,
+    ),
+    ("https://example.com/chained-no-val.json", chained_no_val),
+    ("https://example.com/no-uneval.json", no_uneval_meta),
+    ("https://example.com/core-only.json", core_only_meta),
+  ])
+
+  let s_no_val =
+    #|{
+    #|  "$schema": "http://localhost:1234/draft2020-12/metaschema-no-validation.json",
+    #|  "properties": {
+    #|    "badProperty": false,
+    #|    "numberProperty": {
+    #|      "minimum": 10
+    #|    }
+    #|  }
+    #|}
+  assert_both_ext_accept(s_no_val, "{\"numberProperty\": 20}", ext_map)
+  assert_both_ext_accept(s_no_val, "{\"numberProperty\": 5}", ext_map)
+  assert_both_ext_reject(s_no_val, "{\"badProperty\": \"foo\"}", ext_map)
+
+  // Validation keywords with non-standard/malformed shapes + minContains ignored when validation=false
+  let s_no_val_contains =
+    #|{
+    #|  "$schema": "http://localhost:1234/draft2020-12/metaschema-no-validation.json",
+    #|  "minimum": "not-a-number",
+    #|  "contains": { "properties": { "ok": true }, "additionalProperties": false },
+    #|  "minContains": 5
+    #|}
+  assert_both_ext_accept(s_no_val_contains, "[{\"ok\": 1}]", ext_map)
+  assert_both_ext_reject(s_no_val_contains, "[{\"bad\": 1}]", ext_map)
+
+  // 2. Draft 2020-12 vocabulary.json G1: metaschema-optional-vocabulary.json
+  let s_opt_vocab =
+    #|{
+    #|  "$schema": "http://localhost:1234/draft2020-12/metaschema-optional-vocabulary.json",
+    #|  "type": "number"
+    #|}
+  assert_both_ext_accept(s_opt_vocab, "1", ext_map)
+  assert_both_ext_reject(s_opt_vocab, "\"foo\"", ext_map)
+
+  // 3. Chained custom $schema & disabled unevaluated/content/meta-data/format-annotation/applicator
+  let s_chained =
+    #|{
+    #|  "$schema": "https://example.com/chained-no-val.json",
+    #|  "properties": {
+    #|    "bad": false,
+    #|    "num": { "minimum": 100 }
+    #|  }
+    #|}
+  assert_both_ext_accept(s_chained, "{\"num\": 1}", ext_map)
+  assert_both_ext_reject(s_chained, "{\"bad\": 1}", ext_map)
+
+  // vocab/unevaluated: false ignores unevaluatedProperties even in lossless CUE import
+  let s_no_uneval =
+    #|{
+    #|  "$schema": "https://example.com/no-uneval.json",
+    #|  "type": "object",
+    #|  "properties": { "a": { "type": "integer" } },
+    #|  "unevaluatedProperties": false,
+    #|  "unevaluatedItems": false
+    #|}
+  assert_both_ext_accept(s_no_uneval, "{\"a\": 1, \"extra\": \"ok\"}", ext_map)
+  assert_both_ext_reject(s_no_uneval, "{\"a\": \"bad\"}", ext_map)
+
+  // core-only disables validation, applicator, unevaluated, meta-data, format-annotation, content
+  let s_core_only =
+    #|{
+    #|  "$schema": "https://example.com/core-only.json",
+    #|  "$defs": { "Exact": { "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "integer" } },
+    #|  "$ref": "#/$defs/Exact",
+    #|  "type": "string",
+    #|  "properties": { "x": false },
+    #|  "title": 123,
+    #|  "format": 456,
+    #|  "contentEncoding": "base64",
+    #|  "unevaluatedProperties": false
+    #|}
+  assert_both_ext_accept(s_core_only, "42", ext_map)
+  assert_both_ext_reject(s_core_only, "\"not-int\"", ext_map)
+
+  // meta-data: false omits title/description doc comments from CUE output
+  let cue_core_only = match
+    @codec.import_json_schema(
+      "{\"$schema\":\"https://example.com/core-only.json\",\"title\":\"HiddenTitle\",\"description\":\"HiddenDesc\"}",
+      external_resources=ext_map,
+    ) {
+    Ok(s) => s
+    Err(errs) => fail("unexpected error: \{format_errs(errs)}")
+  }
+  assert_false(cue_core_only.contains("HiddenTitle"))
+  assert_false(cue_core_only.contains("HiddenDesc"))
+
+  // 4. Fail-closed checks in BOTH import_json_schema and vet_json_schema_with_config
+  let bad_ext : Map[String, String] = Map([
+    (
+      "https://example.com/req-unknown.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://example.com/custom\":true}}",
+    ),
+    (
+      "https://example.com/core-false.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":false}}",
+    ),
+    (
+      "https://example.com/core-missing.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/validation\":true}}",
+    ),
+    (
+      "https://example.com/fmt-true.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://json-schema.org/draft/2020-12/vocab/format-assertion\":true}}",
+    ),
+    (
+      "https://example.com/fmt-false.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://json-schema.org/draft/2020-12/vocab/format-assertion\":false}}",
+    ),
+    (
+      "https://example.com/non-bool-vocab.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":\"yes\"}}",
+    ),
+    (
+      "https://example.com/cyc-1.json", "{\"$schema\":\"https://example.com/cyc-2.json\"}",
+    ),
+    (
+      "https://example.com/cyc-2.json", "{\"$schema\":\"https://example.com/cyc-1.json\"}",
+    ),
+    (
+      "http://localhost:1234/draft2020-12/metaschema-no-validation.json", metaschema_no_validation,
+    ),
+  ])
+
+  for
+    bad_schema in [
+      "{\"$schema\":\"https://example.com/unmapped.json\"}", "{\"$schema\":\"file:///etc/passwd\"}",
+      "{\"$schema\":\"https://example.com/req-unknown.json\"}", "{\"$schema\":\"https://example.com/core-false.json\"}",
+      "{\"$schema\":\"https://example.com/core-missing.json\"}", "{\"$schema\":\"https://example.com/fmt-true.json\"}",
+      "{\"$schema\":\"https://example.com/fmt-false.json\"}", "{\"$schema\":\"https://example.com/non-bool-vocab.json\"}",
+      "{\"$schema\":\"http://localhost:1234/draft2020-12/metaschema-no-validation.json\",\"fooBar\":1}",
+      "{\"$schema\":\"http://localhost:1234/draft2020-12/metaschema-no-validation.json\",\"dependencies\":{}}",
+      "{\"$schema\":\"http://localhost:1234/draft2020-12/metaschema-no-validation.json\",\"additionalItems\":false}",
+    ] {
+    match @codec.import_json_schema(bad_schema, external_resources=bad_ext) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+      Ok(_) => fail("expected InvalidArg on import for: \{bad_schema}")
+    }
+    match
+      @codec.vet_json_schema_with_config(
+        bad_schema,
+        "{}",
+        cfg,
+        external_resources=bad_ext,
+      ) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+      Ok(_) => fail("expected InvalidArg on vet for: \{bad_schema}")
+    }
+  }
+
+  let cyc_schema = "{\"$schema\":\"https://example.com/cyc-1.json\"}"
+  match @codec.import_json_schema(cyc_schema, external_resources=bad_ext) {
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+    Ok(_) => fail("expected CycleError on import for cyclic $schema")
+  }
+  match
+    @codec.vet_json_schema_with_config(
+      cyc_schema,
+      "{}",
+      cfg,
+      external_resources=bad_ext,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+    Ok(_) => fail("expected CycleError on vet for cyclic $schema")
+  }
+}
