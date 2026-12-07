@@ -5211,12 +5211,13 @@ test "wave7 fail-closed custom $schema and $vocabulary rejections" {
   )
   assert_true(e_unrec_imp.stderr.to_string().length() > 0)
 
-  // (d) Custom meta-schema declaring vocab/format-assertion (`true` and `false`) via --schema-resource -> exit 1 (InvalidArg)
+  // (d) Custom meta-schema declaring vocab/format-assertion (`true` and `false`) via --schema-resource:
+  //     vet executes format-assertion (0 valid, 1 ValueConflict invalid); lossless import-schema stays fail-closed (exit 1 InvalidArg)
   for flag_val in ["true", "false"] {
     let fmt_meta_uri = "http://example.com/meta/format-assertion-\{flag_val}.json"
     let fmt_meta = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$id\":\"\{fmt_meta_uri}\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://json-schema.org/draft/2020-12/vocab/format-assertion\":\{flag_val}}}"
     let fmt_schema = "{\"$schema\":\"\{fmt_meta_uri}\",\"format\":\"email\"}"
-    let e_fmt_vet = MockEnv::new(files=[
+    let e_fmt_vet_ok = MockEnv::new(files=[
       ("fmt_meta.json", fmt_meta),
       ("schema.json", fmt_schema),
       ("data.json", "\"a@b.com\"\n"),
@@ -5231,12 +5232,31 @@ test "wave7 fail-closed custom $schema and $vocabulary rejections" {
           "schema.json",
           "data.json",
         ],
-        e_fmt_vet.io(),
+        e_fmt_vet_ok.io(),
+      ),
+      0,
+    )
+    let e_fmt_vet_bad = MockEnv::new(files=[
+      ("fmt_meta.json", fmt_meta),
+      ("schema.json", fmt_schema),
+      ("data.json", "\"not-an-email\"\n"),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        [
+          "vet",
+          "--json",
+          "--schema-resource",
+          "\{fmt_meta_uri}=fmt_meta.json",
+          "schema.json",
+          "data.json",
+        ],
+        e_fmt_vet_bad.io(),
       ),
       1,
     )
     assert_true(
-      e_fmt_vet.stdout.to_string().contains("\"kind\":\"InvalidArg\""),
+      e_fmt_vet_bad.stdout.to_string().contains("\"kind\":\"ValueConflict\""),
     )
 
     let e_fmt_imp = MockEnv::new(files=[
@@ -5255,7 +5275,7 @@ test "wave7 fail-closed custom $schema and $vocabulary rejections" {
       ),
       1,
     )
-    assert_true(e_fmt_imp.stderr.to_string().length() > 0)
+    assert_true(e_fmt_imp.stderr.to_string().contains("vocab/format-assertion"))
   }
 }
 
@@ -5268,8 +5288,7 @@ test "wave7 custom $schema and $vocabulary direct vet and import-schema" {
     #|  "$id": "http://localhost:1234/draft2020-12/metaschema-no-validation.json",
     #|  "$vocabulary": {
     #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
-    #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true,
-    #|    "https://json-schema.org/draft/2020-12/vocab/validation": false
+    #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true
     #|  }
     #|}
   let custom_schema =
@@ -5389,4 +5408,243 @@ test "wave7 custom $schema and $vocabulary direct vet and import-schema" {
     1,
   )
   assert_true(e_core_false.stderr.to_string().length() > 0)
+}
+
+///|
+test "cli vet --format-assertion exit-2 guardrails" {
+  // 1. Help text mentions --format-assertion on vet only
+  let e_hv = MockEnv::new()
+  assert_eq(@cli.run_cli(["help", "vet"], e_hv.io()), 0)
+  assert_true(e_hv.stdout.to_string().contains("--format-assertion"))
+
+  // 2. Exit-2 guardrails on vet --format-assertion misuse and import-schema unknown flag
+  let files : Array[(String, String)] = [
+    ("schema.cue", "x: string\n"),
+    ("data.cue", "x: \"ok\"\n"),
+    ("schema.json", "{\"type\":\"string\"}\n"),
+    ("data.json", "\"ok\"\n"),
+    (
+      "oa.yaml", "openapi: '3.1.0'\ncomponents:\n  schemas:\n    A:\n      type: string\n",
+    ),
+  ]
+  for
+    args in (
+      [
+        ["vet", "--format-assertion=foo", "schema.json", "data.json"],
+        ["vet", "--format-assertion=true", "schema.json", "data.json"],
+        ["vet", "--format-assertion"],
+        ["vet", "--format-assertion", "schema.json"],
+        ["vet", "--format-assertion", "schema.cue", "data.cue"],
+        ["vet", "--format-assertion", "schema.cue", "data.json"],
+        ["vet", "--format-assertion", "schema.json", "data.cue"],
+        ["vet", "--schema-format", "cue", "--format-assertion"],
+        [
+          "vet", "--schema-format", "cue", "--format-assertion", "schema.json", "data.json",
+        ],
+        ["vet", "--schema-format", "openapi", "--format-assertion"],
+        [
+          "vet", "--schema-format", "openapi", "--format-assertion", "oa.yaml", "data.json",
+        ],
+        ["vet", "--format-assertion", "oa.yaml", "data.json"],
+        [
+          "vet", "--format-assertion", "--content-assertion", "oa.yaml", "data.json",
+        ],
+        [
+          "vet", "--format-assertion", "--content-assertion", "schema.cue", "data.json",
+        ],
+        ["vet", "--format-assertion", "--content-assertion", "schema.json"],
+        ["import-schema", "--format-assertion", "schema.json"],
+      ] : Array[Array[String]]) {
+    let env = MockEnv::new(files~)
+    assert_eq(@cli.run_cli(args, env.io()), 2)
+    assert_true(env.stderr.to_string().length() > 0)
+  }
+
+  // 3. CUE package target with --format-assertion -> exit 2
+  let (e_pkg, mfs_pkg) = make_mem_env([
+    (
+      "cue.mod/module.cue", "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+    ),
+    ("app/main.cue", "package app\nx: 1\n"),
+    ("data.json", "1\n"),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--format-assertion", "./app", "data.json"],
+      e_pkg.io(),
+      fs=mfs_pkg.to_module_fs(),
+    ),
+    2,
+  )
+  assert_true(e_pkg.stderr.to_string().length() > 0)
+}
+
+///|
+test "wave8 vet format annotations, --format-assertion, and vocab/format-assertion" {
+  // (a) vet --format-assertion on date/ipv4/email/uri/regex vs default annotation-only mode
+  let fmt_cases : Array[(String, String, String)] = [
+    ("date", "\"2026-12-07\"", "\"2026-02-29\""),
+    ("ipv4", "\"192.0.2.1\"", "\"01.0.0.1\""),
+    ("email", "\"user@example.com\"", "\"not-an-email\""),
+    ("uri", "\"https://example.com/a?b=1\"", "\"/relative/path\""),
+    ("regex", "\"^[a-z]+$\"", "\"[z-a]\""),
+  ]
+  for case_item in fmt_cases {
+    let (fmt_name, ok_val, bad_val) = case_item
+    let sch = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"format\":\"\{fmt_name}\"}"
+    let e_def = MockEnv::new(files=[("s.json", sch), ("bad.json", bad_val)])
+    assert_eq(@cli.run_cli(["vet", "s.json", "bad.json"], e_def.io()), 0)
+    let e_ok = MockEnv::new(files=[("s.json", sch), ("ok.json", ok_val)])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--format-assertion", "s.json", "ok.json"],
+        e_ok.io(),
+      ),
+      0,
+    )
+    let e_bad = MockEnv::new(files=[("s.json", sch), ("bad.json", bad_val)])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--format-assertion", "--json", "s.json", "bad.json"],
+        e_bad.io(),
+      ),
+      1,
+    )
+    assert_true(e_bad.stdout.to_string().contains("\"kind\":\"ValueConflict\""))
+  }
+  // (b) vocab/format-assertion (true and false) enforces format in vet without --format-assertion,
+  // while import-schema remains fail-closed (exit 1 InvalidArg)
+  for flag_val in ["true", "false"] {
+    let meta_uri = "http://example.com/meta/fmt-\{flag_val}.json"
+    let meta_doc = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$id\":\"\{meta_uri}\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://json-schema.org/draft/2020-12/vocab/format-assertion\":\{flag_val}}}"
+    let fmt_sch = "{\"$schema\":\"\{meta_uri}\",\"format\":\"email\"}"
+    let e_v_ok = MockEnv::new(files=[
+      ("meta.json", meta_doc),
+      ("s.json", fmt_sch),
+      ("ok.json", "\"user@example.com\"\n"),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        [
+          "vet",
+          "--schema-resource",
+          "\{meta_uri}=meta.json",
+          "s.json",
+          "ok.json",
+        ],
+        e_v_ok.io(),
+      ),
+      0,
+    )
+    let e_v_bad = MockEnv::new(files=[
+      ("meta.json", meta_doc),
+      ("s.json", fmt_sch),
+      ("bad.json", "\"not-an-email\"\n"),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        [
+          "vet",
+          "--json",
+          "--schema-resource",
+          "\{meta_uri}=meta.json",
+          "s.json",
+          "bad.json",
+        ],
+        e_v_bad.io(),
+      ),
+      1,
+    )
+    assert_true(
+      e_v_bad.stdout.to_string().contains("\"kind\":\"ValueConflict\""),
+    )
+    let e_imp = MockEnv::new(files=[
+      ("meta.json", meta_doc),
+      ("s.json", fmt_sch),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        [
+          "import-schema",
+          "--schema-resource",
+          "\{meta_uri}=meta.json",
+          "s.json",
+        ],
+        e_imp.io(),
+      ),
+      1,
+    )
+    assert_true(e_imp.stderr.to_string().contains("vocab/format-assertion"))
+  }
+  // (c) --format-assertion and --content-assertion are composable
+  let combo_sch = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"properties\":{\"when\":{\"type\":\"string\",\"format\":\"date\"},\"payload\":{\"type\":\"string\",\"contentEncoding\":\"base64\",\"contentMediaType\":\"application/json\",\"contentSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\"}}}}}}"
+  let combo_ok = "{\"when\":\"2026-12-07\",\"payload\":\"eyJpZCI6MX0=\"}"
+  let combo_bad_fmt = "{\"when\":\"2026-02-29\",\"payload\":\"eyJpZCI6MX0=\"}"
+  let combo_bad_cnt = "{\"when\":\"2026-12-07\",\"payload\":\"not-base64!\"}"
+  let e_c_ok = MockEnv::new(files=[("s.json", combo_sch), ("ok.json", combo_ok)])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--format-assertion", "--content-assertion", "s.json", "ok.json"],
+      e_c_ok.io(),
+    ),
+    0,
+  )
+  let e_c_bf = MockEnv::new(files=[
+    ("s.json", combo_sch),
+    ("bf.json", combo_bad_fmt),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--content-assertion", "s.json", "bf.json"],
+      e_c_bf.io(),
+    ),
+    0,
+  )
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--format-assertion", "--content-assertion", "s.json", "bf.json"],
+      e_c_bf.io(),
+    ),
+    1,
+  )
+  let e_c_bc = MockEnv::new(files=[
+    ("s.json", combo_sch),
+    ("bc.json", combo_bad_cnt),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--format-assertion", "s.json", "bc.json"],
+      e_c_bc.io(),
+    ),
+    0,
+  )
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--format-assertion", "--content-assertion", "s.json", "bc.json"],
+      e_c_bc.io(),
+    ),
+    1,
+  )
+  // (d) --format-assertion fails closed (exit 1 InvalidArg) on hostname/idn-hostname/idn-email
+  // while default annotation-only mode accepts them (exit 0)
+  for idna_fmt in ["hostname", "idn-hostname", "idn-email"] {
+    let sch = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"format\":\"\{idna_fmt}\"}"
+    let e_def = MockEnv::new(files=[
+      ("s.json", sch),
+      ("d.json", "\"example.com\""),
+    ])
+    assert_eq(@cli.run_cli(["vet", "s.json", "d.json"], e_def.io()), 0)
+    let e_fa = MockEnv::new(files=[
+      ("s.json", sch),
+      ("d.json", "\"example.com\""),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        ["vet", "--format-assertion", "--json", "s.json", "d.json"],
+        e_fa.io(),
+      ),
+      1,
+    )
+    assert_true(e_fa.stdout.to_string().contains("\"kind\":\"InvalidArg\""))
+  }
 }

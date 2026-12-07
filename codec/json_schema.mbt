@@ -43,6 +43,7 @@ priv struct Draft2020VocabSet {
   validation : Bool
   meta_data : Bool
   format_annotation : Bool
+  format_assertion : Bool
   content : Bool
 }
 
@@ -56,6 +57,7 @@ fn default_draft2020_vocab_set() -> Draft2020VocabSet {
     validation: true,
     meta_data: true,
     format_annotation: true,
+    format_assertion: false,
     content: true,
   }
 }
@@ -70,6 +72,7 @@ fn default_draft07_vocab_set() -> Draft2020VocabSet {
     validation: true,
     meta_data: true,
     format_annotation: true,
+    format_assertion: false,
     content: true,
   }
 }
@@ -1091,6 +1094,7 @@ fn parse_metaschema_vocabulary(
   let mut validation = false
   let mut meta_data = false
   let mut format_annotation = false
+  let mut format_assertion = false
   let mut content = false
   for ve in vocab_entries {
     match budget.consume_step() {
@@ -1139,24 +1143,18 @@ fn parse_metaschema_vocabulary(
         has_core = true
       }
       "https://json-schema.org/draft/2020-12/vocab/applicator" =>
-        applicator = required
+        applicator = true
       "https://json-schema.org/draft/2020-12/vocab/unevaluated" =>
-        unevaluated = required
+        unevaluated = true
       "https://json-schema.org/draft/2020-12/vocab/validation" =>
-        validation = required
+        validation = true
       "https://json-schema.org/draft/2020-12/vocab/meta-data" =>
-        meta_data = required
+        meta_data = true
       "https://json-schema.org/draft/2020-12/vocab/format-annotation" =>
-        format_annotation = required
-      "https://json-schema.org/draft/2020-12/vocab/content" =>
-        content = required
+        format_annotation = true
       "https://json-schema.org/draft/2020-12/vocab/format-assertion" =>
-        raise_schema_err(
-          vpath,
-          InvalidArg,
-          "unsupported `$vocabulary` `\{vocab_uri}` (format-assertion is not implemented)",
-          span=vocab_req.span(),
-        )
+        format_assertion = true
+      "https://json-schema.org/draft/2020-12/vocab/content" => content = true
       _ =>
         if required {
           raise_schema_err(
@@ -1184,6 +1182,7 @@ fn parse_metaschema_vocabulary(
     validation,
     meta_data,
     format_annotation,
+    format_assertion,
     content,
   }
 }
@@ -3320,11 +3319,13 @@ priv struct SchemaImporter {
   root : JsonNode
   budget : @eval.EvalBudget
   mut validate_only : Bool
+  direct_eval_mode : Bool
   allow_openapi_nullable : Bool
   allow_unevaluated : Bool
   allow_content : Bool
   allow_draft07_content : Bool
   assert_content : Bool
+  assert_format : Bool
   mut approx_bytes : Int64
   mut need_math : Bool
   mut need_strings : Bool
@@ -3690,11 +3691,13 @@ fn SchemaImporter::new_with_store(
   pkg_aliases : Map[String, String],
   vocab? : Draft2020VocabSet,
   validate_only~ : Bool = false,
+  direct_eval_mode~ : Bool = false,
   allow_openapi_nullable~ : Bool = false,
   allow_unevaluated~ : Bool = false,
   allow_content~ : Bool = false,
   allow_draft07_content~ : Bool = false,
   assert_content~ : Bool = false,
+  assert_format~ : Bool = false,
   resources_indexed~ : Bool = false,
 ) -> SchemaImporter {
   let eff_vocab = match vocab {
@@ -3715,11 +3718,13 @@ fn SchemaImporter::new_with_store(
     root,
     budget,
     validate_only,
+    direct_eval_mode,
     allow_openapi_nullable,
     allow_unevaluated,
     allow_content,
     allow_draft07_content,
     assert_content,
+    assert_format,
     approx_bytes: 0L,
     need_math: false,
     need_strings: false,
@@ -3761,11 +3766,13 @@ fn SchemaImporter::new(
   root_def_name : String,
   budget : @eval.EvalBudget,
   validate_only~ : Bool = false,
+  direct_eval_mode~ : Bool = false,
   allow_openapi_nullable~ : Bool = false,
   allow_unevaluated~ : Bool = false,
   allow_content~ : Bool = false,
   allow_draft07_content~ : Bool = false,
   assert_content~ : Bool = false,
+  assert_format~ : Bool = false,
 ) -> SchemaImporter raise SchemaError {
   let store = SchemaResourceStore::new(
     None,
@@ -3793,11 +3800,13 @@ fn SchemaImporter::new(
     store,
     pkg_aliases,
     validate_only~,
+    direct_eval_mode~,
     allow_openapi_nullable~,
     allow_unevaluated~,
     allow_content~,
     allow_draft07_content~,
     assert_content~,
+    assert_format~,
   )
 }
 
@@ -6429,9 +6438,37 @@ fn SchemaImporter::compile_schema(
           }
         }
       "format" =>
-        if self.current_vocab.format_annotation {
+        if self.current_vocab.format_annotation ||
+          self.current_vocab.format_assertion {
           match kw_val {
-            JString(_, _) => ()
+            JString(fmt_name, fmt_sp) =>
+              if !self.direct_eval_mode {
+                if self.current_vocab.format_assertion {
+                  raise_schema_err(
+                    kw_path,
+                    InvalidArg,
+                    "lossless static CUE AST conversion of `format` under `vocab/format-assertion` is unsupported; use direct validation (`@cuesmith.vet_json_schema` or `cuesmith vet --schema-format json-schema`)",
+                    span=fmt_sp,
+                  )
+                }
+              } else {
+                let format_asserting = self.current_vocab.format_assertion ||
+                  (
+                    self.assert_format &&
+                    (
+                      self.current_dialect == Draft07 ||
+                      self.current_vocab.format_annotation
+                    )
+                  )
+                if format_asserting && is_unimplemented_idna_format(fmt_name) {
+                  raise_schema_err(
+                    kw_path,
+                    InvalidArg,
+                    "format assertion for `\{fmt_name}` requires IDNA 2008 / UTS #46 tables (scheduled for Wave 9); default annotation-only mode accepts it without assertion",
+                    span=fmt_sp,
+                  )
+                }
+              }
             _ =>
               raise_schema_err(
                 kw_path,

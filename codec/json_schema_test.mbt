@@ -6371,8 +6371,16 @@ test "Wave 7 custom $schema and $vocabulary execution across Direct Validation a
     #|  "$vocabulary": {
     #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
     #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true,
-    #|    "https://json-schema.org/draft/2020-12/vocab/validation": true,
-    #|    "https://json-schema.org/draft/2020-12/vocab/unevaluated": false
+    #|    "https://json-schema.org/draft/2020-12/vocab/validation": true
+    #|  }
+    #|}
+  let val_false_meta =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/validation": false
     #|  }
     #|}
   let core_only_meta =
@@ -6391,6 +6399,7 @@ test "Wave 7 custom $schema and $vocabulary execution across Direct Validation a
     ),
     ("https://example.com/chained-no-val.json", chained_no_val),
     ("https://example.com/no-uneval.json", no_uneval_meta),
+    ("https://example.com/val-false.json", val_false_meta),
     ("https://example.com/core-only.json", core_only_meta),
   ])
 
@@ -6440,7 +6449,7 @@ test "Wave 7 custom $schema and $vocabulary execution across Direct Validation a
   assert_both_ext_accept(s_chained, "{\"num\": 1}", ext_map)
   assert_both_ext_reject(s_chained, "{\"bad\": 1}", ext_map)
 
-  // vocab/unevaluated: false ignores unevaluatedProperties even in lossless CUE import
+  // Omitting vocab/unevaluated ignores unevaluatedProperties even in lossless CUE import
   let s_no_uneval =
     #|{
     #|  "$schema": "https://example.com/no-uneval.json",
@@ -6451,6 +6460,17 @@ test "Wave 7 custom $schema and $vocabulary execution across Direct Validation a
     #|}
   assert_both_ext_accept(s_no_uneval, "{\"a\": 1, \"extra\": \"ok\"}", ext_map)
   assert_both_ext_reject(s_no_uneval, "{\"a\": \"bad\"}", ext_map)
+
+  // Core §8.1.2: "vocab/validation": false still enables validation because it is present
+  let s_val_false =
+    #|{
+    #|  "$schema": "https://example.com/val-false.json",
+    #|  "type": "integer",
+    #|  "minimum": 10
+    #|}
+  assert_both_ext_accept(s_val_false, "10", ext_map)
+  assert_both_ext_reject(s_val_false, "9", ext_map)
+  assert_both_ext_reject(s_val_false, "\"10\"", ext_map)
 
   // core-only disables validation, applicator, unevaluated, meta-data, format-annotation, content
   let s_core_only =
@@ -6515,8 +6535,7 @@ test "Wave 7 custom $schema and $vocabulary execution across Direct Validation a
     bad_schema in [
       "{\"$schema\":\"https://example.com/unmapped.json\"}", "{\"$schema\":\"file:///etc/passwd\"}",
       "{\"$schema\":\"https://example.com/req-unknown.json\"}", "{\"$schema\":\"https://example.com/core-false.json\"}",
-      "{\"$schema\":\"https://example.com/core-missing.json\"}", "{\"$schema\":\"https://example.com/fmt-true.json\"}",
-      "{\"$schema\":\"https://example.com/fmt-false.json\"}", "{\"$schema\":\"https://example.com/non-bool-vocab.json\"}",
+      "{\"$schema\":\"https://example.com/core-missing.json\"}", "{\"$schema\":\"https://example.com/non-bool-vocab.json\"}",
       "{\"$schema\":\"http://localhost:1234/draft2020-12/metaschema-no-validation.json\",\"fooBar\":1}",
       "{\"$schema\":\"http://localhost:1234/draft2020-12/metaschema-no-validation.json\",\"dependencies\":{}}",
       "{\"$schema\":\"http://localhost:1234/draft2020-12/metaschema-no-validation.json\",\"additionalItems\":false}",
@@ -6551,5 +6570,221 @@ test "Wave 7 custom $schema and $vocabulary execution across Direct Validation a
     ) {
     Err(errs) => assert_eq(errs[0].kind, CycleError)
     Ok(_) => fail("expected CycleError on vet for cyclic $schema")
+  }
+}
+
+///|
+test "Wave 8 vocab/format-assertion, assert_format opt-in, Draft-07 vs 2020-12, and IDNA fail-closed" {
+  let cfg = @eval.EvalConfig::new()
+  let ext_fmt : Map[String, String] = Map([
+    (
+      "https://example.com/fmt-true.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://json-schema.org/draft/2020-12/vocab/format-assertion\":true}}",
+    ),
+    (
+      "https://example.com/fmt-false.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://json-schema.org/draft/2020-12/vocab/format-assertion\":false}}",
+    ),
+    (
+      "https://example.com/core-only.json", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true}}",
+    ),
+  ])
+
+  // 1. Core §8.1.2: vocab/format-assertion (true OR false) enforces format WITHOUT assert_format=true,
+  //    even when vocab/validation is omitted!
+  for
+    meta_uri in [
+      "https://example.com/fmt-true.json", "https://example.com/fmt-false.json",
+    ] {
+    let s_date = "{\"$schema\":\"\{meta_uri}\",\"format\":\"date\"}"
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s_date,
+        "\"2024-02-29\"",
+        cfg,
+        external_resources=ext_fmt,
+      )
+      is Ok(_),
+    )
+    match
+      @codec.vet_json_schema_with_config(
+        s_date,
+        "\"2023-02-29\"",
+        cfg,
+        external_resources=ext_fmt,
+      ) {
+      Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+      Ok(_) => fail("expected ValueConflict for invalid date under \{meta_uri}")
+    }
+    // Non-string instances still pass when type is not constrained
+    assert_true(
+      @codec.vet_json_schema_with_config(
+        s_date,
+        "123",
+        cfg,
+        external_resources=ext_fmt,
+      )
+      is Ok(_),
+    )
+    // Lossless CUE import fails closed on format under vocab/format-assertion
+    match @codec.import_json_schema(s_date, external_resources=ext_fmt) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+      Ok(_) => fail("expected InvalidArg on import_json_schema for \{meta_uri}")
+    }
+    // Unreferenced $defs with format under vocab/format-assertion also fails closed on import
+    let s_unref = "{\"$schema\":\"\{meta_uri}\",\"$defs\":{\"D\":{\"format\":\"date\"}}}"
+    match @codec.import_json_schema(s_unref, external_resources=ext_fmt) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+      Ok(_) =>
+        fail(
+          "expected InvalidArg on unreferenced $defs in import_json_schema for \{meta_uri}",
+        )
+    }
+  }
+
+  // 2. Default assert_format=false accepts invalid formats (including IDNA), while assert_format=true enforces them
+  let cases : Array[(String, String, String)] = [
+    ("date", "\"2024-02-29\"", "\"2023-02-29\""),
+    ("time", "\"23:59:60Z\"", "\"22:59:60Z\""),
+    ("date-time", "\"2024-02-29T12:00:00Z\"", "\"2024-02-29 12:00:00Z\""),
+    ("duration", "\"P1Y2M3DT4H5M6S\"", "\"P1Y2D\""),
+    ("uuid", "\"f81d4fae-7dec-11d0-a765-00a0c91e6bf6\"", "\"not-a-uuid\""),
+    ("ipv4", "\"192.168.1.1\"", "\"01.0.0.1\""),
+    ("ipv6", "\"::ffff:192.0.2.128\"", "\"1:2:3:4:5:6:7:8::\""),
+    ("email", "\"\\\"foo@bar\\\"@example.com\"", "\"a..b@example.com\""),
+    ("uri", "\"https://example.com:8080/a?x=1#y\"", "\"//example.com/a\""),
+    ("uri-reference", "\"foo/bar:baz\"", "\"123:bar\""),
+    (
+      "iri", "\"https://例え.jp/café?q=\\uE000\"", "\"https://example.com/\\uE000\"",
+    ),
+    ("iri-reference", "\"//例え.jp/パス\"", "\"123:パス\""),
+    ("uri-template", "\"https://example.com/{id}/'a'\"", "\"{x:0}\""),
+    ("json-pointer", "\"/a~0b/c~1d\"", "\"/a~2b\""),
+    ("relative-json-pointer", "\"1/a~0b\"", "\"01/a\""),
+    ("regex", "\"(?<n>[a-z]+)-\\\\k<n>\"", "\"(?i)a\""),
+  ]
+  for item in cases {
+    let (fmt, good_val, bad_val) = item
+    let s20 = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"string\",\"format\":\"\{fmt}\"}"
+    // Default annotation-only accepts even bad_val
+    assert_true(@codec.vet_json_schema_with_config(s20, bad_val, cfg) is Ok(_))
+    assert_true(
+      @codec.vet_json_schema_with_config(s20, good_val, cfg, assert_format=true)
+      is Ok(_),
+    )
+    match
+      @codec.vet_json_schema_with_config(s20, bad_val, cfg, assert_format=true) {
+      Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+      Ok(_) => fail("expected ValueConflict for format `\{fmt}` on \{bad_val}")
+    }
+  }
+
+  // 3. Draft-07 assert_format=true enforces Draft-07 formats but treats duration/uuid as unknown
+  let d7_dur = "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"format\":\"duration\"}"
+  let d7_uuid = "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"format\":\"uuid\"}"
+  let d7_date = "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"format\":\"date\"}"
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d7_dur,
+      "\"bad\"",
+      cfg,
+      assert_format=true,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d7_uuid,
+      "\"bad\"",
+      cfg,
+      assert_format=true,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d7_date,
+      "\"bad\"",
+      cfg,
+      assert_format=true,
+    )
+    is Err(_),
+  )
+
+  // 4. core-only meta-schema omits format-annotation and format-assertion -> assert_format=true does NOT assert
+  let s_core_fmt = "{\"$schema\":\"https://example.com/core-only.json\",\"format\":\"date\"}"
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      s_core_fmt,
+      "\"not-a-date\"",
+      cfg,
+      external_resources=ext_fmt,
+      assert_format=true,
+    )
+    is Ok(_),
+  )
+
+  // 5. Composability with assert_content=true inside contentSchema
+  let s_combo = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"contentEncoding\":\"base64\",\"contentMediaType\":\"application/json\",\"contentSchema\":{\"type\":\"object\",\"properties\":{\"day\":{\"type\":\"string\",\"format\":\"date\"}},\"required\":[\"day\"]}}"
+  // {"day":"2023-02-29"} -> eyJkYXkiOiIyMDIzLTAyLTI5In0=
+  // {"day":"2024-02-29"} -> eyJkYXkiOiIyMDI0LTAyLTI5In0=
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      s_combo,
+      "\"eyJkYXkiOiIyMDIzLTAyLTI5In0=\"",
+      cfg,
+      assert_content=true,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      s_combo,
+      "\"eyJkYXkiOiIyMDI0LTAyLTI5In0=\"",
+      cfg,
+      assert_content=true,
+      assert_format=true,
+    )
+    is Ok(_),
+  )
+  match
+    @codec.vet_json_schema_with_config(
+      s_combo,
+      "\"eyJkYXkiOiIyMDIzLTAyLTI5In0=\"",
+      cfg,
+      assert_content=true,
+      assert_format=true,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ValueConflict)
+    Ok(_) =>
+      fail("expected ValueConflict in contentSchema with assert_format=true")
+  }
+
+  // 6. IDNA formats fail closed (InvalidArg) at schema validation time under assertion,
+  //    even for non-string instances, while default annotation-only accepts them
+  for idna_fmt in ["hostname", "idn-hostname", "idn-email"] {
+    let s_std = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"format\":\"\{idna_fmt}\"}"
+    let s_vfa = "{\"$schema\":\"https://example.com/fmt-true.json\",\"format\":\"\{idna_fmt}\"}"
+    assert_true(
+      @codec.vet_json_schema_with_config(s_std, "\"anything\"", cfg) is Ok(_),
+    )
+    assert_true(@codec.import_json_schema(s_std) is Ok(_))
+    match
+      @codec.vet_json_schema_with_config(s_std, "123", cfg, assert_format=true) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+      Ok(_) =>
+        fail("expected InvalidArg for `\{idna_fmt}` with assert_format=true")
+    }
+    match
+      @codec.vet_json_schema_with_config(
+        s_vfa,
+        "123",
+        cfg,
+        external_resources=ext_fmt,
+      ) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+      Ok(_) =>
+        fail(
+          "expected InvalidArg for `\{idna_fmt}` with vocab/format-assertion",
+        )
+    }
   }
 }

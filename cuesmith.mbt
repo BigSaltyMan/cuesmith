@@ -131,6 +131,7 @@ pub fn vet_json_schema(
   tags~ : Map[String, String?] = Map([]),
   external_resources? : Map[String, String],
   assert_content~ : Bool = false,
+  assert_format~ : Bool = false,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
   let cfg = @builtins.default_eval_config(limits?, tags~)
   @codec.vet_json_schema_with_config(
@@ -141,6 +142,7 @@ pub fn vet_json_schema(
     is_yaml_data~,
     external_resources?,
     assert_content~,
+    assert_format~,
   )
 }
 

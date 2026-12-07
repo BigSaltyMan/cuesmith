@@ -83,6 +83,7 @@ fn validate_schema_for_direct_eval(
   budget : @eval.EvalBudget,
   store : SchemaResourceStore,
   assert_content~ : Bool = false,
+  assert_format~ : Bool = false,
 ) -> ValidatedDirectSchema raise SchemaError {
   let root = parse_strict_json_schema_no_byte_check(schema_json, budget)
   let (dialect, vocab) = resolve_root_dialect_and_vocab_in(store, root, budget)
@@ -101,10 +102,12 @@ fn validate_schema_for_direct_eval(
     dummy_aliases,
     vocab~,
     validate_only=true,
+    direct_eval_mode=true,
     allow_unevaluated=true,
     allow_content=true,
     allow_draft07_content=assert_content,
     assert_content~,
+    assert_format~,
     resources_indexed=true,
   )
   let root_res_uri = resolve_owning_resource_in(store, "", [])
@@ -424,6 +427,7 @@ priv struct DirectSchemaEvaluator {
   active_evals : Map[String, Bool]
   regex_cache : Map[String, @eval.CompiledRegex]
   assert_content : Bool
+  assert_format : Bool
   mut content_depth : Int32
 }
 
@@ -432,6 +436,7 @@ fn DirectSchemaEvaluator::new(
   schema : ValidatedDirectSchema,
   budget : @eval.EvalBudget,
   assert_content~ : Bool = false,
+  assert_format~ : Bool = false,
 ) -> DirectSchemaEvaluator {
   {
     store: schema.store,
@@ -443,6 +448,7 @@ fn DirectSchemaEvaluator::new(
     active_evals: Map([]),
     regex_cache: Map([]),
     assert_content,
+    assert_format,
     content_depth: 0,
   }
 }
@@ -768,6 +774,46 @@ fn DirectSchemaEvaluator::eval_string_keywords(
           )
         }
       }
+      _ => ()
+    }
+  }
+  let format_asserting = self.current_vocab.format_assertion ||
+    (
+      self.assert_format &&
+      (self.current_dialect == Draft07 || self.current_vocab.format_annotation)
+    )
+  if format_asserting {
+    match index.get("format") {
+      Some(JString(fmt_name, fmt_sp)) =>
+        if is_unimplemented_idna_format(fmt_name) {
+          raise SchemaError(
+            js_error_at(
+              push_path(schema_path, "format"),
+              InvalidArg,
+              "format assertion for `\{fmt_name}` requires IDNA 2008 / UTS #46 tables (scheduled for Wave 9); default annotation-only mode accepts it without assertion",
+              span=fmt_sp,
+            ),
+          )
+        } else {
+          match
+            validate_json_schema_format(
+              fmt_name,
+              s,
+              self.current_dialect,
+              self.budget,
+            ) {
+            Ok(_) => ()
+            Err(reason) =>
+              errs.push(
+                js_error_at(
+                  instance_path,
+                  ValueConflict,
+                  "string does not match format `\{fmt_name}`: \{reason}",
+                  span~,
+                ),
+              )
+          }
+        }
       _ => ()
     }
   }
@@ -2112,6 +2158,7 @@ fn eval_json_schema_direct_with_annotations(
   is_yaml_data~ : Bool = false,
   external_resources? : Map[String, String],
   assert_content~ : Bool = false,
+  assert_format~ : Bool = false,
 ) -> Result[(@eval.Value, EvalAnnotations), Array[@eval.CueError]] {
   if !is_valid_cue_def_name(def_name) {
     return Err([
@@ -2144,6 +2191,7 @@ fn eval_json_schema_direct_with_annotations(
     budget,
     store,
     assert_content~,
+    assert_format~,
   ) catch {
     SchemaError(err) => return Err([err])
   }
@@ -2174,7 +2222,12 @@ fn eval_json_schema_direct_with_annotations(
     }
     (jnode, v)
   }
-  let evaluator = DirectSchemaEvaluator::new(validated, budget, assert_content~)
+  let evaluator = DirectSchemaEvaluator::new(
+    validated,
+    budget,
+    assert_content~,
+    assert_format~,
+  )
   try {
     match evaluator.eval_subschema(validated.root, [], instance_node, []) {
       Ok(ann) => Ok((eval_val, ann))
@@ -2194,6 +2247,7 @@ fn eval_json_schema_direct(
   is_yaml_data~ : Bool = false,
   external_resources? : Map[String, String],
   assert_content~ : Bool = false,
+  assert_format~ : Bool = false,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
   match
     eval_json_schema_direct_with_annotations(
@@ -2204,6 +2258,7 @@ fn eval_json_schema_direct(
       is_yaml_data~,
       external_resources?,
       assert_content~,
+      assert_format~,
     ) {
     Ok((v, _)) => Ok(v)
     Err(errs) => Err(errs)

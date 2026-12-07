@@ -558,6 +558,7 @@ test "Wave 7 offline $schema resolution, Draft2020VocabSet defaults, cycle detec
 
   let def20 = default_draft2020_vocab_set()
   assert_false(def20.is_custom)
+  assert_false(def20.format_assertion)
   assert_true(
     def20.core &&
     def20.applicator &&
@@ -569,6 +570,7 @@ test "Wave 7 offline $schema resolution, Draft2020VocabSet defaults, cycle detec
   )
   let def07 = default_draft07_vocab_set()
   assert_false(def07.is_custom)
+  assert_false(def07.format_assertion)
   assert_true(
     def07.core &&
     def07.applicator &&
@@ -689,10 +691,27 @@ test "Wave 7 offline $schema resolution, Draft2020VocabSet defaults, cycle detec
     Ok(_) => fail("expected CycleError for cyclic $schema")
   }
 
+  // Core §8.1.2: presence of recognized vocabularies enables them even with `false`
+  for
+    fmt_uri in [
+      "https://example.com/fmt-true.json", "https://example.com/fmt-false.json",
+    ] {
+    let (df, vf) = resolve_dialect_and_vocab_in(
+      store,
+      fmt_uri,
+      ["$schema"],
+      dummy_span,
+      budget,
+      [],
+    )
+    assert_true(df == Draft2020_12)
+    assert_true(vf.is_custom && vf.core && vf.format_assertion)
+    assert_false(vf.validation || vf.format_annotation || vf.applicator)
+  }
+
   // Fail-closed InvalidArg cases
   for
     bad_uri in [
-      "https://example.com/fmt-true.json", "https://example.com/fmt-false.json",
       "https://example.com/no-core.json", "https://example.com/false-core.json",
       "https://example.com/req-unknown.json", "https://example.com/bool-meta.json",
       "https://example.com/d7-vocab.json", "file:///etc/passwd", "https://example.com/unmapped.json",
@@ -714,5 +733,386 @@ test "Wave 7 offline $schema resolution, Draft2020VocabSet defaults, cycle detec
       Err(SchemaError(e)) => assert_eq(e.kind, InvalidArg)
       Ok(_) => fail("expected InvalidArg for `\{bad_uri}`")
     }
+  }
+}
+
+///|
+test "Wave 8 pure-MoonBit format validators, Draft-07 vs 2020-12, IDNA guard, and budget" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+
+  // IDNA Wave 9 boundary
+  for f in ["hostname", "idn-hostname", "idn-email"] {
+    assert_true(is_unimplemented_idna_format(f))
+  }
+  for
+    f in [
+      "date", "time", "date-time", "duration", "uuid", "ipv4", "ipv6", "email", "uri",
+      "uri-reference", "iri", "iri-reference", "uri-template", "json-pointer", "relative-json-pointer",
+      "regex", "unknown",
+    ] {
+    assert_false(is_unimplemented_idna_format(f))
+  }
+
+  // Unknown formats pass through
+  assert_true(
+    validate_json_schema_format("custom-fmt", "anything", Draft2020_12, budget)
+    is Ok(_),
+  )
+
+  // date
+  for
+    ok_d in [
+      "2024-02-29", "2000-02-29", "0000-01-01", "9999-12-31", "1582-10-10",
+    ] {
+    assert_true(
+      validate_json_schema_format("date", ok_d, Draft2020_12, budget) is Ok(_),
+    )
+  }
+  for
+    bad_d in [
+      "2023-02-29", "1900-02-29", "2024-04-31", "2024-13-01", "2024-00-10", "2024-01-00",
+      "24-01-01", "2024-01-01\n", " 2024-01-01", "٢٠٢٤-٠١-٠١", "2024/01/01",
+    ] {
+    assert_true(
+      validate_json_schema_format("date", bad_d, Draft2020_12, budget) is Err(_),
+    )
+  }
+
+  // time (including leap second UTC 23:59)
+  for
+    ok_t in [
+      "00:00:00Z", "23:59:59z", "12:34:56.789+02:30", "23:59:60Z", "23:59:60+00:00",
+      "23:59:60-00:00", "00:59:60+01:00", "15:59:60-08:00",
+    ] {
+    assert_true(
+      validate_json_schema_format("time", ok_t, Draft2020_12, budget) is Ok(_),
+    )
+  }
+  for
+    bad_t in [
+      "22:59:60Z", "23:58:60Z", "12:00:00", "12:00:00.Z", "12:00:00,5Z", "24:00:00Z",
+      "12:60:00Z", "12:00:61Z", "12:00:00+24:00", "12:00:00+00:60", "12:00:00Z\n",
+    ] {
+    assert_true(
+      validate_json_schema_format("time", bad_t, Draft2020_12, budget) is Err(_),
+    )
+  }
+
+  // date-time
+  for
+    ok_dt in [
+      "2024-02-29T23:59:60Z", "2024-02-29t00:59:60+01:00", "1582-10-10T00:00:00-05:00",
+    ] {
+    assert_true(
+      validate_json_schema_format("date-time", ok_dt, Draft2020_12, budget)
+      is Ok(_),
+    )
+  }
+  for
+    bad_dt in [
+      "2024-02-29 12:00:00Z", "2023-02-29T12:00:00Z", "2024-02-29T22:59:60Z", "2024-02-29T12:00:00",
+    ] {
+    assert_true(
+      validate_json_schema_format("date-time", bad_dt, Draft2020_12, budget)
+      is Err(_),
+    )
+  }
+
+  // duration (Draft 2020-12 strict; Draft-07 unknown pass-through)
+  for
+    ok_dur in [
+      "P1Y", "P1Y2M", "P1Y2M3D", "P1Y2M3DT4H5M6S", "P1Y2MT4H", "P1YT4H", "PT1H2M3S",
+      "PT1000000000000000000000000S", "P4W",
+    ] {
+    assert_true(
+      validate_json_schema_format("duration", ok_dur, Draft2020_12, budget)
+      is Ok(_),
+    )
+  }
+  for
+    bad_dur in [
+      "P", "PT", "P1DT", "P1.5D", "PT1,5S", "-P1D", "+P1D", "P1Y2D", "PT1H2S", "P1WT1H",
+      "P0Y1W", "p1d", "P1D ",
+    ] {
+    assert_true(
+      validate_json_schema_format("duration", bad_dur, Draft2020_12, budget)
+      is Err(_),
+    )
+    assert_true(
+      validate_json_schema_format("duration", bad_dur, Draft07, budget) is Ok(_),
+    )
+  }
+
+  // uuid (Draft 2020-12 strict; Draft-07 unknown pass-through)
+  assert_true(
+    validate_json_schema_format(
+      "uuid",
+      "f81d4fae-7dec-11d0-a765-00a0c91e6bf6",
+      Draft2020_12,
+      budget,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    validate_json_schema_format(
+      "uuid",
+      "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+      Draft2020_12,
+      budget,
+    )
+    is Ok(_),
+  )
+  for
+    bad_u in [
+      "f81d4fae-7dec-11d0-a765-00a0c91e6bf", "f81d4fae7dec11d0a76500a0c91e6bf6",
+      "g81d4fae-7dec-11d0-a765-00a0c91e6bf6", "f81d4fae-7dec-11d0-a765-00a0c91e6bf6\n",
+    ] {
+    assert_true(
+      validate_json_schema_format("uuid", bad_u, Draft2020_12, budget) is Err(_),
+    )
+    assert_true(
+      validate_json_schema_format("uuid", bad_u, Draft07, budget) is Ok(_),
+    )
+  }
+
+  // ipv4 & ipv6
+  for ok_4 in ["0.0.0.0", "255.255.255.255", "192.168.0.1"] {
+    assert_true(
+      validate_json_schema_format("ipv4", ok_4, Draft2020_12, budget) is Ok(_),
+    )
+  }
+  for
+    bad_4 in [
+      "01.0.0.1", "00.0.0.0", "256.0.0.1", "1.2.3", "1.2.3.4.5", "1.2.3.", ".1.2.3",
+      "1.2.3.4\n",
+    ] {
+    assert_true(
+      validate_json_schema_format("ipv4", bad_4, Draft2020_12, budget) is Err(_),
+    )
+  }
+  for
+    ok_6 in [
+      "::", "::1", "1::", "2001:0db8:85a3:0000:0000:8a2e:0370:7334", "::ffff:192.0.2.128",
+      "1:2:3:4:5::1.2.3.4", "0:0:0:0:0:0:192.168.1.1",
+    ] {
+    assert_true(
+      validate_json_schema_format("ipv6", ok_6, Draft2020_12, budget) is Ok(_),
+    )
+  }
+  for
+    bad_6 in [
+      "1:2:3:4:5:6:7:8::", "1:2:3:4:5:6::1.2.3.4", ":::", "1::2::3", "[::1]", "fe80::1%eth0",
+      "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "12345::1", "::0192.0.2.1",
+    ] {
+    assert_true(
+      validate_json_schema_format("ipv6", bad_6, Draft2020_12, budget) is Err(_),
+    )
+  }
+
+  // email
+  for
+    ok_e in [
+      "user@example.com", "a.b+c@sub-1.example.com", "user@localhost", "user@255.255.255.255",
+      "\"\"@example.com", "\"foo@bar\"@example.com", "\"a\\ b\"@example.com", "user@[192.0.2.1]",
+      "user@[IPv6:2001:db8::1]", "user@[ipv6:::1]",
+    ] {
+    assert_true(
+      validate_json_schema_format("email", ok_e, Draft2020_12, budget) is Ok(_),
+    )
+  }
+  for
+    bad_e in [
+      ".a@b.com", "a.@b.com", "a..b@b.com", "@b.com", "a@", "a@-b.com", "a@b-.com",
+      "a@b..c", "a@[999.0.0.1]", "a@[IPv6:bad]", "üser@example.com", "a@b.com\n",
+    ] {
+    assert_true(
+      validate_json_schema_format("email", bad_e, Draft2020_12, budget)
+      is Err(_),
+    )
+  }
+
+  // uri, uri-reference, iri, iri-reference, uri-template
+  for
+    ok_u in [
+      "https://example.com:8080/a/b?x=1&y=2#frag", "http://[::1]:80/a", "http://[v1.fe80::a+en1]/",
+      "http://087.10.0.1/", "http://999.999.999.999/", "urn:isbn:0451450523", "http://example.com:",
+    ] {
+    assert_true(
+      validate_json_schema_format("uri", ok_u, Draft2020_12, budget) is Ok(_),
+    )
+    assert_true(
+      validate_json_schema_format("uri-reference", ok_u, Draft2020_12, budget)
+      is Ok(_),
+    )
+  }
+  for
+    bad_uri in [
+      "//example.com/a", "/a/b", "./a:b", "foo/bar:baz", "?q=1", "#frag", "",
+    ] {
+    assert_true(
+      validate_json_schema_format("uri", bad_uri, Draft2020_12, budget)
+      is Err(_),
+    )
+    assert_true(
+      validate_json_schema_format(
+        "uri-reference",
+        bad_uri,
+        Draft2020_12,
+        budget,
+      )
+      is Ok(_),
+    )
+  }
+  for
+    bad_uriref in [
+      "123:bar", ":bar", "http://[::1", "http://example.com/[a]", "http://example.com/a\\b",
+      "http://example.com/a%2G", "http://example.com/café",
+    ] {
+    assert_true(
+      validate_json_schema_format(
+        "uri-reference",
+        bad_uriref,
+        Draft2020_12,
+        budget,
+      )
+      is Err(_),
+    )
+  }
+  assert_true(
+    validate_json_schema_format(
+      "iri",
+      "https://例え.jp/café?q=π\u{E000}#sec",
+      Draft2020_12,
+      budget,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    validate_json_schema_format(
+      "iri",
+      "https://example.com/\u{E000}",
+      Draft2020_12,
+      budget,
+    )
+    is Err(_),
+  )
+  assert_true(
+    validate_json_schema_format(
+      "iri-reference",
+      "//例え.jp/パス?q=\u{E000}",
+      Draft2020_12,
+      budget,
+    )
+    is Ok(_),
+  )
+  for
+    ok_tpl in [
+      "", "https://example.com/users/{id}/profile's", "{+path:10,x*}", "{#var_1.sub}",
+      "{.list*}", "{/a%20b}", "{;x,y:9999}", "{?a,b}", "{&a}", "https://example.com/\u{E000}{x}",
+    ] {
+    assert_true(
+      validate_json_schema_format("uri-template", ok_tpl, Draft2020_12, budget)
+      is Ok(_),
+    )
+  }
+  for
+    bad_tpl in [
+      "{}", "{=x}", "{,x}", "{!x}", "{@x}", "{|x}", "{x:0}", "{x:01}", "{x:10000}",
+      "{x:1*}", "{x*y}", "{+.x}", "{..x}", "{x.}", "{x..y}", "{x,}", "{{x}}", "{x",
+      "x}", "a\"b", "a%2G",
+    ] {
+    if !(validate_json_schema_format(
+        "uri-template",
+        bad_tpl,
+        Draft2020_12,
+        budget,
+      )
+      is Err(_)) {
+      fail("expected Err for uri-template `\{bad_tpl}`")
+    }
+  }
+
+  // json-pointer & relative-json-pointer
+  for ok_jp in ["", "/", "/a/b", "/a~0b/c~1d", "/café"] {
+    assert_true(
+      validate_json_schema_format("json-pointer", ok_jp, Draft2020_12, budget)
+      is Ok(_),
+    )
+  }
+  for bad_jp in ["a", "~/a", "/~", "/~2"] {
+    assert_true(
+      validate_json_schema_format("json-pointer", bad_jp, Draft2020_12, budget)
+      is Err(_),
+    )
+  }
+  for
+    ok_rjp in [
+      "0", "1/a/b", "0#", "12#", "3/a~0b~1c", "999999999999999999999999/0",
+    ] {
+    assert_true(
+      validate_json_schema_format(
+        "relative-json-pointer",
+        ok_rjp,
+        Draft2020_12,
+        budget,
+      )
+      is Ok(_),
+    )
+  }
+  for bad_rjp in ["", "01", "-1", "+1", "0#a", "0a", "1/~2"] {
+    assert_true(
+      validate_json_schema_format(
+        "relative-json-pointer",
+        bad_rjp,
+        Draft2020_12,
+        budget,
+      )
+      is Err(_),
+    )
+  }
+
+  // regex
+  for
+    ok_rx in [
+      "", "|", "a|b", "^foo.*bar$", "a*?", "a+?", "a??", "a{3}", "a{3,}", "a{3,5}?",
+      "[]", "[^]", "[a-z]", "[a-z-0]", "[-a]", "[a-]", "[\\b-\\n]", "[\\x61-\\x7a]",
+      "[\\u{10}-\\u{20}]", "(abc)", "(?:abc)", "(?=a)", "(?!a)", "(?<=a)", "(?<!a)",
+      "(?<name>a)\\k<name>", "\\k<name>", "\\cA", "\\cz", "\\x41", "\\u0041", "\\u{1F600}",
+      "\\p{Letter}", "\\P{ASCII}", "\\p{Emoji}", "\\p{Script=Latin}", "\\d\\D\\s\\S\\w\\W\\b\\B\\f\\n\\r\\t\\v\\0",
+      "(a)\\1", "a\\/b",
+    ] {
+    assert_true(
+      validate_json_schema_format("regex", ok_rx, Draft2020_12, budget) is Ok(_),
+    )
+  }
+  let deep_rx = String::make(130, '(') + "a" + String::make(130, ')')
+  for
+    bad_rx in [
+      "*a", "+a", "?a", "{1,2}", "a**", "a{2,1}", "a{", "a}", "a]", "^*", "\\b*",
+      "(?=a)*", "a\\", "(abc", "abc)", "[abc", "[z-a]", "[\\d-a]", "(?P<name>a)",
+      "(?P=name)", "(?#comment)", "(?i)a", "(?ims:a)", "\\a", "\\01", "\\1", "\\c1",
+      "\\x4", "\\u123", "\\u{}", "\\u{110000}", "\\p{}", "\\p{^L}", "\\p{Latin}",
+      "(?<>a)", "(?<1a>a)", "(?<a>x)\\k<b>", deep_rx,
+    ] {
+    assert_true(
+      validate_json_schema_format("regex", bad_rx, Draft2020_12, budget)
+      is Err(_),
+    )
+  }
+
+  // EvalBudget exhaustion under tiny step limit
+  let tiny_budget = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 2,
+  })
+  let long_dur = "P" + String::make(500, '1') + "D"
+  let b_res : Result[Result[Unit, String], SchemaError] = Ok(
+    validate_json_schema_format("duration", long_dur, Draft2020_12, tiny_budget),
+  ) catch {
+    e => Err(e)
+  }
+  match b_res {
+    Err(SchemaError(e)) => assert_eq(e.kind, ResourceLimit)
+    _ => fail("expected ResourceLimit under tiny EvalBudget")
   }
 }

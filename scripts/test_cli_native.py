@@ -3288,7 +3288,10 @@ def test_custom_schema_vocab_fail_closed(binary: Path, tmp: Path) -> None:
     assert p_ri.returncode == 1, p_ri.stderr
     assert len(p_ri.stderr) > 0
 
-    # (d) Custom meta-schema declaring vocab/format-assertion (`true` and `false`) -> exit 1
+    # (d) Custom meta-schema declaring vocab/format-assertion (`true` and `false`):
+    #     vet executes format-assertion (0 valid, 1 ValueConflict invalid); lossless import-schema stays exit 1
+    bad_email_data = wdir / "bad_email.json"
+    bad_email_data.write_text('"not-an-email"\n', encoding="utf-8")
     for flag_val in (True, False):
         tag = "true" if flag_val else "false"
         fmt_uri = f"http://example.com/meta/fmt-assert-{tag}.json"
@@ -3308,13 +3311,19 @@ def test_custom_schema_vocab_fail_closed(binary: Path, tmp: Path) -> None:
         )
         fmt_sch = wdir / f"fmt_{tag}.schema.json"
         fmt_sch.write_text(json.dumps({"$schema": fmt_uri, "format": "email"}), encoding="utf-8")
-        p_fmv = run_cli(
+        p_fmv_ok = run_cli(
             binary,
             ["vet", "--json", "--schema-resource", f"{fmt_uri}={fmt_meta}", str(fmt_sch), str(ok_data)],
             cwd=wdir,
         )
-        assert p_fmv.returncode == 1, p_fmv.stderr
-        assert json.loads(p_fmv.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+        assert p_fmv_ok.returncode == 0, p_fmv_ok.stderr
+        p_fmv_bad = run_cli(
+            binary,
+            ["vet", "--json", "--schema-resource", f"{fmt_uri}={fmt_meta}", str(fmt_sch), str(bad_email_data)],
+            cwd=wdir,
+        )
+        assert p_fmv_bad.returncode == 1, p_fmv_bad.stderr
+        assert json.loads(p_fmv_bad.stdout.decode("utf-8"))["errors"][0]["kind"] == "ValueConflict"
         p_fmi = run_cli(
             binary,
             ["import-schema", "--schema-resource", f"{fmt_uri}={fmt_meta}", str(fmt_sch)],
@@ -3334,7 +3343,7 @@ def wave7_custom_schema_vocab_e2e_checks(cuesmith_exe: Path | str) -> None:
             p.write_bytes(json.dumps(val, ensure_ascii=False).encode("utf-8"))
             return p
 
-        # 1. metaschema-no-validation style: applicator=true, core=true, validation=false
+        # 1. metaschema-no-validation style: applicator=true, core=true (validation omitted per Core §8.1.2)
         no_val_uri = "http://localhost:1234/draft2020-12/metaschema-no-validation.json"
         no_val_meta = write_json(
             "metaschema-no-validation.json",
@@ -3344,7 +3353,6 @@ def wave7_custom_schema_vocab_e2e_checks(cuesmith_exe: Path | str) -> None:
                 "$vocabulary": {
                     "https://json-schema.org/draft/2020-12/vocab/core": True,
                     "https://json-schema.org/draft/2020-12/vocab/applicator": True,
-                    "https://json-schema.org/draft/2020-12/vocab/validation": False,
                 },
             },
         )
@@ -3496,6 +3504,215 @@ def wave7_custom_schema_vocab_e2e_checks(cuesmith_exe: Path | str) -> None:
     print("PASS wave7_custom_schema_vocab_e2e_checks")
 
 
+def test_format_assertion_guardrails(binary: Path, tmp: Path) -> None:
+    wdir = tmp / "format_assertion_guardrails"
+    wdir.mkdir(parents=True, exist_ok=True)
+    p_help = run_cli(binary, ["help", "vet"], cwd=wdir)
+    assert p_help.returncode == 0, p_help.stderr
+    assert b"--format-assertion" in p_help.stdout, p_help.stdout
+
+    schema_cue = wdir / "schema.cue"
+    schema_cue.write_text("x: string\n", encoding="utf-8")
+    data_cue = wdir / "data.cue"
+    data_cue.write_text('x: "ok"\n', encoding="utf-8")
+    schema_json = wdir / "schema.json"
+    schema_json.write_text('{"type":"string"}\n', encoding="utf-8")
+    data_json = wdir / "data.json"
+    data_json.write_text('"ok"\n', encoding="utf-8")
+    oa_yaml = wdir / "oa.yaml"
+    oa_yaml.write_text(
+        "openapi: '3.1.0'\ncomponents:\n  schemas:\n    A:\n      type: string\n",
+        encoding="utf-8",
+    )
+
+    pkg_dir = wdir / "pkg_mod"
+    (pkg_dir / "cue.mod").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "cue.mod" / "module.cue").write_text(
+        'module: "example.com/app@v0"\nlanguage: {\n\tversion: "v0.9.0"\n}\n',
+        encoding="utf-8",
+    )
+    (pkg_dir / "app").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "app" / "main.cue").write_text("package app\nx: 1\n", encoding="utf-8")
+
+    exit2_cases = [
+        ["vet", "--format-assertion=foo", str(schema_json), str(data_json)],
+        ["vet", "--format-assertion=true", str(schema_json), str(data_json)],
+        ["vet", "--format-assertion"],
+        ["vet", "--format-assertion", str(schema_json)],
+        ["vet", "--format-assertion", str(schema_cue), str(data_cue)],
+        ["vet", "--format-assertion", str(schema_cue), str(data_json)],
+        ["vet", "--format-assertion", str(schema_json), str(data_cue)],
+        ["vet", "--schema-format", "cue", "--format-assertion"],
+        [
+            "vet",
+            "--schema-format",
+            "cue",
+            "--format-assertion",
+            str(schema_json),
+            str(data_json),
+        ],
+        ["vet", "--schema-format", "openapi", "--format-assertion"],
+        [
+            "vet",
+            "--schema-format",
+            "openapi",
+            "--format-assertion",
+            str(oa_yaml),
+            str(data_json),
+        ],
+        ["vet", "--format-assertion", str(oa_yaml), str(data_json)],
+        [
+            "vet",
+            "--format-assertion",
+            "--content-assertion",
+            str(oa_yaml),
+            str(data_json),
+        ],
+        [
+            "vet",
+            "--format-assertion",
+            "--content-assertion",
+            str(schema_cue),
+            str(data_json),
+        ],
+        ["vet", "--format-assertion", "--content-assertion", str(schema_json)],
+        ["vet", "--format-assertion", str(pkg_dir / "app"), str(data_json)],
+        ["import-schema", "--format-assertion", str(schema_json)],
+    ]
+    for args in exit2_cases:
+        p = run_cli(binary, args, cwd=wdir)
+        assert p.returncode == 2, (
+            f"expected exit 2 for {args}, got {p.returncode}\nstdout={p.stdout}\nstderr={p.stderr}"
+        )
+        assert len(p.stderr) > 0, f"expected stderr for {args}"
+
+
+def wave8_format_assertion_e2e_checks(cuesmith_exe: Path | str) -> None:
+    exe = Path(cuesmith_exe)
+    d20_dialect = "https://json-schema.org/draft/2020-12/schema"
+    d07_dialect = "http://json-schema.org/draft-07/schema#"
+    with tempfile.TemporaryDirectory(prefix="cuesmith_wave8_format_") as td:
+        wdir = Path(td)
+        def write_json(name: str, val: object) -> Path:
+            p = wdir / name
+            p.write_bytes(json.dumps(val, ensure_ascii=False).encode("utf-8"))
+            return p
+        # 1. --format-assertion valid vs invalid across supported formats vs default annotation-only
+        format_vectors = [
+            ("date", "2026-12-07", "2026-02-29"),
+            ("time", "23:59:60Z", "23:59:60+01:00"),
+            ("date-time", "2026-12-07T10:00:00Z", "2026-12-07 10:00:00Z"),
+            ("duration", "P1Y2M3DT4H5M6S", "P1Y2D"),
+            ("uuid", "f81d4fae-7dec-11d0-a765-00a0c91e6bf6", "f81d4fae-7dec-11d0-a765-00a0c91e6bfg"),
+            ("ipv4", "192.0.2.1", "01.0.0.1"),
+            ("ipv6", "2001:db8::192.0.2.1", "1:2:3:4:5:6:7:8::"),
+            ("email", '"user.name"@example.com', "user..name@example.com"),
+            ("uri", "https://example.com/a?b=1#c", "/relative/path"),
+            ("uri-reference", "/relative/path?x=1#frag", "http://example.com/bad\\path"),
+            ("iri", "https://example.com/caf\u00e9", "not-an-iri"),
+            ("iri-reference", "/caf\u00e9?q=1", "/bad<char>"),
+            ("uri-template", "https://example.com/{id}/items{?q*,lang:2}", "https://example.com/{bad:0}"),
+            ("json-pointer", "/foo~1bar/0", "no-leading-slash"),
+            ("relative-json-pointer", "1/foo~0bar", "01/foo"),
+            ("regex", "^(?<word>[a-z]+)$", "(?P<word>[a-z]+)"),
+        ]
+        for fmt_name, ok_val, bad_val in format_vectors:
+            sch = write_json(f"fmt_{fmt_name}.schema.json", {"$schema": d20_dialect, "format": fmt_name})
+            ok_df = write_json(f"fmt_{fmt_name}_ok.json", ok_val)
+            bad_df = write_json(f"fmt_{fmt_name}_bad.json", bad_val)
+            p_def = run_cli(exe, ["vet", str(sch), str(bad_df)], cwd=wdir)
+            assert p_def.returncode == 0, f"default mode rejected {fmt_name}: {p_def.stderr}"
+            p_ok = run_cli(exe, ["vet", "--format-assertion", str(sch), str(ok_df)], cwd=wdir)
+            assert p_ok.returncode == 0, f"--format-assertion rejected valid {fmt_name}: {p_ok.stderr}"
+            p_bad = run_cli(exe, ["vet", "--format-assertion", "--json", str(sch), str(bad_df)], cwd=wdir)
+            assert p_bad.returncode == 1, f"--format-assertion accepted invalid {fmt_name}"
+            out_bad = json.loads(p_bad.stdout.decode("utf-8"))
+            assert out_bad["errors"][0]["kind"] == "ValueConflict", out_bad
+        # Draft-07 unknown format pass-through for duration and uuid under --format-assertion
+        for d07_fmt in ("duration", "uuid"):
+            d07_sch = write_json(f"d07_{d07_fmt}.schema.json", {"$schema": d07_dialect, "format": d07_fmt})
+            any_str = write_json(f"d07_{d07_fmt}_any.json", "not-a-2020-12-format")
+            p_d07 = run_cli(exe, ["vet", "--format-assertion", str(d07_sch), str(any_str)], cwd=wdir)
+            assert p_d07.returncode == 0, p_d07.stderr
+        # 2. vocab/format-assertion (true and false) direct vet vs import-schema fail-closed
+        ok_email = write_json("ok_email.json", "user@example.com")
+        bad_email = write_json("bad_email.json", "not-an-email")
+        for flag_val in (True, False):
+            tag = "true" if flag_val else "false"
+            meta_uri = f"http://example.com/meta/wave8-fmt-{tag}.json"
+            meta_path = write_json(
+                f"wave8_meta_{tag}.json",
+                {
+                    "$schema": d20_dialect,
+                    "$id": meta_uri,
+                    "$vocabulary": {
+                        "https://json-schema.org/draft/2020-12/vocab/core": True,
+                        "https://json-schema.org/draft/2020-12/vocab/format-assertion": flag_val,
+                    },
+                },
+            )
+            v_sch = write_json(f"wave8_sch_{tag}.json", {"$schema": meta_uri, "format": "email"})
+            p_v_ok = run_cli(
+                exe,
+                ["vet", "--schema-resource", f"{meta_uri}={meta_path}", str(v_sch), str(ok_email)],
+                cwd=wdir,
+            )
+            assert p_v_ok.returncode == 0, p_v_ok.stderr
+            p_v_bad = run_cli(
+                exe,
+                ["vet", "--json", "--schema-resource", f"{meta_uri}={meta_path}", str(v_sch), str(bad_email)],
+                cwd=wdir,
+            )
+            assert p_v_bad.returncode == 1, p_v_bad.stdout
+            assert json.loads(p_v_bad.stdout.decode("utf-8"))["errors"][0]["kind"] == "ValueConflict"
+            p_imp = run_cli(
+                exe,
+                ["import-schema", "--schema-resource", f"{meta_uri}={meta_path}", str(v_sch)],
+                cwd=wdir,
+            )
+            assert p_imp.returncode == 1, p_imp.stdout
+            assert "vocab/format-assertion" in p_imp.stderr.decode("utf-8", errors="replace")
+        # 3. --format-assertion + --content-assertion composability
+        combo_sch = write_json(
+            "combo.schema.json",
+            {
+                "$schema": d20_dialect,
+                "type": "object",
+                "properties": {
+                    "when": {"type": "string", "format": "date"},
+                    "payload": {
+                        "type": "string",
+                        "contentEncoding": "base64",
+                        "contentMediaType": "application/json",
+                        "contentSchema": {
+                            "type": "object",
+                            "required": ["id"],
+                            "properties": {"id": {"type": "integer"}},
+                        },
+                    },
+                },
+            },
+        )
+        ok_b64 = base64.b64encode(b'{"id": 1}').decode("ascii")
+        combo_ok = write_json("combo_ok.json", {"when": "2026-12-07", "payload": ok_b64})
+        combo_bad_fmt = write_json("combo_bad_fmt.json", {"when": "2026-02-29", "payload": ok_b64})
+        combo_bad_cnt = write_json("combo_bad_cnt.json", {"when": "2026-12-07", "payload": "not-base64!"})
+        assert run_cli(exe, ["vet", "--format-assertion", "--content-assertion", str(combo_sch), str(combo_ok)], cwd=wdir).returncode == 0
+        assert run_cli(exe, ["vet", "--content-assertion", str(combo_sch), str(combo_bad_fmt)], cwd=wdir).returncode == 0
+        assert run_cli(exe, ["vet", "--format-assertion", "--content-assertion", str(combo_sch), str(combo_bad_fmt)], cwd=wdir).returncode == 1
+        assert run_cli(exe, ["vet", "--format-assertion", str(combo_sch), str(combo_bad_cnt)], cwd=wdir).returncode == 0
+        assert run_cli(exe, ["vet", "--format-assertion", "--content-assertion", str(combo_sch), str(combo_bad_cnt)], cwd=wdir).returncode == 1
+        # 4. Fail-closed IDNA 2008 boundary (hostname, idn-hostname, idn-email)
+        idna_df = write_json("idna_sample.json", "example.com")
+        for idna_fmt in ("hostname", "idn-hostname", "idn-email"):
+            idna_sch = write_json(f"idna_{idna_fmt}.schema.json", {"$schema": d20_dialect, "format": idna_fmt})
+            assert run_cli(exe, ["vet", str(idna_sch), str(idna_df)], cwd=wdir).returncode == 0
+            p_idna = run_cli(exe, ["vet", "--format-assertion", "--json", str(idna_sch), str(idna_df)], cwd=wdir)
+            assert p_idna.returncode == 1, p_idna.stdout
+            assert json.loads(p_idna.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+    print("PASS wave8_format_assertion_e2e_checks")
+
+
 def main() -> int:
     binary = build_native_cli()
     exe = binary
@@ -3516,6 +3733,7 @@ def main() -> int:
         test_schema_resource_maps,
         test_regex_fail_closed,
         test_content_assertion_guardrails,
+        test_format_assertion_guardrails,
         test_custom_schema_vocab_fail_closed,
     ]
     with tempfile.TemporaryDirectory(prefix="cuesmith_cli_e2e_") as td:
@@ -3526,6 +3744,7 @@ def main() -> int:
     wave5_ecmascript_regex_e2e_checks(binary)
     wave6_content_keywords_e2e_checks(binary)
     wave7_custom_schema_vocab_e2e_checks(binary)
+    wave8_format_assertion_e2e_checks(binary)
     print(f"ALL {len(tests)} E2E TEST GROUPS PASSED ({binary})")
     return 0
 
