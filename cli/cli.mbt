@@ -1968,14 +1968,18 @@ fn struct_looks_like_json_schema(s : @eval.StructValue) -> Bool {
       "$schema"
       | "$defs"
       | "definitions"
+      | "$dynamicAnchor"
+      | "$dynamicRef"
       | "properties"
       | "patternProperties"
       | "additionalProperties"
+      | "unevaluatedProperties"
       | "propertyNames"
       | "dependentRequired"
       | "dependentSchemas"
       | "dependencies"
       | "prefixItems"
+      | "unevaluatedItems"
       | "minContains"
       | "maxContains"
       | "allOf"
@@ -2058,6 +2062,133 @@ fn finish_vet(
   } else {
     2
   }
+}
+
+///|
+fn all_items_json_or_yaml(
+  data_loaded : Array[LoadedInput],
+  start_idx : Int32,
+) -> Bool {
+  for i in start_idx..<data_loaded.length() {
+    match data_loaded[i].spec.kind {
+      Json | Yaml => ()
+      Cue => return false
+    }
+  }
+  true
+}
+
+///|
+fn vet_direct_json_schema(
+  io : CliIo,
+  json_out : Bool,
+  schema_item : LoadedInput,
+  data_loaded : Array[LoadedInput],
+  all_errs : Array[VetError],
+  has_io_err : Bool,
+  limits : @eval.EvalLimits,
+) -> Int32 {
+  let jsrc = if schema_item.spec.kind == Yaml {
+    let json_res : Result[String, Array[@eval.CueError]] = match
+      @codec.parse_yaml_value(schema_item.content, limits~) {
+      Ok(yv) => @codec.export_json_value(yv, limits~)
+      Err(errs) => Err(errs)
+    }
+    match json_res {
+      Ok(s) => s
+      Err(errs) => {
+        for e in errs {
+          all_errs.push(
+            vet_error_from_tagged({ file: schema_item.spec.display, err: e, }),
+          )
+        }
+        return finish_vet(io, json_out, all_errs, has_io_err, limits)
+      }
+    }
+  } else {
+    schema_item.content
+  }
+  // Probe the schema once with minimal valid JSON `"0"` so schema-level
+  // errors (syntax, duplicate keys, invalid dialect/keywords, cycles, schema
+  // resource limits) report `schema_item.spec.display` and stop immediately
+  // without repeating per data file.
+  let probe_limits : @eval.EvalLimits = if limits.max_source_bytes >= 0 &&
+    utf8_byte_len(jsrc) <= limits.max_source_bytes.to_int64() {
+    let bumped = if limits.max_source_bytes <= 2147483646 {
+      limits.max_source_bytes + 1
+    } else {
+      2147483647
+    }
+    { ..limits, max_source_bytes: bumped, }
+  } else {
+    limits
+  }
+  let probe_cfg = @builtins.default_eval_config(limits=probe_limits)
+  match
+    @codec.vet_json_schema_with_config(
+      jsrc,
+      "0",
+      probe_cfg,
+      def_name="#Schema",
+      is_yaml_data=false,
+    ) {
+    Ok(_) => ()
+    Err(errs) => {
+      let schema_errs : Array[@eval.CueError] = []
+      for e in errs {
+        match e.kind {
+          SyntaxError | InvalidArg | CycleError | ResourceLimit =>
+            schema_errs.push(e)
+          _ => ()
+        }
+      }
+      if !schema_errs.is_empty() {
+        for e in schema_errs {
+          all_errs.push(
+            vet_error_from_tagged({ file: schema_item.spec.display, err: e, }),
+          )
+        }
+        return finish_vet(io, json_out, all_errs, has_io_err, limits)
+      }
+    }
+  }
+  let schema_cfg = @builtins.default_eval_config(limits~)
+  for i in 1..<data_loaded.length() {
+    let item = data_loaded[i]
+    match
+      @codec.vet_json_schema_with_config(
+        jsrc,
+        item.content,
+        schema_cfg,
+        def_name="#Schema",
+        is_yaml_data=item.spec.kind == Yaml,
+      ) {
+      Ok(_) => ()
+      Err(errs) => {
+        let lazy_schema_errs : Array[@eval.CueError] = []
+        for e in errs {
+          match e.kind {
+            InvalidArg | CycleError => lazy_schema_errs.push(e)
+            _ => ()
+          }
+        }
+        if !lazy_schema_errs.is_empty() {
+          for e in lazy_schema_errs {
+            all_errs.push(
+              vet_error_from_tagged({ file: schema_item.spec.display, err: e, }),
+            )
+          }
+          return finish_vet(io, json_out, all_errs, has_io_err, limits)
+        }
+        for e in errs {
+          all_errs.push(
+            vet_error_from_tagged({ file: item.spec.display, err: e, }),
+          )
+        }
+      }
+    }
+  }
+  finish_vet(io, json_out, all_errs, has_io_err, limits)
 }
 
 ///|
@@ -2421,6 +2552,18 @@ fn run_vet(
   match resolved_noncue_fmt {
     Some(noncue_fmt) => {
       let schema_item = data_loaded[0]
+      let is_default_def = match schema_expr_opt {
+        None => true
+        Some(s) => s == "#Schema"
+      }
+      if noncue_fmt == JsonSchema &&
+        is_default_def &&
+        tags.is_empty() &&
+        all_items_json_or_yaml(data_loaded, 1) {
+        return vet_direct_json_schema(
+          io, json_out, schema_item, data_loaded, all_errs, has_io_err, limits,
+        )
+      }
       let (target_def_name, precompiled_cue_opt) : (String, String?) = if noncue_fmt ==
         OpenApi {
         match @codec.import_openapi_schema_map(schema_item.content, limits~) {

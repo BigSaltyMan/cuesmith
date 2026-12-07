@@ -243,11 +243,11 @@ pub fn vet_yaml(
 
 ///|
 /// Validates strict JSON or YAML `data` directly against a JSON Schema document
-/// (`Draft-07` or `Draft 2020-12`) compiled in-memory with `config`.
+/// (`Draft-07` or `Draft 2020-12`) using `config.limits`.
 ///
-/// Callers needing stdlib validators (`list.MatchN`, `strings.MinRunes`, etc.)
-/// should pass `@builtins.default_eval_config()` as `config` or call
-/// `@cuesmith.vet_json_schema`.
+/// Supports Draft 2020-12 annotation propagation (`unevaluatedProperties` and
+/// `unevaluatedItems`) as well as embedded `$id`, `$anchor`, and `$dynamicRef`
+/// / `$dynamicAnchor` while validating the schema document upfront.
 pub fn vet_json_schema_with_config(
   schema_json : String,
   data : String,
@@ -255,16 +255,7 @@ pub fn vet_json_schema_with_config(
   def_name~ : String = "#Schema",
   is_yaml_data~ : Bool = false,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
-  let compiled_cue = match
-    import_json_schema(schema_json, def_name~, limits=config.limits) {
-    Ok(c) => c
-    Err(errs) => return Err(errs)
-  }
-  if is_yaml_data {
-    vet_yaml_with_config(compiled_cue, data, config, def_name~)
-  } else {
-    vet_json_with_config(compiled_cue, data, config, def_name~)
-  }
+  eval_json_schema_direct(schema_json, data, config, def_name~, is_yaml_data~)
 }
 
 ///|

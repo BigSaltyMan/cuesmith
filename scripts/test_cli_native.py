@@ -894,10 +894,20 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
     assert p_imp_fail.returncode == 1, (
         f"expected unsupported keyword exit 1, got {p_imp_fail.returncode}: {p_imp_fail.stderr}"
     )
-    assert len(p_imp_fail.stderr) > 0
+    assert b"unevaluatedProperties" in p_imp_fail.stderr, p_imp_fail.stderr
     assert keep_cue.read_bytes() == sentinel_cue, (
         "import-schema failure clobbered existing -o target!"
     )
+    p_imp_items_fail = run_cli(
+        binary,
+        ["import-schema", "-"],
+        stdin_bytes=b'{"type":"array","unevaluatedItems":false}',
+        cwd=schema_dir,
+    )
+    assert p_imp_items_fail.returncode == 1, (
+        f"expected unsupported keyword exit 1, got {p_imp_items_fail.returncode}: {p_imp_items_fail.stderr}"
+    )
+    assert b"unevaluatedItems" in p_imp_items_fail.stderr, p_imp_items_fail.stderr
     _assert_no_cuesmith_temp_files(schema_dir, "import-schema fail")
 
     # 3. export-schema on multi-file CUE with separate per-file imports & `let` bindings
@@ -2199,6 +2209,133 @@ def test_tags_and_direct_schema_vet(binary: Path, tmp: Path) -> None:
     gb_json = json.loads(p_gb.stdout.decode("utf-8"))
     assert not gb_json["ok"]
     assert all("g0_bad.json" in e["file"] for e in gb_json["errors"]), gb_json
+
+    # 4. Direct JSON Schema vet for unevaluatedProperties / unevaluatedItems (JSON & YAML)
+    uneval_props_sch = tag_dir / "uneval_props.schema.json"
+    uneval_props_sch.write_bytes(
+        json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "allOf": [{"properties": {"a": {"type": "integer"}}}],
+                "properties": {"b": {"type": "string"}},
+                "unevaluatedProperties": False,
+            }
+        ).encode("utf-8")
+    )
+    uneval_props_yaml = tag_dir / "uneval_props.yaml"
+    uneval_props_yaml.write_bytes(
+        b'$schema: "https://json-schema.org/draft/2020-12/schema"\n'
+        b"type: object\n"
+        b"allOf:\n"
+        b"  - properties:\n"
+        b"      a:\n"
+        b"        type: integer\n"
+        b"properties:\n"
+        b"  b:\n"
+        b"    type: string\n"
+        b"unevaluatedProperties: false\n"
+    )
+    up_ok = tag_dir / "up_ok.json"
+    up_ok.write_bytes(b'{"a": 1, "b": "hi"}\n')
+    up_bad = tag_dir / "up_bad.json"
+    up_bad.write_bytes(b'{"a": 1, "extra": true}\n')
+    up_ok_yaml = tag_dir / "up_ok.yaml"
+    up_ok_yaml.write_bytes(b"a: 2\nb: ok\n")
+    up_bad_yaml = tag_dir / "up_bad.yaml"
+    up_bad_yaml.write_bytes(b"a: 2\nextra: true\n")
+
+    assert (
+        run_cli(
+            binary,
+            ["vet", "--schema-format", "json-schema", str(uneval_props_sch), str(up_ok), str(up_ok_yaml)],
+            cwd=tag_dir,
+        ).returncode
+        == 0
+    )
+    assert run_cli(binary, ["vet", str(uneval_props_sch), str(up_ok)], cwd=tag_dir).returncode == 0
+    assert (
+        run_cli(
+            binary,
+            ["vet", "--schema-format", "json-schema", str(uneval_props_yaml), str(up_ok_yaml)],
+            cwd=tag_dir,
+        ).returncode
+        == 0
+    )
+    p_up_mix = run_cli(
+        binary,
+        [
+            "vet",
+            "--schema-format",
+            "json-schema",
+            "--json",
+            str(uneval_props_sch),
+            str(up_ok),
+            str(up_bad),
+            str(up_ok_yaml),
+            str(up_bad_yaml),
+        ],
+        cwd=tag_dir,
+    )
+    assert p_up_mix.returncode == 1
+    up_mix_json = json.loads(p_up_mix.stdout.decode("utf-8"))
+    assert not up_mix_json["ok"]
+    up_err_files = {Path(e["file"]).name for e in up_mix_json["errors"]}
+    assert up_err_files == {"up_bad.json", "up_bad.yaml"}, up_mix_json
+
+    uneval_items_sch = tag_dir / "uneval_items.schema.json"
+    uneval_items_sch.write_bytes(
+        json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "array",
+                "prefixItems": [{"type": "string"}],
+                "contains": {"type": "integer", "minimum": 10},
+                "unevaluatedItems": False,
+            }
+        ).encode("utf-8")
+    )
+    ui_ok = tag_dir / "ui_ok.json"
+    ui_ok.write_bytes(b'["head", 15]\n')
+    ui_bad = tag_dir / "ui_bad.json"
+    ui_bad.write_bytes(b'["head", 15, "stray"]\n')
+    assert (
+        run_cli(
+            binary,
+            ["vet", "--schema-format", "json-schema", str(uneval_items_sch), str(ui_ok)],
+            cwd=tag_dir,
+        ).returncode
+        == 0
+    )
+    p_ui_bad = run_cli(
+        binary,
+        ["vet", "--schema-format", "json-schema", "--json", str(uneval_items_sch), str(ui_ok), str(ui_bad)],
+        cwd=tag_dir,
+    )
+    assert p_ui_bad.returncode == 1
+    ui_bad_json = json.loads(p_ui_bad.stdout.decode("utf-8"))
+    assert {Path(e["file"]).name for e in ui_bad_json["errors"]} == {"ui_bad.json"}, ui_bad_json
+
+    # Draft-07 unevaluatedProperties must fail closed on schema file (not per data file)
+    d07_uneval = tag_dir / "d07_uneval.schema.json"
+    d07_uneval.write_bytes(
+        json.dumps(
+            {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "unevaluatedProperties": False,
+            }
+        ).encode("utf-8")
+    )
+    p_d07 = run_cli(
+        binary,
+        ["vet", "--schema-format", "json-schema", "--json", str(d07_uneval), str(up_ok), str(up_bad)],
+        cwd=tag_dir,
+    )
+    assert p_d07.returncode == 1
+    d07_json = json.loads(p_d07.stdout.decode("utf-8"))
+    assert {Path(e["file"]).name for e in d07_json["errors"]} == {"d07_uneval.schema.json"}, d07_json
+    assert all(e["kind"] == "InvalidArg" for e in d07_json["errors"]), d07_json
 
 
 def main() -> int:

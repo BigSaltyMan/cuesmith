@@ -142,3 +142,54 @@ test "RFC 3986 URI parsing, resolution, and plain-name anchor validators" {
   assert_false(is_valid_draft07_plain_anchor("1abc"))
   assert_false(is_valid_draft07_plain_anchor("foo/bar"))
 }
+
+///|
+test "direct JSON Schema evaluator numeric comparison, multipleOf, and annotation merging" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  fn jnum(raw : String) -> JsonNumber {
+    match parse_decimal_string_norm(raw) {
+      Ok((negative, sig_digits, exp10)) => { raw, negative, sig_digits, exp10, }
+      Err(_) => { raw, negative: false, sig_digits: "", exp10: 0, }
+    }
+  }
+
+  // Exact bignum / high-precision decimal comparisons
+  assert_eq(compare_json_numbers(jnum("0"), jnum("-0.0")), 0)
+  assert_eq(compare_json_numbers(jnum("1.5"), jnum("1.50")), 0)
+  assert_true(compare_json_numbers(jnum("1.49"), jnum("1.5")) < 0)
+  assert_true(
+    compare_json_numbers(
+      jnum("972783798187987123879878123.18878137"),
+      jnum("972783798187987123879878123.188781371"),
+    ) <
+    0,
+  )
+  assert_true(
+    compare_json_numbers(
+      jnum("-972783798187987123879878123.188781371"),
+      jnum("-972783798187987123879878123.18878137"),
+    ) <
+    0,
+  )
+
+  // Exact decimal multipleOf including 1e308
+  assert_true(is_json_number_multiple_of(jnum("1e308"), jnum("0.5"), budget))
+  assert_true(
+    is_json_number_multiple_of(jnum("0.0075"), jnum("0.0001"), budget),
+  )
+  assert_false(is_json_number_multiple_of(jnum("0.35"), jnum("0.1"), budget))
+
+  // Annotation merge semantics
+  let a = EvalAnnotations::empty()
+  a.eval_props["foo"] = true
+  a.eval_items[0] = true
+  let b = EvalAnnotations::empty()
+  b.eval_props["bar"] = true
+  b.all_items = true
+  a.merge(b)
+  assert_true(a.eval_props.contains("foo"))
+  assert_true(a.eval_props.contains("bar"))
+  assert_false(a.all_props)
+  assert_true(a.eval_items.contains(0))
+  assert_true(a.all_items)
+}

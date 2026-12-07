@@ -4067,3 +4067,534 @@ test "import_json_schema Draft-07 $id anchors vs Draft 2020-12 dynamic keyword r
     Err(errs) => assert_eq(errs[0].kind, CycleError)
   }
 }
+
+///|
+fn assert_direct_accepts(
+  schema_json : String,
+  data : String,
+  is_yaml_data~ : Bool = false,
+) -> Unit raise {
+  let cfg = @eval.EvalConfig::default()
+  match
+    @codec.vet_json_schema_with_config(schema_json, data, cfg, is_yaml_data~) {
+    Ok(_) => ()
+    Err(errs) =>
+      fail(
+        "expected direct vet_json_schema_with_config to ACCEPT data \{data}, got errors: \{format_errs(errs)} for schema \{schema_json}",
+      )
+  }
+}
+
+///|
+fn assert_direct_rejects(
+  schema_json : String,
+  data : String,
+  is_yaml_data~ : Bool = false,
+) -> Unit raise {
+  let cfg = @eval.EvalConfig::default()
+  match
+    @codec.vet_json_schema_with_config(schema_json, data, cfg, is_yaml_data~) {
+    Ok(v) =>
+      fail(
+        "expected direct vet_json_schema_with_config to REJECT data \{data}, got Ok(\{@codec.format_value(v)}) for schema \{schema_json}",
+      )
+    Err(errs) => {
+      assert_true(errs[0].kind != InvalidArg)
+      assert_true(errs[0].kind != CycleError)
+    }
+  }
+}
+
+///|
+fn assert_both_accept(schema_json : String, json_data : String) -> Unit raise {
+  assert_imported_accepts(schema_json, json_data)
+  assert_direct_accepts(schema_json, json_data)
+}
+
+///|
+fn assert_both_reject(schema_json : String, json_data : String) -> Unit raise {
+  assert_imported_rejects(schema_json, json_data)
+  assert_direct_rejects(schema_json, json_data)
+}
+
+///|
+test "Wave 1 5-point $anchor and $dynamicRef edge cases across import and direct vet" {
+  // 1. Local $anchor at root WITHOUT $id (plus subschema $anchor)
+  let s_root_anchor =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$anchor": "rootNode",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "next": { "$ref": "#rootNode" },
+    #|    "val": { "$ref": "#leaf" }
+    #|  },
+    #|  "$defs": {
+    #|    "leaf": { "$anchor": "leaf", "type": "integer" }
+    #|  }
+    #|}
+  assert_both_accept(s_root_anchor, "{\"val\": 1, \"next\": {\"val\": 2}}")
+  assert_both_reject(
+    s_root_anchor, "{\"val\": 1, \"next\": {\"val\": \"bad\"}}",
+  )
+
+  // 2. Same $anchor name across distinct embedded $id resources resolved simultaneously
+  let s_same_anchor_multi =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/multi-anchor/root.json",
+    #|  "$defs": {
+    #|    "r1": {
+    #|      "$id": "child1.json",
+    #|      "$defs": { "x": { "$anchor": "shared", "type": "string", "minLength": 2 } }
+    #|    },
+    #|    "r2": {
+    #|      "$id": "child2.json",
+    #|      "$defs": { "x": { "$anchor": "shared", "type": "integer", "minimum": 10 } }
+    #|    }
+    #|  },
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "a": { "$ref": "child1.json#shared" },
+    #|    "b": { "$ref": "child2.json#shared" }
+    #|  },
+    #|  "required": ["a", "b"]
+    #|}
+  assert_both_accept(s_same_anchor_multi, "{\"a\": \"ok\", \"b\": 10}")
+  assert_both_reject(s_same_anchor_multi, "{\"a\": \"x\", \"b\": 10}")
+  assert_both_reject(s_same_anchor_multi, "{\"a\": \"ok\", \"b\": 5}")
+
+  // 3. $dynamicRef outermost dynamic scope + bookending (both static/dynamic & direct unevaluatedProperties)
+  let s_outermost =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/outermost/root",
+    #|  "$ref": "mid",
+    #|  "$defs": {
+    #|    "outer": { "$dynamicAnchor": "item", "type": "string" },
+    #|    "mid": {
+    #|      "$id": "mid",
+    #|      "$ref": "inner",
+    #|      "$defs": { "m": { "$dynamicAnchor": "item", "type": "integer" } }
+    #|    },
+    #|    "inner": {
+    #|      "$id": "inner",
+    #|      "type": "array",
+    #|      "items": { "$dynamicRef": "#item" },
+    #|      "$defs": { "d": { "$dynamicAnchor": "item" } }
+    #|    }
+    #|  }
+    #|}
+  assert_both_accept(s_outermost, "[\"hello\", \"world\"]")
+  assert_both_reject(s_outermost, "[1, 2]")
+
+  // 4a. Plain $anchor in OUTER resource MUST NOT dynamically override inner $dynamicAnchor (dynamicRef.json G06)
+  let s_outer_plain_anchor =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/plain-no-override/root",
+    #|  "$ref": "list",
+    #|  "$defs": {
+    #|    "foo": { "$anchor": "items", "type": "string" },
+    #|    "list": {
+    #|      "$id": "list",
+    #|      "type": "array",
+    #|      "items": { "$dynamicRef": "#items" },
+    #|      "$defs": {
+    #|        "items": { "$dynamicAnchor": "items", "type": "integer" }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  assert_both_accept(s_outer_plain_anchor, "[1, 2]")
+  assert_both_reject(s_outer_plain_anchor, "[\"a\"]")
+
+  // 4b. Static $ref targeting a $dynamicAnchor MUST NOT dynamically rebind (static vs dynamic contrast)
+  let s_static_ref_to_dyn_anchor =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/static-vs-dyn/root",
+    #|  "$defs": {
+    #|    "outer_override": { "$dynamicAnchor": "elem", "type": "string" },
+    #|    "inner": {
+    #|      "$id": "inner",
+    #|      "type": "object",
+    #|      "properties": {
+    #|        "dyn": { "$dynamicRef": "#elem" },
+    #|        "sta": { "$ref": "#elem" }
+    #|      },
+    #|      "$defs": {
+    #|        "default_elem": { "$dynamicAnchor": "elem", "type": "integer" }
+    #|      }
+    #|    }
+    #|  },
+    #|  "$ref": "inner"
+    #|}
+  assert_both_accept(
+    s_static_ref_to_dyn_anchor, "{\"dyn\": \"str\", \"sta\": 42}",
+  )
+  assert_both_reject(s_static_ref_to_dyn_anchor, "{\"dyn\": 42, \"sta\": 42}")
+  assert_both_reject(
+    s_static_ref_to_dyn_anchor, "{\"dyn\": \"str\", \"sta\": \"str\"}",
+  )
+
+  // 5. Same $dynamicRef reached via different branches/scopes (anyOf/properties + if/then/else)
+  let s_branch_dyn =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/branch-dyn/main",
+    #|  "type": "object",
+    #|  "anyOf": [
+    #|    {
+    #|      "$id": "override_scope",
+    #|      "$defs": {
+    #|        "v": { "$dynamicAnchor": "val", "type": "string" }
+    #|      },
+    #|      "properties": {
+    #|        "mode": { "const": "str" },
+    #|        "data": { "$ref": "target" }
+    #|      },
+    #|      "required": ["mode", "data"]
+    #|    },
+    #|    {
+    #|      "properties": {
+    #|        "mode": { "const": "int" },
+    #|        "data": { "$ref": "target" }
+    #|      },
+    #|      "required": ["mode", "data"]
+    #|    }
+    #|  ],
+    #|  "$defs": {
+    #|    "target": {
+    #|      "$id": "target",
+    #|      "$dynamicRef": "#val",
+    #|      "$defs": {
+    #|        "defaultVal": { "$dynamicAnchor": "val", "type": "integer" }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  assert_both_accept(s_branch_dyn, "{\"mode\": \"str\", \"data\": \"hello\"}")
+  assert_both_reject(s_branch_dyn, "{\"mode\": \"str\", \"data\": 7}")
+  assert_both_accept(s_branch_dyn, "{\"mode\": \"int\", \"data\": 7}")
+  assert_both_reject(s_branch_dyn, "{\"mode\": \"int\", \"data\": \"hello\"}")
+}
+
+///|
+test "direct vet_json_schema_with_config unevaluatedProperties and annotation propagation" {
+  // 1. allOf + anyOf (MUST evaluate all branches, discard failing branch annotations)
+  let s_anyof =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "properties": { "foo": { "type": "string" } },
+    #|  "anyOf": [
+    #|    { "properties": { "bar": { "const": "bar" } }, "required": ["bar"] },
+    #|    { "properties": { "baz": { "const": "baz" } }, "required": ["baz"] }
+    #|  ],
+    #|  "unevaluatedProperties": false
+    #|}
+  assert_direct_accepts(s_anyof, "{\"foo\": \"a\", \"bar\": \"bar\"}")
+  assert_direct_accepts(
+    s_anyof, "{\"foo\": \"a\", \"bar\": \"bar\", \"baz\": \"baz\"}",
+  )
+  assert_direct_rejects(
+    s_anyof, "{\"foo\": \"a\", \"bar\": \"bar\", \"baz\": \"wrong\"}",
+  )
+
+  // 2. oneOf exact match == 1 + nested $ref + unevaluatedProperties: true inside branch
+  let s_oneof_nested =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$defs": {
+    #|    "one": {
+    #|      "oneOf": [
+    #|        { "required": ["b"], "properties": { "b": true } },
+    #|        { "required": ["xx"], "patternProperties": { "x": true } },
+    #|        { "required": ["all"], "unevaluatedProperties": true }
+    #|      ]
+    #|    }
+    #|  },
+    #|  "oneOf": [
+    #|    { "$ref": "#/$defs/one" },
+    #|    { "required": ["a"], "properties": { "a": true } }
+    #|  ],
+    #|  "unevaluatedProperties": false
+    #|}
+  assert_direct_accepts(s_oneof_nested, "{\"xx\": 1, \"foox\": 2}")
+  assert_direct_rejects(s_oneof_nested, "{\"xx\": 1, \"foo\": 2}")
+  assert_direct_accepts(s_oneof_nested, "{\"all\": 1, \"extra\": 2}")
+  assert_direct_rejects(s_oneof_nested, "{\"all\": 1, \"a\": 2}")
+
+  // 3. not: collects annotations internally, NEVER leaks outward
+  let s_not_internal =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "not": {
+    #|    "anyOf": [true, { "properties": { "foo": true } }],
+    #|    "unevaluatedProperties": false
+    #|  }
+    #|}
+  assert_direct_accepts(s_not_internal, "{\"bar\": 1}")
+  assert_direct_rejects(s_not_internal, "{\"foo\": 1}")
+
+  let s_not_no_leak =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "properties": { "foo": { "type": "string" } },
+    #|  "not": { "not": { "properties": { "bar": { "const": "bar" } }, "required": ["bar"] } },
+    #|  "unevaluatedProperties": false
+    #|}
+  assert_direct_rejects(s_not_no_leak, "{\"foo\": \"a\", \"bar\": \"bar\"}")
+
+  // 4. if/then/else (including if without then/else, and orphan then/else ignored)
+  let s_if_only =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "if": { "patternProperties": { "^foo": { "type": "string" } } },
+    #|  "unevaluatedProperties": false
+    #|}
+  assert_direct_accepts(s_if_only, "{\"foo1\": \"ok\"}")
+  assert_direct_rejects(s_if_only, "{\"bar\": \"no\"}")
+
+  let s_orphan_then_else =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "then": { "properties": { "a": true } },
+    #|  "else": { "properties": { "b": true } },
+    #|  "unevaluatedProperties": false
+    #|}
+  assert_direct_rejects(s_orphan_then_else, "{\"a\": 1}")
+  assert_direct_rejects(s_orphan_then_else, "{\"b\": 1}")
+
+  // 5. dependentSchemas (including null value) & propertyNames non-marking
+  let s_dep_pn =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "propertyNames": { "maxLength": 4 },
+    #|  "properties": { "flag": { "type": ["null", "boolean"] } },
+    #|  "dependentSchemas": {
+    #|    "flag": { "properties": { "ext": { "type": "integer" } } }
+    #|  },
+    #|  "unevaluatedProperties": false
+    #|}
+  assert_direct_accepts(s_dep_pn, "{\"flag\": null, \"ext\": 42}")
+  assert_direct_rejects(s_dep_pn, "{\"ext\": 42}")
+  assert_direct_rejects(s_dep_pn, "{\"toolong\": 1}")
+
+  // 6. Child annotation isolation & cousin isolation
+  let s_child_iso =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "properties": {
+    #|    "foo": { "properties": { "bar": { "type": "string" } } }
+    #|  },
+    #|  "unevaluatedProperties": false
+    #|}
+  assert_direct_accepts(s_child_iso, "{\"foo\": {\"bar\": \"ok\"}}")
+  assert_direct_rejects(
+    s_child_iso, "{\"foo\": {\"bar\": \"ok\"}, \"bar\": \"leak\"}",
+  )
+
+  let s_cousin =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "allOf": [
+    #|    { "properties": { "foo": true } },
+    #|    { "unevaluatedProperties": false }
+    #|  ]
+    #|}
+  assert_direct_rejects(s_cousin, "{\"foo\": 1}")
+
+  // 7. Guarded recursive $ref + unevaluatedProperties (and YAML data!)
+  let s_rec_up =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "properties": { "x": { "$ref": "#" } },
+    #|  "unevaluatedProperties": false
+    #|}
+  assert_direct_accepts(s_rec_up, "{\"x\": {\"x\": {}}}")
+  assert_direct_rejects(s_rec_up, "{\"x\": {\"x\": {}, \"y\": {}}}")
+  assert_direct_accepts(s_rec_up, "x:\n  x: {}\n", is_yaml_data=true)
+  assert_direct_rejects(s_rec_up, "x:\n  y: 1\n", is_yaml_data=true)
+
+  // 8. $dynamicRef + unevaluatedProperties (dynamicRef.json G13 / unevaluatedProperties.json G19)
+  let s_dyn_up =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/uneval-dyn/derived",
+    #|  "$ref": "./base",
+    #|  "$defs": {
+    #|    "derived": {
+    #|      "$dynamicAnchor": "addons",
+    #|      "properties": { "bar": { "type": "string" } }
+    #|    },
+    #|    "base": {
+    #|      "$id": "./base",
+    #|      "unevaluatedProperties": false,
+    #|      "properties": { "foo": { "type": "string" } },
+    #|      "$dynamicRef": "#addons",
+    #|      "$defs": {
+    #|        "defaultAddons": { "$dynamicAnchor": "addons" }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  assert_direct_accepts(s_dyn_up, "{\"foo\": \"a\", \"bar\": \"b\"}")
+  assert_direct_rejects(
+    s_dyn_up, "{\"foo\": \"a\", \"bar\": \"b\", \"baz\": \"c\"}",
+  )
+
+  // 9. Non-object instances are ignored by unevaluatedProperties
+  let s_non_obj =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "unevaluatedProperties": false
+    #|}
+  for ok_val in ["true", "123", "1.5", "[]", "\"hi\"", "null"] {
+    assert_direct_accepts(s_non_obj, ok_val)
+  }
+}
+
+///|
+test "direct vet_json_schema_with_config unevaluatedItems and upfront/budget/separation guards" {
+  // 1. prefixItems + items + nested unevaluatedItems + contains (minContains: 0)
+  let s_contains_min0 =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "contains": { "type": "string" },
+    #|  "minContains": 0,
+    #|  "unevaluatedItems": false
+    #|}
+  assert_direct_accepts(s_contains_min0, "[]")
+  assert_direct_accepts(s_contains_min0, "[\"a\", \"b\"]")
+  assert_direct_rejects(s_contains_min0, "[0]")
+  assert_direct_rejects(s_contains_min0, "[\"a\", 0]")
+
+  let s_if_contains_chain =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "if": { "contains": { "const": "a" } },
+    #|  "then": {
+    #|    "if": { "contains": { "const": "b" } },
+    #|    "then": {
+    #|      "if": { "contains": { "const": "c" } }
+    #|    }
+    #|  },
+    #|  "unevaluatedItems": false
+    #|}
+  assert_direct_accepts(s_if_contains_chain, "[]")
+  assert_direct_accepts(s_if_contains_chain, "[\"a\", \"b\", \"a\"]")
+  assert_direct_accepts(s_if_contains_chain, "[\"c\", \"a\", \"b\"]")
+  assert_direct_rejects(s_if_contains_chain, "[\"a\", \"c\"]")
+  assert_direct_rejects(s_if_contains_chain, "[\"b\", \"b\"]")
+
+  let s_prefix_dyn_ui =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/ui-dyn/derived",
+    #|  "$ref": "./base",
+    #|  "$defs": {
+    #|    "ext": { "$dynamicAnchor": "ext", "prefixItems": [true, { "type": "string" }] },
+    #|    "base": {
+    #|      "$id": "./base",
+    #|      "unevaluatedItems": false,
+    #|      "type": "array",
+    #|      "prefixItems": [{ "type": "integer" }],
+    #|      "$dynamicRef": "#ext",
+    #|      "$defs": { "defExt": { "$dynamicAnchor": "ext" } }
+    #|    }
+    #|  }
+    #|}
+  assert_direct_accepts(s_prefix_dyn_ui, "[1, \"two\"]")
+  assert_direct_rejects(s_prefix_dyn_ui, "[1, \"two\", true]")
+  assert_direct_accepts(s_prefix_dyn_ui, "- 1\n- two\n", is_yaml_data=true)
+  assert_direct_rejects(
+    s_prefix_dyn_ui,
+    "- 1\n- two\n- true\n",
+    is_yaml_data=true,
+  )
+
+  // 2. Non-array instances ignored by unevaluatedItems
+  let s_non_arr =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "unevaluatedItems": false
+    #|}
+  for ok_val in ["true", "123", "{}", "\"hi\"", "null"] {
+    assert_direct_accepts(s_non_arr, ok_val)
+  }
+
+  // 3. Draft-07 MUST reject unevaluatedProperties and unevaluatedItems upfront even on non-object/non-array data!
+  let cfg = @eval.EvalConfig::default()
+  for
+    bad_d7 in [
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"unevaluatedProperties\":false}",
+      "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"unevaluatedItems\":false}",
+    ] {
+    match @codec.vet_json_schema_with_config(bad_d7, "123", cfg) {
+      Ok(_) => fail("expected Draft-07 rejection for \{bad_d7}")
+      Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    }
+  }
+
+  // 4. Upfront schema errors (duplicate key, unguarded cycle, remote ref, unknown kw, content*, $vocabulary) fail even on arbitrary data
+  match @codec.vet_json_schema_with_config("{\"a\":1,\"a\":2}", "\"x\"", cfg) {
+    Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+    Ok(_) => fail("expected SyntaxError on duplicate key in schema")
+  }
+  match
+    @codec.vet_json_schema_with_config(
+      "{\"$defs\":{\"a\":{\"$ref\":\"#/$defs/a\"}},\"type\":\"string\"}", "\"x\"",
+      cfg,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, CycleError)
+    Ok(_) => fail("expected CycleError on unguarded $ref cycle")
+  }
+  match
+    @codec.vet_json_schema_with_config(
+      "{\"$vocabulary\":{\"https://example.com/v\":true}}", "1", cfg,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) => fail("expected InvalidArg on $vocabulary")
+  }
+  match
+    @codec.vet_json_schema_with_config(
+      "{\"contentMediaType\":\"application/json\"}", "1", cfg,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) => fail("expected InvalidArg on contentMediaType")
+  }
+  match
+    @codec.vet_json_schema_with_config(
+      "{\"$ref\":\"https://remote.example.com/s.json\"}", "1", cfg,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+    Ok(_) => fail("expected InvalidArg on external HTTP $ref")
+  }
+
+  // 5. EvalBudget enforcement (max_eval_steps)
+  let tight_cfg = @eval.EvalConfig::new(limits={
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 20,
+  })
+  match
+    @codec.vet_json_schema_with_config(
+      "{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}", "[1,2,3,4,5,6,7,8,9,10,11,12]",
+      tight_cfg,
+    ) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit on tight max_eval_steps")
+  }
+
+  // 6. import_json_schema MUST remain fail-closed on unevaluatedProperties / unevaluatedItems with explicit guidance
+  for kw in ["unevaluatedProperties", "unevaluatedItems"] {
+    match @codec.import_json_schema("{\"\{kw}\":false}") {
+      Ok(_) => fail("expected import_json_schema to fail closed on \{kw}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_true(errs[0].message.contains("lossless static CUE AST"))
+        assert_true(errs[0].message.contains("vet_json_schema"))
+      }
+    }
+  }
+}

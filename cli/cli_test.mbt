@@ -874,6 +874,20 @@ test "cli import-schema: file, stdin, -d/--def, -o/--out atomic writes, and fail
   assert_eq(env_unsup.writes.length(), 0)
   assert_eq(env_unsup.files.get("target.cue"), Some(sentinel))
   assert_true(env_unsup.stderr.to_string().contains("unevaluatedProperties"))
+  let env_unsup_items = MockEnv::new(files=[
+    ("unsup_items.json", "{\"type\":\"array\",\"unevaluatedItems\":false}"),
+    ("target.cue", sentinel),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      ["import-schema", "--out", "target.cue", "unsup_items.json"],
+      env_unsup_items.io(),
+    ),
+    1,
+  )
+  assert_eq(env_unsup_items.writes.length(), 0)
+  assert_eq(env_unsup_items.files.get("target.cue"), Some(sentinel))
+  assert_true(env_unsup_items.stderr.to_string().contains("unevaluatedItems"))
   let env_bad_def = MockEnv::new(files=[
     ("user.schema.json", schema_json),
     ("target.cue", sentinel),
@@ -3693,4 +3707,298 @@ test "cli eval rejects snapshot ResourceLimit instead of printing bottom" {
   )
   assert_eq(env.stdout.to_string(), "")
   assert_true(env.stderr.to_string().contains("exceeds limit"))
+}
+
+///|
+test "cli vet --schema-format json-schema validates unevaluatedProperties, unevaluatedItems, YAML, and schema error isolation" {
+  let uneval_props_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "object",
+    #|  "allOf": [
+    #|    { "properties": { "a": { "type": "integer" } } }
+    #|  ],
+    #|  "properties": { "b": { "type": "string" } },
+    #|  "unevaluatedProperties": false
+    #|}
+  let uneval_props_yaml =
+    #|$schema: "https://json-schema.org/draft/2020-12/schema"
+    #|type: object
+    #|allOf:
+    #|  - properties:
+    #|      a:
+    #|        type: integer
+    #|properties:
+    #|  b:
+    #|    type: string
+    #|unevaluatedProperties: false
+  let uneval_items_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "array",
+    #|  "prefixItems": [{ "type": "string" }],
+    #|  "contains": { "type": "integer", "minimum": 10 },
+    #|  "unevaluatedItems": false
+    #|}
+  let plain_uneval_schema =
+    #|{
+    #|  "properties": { "ok": { "type": "boolean" } },
+    #|  "unevaluatedProperties": false
+    #|}
+  let draft07_uneval_schema =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "type": "object",
+    #|  "unevaluatedProperties": false
+    #|}
+  let dup_key_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "object",
+    #|  "type": "string"
+    #|}
+  let files : Array[(String, String)] = [
+    ("props.schema.json", uneval_props_schema),
+    ("props.yaml", uneval_props_yaml),
+    ("items.schema.json", uneval_items_schema),
+    ("plain_uneval.json", plain_uneval_schema),
+    ("d07_uneval.schema.json", draft07_uneval_schema),
+    ("dup.schema.json", dup_key_schema),
+    ("broken.schema.json", "{not valid json"),
+    ("ok.json", "{\"a\":1,\"b\":\"hi\"}\n"),
+    ("bad.json", "{\"a\":1,\"extra\":true}\n"),
+    ("ok.yaml", "a: 2\nb: ok\n"),
+    ("bad.yaml", "a: 2\nextra: true\n"),
+    ("malformed.json", "{bad\n"),
+    ("arr_ok.json", "[\"head\", 15]\n"),
+    ("arr_bad.json", "[\"head\", 15, \"stray\"]\n"),
+    ("plain_ok.json", "{\"ok\":true}\n"),
+    ("plain_bad.json", "{\"ok\":true,\"extra\":1}\n"),
+  ]
+  // 1. Multi-file pass (JSON + YAML) with explicit --schema-format json-schema
+  let env_pass = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "props.schema.json", "ok.json",
+        "ok.yaml",
+      ],
+      env_pass.io(),
+    ),
+    0,
+  )
+  assert_eq(env_pass.stdout.to_string(), "{\"ok\":true,\"errors\":[]}\n")
+  // 2. Multi-file pass + fail (JSON + YAML) reports exact `file` fields only for failing inputs
+  let env_mix = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "props.schema.json", "ok.json",
+        "bad.json", "ok.yaml", "bad.yaml",
+      ],
+      env_mix.io(),
+    ),
+    1,
+  )
+  let out_mix = env_mix.stdout.to_string()
+  assert_true(out_mix.contains("\"file\":\"bad.json\""))
+  assert_true(out_mix.contains("\"file\":\"bad.yaml\""))
+  assert_false(out_mix.contains("\"file\":\"ok.json\""))
+  assert_false(out_mix.contains("\"file\":\"ok.yaml\""))
+  assert_false(out_mix.contains("\"file\":\"props.schema.json\""))
+  // 3. YAML schema source + -d "#Schema" explicit default
+  let env_yaml_sch = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "-d", "#Schema", "props.yaml", "ok.json",
+      ],
+      env_yaml_sch.io(),
+    ),
+    0,
+  )
+  let env_yaml_bad = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "props.yaml", "bad.yaml",
+      ],
+      env_yaml_bad.io(),
+    ),
+    1,
+  )
+  assert_true(env_yaml_bad.stdout.to_string().contains("\"file\":\"bad.yaml\""))
+  // 4. Auto-detected JSON Schema (with unevaluatedProperties even without $schema)
+  let env_auto_ok = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "plain_uneval.json", "plain_ok.json"],
+      env_auto_ok.io(),
+    ),
+    0,
+  )
+  let env_auto_bad = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--json", "plain_uneval.json", "plain_bad.json"],
+      env_auto_bad.io(),
+    ),
+    1,
+  )
+  assert_true(
+    env_auto_bad.stdout.to_string().contains("\"file\":\"plain_bad.json\""),
+  )
+  // 5. unevaluatedItems with prefixItems + contains
+  let env_items = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "items.schema.json", "arr_ok.json",
+        "arr_bad.json",
+      ],
+      env_items.io(),
+    ),
+    1,
+  )
+  let out_items = env_items.stdout.to_string()
+  assert_true(out_items.contains("\"file\":\"arr_bad.json\""))
+  assert_false(out_items.contains("\"file\":\"arr_ok.json\""))
+  // 6. Data syntax error + validation error isolation
+  let env_data_syn = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "props.schema.json", "malformed.json",
+        "ok.json", "bad.json",
+      ],
+      env_data_syn.io(),
+    ),
+    1,
+  )
+  let out_data_syn = env_data_syn.stdout.to_string()
+  assert_true(out_data_syn.contains("\"file\":\"malformed.json\""))
+  assert_true(out_data_syn.contains("\"file\":\"bad.json\""))
+  assert_false(out_data_syn.contains("\"file\":\"ok.json\""))
+  // 7. Draft-07 unevaluatedProperties rejected fail-closed, attributed ONCE to schema file
+  let env_d07 = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "d07_uneval.schema.json",
+        "ok.json", "bad.json",
+      ],
+      env_d07.io(),
+    ),
+    1,
+  )
+  let out_d07 = env_d07.stdout.to_string()
+  assert_true(out_d07.contains("\"file\":\"d07_uneval.schema.json\""))
+  assert_true(out_d07.contains("\"kind\":\"InvalidArg\""))
+  assert_false(out_d07.contains("\"file\":\"ok.json\""))
+  assert_false(out_d07.contains("\"file\":\"bad.json\""))
+  // 8. Broken JSON syntax & duplicate keys in schema report schema file ONCE, not data files
+  let env_brk = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "broken.schema.json",
+        "ok.json", "bad.json",
+      ],
+      env_brk.io(),
+    ),
+    1,
+  )
+  let out_brk = env_brk.stdout.to_string()
+  assert_true(out_brk.contains("\"file\":\"broken.schema.json\""))
+  assert_false(out_brk.contains("\"file\":\"ok.json\""))
+  assert_false(out_brk.contains("\"file\":\"bad.json\""))
+  let env_dup = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "dup.schema.json", "ok.json",
+        "bad.json",
+      ],
+      env_dup.io(),
+    ),
+    1,
+  )
+  let out_dup = env_dup.stdout.to_string()
+  assert_true(out_dup.contains("\"file\":\"dup.schema.json\""))
+  assert_false(out_dup.contains("\"file\":\"ok.json\""))
+  assert_false(out_dup.contains("\"file\":\"bad.json\""))
+  // 9. Custom -d #Other or -t flag does NOT bypass CUE import fail-closed path
+  let env_other_d = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "-d", "#Other", "--json", "props.schema.json",
+        "ok.json",
+      ],
+      env_other_d.io(),
+    ),
+    1,
+  )
+  assert_true(
+    env_other_d.stdout.to_string().contains("\"file\":\"props.schema.json\""),
+  )
+  let env_tag = MockEnv::new(files~)
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "-t", "env=prod", "--json", "props.schema.json",
+        "ok.json",
+      ],
+      env_tag.io(),
+    ),
+    1,
+  )
+  assert_true(
+    env_tag.stdout.to_string().contains("\"file\":\"props.schema.json\""),
+  )
+  // 10. Dynamic schema ($dynamicRef + $dynamicAnchor + unevaluatedProperties)
+  let dyn_uneval_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://example.com/root",
+    #|  "$dynamicAnchor": "node",
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "kind": { "type": "string" },
+    #|    "child": { "$dynamicRef": "#node" }
+    #|  },
+    #|  "unevaluatedProperties": false,
+    #|  "$defs": {
+    #|    "extended": {
+    #|      "$id": "https://example.com/ext",
+    #|      "$dynamicAnchor": "node",
+    #|      "type": "object",
+    #|      "properties": {
+    #|        "extra": { "type": "integer" }
+    #|      },
+    #|      "$ref": "https://example.com/root"
+    #|    }
+    #|  }
+    #|}
+  let env_dyn = MockEnv::new(files=[
+    ("dyn.schema.json", dyn_uneval_schema),
+    ("dyn_ok.json", "{\"kind\":\"root\",\"child\":{\"kind\":\"leaf\"}}\n"),
+    (
+      "dyn_bad.json", "{\"kind\":\"root\",\"child\":{\"kind\":\"leaf\",\"bogus\":1}}\n",
+    ),
+  ])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--schema-format", "json-schema", "--json", "dyn.schema.json", "dyn_ok.json",
+        "dyn_bad.json",
+      ],
+      env_dyn.io(),
+    ),
+    1,
+  )
+  let out_dyn = env_dyn.stdout.to_string()
+  assert_true(out_dyn.contains("\"file\":\"dyn_bad.json\""))
+  assert_false(out_dyn.contains("\"file\":\"dyn_ok.json\""))
+  assert_false(out_dyn.contains("\"file\":\"dyn.schema.json\""))
 }
