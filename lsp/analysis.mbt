@@ -66,7 +66,7 @@ pub(all) struct LspInlayHint {
 /// Stdlib completion catalog entry derived from `builtins/*.mbt`.
 priv struct StdlibEntry {
   name : String
-  kind : Int32 // 3 = Function, 21 = Constant
+  kind : Int32 // 3 = Function, 21 = Constant, 22 = Struct
   detail : String
   doc : String
 }
@@ -95,16 +95,88 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Reports whether `substr` is within `s`.",
         },
         {
+          name: "ContainsAny",
+          kind: 3,
+          detail: "strings.ContainsAny(s: string, chars: string) -> bool",
+          doc: "Reports whether any Unicode code points in `chars` are within `s`.",
+        },
+        {
+          name: "Compare",
+          kind: 3,
+          detail: "strings.Compare(a: string, b: string) -> int",
+          doc: "Returns an integer comparing two strings lexicographically (-1, 0, or 1).",
+        },
+        {
+          name: "Count",
+          kind: 3,
+          detail: "strings.Count(s: string, substr: string) -> int",
+          doc: "Counts the number of non-overlapping instances of `substr` in `s`.",
+        },
+        {
+          name: "Index",
+          kind: 3,
+          detail: "strings.Index(s: string, substr: string) -> int",
+          doc: "Returns the byte index of the first instance of `substr` in `s`, or -1 if absent.",
+        },
+        {
+          name: "IndexAny",
+          kind: 3,
+          detail: "strings.IndexAny(s: string, chars: string) -> int",
+          doc: "Returns the byte index of the first instance of any Unicode code point from `chars` in `s`, or -1.",
+        },
+        {
+          name: "LastIndex",
+          kind: 3,
+          detail: "strings.LastIndex(s: string, substr: string) -> int",
+          doc: "Returns the byte index of the last instance of `substr` in `s`, or -1 if absent.",
+        },
+        {
+          name: "LastIndexAny",
+          kind: 3,
+          detail: "strings.LastIndexAny(s: string, chars: string) -> int",
+          doc: "Returns the byte index of the last instance of any Unicode code point from `chars` in `s`, or -1.",
+        },
+        {
           name: "Split",
           kind: 3,
           detail: "strings.Split(s: string, sep: string) -> [...string]",
           doc: "Splits `s` around each instance of separator `sep`.",
         },
         {
+          name: "SplitN",
+          kind: 3,
+          detail: "strings.SplitN(s: string, sep: string, n: int) -> [...string]",
+          doc: "Slices `s` into substrings separated by `sep`, returning at most `n` substrings.",
+        },
+        {
+          name: "SplitAfter",
+          kind: 3,
+          detail: "strings.SplitAfter(s: string, sep: string) -> [...string]",
+          doc: "Slices `s` into all substrings after each instance of `sep`.",
+        },
+        {
+          name: "SplitAfterN",
+          kind: 3,
+          detail: "strings.SplitAfterN(s: string, sep: string, n: int) -> [...string]",
+          doc: "Slices `s` into substrings after each instance of `sep`, returning at most `n` substrings.",
+        },
+        {
+          name: "Fields",
+          kind: 3,
+          detail: "strings.Fields(s: string) -> [...string]",
+          doc: "Splits `s` around one or more consecutive white space characters.",
+        },
+        {
           name: "Join",
           kind: 3,
           detail: "strings.Join(elems: [...string], sep: string) -> string",
           doc: "Concatenates elements of `elems` separated by `sep`.",
+        },
+        {
+          name: "Repeat",
+          kind: 3,
+          detail: "strings.Repeat(s: string, count: int) -> string",
+          doc: "Returns a new string consisting of `count` copies of `s`.",
         },
         {
           name: "ToLower",
@@ -119,10 +191,52 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Returns `s` with all Unicode letters mapped to upper case.",
         },
         {
+          name: "ToTitle",
+          kind: 3,
+          detail: "strings.ToTitle(s: string) -> string",
+          doc: "Returns a copy of `s` with all Unicode letters that begin words mapped to title case.",
+        },
+        {
+          name: "ToCamel",
+          kind: 3,
+          detail: "strings.ToCamel(s: string) -> string",
+          doc: "Converts `s` to lower camelCase by lowercasing the leading uppercase prefix.",
+        },
+        {
+          name: "Trim",
+          kind: 3,
+          detail: "strings.Trim(s: string, cutset: string) -> string",
+          doc: "Returns a slice of `s` with all leading and trailing Unicode code points in `cutset` removed.",
+        },
+        {
+          name: "TrimLeft",
+          kind: 3,
+          detail: "strings.TrimLeft(s: string, cutset: string) -> string",
+          doc: "Returns a slice of `s` with all leading Unicode code points in `cutset` removed.",
+        },
+        {
+          name: "TrimRight",
+          kind: 3,
+          detail: "strings.TrimRight(s: string, cutset: string) -> string",
+          doc: "Returns a slice of `s` with all trailing Unicode code points in `cutset` removed.",
+        },
+        {
           name: "TrimSpace",
           kind: 3,
           detail: "strings.TrimSpace(s: string) -> string",
           doc: "Removes leading and trailing Unicode whitespace from `s`.",
+        },
+        {
+          name: "TrimPrefix",
+          kind: 3,
+          detail: "strings.TrimPrefix(s: string, prefix: string) -> string",
+          doc: "Returns `s` without the provided leading `prefix` string.",
+        },
+        {
+          name: "TrimSuffix",
+          kind: 3,
+          detail: "strings.TrimSuffix(s: string, suffix: string) -> string",
+          doc: "Returns `s` without the provided trailing `suffix` string.",
         },
         {
           name: "Replace",
@@ -143,14 +257,38 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Validates that a string contains at most `n` Unicode runes.",
         },
         {
+          name: "Runes",
+          kind: 3,
+          detail: "strings.Runes(s: string) -> [...int]",
+          doc: "Returns a list of Unicode code points (runes) in `s`.",
+        },
+        {
+          name: "SliceRunes",
+          kind: 3,
+          detail: "strings.SliceRunes(s: string, start: int, end: int) -> string",
+          doc: "Returns the substring of `s` corresponding to rune indices `[start:end]`.",
+        },
+        {
+          name: "ByteAt",
+          kind: 3,
+          detail: "strings.ByteAt(b: string | bytes, i: int) -> int",
+          doc: "Returns the `i`-th byte of `b` as an integer in `0..255`.",
+        },
+        {
           name: "ByteSlice",
           kind: 3,
-          detail: "strings.ByteSlice(s: string, start: int, end: int) -> string",
-          doc: "Returns the UTF-8 byte slice of `s` from `start` to `end`.",
+          detail: "strings.ByteSlice(b: string | bytes, start: int, end: int) -> bytes",
+          doc: "Returns the UTF-8 byte slice of `b` from `start` to `end`.",
         },
       ]
     "list" =>
       [
+        {
+          name: "Comparer",
+          kind: 22,
+          detail: "list.Comparer: {T: _, x: T, y: T, less: bool}",
+          doc: "Schema template for custom list sorting comparators.",
+        },
         {
           name: "Ascending",
           kind: 21,
@@ -188,16 +326,64 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Flattens nested lists up to `depth` levels.",
         },
         {
+          name: "Drop",
+          kind: 3,
+          detail: "list.Drop(x: [...], n: int) -> [...]",
+          doc: "Returns `x` with the first `n` elements removed.",
+        },
+        {
+          name: "Take",
+          kind: 3,
+          detail: "list.Take(x: [...], n: int) -> [...]",
+          doc: "Returns the first `n` elements of `x`.",
+        },
+        {
+          name: "Slice",
+          kind: 3,
+          detail: "list.Slice(list: [...], start: int, end: int) -> [...]",
+          doc: "Returns the slice `list[start:end]`.",
+        },
+        {
+          name: "Reverse",
+          kind: 3,
+          detail: "list.Reverse(x: [...]) -> [...]",
+          doc: "Returns a new list with the elements of `x` in reverse order.",
+        },
+        {
+          name: "Repeat",
+          kind: 3,
+          detail: "list.Repeat(list: [...], count: int) -> [...]",
+          doc: "Returns `list` repeated `count` times.",
+        },
+        {
           name: "Sort",
           kind: 3,
           detail: "list.Sort(list: [...], cmp: _) -> [...]",
           doc: "Sorts `list` according to comparator `cmp`.",
         },
         {
+          name: "SortStable",
+          kind: 3,
+          detail: "list.SortStable(list: [...], cmp: _) -> [...]",
+          doc: "Stably sorts `list` while keeping equal elements in their original order.",
+        },
+        {
           name: "SortStrings",
           kind: 3,
           detail: "list.SortStrings(list: [...string]) -> [...string]",
           doc: "Sorts a list of strings lexicographically.",
+        },
+        {
+          name: "IsSorted",
+          kind: 3,
+          detail: "list.IsSorted(list: [...], cmp: _) -> bool",
+          doc: "Reports whether `list` is sorted according to comparator `cmp`.",
+        },
+        {
+          name: "IsSortedStrings",
+          kind: 3,
+          detail: "list.IsSortedStrings | list.IsSortedStrings(list: [...string]) -> bool",
+          doc: "Validates or reports whether a list of strings is sorted in ascending order.",
         },
         {
           name: "MinItems",
@@ -218,16 +404,40 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Checks whether the number of list elements matching `schema` satisfies constraint `n`.",
         },
         {
-          name: "Slice",
+          name: "Avg",
           kind: 3,
-          detail: "list.Slice(list: [...], start: int, end: int) -> [...]",
-          doc: "Returns the slice `list[start:end]`.",
+          detail: "list.Avg(xs: [...number]) -> number",
+          doc: "Returns the arithmetic average of non-empty number list `xs`.",
         },
         {
-          name: "Repeat",
+          name: "Max",
           kind: 3,
-          detail: "list.Repeat(list: [...], count: int) -> [...]",
-          doc: "Returns `list` repeated `count` times.",
+          detail: "list.Max(xs: [...number]) -> number",
+          doc: "Returns the maximum element of non-empty number list `xs`.",
+        },
+        {
+          name: "Min",
+          kind: 3,
+          detail: "list.Min(xs: [...number]) -> number",
+          doc: "Returns the minimum element of non-empty number list `xs`.",
+        },
+        {
+          name: "Product",
+          kind: 3,
+          detail: "list.Product(xs: [...number]) -> number",
+          doc: "Returns the product of all elements in number list `xs` (`1` for `[]`).",
+        },
+        {
+          name: "Range",
+          kind: 3,
+          detail: "list.Range(start: number, limit: number, step: number) -> [...number]",
+          doc: "Generates a list of numbers from `start` toward `limit` (exclusive) by `step`.",
+        },
+        {
+          name: "Sum",
+          kind: 3,
+          detail: "list.Sum(xs: [...number]) -> number",
+          doc: "Returns the sum of all elements in number list `xs` (`0` for `[]`).",
         },
       ]
     "math" =>
@@ -236,49 +446,145 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           name: "Pi",
           kind: 21,
           detail: "math.Pi: float",
-          doc: "Mathematical constant pi (3.141592653589793).",
+          doc: "Mathematical constant pi (3.14159265358979323846264338327950288419716939937510582097494459).",
         },
         {
           name: "E",
           kind: 21,
           detail: "math.E: float",
-          doc: "Euler's number e (2.718281828459045).",
+          doc: "Euler's number e (2.71828182845904523536028747135266249775724709369995957496696763).",
         },
         {
           name: "Phi",
           kind: 21,
           detail: "math.Phi: float",
-          doc: "Golden ratio phi (1.618033988749895).",
+          doc: "Golden ratio phi (1.61803398874989484820458683436563811772030917980576286213544861).",
         },
         {
           name: "Sqrt2",
           kind: 21,
           detail: "math.Sqrt2: float",
-          doc: "Square root of 2 (1.4142135623730951).",
+          doc: "Square root of 2 (1.41421356237309504880168872420969807856967187537694807317667974).",
+        },
+        {
+          name: "SqrtE",
+          kind: 21,
+          detail: "math.SqrtE: float",
+          doc: "Square root of e (1.64872127070012814684865078781416357165377610071014801157507931).",
+        },
+        {
+          name: "SqrtPi",
+          kind: 21,
+          detail: "math.SqrtPi: float",
+          doc: "Square root of pi (1.77245385090551602729816748334114518279754945612238712821380779).",
+        },
+        {
+          name: "SqrtPhi",
+          kind: 21,
+          detail: "math.SqrtPhi: float",
+          doc: "Square root of phi (1.27201964951406896425242246173749149171560804184009624861664038).",
         },
         {
           name: "Ln2",
           kind: 21,
           detail: "math.Ln2: float",
-          doc: "Natural logarithm of 2 (0.6931471805599453).",
+          doc: "Natural logarithm of 2 (0.693147180559945309417232121458176568075500134360255254120680009).",
         },
         {
           name: "Ln10",
           kind: 21,
           detail: "math.Ln10: float",
-          doc: "Natural logarithm of 10 (2.302585092994046).",
+          doc: "Natural logarithm of 10 (2.3025850929940456840179914546843642076011014886287729760333278).",
         },
         {
           name: "Log2E",
           kind: 21,
           detail: "math.Log2E: float",
-          doc: "Base-2 logarithm of e (1.4426950408889634).",
+          doc: "Base-2 logarithm of e (1.442695040888963407359924681001892137426645954152985934135449408).",
         },
         {
           name: "Log10E",
           kind: 21,
           detail: "math.Log10E: float",
-          doc: "Base-10 logarithm of e (0.4342944819032518).",
+          doc: "Base-10 logarithm of e (0.43429448190325182765112891891660508229439700580366656611445378).",
+        },
+        {
+          name: "MaxExp",
+          kind: 21,
+          detail: "math.MaxExp: int (2147483647)",
+          doc: "Largest supported exponent constant.",
+        },
+        {
+          name: "MinExp",
+          kind: 21,
+          detail: "math.MinExp: int (-2147483648)",
+          doc: "Smallest supported exponent constant.",
+        },
+        {
+          name: "MaxPrec",
+          kind: 21,
+          detail: "math.MaxPrec: int (4294967295)",
+          doc: "Largest arbitrary-precision constant.",
+        },
+        {
+          name: "ToNearestEven",
+          kind: 21,
+          detail: "math.ToNearestEven: int (0)",
+          doc: "Rounding mode constant: round to nearest, ties to even.",
+        },
+        {
+          name: "ToNearestAway",
+          kind: 21,
+          detail: "math.ToNearestAway: int (1)",
+          doc: "Rounding mode constant: round to nearest, ties away from zero.",
+        },
+        {
+          name: "ToZero",
+          kind: 21,
+          detail: "math.ToZero: int (2)",
+          doc: "Rounding mode constant: round toward zero.",
+        },
+        {
+          name: "AwayFromZero",
+          kind: 21,
+          detail: "math.AwayFromZero: int (3)",
+          doc: "Rounding mode constant: round away from zero.",
+        },
+        {
+          name: "ToNegativeInf",
+          kind: 21,
+          detail: "math.ToNegativeInf: int (4)",
+          doc: "Rounding mode constant: round toward -Inf.",
+        },
+        {
+          name: "ToPositiveInf",
+          kind: 21,
+          detail: "math.ToPositiveInf: int (5)",
+          doc: "Rounding mode constant: round toward +Inf.",
+        },
+        {
+          name: "Below",
+          kind: 21,
+          detail: "math.Below: int (-1)",
+          doc: "Accuracy constant indicating value is below exact result.",
+        },
+        {
+          name: "Exact",
+          kind: 21,
+          detail: "math.Exact: int (0)",
+          doc: "Accuracy constant indicating value equals exact result.",
+        },
+        {
+          name: "Above",
+          kind: 21,
+          detail: "math.Above: int (1)",
+          doc: "Accuracy constant indicating value is above exact result.",
+        },
+        {
+          name: "MaxBase",
+          kind: 21,
+          detail: "math.MaxBase: int (62)",
+          doc: "Largest accepted base for string formatting/parsing (62).",
         },
         {
           name: "Abs",
@@ -289,20 +595,32 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
         {
           name: "Ceil",
           kind: 3,
-          detail: "math.Ceil(x: number) -> number",
+          detail: "math.Ceil(x: number) -> int",
           doc: "Returns the least integer value greater than or equal to `x`.",
         },
         {
           name: "Floor",
           kind: 3,
-          detail: "math.Floor(x: number) -> number",
+          detail: "math.Floor(x: number) -> int",
           doc: "Returns the greatest integer value less than or equal to `x`.",
+        },
+        {
+          name: "Trunc",
+          kind: 3,
+          detail: "math.Trunc(x: number) -> int",
+          doc: "Returns the integer value of `x` truncated toward zero.",
         },
         {
           name: "Round",
           kind: 3,
-          detail: "math.Round(x: number) -> number",
+          detail: "math.Round(x: number) -> int",
           doc: "Returns the nearest integer, rounding half away from zero.",
+        },
+        {
+          name: "RoundToEven",
+          kind: 3,
+          detail: "math.RoundToEven(x: number) -> int",
+          doc: "Returns the nearest integer, rounding half to even.",
         },
         {
           name: "Pow",
@@ -311,16 +629,274 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Returns `x` raised to the power `y`.",
         },
         {
+          name: "Pow10",
+          kind: 3,
+          detail: "math.Pow10(n: int) -> number",
+          doc: "Returns `10^n`, the base-10 exponential of `n`.",
+        },
+        {
           name: "Sqrt",
           kind: 3,
           detail: "math.Sqrt(x: number) -> float",
           doc: "Returns the square root of `x`.",
         },
         {
+          name: "Cbrt",
+          kind: 3,
+          detail: "math.Cbrt(x: number) -> float",
+          doc: "Returns the cube root of `x`.",
+        },
+        {
           name: "MultipleOf",
           kind: 3,
           detail: "math.MultipleOf(m: number) -> number validator",
           doc: "Validates that a number is an integer multiple of `m`.",
+        },
+        {
+          name: "Copysign",
+          kind: 3,
+          detail: "math.Copysign(f: number, sign: number) -> number",
+          doc: "Returns a value with the magnitude of `f` and the sign of `sign`.",
+        },
+        {
+          name: "Dim",
+          kind: 3,
+          detail: "math.Dim(x: number, y: number) -> number",
+          doc: "Returns the maximum of `x - y` or `0`.",
+        },
+        {
+          name: "Mod",
+          kind: 3,
+          detail: "math.Mod(x: number, y: number) -> float",
+          doc: "Returns the floating-point remainder of `x / y`.",
+        },
+        {
+          name: "Remainder",
+          kind: 3,
+          detail: "math.Remainder(x: number, y: number) -> float",
+          doc: "Returns the IEEE 754 floating-point remainder of `x / y`.",
+        },
+        {
+          name: "Signbit",
+          kind: 3,
+          detail: "math.Signbit | math.Signbit(x: number) -> bool",
+          doc: "Validates or reports whether `x` is negative.",
+        },
+        {
+          name: "Hypot",
+          kind: 3,
+          detail: "math.Hypot(p: number, q: number) -> float",
+          doc: "Returns `Sqrt(p*p + q*q)` without undue overflow or underflow.",
+        },
+        {
+          name: "Exp",
+          kind: 3,
+          detail: "math.Exp(x: number) -> float",
+          doc: "Returns `e^x`, the base-e exponential of `x`.",
+        },
+        {
+          name: "Exp2",
+          kind: 3,
+          detail: "math.Exp2(x: number) -> float",
+          doc: "Returns `2^x`, the base-2 exponential of `x`.",
+        },
+        {
+          name: "Expm1",
+          kind: 3,
+          detail: "math.Expm1(x: number) -> float",
+          doc: "Returns `e^x - 1`, accurate near zero.",
+        },
+        {
+          name: "Log",
+          kind: 3,
+          detail: "math.Log(x: number) -> float",
+          doc: "Returns the natural logarithm of `x`.",
+        },
+        {
+          name: "Log10",
+          kind: 3,
+          detail: "math.Log10(x: number) -> float",
+          doc: "Returns the decimal logarithm of `x`.",
+        },
+        {
+          name: "Log2",
+          kind: 3,
+          detail: "math.Log2(x: number) -> float",
+          doc: "Returns the binary logarithm of `x`.",
+        },
+        {
+          name: "Log1p",
+          kind: 3,
+          detail: "math.Log1p(x: number) -> float",
+          doc: "Returns the natural logarithm of `1 + x`, accurate near zero.",
+        },
+        {
+          name: "Logb",
+          kind: 3,
+          detail: "math.Logb(x: number) -> float",
+          doc: "Returns the binary exponent of `x`.",
+        },
+        {
+          name: "Ilogb",
+          kind: 3,
+          detail: "math.Ilogb(x: number) -> int",
+          doc: "Returns the binary exponent of `x` as an integer.",
+        },
+        {
+          name: "Ldexp",
+          kind: 3,
+          detail: "math.Ldexp(frac: number, exp: int) -> float",
+          doc: "Returns `frac * 2^exp`.",
+        },
+        {
+          name: "Sin",
+          kind: 3,
+          detail: "math.Sin(x: number) -> float",
+          doc: "Returns the sine of the radian argument `x`.",
+        },
+        {
+          name: "Cos",
+          kind: 3,
+          detail: "math.Cos(x: number) -> float",
+          doc: "Returns the cosine of the radian argument `x`.",
+        },
+        {
+          name: "Tan",
+          kind: 3,
+          detail: "math.Tan(x: number) -> float",
+          doc: "Returns the tangent of the radian argument `x`.",
+        },
+        {
+          name: "Asin",
+          kind: 3,
+          detail: "math.Asin(x: number) -> float",
+          doc: "Returns the arcsine, in radians, of `x`.",
+        },
+        {
+          name: "Acos",
+          kind: 3,
+          detail: "math.Acos(x: number) -> float",
+          doc: "Returns the arccosine, in radians, of `x`.",
+        },
+        {
+          name: "Atan",
+          kind: 3,
+          detail: "math.Atan(x: number) -> float",
+          doc: "Returns the arctangent, in radians, of `x`.",
+        },
+        {
+          name: "Atan2",
+          kind: 3,
+          detail: "math.Atan2(y: number, x: number) -> float",
+          doc: "Returns the arctangent of `y/x`, using signs to determine quadrant.",
+        },
+        {
+          name: "Sinh",
+          kind: 3,
+          detail: "math.Sinh(x: number) -> float",
+          doc: "Returns the hyperbolic sine of `x`.",
+        },
+        {
+          name: "Cosh",
+          kind: 3,
+          detail: "math.Cosh(x: number) -> float",
+          doc: "Returns the hyperbolic cosine of `x`.",
+        },
+        {
+          name: "Tanh",
+          kind: 3,
+          detail: "math.Tanh(x: number) -> float",
+          doc: "Returns the hyperbolic tangent of `x`.",
+        },
+        {
+          name: "Asinh",
+          kind: 3,
+          detail: "math.Asinh(x: number) -> float",
+          doc: "Returns the inverse hyperbolic sine of `x`.",
+        },
+        {
+          name: "Acosh",
+          kind: 3,
+          detail: "math.Acosh(x: number) -> float",
+          doc: "Returns the inverse hyperbolic cosine of `x`.",
+        },
+        {
+          name: "Atanh",
+          kind: 3,
+          detail: "math.Atanh(x: number) -> float",
+          doc: "Returns the inverse hyperbolic tangent of `x`.",
+        },
+        {
+          name: "Erf",
+          kind: 3,
+          detail: "math.Erf(x: number) -> float",
+          doc: "Returns the error function of `x`.",
+        },
+        {
+          name: "Erfc",
+          kind: 3,
+          detail: "math.Erfc(x: number) -> float",
+          doc: "Returns the complementary error function of `x`.",
+        },
+        {
+          name: "Erfinv",
+          kind: 3,
+          detail: "math.Erfinv(x: number) -> float",
+          doc: "Returns the inverse error function of `x`.",
+        },
+        {
+          name: "Erfcinv",
+          kind: 3,
+          detail: "math.Erfcinv(x: number) -> float",
+          doc: "Returns the inverse of `Erfc(x)`.",
+        },
+        {
+          name: "Gamma",
+          kind: 3,
+          detail: "math.Gamma(x: number) -> float",
+          doc: "Returns the Gamma function of `x`.",
+        },
+        {
+          name: "J0",
+          kind: 3,
+          detail: "math.J0(x: number) -> float",
+          doc: "Returns the order-zero Bessel function of the first kind.",
+        },
+        {
+          name: "J1",
+          kind: 3,
+          detail: "math.J1(x: number) -> float",
+          doc: "Returns the order-one Bessel function of the first kind.",
+        },
+        {
+          name: "Jn",
+          kind: 3,
+          detail: "math.Jn(n: int, x: number) -> float",
+          doc: "Returns the order-`n` Bessel function of the first kind.",
+        },
+        {
+          name: "Y0",
+          kind: 3,
+          detail: "math.Y0(x: number) -> float",
+          doc: "Returns the order-zero Bessel function of the second kind.",
+        },
+        {
+          name: "Y1",
+          kind: 3,
+          detail: "math.Y1(x: number) -> float",
+          doc: "Returns the order-one Bessel function of the second kind.",
+        },
+        {
+          name: "Yn",
+          kind: 3,
+          detail: "math.Yn(n: int, x: number) -> float",
+          doc: "Returns the order-`n` Bessel function of the second kind.",
+        },
+        {
+          name: "Jacobi",
+          kind: 3,
+          detail: "math.Jacobi(x: int, y: int) -> int",
+          doc: "Returns the Jacobi symbol `(x/y)` for odd `y`.",
         },
       ]
     "struct" =>
@@ -347,10 +923,22 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Encodes `v` as a JSON string.",
         },
         {
+          name: "MarshalStream",
+          kind: 3,
+          detail: "encoding/json.MarshalStream(v: [..._]) -> string",
+          doc: "Encodes a list of values as newline-delimited JSON.",
+        },
+        {
           name: "Unmarshal",
           kind: 3,
           detail: "encoding/json.Unmarshal(s: string | bytes) -> _",
           doc: "Decodes JSON text into a CUE value.",
+        },
+        {
+          name: "UnmarshalStream",
+          kind: 3,
+          detail: "encoding/json.UnmarshalStream(data: string | bytes) -> [..._]",
+          doc: "Decodes a stream of JSON values into a list.",
         },
         {
           name: "Validate",
@@ -359,10 +947,28 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Validates JSON text against a CUE schema.",
         },
         {
+          name: "Valid",
+          kind: 3,
+          detail: "encoding/json.Valid | Valid(b: string | bytes) -> bool",
+          doc: "Validates or reports whether `b` is a valid JSON encoding.",
+        },
+        {
+          name: "Compact",
+          kind: 3,
+          detail: "encoding/json.Compact(src: string | bytes) -> string",
+          doc: "Compacts JSON `src` by removing insignificant whitespace.",
+        },
+        {
           name: "Indent",
           kind: 3,
-          detail: "encoding/json.Indent(src: string, prefix: string, indent: string) -> string",
-          doc: "Formats JSON string `src` with `prefix` and `indent`.",
+          detail: "encoding/json.Indent(src: string | bytes, prefix: string, indent: string) -> string",
+          doc: "Formats JSON `src` with `prefix` and `indent`.",
+        },
+        {
+          name: "HTMLEscape",
+          kind: 3,
+          detail: "encoding/json.HTMLEscape(src: string) -> string",
+          doc: "Escapes `<`, `>`, `&`, U+2028, and U+2029 in JSON string `src` for safe HTML embedding.",
         },
       ]
     "encoding/yaml" =>
@@ -374,16 +980,34 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Encodes `v` as a YAML string.",
         },
         {
+          name: "MarshalStream",
+          kind: 3,
+          detail: "encoding/yaml.MarshalStream(v: [..._]) -> string",
+          doc: "Encodes a list of values as a multi-document `---` YAML stream.",
+        },
+        {
           name: "Unmarshal",
           kind: 3,
           detail: "encoding/yaml.Unmarshal(s: string | bytes) -> _",
           doc: "Decodes YAML text into a CUE value.",
         },
         {
+          name: "UnmarshalStream",
+          kind: 3,
+          detail: "encoding/yaml.UnmarshalStream(data: string | bytes) -> [..._]",
+          doc: "Decodes a multi-document YAML stream into a list of values.",
+        },
+        {
           name: "Validate",
           kind: 3,
           detail: "encoding/yaml.Validate(schema) | Validate(s, schema) -> bool",
           doc: "Validates YAML text against a CUE schema.",
+        },
+        {
+          name: "ValidatePartial",
+          kind: 3,
+          detail: "encoding/yaml.ValidatePartial(schema) | ValidatePartial(s, schema) -> bool",
+          doc: "Validates YAML text against a CUE schema without requiring full concreteness.",
         },
       ]
     "encoding/base64" =>
@@ -400,6 +1024,18 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           detail: "encoding/base64.Decode(encoding: null, s: string) -> bytes",
           doc: "Decodes standard Base64 string `s` into bytes.",
         },
+        {
+          name: "EncodedLen",
+          kind: 3,
+          detail: "encoding/base64.EncodedLen(encoding: null, n: int) -> int",
+          doc: "Returns the Base64 encoded byte length of an input of length `n`.",
+        },
+        {
+          name: "DecodedLen",
+          kind: 3,
+          detail: "encoding/base64.DecodedLen(encoding: null, n: int) -> int",
+          doc: "Returns the maximum decoded byte length of `n` Base64 bytes.",
+        },
       ]
     "encoding/hex" =>
       [
@@ -414,6 +1050,24 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           kind: 3,
           detail: "encoding/hex.Decode(s: string) -> bytes",
           doc: "Decodes hexadecimal string `s` into bytes.",
+        },
+        {
+          name: "EncodedLen",
+          kind: 3,
+          detail: "encoding/hex.EncodedLen(n: int) -> int",
+          doc: "Returns the hexadecimal encoded length of `n` bytes (`2 * n`).",
+        },
+        {
+          name: "DecodedLen",
+          kind: 3,
+          detail: "encoding/hex.DecodedLen(x: int) -> int",
+          doc: "Returns the decoded byte length of `x` hex bytes (`x / 2`).",
+        },
+        {
+          name: "Dump",
+          kind: 3,
+          detail: "encoding/hex.Dump(data: string | bytes) -> string",
+          doc: "Returns a canonical `hexdump -C` formatted dump of `data`.",
         },
       ]
     "regexp" =>
@@ -431,6 +1085,24 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Finds the leftmost match of `pattern` in `s`.",
         },
         {
+          name: "FindAll",
+          kind: 3,
+          detail: "regexp.FindAll(pattern: string, s: string, n: int) -> [...string]",
+          doc: "Returns a list of up to `n` successive matches of `pattern` in `s` (`n < 0` for all).",
+        },
+        {
+          name: "ReplaceAllLiteral",
+          kind: 3,
+          detail: "regexp.ReplaceAllLiteral(pattern: string, src: string, repl: string) -> string",
+          doc: "Replaces matches of `pattern` in `src` with literal replacement string `repl`.",
+        },
+        {
+          name: "QuoteMeta",
+          kind: 3,
+          detail: "regexp.QuoteMeta(s: string) -> string",
+          doc: "Escapes all regular expression metacharacters inside `s`.",
+        },
+        {
           name: "Valid",
           kind: 3,
           detail: "regexp.Valid | regexp.Valid(pattern: string) -> bool",
@@ -439,6 +1111,18 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
       ]
     "net" =>
       [
+        {
+          name: "IPv4len",
+          kind: 21,
+          detail: "net.IPv4len: int (4)",
+          doc: "Byte length of an IPv4 address (4).",
+        },
+        {
+          name: "IPv6len",
+          kind: 21,
+          detail: "net.IPv6len: int (16)",
+          doc: "Byte length of an IPv6 address (16).",
+        },
         {
           name: "IP",
           kind: 3,
@@ -469,9 +1153,159 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           detail: "net.FQDN | net.FQDN(v) -> bool",
           doc: "Validates a fully qualified domain name.",
         },
+        {
+          name: "ParseIP",
+          kind: 3,
+          detail: "net.ParseIP(s: string) -> [...int]",
+          doc: "Parses an IPv4 or IPv6 string into a 4- or 16-octet integer list.",
+        },
+        {
+          name: "ToIP4",
+          kind: 3,
+          detail: "net.ToIP4(ip: string | bytes | [...int]) -> [...int]",
+          doc: "Converts an IPv4 address into a 4-byte octet list.",
+        },
+        {
+          name: "ToIP16",
+          kind: 3,
+          detail: "net.ToIP16(ip: string | bytes | [...int]) -> [...int]",
+          doc: "Converts an IPv4 or IPv6 address into a 16-byte octet list.",
+        },
+        {
+          name: "IPString",
+          kind: 3,
+          detail: "net.IPString(ip: string | bytes | [...int]) -> string",
+          doc: "Formats an IP address or octet list into its canonical string form.",
+        },
+        {
+          name: "SplitHostPort",
+          kind: 3,
+          detail: "net.SplitHostPort(hostport: string) -> [string, string]",
+          doc: "Splits a network address of the form `host:port` into `[host, port]`.",
+        },
+        {
+          name: "JoinHostPort",
+          kind: 3,
+          detail: "net.JoinHostPort(host: string, port: string) -> string",
+          doc: "Combines `host` and `port` into `host:port` (bracketing IPv6 hosts).",
+        },
+        {
+          name: "LoopbackIP",
+          kind: 3,
+          detail: "net.LoopbackIP | net.LoopbackIP(ip) -> bool",
+          doc: "Validates or reports whether `ip` is a loopback address.",
+        },
+        {
+          name: "MulticastIP",
+          kind: 3,
+          detail: "net.MulticastIP | net.MulticastIP(ip) -> bool",
+          doc: "Validates or reports whether `ip` is a multicast address.",
+        },
+        {
+          name: "InterfaceLocalMulticastIP",
+          kind: 3,
+          detail: "net.InterfaceLocalMulticastIP | net.InterfaceLocalMulticastIP(ip) -> bool",
+          doc: "Validates or reports whether `ip` is an interface-local multicast address.",
+        },
+        {
+          name: "LinkLocalMulticastIP",
+          kind: 3,
+          detail: "net.LinkLocalMulticastIP | net.LinkLocalMulticastIP(ip) -> bool",
+          doc: "Validates or reports whether `ip` is a link-local multicast address.",
+        },
+        {
+          name: "LinkLocalUnicastIP",
+          kind: 3,
+          detail: "net.LinkLocalUnicastIP | net.LinkLocalUnicastIP(ip) -> bool",
+          doc: "Validates or reports whether `ip` is a link-local unicast address.",
+        },
+        {
+          name: "GlobalUnicastIP",
+          kind: 3,
+          detail: "net.GlobalUnicastIP | net.GlobalUnicastIP(ip) -> bool",
+          doc: "Validates or reports whether `ip` is a global unicast address.",
+        },
+        {
+          name: "UnspecifiedIP",
+          kind: 3,
+          detail: "net.UnspecifiedIP | net.UnspecifiedIP(ip) -> bool",
+          doc: "Validates or reports whether `ip` is an unspecified address (`0.0.0.0` or `::`).",
+        },
+        {
+          name: "PathEscape",
+          kind: 3,
+          detail: "net.PathEscape(s: string) -> string",
+          doc: "Percent-escapes `s` so it can be safely placed inside a URL path segment.",
+        },
+        {
+          name: "PathUnescape",
+          kind: 3,
+          detail: "net.PathUnescape(s: string) -> string",
+          doc: "Unescapes a URL path segment (inverse of `PathEscape`).",
+        },
+        {
+          name: "QueryEscape",
+          kind: 3,
+          detail: "net.QueryEscape(s: string) -> string",
+          doc: "Escapes `s` so it can be safely placed inside a URL query.",
+        },
+        {
+          name: "QueryUnescape",
+          kind: 3,
+          detail: "net.QueryUnescape(s: string) -> string",
+          doc: "Unescapes a URL query string (inverse of `QueryEscape`).",
+        },
+        {
+          name: "URL",
+          kind: 3,
+          detail: "net.URL | net.URL(s: string) -> bool",
+          doc: "Validates or reports whether `s` is a valid URL.",
+        },
+        {
+          name: "AbsURL",
+          kind: 3,
+          detail: "net.AbsURL | net.AbsURL(s: string) -> bool",
+          doc: "Validates or reports whether `s` is an absolute URL (has a non-empty scheme).",
+        },
       ]
     "time" =>
       [
+        {
+          name: "Nanosecond",
+          kind: 21,
+          detail: "time.Nanosecond: int (1)",
+          doc: "Duration constant representing 1 nanosecond.",
+        },
+        {
+          name: "Microsecond",
+          kind: 21,
+          detail: "time.Microsecond: int (1000)",
+          doc: "Duration constant representing 1 microsecond (1000 nanoseconds).",
+        },
+        {
+          name: "Millisecond",
+          kind: 21,
+          detail: "time.Millisecond: int (1000000)",
+          doc: "Duration constant representing 1 millisecond.",
+        },
+        {
+          name: "Second",
+          kind: 21,
+          detail: "time.Second: int (1000000000)",
+          doc: "Duration constant representing 1 second.",
+        },
+        {
+          name: "Minute",
+          kind: 21,
+          detail: "time.Minute: int (60000000000)",
+          doc: "Duration constant representing 1 minute.",
+        },
+        {
+          name: "Hour",
+          kind: 21,
+          detail: "time.Hour: int (3600000000000)",
+          doc: "Duration constant representing 1 hour.",
+        },
         {
           name: "Time",
           kind: 3,
@@ -485,10 +1319,46 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Validates a Go/CUE duration string.",
         },
         {
+          name: "FormatDuration",
+          kind: 3,
+          detail: "time.FormatDuration(d: int) -> string",
+          doc: "Formats nanosecond duration `d` as a Go/CUE duration string.",
+        },
+        {
+          name: "ParseDuration",
+          kind: 3,
+          detail: "time.ParseDuration(s: string) -> int",
+          doc: "Parses duration string `s` into an integer number of nanoseconds.",
+        },
+        {
           name: "Format",
           kind: 3,
           detail: "time.Format(layout) | time.Format(s, layout) -> bool",
           doc: "Validates a timestamp against a Go time layout.",
+        },
+        {
+          name: "FormatString",
+          kind: 3,
+          detail: "time.FormatString(layout: string, value: string) -> string",
+          doc: "Formats RFC 3339 timestamp `value` according to Go time `layout`.",
+        },
+        {
+          name: "Parse",
+          kind: 3,
+          detail: "time.Parse(layout: string, value: string) -> string",
+          doc: "Parses `value` according to `layout` and returns an RFC 3339 timestamp.",
+        },
+        {
+          name: "Unix",
+          kind: 3,
+          detail: "time.Unix(sec: int, nsec: int) -> string",
+          doc: "Returns the UTC RFC 3339 timestamp for Unix time `sec` seconds and `nsec` nanoseconds.",
+        },
+        {
+          name: "Split",
+          kind: 3,
+          detail: "time.Split(t: string) -> {year, month, day, hour, minute, second, nanosecond}",
+          doc: "Splits an RFC 3339 timestamp into calendar and clock integer components.",
         },
         {
           name: "RFC3339",
@@ -501,6 +1371,12 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           kind: 21,
           detail: "time.RFC3339Nano: \"2006-01-02T15:04:05.999999999Z07:00\"",
           doc: "RFC 3339 with nanoseconds layout constant.",
+        },
+        {
+          name: "RFC3339Date",
+          kind: 21,
+          detail: "time.RFC3339Date: \"2006-01-02\"",
+          doc: "RFC 3339 full-date layout constant.",
         },
         {
           name: "DateOnly",
@@ -572,7 +1448,13 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           name: "Kitchen",
           kind: 21,
           detail: "time.Kitchen: \"3:04PM\"",
-          doc: "Kitchen time layout constant.",
+          doc: "Kitchen 12-hour time layout constant.",
+        },
+        {
+          name: "Kitchen24",
+          kind: 21,
+          detail: "time.Kitchen24: \"15:04\"",
+          doc: "Kitchen 24-hour time layout constant.",
         },
         {
           name: "Stamp",
@@ -598,9 +1480,129 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           detail: "time.StampNano: \"Jan _2 15:04:05.000000000\"",
           doc: "StampNano layout constant.",
         },
+        {
+          name: "January",
+          kind: 21,
+          detail: "time.January: int (1)",
+          doc: "Month constant for January (1).",
+        },
+        {
+          name: "February",
+          kind: 21,
+          detail: "time.February: int (2)",
+          doc: "Month constant for February (2).",
+        },
+        {
+          name: "March",
+          kind: 21,
+          detail: "time.March: int (3)",
+          doc: "Month constant for March (3).",
+        },
+        {
+          name: "April",
+          kind: 21,
+          detail: "time.April: int (4)",
+          doc: "Month constant for April (4).",
+        },
+        {
+          name: "May",
+          kind: 21,
+          detail: "time.May: int (5)",
+          doc: "Month constant for May (5).",
+        },
+        {
+          name: "June",
+          kind: 21,
+          detail: "time.June: int (6)",
+          doc: "Month constant for June (6).",
+        },
+        {
+          name: "July",
+          kind: 21,
+          detail: "time.July: int (7)",
+          doc: "Month constant for July (7).",
+        },
+        {
+          name: "August",
+          kind: 21,
+          detail: "time.August: int (8)",
+          doc: "Month constant for August (8).",
+        },
+        {
+          name: "September",
+          kind: 21,
+          detail: "time.September: int (9)",
+          doc: "Month constant for September (9).",
+        },
+        {
+          name: "October",
+          kind: 21,
+          detail: "time.October: int (10)",
+          doc: "Month constant for October (10).",
+        },
+        {
+          name: "November",
+          kind: 21,
+          detail: "time.November: int (11)",
+          doc: "Month constant for November (11).",
+        },
+        {
+          name: "December",
+          kind: 21,
+          detail: "time.December: int (12)",
+          doc: "Month constant for December (12).",
+        },
+        {
+          name: "Sunday",
+          kind: 21,
+          detail: "time.Sunday: int (0)",
+          doc: "Weekday constant for Sunday (0).",
+        },
+        {
+          name: "Monday",
+          kind: 21,
+          detail: "time.Monday: int (1)",
+          doc: "Weekday constant for Monday (1).",
+        },
+        {
+          name: "Tuesday",
+          kind: 21,
+          detail: "time.Tuesday: int (2)",
+          doc: "Weekday constant for Tuesday (2).",
+        },
+        {
+          name: "Wednesday",
+          kind: 21,
+          detail: "time.Wednesday: int (3)",
+          doc: "Weekday constant for Wednesday (3).",
+        },
+        {
+          name: "Thursday",
+          kind: 21,
+          detail: "time.Thursday: int (4)",
+          doc: "Weekday constant for Thursday (4).",
+        },
+        {
+          name: "Friday",
+          kind: 21,
+          detail: "time.Friday: int (5)",
+          doc: "Weekday constant for Friday (5).",
+        },
+        {
+          name: "Saturday",
+          kind: 21,
+          detail: "time.Saturday: int (6)",
+          doc: "Weekday constant for Saturday (6).",
+        },
       ]
     "strconv" =>
       [
+        {
+          name: "IntSize",
+          kind: 21,
+          detail: "strconv.IntSize: int (64)",
+          doc: "Size in bits of an `int` or `uint` value (64).",
+        },
         {
           name: "Atoi",
           kind: 3,
@@ -674,6 +1676,30 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Returns an ASCII-escaped double-quoted string literal.",
         },
         {
+          name: "QuoteToGraphic",
+          kind: 3,
+          detail: "strconv.QuoteToGraphic(s: string) -> string",
+          doc: "Returns a double-quoted string literal escaping non-graphic Unicode characters.",
+        },
+        {
+          name: "QuoteRune",
+          kind: 3,
+          detail: "strconv.QuoteRune(r: int) -> string",
+          doc: "Returns a single-quoted Go/CUE rune literal representing `r`.",
+        },
+        {
+          name: "QuoteRuneToASCII",
+          kind: 3,
+          detail: "strconv.QuoteRuneToASCII(r: int) -> string",
+          doc: "Returns an ASCII-escaped single-quoted rune literal representing `r`.",
+        },
+        {
+          name: "QuoteRuneToGraphic",
+          kind: 3,
+          detail: "strconv.QuoteRuneToGraphic(r: int) -> string",
+          doc: "Returns a single-quoted rune literal escaping non-graphic characters.",
+        },
+        {
           name: "Unquote",
           kind: 3,
           detail: "strconv.Unquote(s: string) -> string",
@@ -705,6 +1731,12 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           kind: 21,
           detail: "path.Windows: \"windows\"",
           doc: "Windows path convention OS value.",
+        },
+        {
+          name: "Plan9",
+          kind: 21,
+          detail: "path.Plan9: \"plan9\"",
+          doc: "Plan 9 path convention OS value.",
         },
         {
           name: "Clean",
@@ -941,6 +1973,54 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
     "crypto/hmac" =>
       [
         {
+          name: "MD5",
+          kind: 21,
+          detail: "crypto/hmac.MD5: \"MD5\"",
+          doc: "Hash identifier constant for HMAC-MD5.",
+        },
+        {
+          name: "SHA1",
+          kind: 21,
+          detail: "crypto/hmac.SHA1: \"SHA1\"",
+          doc: "Hash identifier constant for HMAC-SHA1.",
+        },
+        {
+          name: "SHA224",
+          kind: 21,
+          detail: "crypto/hmac.SHA224: \"SHA224\"",
+          doc: "Hash identifier constant for HMAC-SHA224.",
+        },
+        {
+          name: "SHA256",
+          kind: 21,
+          detail: "crypto/hmac.SHA256: \"SHA256\"",
+          doc: "Hash identifier constant for HMAC-SHA256.",
+        },
+        {
+          name: "SHA384",
+          kind: 21,
+          detail: "crypto/hmac.SHA384: \"SHA384\"",
+          doc: "Hash identifier constant for HMAC-SHA384.",
+        },
+        {
+          name: "SHA512",
+          kind: 21,
+          detail: "crypto/hmac.SHA512: \"SHA512\"",
+          doc: "Hash identifier constant for HMAC-SHA512.",
+        },
+        {
+          name: "SHA512_224",
+          kind: 21,
+          detail: "crypto/hmac.SHA512_224: \"SHA512_224\"",
+          doc: "Hash identifier constant for HMAC-SHA512/224.",
+        },
+        {
+          name: "SHA512_256",
+          kind: 21,
+          detail: "crypto/hmac.SHA512_256: \"SHA512_256\"",
+          doc: "Hash identifier constant for HMAC-SHA512/256.",
+        },
+        {
           name: "Sign",
           kind: 3,
           detail: "crypto/hmac.Sign(hashName: string, key: bytes | string, data: bytes | string) -> bytes",
@@ -960,6 +2040,12 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           kind: 3,
           detail: "uuid.Parse(s: string) -> string",
           doc: "Parses a UUID string into its canonical lowercase 8-4-4-4-12 form.",
+        },
+        {
+          name: "ToString",
+          kind: 3,
+          detail: "uuid.ToString(u: string) -> string",
+          doc: "Returns the canonical string representation of UUID `u`.",
         },
         {
           name: "URN",
@@ -1002,6 +2088,18 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           kind: 3,
           detail: "uuid.MD5(space: string, data: bytes | string) -> string",
           doc: "Generates a version 3 UUID from namespace UUID `space` and `data` using MD5.",
+        },
+        {
+          name: "ns",
+          kind: 22,
+          detail: "uuid.ns: {DNS, URL, OID, X500, Nil}",
+          doc: "Standard RFC 4122 namespace UUID constants (`DNS`, `URL`, `OID`, `X500`, `Nil`).",
+        },
+        {
+          name: "variants",
+          kind: 22,
+          detail: "uuid.variants: {Future, Invalid, Microsoft, RFC4122, Reserved}",
+          doc: "UUID variant constants (`Future`, `Invalid`, `Microsoft`, `RFC4122`, `Reserved`).",
         },
       ]
     "html" =>
@@ -1070,6 +2168,12 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Returns the minimum number of bits required to represent `x`.",
         },
         {
+          name: "OnesCount",
+          kind: 3,
+          detail: "math/bits.OnesCount(x: int) -> int",
+          doc: "Returns the number of one bits (population count) in `x`.",
+        },
+        {
           name: "Set",
           kind: 3,
           detail: "math/bits.Set(x: int, i: int, bit: int) -> int",
@@ -1081,9 +2185,99 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
 }
 
 ///|
+fn stdlib_nested_entries_for_path(
+  pkg : String,
+  parent_name : String,
+) -> Array[StdlibEntry] {
+  match (pkg, parent_name) {
+    ("uuid", "ns") =>
+      [
+        {
+          name: "DNS",
+          kind: 21,
+          detail: "uuid.ns.DNS: \"6ba7b810-9dad-11d1-80b4-00c04fd430c8\"",
+          doc: "RFC 4122 DNS namespace UUID.",
+        },
+        {
+          name: "URL",
+          kind: 21,
+          detail: "uuid.ns.URL: \"6ba7b811-9dad-11d1-80b4-00c04fd430c8\"",
+          doc: "RFC 4122 URL namespace UUID.",
+        },
+        {
+          name: "OID",
+          kind: 21,
+          detail: "uuid.ns.OID: \"6ba7b812-9dad-11d1-80b4-00c04fd430c8\"",
+          doc: "RFC 4122 ISO OID namespace UUID.",
+        },
+        {
+          name: "X500",
+          kind: 21,
+          detail: "uuid.ns.X500: \"6ba7b814-9dad-11d1-80b4-00c04fd430c8\"",
+          doc: "RFC 4122 X.500 DN namespace UUID.",
+        },
+        {
+          name: "Nil",
+          kind: 21,
+          detail: "uuid.ns.Nil: \"00000000-0000-0000-0000-000000000000\"",
+          doc: "Nil (all-zeros) UUID.",
+        },
+      ]
+    ("uuid", "variants") =>
+      [
+        {
+          name: "Future",
+          kind: 21,
+          detail: "uuid.variants.Future: int (4)",
+          doc: "UUID variant constant for future definition (4).",
+        },
+        {
+          name: "Invalid",
+          kind: 21,
+          detail: "uuid.variants.Invalid: int (0)",
+          doc: "UUID variant constant for invalid UUID (0).",
+        },
+        {
+          name: "Microsoft",
+          kind: 21,
+          detail: "uuid.variants.Microsoft: int (3)",
+          doc: "UUID variant constant for Microsoft backward compatibility (3).",
+        },
+        {
+          name: "RFC4122",
+          kind: 21,
+          detail: "uuid.variants.RFC4122: int (1)",
+          doc: "UUID variant constant for RFC 4122 (1).",
+        },
+        {
+          name: "Reserved",
+          kind: 21,
+          detail: "uuid.variants.Reserved: int (2)",
+          doc: "UUID variant constant for NCS backward compatibility (2).",
+        },
+      ]
+    _ => []
+  }
+}
+
+///|
 fn find_stdlib_entry(pkg : String, name : String) -> StdlibEntry? {
   for entry in stdlib_entries_for_package(pkg) {
     if entry.name == name {
+      return Some(entry)
+    }
+  }
+  None
+}
+
+///|
+fn find_stdlib_nested_entry(
+  pkg : String,
+  parent_name : String,
+  sub : String,
+) -> StdlibEntry? {
+  for entry in stdlib_nested_entries_for_path(pkg, parent_name) {
+    if entry.name == sub {
       return Some(entry)
     }
   }
@@ -3259,10 +4453,22 @@ pub fn hover_at_position(
           }
         _ => ()
       }
-      // Fallback: selector chain on local/package value
+      // Fallback: nested stdlib member hover (e.g. uuid.ns.DNS) or selector chain on local/package value
       match extract_selector_chain(base) {
         Some(chain) if !chain.is_empty() => {
           let (head_name, head_kind) = chain[0]
+          if chain.length() == 2 && head_kind == Regular {
+            match find_import_by_alias(unit, head_name) {
+              Some(imp) if imp.is_stdlib =>
+                match
+                  find_stdlib_nested_entry(imp.base_path, chain[1].0, mem_name) {
+                  Some(entry) =>
+                    return Some("```cue\n\{entry.detail}\n```\n\n\{entry.doc}")
+                  None => return None
+                }
+              _ => ()
+            }
+          }
           let resolved = resolve_local_decl(
             pkg_decls, scope_path, head_name, head_kind,
           )
@@ -4418,6 +5624,25 @@ pub fn completions_at_position(
   }
   if !chain.is_empty() {
     let head = chain[0]
+    if chain.length() == 2 {
+      for imp in imports {
+        if imp.alias_name == head && imp.is_stdlib {
+          for entry in stdlib_nested_entries_for_path(imp.base_path, chain[1]) {
+            if typed.is_empty() || entry.name.has_prefix(typed) {
+              add_completion_if_absent(items, seen, {
+                label: entry.name,
+                kind: entry.kind,
+                detail: entry.detail,
+                documentation: entry.doc,
+                insert_text: entry.name,
+                sort_text: "0_std_" + entry.name,
+              })
+            }
+          }
+          return items
+        }
+      }
+    }
     if chain.length() == 1 {
       for imp in imports {
         if imp.alias_name == head {

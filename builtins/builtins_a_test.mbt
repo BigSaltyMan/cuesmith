@@ -845,35 +845,83 @@ test "math constants Abs Ceil Floor Round Pow Sqrt" {
   let b = ta_budget()
   assert_eq(
     @builtins.eval_math_value("Pi", b),
-    Some(@eval.Value::float(3.141592653589793)),
+    Some(
+      @eval.Value::decimal(
+        @eval.parse_decimal_literal(
+          "3.14159265358979323846264338327950288419716939937510582097494459",
+        ).unwrap(),
+      ),
+    ),
   )
   assert_eq(
     @builtins.eval_math_value("E", b),
-    Some(@eval.Value::float(2.718281828459045)),
+    Some(
+      @eval.Value::decimal(
+        @eval.parse_decimal_literal(
+          "2.71828182845904523536028747135266249775724709369995957496696763",
+        ).unwrap(),
+      ),
+    ),
   )
   assert_eq(
     @builtins.eval_math_value("Phi", b),
-    Some(@eval.Value::float(1.618033988749895)),
+    Some(
+      @eval.Value::decimal(
+        @eval.parse_decimal_literal(
+          "1.61803398874989484820458683436563811772030917980576286213544861",
+        ).unwrap(),
+      ),
+    ),
   )
   assert_eq(
     @builtins.eval_math_value("Sqrt2", b),
-    Some(@eval.Value::float(1.4142135623730951)),
+    Some(
+      @eval.Value::decimal(
+        @eval.parse_decimal_literal(
+          "1.41421356237309504880168872420969807856967187537694807317667974",
+        ).unwrap(),
+      ),
+    ),
   )
   assert_eq(
     @builtins.eval_math_value("Ln2", b),
-    Some(@eval.Value::float(0.6931471805599453)),
+    Some(
+      @eval.Value::decimal(
+        @eval.parse_decimal_literal(
+          "0.693147180559945309417232121458176568075500134360255254120680009",
+        ).unwrap(),
+      ),
+    ),
   )
   assert_eq(
     @builtins.eval_math_value("Ln10", b),
-    Some(@eval.Value::float(2.302585092994046)),
+    Some(
+      @eval.Value::decimal(
+        @eval.parse_decimal_literal(
+          "2.3025850929940456840179914546843642076011014886287729760333278",
+        ).unwrap(),
+      ),
+    ),
   )
   assert_eq(
     @builtins.eval_math_value("Log2E", b),
-    Some(@eval.Value::float(1.4426950408889634)),
+    Some(
+      @eval.Value::decimal(
+        @eval.parse_decimal_literal(
+          "1.442695040888963407359924681001892137426645954152985934135449408",
+        ).unwrap(),
+      ),
+    ),
   )
   assert_eq(
     @builtins.eval_math_value("Log10E", b),
-    Some(@eval.Value::float(0.4342944819032518)),
+    Some(
+      @eval.Value::decimal(
+        @eval.parse_decimal_literal(
+          "0.43429448190325182765112891891660508229439700580366656611445378",
+        ).unwrap(),
+      ),
+    ),
   )
   assert_eq(@builtins.eval_math_value("NoSuchConst", b), None)
   // Abs

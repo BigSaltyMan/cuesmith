@@ -341,6 +341,24 @@ fn eval_uuid_call(
         Ok(_) => Some(String(uuid_format_canonical(bytes)))
       }
     }
+    "ToString" => {
+      if args.length() != 1 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "uuid.ToString expects 1 argument, got \{args.length()}",
+          ),
+        )
+      }
+      let s = match enc_expect_string("uuid.ToString", args[0], budget) {
+        Ok(v) => v
+        Err(errs) => return Some(Bottom(errs))
+      }
+      match budget.check_output_bytes(enc_utf8_string_byte_len(s)) {
+        Err(e) => Some(@eval.bottom_err(ResourceLimit, e.message()))
+        Ok(_) => Some(String(s))
+      }
+    }
     "SHA1" => Some(uuid_name_hash("SHA1", args, true, budget))
     "MD5" => Some(uuid_name_hash("MD5", args, false, budget))
     _ => None
@@ -348,13 +366,46 @@ fn eval_uuid_call(
 }
 
 ///|
-/// Resolves exported member values for `uuid` (`uuid.Valid`).
+fn uuid_struct_from_fields(pairs : Array[(String, @eval.Value)]) -> @eval.Value {
+  let fields : Array[@eval.StructField] = []
+  for pair in pairs {
+    let (name, value) = pair
+    fields.push({ name, kind: Regular, constraint: Normal, value, })
+  }
+  Struct(@eval.StructValue::normalized(fields, [], [], false))
+}
+
+///|
+/// Resolves exported member values for `uuid` (`uuid.Valid`, `uuid.ns`, `uuid.variants`).
 fn eval_uuid_value(
   member_name : String,
   budget : @eval.EvalBudget,
 ) -> @eval.Value? {
   match member_name {
     "Valid" => Some(re_string_validator("uuid", "Valid", [], budget))
+    "ns" =>
+      Some(
+        @eval.close_value(
+          uuid_struct_from_fields([
+            ("DNS", String("6ba7b810-9dad-11d1-80b4-00c04fd430c8")),
+            ("URL", String("6ba7b811-9dad-11d1-80b4-00c04fd430c8")),
+            ("OID", String("6ba7b812-9dad-11d1-80b4-00c04fd430c8")),
+            ("X500", String("6ba7b814-9dad-11d1-80b4-00c04fd430c8")),
+            ("Nil", String("00000000-0000-0000-0000-000000000000")),
+          ]),
+          budget,
+        ),
+      )
+    "variants" =>
+      Some(
+        uuid_struct_from_fields([
+          ("Future", @eval.Value::Int(BigInt::from_int(4))),
+          ("Invalid", @eval.Value::Int(BigInt::from_int(0))),
+          ("Microsoft", @eval.Value::Int(BigInt::from_int(3))),
+          ("RFC4122", @eval.Value::Int(BigInt::from_int(1))),
+          ("Reserved", @eval.Value::Int(BigInt::from_int(2))),
+        ]),
+      )
     _ => None
   }
 }

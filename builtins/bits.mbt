@@ -262,6 +262,40 @@ fn eval_bits_call(
       }
       Some(@eval.Value::Int(BigInt::from_int(x.abs().bit_length())))
     }
+    "OnesCount" => {
+      if args.length() != 1 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "math/bits.OnesCount expects 1 argument, got \{args.length()}",
+          ),
+        )
+      }
+      let x = match bits_expect_int(args[0], "OnesCount", "x", budget) {
+        Ok(v) => v
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let abs_x = x.abs()
+      if abs_x.is_zero() {
+        return Some(@eval.Value::Int(zero))
+      }
+      let bit_len = abs_x.bit_length()
+      let octets = abs_x.to_octets(length=(bit_len + 7) / 8)
+      let mut count = 0
+      for i in 0..<octets.length() {
+        if i % 64 == 0 {
+          match budget.consume_step() {
+            Err(e) => return Some(@eval.bottom_err(ResourceLimit, e.message()))
+            Ok(_) => ()
+          }
+        }
+        let mut v = octets[i].to_int()
+        v = v - ((v >> 1) & 0x55)
+        v = (v & 0x33) + ((v >> 2) & 0x33)
+        count += (v + (v >> 4)) & 0x0F
+      }
+      Some(bits_return_bigint(BigInt::from_int(count), budget))
+    }
     "Set" => {
       if args.length() != 3 {
         return Some(

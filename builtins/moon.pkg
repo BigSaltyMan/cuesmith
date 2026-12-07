@@ -2,4 +2,5 @@ import {
   "BigSaltyMan/cuesmith/eval",
   "BigSaltyMan/cuesmith/codec",
   "BigSaltyMan/cuesmith/syntax",
+  "moonbitlang/core/math",
 }

@@ -621,6 +621,50 @@ fn str_char_to_upper(ch : Char) -> Char {
 }
 
 ///|
+fn str_char_to_title(ch : Char) -> Char {
+  match ch.to_int() {
+    0x01C4 | 0x01C5 | 0x01C6 => Int32::unsafe_to_char(0x01C5)
+    0x01C7 | 0x01C8 | 0x01C9 => Int32::unsafe_to_char(0x01C8)
+    0x01CA | 0x01CB | 0x01CC => Int32::unsafe_to_char(0x01CB)
+    0x01F1 | 0x01F2 | 0x01F3 => Int32::unsafe_to_char(0x01F2)
+    _ => str_char_to_upper(ch)
+  }
+}
+
+///|
+fn str_rune_utf8_len(ch : Char) -> Int32 {
+  let code = ch.to_int()
+  if code <= 0x7F {
+    1
+  } else if code <= 0x7FF {
+    2
+  } else if code <= 0xFFFF {
+    3
+  } else {
+    4
+  }
+}
+
+///|
+fn str_utf8_len_until_unit(s : String, target_unit : Int32) -> Int32 {
+  let mut bytes = 0
+  let mut unit = 0
+  while unit < target_unit {
+    match s.get_char(unit) {
+      Some(ch) => {
+        bytes += str_rune_utf8_len(ch)
+        unit += if ch.to_int() > 0xFFFF { 2 } else { 1 }
+      }
+      None => {
+        bytes += 1
+        unit += 1
+      }
+    }
+  }
+  bytes
+}
+
+///|
 fn str_slice_units(s : String, start : Int32, end : Int32) -> String {
   let buf = StringBuilder()
   let mut i = start
@@ -739,33 +783,61 @@ fn str_kmp_find_from(
 }
 
 ///|
-fn str_split(
+fn str_gen_split(
   s : String,
   sep : String,
+  sep_save : Int32,
+  n_bi : BigInt,
   budget : @eval.EvalBudget,
 ) -> @eval.Value {
+  let zero = BigInt::from_int(0)
+  if n_bi == zero {
+    return @eval.Value::List({ elems: [], tail: None, })
+  }
+  let unlimited = n_bi < zero
+  let max_bound = BigInt::from_int(s.length() + 1)
+  let max_pieces = if unlimited || n_bi > max_bound {
+    s.length() + 1
+  } else {
+    n_bi.to_int()
+  }
   let elems : Array[@eval.Value] = []
   let mut total_bytes = 0
   if sep.length() == 0 {
-    for ch in s {
+    if s.length() == 0 {
+      return @eval.Value::List({ elems: [], tail: None, })
+    }
+    let mut unit = 0
+    while unit < s.length() {
       match budget.consume_step() {
         Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
         Ok(_) => ()
       }
-      let code = ch.to_int()
-      let clen = if code <= 0x7F {
-        1
-      } else if code <= 0x7FF {
-        2
-      } else if code <= 0xFFFF {
-        3
-      } else {
-        4
+      if !unlimited && elems.length() == max_pieces - 1 {
+        let rest = str_slice_units(s, unit, s.length())
+        match
+          str_add_output_bytes(total_bytes, str_utf8_byte_len(rest) + 1, budget) {
+          Err(b) => return b
+          Ok(nb) => total_bytes = nb
+        }
+        elems.push(@eval.Value::String(rest))
+        break
       }
-      total_bytes += clen + 1
-      match budget.check_output_bytes(total_bytes) {
-        Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
-        Ok(_) => ()
+      let ch = match s.get_char(unit) {
+        Some(c) => {
+          unit += if c.to_int() > 0xFFFF { 2 } else { 1 }
+          c
+        }
+        None => {
+          let c = Int32::unsafe_to_char(s.code_unit_at(unit).to_int())
+          unit += 1
+          c
+        }
+      }
+      match
+        str_add_output_bytes(total_bytes, str_rune_utf8_len(ch) + 1, budget) {
+        Err(b) => return b
+        Ok(nb) => total_bytes = nb
       }
       let buf = StringBuilder()
       buf.write_char(ch)
@@ -773,7 +845,7 @@ fn str_split(
     }
     return @eval.Value::List({ elems, tail: None, })
   }
-  if sep.length() > s.length() {
+  if sep.length() > s.length() || (!unlimited && max_pieces == 1) {
     match budget.check_output_bytes(str_utf8_byte_len(s) + 1) {
       Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
       Ok(_) =>
@@ -789,7 +861,7 @@ fn str_split(
   }
   let mut start = 0
   let sep_len = sep.length()
-  while true {
+  while unlimited || elems.length() < max_pieces - 1 {
     match budget.consume_step() {
       Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
       Ok(_) => ()
@@ -800,28 +872,39 @@ fn str_split(
     }
     match found {
       Some(idx) => {
-        let piece = str_slice_units(s, start, idx)
-        total_bytes += str_utf8_byte_len(piece) + 1
-        match budget.check_output_bytes(total_bytes) {
-          Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
-          Ok(_) => ()
+        let piece = str_slice_units(s, start, idx + sep_save)
+        match
+          str_add_output_bytes(
+            total_bytes,
+            str_utf8_byte_len(piece) + 1,
+            budget,
+          ) {
+          Err(b) => return b
+          Ok(nb) => total_bytes = nb
         }
         elems.push(@eval.Value::String(piece))
         start = idx + sep_len
       }
-      None => {
-        let piece = str_slice_units(s, start, s.length())
-        total_bytes += str_utf8_byte_len(piece) + 1
-        match budget.check_output_bytes(total_bytes) {
-          Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
-          Ok(_) => ()
-        }
-        elems.push(@eval.Value::String(piece))
-        break
-      }
+      None => break
     }
   }
+  let tail_piece = str_slice_units(s, start, s.length())
+  match
+    str_add_output_bytes(total_bytes, str_utf8_byte_len(tail_piece) + 1, budget) {
+    Err(b) => return b
+    Ok(_) => ()
+  }
+  elems.push(@eval.Value::String(tail_piece))
   @eval.Value::List({ elems, tail: None, })
+}
+
+///|
+fn str_split(
+  s : String,
+  sep : String,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  str_gen_split(s, sep, 0, BigInt::from_int(-1), budget)
 }
 
 ///|
@@ -1104,6 +1187,502 @@ fn str_replace(
       Ok(nb) => out_bytes = nb
     }
     buf.write_string(tail)
+  }
+  @eval.Value::String(buf.to_string())
+}
+
+///|
+fn str_byte_at(
+  s : String,
+  idx_bi : BigInt,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  let zero = BigInt::from_int(0)
+  let total_len = str_utf8_byte_len(s)
+  if idx_bi < zero || idx_bi >= BigInt::from_int(total_len) {
+    return @eval.bottom_err(InvalidArg, "strings.ByteAt: index out of range")
+  }
+  let target = idx_bi.to_int()
+  let mut pos = 0
+  for ch in s {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    let code = ch.to_int()
+    if code <= 0x7F {
+      if pos == target {
+        return @eval.Value::Int(BigInt::from_int(code))
+      }
+      pos += 1
+    } else if code <= 0x7FF {
+      if target >= pos && target < pos + 2 {
+        let b = if target == pos {
+          0xC0 | (code >> 6)
+        } else {
+          0x80 | (code & 0x3F)
+        }
+        return @eval.Value::Int(BigInt::from_int(b))
+      }
+      pos += 2
+    } else if code <= 0xFFFF {
+      if target >= pos && target < pos + 3 {
+        let b = match target - pos {
+          0 => 0xE0 | (code >> 12)
+          1 => 0x80 | ((code >> 6) & 0x3F)
+          _ => 0x80 | (code & 0x3F)
+        }
+        return @eval.Value::Int(BigInt::from_int(b))
+      }
+      pos += 3
+    } else {
+      if target >= pos && target < pos + 4 {
+        let b = match target - pos {
+          0 => 0xF0 | (code >> 18)
+          1 => 0x80 | ((code >> 12) & 0x3F)
+          2 => 0x80 | ((code >> 6) & 0x3F)
+          _ => 0x80 | (code & 0x3F)
+        }
+        return @eval.Value::Int(BigInt::from_int(b))
+      }
+      pos += 4
+    }
+  }
+  @eval.bottom_err(InvalidArg, "strings.ByteAt: index out of range")
+}
+
+///|
+fn str_runes(s : String, budget : @eval.EvalBudget) -> @eval.Value {
+  let elems : Array[@eval.Value] = []
+  for ch in s {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    elems.push(@eval.Value::Int(BigInt::from_int(ch.to_int())))
+    match budget.check_output_bytes(elems.length()) {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+  }
+  @eval.Value::List({ elems, tail: None, })
+}
+
+///|
+fn str_to_title(s : String, budget : @eval.EvalBudget) -> @eval.Value {
+  let buf = StringBuilder()
+  let mut out_bytes = 0
+  let mut prev = ' '
+  for ch in s {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    let out_ch = if str_is_space(prev) { str_char_to_title(ch) } else { ch }
+    prev = ch
+    match str_add_output_bytes(out_bytes, str_rune_utf8_len(out_ch), budget) {
+      Err(b) => return b
+      Ok(nb) => out_bytes = nb
+    }
+    buf.write_char(out_ch)
+  }
+  @eval.Value::String(buf.to_string())
+}
+
+///|
+fn str_to_camel(s : String, budget : @eval.EvalBudget) -> @eval.Value {
+  if s.is_empty() {
+    return @eval.Value::String("")
+  }
+  match s.get_char(0) {
+    Some(ch) => {
+      let lower = str_char_to_lower(ch)
+      let rest_unit = if ch.to_int() > 0xFFFF { 2 } else { 1 }
+      let rest = str_slice_units(s, rest_unit, s.length())
+      let out_bytes = str_rune_utf8_len(lower) + str_utf8_byte_len(rest)
+      match budget.check_output_bytes(out_bytes) {
+        Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+        Ok(_) => ()
+      }
+      let buf = StringBuilder()
+      buf.write_char(lower)
+      buf.write_string(rest)
+      @eval.Value::String(buf.to_string())
+    }
+    None => @eval.Value::String(s)
+  }
+}
+
+///|
+fn str_slice_runes(
+  s : String,
+  start_bi : BigInt,
+  end_bi : BigInt,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  let runes : Array[Char] = []
+  for ch in s {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    runes.push(ch)
+  }
+  let zero = BigInt::from_int(0)
+  let total_bi = BigInt::from_int(runes.length())
+  if start_bi < zero || end_bi < start_bi || end_bi > total_bi {
+    return @eval.bottom_err(
+      InvalidArg,
+      "strings.SliceRunes: index out of range",
+    )
+  }
+  let start = start_bi.to_int()
+  let end = end_bi.to_int()
+  let buf = StringBuilder()
+  let mut out_bytes = 0
+  for i in start..<end {
+    let ch = runes[i]
+    match str_add_output_bytes(out_bytes, str_rune_utf8_len(ch), budget) {
+      Err(b) => return b
+      Ok(nb) => out_bytes = nb
+    }
+    buf.write_char(ch)
+  }
+  @eval.Value::String(buf.to_string())
+}
+
+///|
+fn str_count(
+  s : String,
+  substr : String,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  if substr.is_empty() {
+    let mut n = 1
+    for _ in s {
+      match budget.consume_step() {
+        Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+        Ok(_) => ()
+      }
+      n += 1
+    }
+    return @eval.Value::Int(BigInt::from_int(n))
+  }
+  if substr.length() > s.length() {
+    return @eval.Value::Int(BigInt::from_int(0))
+  }
+  let lps = match str_kmp_build_lps(substr, budget) {
+    Ok(v) => v
+    Err(b) => return b
+  }
+  let mut count = 0
+  let mut start = 0
+  let plen = substr.length()
+  while start <= s.length() - plen {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    match str_kmp_find_from(s, substr, lps, start, budget) {
+      Ok(Some(idx)) => {
+        count += 1
+        start = idx + plen
+      }
+      Ok(None) => break
+      Err(b) => return b
+    }
+  }
+  @eval.Value::Int(BigInt::from_int(count))
+}
+
+///|
+fn str_char_set(
+  chars : String,
+  budget : @eval.EvalBudget,
+) -> Result[Map[Char, Unit], @eval.Value] {
+  let set : Map[Char, Unit] = Map([])
+  for ch in chars {
+    match budget.consume_step() {
+      Err(e) => return Err(@eval.bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    set.set(ch, ())
+  }
+  Ok(set)
+}
+
+///|
+fn str_contains_any(
+  s : String,
+  chars : String,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  if chars.is_empty() || s.is_empty() {
+    return @eval.Value::Bool(false)
+  }
+  let set = match str_char_set(chars, budget) {
+    Ok(v) => v
+    Err(b) => return b
+  }
+  for ch in s {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    if set.contains(ch) {
+      return @eval.Value::Bool(true)
+    }
+  }
+  @eval.Value::Bool(false)
+}
+
+///|
+fn str_index(
+  s : String,
+  substr : String,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  if substr.is_empty() {
+    return @eval.Value::Int(BigInt::from_int(0))
+  }
+  if substr.length() > s.length() {
+    return @eval.Value::Int(BigInt::from_int(-1))
+  }
+  let lps = match str_kmp_build_lps(substr, budget) {
+    Ok(v) => v
+    Err(b) => return b
+  }
+  match str_kmp_find_from(s, substr, lps, 0, budget) {
+    Ok(Some(u_idx)) =>
+      @eval.Value::Int(BigInt::from_int(str_utf8_len_until_unit(s, u_idx)))
+    Ok(None) => @eval.Value::Int(BigInt::from_int(-1))
+    Err(b) => b
+  }
+}
+
+///|
+fn str_last_index(
+  s : String,
+  substr : String,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  if substr.is_empty() {
+    return @eval.Value::Int(BigInt::from_int(str_utf8_byte_len(s)))
+  }
+  let slen = s.length()
+  let plen = substr.length()
+  if plen > slen {
+    return @eval.Value::Int(BigInt::from_int(-1))
+  }
+  // Build KMP LPS over reversed UTF-16 code units of `substr`.
+  let lps : Array[Int32] = []
+  match budget.consume_step() {
+    Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  lps.push(0)
+  let mut len = 0
+  let mut i = 1
+  while i < plen {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    if substr.code_unit_at(plen - 1 - i) == substr.code_unit_at(plen - 1 - len) {
+      len += 1
+      lps.push(len)
+      i += 1
+    } else if len > 0 {
+      len = lps[len - 1]
+    } else {
+      lps.push(0)
+      i += 1
+    }
+  }
+  let mut si = 0
+  let mut j = 0
+  while si < slen {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    if s.code_unit_at(slen - 1 - si) == substr.code_unit_at(plen - 1 - j) {
+      si += 1
+      j += 1
+      if j == plen {
+        let u_idx = slen - si
+        return @eval.Value::Int(
+          BigInt::from_int(str_utf8_len_until_unit(s, u_idx)),
+        )
+      }
+    } else if j > 0 {
+      j = lps[j - 1]
+    } else {
+      si += 1
+    }
+  }
+  @eval.Value::Int(BigInt::from_int(-1))
+}
+
+///|
+fn str_index_any(
+  s : String,
+  chars : String,
+  last : Bool,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  if chars.is_empty() || s.is_empty() {
+    return @eval.Value::Int(BigInt::from_int(-1))
+  }
+  let set = match str_char_set(chars, budget) {
+    Ok(v) => v
+    Err(b) => return b
+  }
+  let mut byte_pos = 0
+  let mut found : Int32? = None
+  for ch in s {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    if set.contains(ch) {
+      if !last {
+        return @eval.Value::Int(BigInt::from_int(byte_pos))
+      }
+      found = Some(byte_pos)
+    }
+    byte_pos += str_rune_utf8_len(ch)
+  }
+  match found {
+    Some(p) => @eval.Value::Int(BigInt::from_int(p))
+    None => @eval.Value::Int(BigInt::from_int(-1))
+  }
+}
+
+///|
+fn str_fields(s : String, budget : @eval.EvalBudget) -> @eval.Value {
+  let elems : Array[@eval.Value] = []
+  let mut total_bytes = 0
+  let mut in_field = false
+  let mut buf = StringBuilder()
+  let mut field_bytes = 0
+  for ch in s {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    if str_is_space(ch) {
+      if in_field {
+        match str_add_output_bytes(total_bytes, field_bytes + 1, budget) {
+          Err(b) => return b
+          Ok(nb) => total_bytes = nb
+        }
+        elems.push(@eval.Value::String(buf.to_string()))
+        buf = StringBuilder()
+        field_bytes = 0
+        in_field = false
+      }
+    } else {
+      in_field = true
+      field_bytes += str_rune_utf8_len(ch)
+      buf.write_char(ch)
+    }
+  }
+  if in_field {
+    match str_add_output_bytes(total_bytes, field_bytes + 1, budget) {
+      Err(b) => return b
+      Ok(_) => ()
+    }
+    elems.push(@eval.Value::String(buf.to_string()))
+  }
+  @eval.Value::List({ elems, tail: None, })
+}
+
+///|
+fn str_repeat(
+  s : String,
+  count_bi : BigInt,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  let zero = BigInt::from_int(0)
+  if count_bi < zero {
+    return @eval.bottom_err(InvalidArg, "strings.Repeat: negative Repeat count")
+  }
+  if count_bi == zero || s.is_empty() {
+    return @eval.Value::String("")
+  }
+  let s_bytes = str_utf8_byte_len(s)
+  let limit = budget.limits().max_output_bytes
+  let total_bi = BigInt::from_int(s_bytes) * count_bi
+  if total_bi > BigInt::from_int(limit) {
+    return @eval.bottom_err(
+      ResourceLimit,
+      "output size exceeds limit (\{limit} bytes)",
+    )
+  }
+  match budget.check_output_bytes(total_bi.to_int()) {
+    Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  let count = count_bi.to_int()
+  let buf = StringBuilder()
+  for _ in 0..<count {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    buf.write_string(s)
+  }
+  @eval.Value::String(buf.to_string())
+}
+
+///|
+fn str_trim_cutset(
+  s : String,
+  cutset : String,
+  trim_left : Bool,
+  trim_right : Bool,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  if s.is_empty() || cutset.is_empty() {
+    match budget.check_output_bytes(str_utf8_byte_len(s)) {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => return @eval.Value::String(s)
+    }
+  }
+  let set = match str_char_set(cutset, budget) {
+    Ok(v) => v
+    Err(b) => return b
+  }
+  let chars : Array[Char] = []
+  for ch in s {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    chars.push(ch)
+  }
+  let mut left = 0
+  let mut right = chars.length()
+  if trim_left {
+    while left < right && set.contains(chars[left]) {
+      left += 1
+    }
+  }
+  if trim_right {
+    while right > left && set.contains(chars[right - 1]) {
+      right -= 1
+    }
+  }
+  let mut out_bytes = 0
+  let buf = StringBuilder()
+  for i in left..<right {
+    let ch = chars[i]
+    match str_add_output_bytes(out_bytes, str_rune_utf8_len(ch), budget) {
+      Err(b) => return b
+      Ok(nb) => out_bytes = nb
+    }
+    buf.write_char(ch)
   }
   @eval.Value::String(buf.to_string())
 }
@@ -1393,6 +1972,348 @@ pub fn eval_strings_call(
       let start_v = str_resolve_arg(args[1], budget)
       let end_v = str_resolve_arg(args[2], budget)
       Some(str_byte_slice(src, start_v, end_v, budget))
+    }
+    "ByteAt" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let idx = match
+        str_expect_int(str_resolve_arg(args[1], budget), fn_name, "i") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_byte_at(s, idx, budget))
+    }
+    "Runes" => {
+      match str_expect_arity(fn_name, args, 1) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_runes(s, budget))
+    }
+    "ToTitle" => {
+      match str_expect_arity(fn_name, args, 1) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_to_title(s, budget))
+    }
+    "ToCamel" => {
+      match str_expect_arity(fn_name, args, 1) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_to_camel(s, budget))
+    }
+    "SliceRunes" => {
+      match str_expect_arity(fn_name, args, 3) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let start = match
+        str_expect_int(str_resolve_arg(args[1], budget), fn_name, "start") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let end = match
+        str_expect_int(str_resolve_arg(args[2], budget), fn_name, "end") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_slice_runes(s, start, end, budget))
+    }
+    "Compare" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let a = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "a") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let b = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "b") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(@eval.Value::Int(BigInt::from_int(@eval.compare_cue_string(a, b))))
+    }
+    "Count" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let substr = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "substr") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_count(s, substr, budget))
+    }
+    "ContainsAny" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let chars = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "chars") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_contains_any(s, chars, budget))
+    }
+    "Index" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let substr = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "substr") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_index(s, substr, budget))
+    }
+    "LastIndex" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let substr = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "substr") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_last_index(s, substr, budget))
+    }
+    "IndexAny" | "LastIndexAny" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let chars = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "chars") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_index_any(s, chars, fn_name == "LastIndexAny", budget))
+    }
+    "SplitN" => {
+      match str_expect_arity(fn_name, args, 3) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let sep = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "sep") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let n = match
+        str_expect_int(str_resolve_arg(args[2], budget), fn_name, "n") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_gen_split(s, sep, 0, n, budget))
+    }
+    "SplitAfter" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let sep = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "sep") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_gen_split(s, sep, sep.length(), BigInt::from_int(-1), budget))
+    }
+    "SplitAfterN" => {
+      match str_expect_arity(fn_name, args, 3) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let sep = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "sep") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let n = match
+        str_expect_int(str_resolve_arg(args[2], budget), fn_name, "n") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_gen_split(s, sep, sep.length(), n, budget))
+    }
+    "Fields" => {
+      match str_expect_arity(fn_name, args, 1) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_fields(s, budget))
+    }
+    "Repeat" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let count = match
+        str_expect_int(str_resolve_arg(args[1], budget), fn_name, "count") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(str_repeat(s, count, budget))
+    }
+    "Trim" | "TrimLeft" | "TrimRight" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let cutset = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "cutset") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(
+        str_trim_cutset(
+          s,
+          cutset,
+          fn_name != "TrimRight",
+          fn_name != "TrimLeft",
+          budget,
+        ),
+      )
+    }
+    "TrimPrefix" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let prefix = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "prefix") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let out = if str_has_prefix(s, prefix) {
+        str_slice_units(s, prefix.length(), s.length())
+      } else {
+        s
+      }
+      match budget.check_output_bytes(str_utf8_byte_len(out)) {
+        Err(e) => Some(@eval.bottom_err(ResourceLimit, e.message()))
+        Ok(_) => Some(@eval.Value::String(out))
+      }
+    }
+    "TrimSuffix" => {
+      match str_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let s = match
+        str_expect_string(str_resolve_arg(args[0], budget), fn_name, "s") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let suffix = match
+        str_expect_string(str_resolve_arg(args[1], budget), fn_name, "suffix") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let out = if str_has_suffix(s, suffix) {
+        str_slice_units(s, 0, s.length() - suffix.length())
+      } else {
+        s
+      }
+      match budget.check_output_bytes(str_utf8_byte_len(out)) {
+        Err(e) => Some(@eval.bottom_err(ResourceLimit, e.message()))
+        Ok(_) => Some(@eval.Value::String(out))
+      }
     }
     _ => None
   }

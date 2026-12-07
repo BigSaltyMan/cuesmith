@@ -3,6 +3,7 @@
 priv enum PathOs {
   OsUnix
   OsWindows
+  OsPlan9
 }
 
 ///|
@@ -21,6 +22,7 @@ fn pth_parse_os(
     Constrained(inner, _) => pth_parse_os(inner, fn_name, budget)
     String("unix") => Ok(OsUnix)
     String("windows") => Ok(OsWindows)
+    String("plan9") => Ok(OsPlan9)
     Top | StringKind(_, _) | Disjunction(_) =>
       Err(
         @eval.bottom_err(Incomplete, "path.\{fn_name}: incomplete os argument"),
@@ -29,7 +31,7 @@ fn pth_parse_os(
       Err(
         @eval.bottom_err(
           InvalidArg,
-          "path.\{fn_name}: os must be path.Unix or path.Windows",
+          "path.\{fn_name}: os must be path.Unix, path.Windows, or path.Plan9",
         ),
       )
   }
@@ -115,7 +117,7 @@ fn pth_expect_string_list(
 ///|
 fn pth_is_sep(ch : Char, os : PathOs) -> Bool {
   match os {
-    OsUnix => ch == '/'
+    OsUnix | OsPlan9 => ch == '/'
     OsWindows => ch == '/' || ch == '\\'
   }
 }
@@ -123,7 +125,7 @@ fn pth_is_sep(ch : Char, os : PathOs) -> Bool {
 ///|
 fn pth_sep(os : PathOs) -> Char {
   match os {
-    OsUnix => '/'
+    OsUnix | OsPlan9 => '/'
     OsWindows => '\\'
   }
 }
@@ -136,7 +138,7 @@ fn pth_is_ascii_alpha(ch : Char) -> Bool {
 ///|
 fn pth_volume_name_len(path : String, os : PathOs) -> Int32 {
   match os {
-    OsUnix => 0
+    OsUnix | OsPlan9 => 0
     OsWindows => {
       let chars = path.to_array()
       if chars.length() >= 2 && pth_is_ascii_alpha(chars[0]) && chars[1] == ':' {
@@ -187,7 +189,7 @@ fn pth_volume_name(path : String, os : PathOs) -> String {
 ///|
 fn pth_to_slash(path : String, os : PathOs) -> String {
   match os {
-    OsUnix => path
+    OsUnix | OsPlan9 => path
     OsWindows => {
       let sb = StringBuilder()
       for ch in path {
@@ -201,7 +203,7 @@ fn pth_to_slash(path : String, os : PathOs) -> String {
 ///|
 fn pth_from_slash(path : String, os : PathOs) -> String {
   match os {
-    OsUnix => path
+    OsUnix | OsPlan9 => path
     OsWindows => {
       let sb = StringBuilder()
       for ch in path {
@@ -216,6 +218,7 @@ fn pth_from_slash(path : String, os : PathOs) -> String {
 fn pth_is_abs(path : String, os : PathOs) -> Bool {
   match os {
     OsUnix => path.has_prefix("/")
+    OsPlan9 => path.has_prefix("/") || path.has_prefix("#")
     OsWindows => {
       let chars = path.to_array()
       let vlen = pth_volume_name_len(path, OsWindows)
@@ -395,6 +398,7 @@ fn pth_split_list(path : String, os : PathOs) -> Array[String] {
   let delim = match os {
     OsUnix => ':'
     OsWindows => ';'
+    OsPlan9 => Int32::unsafe_to_char(0)
   }
   let chars = path.to_array()
   let out : Array[String] = []
@@ -514,7 +518,7 @@ fn pth_match_char_class(
       return Ok((if negated { !matched } else { matched }, i + 1))
     }
     first = false
-    let lo = if os == OsUnix && c == '\\' {
+    let lo = if os != OsWindows && c == '\\' {
       if i + 1 >= n {
         return Err("syntax error in pattern")
       }
@@ -527,7 +531,7 @@ fn pth_match_char_class(
     if i + 1 < n && pat[i] == '-' && pat[i + 1] != ']' {
       i += 1
       let hi_raw = pat[i]
-      let hi = if os == OsUnix && hi_raw == '\\' {
+      let hi = if os != OsWindows && hi_raw == '\\' {
         if i + 1 >= n {
           return Err("syntax error in pattern")
         }
@@ -589,7 +593,7 @@ fn pth_match_segment(
           }
           Ok((false, _)) => ()
         }
-      } else if os == OsUnix && pc == '\\' {
+      } else if os != OsWindows && pc == '\\' {
         if pi + 1 >= pat.length() {
           return Err(
             @eval.CueError::new(
@@ -629,7 +633,7 @@ fn pth_match_segment(
           return Err(@eval.CueError::new(InvalidArg, "path.Match: \{msg}"))
         Ok((_, next_pi)) => chk = next_pi
       }
-    } else if os == OsUnix && pat[chk] == '\\' {
+    } else if os != OsWindows && pat[chk] == '\\' {
       if chk + 1 >= pat.length() {
         return Err(
           @eval.CueError::new(InvalidArg, "path.Match: syntax error in pattern"),
@@ -682,7 +686,7 @@ fn pth_match(
 }
 
 ///|
-/// Evaluates a non-call constant member lookup on the CUE `path` package (`Unix`, `Windows`).
+/// Evaluates a non-call constant member lookup on the CUE `path` package (`Unix`, `Windows`, `Plan9`).
 pub fn eval_path_value(
   member_name : String,
   budget : @eval.EvalBudget,
@@ -694,6 +698,7 @@ pub fn eval_path_value(
   match member_name {
     "Unix" => Some(@eval.Value::String("unix"))
     "Windows" => Some(@eval.Value::String("windows"))
+    "Plan9" => Some(@eval.Value::String("plan9"))
     _ => None
   }
 }

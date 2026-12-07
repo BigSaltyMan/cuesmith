@@ -805,13 +805,14 @@ fn lst_sort(
   elems : Array[@eval.Value],
   cmp_val : @eval.Value,
   budget : @eval.EvalBudget,
+  fn_name~ : String = "Sort",
 ) -> @eval.Value {
   match cmp_val {
     Bottom(errs) => return Bottom(errs)
     Top | Disjunction(_) =>
       return @eval.bottom_err(
         Incomplete,
-        "list.Sort: incomplete comparator argument",
+        "list.\{fn_name}: incomplete comparator argument",
       )
     _ => ()
   }
@@ -820,7 +821,7 @@ fn lst_sort(
     None =>
       return @eval.bottom_err(
         InvalidArg,
-        "custom list.Sort comparator structs are not supported; use list.Ascending or list.Descending",
+        "custom list.\{fn_name} comparator structs are not supported; use list.Ascending or list.Descending",
       )
   }
   let resolved : Array[@eval.Value] = []
@@ -839,12 +840,12 @@ fn lst_sort(
       Top | NumKind(_) | StringKind(_, _) | BytesKind(_) | Disjunction(_) =>
         return @eval.bottom_err(
           Incomplete,
-          "list.Sort: incomplete element in list",
+          "list.\{fn_name}: incomplete element in list",
         )
       _ =>
         return @eval.bottom_err(
           InvalidArg,
-          "list.Sort: elements must be comparable scalars (number, string, or bytes)",
+          "list.\{fn_name}: elements must be comparable scalars (number, string, or bytes)",
         )
     }
     match family {
@@ -853,7 +854,7 @@ fn lst_sort(
         if f != elem_fam {
           return @eval.bottom_err(
             InvalidArg,
-            "list.Sort: heterogeneous element types cannot be compared",
+            "list.\{fn_name}: heterogeneous element types cannot be compared",
           )
         }
     }
@@ -874,6 +875,113 @@ fn lst_sort(
       }
     }
   }
+}
+
+///|
+fn lst_is_sorted(
+  elems : Array[@eval.Value],
+  cmp_val : @eval.Value,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  match cmp_val {
+    Bottom(errs) => return Bottom(errs)
+    Top | Disjunction(_) =>
+      return @eval.bottom_err(
+        Incomplete,
+        "list.IsSorted: incomplete comparator argument",
+      )
+    _ => ()
+  }
+  let dir = match lst_parse_order(cmp_val) {
+    Some(d) => d
+    None =>
+      return @eval.bottom_err(
+        InvalidArg,
+        "custom list.IsSorted comparator structs are not supported; use list.Ascending or list.Descending",
+      )
+  }
+  let mut family : LstSortFamily? = None
+  let mut prev : @eval.Value? = None
+  for raw in elems {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    let v = lst_resolve_arg(raw, budget)
+    let elem_fam : LstSortFamily = match v {
+      Bottom(errs) => return Bottom(errs)
+      Int(_) | Float(_) => SortNum
+      String(_) => SortStr
+      Bytes(_) => SortBytes
+      Top | NumKind(_) | StringKind(_, _) | BytesKind(_) | Disjunction(_) =>
+        return @eval.bottom_err(
+          Incomplete,
+          "list.IsSorted: incomplete element in list",
+        )
+      _ =>
+        return @eval.bottom_err(
+          InvalidArg,
+          "list.IsSorted: elements must be comparable scalars (number, string, or bytes)",
+        )
+    }
+    match family {
+      None => family = Some(elem_fam)
+      Some(f) =>
+        if f != elem_fam {
+          return @eval.bottom_err(
+            InvalidArg,
+            "list.IsSorted: heterogeneous element types cannot be compared",
+          )
+        }
+    }
+    match (prev, family) {
+      (Some(p), Some(f)) =>
+        if dir * lst_compare_scalar(p, v, f) > 0 {
+          return @eval.Value::Bool(false)
+        }
+      _ => ()
+    }
+    prev = Some(v)
+  }
+  @eval.Value::Bool(true)
+}
+
+///|
+fn lst_is_sorted_strings(
+  elems : Array[@eval.Value],
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  let mut prev : String? = None
+  for raw in elems {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    let v = lst_resolve_arg(raw, budget)
+    let s = match v {
+      String(s) => s
+      Bottom(errs) => return Bottom(errs)
+      Top | StringKind(_, _) | Disjunction(_) =>
+        return @eval.bottom_err(
+          Incomplete,
+          "list.IsSortedStrings: incomplete element in list",
+        )
+      _ =>
+        return @eval.bottom_err(
+          InvalidArg,
+          "list.IsSortedStrings: all elements must be strings",
+        )
+    }
+    match prev {
+      Some(p) =>
+        if @eval.compare_cue_string(p, s) > 0 {
+          return @eval.Value::Bool(false)
+        }
+      None => ()
+    }
+    prev = Some(s)
+  }
+  @eval.Value::Bool(true)
 }
 
 ///|
@@ -1040,6 +1148,371 @@ fn lst_check_unique(
 }
 
 ///|
+fn lst_drop_take(
+  elems : Array[@eval.Value],
+  n_bi : BigInt,
+  is_drop : Bool,
+  fn_name : String,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  let zero = BigInt::from_int(0)
+  if n_bi < zero {
+    return @eval.bottom_err(InvalidArg, "list.\{fn_name}: negative index")
+  }
+  let len = elems.length()
+  let clamped = if n_bi >= BigInt::from_int(len) { len } else { n_bi.to_int() }
+  let (start, end) = if is_drop { (clamped, len) } else { (0, clamped) }
+  match budget.check_output_bytes(end - start) {
+    Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  let out : Array[@eval.Value] = []
+  for i in start..<end {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    out.push(elems[i])
+  }
+  @eval.Value::List({ elems: out, tail: None, })
+}
+
+///|
+fn lst_reverse(
+  elems : Array[@eval.Value],
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  match budget.check_output_bytes(elems.length()) {
+    Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+    Ok(_) => ()
+  }
+  let out : Array[@eval.Value] = []
+  let mut i = elems.length() - 1
+  while i >= 0 {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    out.push(elems[i])
+    i -= 1
+  }
+  @eval.Value::List({ elems: out, tail: None, })
+}
+
+///|
+fn lst_expect_num_value(
+  val : @eval.Value,
+  fn_name : String,
+  arg_label : String,
+) -> Result[@eval.NumValue, @eval.Value] {
+  match val {
+    Int(n) => Ok(@eval.NumValue::Int(n))
+    Float(d) => Ok(@eval.NumValue::Float(d))
+    Bottom(errs) => Err(Bottom(errs))
+    Top | NumKind(_) | Disjunction(_) =>
+      Err(
+        @eval.bottom_err(
+          Incomplete,
+          "list.\{fn_name}: incomplete \{arg_label} argument",
+        ),
+      )
+    _ =>
+      Err(
+        @eval.bottom_err(
+          InvalidArg,
+          "list.\{fn_name}: \{arg_label} must be a number",
+        ),
+      )
+  }
+}
+
+///|
+fn lst_num_to_decimal(
+  nv : @eval.NumValue,
+  fn_name : String,
+) -> Result[@eval.Decimal, @eval.Value] {
+  match nv {
+    Int(n) =>
+      match @eval.Decimal::from_bigint(n) {
+        Ok(d) => Ok(d)
+        Err(msg) => Err(@eval.bottom_err(InvalidArg, "list.\{fn_name}: \{msg}"))
+      }
+    Float(d) => Ok(d)
+  }
+}
+
+///|
+fn lst_decimal_to_cue_num(d : @eval.Decimal) -> @eval.Value {
+  match d.trunc() {
+    Ok(n) =>
+      match @eval.Decimal::from_bigint(n) {
+        Ok(nd) if d.compare(nd) == 0 => @eval.Value::Int(n)
+        _ => @eval.Value::decimal(d)
+      }
+    Err(_) => @eval.Value::decimal(d)
+  }
+}
+
+///|
+fn lst_num_to_value(nv : @eval.NumValue) -> @eval.Value {
+  match nv {
+    Int(n) => @eval.Value::Int(n)
+    Float(d) => lst_decimal_to_cue_num(d)
+  }
+}
+
+///|
+fn lst_sum_or_product(
+  elems : Array[@eval.Value],
+  is_product : Bool,
+  fn_name : String,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  let mut acc : @eval.NumValue = @eval.NumValue::Int(
+    BigInt::from_int(if is_product { 1 } else { 0 }),
+  )
+  for raw in elems {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    let nv = match
+      lst_expect_num_value(lst_resolve_arg(raw, budget), fn_name, "element") {
+      Ok(v) => v
+      Err(b) => return b
+    }
+    match (acc, nv) {
+      (Int(a), Int(b)) =>
+        acc = @eval.NumValue::Int(if is_product { a * b } else { a + b })
+      _ => {
+        let da = match lst_num_to_decimal(acc, fn_name) {
+          Ok(d) => d
+          Err(b) => return b
+        }
+        let db = match lst_num_to_decimal(nv, fn_name) {
+          Ok(d) => d
+          Err(b) => return b
+        }
+        let res = if is_product { da.mul(db) } else { da.add(db) }
+        match res {
+          Ok(d) => acc = @eval.NumValue::Float(d)
+          Err(msg) =>
+            return @eval.bottom_err(InvalidArg, "list.\{fn_name}: \{msg}")
+        }
+      }
+    }
+  }
+  lst_num_to_value(acc)
+}
+
+///|
+fn lst_avg(
+  elems : Array[@eval.Value],
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  if elems.is_empty() {
+    return @eval.bottom_err(InvalidArg, "list.Avg: empty list")
+  }
+  let sum_val = lst_sum_or_product(elems, false, "Avg", budget)
+  let sum_dec = match sum_val {
+    Bottom(errs) => return Bottom(errs)
+    Int(n) =>
+      match @eval.Decimal::from_bigint(n) {
+        Ok(d) => d
+        Err(msg) => return @eval.bottom_err(InvalidArg, "list.Avg: \{msg}")
+      }
+    Float(d) => d
+    _ => return sum_val
+  }
+  let count_dec = match
+    @eval.Decimal::from_bigint(BigInt::from_int(elems.length())) {
+    Ok(d) => d
+    Err(msg) => return @eval.bottom_err(InvalidArg, "list.Avg: \{msg}")
+  }
+  match sum_dec.div(count_dec, precision=@eval.DECIMAL_DIV_PRECISION) {
+    Ok(d) => lst_decimal_to_cue_num(d)
+    Err(msg) => @eval.bottom_err(InvalidArg, "list.Avg: \{msg}")
+  }
+}
+
+///|
+fn lst_min_or_max(
+  elems : Array[@eval.Value],
+  is_max : Bool,
+  fn_name : String,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  if elems.is_empty() {
+    return @eval.bottom_err(InvalidArg, "list.\{fn_name}: empty list")
+  }
+  let mut best : @eval.NumValue? = None
+  for raw in elems {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    let nv = match
+      lst_expect_num_value(lst_resolve_arg(raw, budget), fn_name, "element") {
+      Ok(v) => v
+      Err(b) => return b
+    }
+    match best {
+      None => best = Some(nv)
+      Some(b) => {
+        let cmp = @eval.compare_num(nv, b)
+        if (is_max && cmp > 0) || (!is_max && cmp < 0) {
+          best = Some(nv)
+        }
+      }
+    }
+  }
+  match best {
+    Some(b) => lst_num_to_value(b)
+    None => @eval.bottom_err(InvalidArg, "list.\{fn_name}: empty list")
+  }
+}
+
+///|
+fn lst_range(
+  start_nv : @eval.NumValue,
+  end_nv : @eval.NumValue,
+  step_nv : @eval.NumValue,
+  budget : @eval.EvalBudget,
+) -> @eval.Value {
+  let zero_bi = BigInt::from_int(0)
+  let step_cmp = @eval.compare_num(step_nv, @eval.NumValue::Int(zero_bi))
+  if step_cmp == 0 {
+    return @eval.bottom_err(InvalidArg, "list.Range: step must be non zero")
+  }
+  let step_pos = step_cmp > 0
+  let range_cmp = @eval.compare_num(end_nv, start_nv)
+  if step_pos && range_cmp < 0 {
+    return @eval.bottom_err(
+      InvalidArg,
+      "list.Range: end must be greater than start when step is positive",
+    )
+  }
+  if !step_pos && range_cmp > 0 {
+    return @eval.bottom_err(
+      InvalidArg,
+      "list.Range: end must be less than start when step is negative",
+    )
+  }
+  if range_cmp == 0 {
+    return @eval.Value::List({ elems: [], tail: None, })
+  }
+  let elems : Array[@eval.Value] = []
+  let limit = budget.limits().max_output_bytes
+  match (start_nv, end_nv, step_nv) {
+    (Int(s), Int(e), Int(st)) => {
+      let mut cur = s
+      while (step_pos && cur < e) || (!step_pos && cur > e) {
+        match budget.consume_step() {
+          Err(err) => return @eval.bottom_err(ResourceLimit, err.message())
+          Ok(_) => ()
+        }
+        if elems.length() >= limit {
+          return @eval.bottom_err(
+            ResourceLimit,
+            "output size exceeds limit (\{limit} bytes)",
+          )
+        }
+        elems.push(@eval.Value::Int(cur))
+        match budget.check_output_bytes(elems.length()) {
+          Err(err) => return @eval.bottom_err(ResourceLimit, err.message())
+          Ok(_) => ()
+        }
+        cur = cur + st
+      }
+    }
+    _ => {
+      let start_d = match lst_num_to_decimal(start_nv, "Range") {
+        Ok(d) => d
+        Err(b) => return b
+      }
+      let end_d = match lst_num_to_decimal(end_nv, "Range") {
+        Ok(d) => d
+        Err(b) => return b
+      }
+      let step_d = match lst_num_to_decimal(step_nv, "Range") {
+        Ok(d) => d
+        Err(b) => return b
+      }
+      let mut cur = start_d
+      while (step_pos && cur.compare(end_d) < 0) ||
+            (!step_pos && cur.compare(end_d) > 0) {
+        match budget.consume_step() {
+          Err(err) => return @eval.bottom_err(ResourceLimit, err.message())
+          Ok(_) => ()
+        }
+        if elems.length() >= limit {
+          return @eval.bottom_err(
+            ResourceLimit,
+            "output size exceeds limit (\{limit} bytes)",
+          )
+        }
+        elems.push(lst_decimal_to_cue_num(cur))
+        match budget.check_output_bytes(elems.length()) {
+          Err(err) => return @eval.bottom_err(ResourceLimit, err.message())
+          Ok(_) => ()
+        }
+        cur = match cur.add(step_d) {
+          Ok(next_d) => next_d
+          Err(msg) => return @eval.bottom_err(InvalidArg, "list.Range: \{msg}")
+        }
+      }
+    }
+  }
+  @eval.Value::List({ elems, tail: None, })
+}
+
+///|
+fn lst_comparer_struct() -> @eval.Value {
+  @eval.Value::Struct(
+    @eval.StructValue::normalized(
+      [
+        {
+          name: "T",
+          kind: @syntax.IdentKind::Regular,
+          constraint: @syntax.FieldConstraint::Normal,
+          value: @eval.Value::Top,
+        },
+        {
+          name: "x",
+          kind: @syntax.IdentKind::Regular,
+          constraint: @syntax.FieldConstraint::Normal,
+          value: @eval.Value::Top,
+        },
+        {
+          name: "y",
+          kind: @syntax.IdentKind::Regular,
+          constraint: @syntax.FieldConstraint::Normal,
+          value: @eval.Value::Top,
+        },
+        {
+          name: "less",
+          kind: @syntax.IdentKind::Regular,
+          constraint: @syntax.FieldConstraint::Normal,
+          value: @eval.Value::BoolKind,
+        },
+      ],
+      [],
+      [],
+      false,
+    ),
+  )
+}
+
+///|
+fn lst_is_sorted_strings_validator(budget : @eval.EvalBudget) -> @eval.Value {
+  @eval.make_constrained(
+    @eval.Value::List({ elems: [], tail: Some(@eval.Value::Top), }),
+    [@eval.ValidatorConstraint::Builtin("list", "IsSortedStrings", [])],
+    budget,
+  )
+}
+
+///|
 fn lst_unique_validator(budget : @eval.EvalBudget) -> @eval.Value {
   @eval.make_constrained(
     @eval.Value::List({ elems: [], tail: Some(@eval.Value::Top), }),
@@ -1182,7 +1655,9 @@ pub fn eval_list_value(
   match member_name {
     "Ascending" => Some(lst_order_struct("_list.Ascending"))
     "Descending" => Some(lst_order_struct("_list.Descending"))
+    "Comparer" => Some(lst_comparer_struct())
     "UniqueItems" => Some(lst_unique_validator(budget))
+    "IsSortedStrings" => Some(lst_is_sorted_strings_validator(budget))
     _ => None
   }
 }
@@ -1271,7 +1746,7 @@ pub fn eval_list_call(
       }
       Some(lst_flatten_n(xs, depth, budget))
     }
-    "Sort" => {
+    "Sort" | "SortStable" => {
       match lst_expect_arity(fn_name, args, 2) {
         Some(err) => return Some(err)
         None => ()
@@ -1286,7 +1761,24 @@ pub fn eval_list_call(
         Err(b) => return Some(b)
       }
       let cmp = lst_resolve_arg(args[1], budget)
-      Some(lst_sort(xs, cmp, budget))
+      Some(lst_sort(xs, cmp, budget, fn_name~))
+    }
+    "IsSorted" => {
+      match lst_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let xs = match
+        lst_expect_closed_list(
+          lst_resolve_arg(args[0], budget),
+          fn_name,
+          "list",
+        ) {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let cmp = lst_resolve_arg(args[1], budget)
+      Some(lst_is_sorted(xs, cmp, budget))
     }
     "SortStrings" => {
       match lst_expect_arity(fn_name, args, 1) {
@@ -1303,6 +1795,115 @@ pub fn eval_list_call(
         Err(b) => return Some(b)
       }
       Some(lst_sort_strings(xs, budget))
+    }
+    "IsSortedStrings" =>
+      if args.is_empty() {
+        Some(lst_is_sorted_strings_validator(budget))
+      } else if args.length() == 1 {
+        let xs = match
+          lst_expect_closed_list(
+            lst_resolve_arg(args[0], budget),
+            fn_name,
+            "list",
+          ) {
+          Ok(v) => v
+          Err(b) => return Some(b)
+        }
+        Some(lst_is_sorted_strings(xs, budget))
+      } else {
+        Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "list.IsSortedStrings: expected 0 or 1 argument(s), got \{args.length()}",
+          ),
+        )
+      }
+    "Drop" | "Take" => {
+      match lst_expect_arity(fn_name, args, 2) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let xs = match
+        lst_expect_closed_list(lst_resolve_arg(args[0], budget), fn_name, "x") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let n = match
+        lst_expect_int(lst_resolve_arg(args[1], budget), fn_name, "n") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(lst_drop_take(xs, n, fn_name == "Drop", fn_name, budget))
+    }
+    "Reverse" => {
+      match lst_expect_arity(fn_name, args, 1) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let xs = match
+        lst_expect_closed_list(lst_resolve_arg(args[0], budget), fn_name, "x") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(lst_reverse(xs, budget))
+    }
+    "Sum" | "Product" => {
+      match lst_expect_arity(fn_name, args, 1) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let xs = match
+        lst_expect_closed_list(lst_resolve_arg(args[0], budget), fn_name, "xs") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(lst_sum_or_product(xs, fn_name == "Product", fn_name, budget))
+    }
+    "Avg" => {
+      match lst_expect_arity(fn_name, args, 1) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let xs = match
+        lst_expect_closed_list(lst_resolve_arg(args[0], budget), fn_name, "xs") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(lst_avg(xs, budget))
+    }
+    "Max" | "Min" => {
+      match lst_expect_arity(fn_name, args, 1) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let xs = match
+        lst_expect_closed_list(lst_resolve_arg(args[0], budget), fn_name, "xs") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(lst_min_or_max(xs, fn_name == "Max", fn_name, budget))
+    }
+    "Range" => {
+      match lst_expect_arity(fn_name, args, 3) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+      let start_nv = match
+        lst_expect_num_value(lst_resolve_arg(args[0], budget), fn_name, "start") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let end_nv = match
+        lst_expect_num_value(lst_resolve_arg(args[1], budget), fn_name, "end") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      let step_nv = match
+        lst_expect_num_value(lst_resolve_arg(args[2], budget), fn_name, "step") {
+        Ok(v) => v
+        Err(b) => return Some(b)
+      }
+      Some(lst_range(start_nv, end_nv, step_nv, budget))
     }
     "UniqueItems" =>
       if args.is_empty() {
@@ -1523,6 +2124,72 @@ pub fn validate_list_builtin(
             @eval.CueError::new(
               TypeConflict,
               "list.\{fn_name}: candidate must be a list",
+            ),
+          ])
+      }
+    }
+    "IsSortedStrings" => {
+      if !args.is_empty() {
+        return Fail([
+          @eval.CueError::new(
+            InvalidArg,
+            "list.IsSortedStrings: validator takes 0 arguments, got \{args.length()}",
+          ),
+        ])
+      }
+      match cand {
+        List(l) => {
+          let mut prev : String? = None
+          let mut saw_incomplete = l.tail is Some(_)
+          for raw in l.elems {
+            match budget.consume_step() {
+              Err(e) =>
+                return Fail([@eval.CueError::new(ResourceLimit, e.message())])
+              Ok(_) => ()
+            }
+            match lst_resolve_arg(raw, budget) {
+              String(s) => {
+                match prev {
+                  Some(p) =>
+                    if @eval.compare_cue_string(p, s) > 0 {
+                      return Fail([
+                        @eval.CueError::new(
+                          ValueConflict,
+                          "list.IsSortedStrings: list is not sorted in ascending order",
+                        ),
+                      ])
+                    }
+                  None => ()
+                }
+                prev = Some(s)
+              }
+              Bottom(errs) => return Fail(errs)
+              Top | StringKind(_, _) | Disjunction(_) => {
+                saw_incomplete = true
+                prev = None
+              }
+              _ =>
+                return Fail([
+                  @eval.CueError::new(
+                    TypeConflict,
+                    "list.IsSortedStrings: all elements must be strings",
+                  ),
+                ])
+            }
+          }
+          if saw_incomplete {
+            Pending
+          } else {
+            Pass
+          }
+        }
+        Top | Disjunction(_) => Pending
+        Bottom(errs) => Fail(errs)
+        _ =>
+          Fail([
+            @eval.CueError::new(
+              TypeConflict,
+              "list.IsSortedStrings: candidate must be a list",
             ),
           ])
       }

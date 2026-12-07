@@ -750,7 +750,7 @@ test "capabilities: cross-package cue.mod definition, references, hover, and com
     .unwrap()
     .as_array()
     .unwrap()
-  assert_eq(std_items.length(), 12) // exact 12 strings functions
+  assert_eq(std_items.length(), 34) // exact 34 strings symbols
   let mut has_prefix = false
   for item in std_items {
     if item.get("label") == Some(JString("HasPrefix")) {
@@ -1074,19 +1074,24 @@ test "capabilities: Wave 10 stdlib hover and completion for crypto, uuid, html, 
   assert_true(sha512_labels.contains("BlockSize"))
   assert_true(sha512_labels.contains("Sum512_256"))
   let hmac_labels = get_comp_labels(6, 17, 13)
-  assert_eq(hmac_labels, ["Sign"])
+  assert_eq(hmac_labels.length(), 9)
+  assert_true(hmac_labels.contains("Sign"))
+  assert_true(hmac_labels.contains("SHA256"))
   let uuid_labels = get_comp_labels(7, 18, 13)
-  assert_eq(uuid_labels.length(), 9)
+  assert_eq(uuid_labels.length(), 12)
   assert_true(uuid_labels.contains("Valid"))
   assert_true(uuid_labels.contains("Parse"))
+  assert_true(uuid_labels.contains("ToString"))
   assert_true(uuid_labels.contains("FromInt"))
-  assert_false(uuid_labels.contains("ns"))
+  assert_true(uuid_labels.contains("ns"))
+  assert_true(uuid_labels.contains("variants"))
   let html_labels = get_comp_labels(8, 19, 13)
   assert_eq(html_labels, ["Escape", "Unescape"])
   let bits_labels = get_comp_labels(9, 20, 13)
-  assert_eq(bits_labels.length(), 9)
+  assert_eq(bits_labels.length(), 10)
   assert_true(bits_labels.contains("Xor"))
   assert_true(bits_labels.contains("Clear"))
+  assert_true(bits_labels.contains("OnesCount"))
   assert_true(bits_labels.contains("Set"))
   assert_true(get_hover_md(10, 13, 18).contains("crypto/sha256.Sum256"))
   assert_true(get_hover_md(11, 14, 14).contains("uuid.Parse"))
@@ -1096,4 +1101,259 @@ test "capabilities: Wave 10 stdlib hover and completion for crypto, uuid, html, 
   assert_true(get_hover_md(15, 18, 14).contains("crypto/sha1.Sum"))
   assert_true(get_hover_md(16, 19, 18).contains("crypto/sha512.Sum512"))
   assert_true(get_hover_md(17, 20, 14).contains("crypto/hmac.Sign"))
+}
+
+///|
+test "capabilities: Wave 11 stdlib hover and completion across all 22 packages" {
+  let server = @lsp.LspServer::new()
+  init_server(server)
+  let comp_uri = "inmemory:///wave11_comp.cue"
+  let comp_src =
+    #|package app
+    #|
+    #|import (
+    #|	"strings"
+    #|	"list"
+    #|	"math"
+    #|	"math/bits"
+    #|	"regexp"
+    #|	"encoding/json"
+    #|	"encoding/yaml"
+    #|	"encoding/base64"
+    #|	"encoding/hex"
+    #|	"net"
+    #|	"time"
+    #|	"strconv"
+    #|	"path"
+    #|	"crypto/hmac"
+    #|	"uuid"
+    #|)
+    #|
+    #|c_str: strings.
+    #|c_list: list.
+    #|c_math: math.
+    #|c_bits: bits.
+    #|c_re: regexp.
+    #|c_json: json.
+    #|c_yaml: yaml.
+    #|c_b64: base64.
+    #|c_hex: hex.
+    #|c_net: net.
+    #|c_time: time.
+    #|c_sc: strconv.
+    #|c_path: path.
+    #|c_hmac: hmac.
+    #|c_uuid: uuid.
+    #|c_ns: uuid.ns.
+    #|c_var: uuid.variants.
+  let hover_uri = "inmemory:///wave11_hover.cue"
+  let hover_src =
+    #|package app
+    #|
+    #|import (
+    #|	"strings"
+    #|	"list"
+    #|	"math"
+    #|	"math/bits"
+    #|	"regexp"
+    #|	"encoding/json"
+    #|	"encoding/yaml"
+    #|	"encoding/hex"
+    #|	"net"
+    #|	"time"
+    #|	"strconv"
+    #|	"path"
+    #|	"crypto/hmac"
+    #|	"uuid"
+    #|)
+    #|
+    #|h_str: strings.ByteAt("hi", 0)
+    #|h_list: list.Range(0, 3, 1)
+    #|h_math: math.Atan2(1, 1)
+    #|h_bits: bits.OnesCount(7)
+    #|h_re1: regexp.QuoteMeta("[a]")
+    #|h_re2: regexp.FindAll("[0-9]+", "a1b2", -1)
+    #|h_json: json.Compact("{\"a\": 1}")
+    #|h_yaml: yaml.ValidatePartial("a: 1", {a: int})
+    #|h_hex: hex.Dump('hi')
+    #|h_net: net.JoinHostPort("127.0.0.1", "80")
+    #|h_time: time.Unix(0, 0)
+    #|h_sc: strconv.QuoteRune(97)
+    #|h_path: path.Plan9
+    #|h_hmac: hmac.SHA256
+    #|h_uuid: uuid.ToString(uuid.ns.DNS)
+    #|h_var: uuid.variants.RFC4122
+  let _ = did_open(server, comp_uri, 1, comp_src)
+  let _ = did_open(server, hover_uri, 1, hover_src)
+  fn get_comp_labels(
+    req_id : Int32,
+    line : Int32,
+    ch : Int32,
+  ) -> Array[String] raise {
+    let resp = parse_json_ok(
+      server.handle_json(
+        make_req(
+          req_id,
+          "textDocument/completion",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(comp_uri))])),
+            ("position", lsp_pos(line, ch)),
+          ]),
+        ),
+      )[0],
+    )
+    let items = resp
+      .get("result")
+      .unwrap()
+      .get("items")
+      .unwrap()
+      .as_array()
+      .unwrap()
+    let labels : Array[String] = []
+    for item in items {
+      labels.push(item.get("label").unwrap().as_string().unwrap())
+    }
+    labels
+  }
+  fn get_hover_md(req_id : Int32, line : Int32, ch : Int32) -> String raise {
+    let resp = parse_json_ok(
+      server.handle_json(
+        make_req(
+          req_id,
+          "textDocument/hover",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(hover_uri))])),
+            ("position", lsp_pos(line, ch)),
+          ]),
+        ),
+      )[0],
+    )
+    resp
+    .get("result")
+    .unwrap()
+    .get("contents")
+    .unwrap()
+    .get("value")
+    .unwrap()
+    .as_string()
+    .unwrap()
+  }
+  let str_labels = get_comp_labels(100, 20, 15)
+  assert_eq(str_labels.length(), 34)
+  assert_true(str_labels.contains("ByteAt"))
+  assert_true(str_labels.contains("ToCamel"))
+  assert_true(str_labels.contains("SliceRunes"))
+  assert_true(str_labels.contains("Index"))
+  let list_labels = get_comp_labels(101, 21, 13)
+  assert_eq(list_labels.length(), 26)
+  assert_true(list_labels.contains("Comparer"))
+  assert_true(list_labels.contains("Drop"))
+  assert_true(list_labels.contains("Range"))
+  assert_true(list_labels.contains("SortStable"))
+  assert_true(list_labels.contains("IsSortedStrings"))
+  let math_labels = get_comp_labels(102, 22, 13)
+  assert_eq(math_labels.length(), 76)
+  assert_true(math_labels.contains("MaxExp"))
+  assert_true(math_labels.contains("ToNearestEven"))
+  assert_true(math_labels.contains("SqrtE"))
+  assert_true(math_labels.contains("Atan2"))
+  assert_true(math_labels.contains("Jacobi"))
+  assert_true(math_labels.contains("Signbit"))
+  let bits_labels = get_comp_labels(103, 23, 13)
+  assert_eq(bits_labels.length(), 10)
+  assert_true(bits_labels.contains("OnesCount"))
+  // regexp must expose exactly 6 implemented items and exclude the 5 capture-group functions
+  let re_labels = get_comp_labels(104, 24, 13)
+  assert_eq(re_labels.length(), 6)
+  assert_true(re_labels.contains("QuoteMeta"))
+  assert_true(re_labels.contains("FindAll"))
+  assert_true(re_labels.contains("ReplaceAllLiteral"))
+  assert_false(re_labels.contains("FindSubmatch"))
+  assert_false(re_labels.contains("FindAllSubmatch"))
+  assert_false(re_labels.contains("FindNamedSubmatch"))
+  assert_false(re_labels.contains("FindAllNamedSubmatch"))
+  assert_false(re_labels.contains("ReplaceAll"))
+  let json_labels = get_comp_labels(105, 25, 13)
+  assert_eq(json_labels.length(), 9)
+  assert_true(json_labels.contains("Valid"))
+  assert_true(json_labels.contains("Compact"))
+  assert_true(json_labels.contains("HTMLEscape"))
+  assert_true(json_labels.contains("MarshalStream"))
+  assert_true(json_labels.contains("UnmarshalStream"))
+  let yaml_labels = get_comp_labels(106, 26, 13)
+  assert_eq(yaml_labels.length(), 6)
+  assert_true(yaml_labels.contains("MarshalStream"))
+  assert_true(yaml_labels.contains("UnmarshalStream"))
+  assert_true(yaml_labels.contains("ValidatePartial"))
+  let b64_labels = get_comp_labels(107, 27, 14)
+  assert_eq(b64_labels.length(), 4)
+  assert_true(b64_labels.contains("EncodedLen"))
+  assert_true(b64_labels.contains("DecodedLen"))
+  let hex_labels = get_comp_labels(108, 28, 11)
+  assert_eq(hex_labels.length(), 5)
+  assert_true(hex_labels.contains("EncodedLen"))
+  assert_true(hex_labels.contains("DecodedLen"))
+  assert_true(hex_labels.contains("Dump"))
+  let net_labels = get_comp_labels(109, 29, 11)
+  assert_eq(net_labels.length(), 26)
+  assert_true(net_labels.contains("IPv4len"))
+  assert_true(net_labels.contains("SplitHostPort"))
+  assert_true(net_labels.contains("LoopbackIP"))
+  assert_true(net_labels.contains("URL"))
+  assert_true(net_labels.contains("AbsURL"))
+  let time_labels = get_comp_labels(110, 30, 13)
+  assert_true(time_labels.length() >= 47)
+  assert_true(time_labels.contains("Nanosecond"))
+  assert_true(time_labels.contains("FormatDuration"))
+  assert_true(time_labels.contains("RFC3339Date"))
+  assert_true(time_labels.contains("Kitchen24"))
+  assert_true(time_labels.contains("January"))
+  assert_true(time_labels.contains("Sunday"))
+  assert_true(time_labels.contains("FormatString"))
+  assert_true(time_labels.contains("Unix"))
+  assert_true(time_labels.contains("Split"))
+  let sc_labels = get_comp_labels(111, 31, 14)
+  assert_true(sc_labels.length() >= 19)
+  assert_true(sc_labels.contains("IntSize"))
+  assert_true(sc_labels.contains("QuoteToGraphic"))
+  assert_true(sc_labels.contains("QuoteRune"))
+  assert_true(sc_labels.contains("QuoteRuneToASCII"))
+  assert_true(sc_labels.contains("QuoteRuneToGraphic"))
+  let path_labels = get_comp_labels(112, 32, 13)
+  assert_eq(path_labels.length(), 17)
+  assert_true(path_labels.contains("Plan9"))
+  let hmac_labels = get_comp_labels(113, 33, 13)
+  assert_eq(hmac_labels.length(), 9)
+  assert_true(hmac_labels.contains("MD5"))
+  assert_true(hmac_labels.contains("SHA512_256"))
+  let uuid_labels = get_comp_labels(114, 34, 13)
+  assert_eq(uuid_labels.length(), 12)
+  assert_true(uuid_labels.contains("ToString"))
+  assert_true(uuid_labels.contains("ns"))
+  assert_true(uuid_labels.contains("variants"))
+  let ns_labels = get_comp_labels(115, 35, 14)
+  assert_eq(ns_labels, ["DNS", "URL", "OID", "X500", "Nil"])
+  let var_labels = get_comp_labels(116, 36, 21)
+  assert_eq(var_labels, [
+    "Future", "Invalid", "Microsoft", "RFC4122", "Reserved",
+  ])
+  assert_true(get_hover_md(200, 19, 16).contains("strings.ByteAt"))
+  assert_true(get_hover_md(201, 20, 14).contains("list.Range"))
+  assert_true(get_hover_md(202, 21, 14).contains("math.Atan2"))
+  assert_true(get_hover_md(203, 22, 14).contains("math/bits.OnesCount"))
+  assert_true(get_hover_md(204, 23, 15).contains("regexp.QuoteMeta"))
+  assert_true(get_hover_md(205, 24, 15).contains("regexp.FindAll"))
+  assert_true(get_hover_md(206, 25, 14).contains("encoding/json.Compact"))
+  assert_true(
+    get_hover_md(207, 26, 14).contains("encoding/yaml.ValidatePartial"),
+  )
+  assert_true(get_hover_md(208, 27, 12).contains("encoding/hex.Dump"))
+  assert_true(get_hover_md(209, 28, 12).contains("net.JoinHostPort"))
+  assert_true(get_hover_md(210, 29, 14).contains("time.Unix"))
+  assert_true(get_hover_md(211, 30, 15).contains("strconv.QuoteRune"))
+  assert_true(get_hover_md(212, 31, 14).contains("path.Plan9"))
+  assert_true(get_hover_md(213, 32, 14).contains("crypto/hmac.SHA256"))
+  assert_true(get_hover_md(214, 33, 14).contains("uuid.ToString"))
+  assert_true(get_hover_md(215, 33, 31).contains("uuid.ns.DNS"))
+  assert_true(get_hover_md(216, 34, 22).contains("uuid.variants.RFC4122"))
 }

@@ -49,8 +49,13 @@ pub fn resolve_value(
     "regexp" | "net" | "time" =>
       eval_net_time_regexp_value(pkg, member_name, budget)
     "path" => eval_path_value(member_name, budget)
-    "crypto/md5" | "crypto/sha1" | "crypto/sha256" | "crypto/sha512" =>
-      eval_crypto_value(pkg, member_name, budget)
+    "encoding/json" => eval_encoding_value(pkg, member_name, budget)
+    "strconv" => eval_strconv_value(member_name, budget)
+    "crypto/md5"
+    | "crypto/sha1"
+    | "crypto/sha256"
+    | "crypto/sha512"
+    | "crypto/hmac" => eval_crypto_value(pkg, member_name, budget)
     "uuid" => eval_uuid_value(member_name, budget)
     _ => None
   }
@@ -82,6 +87,7 @@ pub fn validate_builtin(
       )
     "regexp" | "net" | "time" =>
       validate_net_time_regexp_builtin(pkg, fn_name, args, candidate, budget)
+    "strconv" => validate_strconv_builtin(fn_name, args, candidate, budget)
     "uuid" => validate_uuid_builtin(fn_name, args, candidate, budget)
     _ => Unknown
   }

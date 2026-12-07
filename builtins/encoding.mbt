@@ -275,6 +275,60 @@ fn enc_expect_bytes_input_len(
 }
 
 ///|
+fn enc_expect_int(
+  fn_label : String,
+  val : @eval.Value,
+  budget : @eval.EvalBudget,
+  validator? : (
+    String,
+    String,
+    Array[@eval.Value],
+    @eval.Value,
+    @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult,
+) -> Result[BigInt, Array[@eval.CueError]] {
+  let resolved = match enc_resolve_scalar(val, budget, validator?) {
+    Ok(v) => v
+    Err(errs) => return Err(errs)
+  }
+  match resolved {
+    Int(n) => Ok(n)
+    Bottom(errs) => Err(errs)
+    Top | Disjunction(_) =>
+      Err([
+        @eval.CueError::new(
+          Incomplete,
+          "\{fn_label}: incomplete integer argument",
+        ),
+      ])
+    NumKind(nb) =>
+      match nb.kind {
+        Float =>
+          Err([
+            @eval.CueError::new(
+              InvalidArg,
+              "\{fn_label}: expected integer argument",
+            ),
+          ])
+        Int | Number =>
+          Err([
+            @eval.CueError::new(
+              Incomplete,
+              "\{fn_label}: incomplete integer argument",
+            ),
+          ])
+      }
+    _ =>
+      Err([
+        @eval.CueError::new(
+          InvalidArg,
+          "\{fn_label}: expected integer argument",
+        ),
+      ])
+  }
+}
+
+///|
 fn enc_expect_null_encoding(
   fn_label : String,
   val : @eval.Value,
@@ -788,6 +842,799 @@ fn enc_validate_yaml_text(
 }
 
 ///|
+fn enc_validate_yaml_partial_text(
+  text : String,
+  schema : @eval.Value,
+  budget : @eval.EvalBudget,
+  validator? : (
+    String,
+    String,
+    Array[@eval.Value],
+    @eval.Value,
+    @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult,
+) -> Result[Unit, Array[@eval.CueError]] {
+  let parsed = match @codec.parse_yaml_value_with_budget(text, budget) {
+    Ok(v) => v
+    Err(errs) => return Err(errs)
+  }
+  let unified = @eval.unify(schema, parsed, budget, validator?)
+  let checked = @eval.validate_determined_constraints(
+    unified,
+    budget,
+    validator?,
+  )
+  let errs = @eval.collect_errors(checked)
+  if errs.is_empty() {
+    Ok(())
+  } else {
+    match @eval.first_resource_limit_error(errs) {
+      Some(rl) => Err([rl])
+      None => Err(errs)
+    }
+  }
+}
+
+///|
+fn enc_json_valid_arg(
+  arg : @eval.Value,
+  budget : @eval.EvalBudget,
+  validator? : (
+    String,
+    String,
+    Array[@eval.Value],
+    @eval.Value,
+    @eval.EvalBudget,
+  ) -> @eval.BuiltinValidationResult,
+) -> @eval.Value {
+  let resolved = match enc_resolve_scalar(arg, budget, validator?) {
+    Ok(v) => v
+    Err(errs) => return Bottom(errs)
+  }
+  match resolved {
+    String(s) =>
+      match @codec.validate_strict_json_with_budget(s, budget) {
+        Ok(_) => Bool(true)
+        Err(errs) =>
+          match @eval.first_resource_limit_error(errs) {
+            Some(rl) => Bottom([rl])
+            None => Bool(false)
+          }
+      }
+    Bytes(bs) => {
+      match budget.check_source_bytes(bs.length()) {
+        Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+        Ok(_) => ()
+      }
+      match enc_decode_utf8(bs) {
+        Err(_) => Bool(false)
+        Ok(s) =>
+          match @codec.validate_strict_json_with_budget(s, budget) {
+            Ok(_) => Bool(true)
+            Err(errs) =>
+              match @eval.first_resource_limit_error(errs) {
+                Some(rl) => Bottom([rl])
+                None => Bool(false)
+              }
+          }
+      }
+    }
+    Top | StringKind(_, _) | BytesKind(_) | Disjunction(_) =>
+      @eval.bottom_err(
+        Incomplete,
+        "encoding/json.Valid: incomplete string or bytes argument",
+      )
+    _ =>
+      @eval.bottom_err(
+        InvalidArg,
+        "encoding/json.Valid: expected string or bytes argument",
+      )
+  }
+}
+
+///|
+fn enc_json_compact(
+  src : String,
+  budget : @eval.EvalBudget,
+) -> Result[String, Array[@eval.CueError]] {
+  match @codec.validate_strict_json_with_budget(src, budget) {
+    Ok(_) => ()
+    Err(errs) => return Err(errs)
+  }
+  let buf = StringBuilder()
+  let mut out_bytes = 0L
+  let mut in_string = false
+  let mut escaped = false
+  let mut idx = 0
+  for ch in src {
+    if idx % 64 == 0 {
+      match budget.consume_step() {
+        Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+        Ok(_) => ()
+      }
+    }
+    idx += 1
+    if in_string {
+      out_bytes += enc_utf8_char_byte_len(ch).to_int64()
+      match enc_check_output_len_i64(out_bytes, budget) {
+        Err(errs) => return Err(errs)
+        Ok(_) => ()
+      }
+      buf.write_char(ch)
+      if escaped {
+        escaped = false
+      } else if ch == '\\' {
+        escaped = true
+      } else if ch == '"' {
+        in_string = false
+      }
+    } else if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+      continue
+    } else {
+      out_bytes += enc_utf8_char_byte_len(ch).to_int64()
+      match enc_check_output_len_i64(out_bytes, budget) {
+        Err(errs) => return Err(errs)
+        Ok(_) => ()
+      }
+      buf.write_char(ch)
+      if ch == '"' {
+        in_string = true
+      }
+    }
+  }
+  Ok(buf.to_string())
+}
+
+///|
+fn enc_json_html_escape(
+  src : String,
+  budget : @eval.EvalBudget,
+) -> Result[String, Array[@eval.CueError]] {
+  let buf = StringBuilder()
+  let mut out_bytes = 0L
+  let mut idx = 0
+  for ch in src {
+    if idx % 64 == 0 {
+      match budget.consume_step() {
+        Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+        Ok(_) => ()
+      }
+    }
+    idx += 1
+    let esc : String? = match ch {
+      '<' => Some("\\u003c")
+      '>' => Some("\\u003e")
+      '&' => Some("\\u0026")
+      '\u{2028}' => Some("\\u2028")
+      '\u{2029}' => Some("\\u2029")
+      _ => None
+    }
+    match esc {
+      Some(rep) => {
+        out_bytes += 6L
+        match enc_check_output_len_i64(out_bytes, budget) {
+          Err(errs) => return Err(errs)
+          Ok(_) => ()
+        }
+        buf.write_string(rep)
+      }
+      None => {
+        out_bytes += enc_utf8_char_byte_len(ch).to_int64()
+        match enc_check_output_len_i64(out_bytes, budget) {
+          Err(errs) => return Err(errs)
+          Ok(_) => ()
+        }
+        buf.write_char(ch)
+      }
+    }
+  }
+  Ok(buf.to_string())
+}
+
+///|
+fn enc_chars_slice(chars : Array[Char], start : Int32, end : Int32) -> String {
+  let sb = StringBuilder()
+  let mut i = start
+  while i < end {
+    sb.write_char(chars[i])
+    i += 1
+  }
+  sb.to_string()
+}
+
+///|
+fn enc_chars_match_word(
+  chars : Array[Char],
+  start : Int32,
+  word : String,
+) -> Bool {
+  let wchars = word.to_array()
+  let wlen = wchars.length()
+  if start + wlen > chars.length() {
+    return false
+  }
+  for k in 0..<wlen {
+    if chars[start + k] != wchars[k] {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn enc_is_json_ws_char(ch : Char) -> Bool {
+  ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
+///|
+fn enc_is_ascii_digit(ch : Char) -> Bool {
+  ch >= '0' && ch <= '9'
+}
+
+///|
+fn enc_unmarshal_json_stream(
+  text : String,
+  budget : @eval.EvalBudget,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  let chars = text.to_array()
+  let len = chars.length()
+  let values : Array[@eval.Value] = []
+  let mut i = 0
+  while i < len {
+    match budget.consume_step() {
+      Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+      Ok(_) => ()
+    }
+    while i < len && enc_is_json_ws_char(chars[i]) {
+      i += 1
+    }
+    if i >= len {
+      break
+    }
+    let start = i
+    let ch = chars[i]
+    if ch == '{' || ch == '[' {
+      let mut depth = 0
+      let mut in_str = false
+      let mut esc = false
+      while i < len {
+        if (i - start) % 64 == 0 && i > start {
+          match budget.consume_step() {
+            Err(e) =>
+              return Err([@eval.CueError::new(ResourceLimit, e.message())])
+            Ok(_) => ()
+          }
+        }
+        let c = chars[i]
+        i += 1
+        if in_str {
+          if esc {
+            esc = false
+          } else if c == '\\' {
+            esc = true
+          } else if c == '"' {
+            in_str = false
+          }
+        } else if c == '"' {
+          in_str = true
+        } else if c == '{' || c == '[' {
+          depth += 1
+        } else if c == '}' || c == ']' {
+          depth -= 1
+          if depth == 0 {
+            break
+          }
+        }
+      }
+    } else if ch == '"' {
+      i += 1
+      let mut esc = false
+      while i < len {
+        if (i - start) % 64 == 0 {
+          match budget.consume_step() {
+            Err(e) =>
+              return Err([@eval.CueError::new(ResourceLimit, e.message())])
+            Ok(_) => ()
+          }
+        }
+        let c = chars[i]
+        i += 1
+        if esc {
+          esc = false
+        } else if c == '\\' {
+          esc = true
+        } else if c == '"' {
+          break
+        }
+      }
+    } else if enc_chars_match_word(chars, i, "true") {
+      i += 4
+    } else if enc_chars_match_word(chars, i, "false") {
+      i += 5
+    } else if enc_chars_match_word(chars, i, "null") {
+      i += 4
+    } else if ch == '-' || enc_is_ascii_digit(ch) {
+      if chars[i] == '-' {
+        i += 1
+      }
+      if i < len && chars[i] == '0' {
+        i += 1
+      } else if i < len && chars[i] >= '1' && chars[i] <= '9' {
+        while i < len && enc_is_ascii_digit(chars[i]) {
+          i += 1
+        }
+      }
+      if i < len && chars[i] == '.' {
+        i += 1
+        while i < len && enc_is_ascii_digit(chars[i]) {
+          i += 1
+        }
+      }
+      if i < len && (chars[i] == 'e' || chars[i] == 'E') {
+        i += 1
+        if i < len && (chars[i] == '+' || chars[i] == '-') {
+          i += 1
+        }
+        while i < len && enc_is_ascii_digit(chars[i]) {
+          i += 1
+        }
+      }
+    } else {
+      while i < len && !enc_is_json_ws_char(chars[i]) {
+        i += 1
+      }
+    }
+    let chunk = enc_chars_slice(chars, start, i)
+    let expr = match @codec.validate_strict_json_with_budget(chunk, budget) {
+      Ok(e) => e
+      Err(errs) => return Err(errs)
+    }
+    let val = enc_json_expr_to_value(expr, budget)
+    match val {
+      Bottom(errs) => return Err(@eval.normalize_bottom_errors(errs))
+      _ => values.push(val)
+    }
+  }
+  Ok(List({ elems: values, tail: None, }))
+}
+
+///|
+fn enc_is_yaml_doc_marker_line(
+  chars : Array[Char],
+  start : Int32,
+  content_end : Int32,
+  marker : Char,
+) -> Bool {
+  if content_end - start < 3 {
+    return false
+  }
+  if chars[start] != marker ||
+    chars[start + 1] != marker ||
+    chars[start + 2] != marker {
+    return false
+  }
+  if content_end - start == 3 {
+    true
+  } else {
+    let next = chars[start + 3]
+    next == ' ' || next == '\t'
+  }
+}
+
+///|
+fn enc_is_yaml_blank_or_comment_line(
+  chars : Array[Char],
+  start : Int32,
+  content_end : Int32,
+) -> Bool {
+  let mut i = start
+  while i < content_end && (chars[i] == ' ' || chars[i] == '\t') {
+    i += 1
+  }
+  i >= content_end || chars[i] == '#'
+}
+
+///|
+fn enc_line_starts_yaml_block_scalar(
+  chars : Array[Char],
+  start : Int32,
+  content_end : Int32,
+) -> (Bool, Int32) {
+  let mut indent = 0
+  let mut i = start
+  while i < content_end && chars[i] == ' ' {
+    indent += 1
+    i += 1
+  }
+  let mut in_sq = false
+  let mut in_dq = false
+  let mut dq_esc = false
+  let mut last_non_ws : Char? = None
+  let mut prev_ch : Char? = None
+  while i < content_end {
+    let ch = chars[i]
+    if in_sq {
+      if ch == '\'' {
+        if i + 1 < content_end && chars[i + 1] == '\'' {
+          i += 2
+          continue
+        }
+        in_sq = false
+      }
+      prev_ch = Some(ch)
+      i += 1
+      continue
+    }
+    if in_dq {
+      if dq_esc {
+        dq_esc = false
+      } else if ch == '\\' {
+        dq_esc = true
+      } else if ch == '"' {
+        in_dq = false
+      }
+      prev_ch = Some(ch)
+      i += 1
+      continue
+    }
+    if ch == '#' {
+      match prev_ch {
+        None | Some(' ') | Some('\t') => break
+        _ => ()
+      }
+    }
+    if ch == '\'' {
+      in_sq = true
+      last_non_ws = Some(ch)
+    } else if ch == '"' {
+      in_dq = true
+      last_non_ws = Some(ch)
+    } else if ch == '|' || ch == '>' {
+      let at_token_boundary = match prev_ch {
+        None | Some(' ') | Some('\t') | Some(':') | Some('-') => true
+        _ => false
+      }
+      if at_token_boundary {
+        // Check if remaining non-comment chars on the line are only valid block header modifiers
+        let mut j = i + 1
+        let mut valid_hdr = true
+        while j < content_end {
+          let hc = chars[j]
+          if hc == ' ' || hc == '\t' {
+            j += 1
+          } else if hc == '#' {
+            break
+          } else if hc == '+' || hc == '-' || (hc >= '1' && hc <= '9') {
+            j += 1
+          } else {
+            valid_hdr = false
+            break
+          }
+        }
+        if valid_hdr {
+          return (true, indent)
+        }
+      }
+      last_non_ws = Some(ch)
+    } else if ch != ' ' && ch != '\t' {
+      last_non_ws = Some(ch)
+    }
+    prev_ch = Some(ch)
+    i += 1
+  }
+  ignore(last_non_ws)
+  (false, indent)
+}
+
+///|
+fn enc_update_yaml_quote_state(
+  chars : Array[Char],
+  start : Int32,
+  content_end : Int32,
+  quote_state : Char?,
+) -> Char? {
+  let mut q = quote_state
+  let mut i = start
+  let mut dq_esc = false
+  let mut prev_ch : Char? = None
+  while i < content_end {
+    let ch = chars[i]
+    match q {
+      Some('\'') =>
+        if ch == '\'' {
+          if i + 1 < content_end && chars[i + 1] == '\'' {
+            i += 2
+            prev_ch = Some('\'')
+            continue
+          } else {
+            q = None
+          }
+        }
+      Some('"') =>
+        if dq_esc {
+          dq_esc = false
+        } else if ch == '\\' {
+          dq_esc = true
+        } else if ch == '"' {
+          q = None
+        }
+      _ => {
+        if ch == '#' {
+          match prev_ch {
+            None | Some(' ') | Some('\t') => break
+            _ => ()
+          }
+        }
+        if ch == '\'' {
+          q = Some('\'')
+        } else if ch == '"' {
+          q = Some('"')
+        }
+      }
+    }
+    prev_ch = Some(ch)
+    i += 1
+  }
+  q
+}
+
+///|
+fn enc_split_yaml_stream(
+  text : String,
+  budget : @eval.EvalBudget,
+) -> Result[Array[String], Array[@eval.CueError]] {
+  let chars : Array[Char] = []
+  let mut first = true
+  for ch in text {
+    if first && ch == '\u{FEFF}' {
+      first = false
+      continue
+    }
+    first = false
+    chars.push(ch)
+  }
+  let len = chars.length()
+  let docs : Array[String] = []
+  let cur_doc = StringBuilder()
+  let mut doc_started = false
+  let mut after_doc_end = false
+  let mut quote_state : Char? = None
+  let mut in_block = false
+  let mut block_parent_indent = 0
+  let mut block_content_indent : Int32? = None
+  let mut idx = 0
+  while idx < len {
+    match budget.consume_step() {
+      Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+      Ok(_) => ()
+    }
+    let line_start = idx
+    while idx < len && chars[idx] != '\n' && chars[idx] != '\r' {
+      idx += 1
+    }
+    let content_end = idx
+    if idx < len && chars[idx] == '\r' {
+      idx += 1
+    }
+    if idx < len && chars[idx] == '\n' {
+      idx += 1
+    }
+    let line_end = idx
+    let line_str = enc_chars_slice(chars, line_start, line_end)
+    let is_doc_start = enc_is_yaml_doc_marker_line(
+      chars, line_start, content_end, '-',
+    )
+    let is_doc_end = enc_is_yaml_doc_marker_line(
+      chars, line_start, content_end, '.',
+    )
+    if in_block {
+      if is_doc_start || is_doc_end {
+        in_block = false
+        block_content_indent = None
+      } else {
+        let mut spaces = 0
+        let mut j = line_start
+        while j < content_end && chars[j] == ' ' {
+          spaces += 1
+          j += 1
+        }
+        if j >= content_end {
+          cur_doc.write_string(line_str)
+          continue
+        }
+        match block_content_indent {
+          None =>
+            if spaces > block_parent_indent {
+              block_content_indent = Some(spaces)
+              cur_doc.write_string(line_str)
+              continue
+            } else {
+              in_block = false
+              block_content_indent = None
+            }
+          Some(bci) =>
+            if spaces >= bci {
+              cur_doc.write_string(line_str)
+              continue
+            } else {
+              in_block = false
+              block_content_indent = None
+            }
+        }
+      }
+    }
+    if quote_state is None && is_doc_start {
+      if after_doc_end {
+        after_doc_end = false
+        doc_started = true
+        cur_doc.reset()
+        cur_doc.write_string(line_str)
+      } else if doc_started {
+        docs.push(cur_doc.to_string())
+        cur_doc.reset()
+        doc_started = true
+        cur_doc.write_string(line_str)
+      } else {
+        doc_started = true
+        cur_doc.write_string(line_str)
+      }
+      // Check if inline block scalar starts after `---`
+      let (starts_blk, p_ind) = enc_line_starts_yaml_block_scalar(
+        chars,
+        line_start + 3,
+        content_end,
+      )
+      if starts_blk {
+        in_block = true
+        block_parent_indent = p_ind
+        block_content_indent = None
+      } else {
+        quote_state = enc_update_yaml_quote_state(
+          chars,
+          line_start + 3,
+          content_end,
+          quote_state,
+        )
+      }
+    } else if quote_state is None && is_doc_end {
+      if after_doc_end || !doc_started {
+        return Err([
+          @eval.CueError::new(
+            SyntaxError,
+            "encoding/yaml.UnmarshalStream: did not find expected node content",
+          ),
+        ])
+      }
+      cur_doc.write_string(line_str)
+      docs.push(cur_doc.to_string())
+      cur_doc.reset()
+      doc_started = false
+      after_doc_end = true
+    } else if quote_state is None &&
+      enc_is_yaml_blank_or_comment_line(chars, line_start, content_end) {
+      if !after_doc_end {
+        cur_doc.write_string(line_str)
+      }
+    } else {
+      if after_doc_end {
+        return Err([
+          @eval.CueError::new(
+            SyntaxError,
+            "encoding/yaml.UnmarshalStream: did not find expected <document start>",
+          ),
+        ])
+      }
+      doc_started = true
+      cur_doc.write_string(line_str)
+      if quote_state is None {
+        let (starts_blk, p_ind) = enc_line_starts_yaml_block_scalar(
+          chars, line_start, content_end,
+        )
+        if starts_blk {
+          in_block = true
+          block_parent_indent = p_ind
+          block_content_indent = None
+        } else {
+          quote_state = enc_update_yaml_quote_state(
+            chars, line_start, content_end, quote_state,
+          )
+        }
+      } else {
+        quote_state = enc_update_yaml_quote_state(
+          chars, line_start, content_end, quote_state,
+        )
+      }
+    }
+  }
+  if doc_started || docs.is_empty() {
+    docs.push(cur_doc.to_string())
+  }
+  Ok(docs)
+}
+
+///|
+fn enc_unmarshal_yaml_stream(
+  text : String,
+  budget : @eval.EvalBudget,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  match budget.check_source_bytes(enc_utf8_string_byte_len(text)) {
+    Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+    Ok(_) => ()
+  }
+  let docs = match enc_split_yaml_stream(text, budget) {
+    Ok(ds) => ds
+    Err(errs) => return Err(errs)
+  }
+  let values : Array[@eval.Value] = []
+  for doc in docs {
+    match @codec.parse_yaml_value_with_budget(doc, budget) {
+      Ok(v) => values.push(v)
+      Err(errs) => return Err(errs)
+    }
+  }
+  Ok(List({ elems: values, tail: None, }))
+}
+
+///|
+fn enc_hex_dump_bytes(
+  data : Array[Byte],
+  budget : @eval.EvalBudget,
+) -> Result[String, Array[@eval.CueError]] {
+  let len = data.length()
+  if len == 0 {
+    return Ok("")
+  }
+  let buf = StringBuilder()
+  let mut out_bytes = 0L
+  let mut off = 0
+  while off < len {
+    match budget.consume_step() {
+      Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+      Ok(_) => ()
+    }
+    let rem = len - off
+    let chunk = if rem < 16 { rem } else { 16 }
+    // 8 hex digits offset + 2 spaces + 50 hex columns + '|' + chunk + "|\n"
+    let line_bytes = (63 + chunk).to_int64()
+    out_bytes += line_bytes
+    match enc_check_output_len_i64(out_bytes, budget) {
+      Err(errs) => return Err(errs)
+      Ok(_) => ()
+    }
+    for shift_i in 0..<8 {
+      let shift = (7 - shift_i) * 4
+      buf.write_char(enc_hex_digit_char((off >> shift) & 0x0F))
+    }
+    buf.write_string("  ")
+    for j in 0..<16 {
+      if j < chunk {
+        let v = data[off + j].to_int()
+        buf.write_char(enc_hex_digit_char((v >> 4) & 0x0F))
+        buf.write_char(enc_hex_digit_char(v & 0x0F))
+        buf.write_char(' ')
+      } else {
+        buf.write_string("   ")
+      }
+      if j == 7 {
+        buf.write_char(' ')
+      }
+    }
+    buf.write_string(" |")
+    for j in 0..<chunk {
+      let v = data[off + j].to_int()
+      if v >= 0x20 && v <= 0x7E {
+        buf.write_char(Int32::unsafe_to_char(v))
+      } else {
+        buf.write_char('.')
+      }
+    }
+    buf.write_string("|\n")
+    off += 16
+  }
+  Ok(buf.to_string())
+}
+
+///|
 fn enc_eval_json_call(
   fn_name : String,
   args : Array[@eval.Value],
@@ -898,6 +1745,133 @@ fn enc_eval_json_call(
         Err(errs) => Some(Bottom(errs))
       }
     }
+    "Valid" => {
+      if args.length() != 1 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "encoding/json.Valid expects 1 argument, got \{args.length()}",
+          ),
+        )
+      }
+      Some(enc_json_valid_arg(args[0], budget, validator?))
+    }
+    "Compact" => {
+      if args.length() != 1 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "encoding/json.Compact expects 1 argument, got \{args.length()}",
+          ),
+        )
+      }
+      let src = match
+        enc_expect_text("encoding/json.Compact", args[0], budget, validator?) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      match enc_json_compact(src, budget) {
+        Ok(out) => Some(String(out))
+        Err(errs) => Some(Bottom(errs))
+      }
+    }
+    "HTMLEscape" => {
+      if args.length() != 1 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "encoding/json.HTMLEscape expects 1 argument, got \{args.length()}",
+          ),
+        )
+      }
+      let src = match
+        enc_expect_text("encoding/json.HTMLEscape", args[0], budget, validator?) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      match enc_json_html_escape(src, budget) {
+        Ok(out) => Some(String(out))
+        Err(errs) => Some(Bottom(errs))
+      }
+    }
+    "MarshalStream" => {
+      if args.length() != 1 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "encoding/json.MarshalStream expects 1 argument, got \{args.length()}",
+          ),
+        )
+      }
+      let resolved = match enc_resolve_scalar(args[0], budget, validator?) {
+        Ok(v) => v
+        Err(errs) => return Some(Bottom(errs))
+      }
+      match resolved {
+        List(l) => {
+          match l.tail {
+            Some(Bottom(errs)) =>
+              return Some(Bottom(@eval.normalize_bottom_errors(errs)))
+            _ => ()
+          }
+          let buf = StringBuilder()
+          let mut out_bytes = 0L
+          for elem in l.elems {
+            let chunk = match
+              @codec.export_json_value_with_budget(elem, budget, validator?) {
+              Ok(s) => s
+              Err(errs) => return Some(Bottom(errs))
+            }
+            out_bytes += enc_utf8_string_byte_len(chunk).to_int64() + 1L
+            match enc_check_output_len_i64(out_bytes, budget) {
+              Err(errs) => return Some(Bottom(errs))
+              Ok(_) => ()
+            }
+            buf.write_string(chunk)
+            buf.write_char('\n')
+          }
+          Some(String(buf.to_string()))
+        }
+        Top | Disjunction(_) =>
+          Some(
+            @eval.bottom_err(
+              Incomplete,
+              "encoding/json.MarshalStream: incomplete list argument",
+            ),
+          )
+        _ =>
+          Some(
+            @eval.bottom_err(
+              InvalidArg,
+              "encoding/json.MarshalStream: expected list argument",
+            ),
+          )
+      }
+    }
+    "UnmarshalStream" => {
+      if args.length() != 1 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "encoding/json.UnmarshalStream expects 1 argument, got \{args.length()}",
+          ),
+        )
+      }
+      let text = match
+        enc_expect_text(
+          "encoding/json.UnmarshalStream",
+          args[0],
+          budget,
+          validator?,
+        ) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      match enc_unmarshal_json_stream(text, budget) {
+        Ok(v) => Some(v)
+        Err(errs) => Some(Bottom(errs))
+      }
+    }
     _ => None
   }
 }
@@ -984,6 +1958,137 @@ fn enc_eval_yaml_call(
           ),
         )
       }
+    "ValidatePartial" =>
+      if args.length() == 1 {
+        match args[0] {
+          Bottom(errs) =>
+            match @eval.first_resource_limit_error(errs) {
+              Some(rl) => return Some(Bottom([rl]))
+              None => ()
+            }
+          _ => ()
+        }
+        Some(
+          @eval.make_constrained(
+            enc_string_or_bytes_domain(budget),
+            [Builtin("encoding/yaml", "ValidatePartial", [args[0]])],
+            budget,
+          ),
+        )
+      } else if args.length() == 2 {
+        let text = match
+          enc_expect_text(
+            "encoding/yaml.ValidatePartial",
+            args[0],
+            budget,
+            validator?,
+          ) {
+          Ok(s) => s
+          Err(errs) => return Some(Bottom(errs))
+        }
+        match
+          enc_validate_yaml_partial_text(text, args[1], budget, validator?) {
+          Ok(_) => Some(Bool(true))
+          Err(errs) => Some(Bottom(errs))
+        }
+      } else {
+        Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "encoding/yaml.ValidatePartial expects 1 or 2 arguments, got \{args.length()}",
+          ),
+        )
+      }
+    "MarshalStream" => {
+      if args.length() != 1 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "encoding/yaml.MarshalStream expects 1 argument, got \{args.length()}",
+          ),
+        )
+      }
+      let resolved = match enc_resolve_scalar(args[0], budget, validator?) {
+        Ok(v) => v
+        Err(errs) => return Some(Bottom(errs))
+      }
+      match resolved {
+        List(l) => {
+          match l.tail {
+            Some(Bottom(errs)) =>
+              return Some(Bottom(@eval.normalize_bottom_errors(errs)))
+            _ => ()
+          }
+          let buf = StringBuilder()
+          let mut out_bytes = 0L
+          for i, elem in l.elems {
+            if i > 0 {
+              out_bytes += 4L
+              match enc_check_output_len_i64(out_bytes, budget) {
+                Err(errs) => return Some(Bottom(errs))
+                Ok(_) => ()
+              }
+              buf.write_string("---\n")
+            }
+            let chunk = match
+              @codec.export_yaml_value_with_budget(elem, budget, validator?) {
+              Ok(s) => s
+              Err(errs) => return Some(Bottom(errs))
+            }
+            let trailing_nl = if chunk.has_suffix("\n") { 0L } else { 1L }
+            out_bytes += enc_utf8_string_byte_len(chunk).to_int64() +
+              trailing_nl
+            match enc_check_output_len_i64(out_bytes, budget) {
+              Err(errs) => return Some(Bottom(errs))
+              Ok(_) => ()
+            }
+            buf.write_string(chunk)
+            if trailing_nl > 0L {
+              buf.write_char('\n')
+            }
+          }
+          Some(String(buf.to_string()))
+        }
+        Top | Disjunction(_) =>
+          Some(
+            @eval.bottom_err(
+              Incomplete,
+              "encoding/yaml.MarshalStream: incomplete list argument",
+            ),
+          )
+        _ =>
+          Some(
+            @eval.bottom_err(
+              InvalidArg,
+              "encoding/yaml.MarshalStream: expected list argument",
+            ),
+          )
+      }
+    }
+    "UnmarshalStream" => {
+      if args.length() != 1 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "encoding/yaml.UnmarshalStream expects 1 argument, got \{args.length()}",
+          ),
+        )
+      }
+      let text = match
+        enc_expect_text(
+          "encoding/yaml.UnmarshalStream",
+          args[0],
+          budget,
+          validator?,
+        ) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      match enc_unmarshal_yaml_stream(text, budget) {
+        Ok(v) => Some(v)
+        Err(errs) => Some(Bottom(errs))
+      }
+    }
     _ => None
   }
 }
@@ -1090,6 +2195,76 @@ pub fn eval_encoding_call(
             Err(errs) => Some(Bottom(errs))
           }
         }
+        "EncodedLen" => {
+          if args.length() != 2 {
+            return Some(
+              @eval.bottom_err(
+                InvalidArg,
+                "encoding/base64.EncodedLen expects 2 arguments, got \{args.length()}",
+              ),
+            )
+          }
+          match
+            enc_expect_null_encoding(
+              "encoding/base64.EncodedLen",
+              args[0],
+              budget,
+              validator=eff_validator,
+            ) {
+            Err(errs) => return Some(Bottom(errs))
+            Ok(_) => ()
+          }
+          let n = match
+            enc_expect_int(
+              "encoding/base64.EncodedLen",
+              args[1],
+              budget,
+              validator=eff_validator,
+            ) {
+            Ok(v) => v
+            Err(errs) => return Some(Bottom(errs))
+          }
+          let out = (n + 2N) / 3N * 4N
+          match mth_check_bigint_output_bytes(out, budget) {
+            Some(err) => Some(err)
+            None => Some(@eval.Value::Int(out))
+          }
+        }
+        "DecodedLen" => {
+          if args.length() != 2 {
+            return Some(
+              @eval.bottom_err(
+                InvalidArg,
+                "encoding/base64.DecodedLen expects 2 arguments, got \{args.length()}",
+              ),
+            )
+          }
+          match
+            enc_expect_null_encoding(
+              "encoding/base64.DecodedLen",
+              args[0],
+              budget,
+              validator=eff_validator,
+            ) {
+            Err(errs) => return Some(Bottom(errs))
+            Ok(_) => ()
+          }
+          let n = match
+            enc_expect_int(
+              "encoding/base64.DecodedLen",
+              args[1],
+              budget,
+              validator=eff_validator,
+            ) {
+            Ok(v) => v
+            Err(errs) => return Some(Bottom(errs))
+          }
+          let out = n / 4N * 3N
+          match mth_check_bigint_output_bytes(out, budget) {
+            Some(err) => Some(err)
+            None => Some(@eval.Value::Int(out))
+          }
+        }
         _ => None
       }
     "encoding/hex" =>
@@ -1146,8 +2321,106 @@ pub fn eval_encoding_call(
             Err(errs) => Some(Bottom(errs))
           }
         }
+        "EncodedLen" => {
+          if args.length() != 1 {
+            return Some(
+              @eval.bottom_err(
+                InvalidArg,
+                "encoding/hex.EncodedLen expects 1 argument, got \{args.length()}",
+              ),
+            )
+          }
+          let n = match
+            enc_expect_int(
+              "encoding/hex.EncodedLen",
+              args[0],
+              budget,
+              validator=eff_validator,
+            ) {
+            Ok(v) => v
+            Err(errs) => return Some(Bottom(errs))
+          }
+          let out = n * 2N
+          match mth_check_bigint_output_bytes(out, budget) {
+            Some(err) => Some(err)
+            None => Some(@eval.Value::Int(out))
+          }
+        }
+        "DecodedLen" => {
+          if args.length() != 1 {
+            return Some(
+              @eval.bottom_err(
+                InvalidArg,
+                "encoding/hex.DecodedLen expects 1 argument, got \{args.length()}",
+              ),
+            )
+          }
+          let n = match
+            enc_expect_int(
+              "encoding/hex.DecodedLen",
+              args[0],
+              budget,
+              validator=eff_validator,
+            ) {
+            Ok(v) => v
+            Err(errs) => return Some(Bottom(errs))
+          }
+          let out = n / 2N
+          match mth_check_bigint_output_bytes(out, budget) {
+            Some(err) => Some(err)
+            None => Some(@eval.Value::Int(out))
+          }
+        }
+        "Dump" => {
+          if args.length() != 1 {
+            return Some(
+              @eval.bottom_err(
+                InvalidArg,
+                "encoding/hex.Dump expects 1 argument, got \{args.length()}",
+              ),
+            )
+          }
+          let (resolved, byte_len) = match
+            enc_expect_bytes_input_len(
+              "encoding/hex.Dump",
+              args[0],
+              budget,
+              validator=eff_validator,
+            ) {
+            Ok(pair) => pair
+            Err(errs) => return Some(Bottom(errs))
+          }
+          match budget.check_source_bytes(byte_len) {
+            Err(e) => return Some(@eval.bottom_err(ResourceLimit, e.message()))
+            Ok(_) => ()
+          }
+          match enc_hex_dump_bytes(enc_resolved_to_bytes(resolved), budget) {
+            Ok(out) => Some(String(out))
+            Err(errs) => Some(Bottom(errs))
+          }
+        }
         _ => None
       }
+    _ => None
+  }
+}
+
+///|
+#warnings("-unused_value")
+fn eval_encoding_value(
+  pkg : String,
+  member_name : String,
+  budget : @eval.EvalBudget,
+) -> @eval.Value? {
+  match (pkg, member_name) {
+    ("encoding/json", "Valid") =>
+      Some(
+        @eval.make_constrained(
+          enc_string_or_bytes_domain(budget),
+          [Builtin("encoding/json", "Valid", [])],
+          budget,
+        ),
+      )
     _ => None
   }
 }
@@ -1169,10 +2442,16 @@ pub fn validate_encoding_builtin(
     @eval.EvalBudget,
   ) -> @eval.BuiltinValidationResult,
 ) -> @eval.BuiltinValidationResult {
-  if fn_name != "Validate" || args.length() != 1 {
-    return Unknown
-  }
-  if pkg != "encoding/json" && pkg != "encoding/yaml" {
+  let is_json_valid = pkg == "encoding/json" &&
+    fn_name == "Valid" &&
+    args.is_empty()
+  let is_json_validate = pkg == "encoding/json" &&
+    fn_name == "Validate" &&
+    args.length() == 1
+  let is_yaml_validate = pkg == "encoding/yaml" &&
+    (fn_name == "Validate" || fn_name == "ValidatePartial") &&
+    args.length() == 1
+  if !is_json_valid && !is_json_validate && !is_yaml_validate {
     return Unknown
   }
   match budget.consume_step() {
@@ -1195,9 +2474,18 @@ pub fn validate_encoding_builtin(
       match enc_decode_utf8(bs) {
         Ok(s) => s
         Err(msg) =>
-          return Fail([
-            @eval.CueError::new(InvalidArg, "\{pkg}.Validate: \{msg}"),
-          ])
+          if is_json_valid {
+            return Fail([
+              @eval.CueError::new(
+                ValueConflict,
+                "invalid value (does not satisfy encoding/json.Valid): \{msg}",
+              ),
+            ])
+          } else {
+            return Fail([
+              @eval.CueError::new(InvalidArg, "\{pkg}.\{fn_name}: \{msg}"),
+            ])
+          }
       }
     }
     Top | StringKind(_, _) | BytesKind(_) | Disjunction(_) => return Pending
@@ -1205,17 +2493,41 @@ pub fn validate_encoding_builtin(
       return Fail([
         @eval.CueError::new(
           TypeConflict,
-          "\{pkg}.Validate expects string or bytes candidate",
+          "\{pkg}.\{fn_name} expects string or bytes candidate",
         ),
       ])
   }
-  let check_res = if pkg == "encoding/json" {
-    enc_validate_json_text(text, args[0], budget, validator=eff_validator)
+  if is_json_valid {
+    match @codec.validate_strict_json_with_budget(text, budget) {
+      Ok(_) => Pass
+      Err(errs) =>
+        match @eval.first_resource_limit_error(errs) {
+          Some(rl) => Fail([rl])
+          None =>
+            Fail([
+              @eval.CueError::new(
+                ValueConflict,
+                "invalid value \"\{text}\" (does not satisfy encoding/json.Valid)",
+              ),
+            ])
+        }
+    }
   } else {
-    enc_validate_yaml_text(text, args[0], budget, validator=eff_validator)
-  }
-  match check_res {
-    Ok(_) => Pass
-    Err(errs) => Fail(errs)
+    let check_res = if pkg == "encoding/json" {
+      enc_validate_json_text(text, args[0], budget, validator=eff_validator)
+    } else if fn_name == "Validate" {
+      enc_validate_yaml_text(text, args[0], budget, validator=eff_validator)
+    } else {
+      enc_validate_yaml_partial_text(
+        text,
+        args[0],
+        budget,
+        validator=eff_validator,
+      )
+    }
+    match check_res {
+      Ok(_) => Pass
+      Err(errs) => Fail(errs)
+    }
   }
 }

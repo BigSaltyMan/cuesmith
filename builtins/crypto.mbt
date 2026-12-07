@@ -810,8 +810,8 @@ fn eval_crypto_call(
 }
 
 ///|
-/// Resolves exported integer constants for `crypto/md5`, `crypto/sha1`,
-/// `crypto/sha256`, and `crypto/sha512`.
+/// Resolves exported constants for `crypto/md5`, `crypto/sha1`,
+/// `crypto/sha256`, `crypto/sha512`, and `crypto/hmac`.
 fn eval_crypto_value(
   pkg : String,
   member_name : String,
@@ -832,6 +832,14 @@ fn eval_crypto_value(
     ("crypto/sha512", "Size384") => Some(@eval.Value::Int(BigInt::from_int(48)))
     ("crypto/sha512", "BlockSize") =>
       Some(@eval.Value::Int(BigInt::from_int(128)))
+    ("crypto/hmac", "MD5") => Some(String("MD5"))
+    ("crypto/hmac", "SHA1") => Some(String("SHA1"))
+    ("crypto/hmac", "SHA224") => Some(String("SHA224"))
+    ("crypto/hmac", "SHA256") => Some(String("SHA256"))
+    ("crypto/hmac", "SHA384") => Some(String("SHA384"))
+    ("crypto/hmac", "SHA512") => Some(String("SHA512"))
+    ("crypto/hmac", "SHA512_224") => Some(String("SHA512_224"))
+    ("crypto/hmac", "SHA512_256") => Some(String("SHA512_256"))
     _ => None
   }
 }

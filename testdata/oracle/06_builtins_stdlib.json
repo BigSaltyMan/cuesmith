@@ -675,5 +675,177 @@
       "main.cue": "import \"math/bits\"\n\nbad: bits.Lsh(1, -1)\n"
     },
     "expected_error_paths": ["bad"]
+  },
+  {
+    "id": "s06_w11_strings_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"strings\"\n\nbyte_at: strings.ByteAt(\"a中b\", 1)\nrunes: strings.Runes(\"a中\")\ntitle: strings.ToTitle(\"aBc dEf-ghi\")\ncamel: strings.ToCamel(\"HTTPServer\")\nslice_r: strings.SliceRunes(\"a中b\", 1, 3)\ncmp: strings.Compare(\"a\", \"b\")\ncnt: strings.Count(\"cheese\", \"e\")\ncnt_empty: strings.Count(\"ab\", \"\")\nc_any: strings.ContainsAny(\"hello\", \"aeiou\")\nidx: strings.Index(\"a中b\", \"b\")\nl_idx: strings.LastIndex(\"banana\", \"an\")\nidx_any: strings.IndexAny(\"chicken\", \"aeiouy\")\nl_idx_any: strings.LastIndexAny(\"go gopher\", \"go\")\nsplit_n: strings.SplitN(\"a,b,c\", \",\", 2)\nsplit_a: strings.SplitAfter(\"a,b,c\", \",\")\nsplit_an: strings.SplitAfterN(\"a,b,c\", \",\", 2)\nfields: strings.Fields(\"  a\\tb\\nc  \")\nrep: strings.Repeat(\"ha\", 3)\ntr: strings.Trim(\"¡¡¡Hi!!!\", \"!¡\")\ntl: strings.TrimLeft(\"¡¡¡Hi!!!\", \"!¡\")\ntri: strings.TrimRight(\"¡¡¡Hi!!!\", \"!¡\")\ntp: strings.TrimPrefix(\"foobar\", \"foo\")\nts: strings.TrimSuffix(\"foobar\", \"bar\")\n"
+    },
+    "expected_json": {
+      "byte_at": 228,
+      "runes": [97, 20013],
+      "title": "ABc DEf-ghi",
+      "camel": "hTTPServer",
+      "slice_r": "中b",
+      "cmp": -1,
+      "cnt": 3,
+      "cnt_empty": 3,
+      "c_any": true,
+      "idx": 4,
+      "l_idx": 3,
+      "idx_any": 2,
+      "l_idx_any": 4,
+      "split_n": ["a", "b,c"],
+      "split_a": ["a,", "b,", "c"],
+      "split_an": ["a,", "b,c"],
+      "fields": ["a", "b", "c"],
+      "rep": "hahaha",
+      "tr": "Hi",
+      "tl": "Hi!!!",
+      "tri": "¡¡¡Hi",
+      "tp": "bar",
+      "ts": "foo"
+    }
+  },
+  {
+    "id": "s06_w11_list_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"list\"\n\ndrop: list.Drop([1, 2, 3, 4], 2)\ntake: list.Take([1, 2, 3, 4], 2)\nrev: list.Reverse([1, 2, 3])\navg: list.Avg([1, 2, 3, 4])\nmx: list.Max([1, 5, 2])\nmn: list.Min([1, 5, 2])\nprod: list.Product([2, 3, 4])\nrng: list.Range(5, 0, -2)\nrng_dec: list.Range(0, 1, 0.5)\nsum: list.Sum([1, 2, 3])\nsort_st: list.SortStable([3, 1, 2], list.Ascending)\nis_sorted: list.IsSorted([3, 2, 1], list.Descending)\nis_s_str_call: list.IsSortedStrings([\"a\", \"b\"])\nis_s_str_false: list.IsSortedStrings([\"b\", \"a\"])\nis_s_str_val: [\"a\", \"b\"] & list.IsSortedStrings\ncmp_ok: (list.Comparer & {T: int, x: 1, y: 2, less: true}).less\n"
+    },
+    "expected_json": {
+      "drop": [3, 4],
+      "take": [1, 2],
+      "rev": [3, 2, 1],
+      "avg": 2.5,
+      "mx": 5,
+      "mn": 1,
+      "prod": 24,
+      "rng": [5, 3, 1],
+      "rng_dec": [0, 0.5],
+      "sum": 6,
+      "sort_st": [1, 2, 3],
+      "is_sorted": true,
+      "is_s_str_call": true,
+      "is_s_str_false": false,
+      "is_s_str_val": ["a", "b"],
+      "cmp_ok": true
+    }
+  },
+  {
+    "id": "s06_w11_math_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"math\"\n\nconsts: [math.MaxExp, math.MinExp, math.MaxPrec, math.ToNearestEven, math.Below, math.Above, math.MaxBase]\npi: math.Pi\ne: math.E\nsqrt_e: math.SqrtE\ntrunc: math.Trunc(-3.9)\nrte: [math.RoundToEven(2.5), math.RoundToEven(3.5)]\nsb_call: [math.Signbit(-1), math.Signbit(1)]\nsb_val: math.Signbit & -2\njacobi: math.Jacobi(1001, 9907)\ntrig: [math.Sin(0), math.Cos(0), math.Tan(0), math.Cbrt(27), math.Hypot(3, 4)]\nexp_log: [math.Exp(0), math.Exp2(4), math.Expm1(0), math.Log(1), math.Log10(100), math.Log2(8), math.Log1p(0), math.Pow10(-2), math.Pow10(3)]\nieee: [math.Copysign(5, -1), math.Dim(5, 2), math.Ldexp(1.5, 3), math.Ilogb(8), math.Logb(8), math.Mod(5.5, 2), math.Remainder(5.5, 2)]\nspec: [math.Erf(1), math.Erfc(1), math.Erfinv(0.5), math.Erfcinv(0.5), math.Gamma(5), math.Gamma(10), math.J0(0), math.Yn(2, 1.5)]\n"
+    },
+    "expected_json": {
+      "consts": [2147483647, -2147483648, 4294967295, 0, -1, 1, 62],
+      "pi": 3.14159265358979323846264338327950288419716939937510582097494459,
+      "e": 2.71828182845904523536028747135266249775724709369995957496696763,
+      "sqrt_e": 1.64872127070012814684865078781416357165377610071014801157507931,
+      "trunc": -3,
+      "rte": [2, 4],
+      "sb_call": [true, false],
+      "sb_val": -2,
+      "jacobi": -1,
+      "trig": [0, 1, 0, 3, 5],
+      "exp_log": [1, 16, 0, 0, 2, 3, 0, 0.01, 1000],
+      "ieee": [-5, 3, 12, 3, 3, 1.5, -0.5],
+      "spec": [0.8427007929497149, 0.15729920705028513, 0.4769362762044699, 0.4769362762044699, 24, 362880, 1, -0.9321937597629739]
+    }
+  },
+  {
+    "id": "s06_w11_enc_crypto_uuid_bits_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import (\n\t\"encoding/json\"\n\t\"encoding/yaml\"\n\t\"encoding/base64\"\n\t\"encoding/hex\"\n\t\"crypto/hmac\"\n\t\"uuid\"\n\t\"math/bits\"\n)\n\njv: json.Valid & \"{\\\"a\\\":1}\"\njc: json.Compact(\"{\\n  \\\"a\\\": [1, 2]\\n}\")\njh: json.HTMLEscape(\"<a>&b</a>\")\njms: json.MarshalStream([{a: 1}, {b: 2}])\njus: json.UnmarshalStream(\"{\\\"a\\\":1}\\n{\\\"b\\\":2}\")\nyms: yaml.MarshalStream([{a: 1}, {b: 2}])\nyus: yaml.UnmarshalStream(\"a: 1\\n---\\nb: 2\\n\")\nyvp_call: yaml.ValidatePartial(\"a: 1\", {a: int, b: string})\nyvp_val: yaml.ValidatePartial({a: int, b: string}) & \"a: 1\"\nb64: [base64.EncodedLen(null, 5), base64.DecodedLen(null, 8)]\nhx: [hex.EncodedLen(5), hex.DecodedLen(10), hex.Dump(\"hello world!\")]\nhmac_c: hex.Encode(hmac.Sign(hmac.SHA256, \"secret\", \"hello\"))\nu_str: uuid.ToString(uuid.SHA1(uuid.ns.DNS, \"python.org\"))\nu_var: [uuid.variants.RFC4122, uuid.variants.Microsoft, uuid.variants.Future]\nones: [bits.OnesCount(7), bits.OnesCount(0), bits.OnesCount(-1)]\n"
+    },
+    "expected_json": {
+      "jv": "{\"a\":1}",
+      "jc": "{\"a\":[1,2]}",
+      "jh": "\\u003ca\\u003e\\u0026b\\u003c/a\\u003e",
+      "jms": "{\"a\":1}\n{\"b\":2}\n",
+      "jus": [{"a": 1}, {"b": 2}],
+      "yms": "a: 1\n---\nb: 2\n",
+      "yus": [{"a": 1}, {"b": 2}],
+      "yvp_call": true,
+      "yvp_val": "a: 1",
+      "b64": [8, 6],
+      "hx": [10, 5, "00000000  68 65 6c 6c 6f 20 77 6f  72 6c 64 21              |hello world!|\n"],
+      "hmac_c": "88aab3ede8d3adf94d26ab90d3bafd4a2083070c3bcce9c014ee04a443847c0b",
+      "u_str": "886313e1-3b8a-5372-9b90-0c9aee199e5d",
+      "u_var": [1, 3, 4],
+      "ones": [3, 0, 1]
+    }
+  },
+  {
+    "id": "s06_w11_net_time_strconv_path_re_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import (\n\t\"net\"\n\t\"time\"\n\t\"strconv\"\n\t\"path\"\n\t\"regexp\"\n)\n\nshp: net.SplitHostPort(\"[::1]:80\")\njhp: net.JoinHostPort(\"::1\", \"80\")\npip: net.ParseIP(\"127.0.0.1\")\nto4: net.ToIP4(\"127.0.0.1\")\nto16: net.ToIP16(\"127.0.0.1\")\nips: net.IPString([127, 0, 0, 1])\npesc: net.PathEscape(\"a/b c\")\npun: net.PathUnescape(\"a%2Fb%20c\")\nqesc: net.QueryEscape(\"a+b c\")\nqun: net.QueryUnescape(\"a%2Bb+c\")\nnl: net.LoopbackIP & \"127.0.0.1\"\nnurl: net.AbsURL & \"https://example.com/a?b=1\"\nnlens: [net.IPv4len, net.IPv6len]\ntdur: [time.FormatDuration(-1500000000), time.ParseDuration(\"-1.5s\"), time.Hour]\ntparse: time.Parse(\"2006-01-02 15:04:05 -0700\", \"2024-03-15 10:20:30 +0800\")\ntfmt: time.FormatString(time.RFC3339Date, \"2024-03-15T10:20:30+08:00\")\ntunix: time.Unix(0, 123456789)\ntsplit: time.Split(\"2024-03-15T10:20:30.123+08:00\")\ntmw: [time.January, time.December, time.Sunday, time.Saturday]\nscv: [strconv.IntSize, strconv.QuoteToGraphic(\"a\\t中\"), strconv.QuoteRune(65), strconv.QuoteRuneToASCII(0x4e2d), strconv.QuoteRuneToGraphic(0x4e2d)]\np9: [path.Plan9, path.Clean(\"/a//b/../c\", path.Plan9), path.IsAbs(\"#c/foo\", path.Plan9), path.SplitList(\"a\\u0000b\", path.Plan9)]\nre: [regexp.QuoteMeta(\"a+b*(c)?\"), regexp.FindAll(\"a.\", \"abacad\", -1), regexp.ReplaceAllLiteral(\"a.\", \"abacad\", \"$1\")]\n"
+    },
+    "expected_json": {
+      "shp": ["::1", "80"],
+      "jhp": "[::1]:80",
+      "pip": [127, 0, 0, 1],
+      "to4": [127, 0, 0, 1],
+      "to16": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1],
+      "ips": "127.0.0.1",
+      "pesc": "a%2Fb%20c",
+      "pun": "a/b c",
+      "qesc": "a%2Bb+c",
+      "qun": "a+b c",
+      "nl": "127.0.0.1",
+      "nurl": "https://example.com/a?b=1",
+      "nlens": [4, 16],
+      "tdur": ["-1.5s", -1500000000, 3600000000000],
+      "tparse": "2024-03-15T02:20:30Z",
+      "tfmt": "2024-03-15",
+      "tunix": "1970-01-01T00:00:00.123456789Z",
+      "tsplit": {
+        "day": 15,
+        "hour": 10,
+        "minute": 20,
+        "month": 3,
+        "nanosecond": 123000000,
+        "second": 30,
+        "year": 2024
+      },
+      "tmw": [1, 12, 0, 6],
+      "scv": [64, "\"a\\t中\"", "'A'", "'\\u4e2d'", "'中'"],
+      "p9": ["plan9", "/a/c", true, ["a", "b"]],
+      "re": ["a\\+b\\*\\(c\\)\\?", ["ab", "ac", "ad"], "$1$1$1"]
+    }
+  },
+  {
+    "id": "s06_w11_validator_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import (\n\t\"encoding/json\"\n\t\"encoding/yaml\"\n\t\"net\"\n)\n\nj: json.Valid & \"{bad\"\ny: yaml.ValidatePartial({a: int, b: string}) & \"a: \\\"bad\\\"\"\nip: net.LoopbackIP & \"8.8.8.8\"\n"
+    },
+    "expected_error_paths": ["j", "y", "ip"]
+  },
+  {
+    "id": "s06_w11_domain_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import (\n\t\"list\"\n\t\"net\"\n\t\"math\"\n)\n\nr: list.Range(5, 2, 1)\nip4: net.ToIP4(\"::ffff:10.0.0.1\")\njac: math.Jacobi(1, 2)\n"
+    },
+    "expected_error_paths": ["r", "ip4", "jac"]
   }
 ]
