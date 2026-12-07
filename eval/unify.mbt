@@ -359,9 +359,11 @@ fn unify_structs(
           Some(limit_err) => return Bottom([limit_err])
           None => ()
         }
-        saw_bottom = true
-        for err in normalize_bottom_errors(ferrs) {
-          raw_errs.push(err.with_prefix(f.name))
+        if !is_def_incomplete_only(f.kind, ferrs) {
+          saw_bottom = true
+          for err in normalize_bottom_errors(ferrs) {
+            raw_errs.push(err.with_prefix(f.name))
+          }
         }
       }
       _ => ()

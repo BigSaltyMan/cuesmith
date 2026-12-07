@@ -19,6 +19,10 @@ const MAX_GROUP_DEPTH : Int32 = 64
 const MAX_COMPILE_OPS : Int32 = 16384
 
 ///|
+/// Maximum number of capturing groups permitted in a compiled regex.
+const MAX_CAPTURE_GROUPS : Int32 = 64
+
+///|
 #derive(Eq, Debug)
 priv enum ShorthandKind {
   Digit
@@ -71,6 +75,7 @@ priv enum NfaState {
   Match(Matcher, Int32)
   Assert(AnchorKind, Int32)
   Split(Int32, Int32)
+  Save(Int32, Int32)
   Accept
 }
 
@@ -106,6 +111,7 @@ priv enum Ast {
   Concat(Array[Ast])
   Alt(Array[Ast])
   Repeat(Ast, Int32, Int32?, Bool)
+  Capture(Int32, Ast)
 }
 
 ///|
@@ -131,12 +137,20 @@ pub struct CompiledRegex {
   priv start : Int32
   priv states : Array[NfaState]
   priv classes : Array[CompiledClass]
+  priv num_groups : Int32
+  priv group_names : Array[String?]
 }
 
 ///|
 /// Returns the original pattern string used to compile this regex.
 pub fn CompiledRegex::pattern(self : CompiledRegex) -> String {
   self.pattern
+}
+
+///|
+/// Returns the capture group names indexed by group ID (`group_names[0]` is `None`).
+pub fn CompiledRegex::group_names(self : CompiledRegex) -> Array[String?] {
+  self.group_names.copy()
 }
 
 ///|
@@ -384,6 +398,8 @@ priv struct Parser {
   mut flags : Flags
   mut depth : Int32
   mut compile_ops : Int32
+  mut num_groups : Int32
+  group_names : Array[String?]
   budget : EvalBudget?
   mut limit_err : LimitError?
 }
@@ -396,6 +412,8 @@ fn Parser::new(chars : Array[Char], budget? : EvalBudget) -> Parser {
     flags: Flags::default(),
     depth: 0,
     compile_ops: 0,
+    num_groups: 0,
+    group_names: [None],
     budget,
     limit_err: None,
   }
@@ -1194,6 +1212,38 @@ fn Parser::try_parse_counted_quantifier(
 }
 
 ///|
+fn Parser::parse_capture_group(
+  self : Parser,
+  name : String?,
+) -> Result[PieceResult, String] {
+  if self.num_groups >= MAX_CAPTURE_GROUPS {
+    return Err(
+      "regex too complex: exceeds maximum capture groups (" +
+      MAX_CAPTURE_GROUPS.to_string() +
+      ")",
+    )
+  }
+  self.num_groups += 1
+  let gid = self.num_groups
+  self.group_names.push(name)
+  let saved_flags = self.flags.copy()
+  self.depth += 1
+  let body = self.parse_alt()
+  self.depth -= 1
+  self.flags = saved_flags
+  match body {
+    Err(e) => Err(e)
+    Ok(ast) => {
+      if self.peek() != Some(')') {
+        return Err("unclosed group in regex")
+      }
+      ignore(self.advance())
+      Ok(Node(Capture(gid, ast)))
+    }
+  }
+}
+
+///|
 fn Parser::parse_group(self : Parser) -> Result[PieceResult, String] {
   // Opening '(' has already been consumed.
   if self.depth >= MAX_GROUP_DEPTH {
@@ -1224,6 +1274,38 @@ fn Parser::parse_group(self : Parser) -> Result[PieceResult, String] {
             return Ok(Node(ast))
           }
         }
+      }
+      Some('P') => {
+        ignore(self.advance()) // consume 'P'
+        if self.peek() != Some('<') {
+          return Err("invalid named capture group")
+        }
+        ignore(self.advance()) // consume '<'
+        let name_buf = StringBuilder()
+        let mut closed = false
+        while true {
+          match self.advance() {
+            None => break
+            Some('>') => {
+              closed = true
+              break
+            }
+            Some(ch) => {
+              if !is_ascii_word(ch) {
+                return Err("invalid named capture group")
+              }
+              name_buf.write_char(ch)
+            }
+          }
+        }
+        if !closed {
+          return Err("invalid named capture group")
+        }
+        let name = name_buf.to_string()
+        if name.is_empty() {
+          return Err("invalid named capture group")
+        }
+        return self.parse_capture_group(Some(name))
       }
       _ => {
         let new_flags = self.flags.copy()
@@ -1310,21 +1392,7 @@ fn Parser::parse_group(self : Parser) -> Result[PieceResult, String] {
       }
     }
   } else {
-    let saved_flags = self.flags.copy()
-    self.depth += 1
-    let body = self.parse_alt()
-    self.depth -= 1
-    self.flags = saved_flags
-    match body {
-      Err(e) => Err(e)
-      Ok(ast) => {
-        if self.peek() != Some(')') {
-          return Err("unclosed group in regex")
-        }
-        ignore(self.advance())
-        Ok(Node(ast))
-      }
-    }
+    self.parse_capture_group(None)
   }
 }
 
@@ -1583,6 +1651,7 @@ fn ast_can_match_empty(node : Ast) -> Bool {
       false
     }
     Repeat(inner, min_val, _, _) => min_val == 0 || ast_can_match_empty(inner)
+    Capture(_, inner) => ast_can_match_empty(inner)
   }
 }
 
@@ -1721,6 +1790,17 @@ fn Compiler::compile(
           Ok(cur)
         }
       }
+    Capture(gid, inner) => {
+      let save_end = match self.emit(Save(2 * gid + 1, next)) {
+        Ok(id) => id
+        Err(e) => return Err(e)
+      }
+      let inner_start = match self.compile(inner, save_end) {
+        Ok(id) => id
+        Err(e) => return Err(e)
+      }
+      self.emit(Save(2 * gid, inner_start))
+    }
   }
 }
 
@@ -1749,11 +1829,18 @@ pub fn compile_regex(pattern : String) -> Result[CompiledRegex, String] {
     return Err("unmatched ')' in regex")
   }
   let compiler = Compiler::new(initial_ops=parser.compile_ops)
-  let start = match compiler.compile(ast, 0) {
+  let start = match compiler.compile(Capture(0, ast), 0) {
     Ok(id) => id
     Err(e) => return Err(e)
   }
-  Ok({ pattern, start, states: compiler.states, classes: compiler.class_pool, })
+  Ok({
+    pattern,
+    start,
+    states: compiler.states,
+    classes: compiler.class_pool,
+    num_groups: parser.num_groups,
+    group_names: parser.group_names,
+  })
 }
 
 ///|
@@ -1788,6 +1875,7 @@ fn add_epsilon_closure(
             stack.push(out2)
             stack.push(out1)
           }
+          Save(_, next) => stack.push(next)
         }
       }
     }
@@ -1916,6 +2004,7 @@ fn add_find_epsilon_closure(
             stack.push(out2)
             stack.push(out1)
           }
+          Save(_, next) => stack.push(next)
         }
       }
     }
@@ -2116,7 +2205,7 @@ pub fn compile_regex_with_budget(
     return Err(CueError::new(RegexConflict, "unmatched ')' in regex"))
   }
   let compiler = Compiler::new(budget~, initial_ops=parser.compile_ops)
-  let start_res = compiler.compile(ast, 0)
+  let start_res = compiler.compile(Capture(0, ast), 0)
   match compiler.limit_err {
     Some(e) => return Err(CueError::new(ResourceLimit, e.message()))
     None => ()
@@ -2125,7 +2214,14 @@ pub fn compile_regex_with_budget(
     Ok(id) => id
     Err(e) => return Err(CueError::new(RegexConflict, e))
   }
-  Ok({ pattern, start, states: compiler.states, classes: compiler.class_pool, })
+  Ok({
+    pattern,
+    start,
+    states: compiler.states,
+    classes: compiler.class_pool,
+    num_groups: parser.num_groups,
+    group_names: parser.group_names,
+  })
 }
 
 ///|
@@ -2165,6 +2261,7 @@ fn add_epsilon_closure_with_budget(
             stack.push(out2)
             stack.push(out1)
           }
+          Save(_, next) => stack.push(next)
         }
       }
     }
@@ -2329,6 +2426,7 @@ fn add_find_epsilon_closure_with_budget(
             stack.push(out2)
             stack.push(out1)
           }
+          Save(_, next) => stack.push(next)
         }
       }
     }
@@ -2526,6 +2624,324 @@ pub fn regex_find_with_budget(
     Ok(re) => re.find_with_budget(input, budget)
     Err(e) => Err(e)
   }
+}
+
+///|
+priv struct PikeThread {
+  state : Int32
+  slots : Array[Int32]
+}
+
+///|
+priv enum PikeFrame {
+  Visit(Int32)
+  Restore(Int32, Int32)
+}
+
+///|
+fn bump_gen(
+  gen : Ref[Int32],
+  visited : Array[Int32],
+  class_cache_gen : Array[Int32],
+) -> Unit {
+  gen.val += 1
+  if gen.val == 0x7FFFFFFF {
+    for i in 0..<visited.length() {
+      visited[i] = 0
+    }
+    for i in 0..<class_cache_gen.length() {
+      class_cache_gen[i] = 0
+    }
+    gen.val = 1
+  }
+}
+
+///|
+fn add_pike_epsilon_closure_with_budget(
+  states : Array[NfaState],
+  chars : Array[Char],
+  pos : Int32,
+  initial : Int32,
+  slots : Array[Int32],
+  out_threads : Array[PikeThread],
+  visited : Array[Int32],
+  gen : Int32,
+  stack : Array[PikeFrame],
+  budget : EvalBudget,
+) -> Result[Array[Int32]?, CueError] {
+  stack.clear()
+  stack.push(Visit(initial))
+  while true {
+    match stack.pop() {
+      None => break
+      Some(Restore(slot, prev)) => slots[slot] = prev
+      Some(Visit(s)) => {
+        match budget.consume_step() {
+          Ok(_) => ()
+          Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+        }
+        if visited[s] == gen {
+          continue
+        }
+        visited[s] = gen
+        match states[s] {
+          Accept => return Ok(Some(slots.copy()))
+          Match(_, _) => out_threads.push({ state: s, slots: slots.copy(), })
+          Assert(anchor, next) =>
+            if anchor.matches(chars, pos) {
+              stack.push(Visit(next))
+            }
+          Split(out1, out2) => {
+            stack.push(Visit(out2))
+            stack.push(Visit(out1))
+          }
+          Save(slot, next) => {
+            let prev = slots[slot]
+            slots[slot] = pos
+            stack.push(Restore(slot, prev))
+            stack.push(Visit(next))
+          }
+        }
+      }
+    }
+  }
+  Ok(None)
+}
+
+///|
+fn slots_to_submatches(
+  slots : Array[Int32],
+  num_groups : Int32,
+) -> Array[(Int32, Int32)?] {
+  let out : Array[(Int32, Int32)?] = []
+  for g in 0..<=num_groups {
+    let s = slots[2 * g]
+    let e = slots[2 * g + 1]
+    if s >= 0 && e >= 0 {
+      out.push(Some((s, e)))
+    } else {
+      out.push(None)
+    }
+  }
+  out
+}
+
+///|
+fn CompiledRegex::pikevm_exec_slots_from(
+  self : CompiledRegex,
+  chars : Array[Char],
+  start_from : Int32,
+  visited : Array[Int32],
+  class_cache_gen : Array[Int32],
+  class_cache_val : Array[Bool],
+  gen : Ref[Int32],
+  stack : Array[PikeFrame],
+  start_slots : Array[Int32],
+  budget : EvalBudget,
+) -> Result[Array[Int32]?, CueError] {
+  bump_gen(gen, visited, class_cache_gen)
+  let mut curr_threads : Array[PikeThread] = []
+  let mut next_threads : Array[PikeThread] = []
+  let mut best_match : Array[Int32]? = None
+  for i in 0..<start_slots.length() {
+    start_slots[i] = -1
+  }
+  match
+    add_pike_epsilon_closure_with_budget(
+      self.states,
+      chars,
+      start_from,
+      self.start,
+      start_slots,
+      curr_threads,
+      visited,
+      gen.val,
+      stack,
+      budget,
+    ) {
+    Ok(Some(matched)) => best_match = Some(matched)
+    Ok(None) => ()
+    Err(e) => return Err(e)
+  }
+  for pos in start_from..<chars.length() {
+    if curr_threads.is_empty() && best_match is Some(_) {
+      break
+    }
+    match budget.consume_step() {
+      Ok(_) => ()
+      Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    }
+    let ch = chars[pos]
+    bump_gen(gen, visited, class_cache_gen)
+    next_threads.clear()
+    for thread in curr_threads {
+      match budget.consume_step() {
+        Ok(_) => ()
+        Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+      }
+      match self.states[thread.state] {
+        Match(matcher, target) =>
+          if matcher.matches(
+              ch,
+              self.classes,
+              class_cache_gen,
+              class_cache_val,
+              gen.val,
+            ) {
+            match
+              add_pike_epsilon_closure_with_budget(
+                self.states,
+                chars,
+                pos + 1,
+                target,
+                thread.slots,
+                next_threads,
+                visited,
+                gen.val,
+                stack,
+                budget,
+              ) {
+              Ok(Some(matched)) => {
+                best_match = Some(matched)
+                break
+              }
+              Ok(None) => ()
+              Err(e) => return Err(e)
+            }
+          }
+        _ => ()
+      }
+    }
+    if best_match is None {
+      for i in 0..<start_slots.length() {
+        start_slots[i] = -1
+      }
+      match
+        add_pike_epsilon_closure_with_budget(
+          self.states,
+          chars,
+          pos + 1,
+          self.start,
+          start_slots,
+          next_threads,
+          visited,
+          gen.val,
+          stack,
+          budget,
+        ) {
+        Ok(Some(matched)) => best_match = Some(matched)
+        Ok(None) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    let tmp = curr_threads
+    curr_threads = next_threads
+    next_threads = tmp
+  }
+  Ok(best_match)
+}
+
+///|
+/// Finds the leftmost-first RE2 match and all capture group rune-index spans
+/// `(start, end)` in `input` using a linear-time PikeVM while enforcing `budget`.
+pub fn CompiledRegex::find_submatch_indices_with_budget(
+  self : CompiledRegex,
+  input : String,
+  budget : EvalBudget,
+) -> Result[Array[(Int32, Int32)?]?, CueError] {
+  match budget.consume_step() {
+    Ok(_) => ()
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+  }
+  let chars = match scan_chars_with_budget(input, None, budget) {
+    Ok(cs) => cs
+    Err(e) => return Err(e)
+  }
+  let n_states = self.states.length()
+  let n_classes = self.classes.length()
+  let visited = Array::make(n_states, 0)
+  let class_cache_gen = Array::make(n_classes, 0)
+  let class_cache_val = Array::make(n_classes, false)
+  let gen : Ref[Int32] = { val: 0, }
+  let stack : Array[PikeFrame] = []
+  let num_slots = 2 * (self.num_groups + 1)
+  let start_slots = Array::make(num_slots, -1)
+  match
+    self.pikevm_exec_slots_from(
+      chars, 0, visited, class_cache_gen, class_cache_val, gen, stack, start_slots,
+      budget,
+    ) {
+    Ok(None) => Ok(None)
+    Ok(Some(slots)) => Ok(Some(slots_to_submatches(slots, self.num_groups)))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Finds up to `n` (all when `n < 0`) successive non-overlapping RE2 matches and
+/// their capture group rune-index spans in `input` using Go RE2 `allMatches`
+/// semantics across the full rune array while enforcing `budget`.
+pub fn CompiledRegex::find_all_submatch_indices_with_budget(
+  self : CompiledRegex,
+  input : String,
+  n : Int32,
+  budget : EvalBudget,
+) -> Result[Array[Array[(Int32, Int32)?]], CueError] {
+  match budget.consume_step() {
+    Ok(_) => ()
+    Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+  }
+  if n == 0 {
+    return Ok([])
+  }
+  let chars = match scan_chars_with_budget(input, None, budget) {
+    Ok(cs) => cs
+    Err(e) => return Err(e)
+  }
+  let n_states = self.states.length()
+  let n_classes = self.classes.length()
+  let visited = Array::make(n_states, 0)
+  let class_cache_gen = Array::make(n_classes, 0)
+  let class_cache_val = Array::make(n_classes, false)
+  let gen : Ref[Int32] = { val: 0, }
+  let stack : Array[PikeFrame] = []
+  let num_slots = 2 * (self.num_groups + 1)
+  let start_slots = Array::make(num_slots, -1)
+  let len = chars.length()
+  let mut pos : Int32 = 0
+  let mut prev_match_end : Int32 = -1
+  let results : Array[Array[(Int32, Int32)?]] = []
+  while (n < 0 || results.length() < n) && pos <= len {
+    match budget.consume_step() {
+      Ok(_) => ()
+      Err(e) => return Err(CueError::new(ResourceLimit, e.message()))
+    }
+    let slots = match
+      self.pikevm_exec_slots_from(
+        chars, pos, visited, class_cache_gen, class_cache_val, gen, stack, start_slots,
+        budget,
+      ) {
+      Ok(None) => break
+      Ok(Some(s)) => s
+      Err(e) => return Err(e)
+    }
+    let m_start = slots[0]
+    let m_end = slots[1]
+    let mut accept = true
+    if m_end == pos {
+      if m_start == prev_match_end {
+        accept = false
+      }
+      pos += 1
+    } else {
+      pos = m_end
+    }
+    prev_match_end = m_end
+    if accept {
+      results.push(slots_to_submatches(slots, self.num_groups))
+    }
+  }
+  Ok(results)
 }
 
 ///|

@@ -120,6 +120,8 @@ pub fn scan_constraints_resource_limit(Array[ValidatorConstraint], Int32, Int32)
 
 pub fn scan_resource_limit(Value, Int32, Int32) -> ResourceScanResult
 
+pub fn should_include_file_for_tags(@syntax.File, Map[String, String?]) -> Result[Bool, CueError]
+
 pub fn subsumes(Value, Value, EvalBudget) -> Result[Bool, CueError]
 
 pub fn subsumes_with_options(Value, Value, EvalBudget, options? : SubsumesOptions, validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult) -> Result[Bool, CueError]
@@ -178,7 +180,10 @@ pub struct CompiledRegex {
   // private fields
 }
 pub fn CompiledRegex::find(Self, String) -> String?
+pub fn CompiledRegex::find_all_submatch_indices_with_budget(Self, String, Int32, EvalBudget) -> Result[Array[Array[(Int32, Int32)?]], CueError]
+pub fn CompiledRegex::find_submatch_indices_with_budget(Self, String, EvalBudget) -> Result[Array[(Int32, Int32)?]?, CueError]
 pub fn CompiledRegex::find_with_budget(Self, String, EvalBudget) -> Result[String?, CueError]
+pub fn CompiledRegex::group_names(Self) -> Array[String?]
 pub fn CompiledRegex::is_match(Self, String) -> Bool
 pub fn CompiledRegex::is_match_with_budget(Self, String, EvalBudget) -> Result[Bool, CueError]
 pub fn CompiledRegex::pattern(Self) -> String

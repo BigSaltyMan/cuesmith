@@ -136,134 +136,45 @@ fn re_slice_chars(chars : Array[Char], start : Int32, end : Int32) -> String {
 }
 
 ///|
-fn re_sentinel_char(chars : Array[Char], pos : Int32) -> Char {
-  let prev = chars[pos - 1]
-  if prev == '\n' {
-    '\n'
-  } else if (prev >= 'a' && prev <= 'z') ||
-    (prev >= 'A' && prev <= 'Z') ||
-    (prev >= '0' && prev <= '9') ||
-    prev == '_' {
-    'a'
-  } else {
-    ' '
-  }
-}
-
-///|
-fn re_has_start_anchor(pattern : String) -> Bool {
-  let chars = pattern.to_array()
-  let len = chars.length()
-  let mut in_class = false
-  let mut i = 0
-  while i < len {
-    let ch = chars[i]
-    if ch == '\\' {
-      if i + 1 < len {
-        let next = chars[i + 1]
-        if !in_class && (next == 'A' || next == 'b' || next == 'B') {
-          return true
-        }
-        i += 2
-        continue
-      }
-      break
-    }
-    if ch == '[' && !in_class {
-      in_class = true
-      i += 1
-      if i < len && chars[i] == '^' {
-        i += 1
-      }
-      if i < len && chars[i] == ']' {
-        i += 1
-      }
-      continue
-    }
-    if ch == ']' && in_class {
-      in_class = false
-      i += 1
-      continue
-    }
-    if !in_class && ch == '^' {
-      return true
-    }
-    i += 1
-  }
-  false
-}
-
-///|
-fn re_char_len(s : String) -> Int32 {
-  let mut count = 0
-  for _ in s {
-    count += 1
-  }
-  count
-}
-
-///|
-fn re_find_next_span(
-  chars : Array[Char],
-  pos : Int32,
-  re : @eval.CompiledRegex,
-  re_after0 : @eval.CompiledRegex,
-  re_after1 : @eval.CompiledRegex,
-  re_at1 : @eval.CompiledRegex,
-  has_start_anchor : Bool,
+fn re_scan_chars_with_budget(
+  text : String,
   budget : @eval.EvalBudget,
-) -> Result[(Int32, Int32, String)?, Array[@eval.CueError]] {
-  let len = chars.length()
-  if pos == 0 {
-    let full = re_slice_chars(chars, 0, len)
-    let matched = match re.find_with_budget(full, budget) {
-      Ok(Some(m)) => m
-      Ok(None) => return Ok(None)
-      Err(e) => return Err([e])
-    }
-    let pref = match re_after0.find_with_budget(full, budget) {
-      Ok(Some(p)) => p
-      Ok(None) => return Ok(None)
-      Err(e) => return Err([e])
-    }
-    let end_idx = re_char_len(pref)
-    let start_idx = end_idx - re_char_len(matched)
-    return Ok(Some((start_idx, end_idx, matched)))
-  }
-  let suffix = re_slice_chars(chars, pos, len)
-  let sentinel = re_sentinel_char(chars, pos).to_string()
-  let sub = sentinel + suffix
-  let pref = match re_after1.find_with_budget(sub, budget) {
-    Ok(Some(p)) => p
-    Ok(None) => return Ok(None)
-    Err(e) => return Err([e])
-  }
-  let end_idx = pos + re_char_len(pref) - 1
-  if !has_start_anchor {
-    let matched = match re.find_with_budget(suffix, budget) {
-      Ok(Some(m)) => m
-      Ok(None) => return Ok(None)
-      Err(e) => return Err([e])
-    }
-    let start_idx = end_idx - re_char_len(matched)
-    return Ok(Some((start_idx, end_idx, matched)))
-  }
-  let mut start_idx = pos
-  while start_idx <= end_idx {
+) -> Result[Array[Char], Array[@eval.CueError]] {
+  let chars : Array[Char] = []
+  for ch in text {
     match budget.consume_step() {
       Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
       Ok(_) => ()
     }
-    let cand = re_sentinel_char(chars, start_idx).to_string() +
-      re_slice_chars(chars, start_idx, len)
-    match re_at1.find_with_budget(cand, budget) {
-      Ok(Some(_)) => break
-      Ok(None) => start_idx += 1
-      Err(e) => return Err([e])
-    }
+    chars.push(ch)
   }
-  let matched = re_slice_chars(chars, start_idx, end_idx)
-  Ok(Some((start_idx, end_idx, matched)))
+  Ok(chars)
+}
+
+///|
+fn re_collect_all_submatches(
+  pattern : String,
+  text : String,
+  max_matches : Int32,
+  budget : @eval.EvalBudget,
+) -> Result[
+  (Array[Char], Array[String?], Array[Array[(Int32, Int32)?]]),
+  Array[@eval.CueError],
+] {
+  let re = match @eval.compile_regex_with_budget(pattern, budget) {
+    Ok(r) => r
+    Err(e) => return Err([e])
+  }
+  let chars = match re_scan_chars_with_budget(text, budget) {
+    Ok(cs) => cs
+    Err(errs) => return Err(errs)
+  }
+  let matches = match
+    re.find_all_submatch_indices_with_budget(text, max_matches, budget) {
+    Ok(ms) => ms
+    Err(e) => return Err([e])
+  }
+  Ok((chars, re.group_names(), matches))
 }
 
 ///|
@@ -273,67 +184,330 @@ fn re_collect_matches(
   max_matches : Int32?,
   budget : @eval.EvalBudget,
 ) -> Result[Array[(Int32, Int32, String)], Array[@eval.CueError]] {
-  let re = match @eval.compile_regex_with_budget(pattern, budget) {
-    Ok(r) => r
-    Err(e) => return Err([e])
+  let limit = max_matches.unwrap_or(-1)
+  let (chars, _, matches) = match
+    re_collect_all_submatches(pattern, text, limit, budget) {
+    Ok(res) => res
+    Err(errs) => return Err(errs)
   }
-  match max_matches {
-    Some(n) if n == 0 => return Ok([])
-    _ => ()
-  }
-  let re_after0 = match
-    @eval.compile_regex_with_budget("\\A[\\s\\S]*?(?:" + pattern + ")", budget) {
-    Ok(r) => r
-    Err(e) => return Err([e])
-  }
-  let re_after1 = match
-    @eval.compile_regex_with_budget(
-      "\\A[\\s\\S][\\s\\S]*?(?:" + pattern + ")",
-      budget,
-    ) {
-    Ok(r) => r
-    Err(e) => return Err([e])
-  }
-  let re_at1 = match
-    @eval.compile_regex_with_budget("\\A[\\s\\S](?:" + pattern + ")", budget) {
-    Ok(r) => r
-    Err(e) => return Err([e])
-  }
-  let chars = match tm_scan_chars_with_budget(text, budget) {
-    Ok(cs) => cs
-    Err(e) => return Err([e])
-  }
-  let has_anchor = re_has_start_anchor(pattern)
-  let len = chars.length()
   let out : Array[(Int32, Int32, String)] = []
-  let mut pos = 0
-  let mut prev_match_end = -1
-  while pos <= len {
-    match max_matches {
-      Some(lim) => if out.length() >= lim { break }
+  for groups in matches {
+    match groups[0] {
+      Some((start_idx, end_idx)) =>
+        out.push(
+          (start_idx, end_idx, re_slice_chars(chars, start_idx, end_idx)),
+        )
       None => ()
     }
+  }
+  Ok(out)
+}
+
+///|
+fn re_is_expand_ident_char(ch : Char) -> Bool {
+  (ch >= 'a' && ch <= 'z') ||
+  (ch >= 'A' && ch <= 'Z') ||
+  (ch >= '0' && ch <= '9') ||
+  ch == '_'
+}
+
+///|
+fn re_parse_ascii_group_index(name : String) -> Int32? {
+  if name.is_empty() {
+    return None
+  }
+  let mut acc : Int64 = 0L
+  for ch in name {
+    if ch < '0' || ch > '9' {
+      return None
+    }
+    acc = acc * 10L + (ch.to_int() - '0'.to_int()).to_int64()
+    if acc > 2147483647L {
+      return None
+    }
+  }
+  Some(acc.to_int())
+}
+
+///|
+fn re_lookup_expand_group(
+  chars : Array[Char],
+  group_names : Array[String?],
+  groups : Array[(Int32, Int32)?],
+  name : String,
+) -> String {
+  let idx_opt : Int32? = match re_parse_ascii_group_index(name) {
+    Some(idx) => Some(idx)
+    None => {
+      let mut found : Int32? = None
+      for g in 1..<group_names.length() {
+        match group_names[g] {
+          Some(gname) if gname == name => {
+            found = Some(g)
+            break
+          }
+          _ => ()
+        }
+      }
+      found
+    }
+  }
+  match idx_opt {
+    Some(idx) if idx >= 0 && idx < groups.length() =>
+      match groups[idx] {
+        Some((s, e)) => re_slice_chars(chars, s, e)
+        None => ""
+      }
+    _ => ""
+  }
+}
+
+///|
+fn re_submatch_list(
+  chars : Array[Char],
+  groups : Array[(Int32, Int32)?],
+  out_bytes : Ref[Int32],
+  budget : @eval.EvalBudget,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  let elems : Array[@eval.Value] = []
+  for slot in groups {
+    let text = match slot {
+      Some((s, e)) => re_slice_chars(chars, s, e)
+      None => ""
+    }
+    out_bytes.val += enc_utf8_string_byte_len(text)
+    match budget.check_output_bytes(out_bytes.val) {
+      Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+      Ok(_) => ()
+    }
+    elems.push(String(text))
+  }
+  Ok(List({ elems, tail: None, }))
+}
+
+///|
+fn re_named_submatch_struct(
+  chars : Array[Char],
+  group_names : Array[String?],
+  groups : Array[(Int32, Int32)?],
+  out_bytes : Ref[Int32],
+  budget : @eval.EvalBudget,
+) -> Result[@eval.Value, Array[@eval.CueError]] {
+  let fields : Array[@eval.StructField] = []
+  for g in 1..<group_names.length() {
+    match group_names[g] {
+      Some(name) => {
+        let text = if g < groups.length() {
+          match groups[g] {
+            Some((s, e)) => re_slice_chars(chars, s, e)
+            None => ""
+          }
+        } else {
+          ""
+        }
+        out_bytes.val += enc_utf8_string_byte_len(name) +
+          enc_utf8_string_byte_len(text)
+        match budget.check_output_bytes(out_bytes.val) {
+          Err(e) =>
+            return Err([@eval.CueError::new(ResourceLimit, e.message())])
+          Ok(_) => ()
+        }
+        let field : @eval.StructField = {
+          name,
+          kind: @syntax.IdentKind::Regular,
+          constraint: @syntax.FieldConstraint::Normal,
+          value: String(text),
+        }
+        let mut replaced = false
+        for i in 0..<fields.length() {
+          if fields[i].name == name {
+            fields[i] = field
+            replaced = true
+            break
+          }
+        }
+        if !replaced {
+          fields.push(field)
+        }
+      }
+      None => ()
+    }
+  }
+  Ok(@eval.Value::Struct(@eval.StructValue::normalized(fields, [], [], false)))
+}
+
+///|
+fn re_expand_replacement(
+  chars : Array[Char],
+  group_names : Array[String?],
+  groups : Array[(Int32, Int32)?],
+  repl_chars : Array[Char],
+  buf : StringBuilder,
+  out_bytes : Ref[Int32],
+  budget : @eval.EvalBudget,
+) -> Result[Unit, Array[@eval.CueError]] {
+  let len = repl_chars.length()
+  let mut i = 0
+  while i < len {
     match budget.consume_step() {
       Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
       Ok(_) => ()
     }
-    match
-      re_find_next_span(
-        chars, pos, re, re_after0, re_after1, re_at1, has_anchor, budget,
-      ) {
-      Err(errs) => return Err(errs)
-      Ok(None) => break
-      Ok(Some((start_idx, end_idx, matched))) =>
-        if start_idx == end_idx && end_idx == prev_match_end {
-          pos += 1
-        } else {
-          out.push((start_idx, end_idx, matched))
-          prev_match_end = end_idx
-          pos = if end_idx > start_idx { end_idx } else { end_idx + 1 }
+    let ch = repl_chars[i]
+    if ch != '$' {
+      out_bytes.val += enc_utf8_char_byte_len(ch)
+      match budget.check_output_bytes(out_bytes.val) {
+        Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+        Ok(_) => ()
+      }
+      buf.write_char(ch)
+      i += 1
+      continue
+    }
+    if i + 1 >= len {
+      out_bytes.val += 1
+      match budget.check_output_bytes(out_bytes.val) {
+        Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+        Ok(_) => ()
+      }
+      buf.write_char('$')
+      i += 1
+      continue
+    }
+    let next = repl_chars[i + 1]
+    if next == '$' {
+      out_bytes.val += 1
+      match budget.check_output_bytes(out_bytes.val) {
+        Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+        Ok(_) => ()
+      }
+      buf.write_char('$')
+      i += 2
+      continue
+    }
+    if next == '{' {
+      let mut j = i + 2
+      let name_buf = StringBuilder()
+      while j < len && repl_chars[j] != '}' {
+        name_buf.write_char(repl_chars[j])
+        j += 1
+      }
+      if j < len && repl_chars[j] == '}' {
+        let sub = re_lookup_expand_group(
+          chars,
+          group_names,
+          groups,
+          name_buf.to_string(),
+        )
+        out_bytes.val += enc_utf8_string_byte_len(sub)
+        match budget.check_output_bytes(out_bytes.val) {
+          Err(e) =>
+            return Err([@eval.CueError::new(ResourceLimit, e.message())])
+          Ok(_) => ()
         }
+        buf.write_string(sub)
+        i = j + 1
+        continue
+      }
+      out_bytes.val += 1
+      match budget.check_output_bytes(out_bytes.val) {
+        Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+        Ok(_) => ()
+      }
+      buf.write_char('$')
+      i += 1
+      continue
+    }
+    if re_is_expand_ident_char(next) {
+      let mut j = i + 1
+      let name_buf = StringBuilder()
+      while j < len && re_is_expand_ident_char(repl_chars[j]) {
+        name_buf.write_char(repl_chars[j])
+        j += 1
+      }
+      let sub = re_lookup_expand_group(
+        chars,
+        group_names,
+        groups,
+        name_buf.to_string(),
+      )
+      out_bytes.val += enc_utf8_string_byte_len(sub)
+      match budget.check_output_bytes(out_bytes.val) {
+        Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+        Ok(_) => ()
+      }
+      buf.write_string(sub)
+      i = j
+      continue
+    }
+    out_bytes.val += 1
+    match budget.check_output_bytes(out_bytes.val) {
+      Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+      Ok(_) => ()
+    }
+    buf.write_char('$')
+    i += 1
+  }
+  Ok(())
+}
+
+///|
+fn re_replace_all_expanded(
+  pattern : String,
+  text : String,
+  repl : String,
+  budget : @eval.EvalBudget,
+) -> Result[String, Array[@eval.CueError]] {
+  let (chars, group_names, matches) = match
+    re_collect_all_submatches(pattern, text, -1, budget) {
+    Ok(res) => res
+    Err(errs) => return Err(errs)
+  }
+  if matches.is_empty() {
+    return Ok(text)
+  }
+  let repl_chars = match re_scan_chars_with_budget(repl, budget) {
+    Ok(cs) => cs
+    Err(errs) => return Err(errs)
+  }
+  let buf = StringBuilder()
+  let out_bytes : Ref[Int32] = { val: 0, }
+  let mut last = 0
+  for groups in matches {
+    match groups[0] {
+      Some((start_idx, end_idx)) => {
+        for i in last..<start_idx {
+          let ch = chars[i]
+          out_bytes.val += enc_utf8_char_byte_len(ch)
+          match budget.check_output_bytes(out_bytes.val) {
+            Err(e) =>
+              return Err([@eval.CueError::new(ResourceLimit, e.message())])
+            Ok(_) => ()
+          }
+          buf.write_char(ch)
+        }
+        match
+          re_expand_replacement(
+            chars, group_names, groups, repl_chars, buf, out_bytes, budget,
+          ) {
+          Ok(_) => ()
+          Err(errs) => return Err(errs)
+        }
+        last = end_idx
+      }
+      None => ()
     }
   }
-  Ok(out)
+  for i in last..<chars.length() {
+    let ch = chars[i]
+    out_bytes.val += enc_utf8_char_byte_len(ch)
+    match budget.check_output_bytes(out_bytes.val) {
+      Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+      Ok(_) => ()
+    }
+    buf.write_char(ch)
+  }
+  Ok(buf.to_string())
 }
 
 ///|
@@ -560,6 +734,216 @@ fn re_eval_call(
         Err(errs) => return Some(Bottom(errs))
       }
       match re_replace_all_literal(pat, text, repl, budget) {
+        Ok(out) => Some(String(out))
+        Err(errs) => Some(Bottom(errs))
+      }
+    }
+    "FindSubmatch" => {
+      if args.length() != 2 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "regexp.FindSubmatch expects 2 arguments, got \{args.length()}",
+          ),
+        )
+      }
+      let pat = match re_expect_string("regexp.FindSubmatch", args[0], budget) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let text = match
+        re_expect_string("regexp.FindSubmatch", args[1], budget) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let re = match @eval.compile_regex_with_budget(pat, budget) {
+        Ok(r) => r
+        Err(cue_err) => return Some(Bottom([cue_err]))
+      }
+      let chars = match re_scan_chars_with_budget(text, budget) {
+        Ok(cs) => cs
+        Err(errs) => return Some(Bottom(errs))
+      }
+      match re.find_submatch_indices_with_budget(text, budget) {
+        Ok(None) => Some(@eval.bottom_err(ValueConflict, "no match"))
+        Ok(Some(groups)) => {
+          let out_bytes : Ref[Int32] = { val: 0, }
+          match re_submatch_list(chars, groups, out_bytes, budget) {
+            Ok(v) => Some(v)
+            Err(errs) => Some(Bottom(errs))
+          }
+        }
+        Err(cue_err) => Some(Bottom([cue_err]))
+      }
+    }
+    "FindAllSubmatch" => {
+      if args.length() != 3 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "regexp.FindAllSubmatch expects 3 arguments, got \{args.length()}",
+          ),
+        )
+      }
+      let pat = match
+        re_expect_string("regexp.FindAllSubmatch", args[0], budget) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let text = match
+        re_expect_string("regexp.FindAllSubmatch", args[1], budget) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let n = match ntr_expect_int("regexp.FindAllSubmatch", args[2], budget) {
+        Ok(v) => v
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let limit : Int32 = if n < 0N {
+        -1
+      } else if n > 2147483647N {
+        2147483647
+      } else {
+        ntr_bigint_to_i64_clamped(n).to_int()
+      }
+      match re_collect_all_submatches(pat, text, limit, budget) {
+        Err(errs) => Some(Bottom(errs))
+        Ok((chars, _, matches)) =>
+          if matches.is_empty() {
+            Some(@eval.bottom_err(ValueConflict, "no match"))
+          } else {
+            let elems : Array[@eval.Value] = []
+            let out_bytes : Ref[Int32] = { val: 0, }
+            for groups in matches {
+              match re_submatch_list(chars, groups, out_bytes, budget) {
+                Ok(v) => elems.push(v)
+                Err(errs) => return Some(Bottom(errs))
+              }
+            }
+            Some(List({ elems, tail: None, }))
+          }
+      }
+    }
+    "FindNamedSubmatch" => {
+      if args.length() != 2 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "regexp.FindNamedSubmatch expects 2 arguments, got \{args.length()}",
+          ),
+        )
+      }
+      let pat = match
+        re_expect_string("regexp.FindNamedSubmatch", args[0], budget) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let text = match
+        re_expect_string("regexp.FindNamedSubmatch", args[1], budget) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let re = match @eval.compile_regex_with_budget(pat, budget) {
+        Ok(r) => r
+        Err(cue_err) => return Some(Bottom([cue_err]))
+      }
+      let chars = match re_scan_chars_with_budget(text, budget) {
+        Ok(cs) => cs
+        Err(errs) => return Some(Bottom(errs))
+      }
+      match re.find_submatch_indices_with_budget(text, budget) {
+        Ok(None) => Some(@eval.bottom_err(ValueConflict, "no match"))
+        Ok(Some(groups)) => {
+          let out_bytes : Ref[Int32] = { val: 0, }
+          match
+            re_named_submatch_struct(
+              chars,
+              re.group_names(),
+              groups,
+              out_bytes,
+              budget,
+            ) {
+            Ok(v) => Some(v)
+            Err(errs) => Some(Bottom(errs))
+          }
+        }
+        Err(cue_err) => Some(Bottom([cue_err]))
+      }
+    }
+    "FindAllNamedSubmatch" => {
+      if args.length() != 3 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "regexp.FindAllNamedSubmatch expects 3 arguments, got \{args.length()}",
+          ),
+        )
+      }
+      let pat = match
+        re_expect_string("regexp.FindAllNamedSubmatch", args[0], budget) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let text = match
+        re_expect_string("regexp.FindAllNamedSubmatch", args[1], budget) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let n = match
+        ntr_expect_int("regexp.FindAllNamedSubmatch", args[2], budget) {
+        Ok(v) => v
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let limit : Int32 = if n < 0N {
+        -1
+      } else if n > 2147483647N {
+        2147483647
+      } else {
+        ntr_bigint_to_i64_clamped(n).to_int()
+      }
+      match re_collect_all_submatches(pat, text, limit, budget) {
+        Err(errs) => Some(Bottom(errs))
+        Ok((chars, group_names, matches)) =>
+          if matches.is_empty() {
+            Some(@eval.bottom_err(ValueConflict, "no match"))
+          } else {
+            let elems : Array[@eval.Value] = []
+            let out_bytes : Ref[Int32] = { val: 0, }
+            for groups in matches {
+              match
+                re_named_submatch_struct(
+                  chars, group_names, groups, out_bytes, budget,
+                ) {
+                Ok(v) => elems.push(v)
+                Err(errs) => return Some(Bottom(errs))
+              }
+            }
+            Some(List({ elems, tail: None, }))
+          }
+      }
+    }
+    "ReplaceAll" => {
+      if args.length() != 3 {
+        return Some(
+          @eval.bottom_err(
+            InvalidArg,
+            "regexp.ReplaceAll expects 3 arguments, got \{args.length()}",
+          ),
+        )
+      }
+      let pat = match re_expect_string("regexp.ReplaceAll", args[0], budget) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let text = match re_expect_string("regexp.ReplaceAll", args[1], budget) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      let repl = match re_expect_string("regexp.ReplaceAll", args[2], budget) {
+        Ok(s) => s
+        Err(errs) => return Some(Bottom(errs))
+      }
+      match re_replace_all_expanded(pat, text, repl, budget) {
         Ok(out) => Some(String(out))
         Err(errs) => Some(Bottom(errs))
       }

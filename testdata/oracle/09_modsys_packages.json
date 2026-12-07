@@ -500,5 +500,73 @@
       "cue.mod/module.cue": "module: [\n",
       "app/main.cue": "package app\n\nx: 1\n"
     }
+  },
+  {
+    "id": "s09_w12_build_attrs_default_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "app/base.cue": "package app\n\nbase: true\n",
+      "app/prod.cue": "@if(prod && !debug)\n\npackage app\n\nenv: \"prod\"\n",
+      "app/ign.cue": "@ignore()\n\npackage app\n\nbad: 1 & 2\n",
+      "app/after.cue": "package app\n\n@ignore()\n\nafter_pkg: true\n"
+    },
+    "expected_json": {
+      "base": true,
+      "after_pkg": true
+    }
+  },
+  {
+    "id": "s09_w12_build_attrs_tag_prod_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "cuesmith_args": ["-t", "prod", "--out", "json"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "app/base.cue": "package app\n\nbase: true\n",
+      "app/prod.cue": "@if(prod && !debug)\n\npackage app\n\nenv: \"prod\"\n",
+      "app/ign.cue": "@ignore()\n\npackage app\n\nbad: 1 & 2\n",
+      "app/after.cue": "package app\n\n@ignore()\n\nafter_pkg: true\n"
+    },
+    "expected_json": {
+      "base": true,
+      "after_pkg": true,
+      "env": "prod"
+    }
+  },
+  {
+    "id": "s09_w12_build_attrs_tag_prod_debug_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "cuesmith_args": ["-t", "prod", "-t", "debug", "--out", "json"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "app/base.cue": "package app\n\nbase: true\n",
+      "app/prod.cue": "@if(prod && !debug)\n\npackage app\n\nenv: \"prod\"\n",
+      "app/ign.cue": "@ignore()\n\npackage app\n\nbad: 1 & 2\n",
+      "app/after.cue": "package app\n\n@ignore()\n\nafter_pkg: true\n"
+    },
+    "expected_json": {
+      "base": true,
+      "after_pkg": true
+    }
+  },
+  {
+    "id": "s09_w12_build_attrs_all_excluded_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./onlyign"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
+      "onlyign/a.cue": "@ignore()\n\npackage onlyign\n\na: 1\n"
+    }
   }
 ]

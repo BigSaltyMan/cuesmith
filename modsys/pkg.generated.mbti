@@ -46,7 +46,11 @@ pub fn parse_package_target(String) -> Result[(String, String?), ModError]
 
 pub fn resolve_files_imports(ModuleFs, Array[String], Array[@syntax.File], cwd? : String, limits? : ModLimits) -> Result[Array[@eval.PackageUnit], Array[ModError]]
 
+pub fn resolve_files_imports_with_tags(ModuleFs, Array[String], Array[@syntax.File], Map[String, String?], cwd? : String, limits? : ModLimits) -> Result[Array[@eval.PackageUnit], Array[ModError]]
+
 pub fn resolve_package(ModuleFs, String, pkg_name? : String, cwd? : String, limits? : ModLimits) -> Result[ResolvedPackageGraph, Array[ModError]]
+
+pub fn resolve_package_with_tags(ModuleFs, String, pkg_name? : String, cwd? : String, limits? : ModLimits, tags? : Map[String, String?]) -> Result[ResolvedPackageGraph, Array[ModError]]
 
 // Errors
 

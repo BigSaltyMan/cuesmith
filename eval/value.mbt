@@ -487,6 +487,22 @@ priv enum CollectFrame {
 }
 
 ///|
+fn is_def_incomplete_only(
+  kind : @syntax.IdentKind,
+  ferrs : Array[CueError],
+) -> Bool {
+  if (kind != Def && kind != HiddenDef) || ferrs.is_empty() {
+    return false
+  }
+  for err in ferrs {
+    if err.kind != Incomplete {
+      return false
+    }
+  }
+  true
+}
+
+///|
 /// Iteratively collects all `Bottom` errors across structs, lists,
 /// single-branch disjunctions, and constrained values with full dot-paths,
 /// canonically sorted and deduplicated.
@@ -519,6 +535,11 @@ pub fn collect_errors(val : Value) -> Array[CueError] {
               let f = s.fields[i]
               if f.constraint == Optional {
                 continue
+              }
+              match f.value {
+                Bottom(ferrs) if is_def_incomplete_only(f.kind, ferrs) =>
+                  continue
+                _ => ()
               }
               stack.push(PopSeg)
               stack.push(Visit(f.value))

@@ -1091,6 +1091,36 @@ fn stdlib_entries_for_package(pkg : String) -> Array[StdlibEntry] {
           doc: "Returns a list of up to `n` successive matches of `pattern` in `s` (`n < 0` for all).",
         },
         {
+          name: "FindSubmatch",
+          kind: 3,
+          detail: "regexp.FindSubmatch(pattern: string, s: string) -> list[string]",
+          doc: "Finds the leftmost match of `pattern` in `s` and returns its submatch strings.",
+        },
+        {
+          name: "FindAllSubmatch",
+          kind: 3,
+          detail: "regexp.FindAllSubmatch(pattern: string, s: string, n: int) -> list[list[string]]",
+          doc: "Returns up to `n` successive matches of `pattern` in `s` with capture group submatches (`n < 0` for all).",
+        },
+        {
+          name: "FindNamedSubmatch",
+          kind: 3,
+          detail: "regexp.FindNamedSubmatch(pattern: string, s: string) -> struct",
+          doc: "Finds the leftmost match of `pattern` in `s` and returns a struct mapping named capture groups to matched strings.",
+        },
+        {
+          name: "FindAllNamedSubmatch",
+          kind: 3,
+          detail: "regexp.FindAllNamedSubmatch(pattern: string, s: string, n: int) -> list[struct]",
+          doc: "Returns up to `n` successive matches of `pattern` in `s` as structs mapping named capture groups (`n < 0` for all).",
+        },
+        {
+          name: "ReplaceAll",
+          kind: 3,
+          detail: "regexp.ReplaceAll(pattern: string, s: string, repl: string) -> string",
+          doc: "Replaces matches of `pattern` in `s` with `repl`, expanding `$1` / `${name}` capture group references.",
+        },
+        {
           name: "ReplaceAllLiteral",
           kind: 3,
           detail: "regexp.ReplaceAllLiteral(pattern: string, src: string, repl: string) -> string",

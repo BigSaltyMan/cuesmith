@@ -939,8 +939,10 @@ fn Evaluator::unify_with_deferred(
                       Some(rl) => return Bottom([rl])
                       None => ()
                     }
-                    for err in ferrs {
-                      errs = merge_errors(errs, [err.with_prefix(f.name)])
+                    if !is_def_incomplete_only(f.kind, ferrs) {
+                      for err in ferrs {
+                        errs = merge_errors(errs, [err.with_prefix(f.name)])
+                      }
                     }
                   }
                   fields[i] = { ..f, value: uv, }
@@ -1656,13 +1658,22 @@ fn strip_hidden_fields(
 fn Evaluator::preload_package_deps(
   self : Evaluator,
   deps : Array[PackageUnit],
+  tags : Map[String, String?],
 ) -> Result[Unit, Value] {
   for i, dep in deps {
     self.current_pkg_id = i + 1
     let raw_val = if dep.files.is_empty() {
       Struct(StructValue::normalized([], [], [], false))
     } else {
-      self.eval_files_impl(dep.files)
+      let eff_dep_files = match
+        rewrite_files_with_tags(dep.files, tags, self.budget) {
+        Ok(fs) => fs
+        Err(err) => {
+          self.current_pkg_id = 0
+          return Err(Bottom([err]))
+        }
+      }
+      self.eval_files_impl(eff_dep_files)
     }
     let checked = self.validate_determined_in_eval(raw_val)
     let errs = collect_errors(checked)
@@ -1717,7 +1728,7 @@ fn build_schema_session(
     Err(v) => return { ev, schema: v, ast_nodes_used: 0, }
     Ok(n) => n
   }
-  match ev.preload_package_deps(config.package_deps) {
+  match ev.preload_package_deps(config.package_deps, config.tags) {
     Err(v) => return { ev, schema: v, ast_nodes_used, }
     Ok(_) => ()
   }
@@ -2350,8 +2361,9 @@ pub fn SchemaSession::unify_file(
       }
     Ok(n) => n
   }
-  let eff_file = match rewrite_file_with_tags(data_file, tags, self.ev.budget) {
-    Ok(f) => f
+  let eff_file = match
+    rewrite_files_with_tags([data_file], tags, self.ev.budget) {
+    Ok(fs) => fs[0]
     Err(err) => return { ..self, schema: Bottom([err]), }
   }
   let scope = self.ev.new_scope(None)
@@ -3761,8 +3773,10 @@ fn merge_struct_fields_and_patterns(
           Some(rl) => return Bottom([rl])
           None => ()
         }
-        for err in ferrs {
-          errs = merge_errors(errs, [err.with_prefix(f.name)])
+        if !is_def_incomplete_only(f.kind, ferrs) {
+          for err in ferrs {
+            errs = merge_errors(errs, [err.with_prefix(f.name)])
+          }
         }
       }
       _ => ()
@@ -6447,6 +6461,1255 @@ fn Evaluator::resolve_import_for_call(
 }
 
 ///|
+priv enum CmpTemplateDecl {
+  AstDecl(Scope, @syntax.Decl)
+  ValueSchema(StructValue)
+}
+
+///|
+priv enum CmpTemplateResult {
+  FastOrder
+  Template(Array[CmpTemplateDecl])
+}
+
+///|
+fn list_comparer_struct_value() -> StructValue {
+  StructValue::normalized(
+    [
+      { name: "T", kind: Regular, constraint: Normal, value: Top, },
+      { name: "x", kind: Regular, constraint: Normal, value: Top, },
+      { name: "y", kind: Regular, constraint: Normal, value: Top, },
+      { name: "less", kind: Regular, constraint: Normal, value: BoolKind, },
+    ],
+    [],
+    [],
+    false,
+  )
+}
+
+///|
+fn cmp_label_matches_selector(
+  fl : @syntax.FieldLabel,
+  sel : @syntax.SelectorLabel,
+) -> Bool {
+  match (fl.label, sel) {
+    (Ident(n1, k1, _), Ident(n2, k2)) => k1 == k2 && n1 == n2
+    (StringLit(n1, _), Ident(n2, Regular)) => n1 == n2
+    (StringLit(n1, _), StringLit(n2)) => n1 == n2
+    (Ident(n1, Regular, _), StringLit(n2)) => n1 == n2
+    _ => false
+  }
+}
+
+///|
+fn cmp_selector_label_parts(
+  sel : @syntax.SelectorLabel,
+) -> (@syntax.IdentKind, String) {
+  match sel {
+    Ident(n, k) => (k, n)
+    StringLit(n) => (Regular, n)
+  }
+}
+
+///|
+fn cmp_merge_template_results(
+  results : Array[CmpTemplateResult],
+  fn_name : String,
+  span : @syntax.Span,
+) -> Result[CmpTemplateResult, Array[CueError]] {
+  if results.is_empty() {
+    return Err([
+      CueError::new(
+        InvalidArg,
+        "list.\{fn_name}: comparator must be a struct or list.Ascending / list.Descending",
+        span~,
+      ),
+    ])
+  }
+  if results.length() == 1 {
+    return Ok(results[0])
+  }
+  let merged : Array[CmpTemplateDecl] = []
+  for r in results {
+    match r {
+      FastOrder =>
+        return Err([
+          CueError::new(
+            InvalidArg,
+            "list.\{fn_name}: cannot combine order constant in comparator",
+            span~,
+          ),
+        ])
+      Template(decls) =>
+        for d in decls {
+          merged.push(d)
+        }
+    }
+  }
+  Ok(Template(merged))
+}
+
+///|
+fn Evaluator::resolve_cmp_field_group(
+  self : Evaluator,
+  fg : FieldGroup,
+  span : @syntax.Span,
+  fn_name : String,
+  visited : Array[(Int32, String)],
+) -> Result[CmpTemplateResult, Array[CueError]] {
+  if fg.entries.is_empty() {
+    return Err([
+      CueError::new(
+        InvalidArg,
+        "list.\{fn_name}: comparator must be a struct or list.Ascending / list.Descending",
+        span~,
+      ),
+    ])
+  }
+  let parts : Array[CmpTemplateResult] = []
+  for entry in fg.entries {
+    match
+      self.resolve_cmp_template_expr(
+        entry.scope,
+        entry.expr,
+        span,
+        fn_name,
+        visited,
+      ) {
+      Ok(r) => parts.push(r)
+      Err(errs) => return Err(errs)
+    }
+  }
+  cmp_merge_template_results(parts, fn_name, span)
+}
+
+///|
+fn Evaluator::resolve_cmp_selector(
+  self : Evaluator,
+  scope : Scope,
+  recv : @syntax.Expr,
+  label : @syntax.SelectorLabel,
+  span : @syntax.Span,
+  fn_name : String,
+  visited : Array[(Int32, String)],
+) -> Result[CmpTemplateResult, Array[CueError]] {
+  match recv {
+    Ident(alias_name, Regular, _) => {
+      match self.resolve_import_for_call(scope, alias_name, span) {
+        Err(Bottom(errs)) => return Err(errs)
+        Err(_) => ()
+        Ok(Some(full_path)) => {
+          if full_path == "list" {
+            match label {
+              Ident("Ascending", Regular) => return Ok(FastOrder)
+              Ident("Descending", Regular) => return Ok(FastOrder)
+              Ident("Comparer", Regular) =>
+                return Ok(Template([ValueSchema(list_comparer_struct_value())]))
+              _ =>
+                return Err([
+                  CueError::new(
+                    InvalidArg,
+                    "list.\{fn_name}: invalid comparator `list.\{cmp_selector_label_parts(label).1}`",
+                    span~,
+                  ),
+                ])
+            }
+          }
+          return Err([
+            CueError::new(
+              InvalidArg,
+              "list.\{fn_name}: comparator must be a struct or list.Ascending / list.Descending",
+              span~,
+            ),
+          ])
+        }
+        Ok(None) => ()
+      }
+      match find_self_struct_alias(scope, alias_name) {
+        Some(target_scope) => {
+          let (kind, fname) = cmp_selector_label_parts(label)
+          match find_field_group(target_scope, kind, fname) {
+            Some(fg) if fg.constraint != Optional =>
+              return self.resolve_cmp_field_group(fg, span, fn_name, visited)
+            _ =>
+              return Err([
+                CueError::new(
+                  UndefinedRef,
+                  "field `\{fname}` not found in comparator selector",
+                  span~,
+                ),
+              ])
+          }
+        }
+        None => ()
+      }
+    }
+    _ => ()
+  }
+  let recv_tmpl = match
+    self.resolve_cmp_template_expr(scope, recv, span, fn_name, visited) {
+    Err(errs) => return Err(errs)
+    Ok(FastOrder) =>
+      return Err([
+        CueError::new(
+          InvalidArg,
+          "list.\{fn_name}: cannot select field from order constant",
+          span~,
+        ),
+      ])
+    Ok(Template(decls)) => decls
+  }
+  let matched : Array[CmpTemplateResult] = []
+  let mut recv_scope_opt : Scope? = None
+  for td in recv_tmpl {
+    match td {
+      AstDecl(dscope, Field(labels, rhs, attrs, fsp)) =>
+        if !labels.is_empty() {
+          let (first, inner_rhs) = desugar_chained_field(
+            labels, rhs, attrs, fsp,
+          )
+          if cmp_label_matches_selector(first, label) {
+            let eff_dscope = match recv_scope_opt {
+              Some(rs) => rs
+              None => {
+                let rs = self.new_scope(Some(dscope))
+                for td2 in recv_tmpl {
+                  match td2 {
+                    AstDecl(ds2, Field(lbs2, rhs2, attrs2, sp2)) =>
+                      if !lbs2.is_empty() {
+                        let (f2, ir2) = desugar_chained_field(
+                          lbs2, rhs2, attrs2, sp2,
+                        )
+                        match f2.label {
+                          Ident(n2, k2, _) => {
+                            let _ = add_field_entry_checked(
+                              rs,
+                              ds2,
+                              k2,
+                              n2,
+                              f2.constraint,
+                              ir2,
+                            )
+                          }
+                          StringLit(n2, _) => {
+                            let _ = add_field_entry_checked(
+                              rs,
+                              ds2,
+                              Regular,
+                              n2,
+                              f2.constraint,
+                              ir2,
+                            )
+                          }
+                          _ => ()
+                        }
+                      }
+                    AstDecl(ds2, Let(ln, le, _)) =>
+                      rs.lets.push({
+                        name: ln,
+                        expr: le,
+                        decl_scope: ds2,
+                        state: Unstarted,
+                      })
+                    _ => ()
+                  }
+                }
+                recv_scope_opt = Some(rs)
+                rs
+              }
+            }
+            match
+              self.resolve_cmp_template_expr(
+                eff_dscope, inner_rhs, span, fn_name, visited,
+              ) {
+              Ok(r) => matched.push(r)
+              Err(errs) => return Err(errs)
+            }
+          }
+        }
+      ValueSchema(sv) => {
+        let (kind, fname) = cmp_selector_label_parts(label)
+        for f in sv.fields {
+          if f.kind == kind && f.name == fname && f.constraint != Optional {
+            match f.value {
+              Struct(sub_sv) => matched.push(Template([ValueSchema(sub_sv)]))
+              _ =>
+                return Err([
+                  CueError::new(
+                    InvalidArg,
+                    "list.\{fn_name}: comparator must be a struct or list.Ascending / list.Descending",
+                    span~,
+                  ),
+                ])
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  if matched.is_empty() {
+    let (_, fname) = cmp_selector_label_parts(label)
+    return Err([
+      CueError::new(
+        UndefinedRef,
+        "undefined field `\{fname}` in comparator",
+        span~,
+      ),
+    ])
+  }
+  cmp_merge_template_results(matched, fn_name, span)
+}
+
+///|
+fn Evaluator::resolve_cmp_ident(
+  self : Evaluator,
+  scope : Scope,
+  name : String,
+  kind : @syntax.IdentKind,
+  span : @syntax.Span,
+  fn_name : String,
+  visited : Array[(Int32, String)],
+) -> Result[CmpTemplateResult, Array[CueError]] {
+  let key = field_active_key(kind, name)
+  let mut cur : Scope? = Some(scope)
+  let mut saw_optional_local = false
+  while cur is Some(sc) {
+    let visit_key = (sc.id, key)
+    if visited.contains(visit_key) {
+      return Err([
+        CueError::new(CycleError, "cyclic reference involving `\{name}`", span~),
+      ])
+    }
+    if kind == Regular {
+      for ab in sc.aliases {
+        if ab.name == name {
+          let next_vis = visited.copy()
+          next_vis.push(visit_key)
+          return match ab.target {
+            ExprAlias(ts, te) =>
+              self.resolve_cmp_template_expr(ts, te, span, fn_name, next_vis)
+            FieldAlias(fs, fk, fn_target) =>
+              match find_field_group(fs, fk, fn_target) {
+                Some(fg) =>
+                  self.resolve_cmp_field_group(fg, span, fn_name, next_vis)
+                None =>
+                  Err([
+                    CueError::new(
+                      UndefinedRef,
+                      "undefined reference `\{fn_target}`",
+                      span~,
+                    ),
+                  ])
+              }
+            ValueAlias(Struct(sv)) => Ok(Template([ValueSchema(sv)]))
+            _ =>
+              Err([
+                CueError::new(
+                  InvalidArg,
+                  "list.\{fn_name}: comparator must be a struct or list.Ascending / list.Descending",
+                  span~,
+                ),
+              ])
+          }
+        }
+      }
+      for lb in sc.lets {
+        if lb.name == name {
+          let next_vis = visited.copy()
+          next_vis.push(visit_key)
+          return self.resolve_cmp_template_expr(
+            lb.decl_scope,
+            lb.expr,
+            span,
+            fn_name,
+            next_vis,
+          )
+        }
+      }
+    }
+    match find_field_group(sc, kind, name) {
+      Some(fg) =>
+        if sc.skip_optional_local && fg.constraint == Optional {
+          saw_optional_local = true
+        } else {
+          let next_vis = visited.copy()
+          next_vis.push(visit_key)
+          return self.resolve_cmp_field_group(fg, span, fn_name, next_vis)
+        }
+      None => ()
+    }
+    // Also check struct embeds in `sc` that declare `(kind, name)`.
+    let emb_matches : Array[CmpTemplateResult] = []
+    for emb in sc.embeds {
+      if embed_expr_may_provide_field(emb.expr, kind, name) {
+        let next_vis = visited.copy()
+        next_vis.push(visit_key)
+        match
+          self.resolve_cmp_template_expr(
+            emb.scope,
+            emb.expr,
+            span,
+            fn_name,
+            next_vis,
+          ) {
+          Ok(Template(edecls)) =>
+            for td in edecls {
+              match td {
+                AstDecl(dscope, Field(labels, rhs, attrs, fsp)) =>
+                  if !labels.is_empty() {
+                    let (first, inner_rhs) = desugar_chained_field(
+                      labels, rhs, attrs, fsp,
+                    )
+                    let matches = match first.label {
+                      Ident(n, k, _) => k == kind && n == name
+                      StringLit(n, _) => kind == Regular && n == name
+                      _ => false
+                    }
+                    if matches && first.constraint != Optional {
+                      match
+                        self.resolve_cmp_template_expr(
+                          dscope, inner_rhs, span, fn_name, next_vis,
+                        ) {
+                        Ok(r) => emb_matches.push(r)
+                        Err(errs) => return Err(errs)
+                      }
+                    }
+                  }
+                _ => ()
+              }
+            }
+          _ => ()
+        }
+      }
+    }
+    if !emb_matches.is_empty() {
+      return cmp_merge_template_results(emb_matches, fn_name, span)
+    }
+    cur = sc.parent
+  }
+  if saw_optional_local {
+    Err([
+      CueError::new(
+        UndefinedRef,
+        "optional field `\{name}` is not present",
+        span~,
+      ),
+    ])
+  } else {
+    Err([CueError::new(UndefinedRef, "undefined reference `\{name}`", span~)])
+  }
+}
+
+///|
+fn Evaluator::resolve_cmp_template_expr(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+  span : @syntax.Span,
+  fn_name : String,
+  visited : Array[(Int32, String)],
+) -> Result[CmpTemplateResult, Array[CueError]] {
+  match self.budget.consume_step() {
+    Err(e) => return Err([CueError::new(ResourceLimit, e.message(), span~)])
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) => return Err([CueError::new(ResourceLimit, e.message(), span~)])
+    Ok(_) => ()
+  }
+  let res : Result[CmpTemplateResult, Array[CueError]] = match expr {
+    Paren(inner, _) | Unary(Default, inner, _) =>
+      self.resolve_cmp_template_expr(scope, inner, span, fn_name, visited)
+    Struct(decls, _) => {
+      let out : Array[CmpTemplateDecl] = []
+      let mut err_opt : Array[CueError]? = None
+      for decl in decls {
+        match decl {
+          Embed(emb_expr, _, _) =>
+            match
+              self.resolve_cmp_template_expr(
+                scope, emb_expr, span, fn_name, visited,
+              ) {
+              Ok(Template(sub)) =>
+                for s in sub {
+                  out.push(s)
+                }
+              Ok(FastOrder) => {
+                err_opt = Some([
+                  CueError::new(
+                    InvalidArg,
+                    "list.\{fn_name}: cannot embed order constant inside comparator struct",
+                    span~,
+                  ),
+                ])
+                break
+              }
+              Err(errs) => {
+                err_opt = Some(errs)
+                break
+              }
+            }
+          _ => out.push(AstDecl(scope, decl))
+        }
+      }
+      match err_opt {
+        Some(errs) => Err(errs)
+        None => Ok(Template(out))
+      }
+    }
+    Binary(And, lhs, rhs, _) =>
+      match self.resolve_cmp_template_expr(scope, lhs, span, fn_name, visited) {
+        Err(errs) => Err(errs)
+        Ok(lr) =>
+          match
+            self.resolve_cmp_template_expr(scope, rhs, span, fn_name, visited) {
+            Err(errs) => Err(errs)
+            Ok(rr) => cmp_merge_template_results([lr, rr], fn_name, span)
+          }
+      }
+    Binary(Or, _, _, _) => {
+      let branches : Array[(Bool, @syntax.Expr)] = []
+      match collect_or_branches(expr, branches, self.budget) {
+        Err(Bottom(errs)) => Err(errs)
+        Err(_) =>
+          Err([
+            CueError::new(
+              InvalidArg,
+              "list.\{fn_name}: invalid comparator disjunction",
+              span~,
+            ),
+          ])
+        Ok(_) => {
+          let def_branches : Array[@syntax.Expr] = []
+          for pair in branches {
+            if pair.0 {
+              def_branches.push(pair.1)
+            }
+          }
+          if def_branches.length() == 1 {
+            self.resolve_cmp_template_expr(
+              scope,
+              def_branches[0],
+              span,
+              fn_name,
+              visited,
+            )
+          } else if branches.length() == 1 {
+            self.resolve_cmp_template_expr(
+              scope,
+              branches[0].1,
+              span,
+              fn_name,
+              visited,
+            )
+          } else {
+            Err([
+              CueError::new(
+                Incomplete,
+                "list.\{fn_name}: ambiguous comparator disjunction",
+                span~,
+              ),
+            ])
+          }
+        }
+      }
+    }
+    Selector(recv, label, _) =>
+      self.resolve_cmp_selector(scope, recv, label, span, fn_name, visited)
+    Ident(name, kind, _) =>
+      self.resolve_cmp_ident(scope, name, kind, span, fn_name, visited)
+    _ =>
+      Err([
+        CueError::new(
+          InvalidArg,
+          "list.\{fn_name}: comparator must be a struct or list.Ascending / list.Descending",
+          span~,
+        ),
+      ])
+  }
+  self.budget.leave_depth()
+  res
+}
+
+///|
+fn cmp_template_has_less(decls : Array[CmpTemplateDecl]) -> Bool {
+  for td in decls {
+    match td {
+      AstDecl(_, Comprehension(_, _, _)) => return true
+      AstDecl(_, Field(labels, _, _, _)) =>
+        if !labels.is_empty() {
+          let first = labels[0]
+          match first.label {
+            Ident("less", Regular, _) | StringLit("less", _) =>
+              if first.constraint != Optional {
+                return true
+              }
+            DynamicExpr(_, _) | DynamicInterp(_, _) => return true
+            _ => ()
+          }
+        }
+      ValueSchema(sv) =>
+        for f in sv.fields {
+          if f.kind == Regular && f.name == "less" && f.constraint != Optional {
+            return true
+          }
+        }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn Evaluator::eval_custom_cmp_less(
+  self : Evaluator,
+  scope : Scope,
+  template_decls : Array[CmpTemplateDecl],
+  a_val : Value,
+  b_val : Value,
+  fn_name : String,
+  span : @syntax.Span,
+) -> Result[Bool, Array[CueError]] {
+  match self.budget.consume_step() {
+    Err(e) => return Err([CueError::new(ResourceLimit, e.message(), span~)])
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) => return Err([CueError::new(ResourceLimit, e.message(), span~)])
+    Ok(_) => ()
+  }
+  let cmp_scope = self.new_scope(Some(scope))
+  let wrapper_scopes : Array[(Int32, Scope)] = []
+  let get_eff_scope = fn(orig : Scope) -> Scope {
+    if orig.id == scope.id {
+      return cmp_scope
+    }
+    for pair in wrapper_scopes {
+      if pair.0 == orig.id {
+        return pair.1
+      }
+    }
+    let w = self.new_scope(Some(orig))
+    wrapper_scopes.push((orig.id, w))
+    w
+  }
+  let x_ast : Array[(Scope, @syntax.Expr)] = []
+  let x_vals : Array[Value] = []
+  let y_ast : Array[(Scope, @syntax.Expr)] = []
+  let y_vals : Array[Value] = []
+  let x_aliases : Array[(Scope, String)] = []
+  let y_aliases : Array[(Scope, String)] = []
+  let pre_field_vals : Map[String, Value] = Map([])
+  let comp_by_scope : Array[(Scope, Array[@syntax.Decl])] = []
+  let dyn_fields : Array[(Scope, @syntax.FieldLabel, @syntax.Expr)] = []
+  for td in template_decls {
+    match td {
+      ValueSchema(sv) =>
+        for f in sv.fields {
+          if f.kind == Regular && f.name == "x" {
+            x_vals.push(f.value)
+          } else if f.kind == Regular && f.name == "y" {
+            y_vals.push(f.value)
+          } else if f.constraint != Optional {
+            let key = field_active_key(f.kind, f.name)
+            if find_field_group(cmp_scope, f.kind, f.name) is None {
+              cmp_scope.fields.push({
+                name: f.name,
+                kind: f.kind,
+                constraint: f.constraint,
+                entries: [],
+                state: Unstarted,
+              })
+            }
+            match pre_field_vals.get(key) {
+              Some(prev) =>
+                pre_field_vals.set(key, self.unify_with_deferred(prev, f.value))
+              None => pre_field_vals.set(key, f.value)
+            }
+          }
+        }
+      AstDecl(orig_scope, decl) => {
+        let eff_scope = get_eff_scope(orig_scope)
+        match decl {
+          Field(labels, rhs, attrs, fsp) =>
+            if !labels.is_empty() {
+              let (first, inner_rhs) = desugar_chained_field(
+                labels, rhs, attrs, fsp,
+              )
+              match first.label {
+                Ident("x", Regular, _) | StringLit("x", _) => {
+                  x_ast.push((eff_scope, inner_rhs))
+                  match first.alias_name {
+                    Some(an) => x_aliases.push((eff_scope, an))
+                    None => ()
+                  }
+                }
+                Ident("y", Regular, _) | StringLit("y", _) => {
+                  y_ast.push((eff_scope, inner_rhs))
+                  match first.alias_name {
+                    Some(an) => y_aliases.push((eff_scope, an))
+                    None => ()
+                  }
+                }
+                Ident(name, kind, _) => {
+                  let _ = add_field_entry_checked(
+                    cmp_scope,
+                    eff_scope,
+                    kind,
+                    name,
+                    first.constraint,
+                    inner_rhs,
+                  )
+                  match first.alias_name {
+                    Some(an) =>
+                      eff_scope.aliases.push({
+                        name: an,
+                        target: FieldAlias(cmp_scope, kind, name),
+                        state: Unstarted,
+                      })
+                    None => ()
+                  }
+                }
+                StringLit(name, _) => {
+                  let _ = add_field_entry_checked(
+                    cmp_scope,
+                    eff_scope,
+                    Regular,
+                    name,
+                    first.constraint,
+                    inner_rhs,
+                  )
+                  match first.alias_name {
+                    Some(an) =>
+                      eff_scope.aliases.push({
+                        name: an,
+                        target: FieldAlias(cmp_scope, Regular, name),
+                        state: Unstarted,
+                      })
+                    None => ()
+                  }
+                }
+                DynamicExpr(_, _) | DynamicInterp(_, _) => {
+                  dyn_fields.push((eff_scope, first, inner_rhs))
+                  match first.alias_name {
+                    Some(an) =>
+                      eff_scope.aliases.push({
+                        name: an,
+                        target: ExprAlias(eff_scope, inner_rhs),
+                        state: Unstarted,
+                      })
+                    None => ()
+                  }
+                }
+                Pattern(_, _, _) => ()
+              }
+            }
+          Let(name, lexpr, _) => {
+            let lb : LetBinding = {
+              name,
+              expr: lexpr,
+              decl_scope: eff_scope,
+              state: Unstarted,
+            }
+            cmp_scope.lets.push(lb)
+            if eff_scope.id != cmp_scope.id {
+              eff_scope.lets.push(lb)
+            }
+          }
+          Comprehension(_, _, _) => {
+            let mut found = false
+            for pair in comp_by_scope {
+              if pair.0.id == eff_scope.id {
+                pair.1.push(decl)
+                found = true
+                break
+              }
+            }
+            if !found {
+              comp_by_scope.push((eff_scope, [decl]))
+            }
+          }
+          Ellipsis(_) | Attribute(_) | Embed(_, _, _) => ()
+        }
+      }
+    }
+  }
+  let fg_x : FieldGroup = match find_field_group(cmp_scope, Regular, "x") {
+    Some(fg) => fg
+    None => {
+      let fg : FieldGroup = {
+        name: "x",
+        kind: Regular,
+        constraint: Normal,
+        entries: [],
+        state: Unstarted,
+      }
+      cmp_scope.fields.push(fg)
+      fg
+    }
+  }
+  let fg_y : FieldGroup = match find_field_group(cmp_scope, Regular, "y") {
+    Some(fg) => fg
+    None => {
+      let fg : FieldGroup = {
+        name: "y",
+        kind: Regular,
+        constraint: Normal,
+        entries: [],
+        state: Unstarted,
+      }
+      cmp_scope.fields.push(fg)
+      fg
+    }
+  }
+  for pair in x_aliases {
+    pair.0.aliases.push({
+      name: pair.1,
+      target: FieldAlias(cmp_scope, Regular, "x"),
+      state: Unstarted,
+    })
+  }
+  for pair in y_aliases {
+    pair.0.aliases.push({
+      name: pair.1,
+      target: FieldAlias(cmp_scope, Regular, "y"),
+      state: Unstarted,
+    })
+  }
+  for pair in wrapper_scopes {
+    let w = pair.1
+    for fg in cmp_scope.fields {
+      w.fields.push(fg)
+    }
+    for lb in cmp_scope.lets {
+      w.lets.push(lb)
+    }
+  }
+  let apply_pre_fields = fn() {
+    for kv in pre_field_vals {
+      for fg in cmp_scope.fields {
+        if field_active_key(fg.kind, fg.name) == kv.0 && fg.entries.is_empty() {
+          fg.state = Evaluated(kv.1, None)
+        }
+      }
+    }
+  }
+  apply_pre_fields()
+  // Evaluate x and y field constraints and unify with a_val / b_val.
+  let mut x_c : Value = Top
+  for xv in x_vals {
+    x_c = self.unify_with_deferred(x_c, xv)
+  }
+  for pair in x_ast {
+    let xv = self.eval_expr_in_scope(pair.0, pair.1)
+    x_c = self.unify_with_deferred(x_c, xv)
+    match x_c {
+      Bottom(errs) if has_resource_limit_error(errs) => {
+        self.budget.leave_depth()
+        return Err(errs)
+      }
+      _ => ()
+    }
+  }
+  let x_bound = self.validate_determined_in_eval(
+    self.unify_with_deferred(x_c, a_val),
+  )
+  let x_errs = collect_errors(x_bound)
+  if !x_errs.is_empty() {
+    self.budget.leave_depth()
+    return Err(x_errs)
+  }
+  let mut y_c : Value = Top
+  for yv in y_vals {
+    y_c = self.unify_with_deferred(y_c, yv)
+  }
+  for pair in y_ast {
+    let yv = self.eval_expr_in_scope(pair.0, pair.1)
+    y_c = self.unify_with_deferred(y_c, yv)
+    match y_c {
+      Bottom(errs) if has_resource_limit_error(errs) => {
+        self.budget.leave_depth()
+        return Err(errs)
+      }
+      _ => ()
+    }
+  }
+  let y_bound = self.validate_determined_in_eval(
+    self.unify_with_deferred(y_c, b_val),
+  )
+  let y_errs = collect_errors(y_bound)
+  if !y_errs.is_empty() {
+    self.budget.leave_depth()
+    return Err(y_errs)
+  }
+  fg_x.state = Evaluated(x_bound, None)
+  fg_y.state = Evaluated(y_bound, None)
+  if !comp_by_scope.is_empty() {
+    let tracked_scopes : Array[Scope] = []
+    let reset_states = fn() {
+      reset_evaluated_scope_states(cmp_scope)
+      for ts in tracked_scopes {
+        reset_evaluated_scope_states(ts)
+      }
+      for pair in wrapper_scopes {
+        reset_evaluated_scope_states(pair.1)
+      }
+      apply_pre_fields()
+      fg_x.state = Evaluated(x_bound, None)
+      fg_y.state = Evaluated(y_bound, None)
+    }
+    let comp_errs : Array[CueError] = []
+    let dirty : Ref[Bool] = { val: false, }
+    let sources : Array[(Scope, Array[@syntax.Decl], Array[ScopedDecl])] = []
+    for pair in comp_by_scope {
+      sources.push((pair.0, pair.1, []))
+    }
+    match
+      self.expand_struct_comprehensions_multi(
+        cmp_scope, sources, comp_errs, dirty, tracked_scopes, reset_states,
+      ) {
+      Err(Bottom(errs)) => {
+        self.budget.leave_depth()
+        return Err(errs)
+      }
+      Err(_) => {
+        self.budget.leave_depth()
+        return Err([
+          CueError::new(
+            InvalidOp,
+            "list.\{fn_name}: comprehension expansion failed",
+            span~,
+          ),
+        ])
+      }
+      Ok(_) => ()
+    }
+    if !comp_errs.is_empty() {
+      self.budget.leave_depth()
+      return Err(comp_errs)
+    }
+    if dirty.val {
+      reset_states()
+    }
+  }
+  for df in dyn_fields {
+    let (dscope, fl, rhs) = df
+    let key_val = match fl.label {
+      DynamicExpr(le, _) =>
+        self.resolve_for_op(self.eval_expr_in_scope(dscope, le))
+      DynamicInterp(parts, lsp) => self.eval_string_interp(dscope, parts, lsp)
+      _ => continue
+    }
+    match key_val {
+      Bottom(kerrs) => {
+        self.budget.leave_depth()
+        return Err(kerrs)
+      }
+      String(dyn_name) => {
+        let _ = add_field_entry_checked(
+          cmp_scope,
+          dscope,
+          Regular,
+          dyn_name,
+          fl.constraint,
+          rhs,
+        )
+      }
+      _ => {
+        self.budget.leave_depth()
+        return Err([
+          CueError::new(
+            TypeConflict,
+            "dynamic field label must evaluate to a concrete string",
+            span~,
+          ),
+        ])
+      }
+    }
+  }
+  let less_res : Result[Bool, Array[CueError]] = match
+    find_field_group(cmp_scope, Regular, "less") {
+    None =>
+      Err([
+        CueError::new(
+          InvalidArg,
+          "list.\{fn_name}: comparator struct missing `less` field",
+          span~,
+        ),
+      ])
+    Some(less_fg) =>
+      if less_fg.constraint == Optional {
+        Err([
+          CueError::new(
+            InvalidArg,
+            "list.\{fn_name}: comparator struct missing `less` field",
+            span~,
+          ),
+        ])
+      } else {
+        let mut less_val = self.eval_field_group(cmp_scope, less_fg, Some(span))
+        if !less_fg.entries.is_empty() {
+          match pre_field_vals.get("R:less") {
+            Some(pv) => less_val = self.unify_with_deferred(less_val, pv)
+            None => ()
+          }
+        }
+        let resolved_less = self.resolve_default_in_eval(less_val)
+        let validated_less = self.validate_determined_in_eval(resolved_less)
+        let lerrs = collect_errors(validated_less)
+        if !lerrs.is_empty() {
+          Err(lerrs)
+        } else {
+          match unwrap_constrained(validated_less) {
+            Bool(b) => Ok(b)
+            BoolKind | Top | Disjunction(_) =>
+              Err([
+                CueError::new(
+                  Incomplete,
+                  "list.\{fn_name}: comparator `less` field did not evaluate to a concrete bool",
+                  span~,
+                ),
+              ])
+            other =>
+              Err([
+                CueError::new(
+                  TypeConflict,
+                  "list.\{fn_name}: comparator `less` field must be bool, got \{value_kind_name(other)}",
+                  span~,
+                ),
+              ])
+          }
+        }
+      }
+  }
+  self.budget.leave_depth()
+  less_res
+}
+
+///|
+fn Evaluator::custom_cmp_merge_sort_rec(
+  self : Evaluator,
+  scope : Scope,
+  template_decls : Array[CmpTemplateDecl],
+  items : Array[Value],
+  lo : Int32,
+  hi : Int32,
+  buf : Array[Value],
+  fn_name : String,
+  span : @syntax.Span,
+) -> Value? {
+  if hi - lo <= 1 {
+    return None
+  }
+  match self.budget.consume_step() {
+    Err(e) => return Some(bottom_err(ResourceLimit, e.message(), span~))
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) => return Some(bottom_err(ResourceLimit, e.message(), span~))
+    Ok(_) => ()
+  }
+  let mid = lo + (hi - lo) / 2
+  match
+    self.custom_cmp_merge_sort_rec(
+      scope, template_decls, items, lo, mid, buf, fn_name, span,
+    ) {
+    Some(err) => {
+      self.budget.leave_depth()
+      return Some(err)
+    }
+    None => ()
+  }
+  match
+    self.custom_cmp_merge_sort_rec(
+      scope, template_decls, items, mid, hi, buf, fn_name, span,
+    ) {
+    Some(err) => {
+      self.budget.leave_depth()
+      return Some(err)
+    }
+    None => ()
+  }
+  let mut i = lo
+  let mut j = mid
+  let mut k = lo
+  while i < mid && j < hi {
+    // Compare right[j] < left[i] so equal elements preserve left-before-right stability.
+    let right_less = match
+      self.eval_custom_cmp_less(
+        scope,
+        template_decls,
+        items[j],
+        items[i],
+        fn_name,
+        span,
+      ) {
+      Ok(b) => b
+      Err(errs) => {
+        self.budget.leave_depth()
+        return Some(Bottom(errs))
+      }
+    }
+    if right_less {
+      buf[k] = items[j]
+      j += 1
+    } else {
+      buf[k] = items[i]
+      i += 1
+    }
+    k += 1
+  }
+  while i < mid {
+    buf[k] = items[i]
+    i += 1
+    k += 1
+  }
+  while j < hi {
+    buf[k] = items[j]
+    j += 1
+    k += 1
+  }
+  for idx in lo..<hi {
+    items[idx] = buf[idx]
+  }
+  self.budget.leave_depth()
+  None
+}
+
+///|
+fn Evaluator::try_eval_list_sort_call(
+  self : Evaluator,
+  scope : Scope,
+  fn_name : String,
+  args : Array[@syntax.Expr],
+  span : @syntax.Span,
+) -> Value? {
+  match args[1] {
+    Selector(Ident(alias_name, Regular, _), Ident(member_name, Regular), _) if member_name ==
+      "Ascending" ||
+      member_name == "Descending" =>
+      match self.resolve_import_for_call(scope, alias_name, span) {
+        Err(limit_v) => return Some(limit_v)
+        Ok(Some("list")) => return None
+        _ => ()
+      }
+    _ => ()
+  }
+  let tmpl_res = self.resolve_cmp_template_expr(scope, args[1], span, fn_name, [])
+  match tmpl_res {
+    Ok(FastOrder) => return None
+    _ => ()
+  }
+  let validated_list = self.validate_determined_in_eval(
+    self.resolve_default_in_eval(self.eval_expr_in_scope(scope, args[0])),
+  )
+  let raw_list = unwrap_constrained(validated_list)
+  let elems : Array[Value] = match raw_list {
+    Bottom(errs) => return Some(Bottom(errs))
+    List(l) =>
+      match l.tail {
+        Some(_) =>
+          return Some(
+            bottom_err(
+              Incomplete,
+              "list.\{fn_name}: list must be a closed list",
+              span~,
+            ),
+          )
+        None => l.elems
+      }
+    Top | Disjunction(_) =>
+      return Some(
+        bottom_err(
+          Incomplete,
+          "list.\{fn_name}: incomplete list argument",
+          span~,
+        ),
+      )
+    _ =>
+      return Some(
+        bottom_err(InvalidArg, "list.\{fn_name}: list must be a list", span~),
+      )
+  }
+  let template_decls = match tmpl_res {
+    Err(errs) => return Some(Bottom(errs))
+    Ok(FastOrder) => return None
+    Ok(Template(decls)) => decls
+  }
+  if !cmp_template_has_less(template_decls) {
+    return Some(
+      bottom_err(
+        InvalidArg,
+        "list.\{fn_name}: comparator struct missing `less` field",
+        span~,
+      ),
+    )
+  }
+  if elems.length() <= 1 {
+    if fn_name == "IsSorted" {
+      return Some(Bool(true))
+    }
+    return Some(List({ elems: elems.copy(), tail: None, }))
+  }
+  let resolved_elems : Array[Value] = []
+  for raw in elems {
+    match self.budget.consume_step() {
+      Err(e) => return Some(bottom_err(ResourceLimit, e.message(), span~))
+      Ok(_) => ()
+    }
+    let rv = self.resolve_default_in_eval(raw)
+    match rv {
+      Bottom(errs) if has_resource_limit_error(errs) =>
+        return Some(Bottom(errs))
+      _ => ()
+    }
+    resolved_elems.push(rv)
+  }
+  if fn_name == "IsSorted" {
+    for i in 0..<(resolved_elems.length() - 1) {
+      match self.budget.consume_step() {
+        Err(e) => return Some(bottom_err(ResourceLimit, e.message(), span~))
+        Ok(_) => ()
+      }
+      match
+        self.eval_custom_cmp_less(
+          scope,
+          template_decls,
+          resolved_elems[i + 1],
+          resolved_elems[i],
+          fn_name,
+          span,
+        ) {
+        Err(errs) => return Some(Bottom(errs))
+        Ok(true) => return Some(Bool(false))
+        Ok(false) => ()
+      }
+    }
+    return Some(Bool(true))
+  }
+  match self.budget.check_output_bytes(resolved_elems.length()) {
+    Err(e) => return Some(bottom_err(ResourceLimit, e.message(), span~))
+    Ok(_) => ()
+  }
+  let buf = resolved_elems.copy()
+  match
+    self.custom_cmp_merge_sort_rec(
+      scope,
+      template_decls,
+      resolved_elems,
+      0,
+      resolved_elems.length(),
+      buf,
+      fn_name,
+      span,
+    ) {
+    Some(err) => Some(err)
+    None => Some(List({ elems: resolved_elems, tail: None, }))
+  }
+}
+
+///|
 fn Evaluator::eval_call(
   self : Evaluator,
   scope : Scope,
@@ -6480,6 +7743,19 @@ fn Evaluator::eval_call(
               "cannot call member `\{fn_name}` of imported package `\{full_path}`",
               span~,
             )
+          }
+          if full_path == "list" &&
+            (
+              fn_name == "Sort" ||
+              fn_name == "SortStable" ||
+              fn_name == "IsSorted"
+            ) &&
+            args.length() == 2 &&
+            self.pkg_resolver is Some(_) {
+            match self.try_eval_list_sort_call(scope, fn_name, args, span) {
+              Some(v) => return v
+              None => ()
+            }
           }
           let allow_unsat_matchn_schema = full_path == "list" &&
             fn_name == "MatchN"

@@ -1104,7 +1104,7 @@ test "capabilities: Wave 10 stdlib hover and completion for crypto, uuid, html, 
 }
 
 ///|
-test "capabilities: Wave 11 stdlib hover and completion across all 22 packages" {
+test "capabilities: Wave 12 stdlib hover and completion across all 22 packages" {
   let server = @lsp.LspServer::new()
   init_server(server)
   let comp_uri = "inmemory:///wave11_comp.cue"
@@ -1183,6 +1183,11 @@ test "capabilities: Wave 11 stdlib hover and completion across all 22 packages" 
     #|h_hmac: hmac.SHA256
     #|h_uuid: uuid.ToString(uuid.ns.DNS)
     #|h_var: uuid.variants.RFC4122
+    #|h_re3: regexp.FindSubmatch("a(b)", "ab")
+    #|h_re4: regexp.FindAllSubmatch("a(b)", "ab", -1)
+    #|h_re5: regexp.FindNamedSubmatch("(?P<g>a)", "a")
+    #|h_re6: regexp.FindAllNamedSubmatch("(?P<g>a)", "a", -1)
+    #|h_re7: regexp.ReplaceAll("a(b)", "ab", "$1")
   let _ = did_open(server, comp_uri, 1, comp_src)
   let _ = did_open(server, hover_uri, 1, hover_src)
   fn get_comp_labels(
@@ -1262,17 +1267,17 @@ test "capabilities: Wave 11 stdlib hover and completion across all 22 packages" 
   let bits_labels = get_comp_labels(103, 23, 13)
   assert_eq(bits_labels.length(), 10)
   assert_true(bits_labels.contains("OnesCount"))
-  // regexp must expose exactly 6 implemented items and exclude the 5 capture-group functions
+  // regexp must expose all 11 CUE v0.12.1 items (including the 5 capture-group functions)
   let re_labels = get_comp_labels(104, 24, 13)
-  assert_eq(re_labels.length(), 6)
+  assert_eq(re_labels.length(), 11)
   assert_true(re_labels.contains("QuoteMeta"))
   assert_true(re_labels.contains("FindAll"))
   assert_true(re_labels.contains("ReplaceAllLiteral"))
-  assert_false(re_labels.contains("FindSubmatch"))
-  assert_false(re_labels.contains("FindAllSubmatch"))
-  assert_false(re_labels.contains("FindNamedSubmatch"))
-  assert_false(re_labels.contains("FindAllNamedSubmatch"))
-  assert_false(re_labels.contains("ReplaceAll"))
+  assert_true(re_labels.contains("FindSubmatch"))
+  assert_true(re_labels.contains("FindAllSubmatch"))
+  assert_true(re_labels.contains("FindNamedSubmatch"))
+  assert_true(re_labels.contains("FindAllNamedSubmatch"))
+  assert_true(re_labels.contains("ReplaceAll"))
   let json_labels = get_comp_labels(105, 25, 13)
   assert_eq(json_labels.length(), 9)
   assert_true(json_labels.contains("Valid"))
@@ -1356,4 +1361,29 @@ test "capabilities: Wave 11 stdlib hover and completion across all 22 packages" 
   assert_true(get_hover_md(214, 33, 14).contains("uuid.ToString"))
   assert_true(get_hover_md(215, 33, 31).contains("uuid.ns.DNS"))
   assert_true(get_hover_md(216, 34, 22).contains("uuid.variants.RFC4122"))
+  assert_true(
+    get_hover_md(217, 35, 15).contains(
+      "regexp.FindSubmatch(pattern: string, s: string) -> list[string]",
+    ),
+  )
+  assert_true(
+    get_hover_md(218, 36, 15).contains(
+      "regexp.FindAllSubmatch(pattern: string, s: string, n: int) -> list[list[string]]",
+    ),
+  )
+  assert_true(
+    get_hover_md(219, 37, 15).contains(
+      "regexp.FindNamedSubmatch(pattern: string, s: string) -> struct",
+    ),
+  )
+  assert_true(
+    get_hover_md(220, 38, 15).contains(
+      "regexp.FindAllNamedSubmatch(pattern: string, s: string, n: int) -> list[struct]",
+    ),
+  )
+  assert_true(
+    get_hover_md(221, 39, 15).contains(
+      "regexp.ReplaceAll(pattern: string, s: string, repl: string) -> string",
+    ),
+  )
 }

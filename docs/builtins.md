@@ -2,7 +2,7 @@
 
 This document is the source-verified reference for every global built-in function (`eval/eval.mbt`) and standard library package (`builtins/`) implemented in CueSmith (`BigSaltyMan/cuesmith`).
 
-All **22** pure CUE `v0.12.1` standard library packages are wired automatically when using the root facade (`@cuesmith.eval`, `@cuesmith.eval_all`, `@cuesmith.vet*`, `@cuesmith.export*`), the CLI (`cuesmith`), or `@builtins.default_eval_config(limits?)`. As of Wave 11, CueSmith implements **332 / 337** exported CUE `v0.12.1` stdlib symbols (**21 / 22 packages at 100%**); only the 5 capture-group `regexp` functions (`FindSubmatch`, `FindAllSubmatch`, `FindNamedSubmatch`, `FindAllNamedSubmatch`, `ReplaceAll`) and custom `list.Sort` / `list.SortStable` / `list.IsSorted` comparator structs (`{x: _, y: _, less: ...}`) remain **Planned / Staged** for a future wave.
+All **22** pure CUE `v0.12.1` standard library packages are wired automatically when using the root facade (`@cuesmith.eval`, `@cuesmith.eval_all`, `@cuesmith.vet*`, `@cuesmith.export*`), the CLI (`cuesmith`), or `@builtins.default_eval_config(limits?)`. As of Wave 12, CueSmith implements **337 / 337 (100.0%)** exported CUE `v0.12.1` stdlib symbols across all **22 / 22** pure CUE standard library packages (including all 5 capture-group `regexp` functions and full custom `list.Sort` / `list.SortStable` / `list.IsSorted` comparator structs).
 
 ---
 
@@ -15,7 +15,7 @@ All **22** pure CUE `v0.12.1` standard library packages are wired automatically 
   - [`math` (76/76)](#math)
   - [`math/bits` (10/10)](#mathbits)
   - [`struct` (2/2)](#struct)
-  - [`regexp` (6/11)](#regexp)
+  - [`regexp` (11/11)](#regexp)
   - [`encoding/json` (9/9)](#encodingjson)
   - [`encoding/yaml` (6/6)](#encodingyaml)
   - [`encoding/base64` (4/4)](#encodingbase64)
@@ -160,10 +160,10 @@ raw:       strings.ByteSlice("hello", 1, 4)                // 'ell'
 | `list.Slice` | `(xs: [..._], start: int, end: int) -> [..._]` | Function | Returns sublist `xs[start:end]` (`0 <= start <= end <= len(xs)`). |
 | `list.Reverse` | `(x: [..._]) -> [..._]` | Function | Returns a new closed list with the elements of `x` in reverse order. |
 | `list.Repeat` | `(xs: [..._], count: int) -> [..._]` | Function | Repeats closed list `xs` `count` times (`count >= 0`; bounded by `max_output_bytes`). |
-| `list.Sort` | `(xs: [...T], cmp: list.Ascending \| list.Descending) -> [...T]` | Function | Stable merge sort over homogeneous concrete scalars (`number`, `string`, or `bytes`). Custom CUE comparator structs (`{x: _, y: _, less: ...}`) are **Planned / Staged** and return `InvalidArg`. |
-| `list.SortStable` | `(xs: [...T], cmp: list.Ascending \| list.Descending) -> [...T]` | Function | Stable sort preserving relative order of equal elements. Custom comparator structs remain **Planned / Staged** (`InvalidArg`). |
+| `list.Sort` | `(xs: [...T], cmp: list.Ascending \| list.Descending \| list.Comparer) -> [...T]` | Function | Stable merge sort over closed list `xs`. Supports `list.Ascending` / `list.Descending` (homogeneous concrete `number`, `string`, or `bytes`) and full custom comparator structs (`{x: ..., y: ..., less: ...}` and `list.Comparer & {...}`). |
+| `list.SortStable` | `(xs: [...T], cmp: list.Ascending \| list.Descending \| list.Comparer) -> [...T]` | Function | Stable merge sort preserving relative order of equal elements. Supports `list.Ascending` / `list.Descending` and full custom comparator structs (`{x: ..., y: ..., less: ...}` and `list.Comparer & {...}`). |
 | `list.SortStrings` | `(xs: [...string]) -> [...string]` | Function | Stable merge sort over a closed list of concrete strings in ascending lexicographic order. |
-| `list.IsSorted` | `(xs: [...T], cmp: list.Ascending \| list.Descending) -> bool` | Function | Reports whether `xs` is sorted according to `cmp`. Custom comparator structs remain **Planned / Staged** (`InvalidArg`). |
+| `list.IsSorted` | `(xs: [...T], cmp: list.Ascending \| list.Descending \| list.Comparer) -> bool` | Function | Reports whether `xs` is sorted according to `cmp` (`list.Ascending`, `list.Descending`, or custom comparator struct `{x: ..., y: ..., less: ...}` / `list.Comparer & {...}`). |
 | `list.IsSortedStrings` | `validator([...string])` / `(xs: [...string]) -> bool` | Validator & Function | Bare validator or 1-arg predicate checking whether a list of strings is sorted in ascending lexicographic order. |
 | `list.UniqueItems` | `validator([..._])` / `() -> validator([..._])` / `(xs: [..._]) -> bool` | Validator & Function | Usable as a bare validator (`list.UniqueItems`), 0-arg call (`list.UniqueItems()`), or 1-arg predicate (`list.UniqueItems(xs)`). Rejects duplicate concrete elements using deep structural equality. |
 | `list.MinItems` | `(n: int) -> validator([..._])` | Validator | Requires `n >= 0`. Passes once fixed prefix length `>= n`; fails on a closed list shorter than `n`. |
@@ -332,20 +332,23 @@ import "struct"
 
 ### `regexp`
 
-`import "regexp"` (`builtins/net_time_regexp.mbt`) — **6 / 11** CUE `v0.12.1` symbols.
+`import "regexp"` (`builtins/net_time_regexp.mbt`) — **11 / 11** CUE `v0.12.1` symbols.
 
-Uses CueSmith's pure-MoonBit RE2-compatible Thompson NFA engine (`eval/regex.mbt`, `eval/regex_unicode.mbt`, Unicode 16.0.0) with linear `O(states * chars)` execution and zero backtracking.
+Uses CueSmith's pure-MoonBit RE2-compatible Thompson NFA / PikeVM engine (`eval/regex.mbt`, `eval/regex_unicode.mbt`, Unicode 16.0.0) with linear `O(states * chars)` execution and zero backtracking.
 
 | Symbol | Signature | Kind | Semantics & Notes |
 | --- | --- | --- | --- |
 | `regexp.Match` | `(pattern: string, s: string) -> bool` | Function | Unanchored substring match of `pattern` against `s` (use `^...$` for full-string match). |
 | `regexp.Find` | `(pattern: string, s: string) -> string` | Function | Returns the leftmost-first match substring, or `_\|_` (`ValueConflict: "no match"`) if unmatched. |
 | `regexp.FindAll` | `(pattern: string, s: string, n: int) -> [...string]` | Function | Returns up to `n` non-overlapping matches of `pattern` in `s` (`n < 0` returns all; fails if no match). |
+| `regexp.FindSubmatch` | `(pattern: string, s: string) -> [...string]` | Function | Returns the leftmost match of `pattern` in `s` as `[full, group1, ...]` (`""` for unmatched optional groups), or `_\|_` if unmatched. |
+| `regexp.FindAllSubmatch` | `(pattern: string, s: string, n: int) -> [...[...string]]` | Function | Returns up to `n` non-overlapping matches of `pattern` in `s`, each as `[full, group1, ...]` (`n < 0` returns all; fails if no match). |
+| `regexp.FindNamedSubmatch` | `(pattern: string, s: string) -> {[string]: string}` | Function | Returns a struct mapping named capture groups (`(?P<name>...)`) to matched strings for the leftmost match of `pattern` in `s`, or `_\|_` if unmatched. |
+| `regexp.FindAllNamedSubmatch` | `(pattern: string, s: string, n: int) -> [...{[string]: string}]` | Function | Returns up to `n` non-overlapping matches of `pattern` in `s` as structs mapping named capture groups to matched strings (`n < 0` returns all; fails if no match). |
+| `regexp.ReplaceAll` | `(pattern: string, s: string, repl: string) -> string` | Function | Replaces all non-overlapping matches of `pattern` in `s` with `repl`, expanding `$1` / `${1}` / `$name` / `${name}` (`$$` for literal `$`) capture group references. |
 | `regexp.ReplaceAllLiteral` | `(pattern: string, src: string, repl: string) -> string` | Function | Replaces all non-overlapping matches of `pattern` in `src` with literal `repl` (no `$` group expansion). |
 | `regexp.QuoteMeta` | `(s: string) -> string` | Function | Escapes all RE2 regular expression metacharacters inside `s`. |
 | `regexp.Valid` | `validator(string)` / `(pattern: string) -> true \| _\|_` | Validator & Function | Bare validator (`regexp.Valid`) or 1-arg call validating that `pattern` compiles under CueSmith's RE2 NFA compiler. |
-
-> **Planned / Staged (`regexp` capture-group functions):** The 5 capture-group functions (`regexp.FindSubmatch`, `regexp.FindAllSubmatch`, `regexp.FindNamedSubmatch`, `regexp.FindAllNamedSubmatch`, and `regexp.ReplaceAll`) are staged for a future wave and are not yet exported by `builtins/` or `lsp/`.
 
 ```cue
 import "regexp"
@@ -354,6 +357,9 @@ import "regexp"
 matched:  regexp.Match("^[a-z]+-[0-9]+$", "app-42") // true
 token:    regexp.Find("[0-9]+", "release-2026-rc1") // "2026"
 allNums:  regexp.FindAll("[0-9]+", "a1b22c333", -1) // ["1", "22", "333"]
+groups:   regexp.FindSubmatch("([a-z]+)-([0-9]+)", "app-42") // ["app-42", "app", "42"]
+named:    regexp.FindNamedSubmatch("(?P<k>[a-z]+)=(?P<v>[0-9]+)", "x=7") // {k: "x", v: "7"}
+replaced: regexp.ReplaceAll("([a-z]+)-([0-9]+)", "app-42", "$2:$1") // "42:app"
 escaped:  regexp.QuoteMeta("a.b[0]")                // "a\\.b\\[0\\]"
 ```
 

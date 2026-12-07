@@ -700,6 +700,261 @@ fn rewrite_expr_with_tags(
 }
 
 ///|
+fn is_build_ident_start(ch : Char) -> Bool {
+  (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+///|
+fn is_build_ident_cont(ch : Char) -> Bool {
+  is_build_ident_start(ch) || (ch >= '0' && ch <= '9')
+}
+
+///|
+priv struct BuildIfParser {
+  chars : Array[Char]
+  mut pos : Int32
+  tags : Map[String, String?]
+  span : @syntax.Span
+}
+
+///|
+fn BuildIfParser::skip_ws(self : BuildIfParser) -> Unit {
+  while self.pos < self.chars.length() {
+    let ch = self.chars[self.pos]
+    if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+      self.pos += 1
+    } else {
+      break
+    }
+  }
+}
+
+///|
+fn BuildIfParser::consume_two(
+  self : BuildIfParser,
+  c1 : Char,
+  c2 : Char,
+) -> Bool {
+  self.skip_ws()
+  if self.pos + 1 < self.chars.length() &&
+    self.chars[self.pos] == c1 &&
+    self.chars[self.pos + 1] == c2 {
+    self.pos += 2
+    true
+  } else {
+    false
+  }
+}
+
+///|
+fn BuildIfParser::parse_ident(self : BuildIfParser) -> Result[Bool, CueError] {
+  self.skip_ws()
+  if self.pos >= self.chars.length() {
+    return Err(
+      CueError::new(
+        InvalidArg,
+        "unexpected end of @if(...) expression",
+        span=self.span,
+      ),
+    )
+  }
+  let start = self.pos
+  if !is_build_ident_start(self.chars[start]) {
+    let ch = self.chars[start]
+    return Err(
+      CueError::new(
+        InvalidArg,
+        "unexpected character `\{ch}` in @if(...) expression",
+        span=self.span,
+      ),
+    )
+  }
+  let sb = StringBuilder()
+  sb.write_char(self.chars[self.pos])
+  self.pos += 1
+  while self.pos < self.chars.length() &&
+        is_build_ident_cont(self.chars[self.pos]) {
+    sb.write_char(self.chars[self.pos])
+    self.pos += 1
+  }
+  let ident = sb.to_string()
+  match self.tags.get(ident) {
+    Some(None) => Ok(true)
+    _ => Ok(false)
+  }
+}
+
+///|
+fn BuildIfParser::parse_unary(
+  self : BuildIfParser,
+  depth : Int32,
+) -> Result[Bool, CueError] {
+  if depth > 256 {
+    return Err(
+      CueError::new(
+        InvalidArg,
+        "@if(...) expression exceeds maximum nesting depth",
+        span=self.span,
+      ),
+    )
+  }
+  self.skip_ws()
+  if self.pos >= self.chars.length() {
+    return Err(
+      CueError::new(
+        InvalidArg,
+        "unexpected end of @if(...) expression",
+        span=self.span,
+      ),
+    )
+  }
+  let ch = self.chars[self.pos]
+  if ch == '!' {
+    self.pos += 1
+    match self.parse_unary(depth + 1) {
+      Ok(v) => Ok(!v)
+      Err(e) => Err(e)
+    }
+  } else if ch == '(' {
+    self.pos += 1
+    let inner = match self.parse_or(depth + 1) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    self.skip_ws()
+    if self.pos >= self.chars.length() || self.chars[self.pos] != ')' {
+      return Err(
+        CueError::new(
+          InvalidArg,
+          "expected `)` in @if(...) expression",
+          span=self.span,
+        ),
+      )
+    }
+    self.pos += 1
+    Ok(inner)
+  } else {
+    self.parse_ident()
+  }
+}
+
+///|
+fn BuildIfParser::parse_and(
+  self : BuildIfParser,
+  depth : Int32,
+) -> Result[Bool, CueError] {
+  let mut lhs = match self.parse_unary(depth) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  while self.consume_two('&', '&') {
+    let rhs = match self.parse_unary(depth) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    lhs = lhs && rhs
+  }
+  Ok(lhs)
+}
+
+///|
+fn BuildIfParser::parse_or(
+  self : BuildIfParser,
+  depth : Int32,
+) -> Result[Bool, CueError] {
+  let mut lhs = match self.parse_and(depth) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  while self.consume_two('|', '|') {
+    let rhs = match self.parse_and(depth) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    lhs = lhs || rhs
+  }
+  Ok(lhs)
+}
+
+///|
+fn eval_build_if_expr(
+  body : String,
+  tags : Map[String, String?],
+  span : @syntax.Span,
+) -> Result[Bool, CueError] {
+  let parser : BuildIfParser = { chars: body.to_array(), pos: 0, tags, span, }
+  parser.skip_ws()
+  if parser.pos >= parser.chars.length() {
+    return Err(CueError::new(InvalidArg, "empty @if(...) expression", span~))
+  }
+  let res = match parser.parse_or(0) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  parser.skip_ws()
+  if parser.pos < parser.chars.length() {
+    let ch = parser.chars[parser.pos]
+    return Err(
+      CueError::new(
+        InvalidArg,
+        "unexpected character `\{ch}` in @if(...) expression",
+        span~,
+      ),
+    )
+  }
+  Ok(res)
+}
+
+///|
+fn collect_file_build_attrs(file : @syntax.File) -> Array[@syntax.Attribute] {
+  let attrs : Array[@syntax.Attribute] = []
+  for attr in file.pre_package_attrs {
+    attrs.push(attr)
+  }
+  if file.package_clause is None && file.imports.is_empty() {
+    for decl in file.decls {
+      match decl {
+        Attribute(attr) => attrs.push(attr)
+        _ => break
+      }
+    }
+  }
+  attrs
+}
+
+///|
+/// Evaluates file-level `@ignore(...)` and `@if(...)` build attributes against
+/// `tags` to decide whether `file` should be included in evaluation.
+pub fn should_include_file_for_tags(
+  file : @syntax.File,
+  tags : Map[String, String?],
+) -> Result[Bool, CueError] {
+  let attrs = collect_file_build_attrs(file)
+  let if_attrs : Array[@syntax.Attribute] = []
+  for attr in attrs {
+    if attr.name == "ignore" {
+      return Ok(false)
+    }
+    if attr.name == "if" {
+      if_attrs.push(attr)
+    }
+  }
+  if if_attrs.length() > 1 {
+    return Err(
+      CueError::new(
+        InvalidArg,
+        "multiple @if attributes",
+        span=if_attrs[1].span,
+      ),
+    )
+  }
+  if if_attrs.is_empty() {
+    return Ok(true)
+  }
+  eval_build_if_expr(if_attrs[0].body, tags, if_attrs[0].span)
+}
+
+///|
 fn rewrite_file_with_tags(
   file : @syntax.File,
   tags : Map[String, String?],
@@ -724,11 +979,27 @@ fn rewrite_files_with_tags(
   tags : Map[String, String?],
   budget : EvalBudget,
 ) -> Result[Array[@syntax.File], CueError] {
+  if files.is_empty() {
+    return Ok([])
+  }
+  let included : Array[@syntax.File] = []
+  for f in files {
+    match should_include_file_for_tags(f, tags) {
+      Err(e) => return Err(e)
+      Ok(true) => included.push(f)
+      Ok(false) => ()
+    }
+  }
+  if included.is_empty() {
+    return Err(
+      CueError::new(InvalidArg, "build constraints exclude all CUE files"),
+    )
+  }
   if tags.is_empty() {
-    return Ok(files)
+    return Ok(included)
   }
   let out : Array[@syntax.File] = []
-  for f in files {
+  for f in included {
     match rewrite_file_with_tags(f, tags, budget) {
       Ok(nf) => out.push(nf)
       Err(e) => return Err(e)

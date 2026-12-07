@@ -923,18 +923,20 @@ test "regex_*_with_budget: enforces eval steps, output bytes, and syntax errors"
 
 ///|
 test "non-nullable star keeps single Split (4096 states exact) and incremental scan enforces budget" {
-  // Exact 4096-state boundary: 4000 'a' + 93 'b' + 1 Match('c') + 1 Split + 1 Accept = 4096
-  let pat_4096 = "a{1000}a{1000}a{1000}a{1000}b{93}c*"
+  // Exact 4096-state boundary: 4000 'a' + 91 'b' + 1 Match('c') + 1 Split + 2 top-level Save + 1 Accept = 4096
+  let pat_4096 = "a{1000}a{1000}a{1000}a{1000}b{91}c*"
   match @eval.compile_regex(pat_4096) {
     Ok(re) => {
       assert_true(
-        re.is_match(repeat_str("a", 4000) + repeat_str("b", 93) + "ccc"),
+        re.is_match(repeat_str("a", 4000) + repeat_str("b", 91) + "ccc"),
       )
-      assert_true(re.is_match(repeat_str("a", 4000) + repeat_str("b", 93)))
-      assert_false(re.is_match(repeat_str("a", 4000) + repeat_str("b", 92)))
+      assert_true(re.is_match(repeat_str("a", 4000) + repeat_str("b", 91)))
+      assert_false(re.is_match(repeat_str("a", 4000) + repeat_str("b", 90)))
     }
     Err(e) => fail("expected 4096-state pattern to compile, got: \{e}")
   }
+  // 4097 states exceeds MAX_NFA_STATES (4096)
+  assert_compile_err("a{1000}a{1000}a{1000}a{1000}b{92}c*")
   // Nullable star still uses (inner+)? construction for RE2 leftmost-first semantics
   assert_eq(@eval.regex_find("(a??)*", "a"), Ok(Some("")))
 
@@ -1212,4 +1214,293 @@ test "RE2 ungreedy flag (?U), (?-U), (?U:...), and combined flags" {
   assert_compile_err("(a)\\1")
   assert_compile_err("(?=a)a")
   assert_compile_err("(?!b)a")
+}
+
+///|
+fn slice_runes(input : String, span : (Int32, Int32)?) -> String? {
+  match span {
+    None => None
+    Some((s, e)) => {
+      let chars = input.to_array()
+      let buf = StringBuilder()
+      for i in s..<e {
+        buf.write_char(chars[i])
+      }
+      Some(buf.to_string())
+    }
+  }
+}
+
+///|
+fn find_submatch_strs(
+  pattern : String,
+  input : String,
+) -> Result[Array[String?]?, @eval.CueError] {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  match @eval.compile_regex_with_budget(pattern, budget) {
+    Err(e) => Err(e)
+    Ok(re) =>
+      match re.find_submatch_indices_with_budget(input, budget) {
+        Err(e) => Err(e)
+        Ok(None) => Ok(None)
+        Ok(Some(spans)) =>
+          Ok(Some(spans.map(fn(sp) { slice_runes(input, sp) })))
+      }
+  }
+}
+
+///|
+fn find_all_submatch_strs(
+  pattern : String,
+  input : String,
+  n : Int32,
+) -> Result[Array[Array[String?]], @eval.CueError] {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  match @eval.compile_regex_with_budget(pattern, budget) {
+    Err(e) => Err(e)
+    Ok(re) =>
+      match re.find_all_submatch_indices_with_budget(input, n, budget) {
+        Err(e) => Err(e)
+        Ok(matches) =>
+          Ok(matches.map(fn(m) { m.map(fn(sp) { slice_runes(input, sp) }) }))
+      }
+  }
+}
+
+///|
+test "PikeVM capturing groups, named groups, group_names, and flag scoping" {
+  let re = @eval.compile_regex("(?P<year>\\d{4})-(?P<month>\\d{2})-(\\d{2})").unwrap()
+  assert_eq(re.group_names(), [None, Some("year"), Some("month"), None])
+
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  assert_eq(
+    re.find_submatch_indices_with_budget("date: 2026-12-07!", budget),
+    Ok(Some([Some((6, 16)), Some((6, 10)), Some((11, 13)), Some((14, 16))])),
+  )
+  assert_eq(
+    re.find_submatch_indices_with_budget("no date here", budget),
+    Ok(None),
+  )
+
+  // Non-capturing (?:...) and flag groups (?i:...) / (?m) allocate no group IDs
+  let re_nc = @eval.compile_regex("(?:a)(?i:b)(?m)(c)(?P<last>d)").unwrap()
+  assert_eq(re_nc.group_names(), [None, None, Some("last")])
+  assert_eq(
+    re_nc.find_submatch_indices_with_budget("aBcd", budget),
+    Ok(Some([Some((0, 4)), Some((2, 3)), Some((3, 4))])),
+  )
+
+  // Nested groups get sequential 1-based outer-before-inner IDs
+  let re_nested = @eval.compile_regex("(?P<outer>(a)(?P<inner>b))").unwrap()
+  assert_eq(re_nested.group_names(), [None, Some("outer"), None, Some("inner")])
+  assert_eq(
+    re_nested.find_submatch_indices_with_budget("xxabyy", budget),
+    Ok(Some([Some((2, 4)), Some((2, 4)), Some((2, 3)), Some((3, 4))])),
+  )
+
+  // Flags inside (?P<name>...) are scoped and restored on ')'
+  assert_eq(
+    find_submatch_strs("(?P<g>(?i)a)b", "Ab"),
+    Ok(Some([Some("Ab"), Some("A")])),
+  )
+  assert_eq(find_submatch_strs("(?P<g>(?i)a)b", "AB"), Ok(None))
+  assert_eq(
+    find_submatch_strs("(?P<g>(?U)a+)a+", "aaa"),
+    Ok(Some([Some("aaa"), Some("a")])),
+  )
+
+  // Digits allowed in named capture group names per RE2
+  let re_digit_name = @eval.compile_regex("(?P<_1a>x+)").unwrap()
+  assert_eq(re_digit_name.group_names(), [None, Some("_1a")])
+  assert_eq(
+    re_digit_name.find_submatch_indices_with_budget("xxx", budget),
+    Ok(Some([Some((0, 3)), Some((0, 3))])),
+  )
+}
+
+///|
+test "PikeVM leftmost-first priority, optional/repeated groups, and Unicode rune indices" {
+  // Unmatched optional group vs matched empty group
+  assert_eq(
+    find_submatch_strs("(a)|(b)", "b"),
+    Ok(Some([Some("b"), None, Some("b")])),
+  )
+  assert_eq(
+    find_submatch_strs("(?P<first>a)(?P<second>b)?", "a"),
+    Ok(Some([Some("a"), Some("a"), None])),
+  )
+  assert_eq(
+    find_submatch_strs("(a?)(b)?", ""),
+    Ok(Some([Some(""), Some(""), None])),
+  )
+
+  // Leftmost-first alternation and (?U) ungreedy capture splits
+  assert_eq(
+    find_submatch_strs("(a|ab)(b|)", "ab"),
+    Ok(Some([Some("ab"), Some("a"), Some("b")])),
+  )
+  assert_eq(
+    find_submatch_strs("(ab|a)(b|)", "ab"),
+    Ok(Some([Some("ab"), Some("ab"), Some("")])),
+  )
+  assert_eq(
+    find_submatch_strs("(a+)(a+)", "aaa"),
+    Ok(Some([Some("aaa"), Some("aa"), Some("a")])),
+  )
+  assert_eq(
+    find_submatch_strs("(?U)(a+)(a+)", "aaa"),
+    Ok(Some([Some("aa"), Some("a"), Some("a")])),
+  )
+  assert_eq(
+    find_submatch_strs("(?U)(a*)(a*)", "aa"),
+    Ok(Some([Some(""), Some(""), Some("")])),
+  )
+
+  // Repeated groups: outer keeps last iteration, inner retains earlier iteration
+  assert_eq(find_submatch_strs("(a)*", "aba"), Ok(Some([Some("a"), Some("a")])))
+  assert_eq(find_submatch_strs("(a)*", "ba"), Ok(Some([Some(""), None])))
+  assert_eq(
+    find_submatch_strs("((a)|b)*", "ab"),
+    Ok(Some([Some("ab"), Some("b"), Some("a")])),
+  )
+  assert_eq(
+    find_submatch_strs("((a)?(b)?)*", "ba"),
+    Ok(Some([Some("ba"), Some("a"), Some("a"), Some("b")])),
+  )
+  assert_eq(find_submatch_strs("(a??)*", "a"), Ok(Some([Some(""), Some("")])))
+  assert_eq(find_submatch_strs("(a?)*", "a"), Ok(Some([Some("a"), Some("a")])))
+
+  // Unicode multi-byte / astral scalar rune indices (not UTF-8 bytes or UTF-16 units)
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let re_uni = @eval.compile_regex("🚀(?P<mid>[α-ω]+)世").unwrap()
+  assert_eq(
+    re_uni.find_submatch_indices_with_budget("hi 🚀αβγ世界", budget),
+    Ok(Some([Some((3, 8)), Some((4, 7))])),
+  )
+}
+
+///|
+test "PikeVM find_all_submatch_indices_with_budget matches Go RE2 allMatches" {
+  // n == 0 returns Ok([])
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let re_a_star = @eval.compile_regex("a*").unwrap()
+  assert_eq(
+    re_a_star.find_all_submatch_indices_with_budget("bab", 0, budget),
+    Ok([]),
+  )
+
+  // "a*" on "bab": ["", "a", ""] (empty match at 2 skipped immediately after non-empty [1,2], empty at 3 accepted)
+  assert_eq(
+    find_all_submatch_strs("a*", "bab", -1),
+    Ok([[Some("")], [Some("a")], [Some("")]]),
+  )
+  assert_eq(
+    find_all_submatch_strs("a*", "bab", 2),
+    Ok([[Some("")], [Some("a")]]),
+  )
+  assert_eq(
+    find_all_submatch_strs("a*", "ab", 2),
+    Ok([[Some("a")], [Some("")]]),
+  )
+  assert_eq(
+    find_all_submatch_strs("a*?", "bab", -1),
+    Ok([[Some("")], [Some("")], [Some("")], [Some("")]]),
+  )
+  assert_eq(
+    find_all_submatch_strs("a*|b", "ab", -1),
+    Ok([[Some("a")], [Some("")]]),
+  )
+
+  // Full-input anchors across iterations (^, $, (?m)^, \b)
+  assert_eq(find_all_submatch_strs("^a?", "aba", -1), Ok([[Some("a")]]))
+  assert_eq(find_all_submatch_strs("^a?", "ba", -1), Ok([[Some("")]]))
+  assert_eq(
+    find_all_submatch_strs("\\b\\w*", "ab cd", -1),
+    Ok([[Some("ab")], [Some("cd")]]),
+  )
+  assert_eq(find_all_submatch_strs("\\b\\w*", " a ", -1), Ok([[Some("a")]]))
+  assert_eq(
+    find_all_submatch_strs("(?m)^", "a\nb\n", -1),
+    Ok([[Some("")], [Some("")], [Some("")]]),
+  )
+  assert_eq(
+    find_all_submatch_strs("(?m)$", "a\nb", -1),
+    Ok([[Some("")], [Some("")]]),
+  )
+
+  // Named and positional submatches across multiple matches
+  assert_eq(
+    find_all_submatch_strs("(?P<k>\\w+)=(\\d+)", "a=1, b=22", -1),
+    Ok([
+      [Some("a=1"), Some("a"), Some("1")],
+      [Some("b=22"), Some("b"), Some("22")],
+    ]),
+  )
+  assert_eq(find_all_submatch_strs("z+", "abc", -1), Ok([]))
+}
+
+///|
+test "PikeVM validation, MAX_CAPTURE_GROUPS, ReDoS immunity, and EvalBudget enforcement" {
+  // Invalid named capture groups
+  assert_eq(@eval.compile_regex("(?P<>a)"), Err("invalid named capture group"))
+  assert_eq(
+    @eval.compile_regex("(?P<a-b>a)"),
+    Err("invalid named capture group"),
+  )
+  assert_eq(
+    @eval.compile_regex("(?P<a b>a)"),
+    Err("invalid named capture group"),
+  )
+  assert_eq(
+    @eval.compile_regex("(?P<é>a)"),
+    Err("invalid named capture group"),
+  )
+  assert_eq(@eval.compile_regex("(?P<abc"), Err("invalid named capture group"))
+  assert_eq(@eval.compile_regex("(?P=a)"), Err("invalid named capture group"))
+  assert_eq(@eval.compile_regex("(?P)"), Err("invalid named capture group"))
+
+  // MAX_CAPTURE_GROUPS = 64 boundary
+  let ok_64 = repeat_str("(a)", 64)
+  let re_64 = @eval.compile_regex(ok_64).unwrap()
+  assert_eq(re_64.group_names().length(), 65)
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let res_64 = re_64
+    .find_submatch_indices_with_budget(repeat_str("a", 64), budget)
+    .unwrap()
+    .unwrap()
+  assert_eq(res_64.length(), 65)
+  assert_eq(res_64[0], Some((0, 64)))
+  assert_eq(res_64[64], Some((63, 64)))
+  assert_compile_err(repeat_str("(a)", 65))
+
+  // Linear-time ReDoS immunity with captures
+  let re_redos = @eval.compile_regex("^(a+)+b$").unwrap()
+  assert_eq(
+    re_redos.find_submatch_indices_with_budget(
+      repeat_str("a", 120) + "!",
+      budget,
+    ),
+    Ok(None),
+  )
+
+  // EvalBudget enforcement on find_submatch_indices_with_budget & find_all_submatch_indices_with_budget
+  let re_ab = @eval.compile_regex("(a)+b").unwrap()
+  let tight_sub = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 4,
+  })
+  match re_ab.find_submatch_indices_with_budget("aaaaaaaaaab", tight_sub) {
+    Err(err) => assert_eq(err.kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit on find_submatch_indices_with_budget")
+  }
+  let tight_all = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 4,
+  })
+  match
+    re_ab.find_all_submatch_indices_with_budget("ab ab ab ab", -1, tight_all) {
+    Err(err) => assert_eq(err.kind, ResourceLimit)
+    Ok(_) =>
+      fail("expected ResourceLimit on find_all_submatch_indices_with_budget")
+  }
 }

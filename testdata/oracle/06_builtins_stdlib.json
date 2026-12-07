@@ -847,5 +847,63 @@
       "main.cue": "import (\n\t\"list\"\n\t\"net\"\n\t\"math\"\n)\n\nr: list.Range(5, 2, 1)\nip4: net.ToIP4(\"::ffff:10.0.0.1\")\njac: math.Jacobi(1, 2)\n"
     },
     "expected_error_paths": ["r", "ip4", "jac"]
+  },
+  {
+    "id": "s06_w12_regexp_capture_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"regexp\"\n\nfs1: regexp.FindSubmatch(\"a(x*)b(y|z)c\", \"-axxxbyc-\")\nfs2: regexp.FindSubmatch(\"a(x)?b\", \"ab\")\nfas: regexp.FindAllSubmatch(\"a(x*)b\", \"-ab-axxb-\", -1)\nfas1: regexp.FindAllSubmatch(\"a(x*)b\", \"-ab-axxb-\", 1)\nfns1: regexp.FindNamedSubmatch(\"(?P<k>[a-z]+)=(?P<v>[0-9]+)(?P<opt>x)?\", \"port=8080\")\nfns_empty: regexp.FindNamedSubmatch(\"x\", \"x\")\nfans: regexp.FindAllNamedSubmatch(\"(?P<k>[a-z])=(?P<v>[0-9])\", \"a=1 b=2\", -1)\nra1: regexp.ReplaceAll(\"a(x*)b\", \"-ab-axxb-\", \"${1}W$1$$\")\nra2: regexp.ReplaceAll(\"a(x*)b\", \"-ab-axxb-\", \"$1W\")\nra3: regexp.ReplaceAll(\"(?P<k>[a-z]+)=(?P<v>[0-9]+)\", \"a=1 b=22\", \"${v}:$k\")\nra4: regexp.ReplaceAll(\"(a)(b)?\", \"a ab\", \"${0}:${1}:${2}|\")\nra5: regexp.ReplaceAll(\"a\", \"a\", \"$!\")\n"
+    },
+    "expected_json": {
+      "fs1": ["axxxbyc", "xxx", "y"],
+      "fs2": ["ab", ""],
+      "fas": [["ab", ""], ["axxb", "xx"]],
+      "fas1": [["ab", ""]],
+      "fns1": {"k": "port", "opt": "", "v": "8080"},
+      "fns_empty": {},
+      "fans": [{"k": "a", "v": "1"}, {"k": "b", "v": "2"}],
+      "ra1": "-W$-xxWxx$-",
+      "ra2": "---",
+      "ra3": "1:a 22:b",
+      "ra4": "a:a:| ab:a:b|",
+      "ra5": "$!"
+    }
+  },
+  {
+    "id": "s06_w12_regexp_capture_nomatch_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"regexp\"\n\na: regexp.FindSubmatch(\"z(a)\", \"abc\")\nb: regexp.FindAllSubmatch(\"z(a)\", \"abc\", -1)\nc: regexp.FindNamedSubmatch(\"(?P<k>z)\", \"abc\")\nd: regexp.FindAllNamedSubmatch(\"(?P<k>z)\", \"abc\", -1)\ne: regexp.FindAllSubmatch(\"a\", \"a\", 0)\n"
+    },
+    "expected_error_paths": ["a", "b", "c", "d", "e"]
+  },
+  {
+    "id": "s06_w12_list_custom_cmp_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"list\"\n\n_uniq: [{k: 3, id: \"c\"}, {k: 1, id: \"a\"}, {k: 2, id: \"b\"}]\n_dups: [{k: 2, id: \"a\"}, {k: 1, id: \"b\"}, {k: 2, id: \"c\"}, {k: 1, id: \"d\"}]\n_scale: 10\n\nsorted_uniq: list.Sort(_uniq, {x: {}, y: {}, less: x.k * _scale < y.k * _scale})\nsorted_stable: list.SortStable(_dups, {x: {}, y: {}, less: x.k < y.k})\n#Desc: list.Comparer & {T: int, x: T, y: T, less: x > y}\ndesc_nums: list.Sort([3, 1, 4, 1, 5], #Desc)\nis_desc_true: list.IsSorted(desc_nums, #Desc)\nis_desc_false: list.IsSorted([1, 2, 3], #Desc)\n"
+    },
+    "expected_json": {
+      "sorted_uniq": [
+        {"k": 1, "id": "a"},
+        {"k": 2, "id": "b"},
+        {"k": 3, "id": "c"}
+      ],
+      "sorted_stable": [
+        {"k": 1, "id": "b"},
+        {"k": 1, "id": "d"},
+        {"k": 2, "id": "a"},
+        {"k": 2, "id": "c"}
+      ],
+      "desc_nums": [5, 4, 3, 1, 1],
+      "is_desc_true": true,
+      "is_desc_false": false
+    }
   }
 ]

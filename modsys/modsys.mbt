@@ -1240,7 +1240,8 @@ fn scan_dir_cue_files(
   fs : ModuleFs,
   dir : String,
   budget : LoadBudgetState,
-) -> Result[Array[LoadedFile], ModError] {
+  tags~ : Map[String, String?] = Map([]),
+) -> Result[(Array[LoadedFile], Bool), ModError] {
   match (fs.path_kind)(dir) {
     Err(e) => return Err(fs_err_to_mod_err(dir, e))
     Ok(SymlinkOrSpecial) =>
@@ -1267,6 +1268,7 @@ fn scan_dir_cue_files(
   }
   entries.sort()
   let out : Array[LoadedFile] = []
+  let mut saw_excluded = false
   for name in entries {
     if !should_scan_cue_entry(name) {
       continue
@@ -1297,12 +1299,17 @@ fn scan_dir_cue_files(
             return Err(mod_err(ParseError, fpath, e.message(), span=e.span()))
           Ok(f) => f
         }
-        out.push({ path: fpath, source, ast, })
+        match @eval.should_include_file_for_tags(ast, tags) {
+          Err(e) =>
+            return Err(mod_err(EvalError, fpath, e.message, span?=e.span))
+          Ok(true) => out.push({ path: fpath, source, ast, })
+          Ok(false) => saw_excluded = true
+        }
       }
       Ok(Dir) | Ok(Missing) => ()
     }
   }
-  Ok(out)
+  Ok((out, saw_excluded))
 }
 
 ///|
@@ -1389,14 +1396,25 @@ fn load_package_from_dir(
   explicit_pkg : String?,
   manifest : ModuleManifest?,
   budget : LoadBudgetState,
+  tags~ : Map[String, String?] = Map([]),
 ) -> Result[(String, Array[LoadedFile], String?), ModError] {
   match budget.charge_package(target_dir) {
     Err(e) => return Err(e)
     Ok(_) => ()
   }
-  let target_files = match scan_dir_cue_files(fs, target_dir, budget) {
+  let (target_files, saw_excluded) = match
+    scan_dir_cue_files(fs, target_dir, budget, tags~) {
     Err(e) => return Err(e)
-    Ok(fs_list) => fs_list
+    Ok(res) => res
+  }
+  if target_files.is_empty() && saw_excluded {
+    return Err(
+      mod_err(
+        EmptyPackage,
+        target_dir,
+        "build constraints exclude all CUE files in `\{target_dir}`",
+      ),
+    )
   }
   let selected_pkg = match
     select_package_name(target_dir, target_files, explicit_pkg, manifest) {
@@ -1428,9 +1446,10 @@ fn load_package_from_dir(
               let mut anc_dir = m.root_dir
               let anc_count = segs.length()
               for idx in 0..<anc_count {
-                let anc_files = match scan_dir_cue_files(fs, anc_dir, budget) {
+                let (anc_files, _) = match
+                  scan_dir_cue_files(fs, anc_dir, budget, tags~) {
                   Err(e) => return Err(e)
-                  Ok(fl) => fl
+                  Ok(res) => res
                 }
                 for lf in anc_files {
                   match lf.ast.package_clause {
@@ -1814,6 +1833,7 @@ priv struct DfsResolver {
   fs : ModuleFs
   manifest : ModuleManifest?
   budget : LoadBudgetState
+  tags : Map[String, String?]
   visiting : Array[DfsStackEntry]
   visited : Map[String, Bool]
   deps : Array[@eval.PackageUnit]
@@ -1908,6 +1928,7 @@ fn DfsResolver::resolve_file_list(
                 Some(pkg_name),
                 dep_manifest,
                 self.budget,
+                tags=self.tags,
               ) {
               Err(e) => return Err(e)
               Ok(res) => res
@@ -1938,12 +1959,13 @@ fn DfsResolver::resolve_file_list(
 ///|
 /// Resolves `target_dir` (and optional `pkg_name`) into a `ResolvedPackageGraph`
 /// with dependencies ordered topologically.
-pub fn resolve_package(
+pub fn resolve_package_with_tags(
   fs : ModuleFs,
   target_dir : String,
   pkg_name? : String,
   cwd~ : String = ".",
   limits? : ModLimits,
+  tags~ : Map[String, String?] = Map([]),
 ) -> Result[ResolvedPackageGraph, Array[ModError]] {
   let eff_limits = limits.unwrap_or(ModLimits::default())
   if contains_nul(target_dir) {
@@ -2017,7 +2039,7 @@ pub fn resolve_package(
   }
   let budget = LoadBudgetState::new(eff_limits)
   let (selected_pkg, root_files, base_import_opt) = match
-    load_package_from_dir(fs, abs_target, pkg_name, manifest, budget) {
+    load_package_from_dir(fs, abs_target, pkg_name, manifest, budget, tags~) {
     Err(e) => return Err([e])
     Ok(res) => res
   }
@@ -2041,6 +2063,7 @@ pub fn resolve_package(
     fs,
     manifest,
     budget,
+    tags,
     visiting,
     visited: Map([]),
     deps: [],
@@ -2052,12 +2075,26 @@ pub fn resolve_package(
 }
 
 ///|
-/// Resolves all package imports across pre-parsed `parsed_files`, returning
-/// `Ok([])` with zero filesystem calls when all imports are standard library packages.
-pub fn resolve_files_imports(
+/// Resolves `target_dir` (and optional `pkg_name`) into a `ResolvedPackageGraph`
+/// with dependencies ordered topologically.
+pub fn resolve_package(
+  fs : ModuleFs,
+  target_dir : String,
+  pkg_name? : String,
+  cwd~ : String = ".",
+  limits? : ModLimits,
+) -> Result[ResolvedPackageGraph, Array[ModError]] {
+  resolve_package_with_tags(fs, target_dir, pkg_name?, cwd~, limits?)
+}
+
+///|
+/// Resolves all package imports across pre-parsed `parsed_files` after applying
+/// file-level `@if(...)`/`@ignore()` build filters for `tags`.
+pub fn resolve_files_imports_with_tags(
   fs : ModuleFs,
   file_paths : Array[String],
   parsed_files : Array[@syntax.File],
+  tags : Map[String, String?],
   cwd~ : String = ".",
   limits? : ModLimits,
 ) -> Result[Array[@eval.PackageUnit], Array[ModError]] {
@@ -2077,6 +2114,11 @@ pub fn resolve_files_imports(
       file_paths[i]
     } else {
       "<file-\{i}>"
+    }
+    match @eval.should_include_file_for_tags(file, tags) {
+      Err(e) => return Err([mod_err(EvalError, fpath, e.message, span?=e.span)])
+      Ok(false) => continue
+      Ok(true) => ()
     }
     for imp in file.imports {
       for spec in imp.specs {
@@ -2130,8 +2172,8 @@ pub fn resolve_files_imports(
     Some(m) =>
       match relative_subpath_segments(m.root_dir, start_dir) {
         Some(segs) if !is_cue_mod_subpath(segs) =>
-          for file in parsed_files {
-            match file.package_clause {
+          for lf in loaded_inputs {
+            match lf.ast.package_clause {
               Some(pc) => {
                 let base = if segs.is_empty() {
                   m.import_prefix
@@ -2157,6 +2199,7 @@ pub fn resolve_files_imports(
     fs,
     manifest,
     budget,
+    tags,
     visiting,
     visited: Map([]),
     deps: [],
@@ -2165,6 +2208,26 @@ pub fn resolve_files_imports(
     Err(e) => Err([e])
     Ok(_) => Ok(resolver.deps)
   }
+}
+
+///|
+/// Resolves all package imports across pre-parsed `parsed_files`, returning
+/// `Ok([])` with zero filesystem calls when all imports are standard library packages.
+pub fn resolve_files_imports(
+  fs : ModuleFs,
+  file_paths : Array[String],
+  parsed_files : Array[@syntax.File],
+  cwd~ : String = ".",
+  limits? : ModLimits,
+) -> Result[Array[@eval.PackageUnit], Array[ModError]] {
+  resolve_files_imports_with_tags(
+    fs,
+    file_paths,
+    parsed_files,
+    Map([]),
+    cwd~,
+    limits?,
+  )
 }
 
 ///|
@@ -2184,7 +2247,14 @@ pub fn eval_package_with_config(
   }
   let eval_cfg = { ..config, limits: eff_limits.eval_limits, }
   let graph = match
-    resolve_package(fs, target_dir, pkg_name?, cwd~, limits=eff_limits) {
+    resolve_package_with_tags(
+      fs,
+      target_dir,
+      pkg_name?,
+      cwd~,
+      limits=eff_limits,
+      tags=config.tags,
+    ) {
     Err(errs) => return Err(errs)
     Ok(g) => g
   }

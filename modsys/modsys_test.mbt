@@ -623,3 +623,108 @@ test "modsys extra coverage: gen/usr vendoring, cue.mod symlinks, cwd/Windows pa
     Err(EvalError),
   )
 }
+
+///|
+test "wave 12: @if and @ignore file filtering across modsys packages" {
+  let build_fs = @modsys.MemoryFs::from_files([
+    ("cue.mod/module.cue", "module: \"example.com/buildtags\""),
+    ("dep/base.cue", "package dep\nbase: true\n"),
+    ("dep/prod.cue", "@if(prod && !debug)\npackage dep\nenv: \"prod\"\n"),
+    ("dep/ignored.cue", "@ignore()\npackage dep\nbad: 1 & 2\n"),
+    (
+      "app/main.cue",
+      (
+        #|package app
+        #|import "example.com/buildtags/dep"
+        #|out: dep
+      ),
+    ),
+    (
+      "app/staging.cue",
+      (
+        #|@if(staging || prod)
+        #|package app
+        #|active: true
+      ),
+    ),
+    ("onlyignored/a.cue", "@ignore()\npackage onlyignored\na: 1\n"),
+  ]).to_module_fs()
+  // Default (no tags): dep excludes prod & ignored, app excludes staging
+  let cfg_none = @builtins.default_eval_config()
+  let v_none = @modsys.eval_package_with_config(build_fs, "app", cfg_none).unwrap()
+  match v_none {
+    Struct(sv) => {
+      assert_eq(sv.fields.length(), 1)
+      assert_eq(sv.fields[0].name, "out")
+      match sv.fields[0].value {
+        Struct(dep_sv) => {
+          assert_eq(dep_sv.fields.length(), 1)
+          assert_eq(dep_sv.fields[0].name, "base")
+          assert_eq(dep_sv.fields[0].value, Bool(true))
+        }
+        _ => fail("expected dep Struct")
+      }
+    }
+    _ => fail("expected app Struct")
+  }
+  // With -t prod: both dep/prod.cue and app/staging.cue included
+  let tags_prod : Map[String, String?] = Map([])
+  tags_prod.set("prod", None)
+  let cfg_prod = @builtins.default_eval_config(tags=tags_prod)
+  let v_prod = @modsys.eval_package_with_config(build_fs, "app", cfg_prod).unwrap()
+  match v_prod {
+    Struct(sv) => {
+      assert_eq(sv.fields.length(), 2)
+      let mut saw_active = false
+      let mut saw_env = false
+      for f in sv.fields {
+        if f.name == "active" {
+          assert_eq(f.value, Bool(true))
+          saw_active = true
+        } else if f.name == "out" {
+          match f.value {
+            Struct(dep_sv) => {
+              assert_eq(dep_sv.fields.length(), 2)
+              for df in dep_sv.fields {
+                if df.name == "env" {
+                  assert_eq(df.value, String("prod"))
+                  saw_env = true
+                }
+              }
+            }
+            _ => fail("expected dep Struct")
+          }
+        }
+      }
+      assert_true(saw_active && saw_env)
+    }
+    _ => fail("expected app Struct")
+  }
+  // With -t prod -t debug: dep/prod.cue excluded again, app/staging.cue stays
+  let tags_pd : Map[String, String?] = Map([])
+  tags_pd.set("prod", None)
+  tags_pd.set("debug", None)
+  let cfg_pd = @builtins.default_eval_config(tags=tags_pd)
+  let v_pd = @modsys.eval_package_with_config(build_fs, "app", cfg_pd).unwrap()
+  match v_pd {
+    Struct(sv) => {
+      assert_eq(sv.fields.length(), 2)
+      for f in sv.fields {
+        if f.name == "active" {
+          assert_eq(f.value, Bool(true))
+        } else if f.name == "out" {
+          match f.value {
+            Struct(dep_sv) => assert_eq(dep_sv.fields.length(), 1)
+            _ => fail("expected dep Struct")
+          }
+        }
+      }
+    }
+    _ => fail("expected app Struct")
+  }
+  // Directory where all CUE files are excluded returns EmptyPackage
+  assert_eq(
+    @modsys.eval_package(build_fs, "onlyignored").map_err(fn(es) { es[0].kind }),
+    Err(EmptyPackage),
+  )
+}

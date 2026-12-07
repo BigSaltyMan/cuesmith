@@ -1255,18 +1255,20 @@ fn resolve_cli_package(
   target : PackageTarget,
   cwd : String,
   mod_limits : @modsys.ModLimits,
+  tags~ : Map[String, String?] = Map([]),
 ) -> Result[@modsys.ResolvedPackageGraph, ModFailKind] {
   match check_target_dir_ready(mfs, target, cwd) {
     Err(msg) => return Err(DirectTargetIo(msg))
     Ok(_) => ()
   }
   match
-    @modsys.resolve_package(
+    @modsys.resolve_package_with_tags(
       mfs,
       target.dir_part,
       pkg_name?=target.pkg_qual,
       cwd~,
       limits=mod_limits,
+      tags~,
     ) {
     Ok(graph) => Ok(graph)
     Err(errs) => Err(ModuleErrors(errs, mod_errors_exit_code(errs)))
@@ -1437,6 +1439,7 @@ fn resolve_explicit_cue_deps(
   cwd : String,
   limits : @eval.EvalLimits,
   byte_budget : ByteBudget,
+  tags~ : Map[String, String?] = Map([]),
 ) -> Result[Array[@eval.PackageUnit], Array[@modsys.ModError]] {
   match fs {
     None => Ok([])
@@ -1445,10 +1448,11 @@ fn resolve_explicit_cue_deps(
         Ok([])
       } else {
         let cue_paths = cue_loaded.map(fn(item) { item.spec.path })
-        @modsys.resolve_files_imports(
+        @modsys.resolve_files_imports_with_tags(
           mfs,
           cue_paths,
           cue_files,
+          tags,
           cwd~,
           limits=remaining_mod_limits(limits, byte_budget),
         )
@@ -1608,6 +1612,7 @@ fn run_eval_or_def(
           pkg,
           cwd,
           remaining_mod_limits(limits, byte_budget),
+          tags~,
         ) {
         Ok(g) => g
         Err(fail) => return exit_mod_fail(io, fail)
@@ -1638,7 +1643,15 @@ fn run_eval_or_def(
       }
       if parse_errs.is_empty() {
         match
-          resolve_explicit_cue_deps(fs, loaded, files, cwd, limits, byte_budget) {
+          resolve_explicit_cue_deps(
+            fs,
+            loaded,
+            files,
+            cwd,
+            limits,
+            byte_budget,
+            tags~,
+          ) {
           Ok(d) => deps = d
           Err(errs) =>
             return if write_mod_errors_stderr(io, errs) {
@@ -1833,6 +1846,7 @@ fn run_export(
           pkg,
           cwd,
           remaining_mod_limits(limits, byte_budget),
+          tags~,
         ) {
         Ok(g) => g
         Err(fail) => return exit_mod_fail(io, fail)
@@ -1882,7 +1896,13 @@ fn run_export(
       if parse_errs.is_empty() {
         match
           resolve_explicit_cue_deps(
-            fs, cue_loaded, cue_files, cwd, limits, byte_budget,
+            fs,
+            cue_loaded,
+            cue_files,
+            cwd,
+            limits,
+            byte_budget,
+            tags~,
           ) {
           Ok(d) => deps = d
           Err(errs) =>
@@ -3127,6 +3147,7 @@ fn run_vet(
           pkg,
           cwd,
           remaining_mod_limits(limits, byte_budget),
+          tags~,
         ) {
         Ok(graph) => {
           for lf in graph.root.files {
@@ -3426,7 +3447,13 @@ fn run_vet(
   if classified.pkg_target is None {
     match
       resolve_explicit_cue_deps(
-        fs, cue_loaded, cue_files, cwd, limits, byte_budget,
+        fs,
+        cue_loaded,
+        cue_files,
+        cwd,
+        limits,
+        byte_budget,
+        tags~,
       ) {
       Ok(d) => deps = d
       Err(errs) => {
