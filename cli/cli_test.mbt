@@ -4643,3 +4643,220 @@ test "cli vet & import-schema: end-to-end cross-document $ref/$dynamicRef and fa
   )
   assert_true(e_file_sec.stdout.to_string().contains("\"kind\":\"InvalidArg\""))
 }
+
+///|
+test "cli vet & import-schema: fail-closed invalid ECMA-262 regex escapes" {
+  let invalid_patterns : Array[String] = [
+    "^\\\\p{^L}+$", "^\\\\pL+$", "^\\\\p{Latin}+$", "^\\\\p{letter}+$", "^\\\\c1$",
+    "^\\\\p{Emoji}+$", "^[\\\\p{^L}]$", "^[\\\\p{letter}]$", "^[\\\\c1]$",
+  ]
+  let dialects : Array[String] = [
+    "https://json-schema.org/draft/2020-12/schema", "http://json-schema.org/draft-07/schema#",
+  ]
+  let sentinel = "#KeepMe: true\n"
+  for dialect in dialects {
+    for pat in invalid_patterns {
+      let pat_schema = "{\"$schema\":\"\{dialect}\",\"type\":\"string\",\"pattern\":\"\{pat}\"}"
+      let prop_schema = "{\"$schema\":\"\{dialect}\",\"type\":\"object\",\"patternProperties\":{\"\{pat}\":{\"type\":\"string\"}}}"
+      for
+        entry in [
+          ("pat.schema.json", pat_schema, "\"abc\""),
+          ("prop.schema.json", prop_schema, "{\"abc\":\"ok\"}"),
+        ] {
+        let (schema_name, schema_src, sample_data) = entry
+        let e_vet = MockEnv::new(files=[
+          (schema_name, schema_src),
+          ("data.json", sample_data),
+        ])
+        assert_eq(
+          @cli.run_cli(
+            [
+              "vet", "--schema-format", "json-schema", "--json", schema_name, "data.json",
+            ],
+            e_vet.io(),
+          ),
+          1,
+        )
+        let vet_out = e_vet.stdout.to_string()
+        let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+        assert_true(
+          @codec.validate_strict_json_with_budget(vet_out, budget) is Ok(_),
+        )
+        assert_true(vet_out.contains("\"ok\":false"))
+        assert_true(vet_out.contains("\"kind\":\"InvalidArg\""))
+        assert_eq(e_vet.stderr.to_string(), "")
+
+        let e_imp = MockEnv::new(files=[
+          (schema_name, schema_src),
+          ("out.cue", sentinel),
+        ])
+        assert_eq(
+          @cli.run_cli(
+            ["import-schema", "-o", "out.cue", schema_name],
+            e_imp.io(),
+          ),
+          1,
+        )
+        assert_eq(e_imp.writes.length(), 0)
+        assert_eq(e_imp.files.get("out.cue"), Some(sentinel))
+        assert_true(e_imp.stderr.to_string().length() > 0)
+      }
+    }
+  }
+}
+
+///|
+test "cli export-schema: fail-closed non-ECMA regex escapes" {
+  let sentinel = "{\"sentinel\":true}\n"
+  for
+    bad_cue in [
+      "#S: { a: =~\"\\\\Aabc\\\\z\" }\n", "#S: { a: =~\"\\\\p{^L}\" }\n", "#S: { a: =~\"\\\\pL\" }\n",
+      "#S: { a: =~\"[[:alpha:]]\" }\n", "#S: { a: =~\"^\\\\s$\" }\n", "#S: { a: =~\"^.$\" }\n",
+      "#S: { m: { [=~\"^a.b$\"]: int } }\n",
+    ] {
+    let e_exp = MockEnv::new(files=[
+      ("s.cue", bad_cue),
+      ("out.schema.json", sentinel),
+    ])
+    assert_eq(
+      @cli.run_cli(
+        ["export-schema", "-d", "#S", "-o", "out.schema.json", "s.cue"],
+        e_exp.io(),
+      ),
+      1,
+    )
+    assert_eq(e_exp.writes.length(), 0)
+    assert_eq(e_exp.files.get("out.schema.json"), Some(sentinel))
+    assert_true(e_exp.stderr.to_string().length() > 0)
+  }
+  match
+    @codec.export_json_schema("#S: { a: =~\"\\\\Aabc\\\\z\" }", def_name="#S") {
+    Ok(_) => fail("expected export_json_schema to reject \\A...\\z")
+    Err(errs) => assert_eq(errs[0].kind, InvalidArg)
+  }
+  // Portable RE2 regexes continue to export cleanly
+  let e_ok = MockEnv::new(files=[
+    ("ok.cue", "#S: { a: =~\"^[a-z0-9]+$\", m: { [=~\"^x_\"]: int } }\n"),
+  ])
+  assert_eq(@cli.run_cli(["export-schema", "-d", "#S", "ok.cue"], e_ok.io()), 0)
+  assert_true(e_ok.stdout.to_string().contains("\"pattern\": \"^[a-z0-9]+$\""))
+}
+
+///|
+test "wave5 ecmascript regex vet and import" {
+  let dialects : Array[String] = [
+    "https://json-schema.org/draft/2020-12/schema", "http://json-schema.org/draft-07/schema#",
+  ]
+  for dialect in dialects {
+    let cases : Array[(String, Array[String], Array[String])] = [
+      (
+        "{\"$schema\":\"\{dialect}\",\"type\":\"string\",\"pattern\":\"^\\\\p{Letter}+$\"}",
+        ["\"hello\"", "\"café\"", "\"αβ\""],
+        ["\"abc1\"", "\"\"", "\"hello!\""],
+      ),
+      (
+        "{\"$schema\":\"\{dialect}\",\"type\":\"string\",\"pattern\":\"^\\\\p{digit}+$\"}",
+        ["\"042\"", "\"9\""],
+        ["\"42a\"", "\"\""],
+      ),
+      (
+        "{\"$schema\":\"\{dialect}\",\"type\":\"string\",\"pattern\":\"^\\\\cC$\"}",
+        ["\"\\u0003\""],
+        ["\"C\"", "\"c\"", "\"\\u0004\""],
+      ),
+      (
+        "{\"$schema\":\"\{dialect}\",\"type\":\"string\",\"pattern\":\"^\\\\cc$\"}",
+        ["\"\\u0003\""],
+        ["\"C\"", "\"c\"", "\"\\u0004\""],
+      ),
+      (
+        "{\"$schema\":\"\{dialect}\",\"type\":\"string\",\"pattern\":\"^\\\\p{Script=Latin}+$\"}",
+        ["\"Hello\"", "\"café\""],
+        ["\"αβ\"", "\"123\""],
+      ),
+      (
+        "{\"$schema\":\"\{dialect}\",\"type\":\"string\",\"pattern\":\"^\\\\P{ASCII}+$\"}",
+        ["\"éα中\""],
+        ["\"a\"", "\"aé\"", "\"0\""],
+      ),
+      (
+        "{\"$schema\":\"\{dialect}\",\"type\":\"string\",\"pattern\":\"^[-\\\\p{Letter}]+$\"}",
+        ["\"foo-bar\"", "\"café-noir\"", "\"-\""],
+        ["\"foo_bar\"", "\"a1\""],
+      ),
+      (
+        "{\"$schema\":\"\{dialect}\",\"type\":\"object\",\"patternProperties\":{\"^\\\\p{Letter}+$\":{\"type\":\"integer\"},\"^\\\\p{digit}+$\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+        ["{\"alpha\":1,\"café\":2,\"42\":\"ok\"}"],
+        ["{\"alpha\":\"bad\"}", "{\"42\":99}", "{\"bad_key\":1}"],
+      ),
+      (
+        "{\"$schema\":\"\{dialect}\",\"type\":\"object\",\"patternProperties\":{\"^\\\\p{Letter}+$\":{\"type\":\"integer\"}}}",
+        ["{\"αβ\":1,\"café\":2,\"123\":\"hello\"}", "{\"123\":\"hello\"}"],
+        [
+          "{\"αβ\":\"bad\",\"123\":\"hello\"}", "{\"foo\":\"bad\",\"123\":\"hello\"}",
+        ],
+      ),
+    ]
+    for tc in cases {
+      let (schema_src, good_list, bad_list) = tc
+      let e_imp = MockEnv::new(files=[("schema.json", schema_src)])
+      assert_eq(@cli.run_cli(["import-schema", "schema.json"], e_imp.io()), 0)
+      let imported_cue = e_imp.stdout.to_string()
+      assert_true(imported_cue.contains("#Schema:"))
+      for good_data in good_list {
+        let e_v = MockEnv::new(files=[
+          ("schema.json", schema_src),
+          ("good.json", good_data),
+        ])
+        assert_eq(
+          @cli.run_cli(
+            [
+              "vet", "--schema-format", "json-schema", "schema.json", "good.json",
+            ],
+            e_v.io(),
+          ),
+          0,
+        )
+        let e_iv = MockEnv::new(files=[
+          ("imported.cue", imported_cue),
+          ("good.json", good_data),
+        ])
+        assert_eq(
+          @cli.run_cli(
+            ["vet", "-d", "#Schema", "imported.cue", "good.json"],
+            e_iv.io(),
+          ),
+          0,
+        )
+      }
+      for bad_data in bad_list {
+        let e_v = MockEnv::new(files=[
+          ("schema.json", schema_src),
+          ("bad.json", bad_data),
+        ])
+        assert_eq(
+          @cli.run_cli(
+            [
+              "vet", "--schema-format", "json-schema", "--json", "schema.json", "bad.json",
+            ],
+            e_v.io(),
+          ),
+          1,
+        )
+        assert_true(e_v.stdout.to_string().contains("\"ok\":false"))
+        let e_iv = MockEnv::new(files=[
+          ("imported.cue", imported_cue),
+          ("bad.json", bad_data),
+        ])
+        assert_eq(
+          @cli.run_cli(
+            ["vet", "-d", "#Schema", "--json", "imported.cue", "bad.json"],
+            e_iv.io(),
+          ),
+          1,
+        )
+        assert_true(e_iv.stdout.to_string().contains("\"ok\":false"))
+      }
+    }
+  }
+}

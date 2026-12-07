@@ -522,7 +522,13 @@ test "import_json_schema fails closed on unsupported keywords, invalid ranges, a
     ("{\"pattern\":\"(?i)abc\"}", ["pattern"]),
     ("{\"pattern\":\"\\\\Aabc\\\\z\"}", ["pattern"]),
     ("{\"pattern\":\"\\\\u{1F600}\"}", ["pattern"]),
-    ("{\"pattern\":\"\\\\p{L}\"}", ["pattern"]),
+    ("{\"pattern\":\"\\\\p{^L}\"}", ["pattern"]),
+    ("{\"pattern\":\"\\\\pL\"}", ["pattern"]),
+    ("{\"pattern\":\"\\\\p{Latin}\"}", ["pattern"]),
+    ("{\"pattern\":\"\\\\p{letter}\"}", ["pattern"]),
+    ("{\"pattern\":\"\\\\p{Digit}\"}", ["pattern"]),
+    ("{\"pattern\":\"\\\\c1\"}", ["pattern"]),
+    ("{\"pattern\":\"\\\\p{Emoji}\"}", ["pattern"]),
     ("{\"pattern\":\"[[:alpha:]]\"}", ["pattern"]),
   ]
   for tc in bad_keywords {
@@ -5676,6 +5682,176 @@ test "Wave 4 Draft 2020-12 $vocabulary validation and fail-closed security check
     match @codec.vet_json_schema_with_config(unmapped, "{}", cfg) {
       Err(errs) => assert_eq(errs[0].kind, InvalidArg)
       Ok(_) => fail("expected InvalidArg in vet for unmapped URI: \{unmapped}")
+    }
+  }
+}
+
+///|
+test "ECMA-262 /u Unicode property and control escapes across import and direct vet" {
+  // 1. `pattern` with General Category, Script/sc, Cased_Letter, Assigned, ASCII, \cC/\cc, and [...]
+  let p_letter = "{\"type\":\"string\",\"pattern\":\"^\\\\p{Letter}+$\"}"
+  assert_both_accept(p_letter, "\"abcΑβγ\"")
+  assert_both_reject(p_letter, "\"123\"")
+  assert_both_reject(p_letter, "\"\"")
+
+  let p_digit = "{\"type\":\"string\",\"pattern\":\"^\\\\p{digit}+$\"}"
+  assert_both_accept(p_digit, "\"01239\"")
+  assert_both_accept(p_digit, "\"٠١٢\"")
+  assert_both_reject(p_digit, "\"abc\"")
+
+  let p_gc_punct = "{\"type\":\"string\",\"pattern\":\"^\\\\p{gc=Punctuation}$\"}"
+  assert_both_accept(p_gc_punct, "\"!\"")
+  assert_both_accept(p_gc_punct, "\"—\"")
+  assert_both_reject(p_gc_punct, "\"a\"")
+
+  let p_sc_latin = "{\"type\":\"string\",\"pattern\":\"^\\\\p{Script=Latin}+$\"}"
+  assert_both_accept(p_sc_latin, "\"Cafeé\"")
+  assert_both_reject(p_sc_latin, "\"αβγ\"")
+
+  let p_sc_grek = "{\"type\":\"string\",\"pattern\":\"^\\\\p{sc=Grek}+$\"}"
+  assert_both_accept(p_sc_grek, "\"Αβγ\"")
+  assert_both_reject(p_sc_grek, "\"abc\"")
+
+  let p_cased = "{\"type\":\"string\",\"pattern\":\"^\\\\p{Cased_Letter}+$\"}"
+  assert_both_accept(p_cased, "\"Aaǅ\"")
+  assert_both_reject(p_cased, "\"中\"")
+  assert_both_reject(p_cased, "\"1\"")
+
+  let p_not_lc = "{\"type\":\"string\",\"pattern\":\"^\\\\P{LC}$\"}"
+  assert_both_accept(p_not_lc, "\"中\"")
+  assert_both_accept(p_not_lc, "\"1\"")
+  assert_both_reject(p_not_lc, "\"a\"")
+  assert_both_reject(p_not_lc, "\"A\"")
+
+  let p_assigned = "{\"type\":\"string\",\"pattern\":\"^\\\\p{Assigned}$\"}"
+  assert_both_accept(p_assigned, "\"a\"")
+  assert_both_accept(p_assigned, "\"中\"")
+  assert_both_reject(p_assigned, "\"\\uffff\"")
+
+  let p_unassigned = "{\"type\":\"string\",\"pattern\":\"^\\\\P{Assigned}$\"}"
+  assert_both_accept(p_unassigned, "\"\\uffff\"")
+  assert_both_reject(p_unassigned, "\"a\"")
+
+  let p_not_ascii = "{\"type\":\"string\",\"pattern\":\"^\\\\P{ASCII}$\"}"
+  assert_both_accept(p_not_ascii, "\"é\"")
+  assert_both_reject(p_not_ascii, "\"a\"")
+
+  let p_ctrl = "{\"type\":\"string\",\"pattern\":\"^\\\\cC\\\\cc$\"}"
+  assert_both_accept(p_ctrl, "\"\\u0003\\u0003\"")
+  assert_both_reject(p_ctrl, "\"cc\"")
+
+  // 2. Character classes containing ECMA-262 /u escapes
+  let p_class_props = "{\"type\":\"string\",\"pattern\":\"^[\\\\p{Letter}\\\\p{digit}_]+$\"}"
+  assert_both_accept(p_class_props, "\"abc_123_α\"")
+  assert_both_reject(p_class_props, "\"a-b\"")
+
+  let p_class_lc = "{\"type\":\"string\",\"pattern\":\"^[^\\\\p{Cased_Letter}]$\"}"
+  assert_both_accept(p_class_lc, "\"1\"")
+  assert_both_accept(p_class_lc, "\"中\"")
+  assert_both_reject(p_class_lc, "\"a\"")
+
+  let p_class_ctrl = "{\"type\":\"string\",\"pattern\":\"^[\\\\cA-\\\\cZ]$\"}"
+  assert_both_accept(p_class_ctrl, "\"\\u0001\"")
+  assert_both_accept(p_class_ctrl, "\"\\u001a\"")
+  assert_both_reject(p_class_ctrl, "\" \"")
+
+  let p_class_dash = "{\"type\":\"string\",\"pattern\":\"^[\\\\p{digit}-]+$\"}"
+  assert_both_accept(p_class_dash, "\"1-2\"")
+  assert_both_reject(p_class_dash, "\"a\"")
+
+  // 3. `patternProperties` using ECMA-262 /u escapes
+  let s_pat_props =
+    #|{
+    #|  "type": "object",
+    #|  "patternProperties": {
+    #|    "^\\p{Script=Latin}+$": { "type": "integer" },
+    #|    "^\\p{sc=Grek}+$": { "type": "string" },
+    #|    "^[\\cA\\p{digit}]$": { "type": "boolean" }
+    #|  },
+    #|  "additionalProperties": false
+    #|}
+  assert_both_accept(
+    s_pat_props, "{\"abc\": 1, \"αβ\": \"ok\", \"\\u0001\": true, \"7\": false}",
+  )
+  assert_both_reject(s_pat_props, "{\"abc\": \"not_int\"}")
+  assert_both_reject(s_pat_props, "{\"αβ\": 42}")
+  assert_both_reject(s_pat_props, "{\"\\u0001\": 1}")
+  assert_both_reject(s_pat_props, "{\"!\": 1}")
+
+  // 3b. Mixed-key `patternProperties` (open object, non-matching digit keys allow string)
+  for
+    dialect in [
+      "https://json-schema.org/draft/2020-12/schema", "http://json-schema.org/draft-07/schema#",
+    ] {
+    let s_mixed = "{\"$schema\":\"\{dialect}\",\"type\":\"object\",\"patternProperties\":{\"^\\\\p{Letter}+$\":{\"type\":\"integer\"}}}"
+    assert_both_accept(
+      s_mixed, "{\"αβ\": 1, \"café\": 2, \"123\": \"hello\"}",
+    )
+    assert_both_accept(s_mixed, "{\"123\": \"hello\"}")
+    assert_both_reject(s_mixed, "{\"αβ\": \"bad\", \"123\": \"hello\"}")
+    assert_both_reject(s_mixed, "{\"foo\": \"bad\", \"123\": \"hello\"}")
+  }
+
+  // 4. Invalid ECMA-262 /u escapes fail closed with InvalidArg on both import and direct vet
+  let cfg = @eval.EvalConfig::default()
+  let invalid_patterns = [
+    "\\\\p{^L}", "\\\\pL", "\\\\p", "\\\\p{}", "\\\\p{L", "\\\\p{Latin}", "\\\\p{Grek}",
+    "\\\\p{letter}", "\\\\p{Digit}", "\\\\p{Emoji}", "\\\\p{scx=Latn}", "\\\\p{Script_Extensions=Latin}",
+    "\\\\p{gc=ASCII}", "\\\\p{gc=Assigned}", "\\\\p{gc=L=M}", "\\\\c", "\\\\c1",
+    "\\\\c_", "[\\\\c_]", "[\\\\p{L}-a]", "[a-\\\\p{L}]", "[\\\\p{L}--a]", "[a\\\\P{LC}]",
+  ]
+  for pat in invalid_patterns {
+    let s1 = "{\"type\":\"string\",\"pattern\":\"\{pat}\"}"
+    match @codec.import_json_schema(s1) {
+      Ok(cue) =>
+        fail("expected InvalidArg on import for `\{pat}`, got:\n\{cue}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path, ["pattern"])
+      }
+    }
+    match @codec.vet_json_schema_with_config(s1, "\"x\"", cfg) {
+      Ok(_) => fail("expected InvalidArg on direct vet for `\{pat}`")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path, ["pattern"])
+      }
+    }
+    let s_pp = "{\"type\":\"object\",\"patternProperties\":{\"" +
+      pat +
+      "\":{\"type\":\"string\"}}}"
+    match @codec.import_json_schema(s_pp) {
+      Ok(cue) =>
+        fail(
+          "expected InvalidArg on patternProperties import for `\{pat}`, got:\n\{cue}",
+        )
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path[0], "patternProperties")
+      }
+    }
+    match @codec.vet_json_schema_with_config(s_pp, "{}", cfg) {
+      Ok(_) =>
+        fail("expected InvalidArg on patternProperties direct vet for `\{pat}`")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path[0], "patternProperties")
+      }
+    }
+  }
+
+  // 5. Export path remains strict: \p, \P stay rejected on export_json_schema
+  for
+    src in [
+      "#S: { a: =~\"\\\\p{Greek}\" }", "#S: { a: =~\"\\\\P{ASCII}\" }", "#S: { a: =~\"[\\\\p{L}]\" }",
+      "#S: { a: =~\"\\\\P{Cn}\" }",
+    ] {
+    match @codec.export_json_schema_with_config(src, cfg, def_name="#S") {
+      Ok(j) => fail("expected InvalidArg on export for `\{src}`, got \{j}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].path, ["a"])
+      }
     }
   }
 }

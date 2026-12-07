@@ -369,3 +369,80 @@ test "Wave 4 built-in meta-schemas lookup, zero-byte-charge, budget limits, and 
     }
   }
 }
+
+///|
+test "ECMA-262 /u regex lowering, class rules, script aliases, and export strictness" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+
+  // 1. Exact lowered RE2 output for General Categories, Scripts, binary props, and \c
+  let cases = [
+    ("\\p{Letter}", "\\p{L}"),
+    ("\\p{digit}", "\\p{Nd}"),
+    ("\\p{gc=Punctuation}", "\\p{P}"),
+    ("\\p{General_Category=Decimal_Number}", "\\p{Nd}"),
+    ("\\p{Script=Latin}", "\\p{Latin}"),
+    ("\\p{sc=Grek}", "\\p{Greek}"),
+    ("\\p{sc=Hani}", "\\p{Han}"),
+    ("\\p{sc=Zyyy}", "\\p{Common}"),
+    ("\\p{sc=Zinh}", "\\p{Inherited}"),
+    ("\\p{sc=Qaai}", "\\p{Inherited}"),
+    ("\\p{sc=Qaac}", "\\p{Coptic}"),
+    ("\\p{sc=Plrd}", "\\p{Miao}"),
+    ("\\p{Cased_Letter}", "(?:\\p{Lu}|\\p{Ll}|\\p{Lt})"),
+    ("\\p{gc=LC}", "(?:\\p{Lu}|\\p{Ll}|\\p{Lt})"),
+    ("\\P{LC}", "[^\\p{Lu}\\p{Ll}\\p{Lt}]"),
+    ("[\\p{LC}]", "[\\p{Lu}\\p{Ll}\\p{Lt}]"),
+    ("[^\\p{Cased_Letter}0-9]", "[^\\p{Lu}\\p{Ll}\\p{Lt}0-9]"),
+    ("\\p{Assigned}", "\\P{Cn}"),
+    ("\\P{Assigned}", "\\p{Cn}"),
+    ("\\p{ASCII}", "[[:ascii:]]"),
+    ("\\P{ASCII}", "[[:^ascii:]]"),
+    ("[\\p{ASCII}]", "[[:ascii:]]"),
+    ("[\\P{ASCII}]", "[[:^ascii:]]"),
+    ("\\p{Any}", "\\p{Any}"),
+    ("\\cA", "\\x01"),
+    ("\\cC", "\\x03"),
+    ("\\cc", "\\x03"),
+    ("\\cZ", "\\x1a"),
+    ("\\cz", "\\x1a"),
+    ("[\\cA-\\cZ]", "[\\x01-\\x1a]"),
+    ("[a\\p{digit}\\cC]", "[a\\p{Nd}\\x03]"),
+  ]
+  for tc in cases {
+    let (raw, expected) = tc
+    let lowered = import_portable_regex(raw, ["pattern"], budget)
+    assert_eq(lowered, expected)
+  }
+
+  // 2. Invalid ECMA-262 /u escapes fail closed with InvalidArg
+  let bad_import = [
+    "\\p{^L}", "\\pL", "\\p", "\\p{}", "\\p{L", "\\p{Latin}", "\\p{Grek}", "\\p{letter}",
+    "\\p{Digit}", "\\p{Emoji}", "\\p{scx=Latn}", "\\p{Script_Extensions=Latin}",
+    "\\p{gc=ASCII}", "\\p{gc=Assigned}", "\\p{gc=L=M}", "\\p{sc=latin}", "\\c", "\\c1",
+    "\\c_", "[\\c_]", "[\\p{L}-a]", "[a-\\p{L}]", "[\\p{L}--a]", "[a\\P{LC}]",
+  ]
+  for raw in bad_import {
+    let mut got_err = false
+    try {
+      let _ = import_portable_regex(raw, ["pattern"], budget)
+    } catch {
+      SchemaError(err) => {
+        assert_eq(err.kind, InvalidArg)
+        got_err = true
+      }
+    }
+    assert_true(got_err)
+  }
+
+  // 3. Export validation keeps \p, \P, \c strictly rejected
+  for raw in ["\\p{L}", "\\P{L}", "\\p{Greek}", "[\\p{L}]", "\\cC", "[\\cC]"] {
+    let mut got_err = false
+    validate_export_portable_regex(raw, ["a"], budget) catch {
+      SchemaError(err) => {
+        assert_eq(err.kind, InvalidArg)
+        got_err = true
+      }
+    }
+    assert_true(got_err)
+  }
+}

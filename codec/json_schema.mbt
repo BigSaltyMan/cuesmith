@@ -990,14 +990,476 @@ fn detect_dialect_uri(
 }
 
 ///|
+fn hex_digit_lower(n : Int32) -> Char {
+  if n < 10 {
+    (n + '0'.to_int()).to_char().unwrap()
+  } else {
+    (n - 10 + 'a'.to_int()).to_char().unwrap()
+  }
+}
+
+///|
+fn lower_ecma_control_escape(
+  chars : Array[Char],
+  idx : Int32,
+  pat : String,
+  path : Array[String],
+  span : @syntax.Span?,
+) -> (String, Int32) raise SchemaError {
+  if idx + 2 >= chars.length() {
+    raise_schema_err(
+      path,
+      InvalidArg,
+      "incomplete control escape `\\c` in regex `\{pat}`",
+      span?,
+    )
+  }
+  let ch = chars[idx + 2]
+  if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+    raise_schema_err(
+      path,
+      InvalidArg,
+      "invalid ECMA-262 control escape `\\c\{ch}` in regex `\{pat}` (expected ASCII letter A-Z or a-z)",
+      span?,
+    )
+  }
+  let code = ch.to_int() % 32
+  let hi = hex_digit_lower(code / 16)
+  let lo = hex_digit_lower(code % 16)
+  ("\\x\{hi}\{lo}", idx + 3)
+}
+
+///|
+fn ecma_general_category_to_re2(name : String) -> String? {
+  match name {
+    "C" | "Other" => Some("C")
+    "Cc" | "Control" | "cntrl" => Some("Cc")
+    "Cf" | "Format" => Some("Cf")
+    "Cn" | "Unassigned" => Some("Cn")
+    "Co" | "Private_Use" => Some("Co")
+    "Cs" | "Surrogate" => Some("Cs")
+    "L" | "Letter" => Some("L")
+    "Ll" | "Lowercase_Letter" => Some("Ll")
+    "Lm" | "Modifier_Letter" => Some("Lm")
+    "Lo" | "Other_Letter" => Some("Lo")
+    "Lt" | "Titlecase_Letter" => Some("Lt")
+    "Lu" | "Uppercase_Letter" => Some("Lu")
+    "LC" | "Cased_Letter" => Some("LC")
+    "M" | "Mark" | "Combining_Mark" => Some("M")
+    "Mc" | "Spacing_Mark" => Some("Mc")
+    "Me" | "Enclosing_Mark" => Some("Me")
+    "Mn" | "Nonspacing_Mark" => Some("Mn")
+    "N" | "Number" => Some("N")
+    "Nd" | "Decimal_Number" | "digit" => Some("Nd")
+    "Nl" | "Letter_Number" => Some("Nl")
+    "No" | "Other_Number" => Some("No")
+    "P" | "Punctuation" | "punct" => Some("P")
+    "Pc" | "Connector_Punctuation" => Some("Pc")
+    "Pd" | "Dash_Punctuation" => Some("Pd")
+    "Pe" | "Close_Punctuation" => Some("Pe")
+    "Pf" | "Final_Punctuation" => Some("Pf")
+    "Pi" | "Initial_Punctuation" => Some("Pi")
+    "Po" | "Other_Punctuation" => Some("Po")
+    "Ps" | "Open_Punctuation" => Some("Ps")
+    "S" | "Symbol" => Some("S")
+    "Sc" | "Currency_Symbol" => Some("Sc")
+    "Sk" | "Modifier_Symbol" => Some("Sk")
+    "Sm" | "Math_Symbol" => Some("Sm")
+    "So" | "Other_Symbol" => Some("So")
+    "Z" | "Separator" => Some("Z")
+    "Zl" | "Line_Separator" => Some("Zl")
+    "Zp" | "Paragraph_Separator" => Some("Zp")
+    "Zs" | "Space_Separator" => Some("Zs")
+    _ => None
+  }
+}
+
+///|
+fn ecma_script_to_re2(name : String) -> String? {
+  match name {
+    "Adlam" | "Adlm" => Some("Adlam")
+    "Ahom" => Some("Ahom")
+    "Anatolian_Hieroglyphs" | "Hluw" => Some("Anatolian_Hieroglyphs")
+    "Arabic" | "Arab" => Some("Arabic")
+    "Armenian" | "Armn" => Some("Armenian")
+    "Avestan" | "Avst" => Some("Avestan")
+    "Balinese" | "Bali" => Some("Balinese")
+    "Bamum" | "Bamu" => Some("Bamum")
+    "Bassa_Vah" | "Bass" => Some("Bassa_Vah")
+    "Batak" | "Batk" => Some("Batak")
+    "Bengali" | "Beng" => Some("Bengali")
+    "Bhaiksuki" | "Bhks" => Some("Bhaiksuki")
+    "Bopomofo" | "Bopo" => Some("Bopomofo")
+    "Brahmi" | "Brah" => Some("Brahmi")
+    "Braille" | "Brai" => Some("Braille")
+    "Buginese" | "Bugi" => Some("Buginese")
+    "Buhid" | "Buhd" => Some("Buhid")
+    "Canadian_Aboriginal" | "Cans" => Some("Canadian_Aboriginal")
+    "Carian" | "Cari" => Some("Carian")
+    "Caucasian_Albanian" | "Aghb" => Some("Caucasian_Albanian")
+    "Chakma" | "Cakm" => Some("Chakma")
+    "Cham" => Some("Cham")
+    "Cherokee" | "Cher" => Some("Cherokee")
+    "Chorasmian" | "Chrs" => Some("Chorasmian")
+    "Common" | "Zyyy" => Some("Common")
+    "Coptic" | "Copt" | "Qaac" => Some("Coptic")
+    "Cuneiform" | "Xsux" => Some("Cuneiform")
+    "Cypriot" | "Cprt" => Some("Cypriot")
+    "Cypro_Minoan" | "Cpmn" => Some("Cypro_Minoan")
+    "Cyrillic" | "Cyrl" => Some("Cyrillic")
+    "Deseret" | "Dsrt" => Some("Deseret")
+    "Devanagari" | "Deva" => Some("Devanagari")
+    "Dives_Akuru" | "Diak" => Some("Dives_Akuru")
+    "Dogra" | "Dogr" => Some("Dogra")
+    "Duployan" | "Dupl" => Some("Duployan")
+    "Egyptian_Hieroglyphs" | "Egyp" => Some("Egyptian_Hieroglyphs")
+    "Elbasan" | "Elba" => Some("Elbasan")
+    "Elymaic" | "Elym" => Some("Elymaic")
+    "Ethiopic" | "Ethi" => Some("Ethiopic")
+    "Garay" | "Gara" => Some("Garay")
+    "Georgian" | "Geor" => Some("Georgian")
+    "Glagolitic" | "Glag" => Some("Glagolitic")
+    "Gothic" | "Goth" => Some("Gothic")
+    "Grantha" | "Gran" => Some("Grantha")
+    "Greek" | "Grek" => Some("Greek")
+    "Gujarati" | "Gujr" => Some("Gujarati")
+    "Gunjala_Gondi" | "Gong" => Some("Gunjala_Gondi")
+    "Gurmukhi" | "Guru" => Some("Gurmukhi")
+    "Gurung_Khema" | "Gukh" => Some("Gurung_Khema")
+    "Han" | "Hani" => Some("Han")
+    "Hangul" | "Hang" => Some("Hangul")
+    "Hanifi_Rohingya" | "Rohg" => Some("Hanifi_Rohingya")
+    "Hanunoo" | "Hano" => Some("Hanunoo")
+    "Hatran" | "Hatr" => Some("Hatran")
+    "Hebrew" | "Hebr" => Some("Hebrew")
+    "Hiragana" | "Hira" => Some("Hiragana")
+    "Imperial_Aramaic" | "Armi" => Some("Imperial_Aramaic")
+    "Inherited" | "Qaai" | "Zinh" => Some("Inherited")
+    "Inscriptional_Pahlavi" | "Phli" => Some("Inscriptional_Pahlavi")
+    "Inscriptional_Parthian" | "Prti" => Some("Inscriptional_Parthian")
+    "Javanese" | "Java" => Some("Javanese")
+    "Kaithi" | "Kthi" => Some("Kaithi")
+    "Kannada" | "Knda" => Some("Kannada")
+    "Katakana" | "Kana" => Some("Katakana")
+    "Kawi" => Some("Kawi")
+    "Kayah_Li" | "Kali" => Some("Kayah_Li")
+    "Kharoshthi" | "Khar" => Some("Kharoshthi")
+    "Khitan_Small_Script" | "Kits" => Some("Khitan_Small_Script")
+    "Khmer" | "Khmr" => Some("Khmer")
+    "Khojki" | "Khoj" => Some("Khojki")
+    "Khudawadi" | "Sind" => Some("Khudawadi")
+    "Kirat_Rai" | "Krai" => Some("Kirat_Rai")
+    "Lao" | "Laoo" => Some("Lao")
+    "Latin" | "Latn" => Some("Latin")
+    "Lepcha" | "Lepc" => Some("Lepcha")
+    "Limbu" | "Limb" => Some("Limbu")
+    "Linear_A" | "Lina" => Some("Linear_A")
+    "Linear_B" | "Linb" => Some("Linear_B")
+    "Lisu" => Some("Lisu")
+    "Lycian" | "Lyci" => Some("Lycian")
+    "Lydian" | "Lydi" => Some("Lydian")
+    "Mahajani" | "Mahj" => Some("Mahajani")
+    "Makasar" | "Maka" => Some("Makasar")
+    "Malayalam" | "Mlym" => Some("Malayalam")
+    "Mandaic" | "Mand" => Some("Mandaic")
+    "Manichaean" | "Mani" => Some("Manichaean")
+    "Marchen" | "Marc" => Some("Marchen")
+    "Masaram_Gondi" | "Gonm" => Some("Masaram_Gondi")
+    "Medefaidrin" | "Medf" => Some("Medefaidrin")
+    "Meetei_Mayek" | "Mtei" => Some("Meetei_Mayek")
+    "Mende_Kikakui" | "Mend" => Some("Mende_Kikakui")
+    "Meroitic_Cursive" | "Merc" => Some("Meroitic_Cursive")
+    "Meroitic_Hieroglyphs" | "Mero" => Some("Meroitic_Hieroglyphs")
+    "Miao" | "Plrd" => Some("Miao")
+    "Modi" => Some("Modi")
+    "Mongolian" | "Mong" => Some("Mongolian")
+    "Mro" | "Mroo" => Some("Mro")
+    "Multani" | "Mult" => Some("Multani")
+    "Myanmar" | "Mymr" => Some("Myanmar")
+    "Nabataean" | "Nbat" => Some("Nabataean")
+    "Nag_Mundari" | "Nagm" => Some("Nag_Mundari")
+    "Nandinagari" | "Nand" => Some("Nandinagari")
+    "New_Tai_Lue" | "Talu" => Some("New_Tai_Lue")
+    "Newa" => Some("Newa")
+    "Nko" | "Nkoo" => Some("Nko")
+    "Nushu" | "Nshu" => Some("Nushu")
+    "Nyiakeng_Puachue_Hmong" | "Hmnp" => Some("Nyiakeng_Puachue_Hmong")
+    "Ogham" | "Ogam" => Some("Ogham")
+    "Ol_Chiki" | "Olck" => Some("Ol_Chiki")
+    "Ol_Onal" | "Onao" => Some("Ol_Onal")
+    "Old_Hungarian" | "Hung" => Some("Old_Hungarian")
+    "Old_Italic" | "Ital" => Some("Old_Italic")
+    "Old_North_Arabian" | "Narb" => Some("Old_North_Arabian")
+    "Old_Permic" | "Perm" => Some("Old_Permic")
+    "Old_Persian" | "Xpeo" => Some("Old_Persian")
+    "Old_Sogdian" | "Sogo" => Some("Old_Sogdian")
+    "Old_South_Arabian" | "Sarb" => Some("Old_South_Arabian")
+    "Old_Turkic" | "Orkh" => Some("Old_Turkic")
+    "Old_Uyghur" | "Ougr" => Some("Old_Uyghur")
+    "Oriya" | "Orya" => Some("Oriya")
+    "Osage" | "Osge" => Some("Osage")
+    "Osmanya" | "Osma" => Some("Osmanya")
+    "Pahawh_Hmong" | "Hmng" => Some("Pahawh_Hmong")
+    "Palmyrene" | "Palm" => Some("Palmyrene")
+    "Pau_Cin_Hau" | "Pauc" => Some("Pau_Cin_Hau")
+    "Phags_Pa" | "Phag" => Some("Phags_Pa")
+    "Phoenician" | "Phnx" => Some("Phoenician")
+    "Psalter_Pahlavi" | "Phlp" => Some("Psalter_Pahlavi")
+    "Rejang" | "Rjng" => Some("Rejang")
+    "Runic" | "Runr" => Some("Runic")
+    "Samaritan" | "Samr" => Some("Samaritan")
+    "Saurashtra" | "Saur" => Some("Saurashtra")
+    "Sharada" | "Shrd" => Some("Sharada")
+    "Shavian" | "Shaw" => Some("Shavian")
+    "Siddham" | "Sidd" => Some("Siddham")
+    "SignWriting" | "Sgnw" => Some("SignWriting")
+    "Sinhala" | "Sinh" => Some("Sinhala")
+    "Sogdian" | "Sogd" => Some("Sogdian")
+    "Sora_Sompeng" | "Sora" => Some("Sora_Sompeng")
+    "Soyombo" | "Soyo" => Some("Soyombo")
+    "Sundanese" | "Sund" => Some("Sundanese")
+    "Sunuwar" | "Sunu" => Some("Sunuwar")
+    "Syloti_Nagri" | "Sylo" => Some("Syloti_Nagri")
+    "Syriac" | "Syrc" => Some("Syriac")
+    "Tagalog" | "Tglg" => Some("Tagalog")
+    "Tagbanwa" | "Tagb" => Some("Tagbanwa")
+    "Tai_Le" | "Tale" => Some("Tai_Le")
+    "Tai_Tham" | "Lana" => Some("Tai_Tham")
+    "Tai_Viet" | "Tavt" => Some("Tai_Viet")
+    "Takri" | "Takr" => Some("Takri")
+    "Tamil" | "Taml" => Some("Tamil")
+    "Tangsa" | "Tnsa" => Some("Tangsa")
+    "Tangut" | "Tang" => Some("Tangut")
+    "Telugu" | "Telu" => Some("Telugu")
+    "Thaana" | "Thaa" => Some("Thaana")
+    "Thai" => Some("Thai")
+    "Tibetan" | "Tibt" => Some("Tibetan")
+    "Tifinagh" | "Tfng" => Some("Tifinagh")
+    "Tirhuta" | "Tirh" => Some("Tirhuta")
+    "Todhri" | "Todr" => Some("Todhri")
+    "Toto" => Some("Toto")
+    "Tulu_Tigalari" | "Tutg" => Some("Tulu_Tigalari")
+    "Ugaritic" | "Ugar" => Some("Ugaritic")
+    "Unknown" | "Zzzz" => Some("Unknown")
+    "Vai" | "Vaii" => Some("Vai")
+    "Vithkuqi" | "Vith" => Some("Vithkuqi")
+    "Wancho" | "Wcho" => Some("Wancho")
+    "Warang_Citi" | "Wara" => Some("Warang_Citi")
+    "Yezidi" | "Yezi" => Some("Yezidi")
+    "Yi" | "Yiii" => Some("Yi")
+    "Zanabazar_Square" | "Zanb" => Some("Zanabazar_Square")
+    _ => None
+  }
+}
+
+///|
+fn format_ecma_unicode_property_re2(
+  canon : String,
+  is_neg : Bool,
+  in_class : Bool,
+  pat : String,
+  path : Array[String],
+  span : @syntax.Span?,
+) -> String raise SchemaError {
+  if canon == "LC" {
+    if is_neg && in_class {
+      raise_schema_err(
+        path,
+        InvalidArg,
+        "negated compound Unicode property `\\P{LC}` / `\\P{Cased_Letter}` inside character class in regex `\{pat}` is not supported",
+        span?,
+      )
+      ""
+    } else if is_neg {
+      "[^\\p{Lu}\\p{Ll}\\p{Lt}]"
+    } else if in_class {
+      "\\p{Lu}\\p{Ll}\\p{Lt}"
+    } else {
+      "(?:\\p{Lu}|\\p{Ll}|\\p{Lt})"
+    }
+  } else if canon == "Assigned" {
+    if is_neg {
+      "\\p{Cn}"
+    } else {
+      "\\P{Cn}"
+    }
+  } else if canon == "ASCII" {
+    if is_neg && in_class {
+      "[:^ascii:]"
+    } else if is_neg {
+      "[[:^ascii:]]"
+    } else if in_class {
+      "[:ascii:]"
+    } else {
+      "[[:ascii:]]"
+    }
+  } else if is_neg {
+    "\\P{\{canon}}"
+  } else {
+    "\\p{\{canon}}"
+  }
+}
+
+///|
+fn lower_ecma_unicode_property_escape(
+  chars : Array[Char],
+  idx : Int32,
+  is_neg : Bool,
+  in_class : Bool,
+  pat : String,
+  path : Array[String],
+  budget : @eval.EvalBudget,
+  span : @syntax.Span?,
+) -> (String, Int32) raise SchemaError {
+  let len = chars.length()
+  let esc_ch = if is_neg { 'P' } else { 'p' }
+  if idx + 2 >= len || chars[idx + 2] != '{' {
+    raise_schema_err(
+      path,
+      InvalidArg,
+      "invalid ECMA-262 Unicode property escape `\\\{esc_ch}` without `{...}` in regex `\{pat}`",
+      span?,
+    )
+  }
+  let buf = StringBuilder()
+  let mut j = idx + 3
+  let mut closed = false
+  while j < len {
+    match budget.consume_step() {
+      Err(e) =>
+        raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let ch = chars[j]
+    if ch == '}' {
+      closed = true
+      j += 1
+      break
+    }
+    buf.write_char(ch)
+    j += 1
+  }
+  if !closed {
+    raise_schema_err(
+      path,
+      InvalidArg,
+      "unclosed Unicode property escape `\\\{esc_ch}{...` in regex `\{pat}`",
+      span?,
+    )
+  }
+  let inner = buf.to_string()
+  if inner.is_empty() || inner.has_prefix("^") {
+    raise_schema_err(
+      path,
+      InvalidArg,
+      "invalid ECMA-262 Unicode property escape `\\\{esc_ch}{\{inner}}` in regex `\{pat}`",
+      span?,
+    )
+  }
+  let inner_chars = inner.to_array()
+  let mut eq_idx = -1
+  let mut eq_count = 0
+  for k in 0..<inner_chars.length() {
+    if inner_chars[k] == '=' {
+      eq_count += 1
+      if eq_idx < 0 {
+        eq_idx = k
+      }
+    }
+  }
+  if eq_count > 1 {
+    raise_schema_err(
+      path,
+      InvalidArg,
+      "invalid ECMA-262 Unicode property escape `\\\{esc_ch}{\{inner}}` in regex `\{pat}`",
+      span?,
+    )
+  }
+  let canon = if eq_count == 1 {
+    let key_buf = StringBuilder()
+    for k in 0..<eq_idx {
+      key_buf.write_char(inner_chars[k])
+    }
+    let val_buf = StringBuilder()
+    for k in (eq_idx + 1)..<inner_chars.length() {
+      val_buf.write_char(inner_chars[k])
+    }
+    let key = key_buf.to_string()
+    let value = val_buf.to_string()
+    match key {
+      "General_Category" | "gc" =>
+        match ecma_general_category_to_re2(value) {
+          Some(c) => c
+          None => {
+            raise_schema_err(
+              path,
+              InvalidArg,
+              "unsupported ECMA-262 General_Category `\{value}` in regex `\{pat}`",
+              span?,
+            )
+            ""
+          }
+        }
+      "Script" | "sc" =>
+        match ecma_script_to_re2(value) {
+          Some(c) => c
+          None => {
+            raise_schema_err(
+              path,
+              InvalidArg,
+              "unsupported ECMA-262 Script `\{value}` in regex `\{pat}`",
+              span?,
+            )
+            ""
+          }
+        }
+      _ => {
+        raise_schema_err(
+          path,
+          InvalidArg,
+          "unsupported ECMA-262 Unicode property key `\{key}` in regex `\{pat}`",
+          span?,
+        )
+        ""
+      }
+    }
+  } else {
+    match inner {
+      "ASCII" => "ASCII"
+      "Any" => "Any"
+      "Assigned" => "Assigned"
+      _ =>
+        match ecma_general_category_to_re2(inner) {
+          Some(c) => c
+          None => {
+            raise_schema_err(
+              path,
+              InvalidArg,
+              "unsupported ECMA-262 Unicode property `\\\{esc_ch}{\{inner}}` in regex `\{pat}`",
+              span?,
+            )
+            ""
+          }
+        }
+    }
+  }
+  let lowered = format_ecma_unicode_property_re2(
+    canon, is_neg, in_class, pat, path, span,
+  )
+  (lowered, j)
+}
+
+///|
 /// Validates a regex pattern against the verified ECMAScript / RE2 common
 /// subset and compiles it with CueSmith's linear-time regex engine.
 ///
 /// When `for_import` is `true` (ECMAScript -> RE2), unescaped `.` outside
-/// `[...]` is rewritten to `[^\n\r\u2028\u2029]` and `\s`/`\S` are rewritten
-/// to the exact ECMAScript whitespace character class so both engines have
-/// identical match sets. When `for_import` is `false` (RE2 -> ECMAScript),
-/// raw `.` outside `[...]` and `\s`/`\S` fail closed with `InvalidArg`.
+/// `[...]` is rewritten to `[^\n\r\u2028\u2029]`, `\s`/`\S` are rewritten to
+/// the exact ECMAScript whitespace character class, and ECMA-262 `/u` escapes
+/// (`\cA`-`\cz` and `\p{...}`/`\P{...}`) are validated and lowered to RE2 so
+/// both engines have identical match sets. When `for_import` is `false`
+/// (RE2 -> ECMAScript), raw `.` outside `[...]`, `\s`/`\S`, `\p`/`\P`, and
+/// `\c` fail closed with `InvalidArg`.
 fn validate_or_rewrite_portable_regex(
   pat : String,
   for_import : Bool,
@@ -1077,18 +1539,66 @@ fn validate_or_rewrite_portable_regex(
           )
         }
         match esc {
-          'p'
-          | 'P'
-          | 'c'
-          | 'A'
-          | 'z'
-          | 'Z'
-          | 'a'
-          | 'b'
-          | 'B'
-          | 'Q'
-          | 'E'
-          | 'C' =>
+          'p' | 'P' =>
+            if !for_import {
+              raise_schema_err(
+                path,
+                InvalidArg,
+                "non-portable escape `\\\{esc}` inside character class in regex `\{pat}`",
+                span?,
+              )
+            } else {
+              let (re2_frag, next_i) = lower_ecma_unicode_property_escape(
+                chars,
+                i,
+                esc == 'P',
+                true,
+                pat,
+                path,
+                budget,
+                span,
+              )
+              let next_is_range_dash = next_i < len &&
+                chars[next_i] == '-' &&
+                next_i + 1 < len &&
+                chars[next_i + 1] != ']'
+              if class_pending_range_dash || next_is_range_dash {
+                raise_schema_err(
+                  path,
+                  InvalidArg,
+                  "`\\\{esc}{...}` cannot be used as a range endpoint inside character class in regex `\{pat}`",
+                  span?,
+                )
+              }
+              out.write_string(re2_frag)
+              class_prev_atom = false
+              class_pending_range_dash = false
+              i = next_i
+              continue
+            }
+          'c' =>
+            if !for_import {
+              raise_schema_err(
+                path,
+                InvalidArg,
+                "non-portable escape `\\\{esc}` inside character class in regex `\{pat}`",
+                span?,
+              )
+            } else {
+              let (re2_frag, next_i) = lower_ecma_control_escape(
+                chars, i, pat, path, span,
+              )
+              if class_pending_range_dash {
+                class_pending_range_dash = false
+                class_prev_atom = false
+              } else {
+                class_prev_atom = true
+              }
+              out.write_string(re2_frag)
+              i = next_i
+              continue
+            }
+          'A' | 'z' | 'Z' | 'a' | 'b' | 'B' | 'Q' | 'E' | 'C' =>
             raise_schema_err(
               path,
               InvalidArg,
@@ -1274,7 +1784,46 @@ fn validate_or_rewrite_portable_regex(
         )
       }
       match esc {
-        'k' | 'p' | 'P' | 'c' | 'A' | 'z' | 'Z' | 'a' | 'Q' | 'E' | 'C' =>
+        'p' | 'P' =>
+          if !for_import {
+            raise_schema_err(
+              path,
+              InvalidArg,
+              "non-portable regex escape `\\\{esc}` in pattern `\{pat}`",
+              span?,
+            )
+          } else {
+            let (re2_frag, next_i) = lower_ecma_unicode_property_escape(
+              chars,
+              i,
+              esc == 'P',
+              false,
+              pat,
+              path,
+              budget,
+              span,
+            )
+            out.write_string(re2_frag)
+            i = next_i
+            continue
+          }
+        'c' =>
+          if !for_import {
+            raise_schema_err(
+              path,
+              InvalidArg,
+              "non-portable regex escape `\\\{esc}` in pattern `\{pat}`",
+              span?,
+            )
+          } else {
+            let (re2_frag, next_i) = lower_ecma_control_escape(
+              chars, i, pat, path, span,
+            )
+            out.write_string(re2_frag)
+            i = next_i
+            continue
+          }
+        'k' | 'A' | 'z' | 'Z' | 'a' | 'Q' | 'E' | 'C' =>
           raise_schema_err(
             path,
             InvalidArg,

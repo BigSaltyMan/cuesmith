@@ -2637,8 +2637,287 @@ def test_schema_resource_maps(binary: Path, tmp: Path) -> None:
     _verify_cross_doc_resmap_e2e(binary, res_dir, ok_data)
 
 
+def test_regex_fail_closed(binary: Path, tmp: Path) -> None:
+    regex_dir = tmp / "regex_fail_closed"
+    regex_dir.mkdir()
+    sentinel = b"#Sentinel: true\n"
+    sentinel_json = b'{"sentinel":true}\n'
+
+    invalid_patterns = [
+        r"^\p{^L}+$",
+        r"^\pL+$",
+        r"^\p{Latin}+$",
+        r"^\p{letter}+$",
+        r"^\c1$",
+        r"^\p{Emoji}+$",
+        r"^[\p{^L}]$",
+        r"^[\p{letter}]$",
+        r"^[\c1]$",
+    ]
+    dialects = [
+        "https://json-schema.org/draft/2020-12/schema",
+        "http://json-schema.org/draft-07/schema#",
+    ]
+
+    sample_str = regex_dir / "sample_str.json"
+    sample_str.write_bytes(b'"abc"\n')
+    sample_obj = regex_dir / "sample_obj.json"
+    sample_obj.write_bytes(b'{"abc": "ok"}\n')
+    out_cue = regex_dir / "out.cue"
+
+    for d_idx, dialect in enumerate(dialects):
+        for p_idx, pat in enumerate(invalid_patterns):
+            for kind, schema_obj, data_file in [
+                (
+                    "pattern",
+                    {"$schema": dialect, "type": "string", "pattern": pat},
+                    sample_str,
+                ),
+                (
+                    "patternProperties",
+                    {
+                        "$schema": dialect,
+                        "type": "object",
+                        "patternProperties": {pat: {"type": "string"}},
+                    },
+                    sample_obj,
+                ),
+            ]:
+                sch = regex_dir / f"bad_{d_idx}_{p_idx}_{kind}.schema.json"
+                sch.write_bytes(json.dumps(schema_obj).encode("utf-8"))
+
+                p_vet = run_cli(
+                    binary,
+                    ["vet", "--schema-format", "json-schema", "--json", str(sch), str(data_file)],
+                    cwd=regex_dir,
+                )
+                assert p_vet.returncode == 1, (
+                    f"{kind} {pat} ({dialect}): expected vet exit 1, got {p_vet.returncode}: {p_vet.stderr}"
+                )
+                assert p_vet.stderr == b"", p_vet.stderr
+                payload = json.loads(p_vet.stdout.decode("utf-8"))
+                assert payload["ok"] is False, payload
+                assert payload["errors"][0]["kind"] == "InvalidArg", payload
+
+                out_cue.write_bytes(sentinel)
+                p_imp = run_cli(
+                    binary,
+                    ["import-schema", "-o", str(out_cue), str(sch)],
+                    cwd=regex_dir,
+                )
+                assert p_imp.returncode == 1, (
+                    f"{kind} {pat} ({dialect}): expected import-schema exit 1, got {p_imp.returncode}"
+                )
+                assert len(p_imp.stderr) > 0, p_imp.stderr
+                assert out_cue.read_bytes() == sentinel, "import-schema clobbered -o target"
+                _assert_no_cuesmith_temp_files(regex_dir, f"import-schema fail {kind}")
+
+    # export-schema regression: non-ECMA RE2 escapes must still fail closed
+    out_exp = regex_dir / "out.schema.json"
+    for e_idx, bad_cue in enumerate(
+        [
+            b'#S: { a: =~"\\\\Aabc\\\\z" }\n',
+            b'#S: { a: =~"\\\\p{^L}" }\n',
+            b'#S: { a: =~"\\\\pL" }\n',
+            b'#S: { a: =~"[[:alpha:]]" }\n',
+            b'#S: { a: =~"^\\\\s$" }\n',
+            b'#S: { a: =~"^.$" }\n',
+            b'#S: { m: { [=~"^a.b$"]: int } }\n',
+        ]
+    ):
+        cue_file = regex_dir / f"bad_exp_{e_idx}.cue"
+        cue_file.write_bytes(bad_cue)
+        out_exp.write_bytes(sentinel_json)
+        p_exp = run_cli(
+            binary,
+            ["export-schema", "-d", "#S", "-o", str(out_exp), str(cue_file)],
+            cwd=regex_dir,
+        )
+        assert p_exp.returncode == 1, (
+            f"export-schema bad_exp_{e_idx}: expected exit 1, got {p_exp.returncode}"
+        )
+        assert len(p_exp.stderr) > 0, p_exp.stderr
+        assert out_exp.read_bytes() == sentinel_json, "export-schema clobbered -o target"
+        _assert_no_cuesmith_temp_files(regex_dir, f"export-schema fail {e_idx}")
+
+    ok_exp_cue = regex_dir / "ok_exp.cue"
+    ok_exp_cue.write_bytes(b'#S: { a: =~"^[a-z0-9]+$", m: { [=~"^x_"]: int } }\n')
+    p_exp_ok = run_cli(
+        binary,
+        ["export-schema", "-d", "#S", str(ok_exp_cue)],
+        cwd=regex_dir,
+    )
+    assert p_exp_ok.returncode == 0, p_exp_ok.stderr
+    assert b'"pattern": "^[a-z0-9]+$"' in p_exp_ok.stdout, p_exp_ok.stdout
+
+
+def wave5_ecmascript_regex_e2e_checks(cuesmith_exe: Path | str) -> None:
+    exe = Path(cuesmith_exe)
+    dialects = [
+        ("d2020", "https://json-schema.org/draft/2020-12/schema"),
+        ("d07", "http://json-schema.org/draft-07/schema#"),
+    ]
+    positive_specs = [
+        (
+            "letter",
+            lambda d: {"$schema": d, "type": "string", "pattern": r"^\p{Letter}+$"},
+            ["hello", "café", "αβ"],
+            ["abc1", "", "hello!"],
+        ),
+        (
+            "digit",
+            lambda d: {"$schema": d, "type": "string", "pattern": r"^\p{digit}+$"},
+            ["042", "9"],
+            ["42a", ""],
+        ),
+        (
+            "ctrl_upper",
+            lambda d: {"$schema": d, "type": "string", "pattern": r"^\cC$"},
+            ["\u0003"],
+            ["C", "c", "\u0004"],
+        ),
+        (
+            "ctrl_lower",
+            lambda d: {"$schema": d, "type": "string", "pattern": r"^\cc$"},
+            ["\u0003"],
+            ["C", "c", "\u0004"],
+        ),
+        (
+            "not_ascii",
+            lambda d: {"$schema": d, "type": "string", "pattern": r"^\P{ASCII}+$"},
+            ["éα中"],
+            ["a", "aé", "0"],
+        ),
+        (
+            "script_latin",
+            lambda d: {"$schema": d, "type": "string", "pattern": r"^\p{Script=Latin}+$"},
+            ["Hello", "café"],
+            ["αβ", "123"],
+        ),
+        (
+            "class_letter",
+            lambda d: {"$schema": d, "type": "string", "pattern": r"^[-\p{Letter}]+$"},
+            ["foo-bar", "café-noir", "-"],
+            ["foo_bar", "a1"],
+        ),
+        (
+            "pattern_props",
+            lambda d: {
+                "$schema": d,
+                "type": "object",
+                "patternProperties": {
+                    r"^\p{Letter}+$": {"type": "integer"},
+                    r"^\p{digit}+$": {"type": "string"},
+                },
+                "additionalProperties": False,
+            },
+            [{"alpha": 1, "café": 2, "42": "ok"}],
+            [{"alpha": "bad"}, {"42": 99}, {"bad_key": 1}],
+        ),
+        (
+            "pattern_props_mixed_open",
+            lambda d: {
+                "$schema": d,
+                "type": "object",
+                "patternProperties": {
+                    r"^\p{Letter}+$": {"type": "integer"},
+                },
+            },
+            [{"αβ": 1, "café": 2, "123": "hello"}, {"123": "hello"}],
+            [{"αβ": "bad", "123": "hello"}, {"foo": "bad", "123": "hello"}],
+        ),
+    ]
+    negative_patterns = [r"^\p{Latin}+$", r"^\p{letter}+$", r"^\c1$", r"^\p{^L}+$"]
+
+    with tempfile.TemporaryDirectory(prefix="cuesmith_wave5_regex_") as td:
+        wdir = Path(td)
+        for d_tag, dialect in dialects:
+            for name, make_schema, good_vals, bad_vals in positive_specs:
+                sch_file = wdir / f"{d_tag}_{name}.schema.json"
+                sch_file.write_bytes(
+                    json.dumps(make_schema(dialect), ensure_ascii=False).encode("utf-8")
+                )
+                p_imp = run_cli(exe, ["import-schema", str(sch_file)], cwd=wdir)
+                assert p_imp.returncode == 0, (
+                    f"{d_tag}/{name} import-schema failed: {p_imp.stderr}"
+                )
+                assert b"#Schema:" in p_imp.stdout, p_imp.stdout
+                cue_file = wdir / f"{d_tag}_{name}.cue"
+                cue_file.write_bytes(p_imp.stdout)
+
+                for g_idx, g_val in enumerate(good_vals):
+                    gf = wdir / f"{d_tag}_{name}_good_{g_idx}.json"
+                    gf.write_bytes(json.dumps(g_val, ensure_ascii=False).encode("utf-8"))
+                    p_dv = run_cli(
+                        exe,
+                        ["vet", "--schema-format", "json-schema", str(sch_file), str(gf)],
+                        cwd=wdir,
+                    )
+                    assert p_dv.returncode == 0, (
+                        f"{d_tag}/{name} direct vet rejected valid {g_val!r}: {p_dv.stderr}"
+                    )
+                    p_iv = run_cli(
+                        exe,
+                        ["vet", "-d", "#Schema", str(cue_file), str(gf)],
+                        cwd=wdir,
+                    )
+                    assert p_iv.returncode == 0, (
+                        f"{d_tag}/{name} imported vet rejected valid {g_val!r}: {p_iv.stderr}"
+                    )
+
+                for b_idx, b_val in enumerate(bad_vals):
+                    bf = wdir / f"{d_tag}_{name}_bad_{b_idx}.json"
+                    bf.write_bytes(json.dumps(b_val, ensure_ascii=False).encode("utf-8"))
+                    p_dv = run_cli(
+                        exe,
+                        ["vet", "--schema-format", "json-schema", "--json", str(sch_file), str(bf)],
+                        cwd=wdir,
+                    )
+                    assert p_dv.returncode == 1, (
+                        f"{d_tag}/{name} direct vet accepted invalid {b_val!r}"
+                    )
+                    assert json.loads(p_dv.stdout.decode("utf-8"))["ok"] is False
+                    p_iv = run_cli(
+                        exe,
+                        ["vet", "-d", "#Schema", "--json", str(cue_file), str(bf)],
+                        cwd=wdir,
+                    )
+                    assert p_iv.returncode == 1, (
+                        f"{d_tag}/{name} imported vet accepted invalid {b_val!r}"
+                    )
+                    assert json.loads(p_iv.stdout.decode("utf-8"))["ok"] is False
+
+            sample_str = wdir / f"{d_tag}_neg_str.json"
+            sample_str.write_bytes(b'"abc"\n')
+            sample_obj = wdir / f"{d_tag}_neg_obj.json"
+            sample_obj.write_bytes(b'{"abc":"ok"}\n')
+            for n_idx, npat in enumerate(negative_patterns):
+                for kind, obj, df in [
+                    ("pattern", {"$schema": dialect, "type": "string", "pattern": npat}, sample_str),
+                    (
+                        "patternProperties",
+                        {"$schema": dialect, "type": "object", "patternProperties": {npat: {"type": "string"}}},
+                        sample_obj,
+                    ),
+                ]:
+                    nsch = wdir / f"{d_tag}_neg_{n_idx}_{kind}.schema.json"
+                    nsch.write_bytes(json.dumps(obj).encode("utf-8"))
+                    p_nv = run_cli(
+                        exe,
+                        ["vet", "--schema-format", "json-schema", "--json", str(nsch), str(df)],
+                        cwd=wdir,
+                    )
+                    assert p_nv.returncode == 1, f"{d_tag} {kind} {npat} unexpectedly passed vet"
+                    assert json.loads(p_nv.stdout.decode("utf-8"))["errors"][0]["kind"] == "InvalidArg"
+                    p_ni = run_cli(exe, ["import-schema", str(nsch)], cwd=wdir)
+                    assert p_ni.returncode == 1, f"{d_tag} {kind} {npat} unexpectedly passed import-schema"
+                    assert len(p_ni.stderr) > 0
+    print("PASS wave5_ecmascript_regex_e2e_checks")
+
+
 def main() -> int:
     binary = build_native_cli()
+    exe = binary
     tests = [
         test_meta_and_usage,
         test_eval,
@@ -2654,12 +2933,14 @@ def main() -> int:
         test_graph_command,
         test_tags_and_direct_schema_vet,
         test_schema_resource_maps,
+        test_regex_fail_closed,
     ]
     with tempfile.TemporaryDirectory(prefix="cuesmith_cli_e2e_") as td:
         tmp = Path(td)
         for fn in tests:
             fn(binary, tmp)
             print(f"PASS {fn.__name__}")
+    wave5_ecmascript_regex_e2e_checks(binary)
     print(f"ALL {len(tests)} E2E TEST GROUPS PASSED ({binary})")
     return 0
 
