@@ -209,8 +209,13 @@ test "resolve_package & eval_package: multi-file, package selection, ancestor in
     ),
   ])
   let fs = mem.to_module_fs()
-  // Resolve with default package selection (dir basename `app` breaks tie over `extra`)
-  let graph = @modsys.resolve_package(fs, "/mod/app").unwrap()
+  // Direct directory resolution without `:pkg` must fail closed with AmbiguousPackage (matching cue v0.12.1)
+  assert_eq(
+    @modsys.resolve_package(fs, "/mod/app").map_err(fn(es) { es[0].kind }),
+    Err(AmbiguousPackage),
+  )
+  // Resolve with explicit `pkg_name="app"` (and confirm unqualified `import` still works when target dir also has `package extra`)
+  let graph = @modsys.resolve_package(fs, "/mod/app", pkg_name="app").unwrap()
   assert_eq(graph.root.pkg_name, "app")
   assert_eq(graph.root.import_path, Some("example.com/acme/app"))
   // Ancestor file comes before child file
@@ -225,8 +230,8 @@ test "resolve_package & eval_package: multi-file, package selection, ancestor in
   assert_eq(graph.deps[3].import_path, "vendor.org/lib")
   assert_eq(graph.deps[3].pkg_name, "vlib")
 
-  // Evaluate package
-  let val = @modsys.eval_package(fs, "/mod/app").unwrap()
+  // Evaluate package with explicit `pkg_name="app"` and also verify unqualified import of multi-pkg dir
+  let val = @modsys.eval_package(fs, "/mod/app", pkg_name="app").unwrap()
   assert_eq(lookup_field(val, "from_anc"), Some(String("from-root")))
   assert_eq(lookup_field(val, "m1"), Some(Int(11N)))
   assert_eq(lookup_field(val, "m2"), Some(Int(12N)))
@@ -235,6 +240,21 @@ test "resolve_package & eval_package: multi-file, package selection, ancestor in
     lookup_field(lookup_field(val, "cfg").unwrap(), "env"),
     Some(String("PROD")),
   )
+  let imp_multi_fs = @modsys.MemoryFs::from_files([
+    ("/m/cue.mod/module.cue", "module: \"example.com/app\""),
+    ("/m/alpha/a.cue", "package alpha\nx: 1"),
+    ("/m/alpha/b.cue", "package beta\ny: 2"),
+    (
+      "/m/caller/c.cue", "package caller\nimport \"example.com/app/alpha\"\nout: alpha.x",
+    ),
+  ]).to_module_fs()
+  assert_eq(
+    lookup_field(
+      @modsys.eval_package(imp_multi_fs, "/m/caller").unwrap(),
+      "out",
+    ),
+    Some(Int(1N)),
+  )
 
   // Explicit pkg_name selects `extra`
   let extra_val = @modsys.eval_package(fs, "/mod/app", pkg_name="extra").unwrap()
@@ -242,7 +262,10 @@ test "resolve_package & eval_package: multi-file, package selection, ancestor in
 
   // Expression evaluation on package
   let expr = @syntax.parse_expr("m1 + m2").unwrap()
-  assert_eq(@modsys.eval_package(fs, "/mod/app", expr~), Ok(Int(23N)))
+  assert_eq(
+    @modsys.eval_package(fs, "/mod/app", pkg_name="app", expr~),
+    Ok(Int(23N)),
+  )
 
   // AmbiguousPackage when directory basename doesn't match any package
   let ambig_fs = @modsys.MemoryFs::from_files([

@@ -426,8 +426,12 @@ test "modsys redteam: case-collision ambiguity and Windows separator/drive norma
   assert_eq(upper_g.root.pkg_name, "Foo")
   let lower_g = @modsys.resolve_package(case_fs, "mixed", pkg_name="foo").unwrap()
   assert_eq(lower_g.root.pkg_name, "foo")
-  // Directory basename `Foo` matches `package Foo` deterministically
-  let tie_g = @modsys.resolve_package(case_fs, "Foo").unwrap()
+  // Unqualified multi-package directory fails closed with AmbiguousPackage even when basename matches
+  assert_eq(
+    @modsys.resolve_package(case_fs, "Foo").map_err(fn(es) { es[0].kind }),
+    Err(AmbiguousPackage),
+  )
+  let tie_g = @modsys.resolve_package(case_fs, "Foo", pkg_name="Foo").unwrap()
   assert_eq(tie_g.root.pkg_name, "Foo")
 
   // 2. Windows drive-letter & backslash normalization edge cases
@@ -440,8 +444,13 @@ test "modsys redteam: case-collision ambiguity and Windows separator/drive norma
     ("C:\\repo\\app\\alt.cue", "package alt\nout: 99\n"),
   ]).to_module_fs()
 
-  // Mixed slashes + dotdot collapsing inside drive root
-  let g1 = @modsys.resolve_package(win_fs, "sub\\..\\app", cwd="C:\\repo").unwrap()
+  // Mixed slashes + dotdot collapsing inside drive root (with explicit `:pkg`)
+  let g1 = @modsys.resolve_package(
+    win_fs,
+    "sub\\..\\app",
+    pkg_name="app",
+    cwd="C:\\repo",
+  ).unwrap()
   assert_eq(g1.root.pkg_name, "app")
   assert_eq(g1.root.dir, "C:/repo/app")
 
@@ -449,6 +458,7 @@ test "modsys redteam: case-collision ambiguity and Windows separator/drive norma
   let g2 = @modsys.resolve_package(
     win_fs,
     "..\\..\\..\\repo\\app",
+    pkg_name="app",
     cwd="C:\\repo",
   ).unwrap()
   assert_eq(g2.root.dir, "C:/repo/app")

@@ -449,6 +449,34 @@ fn native_module_fs() -> @modsys.ModuleFs {
 }
 
 ///|
+fn native_read_bytes() -> (String, Int32) -> Result[Bytes, @modsys.FsError] {
+  fn(path : String, max_bytes : Int32) -> Result[Bytes, @modsys.FsError] {
+    if has_nul_byte(path) {
+      return Err(PathEscape("path contains NUL byte"))
+    }
+    let raw = cuesmith_read_file_nofollow(encode_utf8(path), max_bytes)
+    if raw.length() == 0 {
+      return Err(IoFailure("empty native I/O response"))
+    }
+    match raw[0].to_int() {
+      0 =>
+        if raw.length() == 1 {
+          Ok(b"")
+        } else {
+          Ok(
+            Bytes::from_array(
+              Array::makei(raw.length() - 1, fn(i) { raw[i + 1] }),
+            ),
+          )
+        }
+      1 => Err(NotFound(decode_error_msg(raw)))
+      2 => Err(map_too_large(max_bytes))
+      _ => Err(map_fs_io_failure(decode_error_msg(raw)))
+    }
+  }
+}
+
+///|
 fn main {
   cuesmith_init_stdio()
   let all_args = @env.args()
@@ -456,10 +484,11 @@ fn main {
   for i in 1..<all_args.length() {
     sub_args.push(all_args[i])
   }
-  let code = @cli.run_cli(
+  let code = @cli.run_cli_with_bytes(
     sub_args,
     native_cli_io(),
     fs=native_module_fs(),
+    read_bytes=native_read_bytes(),
     cwd=native_cwd(),
     lsp_stdio=native_lsp_stdio(),
   )

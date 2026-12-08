@@ -4626,8 +4626,15 @@ fn Evaluator::eval_struct_decls_raw(
         let dirty : Ref[Bool] = { val: false, }
         match
           self.expand_struct_comprehensions(
-            lookup_field_scope, scope, decls, scoped_decls, comp_errs, dirty, tracked_scopes,
+            lookup_field_scope,
+            scope,
+            decls,
+            scoped_decls,
+            comp_errs,
+            dirty,
+            tracked_scopes,
             reset_states,
+            self_field_depth=current_field_active_depth(self),
           ) {
           Err(limit_v) => {
             self.budget.leave_depth()
@@ -5736,7 +5743,13 @@ fn Evaluator::eval_list_expr(
       Comprehension(clauses, body_expr, _) =>
         match
           self.eval_list_comp_clauses(
-            scope, clauses, 0, body_expr, values, errs,
+            scope,
+            clauses,
+            0,
+            body_expr,
+            values,
+            errs,
+            self_field_depth=current_field_active_depth(self),
           ) {
           Err(limit_v) => return limit_v
           Ok(_) => ()
@@ -8633,26 +8646,12 @@ fn Evaluator::eval_binary(
           }
           Bytes(Bytes::from_array(out))
         }
-        (List(la), List(lb)) =>
-          if la.tail is Some(_) || lb.tail is Some(_) {
-            bottom_err(Incomplete, "cannot concatenate open lists", span~)
-          } else {
-            match
-              self.budget.check_output_bytes(
-                la.elems.length() + lb.elems.length(),
-              ) {
-              Err(e) => return bottom_err(ResourceLimit, e.message(), span~)
-              Ok(_) => ()
-            }
-            let out : Array[Value] = []
-            for elem in la.elems {
-              out.push(elem)
-            }
-            for elem in lb.elems {
-              out.push(elem)
-            }
-            List({ elems: out, tail: None, })
-          }
+        (List(_), List(_)) =>
+          bottom_err(
+            InvalidOp,
+            "addition of lists is superseded by list.Concat",
+            span~,
+          )
         _ =>
           bottom_err(
             if is_concrete_value(lhs) && is_concrete_value(rhs) {

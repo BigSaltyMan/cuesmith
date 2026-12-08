@@ -258,10 +258,49 @@ test "comprehension errors, cycle detection, and budget guardrails" {
   assert_true(bot_src.is_bottom())
   assert_eq(bot_src.errors()[0].kind, ValueConflict)
 
-  // Cycle in comprehension source
-  let cyc = @eval.eval_source("x: { for k, v in x { (k): v } }")
+  // Self-referential comprehension matches cue v0.12.1 semantics:
+  // empty/existing fields converge, while adding a brand-new field is rejected as CycleError,
+  // and mutual comprehension cycles still fail with CycleError.
+  let self_empty = @eval.eval_source("x: { for k, v in x { (k): v } }")
+  assert_false(self_empty.is_bottom())
+  match self_empty {
+    Struct(s) =>
+      match s.fields[0].value {
+        Struct(inner) => assert_eq(inner.fields.length(), 0)
+        _ => fail("expected empty struct for x")
+      }
+    _ => fail("expected struct for x")
+  }
+  let self_with_field = @eval.eval_source(
+    "x: { a: 1, for k, v in x { (k): v } }",
+  )
+  assert_false(self_with_field.is_bottom())
+  assert_eq(
+    lookup_regular_field(
+      lookup_regular_field(self_with_field, "x").unwrap(),
+      "a",
+    ),
+    Some(Int(1N)),
+  )
+  let self_new_field = @eval.eval_source(
+    "x: { a: 1, for k, v in x { if k == \"a\" { b: v + 1 } } }",
+  )
+  assert_true(self_new_field.is_bottom())
+  assert_eq(self_new_field.errors()[0].kind, CycleError)
+  let self_list = @eval.eval_source("x: [for v in x { v }]")
+  assert_eq(
+    lookup_regular_field(self_list, "x"),
+    Some(List({ elems: [], tail: None, })),
+  )
+  let cyc = @eval.eval_source(
+    "a: { for k, v in b { (k): v } }\nb: { for k, v in a { (k): v } }",
+  )
   assert_true(cyc.is_bottom())
   assert_eq(cyc.errors()[0].kind, CycleError)
+  let val_cyc = @eval.eval_source(
+    "x: { a: b, for k, v in x { (k): v } }\nb: x.a",
+  )
+  assert_true(val_cyc.is_bottom())
 
   // Cartesian explosion hits output bytes guardrail
   let lim_out : @eval.EvalLimits = {

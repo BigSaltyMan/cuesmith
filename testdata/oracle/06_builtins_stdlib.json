@@ -321,13 +321,13 @@
   },
   {
     "id": "s06_yaml_marshal_trailing_newline_diff",
-    "scope": "known_diff",
+    "scope": "common",
     "kind": "export",
     "expect": "ok",
     "files": {
       "main.cue": "import \"encoding/yaml\"\n\nm: yaml.Marshal({a: 1})\n"
     },
-    "expected_json": {"m": "a: 1"}
+    "expected_json": {"m": "a: 1\n"}
   },
   {
     "id": "s06_yaml_validate_ok",

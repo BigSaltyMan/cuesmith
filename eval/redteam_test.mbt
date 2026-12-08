@@ -485,10 +485,29 @@ test "redteam (b): mutual, indirect, #Def, and comprehension/list cycles fail cl
   )
   assert_true(rt_is_cycle_or_limit(c_def_rec))
 
-  // Cyclic list comprehension referencing itself
-  let c_list_comp = @eval.eval_source(
+  // Self-referential empty list/struct comprehensions converge cleanly (`cue v0.12.1`)
+  let self_list_comp = @eval.eval_source(
     (
       #|xs: [for x in xs { x + 1 }]
+    ),
+  )
+  assert_false(self_list_comp.is_bottom())
+  let self_struct_comp = @eval.eval_source(
+    (
+      #|obj: {
+      #|  for k, v in obj {
+      #|    (k): v
+      #|  }
+      #|}
+    ),
+  )
+  assert_false(self_struct_comp.is_bottom())
+
+  // Mutual comprehension cycle and self-comprehension introducing new fields still fail closed
+  let c_list_comp = @eval.eval_source(
+    (
+      #|a: { for k, v in b { (k): v } }
+      #|b: { for k, v in a { (k): v } }
     ),
   )
   assert_true(
@@ -496,12 +515,14 @@ test "redteam (b): mutual, indirect, #Def, and comprehension/list cycles fail cl
   )
   assert_true(rt_is_cycle_or_limit(c_list_comp))
 
-  // Cyclic struct comprehension referencing its own enclosing struct
   let c_struct_comp = @eval.eval_source(
     (
       #|obj: {
+      #|  a: 1
       #|  for k, v in obj {
-      #|    (k): v
+      #|    if k == "a" {
+      #|      b: v + 1
+      #|    }
       #|  }
       #|}
     ),

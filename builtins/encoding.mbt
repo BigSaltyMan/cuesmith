@@ -1538,7 +1538,13 @@ fn enc_eval_yaml_call(
         )
       }
       match @codec.export_yaml_value_with_budget(args[0], budget, validator?) {
-        Ok(out) => Some(String(out))
+        Ok(out) => {
+          let with_nl = if out.has_suffix("\n") { out } else { out + "\n" }
+          match budget.check_output_bytes(with_nl.length()) {
+            Err(e) => Some(@eval.bottom_err(ResourceLimit, e.message()))
+            Ok(_) => Some(String(with_nl))
+          }
+        }
         Err(errs) => Some(Bottom(errs))
       }
     }

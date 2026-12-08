@@ -65,16 +65,15 @@
   },
   {
     "id": "s09_dir_basename_disambiguates_multi_pkg",
-    "scope": "known_diff",
+    "scope": "common",
     "kind": "export",
-    "expect": "ok",
+    "expect": "error",
     "input_order": ["./alpha"],
     "files": {
       "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
       "alpha/primary.cue": "package alpha\n\nselected: \"alpha\"\n",
       "alpha/extra.cue": "package beta\n\nselected: \"beta\"\n"
-    },
-    "expected_json": {"selected": "alpha"}
+    }
   },
   {
     "id": "s09_ancestor_dir_package_inheritance",
@@ -567,6 +566,68 @@
     "files": {
       "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.9.0\"\n}\n",
       "onlyign/a.cue": "@ignore()\n\npackage onlyign\n\na: 1\n"
+    }
+  },
+  {
+    "id": "s09_w14_embed_file_glob_subpkg_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.12.0\"\n}\n",
+      "sub/d.json": "{\"v\": 42}",
+      "sub/sub.cue": "@extern(embed)\n\npackage sub\n\nval: _ @embed(file=\"d.json\")\n",
+      "app/cfg/a.json": "{\"x\": 1}",
+      "app/cfg/b.json": "{\"x\": 2}",
+      "app/cfg/.hidden.json": "{\"x\": 9}",
+      "app/svc.yaml": "base: &b\n  env: prod\nchild:\n  <<: *b\n  replicas: 3\n",
+      "app/note.txt": "hello\n",
+      "app/raw.dat": "abc",
+      "app/main.cue": "@extern(embed)\n\npackage app\n\nimport \"example.com/app/sub\"\n\ny: _ @embed(file=svc.yaml)\nt: string @embed(file=note.txt)\nb: bytes @embed(file=raw.dat, type=binary)\ng: _ @embed(glob=cfg/*.json)\ne: _ @embed(glob=nope/*.json)\nfrom_sub: sub.val.v\n"
+    },
+    "expected_json": {
+      "y": {"base": {"env": "prod"}, "child": {"env": "prod", "replicas": 3}},
+      "t": "hello\n",
+      "b": "YWJj",
+      "g": {"cfg/a.json": {"x": 1}, "cfg/b.json": {"x": 2}},
+      "e": {},
+      "from_sub": 42
+    }
+  },
+  {
+    "id": "s09_w14_embed_no_module_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["main.cue"],
+    "files": {
+      "d.json": "{\"a\": 1}",
+      "main.cue": "@extern(embed)\npackage p\na: _ @embed(file=d.json)\n"
+    }
+  },
+  {
+    "id": "s09_w14_embed_dotdot_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./sub"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.12.0\"\n}\n",
+      "secret.json": "{\"s\": 1}",
+      "sub/main.cue": "@extern(embed)\npackage sub\nval: _ @embed(file=\"../secret.json\")\n"
+    }
+  },
+  {
+    "id": "s09_w14_embed_multidoc_yaml_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["./app"],
+    "files": {
+      "cue.mod/module.cue": "module: \"example.com/app@v0\"\nlanguage: {\n\tversion: \"v0.12.0\"\n}\n",
+      "app/multi.yaml": "k: 1\n---\nk: 2\n",
+      "app/main.cue": "@extern(embed)\npackage app\nmulti: _ @embed(file=multi.yaml)\n"
     }
   }
 ]

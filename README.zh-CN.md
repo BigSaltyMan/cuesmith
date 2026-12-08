@@ -19,7 +19,7 @@
 | **等价自证 `trim`** | 不支持 | `cue trim`（仅 Go 工具；无纯 MoonBit 库 API） | **`cuesmith trim` + 强制裁剪后等价自证**（重解析 + 重求值 + 双向 `subsumes` 证明） |
 | **跨格式 Schema Diff 与 CI 门禁** | 不支持 | 分散调用 `vet`/`export`；无内置跨格式 `diff-schema` 门禁 | **OpenAPI 3.0/3.1 + JSON Schema + CUE `diff-schema`**，直接输出 **SARIF 2.1.0 与 Markdown PR 摘要** CI 门禁（`--fail-on-breaking`） |
 | **LSP 3.17 与零后端 IDE** | 无 | Go `cue lsp`（仅原生进程；无浏览器 Web Worker IDE） | **单一纯 MoonBit LSP 3.17 内核**同时驱动原生 `cuesmith lsp`（VS Code / Neovim）与零后端 Web Worker **[CueSmith Web IDE](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/web-ide)** |
-| **正则安全与差分预言机** | 宿主正则 / 零散测试 | 参考实现（`cue v0.12.1`） | **线性时间 RE2 风格 Thompson NFA + UCD 16.0.0**（含 `(?i)`/`(?m)`/`(?s)`/`(?U)`，零 ReDoS）+ **341 条差分预言机校验**（`315` `common` 对齐 `cue v0.12.1`、`22` `cuesmith_ext`、`4` `known_diff`） |
+| **正则安全与差分预言机** | 宿主正则 / 零散测试 | 参考实现（`cue v0.12.1`） | **线性时间 RE2 风格 Thompson NFA + UCD 16.0.0**（含 `(?i)`/`(?m)`/`(?s)`/`(?U)`，零 ReDoS）+ **347 条差分预言机校验**（`325/325` `common` 对齐 `cue v0.12.1`、`22` `cuesmith_ext`、`0` `known_diff`） |
 
 ### 30 秒旗舰 CLI 速览
 
@@ -74,7 +74,7 @@ cuesmith lsp
 - **Schema 兼容性分析、Markdown PR 摘要与 SARIF 2.1.0 门禁（`compat`）**
   - 基于 `@eval.subsumes` 不变量的向后兼容性分析引擎（`diff_schemas`、`diff_values`、`diff_packages`、`format_text`、`format_json`、`format_markdown` GFM PR 摘要、`format_sarif` SARIF 2.1.0、`SchemaFormat`、`ChangeSeverity`、`ChangeKind` `CS001`–`CS022`），统一覆盖 CUE、JSON Schema、OpenAPI 3.0/3.1 与 `cue.mod` 多包目录。
 - **模块系统、跨包导入与依赖图（`modsys`）**
-  - 沙箱化 `ModuleFs` 与确定性 `MemoryFs` 包解析：支持向上查找 `cue.mod/module.cue`、目录级包聚合、`:pkg` 限定符、祖先目录包继承、`cue.mod/{pkg,gen,usr}/...` vendored 依赖解析、包私有 `_hidden` 剥离、`ImportCycle` 诊断，以及 fail-closed 符号链接/路径穿越/资源护栏。
+  - 沙箱化 `ModuleFs` 与确定性 `MemoryFs` 包解析：支持向上查找 `cue.mod/module.cue`、目录级包聚合、`:pkg` 限定符、祖先目录包继承、`cue.mod/{pkg,gen,usr}/...` vendored 依赖解析、包私有 `_hidden` 剥离、`ImportCycle` 诊断、模块沙箱化 `@extern(embed)` + `@embed(file=..., glob=..., type=...)` 文件嵌入，以及 fail-closed 符号链接/路径穿越/资源护栏。
   - 确定性包依赖图构建与格式化器（`build_dep_graph`、`PackageDepGraph`、`format_graph_mermaid`、`format_graph_dot`、`format_graph_json`），支持通过 `include_stdlib` 控制标准库边显隐。
 - **纯三端 `cli` 分发器与独立原生 `cuesmith` 可执行文件**
   - 与目标平台无关的 CLI 分发包（`BigSaltyMan/cuesmith/cli`，随库发布并在 `wasm-gc`/`js`/`native` 三端测试）+ 零外部运行时依赖的原生 CLI（`cmd/cuesmith`），提供 `eval`（`-t`/`--inject`）、`vet`（`--schema-format auto|cue|json-schema|openapi`、`-t`/`--inject`）、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`（`text|json|markdown|sarif`、`--fail-on-breaking`、`--old-format`、`--new-format`、`-d`、`--indent`、`-o`）、`graph`（`mermaid|dot|json`、`--include-stdlib`、`--indent`、`-o`）、`lsp`、`version` 与 `help`（支持 `./app`、`./multi:alpha` 等目录与 `cue.mod` 包目标）。
@@ -84,7 +84,7 @@ cuesmith lsp
 - **零后端浏览器 CueSmith Web IDE**
   - 离线 5 视图 ES Module 工作室（`cmd/studio` 13 个 ESM 导出 → `examples/web-ide`，在线体验地址：[bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)），在隔离的 Module Web Worker 中纯客户端运行 `lsp/`、`modsys/`、`trim/` 与 `compat/`：涵盖 **多文件 `cue.mod` IDE**（实时 LSP 3.17 诊断、Markdown 悬停、跨文件 `definition` 跳转、`references`、`documentSymbol`、`completion`、格式化，以及裁剪后统一 Diff 与等价自证）、**跨格式 Schema Diff（人类可读报告 / Markdown PR / SARIF 2.1.0 审计）**（OpenAPI 3.0/3.1、CUE、JSON Schema）、**实时 `vet` 与导出**、**5 状态值格收敛检视器**，以及 **JSON Schema ↔ CUE 互转与 4 个对抗性护栏压测预设**。
 - **差分预言机、红队安全加固与多平台发布自动化**
-  - 341 条结构化差分向量（三平台离线 `--mode self` `341/341` 全通；`315/315` `common` 向量在 `--mode oracle` 下与固定版本官方 `cue v0.12.1` 完全一致，另有 `22` 条 `cuesmith_ext` 自检契约与 `4` 条已建档 `known_diff`）。
+  - 347 条结构化差分向量（三平台离线 `--mode self` `347/347` 全通；`325/325` `common` 向量在 `--mode oracle` 下与固定版本官方 `cue v0.12.1` 完全一致，另有 `22` 条 `cuesmith_ext` 自检契约与 `0` 条 `known_diff`）。
   - 专用对抗性红队测试套件：[`modsys/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/modsys/redteam_test.mbt)（符号链接逃逸零解引用、路径穿越/NUL 字节、大小写碰撞与 Windows 盘符规范化、`ModLimits` 资源炸弹）、[`lsp/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/lsp/redteam_test.mbt)（畸形分帧攻击、JSON 深嵌套/代理对 `-32700`、高频增量编辑与恢复、覆盖层符号链接拒绝）、[`trim/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/trim/redteam_test.mbt)（24 组语义等价与幂等属性套件、`cue.mod` 跨包裁剪、紧缩预算与 CRLF 组合模糊测试），以及 [`compat/redteam_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/compat/redteam_test.mbt)（fail-closed OpenAPI 3.0/3.1 负向压测、18 组 `subsumes_with_options` 健全性对偶与严格 JSON/SARIF 2.1.0 转义校验）。
   - 确定性 4 平台发布打包与工作流：[`scripts/package_release.py`](https://github.com/BigSaltyMan/cuesmith/blob/master/scripts/package_release.py)（支持 `windows-x86_64`、`linux-x86_64`、`linux-arm64`、`macos-arm64` 归档及 `SHA256SUMS`、`build-info.json` 生成与合并校验）、基于标签触发的 [`.github/workflows/release.yml`](https://github.com/BigSaltyMan/cuesmith/blob/master/.github/workflows/release.yml) 以及 [`docs/release-checklist.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-checklist.md)。
 
@@ -372,7 +372,7 @@ python3 -m http.server 8080 --directory _build/web-ide
 
 ### 参考文档
 
-- [语言支持矩阵与分阶段兼容路线](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — 明确的 `v0.2.1` 阶段定位、分方言实测与全兼容演进路线、34 位高精度 `Decimal` / RE2 `(?U)` 与依赖字段 Schema 可复现案例、验证完整性与转换可表达性边界，以及 341 条 `cue v0.12.1` 差分预言机统计。
+- [语言支持矩阵与分阶段兼容路线](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — 明确的 `v0.2.1` 阶段定位、分方言实测与全兼容演进路线、34 位高精度 `Decimal` / RE2 `(?U)` 与依赖字段 Schema 可复现案例、验证完整性与转换可表达性边界，以及 347 条 `cue v0.12.1` 差分预言机统计。
 - [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`modsys` 依赖图构建器、`compat` Markdown/SARIF 2.1.0 引擎、`lsp` 3.17 引擎、CLI 分层架构以及 13 导出 `cmd/studio` Web Worker Web IDE。
 - [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 22 个标准库包（337/337 CUE `v0.12.1` 符号，100.0%）的精确签名与边界语义。
 - [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令（`eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`、`graph`、`lsp`）、选项、退出码、`vet --json` 输出格式与原子写回。
@@ -395,7 +395,7 @@ moon check --frozen --deny-warn --target wasm-gc && moon test --target wasm-gc
 moon check --frozen --deny-warn --target js      && moon test --target js
 moon check --frozen --deny-warn --target native  && moon test --target native
 
-# 3. 原生 CLI 构建、真实子进程 CLI 与 LSP E2E 测试、以及 341 条差分预言机自检
+# 3. 原生 CLI 构建、真实子进程 CLI 与 LSP E2E 测试、以及 347 条差分预言机自检
 python3 scripts/build_cli.py --self-test
 python3 scripts/build_cli.py
 python3 scripts/test_cli_native.py

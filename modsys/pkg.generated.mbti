@@ -48,7 +48,11 @@ pub fn resolve_files_imports(ModuleFs, Array[String], Array[@syntax.File], cwd? 
 
 pub fn resolve_files_imports_with_tags(ModuleFs, Array[String], Array[@syntax.File], Map[String, String?], cwd? : String, limits? : ModLimits) -> Result[Array[@eval.PackageUnit], Array[ModError]]
 
+pub fn resolve_files_with_embed(ModuleFs, Array[String], Array[@syntax.File], Map[String, String?], cwd? : String, limits? : ModLimits, read_bytes? : (String, Int32) -> Result[Bytes, FsError]) -> Result[(Array[@syntax.File], Array[@eval.PackageUnit]), Array[ModError]]
+
 pub fn resolve_package(ModuleFs, String, pkg_name? : String, cwd? : String, limits? : ModLimits) -> Result[ResolvedPackageGraph, Array[ModError]]
+
+pub fn resolve_package_with_embed(ModuleFs, String, pkg_name? : String, cwd? : String, limits? : ModLimits, tags? : Map[String, String?], read_bytes? : (String, Int32) -> Result[Bytes, FsError]) -> Result[ResolvedPackageGraph, Array[ModError]]
 
 pub fn resolve_package_with_tags(ModuleFs, String, pkg_name? : String, cwd? : String, limits? : ModLimits, tags? : Map[String, String?]) -> Result[ResolvedPackageGraph, Array[ModError]]
 
@@ -91,11 +95,13 @@ pub(all) struct LoadedPackage {
 pub struct MemoryFs {
   // private fields
 }
+pub fn MemoryFs::add_bytes_file(Self, String, Bytes) -> Unit
 pub fn MemoryFs::add_dir(Self, String) -> Unit
 pub fn MemoryFs::add_file(Self, String, String) -> Unit
 pub fn MemoryFs::add_symlink(Self, String) -> Unit
 pub fn MemoryFs::from_files(Array[(String, String)]) -> Self
 pub fn MemoryFs::new() -> Self
+pub fn MemoryFs::read_bytes_fn(Self) -> (String, Int32) -> Result[Bytes, FsError]
 pub fn MemoryFs::to_module_fs(Self) -> ModuleFs
 
 #derive(Eq, @debug.Debug)

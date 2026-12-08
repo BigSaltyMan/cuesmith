@@ -217,8 +217,17 @@ test "encoding/yaml Marshal, Unmarshal, Validate 1-arg & 2-arg, shared budget" {
     Some(String(s)) => s
     _ => fail("expected YAML string")
   }
+  assert_true(yaml_out.has_suffix("\n"))
   assert_true(yaml_out.contains("name: app"))
   assert_true(yaml_out.contains("port: 8080"))
+  let scalar_yaml = @builtins.eval_encoding_call(
+    "encoding/yaml",
+    "Marshal",
+    [Int(42N)],
+    b,
+    validator=enc_test_validator_dispatch,
+  )
+  assert_eq(scalar_yaml, Some(String("42\n")))
   let unmarshaled = @builtins.eval_encoding_call(
     "encoding/yaml",
     "Unmarshal",

@@ -268,12 +268,31 @@
   },
   {
     "id": "s05_cycle_comp_self_err",
-    "scope": "known_diff",
+    "scope": "common",
     "kind": "export",
-    "expect": "error",
+    "expect": "ok",
     "files": {
       "main.cue": "x: {for k, v in x {(k): v}}\n"
     },
-    "expected_error_paths": ["x"]
+    "expected_json": {"x": {}}
+  },
+  {
+    "id": "s05_w14_comp_self_fields_and_list_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "x: {\n\ta: 1\n\tfor k, v in x {\n\t\t(k): v\n\t}\n}\nys: [for v in ys {v}]\n"
+    },
+    "expected_json": {"x": {"a": 1}, "ys": []}
+  },
+  {
+    "id": "s05_w14_comp_mutual_and_newfield_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "a: {for k, v in b {(k): v}}\nb: {for k, v in a {(k): v}}\n"
+    }
   }
 ]

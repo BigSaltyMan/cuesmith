@@ -5861,3 +5861,97 @@ test "cli wave 13: multi-doc YAML with anchors and merge keys across vet and exp
     1,
   )
 }
+
+///|
+test "cli wave 14: @extern(embed) and @embed across package dir, explicit file, vet, and binary bytes" {
+  let mem = @modsys.MemoryFs::from_files([
+    ("/mod/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+    ("/mod/cfg/a.json", "{\"k\": 1}"),
+    ("/mod/cfg/b.json", "{\"k\": 2}"),
+    ("/mod/app.yaml", "host: localhost\nport: 8080\n"),
+    (
+      "/mod/main.cue",
+      (
+        #|@extern(embed)
+        #|package app
+        #|
+        #|srv: {host: string, port: int} @embed(file=app.yaml)
+        #|gl: _ @embed(glob=cfg/*.json)
+        #|raw: bytes @embed(file=blob.bin, type=binary)
+      ),
+    ),
+  ])
+  mem.add_bytes_file("/mod/blob.bin", b"\x00\x01\xfe\xff")
+
+  // 1. Package directory export
+  let exp_pkg = MockEnv::new()
+  assert_eq(
+    @cli.run_cli_with_bytes(
+      ["export", "--out", "json", "/mod"],
+      exp_pkg.io(),
+      fs=mem.to_module_fs(),
+      read_bytes=mem.read_bytes_fn(),
+    ),
+    0,
+  )
+  let pkg_out = exp_pkg.stdout.to_string()
+  assert_true(pkg_out.contains("\"host\": \"localhost\""))
+  assert_true(pkg_out.contains("\"port\": 8080"))
+  assert_true(pkg_out.contains("\"cfg/a.json\""))
+  assert_true(pkg_out.contains("\"cfg/b.json\""))
+  assert_true(pkg_out.contains("\"raw\": \"AAH+/w==\""))
+
+  // 2. Explicit file eval + vet with non-UTF-8 binary embed
+  let exp_file = MockEnv::new(files=[
+    (
+      "/mod/main.cue", "@extern(embed)\npackage app\nsrv: _ @embed(file=app.yaml)\nraw: bytes @embed(file=blob.bin, type=binary)\n",
+    ),
+    ("/mod/schema.cue", "srv: {host: string, port: int & >0}\nraw: bytes\n"),
+  ])
+  assert_eq(
+    @cli.run_cli_with_bytes(
+      ["eval", "--out", "json", "/mod/main.cue"],
+      exp_file.io(),
+      fs=mem.to_module_fs(),
+      read_bytes=mem.read_bytes_fn(),
+    ),
+    0,
+  )
+  assert_true(exp_file.stdout.to_string().contains("\"raw\": \"AAH+/w==\""))
+  assert_eq(
+    @cli.run_cli_with_bytes(
+      ["vet", "/mod/schema.cue", "/mod/main.cue"],
+      exp_file.io(),
+      fs=mem.to_module_fs(),
+      read_bytes=mem.read_bytes_fn(),
+    ),
+    0,
+  )
+
+  // 3. Explicit file without cue.mod fails closed
+  let nomod_mem = @modsys.MemoryFs::from_files([
+    ("/nomod/d.json", "{\"x\": 1}"),
+    (
+      "/nomod/main.cue", "@extern(embed)\npackage app\na: _ @embed(file=d.json)\n",
+    ),
+  ])
+  let nomod_env = MockEnv::new(files=[
+    (
+      "/nomod/main.cue", "@extern(embed)\npackage app\na: _ @embed(file=d.json)\n",
+    ),
+  ])
+  assert_eq(
+    @cli.run_cli_with_bytes(
+      ["export", "/nomod/main.cue"],
+      nomod_env.io(),
+      fs=nomod_mem.to_module_fs(),
+      read_bytes=nomod_mem.read_bytes_fn(),
+    ),
+    1,
+  )
+  assert_true(
+    nomod_env.stderr
+    .to_string()
+    .contains("cannot embed files when not in a module"),
+  )
+}

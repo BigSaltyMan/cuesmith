@@ -443,6 +443,7 @@ fn path_starts_with_dotdot(norm_path : String) -> Bool {
 /// In-memory filesystem for deterministic, sandboxed module resolution tests.
 pub struct MemoryFs {
   priv files : Map[String, String]
+  priv bytes_files : Map[String, Bytes]
   priv dirs : Map[String, Bool]
   priv symlinks : Map[String, Bool]
 }
@@ -450,7 +451,12 @@ pub struct MemoryFs {
 ///|
 /// Creates an empty `MemoryFs`.
 pub fn MemoryFs::new() -> MemoryFs {
-  { files: Map([]), dirs: Map([(".", true)]), symlinks: Map([]), }
+  {
+    files: Map([]),
+    bytes_files: Map([]),
+    dirs: Map([(".", true)]),
+    symlinks: Map([]),
+  }
 }
 
 ///|
@@ -471,7 +477,21 @@ pub fn MemoryFs::add_file(
 ) -> Unit {
   let norm = normalize_path(path)
   self.ensure_parent_dirs(norm)
+  self.bytes_files.remove(norm)
   self.files.set(norm, content)
+}
+
+///|
+/// Adds or overwrites a binary file at `path` with raw `data`, creating parent dirs.
+pub fn MemoryFs::add_bytes_file(
+  self : MemoryFs,
+  path : String,
+  data : Bytes,
+) -> Unit {
+  let norm = normalize_path(path)
+  self.ensure_parent_dirs(norm)
+  self.files.remove(norm)
+  self.bytes_files.set(norm, data)
 }
 
 ///|
@@ -523,7 +543,7 @@ pub fn MemoryFs::to_module_fs(self : MemoryFs) -> ModuleFs {
     if self.has_symlink_prefix(norm) {
       return Ok(SymlinkOrSpecial)
     }
-    if self.files.contains(norm) {
+    if self.files.contains(norm) || self.bytes_files.contains(norm) {
       return Ok(File)
     }
     if self.dirs.contains(norm) {
@@ -544,10 +564,25 @@ pub fn MemoryFs::to_module_fs(self : MemoryFs) -> ModuleFs {
     }
     match self.files.get(norm) {
       None =>
-        if self.dirs.contains(norm) {
-          Err(IoFailure("path is a directory: \{raw_path}"))
-        } else {
-          Err(NotFound("file not found: \{raw_path}"))
+        match self.bytes_files.get(norm) {
+          Some(bs) => {
+            let max_i64 = max_bytes.to_int64()
+            let byte_len = bs.length().to_int64()
+            if max_i64 < 0L || byte_len > max_i64 {
+              Err(TooLarge(bs.length(), max_bytes))
+            } else {
+              match decode_utf8_strict_bytes(bs) {
+                Ok(text) => Ok(text)
+                Err(msg) => Err(InvalidUtf8("\{raw_path}: \{msg}"))
+              }
+            }
+          }
+          None =>
+            if self.dirs.contains(norm) {
+              Err(IoFailure("path is a directory: \{raw_path}"))
+            } else {
+              Err(NotFound("file not found: \{raw_path}"))
+            }
         }
       Some(content) => {
         let max_i64 = max_bytes.to_int64()
@@ -590,6 +625,12 @@ pub fn MemoryFs::to_module_fs(self : MemoryFs) -> ModuleFs {
         _ => ()
       }
     }
+    for k, _ in self.bytes_files {
+      match direct_parent_and_name(k) {
+        Some((p, name)) if p == norm => seen.set(name, true)
+        _ => ()
+      }
+    }
     for k, _ in self.dirs {
       match direct_parent_and_name(k) {
         Some((p, name)) if p == norm => seen.set(name, true)
@@ -613,6 +654,50 @@ pub fn MemoryFs::to_module_fs(self : MemoryFs) -> ModuleFs {
     Ok(entries)
   }
   { read_file, list_dir, path_kind, }
+}
+
+///|
+/// Returns a raw-byte reader callback over `self` for `@embed(..., type=binary)`.
+pub fn MemoryFs::read_bytes_fn(
+  self : MemoryFs,
+) -> (String, Int32) -> Result[Bytes, FsError] {
+  fn(raw_path : String, max_bytes : Int32) -> Result[Bytes, FsError] {
+    if contains_nul(raw_path) {
+      return Err(PathEscape("path contains NUL byte"))
+    }
+    let norm = normalize_path(raw_path)
+    if self.has_symlink_prefix(norm) {
+      return Err(SymlinkRejected("symlink rejected: \{raw_path}"))
+    }
+    match self.bytes_files.get(norm) {
+      Some(bs) => {
+        let max_i64 = max_bytes.to_int64()
+        if max_i64 < 0L || bs.length().to_int64() > max_i64 {
+          Err(TooLarge(bs.length(), max_bytes))
+        } else {
+          Ok(bs)
+        }
+      }
+      None =>
+        match self.files.get(norm) {
+          Some(content) => {
+            let bs = encode_utf8_bytes(content)
+            let max_i64 = max_bytes.to_int64()
+            if max_i64 < 0L || bs.length().to_int64() > max_i64 {
+              Err(TooLarge(bs.length(), max_bytes))
+            } else {
+              Ok(bs)
+            }
+          }
+          None =>
+            if self.dirs.contains(norm) {
+              Err(IoFailure("path is a directory: \{raw_path}"))
+            } else {
+              Err(NotFound("file not found: \{raw_path}"))
+            }
+        }
+    }
+  }
 }
 
 ///|
@@ -1317,7 +1402,6 @@ fn select_package_name(
   target_dir : String,
   parsed : Array[LoadedFile],
   explicit_pkg : String?,
-  manifest : ModuleManifest?,
 ) -> Result[String, ModError] {
   let pkg_names : Array[String] = []
   let seen : Map[String, Bool] = Map([])
@@ -1365,26 +1449,14 @@ fn select_package_name(
       } else if pkg_names.length() == 1 {
         Ok(pkg_names[0])
       } else {
-        let base_name = if normalize_path(target_dir) == "." {
-          match manifest {
-            Some(m) => last_slash_segment(m.import_prefix)
-            None => ""
-          }
-        } else {
-          last_slash_segment(normalize_path(target_dir))
-        }
-        if !base_name.is_empty() && seen.contains(base_name) {
-          Ok(base_name)
-        } else {
-          let found = pkg_names.join(", ")
-          Err(
-            mod_err(
-              AmbiguousPackage,
-              target_dir,
-              "multiple packages in `\{target_dir}` (\{found}); specify `:pkg`",
-            ),
-          )
-        }
+        let found = pkg_names.join(", ")
+        Err(
+          mod_err(
+            AmbiguousPackage,
+            target_dir,
+            "multiple packages in `\{target_dir}` (\{found}); specify `:pkg`",
+          ),
+        )
       }
   }
 }
@@ -1397,6 +1469,7 @@ fn load_package_from_dir(
   manifest : ModuleManifest?,
   budget : LoadBudgetState,
   tags~ : Map[String, String?] = Map([]),
+  read_bytes? : (String, Int32) -> Result[Bytes, FsError],
 ) -> Result[(String, Array[LoadedFile], String?), ModError] {
   match budget.charge_package(target_dir) {
     Err(e) => return Err(e)
@@ -1417,7 +1490,7 @@ fn load_package_from_dir(
     )
   }
   let selected_pkg = match
-    select_package_name(target_dir, target_files, explicit_pkg, manifest) {
+    select_package_name(target_dir, target_files, explicit_pkg) {
     Err(e) => return Err(e)
     Ok(p) => p
   }
@@ -1453,7 +1526,21 @@ fn load_package_from_dir(
                 }
                 for lf in anc_files {
                   match lf.ast.package_clause {
-                    Some(pc) if pc.name == selected_pkg => combined.push(lf)
+                    Some(pc) if pc.name == selected_pkg => {
+                      let ast = match
+                        expand_embeds_in_file(
+                          fs,
+                          read_bytes,
+                          manifest,
+                          budget,
+                          lf.path,
+                          lf.ast,
+                        ) {
+                        Err(e) => return Err(e)
+                        Ok(f) => f
+                      }
+                      combined.push({ ..lf, ast, })
+                    }
                     _ => ()
                   }
                 }
@@ -1467,7 +1554,21 @@ fn load_package_from_dir(
   }
   for lf in target_files {
     match lf.ast.package_clause {
-      Some(pc) if pc.name == selected_pkg => combined.push(lf)
+      Some(pc) if pc.name == selected_pkg => {
+        let ast = match
+          expand_embeds_in_file(
+            fs,
+            read_bytes,
+            manifest,
+            budget,
+            lf.path,
+            lf.ast,
+          ) {
+          Err(e) => return Err(e)
+          Ok(f) => f
+        }
+        combined.push({ ..lf, ast, })
+      }
       _ => ()
     }
   }
@@ -1831,6 +1932,7 @@ priv struct DfsStackEntry {
 ///|
 priv struct DfsResolver {
   fs : ModuleFs
+  read_bytes : ((String, Int32) -> Result[Bytes, FsError])?
   manifest : ModuleManifest?
   budget : LoadBudgetState
   tags : Map[String, String?]
@@ -1929,6 +2031,7 @@ fn DfsResolver::resolve_file_list(
                 dep_manifest,
                 self.budget,
                 tags=self.tags,
+                read_bytes?=self.read_bytes,
               ) {
               Err(e) => return Err(e)
               Ok(res) => res
@@ -1958,14 +2061,15 @@ fn DfsResolver::resolve_file_list(
 
 ///|
 /// Resolves `target_dir` (and optional `pkg_name`) into a `ResolvedPackageGraph`
-/// with dependencies ordered topologically.
-pub fn resolve_package_with_tags(
+/// with dependencies ordered topologically, including sandboxed `@embed(...)` expansion.
+pub fn resolve_package_with_embed(
   fs : ModuleFs,
   target_dir : String,
   pkg_name? : String,
   cwd~ : String = ".",
   limits? : ModLimits,
   tags~ : Map[String, String?] = Map([]),
+  read_bytes? : (String, Int32) -> Result[Bytes, FsError],
 ) -> Result[ResolvedPackageGraph, Array[ModError]] {
   let eff_limits = limits.unwrap_or(ModLimits::default())
   if contains_nul(target_dir) {
@@ -2038,12 +2142,20 @@ pub fn resolve_package_with_tags(
     Ok(m) => m
   }
   let budget = LoadBudgetState::new(eff_limits)
-  let (selected_pkg, root_files, base_import_opt) = match
-    load_package_from_dir(fs, abs_target, pkg_name, manifest, budget, tags~) {
+  let (selected_pkg, root_files, base_import_path) = match
+    load_package_from_dir(
+      fs,
+      abs_target,
+      pkg_name,
+      manifest,
+      budget,
+      tags~,
+      read_bytes?,
+    ) {
     Err(e) => return Err([e])
     Ok(res) => res
   }
-  let root_import_path = match base_import_opt {
+  let root_import_path = match base_import_path {
     Some(base) => Some(format_import_display(base, selected_pkg))
     None => None
   }
@@ -2054,13 +2166,14 @@ pub fn resolve_package_with_tags(
     files: root_files,
   }
   let visiting : Array[DfsStackEntry] = []
-  match (base_import_opt, root_import_path) {
+  match (base_import_opt_val(base_import_path), root_import_path) {
     (Some(base), Some(disp)) =>
       visiting.push({ canon_key: "\{base}:\{selected_pkg}", display: disp, })
     _ => ()
   }
   let resolver : DfsResolver = {
     fs,
+    read_bytes,
     manifest,
     budget,
     tags,
@@ -2072,6 +2185,25 @@ pub fn resolve_package_with_tags(
     Err(e) => Err([e])
     Ok(_) => Ok({ manifest, root: root_pkg, deps: resolver.deps, })
   }
+}
+
+///|
+fn base_import_opt_val(v : String?) -> String? {
+  v
+}
+
+///|
+/// Resolves `target_dir` (and optional `pkg_name`) into a `ResolvedPackageGraph`
+/// with dependencies ordered topologically.
+pub fn resolve_package_with_tags(
+  fs : ModuleFs,
+  target_dir : String,
+  pkg_name? : String,
+  cwd~ : String = ".",
+  limits? : ModLimits,
+  tags~ : Map[String, String?] = Map([]),
+) -> Result[ResolvedPackageGraph, Array[ModError]] {
+  resolve_package_with_embed(fs, target_dir, pkg_name?, cwd~, limits?, tags~)
 }
 
 ///|
@@ -2088,16 +2220,17 @@ pub fn resolve_package(
 }
 
 ///|
-/// Resolves all package imports across pre-parsed `parsed_files` after applying
-/// file-level `@if(...)`/`@ignore()` build filters for `tags`.
-pub fn resolve_files_imports_with_tags(
+/// Resolves package imports and expands sandboxed `@extern(embed)` / `@embed(...)`
+/// across pre-parsed `parsed_files` after applying `@if(...)`/`@ignore()` build filters.
+pub fn resolve_files_with_embed(
   fs : ModuleFs,
   file_paths : Array[String],
   parsed_files : Array[@syntax.File],
   tags : Map[String, String?],
   cwd~ : String = ".",
   limits? : ModLimits,
-) -> Result[Array[@eval.PackageUnit], Array[ModError]] {
+  read_bytes? : (String, Int32) -> Result[Bytes, FsError],
+) -> Result[(Array[@syntax.File], Array[@eval.PackageUnit]), Array[ModError]] {
   let eff_limits = limits.unwrap_or(ModLimits::default())
   if contains_nul(cwd) {
     return Err([mod_err(InvalidPath, cwd, "cwd contains NUL byte")])
@@ -2108,7 +2241,11 @@ pub fn resolve_files_imports_with_tags(
     }
   }
   let mut has_non_stdlib = false
+  let mut has_extern = false
+  let norm_cwd = normalize_path(cwd)
   let loaded_inputs : Array[LoadedFile] = []
+  let kept_original_indices : Array[Int32] = []
+  let out_files = parsed_files.copy()
   for i, file in parsed_files {
     let fpath = if i < file_paths.length() {
       file_paths[i]
@@ -2120,6 +2257,9 @@ pub fn resolve_files_imports_with_tags(
       Ok(false) => continue
       Ok(true) => ()
     }
+    if file_has_extern_attr(file) {
+      has_extern = true
+    }
     for imp in file.imports {
       for spec in imp.specs {
         match parse_and_validate_import_spec(spec, fpath) {
@@ -2129,50 +2269,94 @@ pub fn resolve_files_imports_with_tags(
         }
       }
     }
-    loaded_inputs.push({ path: fpath, source: "", ast: file, })
+    let resolved_path = if fpath == "-" || fpath == "<stdin>" {
+      fpath
+    } else if is_absolute_path(fpath) {
+      normalize_path(fpath)
+    } else {
+      join_path(norm_cwd, fpath)
+    }
+    loaded_inputs.push({ path: resolved_path, source: "", ast: file, })
+    kept_original_indices.push(i)
   }
-  if !has_non_stdlib {
-    return Ok([])
+  if !has_non_stdlib && !has_extern {
+    return Ok((out_files, []))
   }
-  let norm_cwd = normalize_path(cwd)
   if path_starts_with_dotdot(norm_cwd) {
     return Err([
       mod_err(PathEscape, cwd, "cwd `\{cwd}` escapes working directory"),
     ])
   }
-  let start_dir = if file_paths.is_empty() {
-    norm_cwd
-  } else {
-    let first = file_paths[0]
-    let resolved_file = if is_absolute_path(first) {
-      normalize_path(first)
+  let mut first_real_path : String? = None
+  for i, lf in loaded_inputs {
+    let orig = if i < kept_original_indices.length() &&
+      kept_original_indices[i] < file_paths.length() {
+      file_paths[kept_original_indices[i]]
     } else {
-      join_path(norm_cwd, first)
+      lf.path
     }
-    if path_starts_with_dotdot(resolved_file) {
-      return Err([
-        mod_err(
-          PathEscape,
-          first,
-          "file path `\{first}` escapes working directory",
-        ),
-      ])
+    if orig == "-" || orig == "<stdin>" {
+      match check_file_extern_embed(lf.ast, orig) {
+        Err(e) => return Err([e])
+        Ok(Some(sp)) =>
+          return Err([
+            mod_err(
+              EvalError,
+              orig,
+              "cannot embed files when not in a module",
+              span=sp,
+            ),
+          ])
+        Ok(None) => ()
+      }
+    } else {
+      if path_starts_with_dotdot(lf.path) {
+        return Err([
+          mod_err(
+            PathEscape,
+            orig,
+            "file path `\{orig}` escapes working directory",
+          ),
+        ])
+      }
+      if first_real_path is None {
+        first_real_path = Some(lf.path)
+      }
     }
-    match parent_dir(resolved_file) {
-      Some(p) => p
-      None => resolved_file
-    }
+  }
+  let start_dir = match first_real_path {
+    None => norm_cwd
+    Some(resolved_file) =>
+      match parent_dir(resolved_file) {
+        Some(p) => p
+        None => resolved_file
+      }
   }
   let manifest = match load_module_manifest(fs, start_dir, limits=eff_limits) {
     Err(e) => return Err([e])
     Ok(m) => m
+  }
+  let budget = LoadBudgetState::new(eff_limits)
+  let expanded_inputs : Array[LoadedFile] = []
+  for idx, lf in loaded_inputs {
+    let orig_idx = kept_original_indices[idx]
+    let new_ast = match
+      expand_embeds_in_file(fs, read_bytes, manifest, budget, lf.path, lf.ast) {
+      Err(e) => return Err([e])
+      Ok(f) => f
+    }
+    out_files[orig_idx] = new_ast
+    expanded_inputs.push({ ..lf, ast: new_ast, })
+  }
+  if !has_non_stdlib {
+    return Ok((out_files, []))
   }
   let visiting : Array[DfsStackEntry] = []
   match manifest {
     Some(m) =>
       match relative_subpath_segments(m.root_dir, start_dir) {
         Some(segs) if !is_cue_mod_subpath(segs) =>
-          for lf in loaded_inputs {
+          for lf in expanded_inputs {
             match lf.ast.package_clause {
               Some(pc) => {
                 let base = if segs.is_empty() {
@@ -2194,9 +2378,9 @@ pub fn resolve_files_imports_with_tags(
       }
     None => ()
   }
-  let budget = LoadBudgetState::new(eff_limits)
   let resolver : DfsResolver = {
     fs,
+    read_bytes,
     manifest,
     budget,
     tags,
@@ -2204,9 +2388,27 @@ pub fn resolve_files_imports_with_tags(
     visited: Map([]),
     deps: [],
   }
-  match resolver.resolve_file_list(loaded_inputs, 0) {
+  match resolver.resolve_file_list(expanded_inputs, 0) {
     Err(e) => Err([e])
-    Ok(_) => Ok(resolver.deps)
+    Ok(_) => Ok((out_files, resolver.deps))
+  }
+}
+
+///|
+/// Resolves all package imports across pre-parsed `parsed_files` after applying
+/// file-level `@if(...)`/`@ignore()` build filters for `tags`.
+pub fn resolve_files_imports_with_tags(
+  fs : ModuleFs,
+  file_paths : Array[String],
+  parsed_files : Array[@syntax.File],
+  tags : Map[String, String?],
+  cwd~ : String = ".",
+  limits? : ModLimits,
+) -> Result[Array[@eval.PackageUnit], Array[ModError]] {
+  match
+    resolve_files_with_embed(fs, file_paths, parsed_files, tags, cwd~, limits?) {
+    Err(e) => Err(e)
+    Ok((_, deps)) => Ok(deps)
   }
 }
 

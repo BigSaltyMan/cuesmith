@@ -73,7 +73,6 @@ test "eval arithmetic, negative div/mod vs quo/rem, logic, comparison" {
     #|s_rep: "ab" * 3
     #|b_cat: 'a' + 'b'
     #|b_rep: 'xy' * 2
-    #|l_cat: [1, 2] + [3]
     #|l_rep: [1, 2] * 2
     #|e_div1: -5 div 3
     #|e_mod1: -5 mod 3
@@ -105,19 +104,9 @@ test "eval arithmetic, negative div/mod vs quo/rem, logic, comparison" {
   assert_eq(lookup_regular_field(v, "s_rep"), Some(String("ababab")))
   assert_eq(lookup_regular_field(v, "b_cat"), Some(Bytes(b"ab")))
   assert_eq(lookup_regular_field(v, "b_rep"), Some(Bytes(b"xyxy")))
-  assert_eq(
-    lookup_regular_field(v, "l_cat"),
-    Some(
-      List({
-        elems: [
-          Int(BigInt::from_int(1)),
-          Int(BigInt::from_int(2)),
-          Int(BigInt::from_int(3)),
-        ],
-        tail: None,
-      }),
-    ),
-  )
+  let list_add_err = @eval.eval_source("l_cat: [1, 2] + [3]")
+  assert_true(list_add_err.is_bottom())
+  assert_eq(list_add_err.errors()[0].kind, InvalidOp)
   assert_eq(
     lookup_regular_field(v, "l_rep"),
     Some(
@@ -678,7 +667,7 @@ test "eval regressions: embedded field unify, open embed ellipsis, list concat l
       )
     None => fail("expected x struct")
   }
-  // 3. List + List enforces max_output_bytes against exponential doubling
+  // 3. List repetition enforces max_output_bytes against exponential doubling
   let lim_list : @eval.EvalLimits = {
     ..@eval.EvalLimits::default(),
     max_output_bytes: 16,
@@ -686,10 +675,10 @@ test "eval regressions: embedded field unify, open embed ellipsis, list concat l
   let list_boom = @eval.eval_source(
     (
       #|a0: [1, 2]
-      #|a1: a0 + a0
-      #|a2: a1 + a1
-      #|a3: a2 + a2
-      #|a4: a3 + a3
+      #|a1: a0 * 2
+      #|a2: a1 * 2
+      #|a3: a2 * 2
+      #|a4: a3 * 2
     ),
     limits=lim_list,
   )

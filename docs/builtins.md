@@ -403,7 +403,7 @@ Operates on CueSmith's YAML 1.2 Core Schema subset with string mapping keys (`co
 
 | Symbol | Signature | Kind | Semantics & Notes |
 | --- | --- | --- | --- |
-| `encoding/yaml.Marshal` | `(v: _) -> string` | Function | Concretizes `v` and serializes deterministic YAML 1.2 Core Schema text (sorted mapping keys; `bytes` exported as base64 strings). Note: output does not append a trailing `\n` (see Known Version Diffs in [`docs/language-support.md`](./language-support.md)). |
+| `encoding/yaml.Marshal` | `(v: _) -> string` | Function | Concretizes `v` and serializes deterministic YAML 1.2 Core Schema text (sorted mapping keys; `bytes` exported as base64 strings) with a trailing `\n` matching `cue v0.12.1`. |
 | `encoding/yaml.MarshalStream` | `(v: [..._]) -> string` | Function | Serializes a closed list of values as a multi-document `---`-delimited YAML stream. |
 | `encoding/yaml.Unmarshal` | `(data: string \| bytes) -> _` | Function | Parses single-document YAML 1.2 Core Schema with anchors/aliases (`&`/`*`) and merge keys (`<<`; `bytes` decoded as strict UTF-8). Multi-document streams and non-string mapping keys are rejected. |
 | `encoding/yaml.UnmarshalStream` | `(data: string \| bytes) -> [..._]` | Function | Parses a native `---`/`...` YAML stream (including cross-document anchors/aliases and merge keys `<<`) into a list of decoded values. |

@@ -1256,19 +1256,21 @@ fn resolve_cli_package(
   cwd : String,
   mod_limits : @modsys.ModLimits,
   tags~ : Map[String, String?] = Map([]),
+  read_bytes? : (String, Int32) -> Result[Bytes, @modsys.FsError],
 ) -> Result[@modsys.ResolvedPackageGraph, ModFailKind] {
   match check_target_dir_ready(mfs, target, cwd) {
     Err(msg) => return Err(DirectTargetIo(msg))
     Ok(_) => ()
   }
   match
-    @modsys.resolve_package_with_tags(
+    @modsys.resolve_package_with_embed(
       mfs,
       target.dir_part,
       pkg_name?=target.pkg_qual,
       cwd~,
       limits=mod_limits,
       tags~,
+      read_bytes?,
     ) {
     Ok(graph) => Ok(graph)
     Err(errs) => Err(ModuleErrors(errs, mod_errors_exit_code(errs)))
@@ -1438,6 +1440,22 @@ fn exit_mod_fail(io : CliIo, fail : ModFailKind) -> Int32 {
 }
 
 ///|
+fn file_has_extern_decl(file : @syntax.File) -> Bool {
+  for attr in file.pre_package_attrs {
+    if attr.name == "extern" {
+      return true
+    }
+  }
+  for decl in file.decls {
+    match decl {
+      Attribute(attr) if attr.name == "extern" => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
 fn resolve_explicit_cue_deps(
   fs : @modsys.ModuleFs?,
   cue_loaded : Array[LoadedInput],
@@ -1446,21 +1464,45 @@ fn resolve_explicit_cue_deps(
   limits : @eval.EvalLimits,
   byte_budget : ByteBudget,
   tags~ : Map[String, String?] = Map([]),
-) -> Result[Array[@eval.PackageUnit], Array[@modsys.ModError]] {
+  read_bytes? : (String, Int32) -> Result[Bytes, @modsys.FsError],
+) -> Result[
+  (Array[@syntax.File], Array[@eval.PackageUnit]),
+  Array[@modsys.ModError],
+] {
   match fs {
-    None => Ok([])
+    None => {
+      for i, f in cue_files {
+        if file_has_extern_decl(f) {
+          let path = if i < cue_loaded.length() {
+            cue_loaded[i].spec.display
+          } else {
+            "<file-\{i}>"
+          }
+          return Err([
+            {
+              kind: EvalError,
+              path,
+              message: "cannot embed files without a filesystem",
+              span: None,
+            },
+          ])
+        }
+      }
+      Ok((cue_files, []))
+    }
     Some(mfs) =>
       if cue_files.is_empty() {
-        Ok([])
+        Ok((cue_files, []))
       } else {
         let cue_paths = cue_loaded.map(fn(item) { item.spec.path })
-        @modsys.resolve_files_imports_with_tags(
+        @modsys.resolve_files_with_embed(
           mfs,
           cue_paths,
           cue_files,
           tags,
           cwd~,
           limits=remaining_mod_limits(limits, byte_budget),
+          read_bytes?,
         )
       }
   }
@@ -1472,6 +1514,7 @@ fn run_eval_or_def(
   io : CliIo,
   limits : @eval.EvalLimits,
   fs : @modsys.ModuleFs?,
+  read_bytes : ((String, Int32) -> Result[Bytes, @modsys.FsError])?,
   cwd : String,
   is_def : Bool,
 ) -> Int32 {
@@ -1606,7 +1649,7 @@ fn run_eval_or_def(
       }
     None => ()
   }
-  let files : Array[@syntax.File] = []
+  let mut files : Array[@syntax.File] = []
   let mut deps : Array[@eval.PackageUnit] = []
   let mut default_file = ""
   let parse_errs : Array[TaggedError] = []
@@ -1619,6 +1662,7 @@ fn run_eval_or_def(
           cwd,
           remaining_mod_limits(limits, byte_budget),
           tags~,
+          read_bytes?,
         ) {
         Ok(g) => g
         Err(fail) => return exit_mod_fail(io, fail)
@@ -1657,8 +1701,12 @@ fn run_eval_or_def(
             limits,
             byte_budget,
             tags~,
+            read_bytes?,
           ) {
-          Ok(d) => deps = d
+          Ok((expanded_files, d)) => {
+            files = expanded_files
+            deps = d
+          }
           Err(errs) =>
             return if write_mod_errors_stderr(io, errs) {
               mod_errors_exit_code(errs)
@@ -1706,6 +1754,7 @@ fn run_export(
   io : CliIo,
   limits : @eval.EvalLimits,
   fs : @modsys.ModuleFs?,
+  read_bytes : ((String, Int32) -> Result[Bytes, @modsys.FsError])?,
   cwd : String,
 ) -> Int32 {
   let mut expr_opt : String? = None
@@ -1841,6 +1890,7 @@ fn run_export(
   let files : Array[@syntax.File] = []
   let cue_loaded : Array[LoadedInput] = []
   let cue_files : Array[@syntax.File] = []
+  let cue_file_indices : Array[Int32] = []
   let parse_errs : Array[TaggedError] = []
   let mut deps : Array[@eval.PackageUnit] = []
   let mut default_file = ""
@@ -1853,6 +1903,7 @@ fn run_export(
           cwd,
           remaining_mod_limits(limits, byte_budget),
           tags~,
+          read_bytes?,
         ) {
         Ok(g) => g
         Err(fail) => return exit_mod_fail(io, fail)
@@ -1883,6 +1934,7 @@ fn run_export(
           Cue =>
             match parse_cue_loaded(item) {
               Ok(f) => {
+                cue_file_indices.push(files.length())
                 files.push(f)
                 cue_loaded.push(item)
                 cue_files.push(f)
@@ -1915,8 +1967,16 @@ fn run_export(
             limits,
             byte_budget,
             tags~,
+            read_bytes?,
           ) {
-          Ok(d) => deps = d
+          Ok((expanded_cue_files, d)) => {
+            for i, nf in expanded_cue_files {
+              if i < cue_file_indices.length() {
+                files[cue_file_indices[i]] = nf
+              }
+            }
+            deps = d
+          }
           Err(errs) =>
             return if write_mod_errors_stderr(io, errs) {
               mod_errors_exit_code(errs)
@@ -2848,6 +2908,7 @@ fn run_vet(
   io : CliIo,
   limits : @eval.EvalLimits,
   fs : @modsys.ModuleFs?,
+  read_bytes : ((String, Int32) -> Result[Bytes, @modsys.FsError])?,
   cwd : String,
 ) -> Int32 {
   let mut schema_expr_opt : String? = None
@@ -3115,7 +3176,7 @@ fn run_vet(
       }
     }
   }
-  let cue_files : Array[@syntax.File] = []
+  let mut cue_files : Array[@syntax.File] = []
   let mut cue_parse_failed = false
   for item in cue_loaded {
     match parse_cue_loaded(item) {
@@ -3162,6 +3223,7 @@ fn run_vet(
           cwd,
           remaining_mod_limits(limits, byte_budget),
           tags~,
+          read_bytes?,
         ) {
         Ok(graph) => {
           for lf in graph.root.files {
@@ -3468,8 +3530,12 @@ fn run_vet(
         limits,
         byte_budget,
         tags~,
+        read_bytes?,
       ) {
-      Ok(d) => deps = d
+      Ok((expanded_cue_files, d)) => {
+        cue_files = expanded_cue_files
+        deps = d
+      }
       Err(errs) => {
         for e in errs {
           all_errs.push(vet_error_from_mod(e))
@@ -4461,6 +4527,7 @@ fn run_export_schema(
   io : CliIo,
   limits : @eval.EvalLimits,
   fs : @modsys.ModuleFs?,
+  read_bytes : ((String, Int32) -> Result[Bytes, @modsys.FsError])?,
   cwd : String,
 ) -> Int32 {
   let mut def_name_opt : String? = None
@@ -4563,7 +4630,7 @@ fn run_export_schema(
     Err((code, msg)) => return exit_with_stderr(io, msg, code)
   }
   let byte_budget = ByteBudget::new(limits.max_source_bytes)
-  let cue_files : Array[@syntax.File] = []
+  let mut cue_files : Array[@syntax.File] = []
   let mut deps : Array[@eval.PackageUnit] = []
   let mut default_file = ""
   match (classified.pkg_target, fs) {
@@ -4574,6 +4641,7 @@ fn run_export_schema(
           pkg,
           cwd,
           remaining_mod_limits(limits, byte_budget),
+          read_bytes?,
         ) {
         Ok(g) => g
         Err(fail) => return exit_mod_fail(io, fail)
@@ -4608,9 +4676,18 @@ fn run_export_schema(
       }
       match
         resolve_explicit_cue_deps(
-          fs, loaded, cue_files, cwd, limits, byte_budget,
+          fs,
+          loaded,
+          cue_files,
+          cwd,
+          limits,
+          byte_budget,
+          read_bytes?,
         ) {
-        Ok(d) => deps = d
+        Ok((expanded_cue_files, d)) => {
+          cue_files = expanded_cue_files
+          deps = d
+        }
         Err(errs) =>
           return if write_mod_errors_stderr(io, errs) {
             mod_errors_exit_code(errs)
@@ -4897,6 +4974,7 @@ fn classify_diff_input(
 ///|
 fn eval_diff_pkg_to_value(
   mfs : @modsys.ModuleFs,
+  read_bytes : ((String, Int32) -> Result[Bytes, @modsys.FsError])?,
   pkg : PackageTarget,
   def_name_opt : String?,
   cwd : String,
@@ -4909,6 +4987,7 @@ fn eval_diff_pkg_to_value(
       pkg,
       cwd,
       remaining_mod_limits(limits, byte_budget),
+      read_bytes?,
     ) {
     Ok(g) => g
     Err(fail) => return Err(DiffModFail(fail))
@@ -5018,6 +5097,7 @@ fn eval_diff_loaded_to_value(
   eff_fmt : @compat.SchemaFormat,
   def_name_opt : String?,
   fs : @modsys.ModuleFs?,
+  read_bytes : ((String, Int32) -> Result[Bytes, @modsys.FsError])?,
   cwd : String,
   limits : @eval.EvalLimits,
   byte_budget : ByteBudget,
@@ -5146,7 +5226,7 @@ fn eval_diff_loaded_to_value(
       }
     }
     Auto | Cue => {
-      let ast = match parse_cue_loaded(loaded) {
+      let mut ast = match parse_cue_loaded(loaded) {
         Ok(f) => f
         Err(te) => return Err(DiffCueErrors([te]))
       }
@@ -5161,8 +5241,14 @@ fn eval_diff_loaded_to_value(
             cwd,
             limits,
             byte_budget,
+            read_bytes?,
           ) {
-          Ok(d) => d
+          Ok((expanded_files, d)) => {
+            if !expanded_files.is_empty() {
+              ast = expanded_files[0]
+            }
+            d
+          }
           Err(errs) =>
             return Err(
               DiffModFail(ModuleErrors(errs, mod_errors_exit_code(errs))),
@@ -5206,6 +5292,7 @@ fn check_pkg_diff_format(
 ///|
 fn eval_mixed_pkg_and_file(
   mfs : @modsys.ModuleFs,
+  read_bytes : ((String, Int32) -> Result[Bytes, @modsys.FsError])?,
   pkg : PackageTarget,
   pkg_raw : String,
   pkg_flag_name : String,
@@ -5240,7 +5327,9 @@ fn eval_mixed_pkg_and_file(
       )
   }
   let pkg_val = match
-    eval_diff_pkg_to_value(mfs, pkg, def_name_opt, cwd, limits, byte_budget) {
+    eval_diff_pkg_to_value(
+      mfs, read_bytes, pkg, def_name_opt, cwd, limits, byte_budget,
+    ) {
     Ok(v) => v
     Err(err) => return Err(exit_diff_side_err(io, err))
   }
@@ -5250,6 +5339,7 @@ fn eval_mixed_pkg_and_file(
       file_eff_fmt,
       def_name_opt,
       Some(mfs),
+      read_bytes,
       cwd,
       limits,
       byte_budget,
@@ -5281,6 +5371,7 @@ fn run_diff_schema(
   io : CliIo,
   limits : @eval.EvalLimits,
   fs : @modsys.ModuleFs?,
+  read_bytes : ((String, Int32) -> Result[Bytes, @modsys.FsError])?,
   cwd : String,
 ) -> Int32 {
   let mut def_name_opt : String? = None
@@ -5544,22 +5635,28 @@ fn run_diff_schema(
       let old_uses_modsys = fs is Some(_) &&
         !old_spec.is_stdin &&
         (old_eff_fmt == Cue || (old_eff_fmt == Auto && old_spec.kind == Cue)) &&
-        cue_source_has_non_stdlib_import(old_loaded.content)
+        (
+          cue_source_has_non_stdlib_import(old_loaded.content) ||
+          old_loaded.content.contains("@extern")
+        )
       let new_uses_modsys = fs is Some(_) &&
         !new_spec.is_stdin &&
         (new_eff_fmt == Cue || (new_eff_fmt == Auto && new_spec.kind == Cue)) &&
-        cue_source_has_non_stdlib_import(new_loaded.content)
+        (
+          cue_source_has_non_stdlib_import(new_loaded.content) ||
+          new_loaded.content.contains("@extern")
+        )
       if old_uses_modsys || new_uses_modsys {
         let old_val = match
           eval_diff_loaded_to_value(
-            old_loaded, old_eff_fmt, def_name_opt, fs, cwd, limits, byte_budget,
+            old_loaded, old_eff_fmt, def_name_opt, fs, read_bytes, cwd, limits, byte_budget,
           ) {
           Ok(v) => v
           Err(err) => return exit_diff_side_err(io, err)
         }
         let new_val = match
           eval_diff_loaded_to_value(
-            new_loaded, new_eff_fmt, def_name_opt, fs, cwd, limits, byte_budget,
+            new_loaded, new_eff_fmt, def_name_opt, fs, read_bytes, cwd, limits, byte_budget,
           ) {
           Ok(v) => v
           Err(err) => return exit_diff_side_err(io, err)
@@ -5590,8 +5687,8 @@ fn run_diff_schema(
     (Some(old_pkg), None, Some(mfs)) =>
       match
         eval_mixed_pkg_and_file(
-          mfs, old_pkg, old_raw, "--old-format", old_format, new_raw, new_format,
-          true, def_name_opt, io, cwd, limits, byte_budget,
+          mfs, read_bytes, old_pkg, old_raw, "--old-format", old_format, new_raw,
+          new_format, true, def_name_opt, io, cwd, limits, byte_budget,
         ) {
         Ok(r) => Ok(r)
         Err(code) => return code
@@ -5599,8 +5696,8 @@ fn run_diff_schema(
     (None, Some(new_pkg), Some(mfs)) =>
       match
         eval_mixed_pkg_and_file(
-          mfs, new_pkg, new_raw, "--new-format", new_format, old_raw, old_format,
-          false, def_name_opt, io, cwd, limits, byte_budget,
+          mfs, read_bytes, new_pkg, new_raw, "--new-format", new_format, old_raw,
+          old_format, false, def_name_opt, io, cwd, limits, byte_budget,
         ) {
         Ok(r) => Ok(r)
         Err(code) => return code
@@ -5895,6 +5992,21 @@ pub fn run_cli(
   cwd~ : String = ".",
   lsp_stdio? : LspStdio,
 ) -> Int32 {
+  run_cli_with_bytes(args, io, limits?, fs?, cwd~, lsp_stdio?)
+}
+
+///|
+/// Pure target-agnostic CLI entry point with optional raw-byte filesystem reader
+/// for `@embed(..., type=binary)`.
+pub fn run_cli_with_bytes(
+  args : Array[String],
+  io : CliIo,
+  limits? : @eval.EvalLimits,
+  fs? : @modsys.ModuleFs,
+  read_bytes? : (String, Int32) -> Result[Bytes, @modsys.FsError],
+  cwd~ : String = ".",
+  lsp_stdio? : LspStdio,
+) -> Int32 {
   let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
   if args.is_empty() {
     let _ = write_stderr_line(io, main_help_text())
@@ -5906,15 +6018,16 @@ pub fn run_cli(
     rest.push(args[i])
   }
   match subcmd {
-    "eval" => run_eval_or_def(rest, io, eff_limits, fs, cwd, false)
-    "def" => run_eval_or_def(rest, io, eff_limits, fs, cwd, true)
-    "export" => run_export(rest, io, eff_limits, fs, cwd)
-    "vet" => run_vet(rest, io, eff_limits, fs, cwd)
+    "eval" => run_eval_or_def(rest, io, eff_limits, fs, read_bytes, cwd, false)
+    "def" => run_eval_or_def(rest, io, eff_limits, fs, read_bytes, cwd, true)
+    "export" => run_export(rest, io, eff_limits, fs, read_bytes, cwd)
+    "vet" => run_vet(rest, io, eff_limits, fs, read_bytes, cwd)
     "fmt" => run_fmt(rest, io, eff_limits)
     "trim" => run_trim(rest, io, eff_limits, fs, cwd)
     "import-schema" => run_import_schema(rest, io, eff_limits, cwd)
-    "export-schema" => run_export_schema(rest, io, eff_limits, fs, cwd)
-    "diff-schema" => run_diff_schema(rest, io, eff_limits, fs, cwd)
+    "export-schema" =>
+      run_export_schema(rest, io, eff_limits, fs, read_bytes, cwd)
+    "diff-schema" => run_diff_schema(rest, io, eff_limits, fs, read_bytes, cwd)
     "graph" => run_graph(rest, io, eff_limits, fs, cwd)
     "lsp" => run_lsp(rest, io, eff_limits, fs, cwd, lsp_stdio)
     "version" | "--version" | "-V" =>

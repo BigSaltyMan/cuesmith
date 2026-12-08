@@ -322,12 +322,11 @@
   },
   {
     "id": "s02_list_add_legacy_diff",
-    "scope": "known_diff",
+    "scope": "common",
     "kind": "export",
-    "expect": "ok",
+    "expect": "error",
     "files": {
       "main.cue": "listAdd: [1, 2] + [3]\n"
-    },
-    "expected_json": {"listAdd": [1, 2, 3]}
+    }
   }
 ]

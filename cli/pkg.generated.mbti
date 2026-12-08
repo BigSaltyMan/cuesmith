@@ -12,6 +12,8 @@ pub const MAX_CLI_FILES : Int32 = 256
 
 pub fn run_cli(Array[String], CliIo, limits? : @eval.EvalLimits, fs? : @modsys.ModuleFs, cwd? : String, lsp_stdio? : LspStdio) -> Int32
 
+pub fn run_cli_with_bytes(Array[String], CliIo, limits? : @eval.EvalLimits, fs? : @modsys.ModuleFs, read_bytes? : (String, Int32) -> Result[Bytes, @modsys.FsError], cwd? : String, lsp_stdio? : LspStdio) -> Int32
+
 // Errors
 
 // Types and methods
