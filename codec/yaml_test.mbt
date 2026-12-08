@@ -482,7 +482,7 @@ test "yaml: Core Schema explicit tags valid and invalid rejection" {
 }
 
 ///|
-test "yaml: reject duplicate decoded keys, non-string/complex/merge keys, anchors, aliases, tabs" {
+test "yaml: reject duplicate decoded keys, non-string/complex keys, and tabs" {
   // Duplicate decoded keys (block and flow)
   for
     dup in [
@@ -494,26 +494,6 @@ test "yaml: reject duplicate decoded keys, non-string/complex/merge keys, anchor
         assert_true(errs[0].message.contains("duplicate YAML key"))
       }
       Ok(_) => fail("expected duplicate key error for '\{dup}'")
-    }
-  }
-  // Merge keys (unquoted rejected, quoted allowed above)
-  for merge_src in ["<<: {a: 1}\n", "{<<: 1}"] {
-    match @codec.parse_yaml_value(merge_src) {
-      Err(errs) => {
-        assert_eq(errs[0].kind, SyntaxError)
-        assert_true(errs[0].message.contains("merge"))
-      }
-      Ok(_) => fail("expected merge key rejection")
-    }
-  }
-  // Anchors and aliases (outside quotes)
-  for anc in ["a: &x 1\n", "a: *x\n", "[&a 1, *a]"] {
-    match @codec.parse_yaml_value(anc) {
-      Err(errs) => {
-        assert_eq(errs[0].kind, SyntaxError)
-        assert_true(errs[0].message.contains("anchors and aliases"))
-      }
-      Ok(_) => fail("expected anchor/alias rejection for '\{anc}'")
     }
   }
   // Complex / non-string keys
@@ -967,5 +947,214 @@ test "YAML verbatim tag block vs flow delimiter context" {
       assert_eq(s.fields[0].value, @eval.Value::Null)
     }
     _ => fail("expected {a: null} in flow mapping")
+  }
+}
+
+///|
+test "yaml: anchors and aliases (scalar, seq, map, redef, tags, root, stream)" {
+  let y1 =
+    #|base: &b
+    #|  x: 1
+    #|  y: [2, 3]
+    #|copy: *b
+    #|arr: &a
+    #|  - 10
+    #|  - 20
+    #|arr_copy: *a
+    #|t1: !!str &s1 123
+    #|t2: &s2 !!str 456
+    #|tags: [*s1, *s2]
+  let expected1 = y_struct([
+    y_field("arr", y_list([y_int(10), y_int(20)])),
+    y_field("arr_copy", y_list([y_int(10), y_int(20)])),
+    y_field(
+      "base",
+      y_struct([
+        y_field("x", y_int(1)),
+        y_field("y", y_list([y_int(2), y_int(3)])),
+      ]),
+    ),
+    y_field(
+      "copy",
+      y_struct([
+        y_field("x", y_int(1)),
+        y_field("y", y_list([y_int(2), y_int(3)])),
+      ]),
+    ),
+    y_field("t1", @eval.Value::String("123")),
+    y_field("t2", @eval.Value::String("456")),
+    y_field(
+      "tags",
+      y_list([@eval.Value::String("123"), @eval.Value::String("456")]),
+    ),
+  ])
+  assert_eq(@codec.parse_yaml_value(y1), Ok(expected1))
+
+  // Flow anchor & redefinition + empty anchor -> null
+  assert_eq(
+    @codec.parse_yaml_value("[&a 1, *a, &a 2, *a, &n , *n]"),
+    Ok(
+      y_list([
+        y_int(1),
+        y_int(1),
+        y_int(2),
+        y_int(2),
+        @eval.Value::Null,
+        @eval.Value::Null,
+      ]),
+    ),
+  )
+
+  // Root anchor with block mapping on following line
+  assert_eq(
+    @codec.parse_yaml_value("--- &root\na: 1\nb: 2\n"),
+    Ok(y_struct([y_field("a", y_int(1)), y_field("b", y_int(2))])),
+  )
+  assert_eq(
+    @codec.parse_yaml_value("- &item\n  k: 1\n- *item\n"),
+    Ok(
+      y_list([
+        y_struct([y_field("k", y_int(1))]),
+        y_struct([y_field("k", y_int(1))]),
+      ]),
+    ),
+  )
+}
+
+///|
+test "yaml: merge keys << (single, list, chained, multiple, override, quoted)" {
+  let y =
+    #|b1: &b1
+    #|  a: 1
+    #|  b: 2
+    #|b2: &b2
+    #|  b: 20
+    #|  c: 30
+    #|single:
+    #|  <<: *b1
+    #|  b: 99
+    #|list_merge:
+    #|  <<: [*b1, *b2]
+    #|  c: 300
+    #|chained: &ch
+    #|  <<: *b1
+    #|  d: 4
+    #|chained2:
+    #|  <<: *ch
+    #|  e: 5
+    #|multi_merge:
+    #|  <<: {a: 1, b: 2}
+    #|  <<: {b: 200, c: 3}
+    #|flow_merge: {<<: *b1, x: 7}
+    #|quoted_literal:
+    #|  "<<": 123
+    #|tagged_literal:
+    #|  !!str <<: 456
+    #|empty_merge:
+    #|  <<: {}
+  let v = @codec.parse_yaml_value(y).unwrap()
+  let j = @codec.export_json_value(v).unwrap()
+  assert_true(j.contains("\"single\":{\"a\":1,\"b\":99}"))
+  assert_true(j.contains("\"list_merge\":{\"a\":1,\"b\":2,\"c\":300}"))
+  assert_true(j.contains("\"chained2\":{\"a\":1,\"b\":2,\"d\":4,\"e\":5}"))
+  assert_true(j.contains("\"multi_merge\":{\"a\":1,\"b\":200,\"c\":3}"))
+  assert_true(j.contains("\"flow_merge\":{\"a\":1,\"b\":2,\"x\":7}"))
+  assert_true(
+    j.contains("\"quoted_literal\":{\"\\u003c\\u003c\":123}") ||
+    j.contains("\"quoted_literal\":{\"\\u003C\\u003C\":123}") ||
+    j.contains("\"quoted_literal\":{\"<<\":123}"),
+  )
+  // Assert exact field lookups instead of JSON escaping assumptions on '<'
+  let v_quoted = @codec.parse_yaml_value("\"<<\": 123\n").unwrap()
+  assert_eq(v_quoted, y_struct([y_field("<<", y_int(123))]))
+  let v_tagged = @codec.parse_yaml_value("!!str <<: 456\n").unwrap()
+  assert_eq(v_tagged, y_struct([y_field("<<", y_int(456))]))
+  let v_empty = @codec.parse_yaml_value("<<: {}\n").unwrap()
+  assert_eq(v_empty, y_struct([]))
+}
+
+///|
+test "yaml: anchor/alias/merge fail-closed edge cases and billion-laughs guard" {
+  // Unknown anchor
+  match @codec.parse_yaml_value("a: *missing\n") {
+    Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+    Ok(_) => fail("expected unknown anchor error")
+  }
+  // Self-referencing anchor
+  for cyc in ["a: &x\n  b: *x\n", "a: &x [*x]\n"] {
+    match @codec.parse_yaml_value(cyc) {
+      Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+      Ok(_) => fail("expected self-referencing anchor error for '\{cyc}'")
+    }
+  }
+  // Alias as mapping key or alias with tag/anchor property
+  for
+    bad in [
+      "*k: 1\n", "{*k: 1}", "a: &x 1\nb: !!str *x\n", "a: &x 1\nb: &y *x\n", "&\n",
+      "a: *\n",
+    ] {
+    match @codec.parse_yaml_value(bad) {
+      Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+      Ok(_) => fail("expected SyntaxError for '\{bad}'")
+    }
+  }
+  // Invalid merge key values
+  for
+    bad_merge in ["<<: 123\n", "<<: [123]\n", "<<: null\n", "{<<: [{} , true]}"] {
+    match @codec.parse_yaml_value(bad_merge) {
+      Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+      Ok(_) => fail("expected merge error for '\{bad_merge}'")
+    }
+  }
+  // Billion-laughs alias bomb stopped cleanly by EvalLimits.max_ast_nodes
+  let bomb =
+    #|a: &a ["lol", "lol", "lol", "lol", "lol", "lol", "lol", "lol", "lol"]
+    #|b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]
+    #|c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
+    #|d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]
+    #|e: [*d, *d, *d, *d, *d, *d, *d, *d, *d]
+  match
+    @codec.parse_yaml_value(bomb, limits={
+      ..@eval.EvalLimits::default(),
+      max_ast_nodes: 200,
+    }) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit for alias bomb")
+  }
+}
+
+///|
+test "yaml: native multi-document stream values and exprs" {
+  let stream_src =
+    #|a: &x 1
+    #|---
+    #|<<: {b: *x}
+    #|c: |
+    #|  ---
+    #|  inside block
+    #|...
+    #|--- 42
+  let vals = @codec.parse_yaml_stream_values(stream_src).unwrap()
+  assert_eq(vals.length(), 3)
+  assert_eq(vals[0], y_struct([y_field("a", y_int(1))]))
+  assert_eq(
+    vals[1],
+    y_struct([
+      y_field("b", y_int(1)),
+      y_field("c", @eval.Value::String("---\ninside block\n")),
+    ]),
+  )
+  assert_eq(vals[2], y_int(42))
+
+  let exprs = @codec.parse_yaml_stream_exprs("---\n---\na: 1\n---\n").unwrap()
+  assert_eq(exprs.length(), 3)
+
+  match @codec.parse_yaml_stream_values("...\n") {
+    Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+    Ok(_) => fail("expected leading ... error")
+  }
+  match @codec.parse_yaml_stream_values("a: 1\n...\nb: 2\n") {
+    Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+    Ok(_) => fail("expected bare doc after ... error")
   }
 }

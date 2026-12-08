@@ -167,6 +167,51 @@ fn yaml_node_to_value(node : YamlNode) -> @eval.Value {
 }
 
 ///|
+fn yaml_node_to_value_with_budget(
+  node : YamlNode,
+  budget : @eval.EvalBudget,
+) -> @eval.Value raise YamlParseFail {
+  match budget.consume_step() {
+    Err(e) =>
+      raise YamlParseFail(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) =>
+      raise YamlParseFail(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  defer budget.leave_depth()
+  match node {
+    Null(_) => @eval.Value::Null
+    Bool(b, _) => @eval.Value::Bool(b)
+    Int(n, _) => @eval.Value::Int(n)
+    Float(d, _, _, _) => @eval.Value::Float(d)
+    String(s, _) => @eval.Value::String(s)
+    Seq(items, _) => {
+      let elems : Array[@eval.Value] = []
+      for item in items {
+        elems.push(yaml_node_to_value_with_budget(item, budget))
+      }
+      @eval.Value::List({ elems, tail: None, })
+    }
+    Map(entries, _) => {
+      let fields : Array[@eval.StructField] = []
+      for entry in entries {
+        let (key, _, val_node) = entry
+        fields.push({
+          name: key,
+          kind: Regular,
+          constraint: Normal,
+          value: yaml_node_to_value_with_budget(val_node, budget),
+        })
+      }
+      @eval.Value::Struct(@eval.StructValue::normalized(fields, [], [], false))
+    }
+  }
+}
+
+///|
 fn is_yaml_dec_digit(ch : Char) -> Bool {
   ch >= '0' && ch <= '9'
 }
@@ -498,6 +543,8 @@ priv struct YamlParser {
   mut col : Int32
   budget : @eval.EvalBudget
   mut nodes : Int32
+  anchors : Map[String, YamlNode]
+  active_anchors : Array[String]
 }
 
 ///|
@@ -514,7 +561,17 @@ fn YamlParser::new(source : String, budget : @eval.EvalBudget) -> YamlParser {
     first = false
     chars.push(ch)
   }
-  { chars, idx: 0, offset, line: 1, col: 1, budget, nodes: 0, }
+  {
+    chars,
+    idx: 0,
+    offset,
+    line: 1,
+    col: 1,
+    budget,
+    nodes: 0,
+    anchors: Map([]),
+    active_anchors: [],
+  }
 }
 
 ///|
@@ -1568,12 +1625,223 @@ fn YamlParser::skip_flow_ws(self : YamlParser) -> Unit raise YamlParseFail {
 }
 
 ///|
+fn is_yaml_anchor_char(ch : Char) -> Bool {
+  !is_yaml_hspace(ch) && !is_yaml_break(ch) && !is_yaml_flow_indicator(ch)
+}
+
+///|
+fn YamlParser::charge_expanded_node(
+  self : YamlParser,
+  node : YamlNode,
+) -> Unit raise YamlParseFail {
+  self.step()
+  self.count_node()
+  self.enter_depth()
+  defer self.budget.leave_depth()
+  match node {
+    Null(_) | Bool(_, _) | Int(_, _) | Float(_, _, _, _) | String(_, _) => ()
+    Seq(items, _) =>
+      for item in items {
+        self.charge_expanded_node(item)
+      }
+    Map(entries, _) =>
+      for entry in entries {
+        self.count_node()
+        self.charge_expanded_node(entry.2)
+      }
+  }
+}
+
+///|
+fn YamlParser::parse_anchor_or_alias_name(
+  self : YamlParser,
+  indicator : Char,
+  in_flow : Bool,
+) -> (String, @syntax.Span) raise YamlParseFail {
+  let start = self.pos()
+  let _ = self.advance() // '&' or '*'
+  let buf = StringBuilder()
+  while self.peek() is Some(ch) &&
+        is_yaml_anchor_char(ch) &&
+        !self.is_colon_sep(in_flow) {
+    buf.write_char(self.advance().unwrap())
+  }
+  let name = buf.to_string()
+  if name.is_empty() {
+    if indicator == '&' {
+      self.fail(start, "empty YAML anchor name")
+    } else {
+      self.fail(start, "empty YAML alias name")
+    }
+  }
+  let valid_after = match self.peek() {
+    None | Some(' ') | Some('\t') | Some('\n') | Some('\r') => true
+    Some(',') | Some(']') | Some('}') => in_flow
+    Some(':') => self.is_colon_sep(in_flow)
+    _ => false
+  }
+  if !valid_after {
+    self.fail(
+      self.pos(),
+      "expected whitespace or delimiter after YAML anchor/alias '\{name}'",
+    )
+  }
+  (name, { start, end: self.pos(), })
+}
+
+///|
+fn YamlParser::parse_node_properties(
+  self : YamlParser,
+  in_flow : Bool,
+  initial_tag : YamlTag?,
+) -> (YamlTag?, String?) raise YamlParseFail {
+  let mut tag : YamlTag? = initial_tag
+  let mut anchor : String? = None
+  while true {
+    if in_flow {
+      self.skip_flow_ws()
+    } else {
+      self.skip_hspaces()
+    }
+    match self.peek() {
+      Some('!') => {
+        if tag is Some(_) {
+          self.fail(self.pos(), "duplicate YAML tag on the same node")
+        }
+        let (t, _) = self.parse_tag(in_flow)
+        tag = Some(t)
+      }
+      Some('&') => {
+        if anchor is Some(_) {
+          self.fail(self.pos(), "duplicate YAML anchor on the same node")
+        }
+        let (name, _) = self.parse_anchor_or_alias_name('&', in_flow)
+        anchor = Some(name)
+      }
+      _ => break
+    }
+  }
+  if in_flow {
+    self.skip_flow_ws()
+  } else {
+    self.skip_hspaces()
+  }
+  (tag, anchor)
+}
+
+///|
+fn YamlParser::with_anchor(
+  self : YamlParser,
+  anchor_opt : String?,
+  parse_fn : () -> YamlNode raise YamlParseFail,
+) -> YamlNode raise YamlParseFail {
+  match anchor_opt {
+    None => parse_fn()
+    Some(name) => {
+      self.active_anchors.push(name)
+      defer {
+        let _ = self.active_anchors.pop()
+      }
+      let node = parse_fn()
+      self.anchors[name] = node
+      node
+    }
+  }
+}
+
+///|
+fn YamlParser::resolve_alias(
+  self : YamlParser,
+  name : String,
+  start : @syntax.Position,
+) -> YamlNode raise YamlParseFail {
+  if self.active_anchors.contains(name) {
+    self.fail(start, "anchor \"\{name}\" value contains itself")
+  }
+  match self.anchors.get(name) {
+    None => {
+      self.fail(start, "unknown anchor '\{name}' referenced")
+      YamlNode::Null({ start, end: start, })
+    }
+    Some(target) => {
+      self.charge_expanded_node(target)
+      target
+    }
+  }
+}
+
+///|
+fn YamlParser::apply_yaml_map_entry(
+  self : YamlParser,
+  entries : Array[(String, @syntax.Span, YamlNode)],
+  explicit_keys : Map[String, Bool],
+  entry_idx : Map[String, Int32],
+  key : String,
+  key_span : @syntax.Span,
+  is_merge : Bool,
+  val : YamlNode,
+) -> Unit raise YamlParseFail {
+  if !is_merge {
+    if explicit_keys.contains(key) {
+      self.fail(key_span.start, "duplicate YAML key '\{key}'")
+    }
+    explicit_keys[key] = true
+    self.count_node()
+    match entry_idx.get(key) {
+      Some(idx) => entries[idx] = (key, key_span, val)
+      None => {
+        entry_idx[key] = entries.length()
+        entries.push((key, key_span, val))
+      }
+    }
+    return
+  }
+  let sources : Array[Array[(String, @syntax.Span, YamlNode)]] = []
+  match val {
+    YamlNode::Map(ms, _) => sources.push(ms)
+    YamlNode::Seq(items, _) =>
+      for item in items {
+        match item {
+          YamlNode::Map(ms, _) => sources.push(ms)
+          _ =>
+            self.fail(
+              key_span.start,
+              "YAML map merge requires a mapping or sequence of mappings",
+            )
+        }
+      }
+    _ =>
+      self.fail(
+        key_span.start,
+        "YAML map merge requires a mapping or sequence of mappings",
+      )
+  }
+  let seen_in_this_merge : Map[String, Bool] = Map([])
+  for ms in sources {
+    for entry in ms {
+      let (mk, mksp, mv) = entry
+      if seen_in_this_merge.contains(mk) {
+        continue
+      }
+      seen_in_this_merge[mk] = true
+      self.step()
+      self.count_node()
+      match entry_idx.get(mk) {
+        Some(idx) => entries[idx] = (mk, mksp, mv)
+        None => {
+          entry_idx[mk] = entries.length()
+          entries.push((mk, mksp, mv))
+        }
+      }
+    }
+  }
+}
+
+///|
 fn YamlParser::check_forbidden_indicator(
   self : YamlParser,
 ) -> Unit raise YamlParseFail {
   match self.peek() {
-    Some('&') | Some('*') =>
-      self.fail(self.pos(), "YAML anchors and aliases are not supported")
     Some('@') | Some('`') =>
       self.fail(
         self.pos(),
@@ -1590,78 +1858,79 @@ fn YamlParser::parse_flow_node(
 ) -> YamlNode raise YamlParseFail {
   self.skip_flow_ws()
   let start = self.pos()
-  let mut tag : YamlTag? = None
-  if self.peek() == Some('!') {
-    let (t, _) = self.parse_tag(true)
-    tag = Some(t)
-    self.skip_flow_ws()
-    if self.peek() == Some('!') {
-      self.fail(self.pos(), "duplicate YAML tag on the same node")
-    }
-  }
+  let (tag, anchor) = self.parse_node_properties(true, None)
   self.check_forbidden_indicator()
-  match self.peek() {
-    Some('[') => {
-      let seq = self.parse_flow_seq()
-      match tag {
-        None | Some(TagSeq) => seq
-        Some(_) => {
-          self.fail(start, "incompatible YAML tag applied to sequence")
-          seq
-        }
-      }
+  if self.peek() == Some('*') {
+    if tag is Some(_) || anchor is Some(_) {
+      self.fail(start, "YAML alias cannot have anchor or tag properties")
     }
-    Some('{') => {
-      let map = self.parse_flow_map()
-      match tag {
-        None | Some(TagMap) => map
-        Some(_) => {
-          self.fail(start, "incompatible YAML tag applied to mapping")
-          map
-        }
-      }
-    }
-    Some('"') => {
-      let (raw, sp) = self.parse_double_quoted()
-      self.count_node()
-      match tag {
-        None => YamlNode::String(raw, sp)
-        Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
-      }
-    }
-    Some('\'') => {
-      let (raw, sp) = self.parse_single_quoted()
-      self.count_node()
-      match tag {
-        None => YamlNode::String(raw, sp)
-        Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
-      }
-    }
-    Some('|') | Some('>') => {
-      self.fail(start, "block scalar is not allowed in YAML flow collection")
-      YamlNode::Null({ start, end: start, })
-    }
-    Some('?') if is_yaml_ws_or_eof(self.peek_at(1)) => {
-      self.fail(start, "complex YAML mapping keys are not supported")
-      YamlNode::Null({ start, end: start, })
-    }
-    Some(',') | Some(']') | Some('}') | None => {
-      self.count_node()
-      let sp : @syntax.Span = { start, end: self.pos(), }
-      match tag {
-        None => YamlNode::Null(sp)
-        Some(t) => apply_yaml_tag_to_scalar(t, "", sp)
-      }
-    }
-    _ => {
-      let (raw, sp) = self.parse_plain_scalar_raw(true, 0)
-      self.count_node()
-      match tag {
-        None => resolve_yaml_plain_scalar(raw, sp)
-        Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
-      }
-    }
+    let (name, sp) = self.parse_anchor_or_alias_name('*', true)
+    return self.resolve_alias(name, sp.start)
   }
+  self.with_anchor(anchor, () => {
+    match self.peek() {
+      Some('[') => {
+        let seq = self.parse_flow_seq()
+        match tag {
+          None | Some(TagSeq) => seq
+          Some(_) => {
+            self.fail(start, "incompatible YAML tag applied to sequence")
+            seq
+          }
+        }
+      }
+      Some('{') => {
+        let map = self.parse_flow_map()
+        match tag {
+          None | Some(TagMap) => map
+          Some(_) => {
+            self.fail(start, "incompatible YAML tag applied to mapping")
+            map
+          }
+        }
+      }
+      Some('"') => {
+        let (raw, sp) = self.parse_double_quoted()
+        self.count_node()
+        match tag {
+          None => YamlNode::String(raw, sp)
+          Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
+        }
+      }
+      Some('\'') => {
+        let (raw, sp) = self.parse_single_quoted()
+        self.count_node()
+        match tag {
+          None => YamlNode::String(raw, sp)
+          Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
+        }
+      }
+      Some('|') | Some('>') => {
+        self.fail(start, "block scalar is not allowed in YAML flow collection")
+        YamlNode::Null({ start, end: start, })
+      }
+      Some('?') if is_yaml_ws_or_eof(self.peek_at(1)) => {
+        self.fail(start, "complex YAML mapping keys are not supported")
+        YamlNode::Null({ start, end: start, })
+      }
+      Some(',') | Some(']') | Some('}') | None => {
+        self.count_node()
+        let sp : @syntax.Span = { start, end: self.pos(), }
+        match tag {
+          None => YamlNode::Null(sp)
+          Some(t) => apply_yaml_tag_to_scalar(t, "", sp)
+        }
+      }
+      _ => {
+        let (raw, sp) = self.parse_plain_scalar_raw(true, 0)
+        self.count_node()
+        match tag {
+          None => resolve_yaml_plain_scalar(raw, sp)
+          Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
+        }
+      }
+    }
+  })
 }
 
 ///|
@@ -1714,7 +1983,7 @@ fn YamlParser::parse_flow_seq(
 ///|
 fn YamlParser::parse_flow_key(
   self : YamlParser,
-) -> (String, @syntax.Span, Bool) raise YamlParseFail {
+) -> (String, @syntax.Span, Bool, Bool) raise YamlParseFail {
   self.skip_flow_ws()
   let start = self.pos()
   let mut tag : YamlTag? = None
@@ -1726,50 +1995,56 @@ fn YamlParser::parse_flow_key(
       self.fail(self.pos(), "duplicate YAML tag")
     }
   }
+  if self.peek() == Some('*') {
+    self.fail(start, "YAML alias cannot be used as a mapping key")
+  }
+  if self.peek() == Some('&') {
+    self.fail(start, "YAML anchor is not allowed on mapping key")
+  }
   self.check_forbidden_indicator()
   match self.peek() {
     Some('[') | Some('{') => {
       self.fail(start, "non-string YAML mapping keys are not supported")
-      ("", { start, end: start, }, false)
+      ("", { start, end: start, }, false, false)
     }
     Some('?') if is_yaml_ws_or_eof(self.peek_at(1)) => {
       self.fail(start, "complex YAML mapping keys are not supported")
-      ("", { start, end: start, }, false)
+      ("", { start, end: start, }, false, false)
     }
     Some('"') => {
       let (raw, sp) = self.parse_double_quoted()
       match tag {
-        None | Some(TagStr) => (raw, { start, end: sp.end, }, true)
+        None | Some(TagStr) => (raw, { start, end: sp.end, }, true, false)
         Some(_) => {
           self.fail(start, "non-string YAML mapping keys are not supported")
-          ("", sp, true)
+          ("", sp, true, false)
         }
       }
     }
     Some('\'') => {
       let (raw, sp) = self.parse_single_quoted()
       match tag {
-        None | Some(TagStr) => (raw, { start, end: sp.end, }, true)
+        None | Some(TagStr) => (raw, { start, end: sp.end, }, true, false)
         Some(_) => {
           self.fail(start, "non-string YAML mapping keys are not supported")
-          ("", sp, true)
+          ("", sp, true, false)
         }
       }
     }
     _ => {
       let (raw, sp) = self.parse_plain_scalar_raw(true, 0)
       if tag is None && raw == "<<" {
-        self.fail(start, "YAML merge keys are not supported")
+        return (raw, sp, false, true)
       }
       let node = match tag {
         None => resolve_yaml_plain_scalar(raw, sp)
         Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
       }
       match node {
-        YamlNode::String(k, ksp) => (k, ksp, false)
+        YamlNode::String(k, ksp) => (k, ksp, false, false)
         _ => {
           self.fail(start, "non-string YAML mapping keys are not supported")
-          ("", sp, false)
+          ("", sp, false, false)
         }
       }
     }
@@ -1786,7 +2061,8 @@ fn YamlParser::parse_flow_map(
   let _ = self.advance() // '{'
   self.count_node()
   let entries : Array[(String, @syntax.Span, YamlNode)] = []
-  let seen : Map[String, Bool] = Map([])
+  let explicit_keys : Map[String, Bool] = Map([])
+  let entry_idx : Map[String, Int32] = Map([])
   self.skip_flow_ws()
   if self.peek() == Some('}') {
     let _ = self.advance()
@@ -1802,7 +2078,7 @@ fn YamlParser::parse_flow_map(
     if self.peek() == Some(',') {
       self.fail(self.pos(), "unexpected ',' in YAML flow mapping")
     }
-    let (key, key_span, is_quoted) = self.parse_flow_key()
+    let (key, key_span, is_quoted, is_merge) = self.parse_flow_key()
     self.skip_flow_ws()
     if self.peek() != Some(':') || (!is_quoted && !self.is_colon_sep(true)) {
       self.fail(self.pos(), "expected ':' after YAML flow mapping key")
@@ -1816,12 +2092,9 @@ fn YamlParser::parse_flow_map(
       }
       _ => self.parse_flow_node()
     }
-    if seen.contains(key) {
-      self.fail(key_span.start, "duplicate YAML key '\{key}'")
-    }
-    seen[key] = true
-    self.count_node()
-    entries.push((key, key_span, val))
+    self.apply_yaml_map_entry(
+      entries, explicit_keys, entry_idx, key, key_span, is_merge, val,
+    )
     self.skip_flow_ws()
     match self.peek() {
       Some(',') => {
@@ -1844,11 +2117,11 @@ fn YamlParser::parse_flow_map(
 
 ///|
 /// Attempts to parse a block mapping key followed by `:` at the current cursor.
-/// Returns `Some((key, key_span))` with cursor positioned right after `:`,
+/// Returns `Some((key, key_span, is_merge))` with cursor positioned right after `:`,
 /// or restores cursor and returns `None` if no block mapping entry starts here.
 fn YamlParser::try_parse_block_map_key(
   self : YamlParser,
-) -> (String, @syntax.Span)? raise YamlParseFail {
+) -> (String, @syntax.Span, Bool)? raise YamlParseFail {
   let saved_idx = self.idx
   let saved_offset = self.offset
   let saved_line = self.line
@@ -1858,7 +2131,21 @@ fn YamlParser::try_parse_block_map_key(
   if self.peek() == Some('?') && is_yaml_ws_or_eof(self.peek_at(1)) {
     self.fail(start, "complex YAML mapping keys are not supported")
   }
+  if self.peek() == Some('*') {
+    let _ = self.parse_anchor_or_alias_name('*', false)
+    self.skip_hspaces()
+    if self.is_colon_sep(false) {
+      self.fail(start, "YAML alias cannot be used as a mapping key")
+    }
+    self.idx = saved_idx
+    self.offset = saved_offset
+    self.line = saved_line
+    self.col = saved_col
+    self.nodes = saved_nodes
+    return None
+  }
   if self.is_seq_indicator_here() ||
+    self.peek() == Some('&') ||
     self.peek() == Some('|') ||
     self.peek() == Some('>') ||
     self.peek() == Some('#') {
@@ -1873,7 +2160,9 @@ fn YamlParser::try_parse_block_map_key(
     if self.peek() == Some('!') {
       self.fail(self.pos(), "duplicate YAML tag")
     }
-    if self.peek() is None ||
+    if self.peek() == Some('&') ||
+      self.peek() == Some('*') ||
+      self.peek() is None ||
       self.peek() is Some('\n') ||
       self.peek() is Some('\r') {
       self.idx = saved_idx
@@ -1907,7 +2196,7 @@ fn YamlParser::try_parse_block_map_key(
         }
         let _ = self.advance() // ':'
         match tag {
-          None | Some(TagStr) => Some((raw, { start, end: sp.end, }))
+          None | Some(TagStr) => Some((raw, { start, end: sp.end, }, false))
           Some(_) => {
             self.fail(start, "non-string YAML mapping keys are not supported")
             None
@@ -1935,14 +2224,14 @@ fn YamlParser::try_parse_block_map_key(
           let key_span : @syntax.Span = { start, end: last_end, }
           let _ = self.advance() // ':'
           if tag is None && raw == "<<" {
-            self.fail(start, "YAML merge keys are not supported")
+            return Some((raw, key_span, true))
           }
           let node = match tag {
             None => resolve_yaml_plain_scalar(raw, key_span)
             Some(t) => apply_yaml_tag_to_scalar(t, raw, key_span)
           }
           match node {
-            YamlNode::String(k, ksp) => return Some((k, ksp))
+            YamlNode::String(k, ksp) => return Some((k, ksp, false))
             _ => {
               self.fail(start, "non-string YAML mapping keys are not supported")
               return None
@@ -2119,24 +2408,24 @@ fn YamlParser::parse_block_map_rest(
   map_indent : Int32,
   first_key : String,
   first_key_span : @syntax.Span,
+  first_is_merge : Bool,
 ) -> YamlNode raise YamlParseFail {
   self.enter_depth()
   defer self.budget.leave_depth()
   self.count_node()
   let entries : Array[(String, @syntax.Span, YamlNode)] = []
-  let seen : Map[String, Bool] = Map([])
+  let explicit_keys : Map[String, Bool] = Map([])
+  let entry_idx : Map[String, Int32] = Map([])
   let mut cur_key = first_key
   let mut cur_key_span = first_key_span
+  let mut cur_is_merge = first_is_merge
   while true {
     self.step()
     let colon_pos = self.pos()
     let val = self.parse_block_value_after_colon(map_indent, colon_pos)
-    if seen.contains(cur_key) {
-      self.fail(cur_key_span.start, "duplicate YAML key '\{cur_key}'")
-    }
-    seen[cur_key] = true
-    self.count_node()
-    entries.push((cur_key, cur_key_span, val))
+    self.apply_yaml_map_entry(
+      entries, explicit_keys, entry_idx, cur_key, cur_key_span, cur_is_merge, val,
+    )
     self.skip_blank_and_comment_lines()
     if self.peek() is None ||
       self.is_doc_start_at_bol() ||
@@ -2152,15 +2441,20 @@ fn YamlParser::parse_block_map_rest(
     }
     let _ = self.skip_spaces_only()
     match self.try_parse_block_map_key() {
-      Some((next_key, next_key_span)) => {
+      Some((next_key, next_key_span, next_is_merge)) => {
         cur_key = next_key
         cur_key_span = next_key_span
+        cur_is_merge = next_is_merge
       }
       None =>
         self.fail(self.pos(), "expected YAML mapping key at indentation level")
     }
   }
-  let end = entries[entries.length() - 1].2.span().end
+  let end = if entries.is_empty() {
+    self.pos()
+  } else {
+    entries[entries.length() - 1].2.span().end
+  }
   YamlNode::Map(entries, { start: first_key_span.start, end, })
 }
 
@@ -2197,8 +2491,8 @@ fn YamlParser::parse_block_node(
   let start = self.pos()
   if allow_inline_map {
     match self.try_parse_block_map_key() {
-      Some((k, ksp)) => {
-        let map = self.parse_block_map_rest(cur_indent, k, ksp)
+      Some((k, ksp, is_merge)) => {
+        let map = self.parse_block_map_rest(cur_indent, k, ksp, is_merge)
         return validate_yaml_collection_tag(inherited_tag, map, start)
       }
       None => ()
@@ -2213,174 +2507,218 @@ fn YamlParser::parse_block_node(
     let seq = self.parse_block_seq(cur_indent)
     return validate_yaml_collection_tag(inherited_tag, seq, start)
   }
-  let mut tag : YamlTag? = inherited_tag
-  if self.peek() == Some('!') {
-    if tag is Some(_) {
-      self.fail(self.pos(), "duplicate YAML tag on the same node")
-    }
-    let (t, _) = self.parse_tag(false)
-    tag = Some(t)
-    self.skip_hspaces()
-    if self.peek() == Some('!') {
-      self.fail(self.pos(), "duplicate YAML tag on the same node")
-    }
-  }
+  let (tag, anchor) = self.parse_node_properties(false, inherited_tag)
   self.check_forbidden_indicator()
+  if self.peek() == Some('*') {
+    if tag is Some(_) || anchor is Some(_) {
+      self.fail(start, "YAML alias cannot have anchor or tag properties")
+    }
+    let (name, sp) = self.parse_anchor_or_alias_name('*', false)
+    self.expect_eol_after_flow()
+    return self.resolve_alias(name, sp.start)
+  }
   match self.peek() {
     None | Some('#') | Some('\n') | Some('\r') => {
       self.skip_comment_to_eol()
       let _ = self.consume_break()
-      match tag {
-        None => {
-          self.count_node()
-          YamlNode::Null({ start, end: self.pos(), })
+      if tag is None && anchor is None {
+        self.count_node()
+        YamlNode::Null({ start, end: self.pos(), })
+      } else {
+        self.skip_blank_and_comment_lines()
+        if self.peek() is None ||
+          self.is_doc_start_at_bol() ||
+          self.is_doc_end_at_bol() {
+          return self.with_anchor(anchor, () => {
+            self.count_node()
+            match tag {
+              None => YamlNode::Null({ start, end: start, })
+              Some(t) => apply_yaml_tag_to_scalar(t, "", { start, end: start, })
+            }
+          })
         }
-        Some(t) => {
-          self.skip_blank_and_comment_lines()
-          if self.peek() is None ||
-            self.is_doc_start_at_bol() ||
-            self.is_doc_end_at_bol() {
+        let next_indent = self.peek_content_indent()
+        let is_child = next_indent > parent_indent ||
+          (parent_indent < 0 && next_indent >= 0) ||
+          (
+            allow_compact_seq &&
+            next_indent == parent_indent &&
+            self.peek_at(next_indent) == Some('-') &&
+            is_yaml_ws_or_eof(self.peek_at(next_indent + 1))
+          )
+        if !is_child {
+          return self.with_anchor(anchor, () => {
             self.count_node()
-            return apply_yaml_tag_to_scalar(t, "", { start, end: start, })
-          }
-          let next_indent = self.peek_content_indent()
-          let is_child = next_indent > parent_indent ||
-            (parent_indent < 0 && next_indent >= 0) ||
-            (
-              allow_compact_seq &&
-              next_indent == parent_indent &&
-              self.peek_at(next_indent) == Some('-') &&
-              is_yaml_ws_or_eof(self.peek_at(next_indent + 1))
-            )
-          if !is_child {
-            self.count_node()
-            return apply_yaml_tag_to_scalar(t, "", { start, end: start, })
-          }
+            match tag {
+              None => YamlNode::Null({ start, end: start, })
+              Some(t) => apply_yaml_tag_to_scalar(t, "", { start, end: start, })
+            }
+          })
+        }
+        self.with_anchor(anchor, () => {
           let _ = self.skip_spaces_only()
           self.parse_block_node(
             next_indent,
             parent_indent,
             true,
-            inherited_tag=Some(t),
+            inherited_tag=tag,
           )
+        })
+      }
+    }
+    _ =>
+      self.with_anchor(anchor, () => {
+        match self.peek() {
+          Some('[') => {
+            let seq = self.parse_flow_seq()
+            self.expect_eol_after_flow()
+            validate_yaml_collection_tag(tag, seq, start)
+          }
+          Some('{') => {
+            let map = self.parse_flow_map()
+            self.expect_eol_after_flow()
+            validate_yaml_collection_tag(tag, map, start)
+          }
+          Some('"') => {
+            let (raw, sp) = self.parse_double_quoted()
+            self.expect_eol_after_flow()
+            self.count_node()
+            match tag {
+              None => YamlNode::String(raw, sp)
+              Some(t) =>
+                apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
+            }
+          }
+          Some('\'') => {
+            let (raw, sp) = self.parse_single_quoted()
+            self.expect_eol_after_flow()
+            self.count_node()
+            match tag {
+              None => YamlNode::String(raw, sp)
+              Some(t) =>
+                apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
+            }
+          }
+          Some('|') | Some('>') => {
+            let (raw, sp) = self.parse_block_scalar(parent_indent)
+            self.count_node()
+            match tag {
+              None => YamlNode::String(raw, sp)
+              Some(t) =>
+                apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
+            }
+          }
+          Some('?') if is_yaml_ws_or_eof(self.peek_at(1)) => {
+            self.fail(start, "complex YAML mapping keys are not supported")
+            YamlNode::Null({ start, end: start, })
+          }
+          _ => {
+            let min_cont = if parent_indent < 0 { 0 } else { parent_indent + 1 }
+            let (raw, sp) = self.parse_plain_scalar_raw(false, min_cont)
+            self.expect_eol_after_flow()
+            self.count_node()
+            match tag {
+              None => resolve_yaml_plain_scalar(raw, sp)
+              Some(t) =>
+                apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
+            }
+          }
         }
-      }
-    }
-    Some('[') => {
-      let seq = self.parse_flow_seq()
-      self.expect_eol_after_flow()
-      validate_yaml_collection_tag(tag, seq, start)
-    }
-    Some('{') => {
-      let map = self.parse_flow_map()
-      self.expect_eol_after_flow()
-      validate_yaml_collection_tag(tag, map, start)
-    }
-    Some('"') => {
-      let (raw, sp) = self.parse_double_quoted()
-      self.expect_eol_after_flow()
-      self.count_node()
-      match tag {
-        None => YamlNode::String(raw, sp)
-        Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
-      }
-    }
-    Some('\'') => {
-      let (raw, sp) = self.parse_single_quoted()
-      self.expect_eol_after_flow()
-      self.count_node()
-      match tag {
-        None => YamlNode::String(raw, sp)
-        Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
-      }
-    }
-    Some('|') | Some('>') => {
-      let (raw, sp) = self.parse_block_scalar(parent_indent)
-      self.count_node()
-      match tag {
-        None => YamlNode::String(raw, sp)
-        Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
-      }
-    }
-    Some('?') if is_yaml_ws_or_eof(self.peek_at(1)) => {
-      self.fail(start, "complex YAML mapping keys are not supported")
-      YamlNode::Null({ start, end: start, })
-    }
-    _ => {
-      let min_cont = if parent_indent < 0 { 0 } else { parent_indent + 1 }
-      let (raw, sp) = self.parse_plain_scalar_raw(false, min_cont)
-      self.expect_eol_after_flow()
-      self.count_node()
-      match tag {
-        None => resolve_yaml_plain_scalar(raw, sp)
-        Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
-      }
-    }
+      })
   }
 }
 
 ///|
-fn YamlParser::parse_document(
+fn YamlParser::parse_stream(
   self : YamlParser,
-) -> YamlNode raise YamlParseFail {
+) -> Array[YamlNode] raise YamlParseFail {
+  let docs : Array[YamlNode] = []
+  let mut after_doc_end = false
   self.skip_blank_and_comment_lines()
-  let doc_start = self.pos()
   if self.peek() is None {
     self.count_node()
-    return YamlNode::Null({ start: doc_start, end: doc_start, })
+    docs.push(YamlNode::Null({ start: self.pos(), end: self.pos(), }))
+    return docs
   }
-  let mut root : YamlNode? = None
-  if self.is_doc_start_at_bol() {
-    let _ = self.advance()
-    let _ = self.advance()
-    let _ = self.advance()
-    self.skip_hspaces()
-    match self.peek() {
-      None | Some('#') | Some('\n') | Some('\r') => {
-        self.skip_comment_to_eol()
-        let _ = self.consume_break()
-        self.skip_blank_and_comment_lines()
-      }
-      _ => {
-        let inline_indent = self.col - 1
-        root = Some(self.parse_block_node(inline_indent, -1, false))
-      }
+  while self.peek() is Some(_) {
+    self.step()
+    if self.is_doc_end_at_bol() {
+      self.fail(self.pos(), "did not find expected node content")
     }
-  }
-  let node = match root {
-    Some(n) => n
-    None =>
-      if self.peek() is None || self.is_doc_end_at_bol() {
-        self.count_node()
-        YamlNode::Null({ start: self.pos(), end: self.pos(), })
-      } else if self.is_doc_start_at_bol() {
-        self.fail(self.pos(), "multi-document YAML streams are not supported")
-        YamlNode::Null({ start: self.pos(), end: self.pos(), })
-      } else {
-        let root_indent = self.peek_content_indent()
-        let _ = self.skip_spaces_only()
-        self.parse_block_node(root_indent, -1, true)
-      }
-  }
-  self.skip_blank_and_comment_lines()
-  if self.is_doc_end_at_bol() {
-    let _ = self.advance()
-    let _ = self.advance()
-    let _ = self.advance()
-    self.expect_eol_after_flow()
-    self.skip_blank_and_comment_lines()
+    if after_doc_end && !self.is_doc_start_at_bol() {
+      self.fail(self.pos(), "did not find expected <document start>")
+    }
+    after_doc_end = false
+    let doc_start = self.pos()
+    let mut root : YamlNode? = None
     if self.is_doc_start_at_bol() {
-      self.fail(self.pos(), "multi-document YAML streams are not supported")
+      let _ = self.advance()
+      let _ = self.advance()
+      let _ = self.advance()
+      self.skip_hspaces()
+      match self.peek() {
+        None | Some('#') | Some('\n') | Some('\r') => {
+          self.skip_comment_to_eol()
+          let _ = self.consume_break()
+          self.skip_blank_and_comment_lines()
+        }
+        _ => {
+          let inline_indent = self.col - 1
+          root = Some(self.parse_block_node(inline_indent, -1, false))
+        }
+      }
     }
-    if self.peek() is Some(_) {
-      self.fail(self.pos(), "unexpected content after YAML document end marker")
+    let node = match root {
+      Some(n) => n
+      None =>
+        if self.peek() is None ||
+          self.is_doc_end_at_bol() ||
+          self.is_doc_start_at_bol() {
+          self.count_node()
+          YamlNode::Null({ start: doc_start, end: self.pos(), })
+        } else {
+          let root_indent = self.peek_content_indent()
+          let _ = self.skip_spaces_only()
+          self.parse_block_node(root_indent, -1, true)
+        }
     }
-  } else if self.is_doc_start_at_bol() {
-    self.fail(self.pos(), "multi-document YAML streams are not supported")
-  } else if self.peek() is Some(_) {
-    self.fail(self.pos(), "unexpected trailing content in YAML document")
+    docs.push(node)
+    self.skip_blank_and_comment_lines()
+    if self.is_doc_end_at_bol() {
+      let _ = self.advance()
+      let _ = self.advance()
+      let _ = self.advance()
+      self.expect_eol_after_flow()
+      self.skip_blank_and_comment_lines()
+      after_doc_end = true
+      if self.peek() is None {
+        break
+      }
+    } else if self.is_doc_start_at_bol() {
+      continue
+    } else if self.peek() is Some(_) {
+      self.fail(self.pos(), "unexpected trailing content in YAML document")
+    } else {
+      break
+    }
   }
-  node
+  docs
+}
+
+///|
+fn parse_yaml_stream_nodes_with_budget(
+  source : String,
+  budget : @eval.EvalBudget,
+) -> Result[Array[YamlNode], Array[@eval.CueError]] {
+  let byte_len = utf8_string_byte_len(source)
+  match budget.check_source_bytes(byte_len) {
+    Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+    Ok(_) => ()
+  }
+  let parser = YamlParser::new(source, budget)
+  Ok(parser.parse_stream()) catch {
+    YamlParseFail(err) => Err([err])
+  }
 }
 
 ///|
@@ -2388,15 +2726,90 @@ fn parse_yaml_node_with_budget(
   source : String,
   budget : @eval.EvalBudget,
 ) -> Result[YamlNode, Array[@eval.CueError]] {
-  let byte_len = utf8_string_byte_len(source)
-  match budget.check_source_bytes(byte_len) {
-    Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
-    Ok(_) => ()
+  match parse_yaml_stream_nodes_with_budget(source, budget) {
+    Err(errs) => Err(errs)
+    Ok(docs) =>
+      if docs.length() > 1 {
+        Err([
+          @eval.CueError::new(
+            SyntaxError,
+            "multi-document YAML streams are not supported",
+            span=docs[1].span(),
+          ),
+        ])
+      } else {
+        Ok(docs[0])
+      }
   }
-  let parser = YamlParser::new(source, budget)
-  Ok(parser.parse_document()) catch {
-    YamlParseFail(err) => Err([err])
+}
+
+///|
+/// Parses a YAML 1.2 Core Schema stream (single or multi-document separated by
+/// `---`/`...`, with anchors/aliases `&`/`*` and merge keys `<<`) into an array
+/// of `@eval.Value` documents using an explicit `EvalBudget`.
+pub fn parse_yaml_stream_values_with_budget(
+  source : String,
+  budget : @eval.EvalBudget,
+) -> Result[Array[@eval.Value], Array[@eval.CueError]] {
+  match parse_yaml_stream_nodes_with_budget(source, budget) {
+    Err(errs) => Err(errs)
+    Ok(nodes) => {
+      let out : Array[@eval.Value] = []
+      for node in nodes {
+        out.push(yaml_node_to_value_with_budget(node, budget)) catch {
+          YamlParseFail(err) => return Err([err])
+        }
+      }
+      Ok(out)
+    }
   }
+}
+
+///|
+/// Parses a YAML 1.2 Core Schema stream into an array of `@eval.Value`
+/// documents.
+pub fn parse_yaml_stream_values(
+  source : String,
+  limits? : @eval.EvalLimits,
+) -> Result[Array[@eval.Value], Array[@eval.CueError]] {
+  let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
+  parse_yaml_stream_values_with_budget(
+    source,
+    @eval.EvalBudget::new(eff_limits),
+  )
+}
+
+///|
+/// Parses a YAML 1.2 Core Schema stream into an array of `@syntax.Expr`
+/// documents using an explicit `EvalBudget`.
+pub fn parse_yaml_stream_exprs_with_budget(
+  source : String,
+  budget : @eval.EvalBudget,
+) -> Result[Array[@syntax.Expr], Array[@eval.CueError]] {
+  match parse_yaml_stream_nodes_with_budget(source, budget) {
+    Err(errs) => Err(errs)
+    Ok(nodes) => {
+      let out : Array[@syntax.Expr] = []
+      let count : Ref[Int32] = { val: 0, }
+      for node in nodes {
+        out.push(yaml_node_to_expr_with_budget(node, budget, count)) catch {
+          YamlParseFail(err) => return Err([err])
+        }
+      }
+      Ok(out)
+    }
+  }
+}
+
+///|
+/// Parses a YAML 1.2 Core Schema stream into an array of `@syntax.Expr`
+/// documents.
+pub fn parse_yaml_stream_exprs(
+  source : String,
+  limits? : @eval.EvalLimits,
+) -> Result[Array[@syntax.Expr], Array[@eval.CueError]] {
+  let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
+  parse_yaml_stream_exprs_with_budget(source, @eval.EvalBudget::new(eff_limits))
 }
 
 ///|
@@ -2438,7 +2851,12 @@ pub fn parse_yaml_value_with_budget(
   budget : @eval.EvalBudget,
 ) -> Result[@eval.Value, Array[@eval.CueError]] {
   match parse_yaml_node_with_budget(source, budget) {
-    Ok(node) => Ok(yaml_node_to_value(node))
+    Ok(node) => {
+      let val = yaml_node_to_value_with_budget(node, budget) catch {
+        YamlParseFail(err) => return Err([err])
+      }
+      Ok(val)
+    }
     Err(errs) => Err(errs)
   }
 }

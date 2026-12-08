@@ -57,6 +57,14 @@ pub fn parse_yaml_expr(String, limits? : @eval.EvalLimits) -> Result[@syntax.Exp
 
 pub fn parse_yaml_expr_with_budget(String, @eval.EvalBudget) -> Result[@syntax.Expr, Array[@eval.CueError]]
 
+pub fn parse_yaml_stream_exprs(String, limits? : @eval.EvalLimits) -> Result[Array[@syntax.Expr], Array[@eval.CueError]]
+
+pub fn parse_yaml_stream_exprs_with_budget(String, @eval.EvalBudget) -> Result[Array[@syntax.Expr], Array[@eval.CueError]]
+
+pub fn parse_yaml_stream_values(String, limits? : @eval.EvalLimits) -> Result[Array[@eval.Value], Array[@eval.CueError]]
+
+pub fn parse_yaml_stream_values_with_budget(String, @eval.EvalBudget) -> Result[Array[@eval.Value], Array[@eval.CueError]]
+
 pub fn parse_yaml_value(String, limits? : @eval.EvalLimits) -> Result[@eval.Value, Array[@eval.CueError]]
 
 pub fn parse_yaml_value_with_budget(String, @eval.EvalBudget) -> Result[@eval.Value, Array[@eval.CueError]]

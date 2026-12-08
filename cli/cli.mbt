@@ -1304,18 +1304,24 @@ fn parse_cue_loaded(item : LoadedInput) -> Result[@syntax.File, TaggedError] {
 }
 
 ///|
-fn parse_data_loaded(
+fn parse_data_docs_loaded(
   item : LoadedInput,
   eval_budget : @eval.EvalBudget,
-) -> Result[@syntax.Expr, Array[TaggedError]] {
-  let res = match item.spec.kind {
-    Json => @codec.validate_strict_json_with_budget(item.content, eval_budget)
-    Yaml => @codec.parse_yaml_expr_with_budget(item.content, eval_budget)
+) -> Result[Array[@syntax.Expr], Array[TaggedError]] {
+  let res : Result[Array[@syntax.Expr], Array[@eval.CueError]] = match
+    item.spec.kind {
+    Json =>
+      match @codec.validate_strict_json_with_budget(item.content, eval_budget) {
+        Ok(expr) => Ok([expr])
+        Err(errs) => Err(errs)
+      }
+    Yaml =>
+      @codec.parse_yaml_stream_exprs_with_budget(item.content, eval_budget)
     Cue =>
       Err([@eval.CueError::new(InvalidOp, "expected JSON or YAML data input")])
   }
   match res {
-    Ok(expr) => Ok(expr)
+    Ok(exprs) => Ok(exprs)
     Err(errs) => {
       let tagged : Array[TaggedError] = []
       for e in errs {
@@ -1333,7 +1339,7 @@ fn collect_data_parse_errors(
   all_errs : Array[VetError],
 ) -> Unit {
   for item in data_loaded {
-    match parse_data_loaded(item, eval_budget) {
+    match parse_data_docs_loaded(item, eval_budget) {
       Ok(_) => ()
       Err(tes) =>
         for te in tes {
@@ -1859,8 +1865,11 @@ fn run_export(
         default_file = graph.root.files[0].path
       }
       for item in loaded {
-        match parse_data_loaded(item, parse_budget) {
-          Ok(expr) => files.push(expr_to_file(expr))
+        match parse_data_docs_loaded(item, parse_budget) {
+          Ok(exprs) =>
+            for expr in exprs {
+              files.push(expr_to_file(expr))
+            }
           Err(tes) =>
             for te in tes {
               parse_errs.push(te)
@@ -1881,8 +1890,11 @@ fn run_export(
               Err(te) => parse_errs.push(te)
             }
           Json | Yaml =>
-            match parse_data_loaded(item, parse_budget) {
-              Ok(expr) => files.push(expr_to_file(expr))
+            match parse_data_docs_loaded(item, parse_budget) {
+              Ok(exprs) =>
+                for expr in exprs {
+                  files.push(expr_to_file(expr))
+                }
               Err(tes) =>
                 for te in tes {
                   parse_errs.push(te)
@@ -2728,8 +2740,8 @@ fn vet_items_against_expr_schema(
   let mut reuse_session : @eval.SchemaSession? = Some(validated_init)
   for i in start_idx..<data_loaded.length() {
     let item = data_loaded[i]
-    let data_expr = match parse_data_loaded(item, eval_budget) {
-      Ok(e) => e
+    let data_exprs = match parse_data_docs_loaded(item, eval_budget) {
+      Ok(es) => es
       Err(tes) => {
         for te in tes {
           all_errs.push(vet_error_from_tagged(te))
@@ -2737,40 +2749,42 @@ fn vet_items_against_expr_schema(
         continue
       }
     }
-    let doc_session = match reuse_session {
-      Some(s) => {
-        reuse_session = None
-        s
-      }
-      None => {
-        let fresh = @eval.SchemaSession::from_files_expr(
-          schema_files,
-          schema_expr,
-          schema_cfg,
-          budget=eval_budget,
-        )
-        match fresh.validate_schema() {
-          Ok(s) => s
-          Err(errs) => {
-            for e in errs {
-              all_errs.push(
-                vet_error_from_tagged({ file: item.spec.display, err: e, }),
-              )
+    for data_expr in data_exprs {
+      let doc_session = match reuse_session {
+        Some(s) => {
+          reuse_session = None
+          s
+        }
+        None => {
+          let fresh = @eval.SchemaSession::from_files_expr(
+            schema_files,
+            schema_expr,
+            schema_cfg,
+            budget=eval_budget,
+          )
+          match fresh.validate_schema() {
+            Ok(s) => s
+            Err(errs) => {
+              for e in errs {
+                all_errs.push(
+                  vet_error_from_tagged({ file: item.spec.display, err: e, }),
+                )
+              }
+              continue
             }
-            continue
           }
         }
       }
-    }
-    let unified = doc_session.unify_expr(data_expr)
-    match @codec.check_concrete_session(unified) {
-      Ok(_) => ()
-      Err(errs) =>
-        for e in errs {
-          all_errs.push(
-            vet_error_from_tagged({ file: item.spec.display, err: e, }),
-          )
-        }
+      let unified = doc_session.unify_expr(data_expr)
+      match @codec.check_concrete_session(unified) {
+        Ok(_) => ()
+        Err(errs) =>
+          for e in errs {
+            all_errs.push(
+              vet_error_from_tagged({ file: item.spec.display, err: e, }),
+            )
+          }
+      }
     }
   }
   None
@@ -3514,8 +3528,8 @@ fn run_vet(
       }
     None =>
       for item in data_loaded {
-        let data_expr = match parse_data_loaded(item, eval_budget) {
-          Ok(e) => e
+        let data_exprs = match parse_data_docs_loaded(item, eval_budget) {
+          Ok(es) => es
           Err(tes) => {
             for te in tes {
               all_errs.push(vet_error_from_tagged(te))
@@ -3523,21 +3537,23 @@ fn run_vet(
             continue
           }
         }
-        let combined = cue_files.copy()
-        combined.push(expr_to_file(data_expr))
-        let session = @eval.SchemaSession::from_files(
-          combined,
-          cfg,
-          budget=eval_budget,
-        )
-        match @codec.check_concrete_session(session) {
-          Ok(_) => ()
-          Err(errs) =>
-            for e in errs {
-              all_errs.push(
-                vet_error_from_tagged({ file: item.spec.display, err: e, }),
-              )
-            }
+        for data_expr in data_exprs {
+          let combined = cue_files.copy()
+          combined.push(expr_to_file(data_expr))
+          let session = @eval.SchemaSession::from_files(
+            combined,
+            cfg,
+            budget=eval_budget,
+          )
+          match @codec.check_concrete_session(session) {
+            Ok(_) => ()
+            Err(errs) =>
+              for e in errs {
+                all_errs.push(
+                  vet_error_from_tagged({ file: item.spec.display, err: e, }),
+                )
+              }
+          }
         }
       }
   }

@@ -905,5 +905,51 @@
       "is_desc_true": true,
       "is_desc_false": false
     }
+  },
+  {
+    "id": "s06_w13_yaml_anchors_merge_stream_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"encoding/yaml\"\n\nu_anchor: yaml.Unmarshal(\"base: &b\\n  x: 1\\n  y: [2, 3]\\ncopy: *b\\n\")\nu_redef: yaml.Unmarshal(\"[&a 1, *a, &a 2, *a]\\n\")\nu_tags: yaml.Unmarshal(\"a: !!str &x 123\\nb: &y !!str 456\\nc: [*x, *y]\\n\")\nu_merge: yaml.Unmarshal(\"b1: &b1\\n  a: 1\\n  b: 2\\nb2: &b2\\n  b: 20\\n  c: 30\\nout:\\n  <<: [*b1, *b2]\\n  c: 300\\nlit:\\n  \\\"<<\\\": 123\\n\")\nu_merge_chain: yaml.Unmarshal(\"{a: &a {x: 1, y: 2}, b: &b {<<: *a, y: 3}, c: {<<: *b, z: 4}}\")\nus_multi: yaml.UnmarshalStream(\"a: &x 1\\n---\\nb: *x\\n...\\n---\\nc: |\\n  ---\\n  ok\\n\")\nus_empty: yaml.UnmarshalStream(\"---\\n---\\na: 1\\n---\\n\")\nval_ok: yaml.Validate(\"a: &x 1\\n---\\na: *x\\n\", {a: int})\nvalp_ok: yaml.ValidatePartial(\"a: &x 1\\n---\\na: *x\\n\", {a: int, b: string})\n"
+    },
+    "expected_json": {
+      "u_anchor": {
+        "base": {"x": 1, "y": [2, 3]},
+        "copy": {"x": 1, "y": [2, 3]}
+      },
+      "u_redef": [1, 1, 2, 2],
+      "u_tags": {"a": "123", "b": "456", "c": ["123", "456"]},
+      "u_merge": {
+        "b1": {"a": 1, "b": 2},
+        "b2": {"b": 20, "c": 30},
+        "lit": {"<<": 123},
+        "out": {"a": 1, "b": 2, "c": 300}
+      },
+      "u_merge_chain": {
+        "a": {"x": 1, "y": 2},
+        "b": {"x": 1, "y": 3},
+        "c": {"x": 1, "y": 3, "z": 4}
+      },
+      "us_multi": [
+        {"a": 1},
+        {"b": 1},
+        {"c": "---\nok\n"}
+      ],
+      "us_empty": [null, {"a": 1}, null],
+      "val_ok": true,
+      "valp_ok": true
+    }
+  },
+  {
+    "id": "s06_w13_yaml_anchors_merge_stream_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "files": {
+      "main.cue": "import \"encoding/yaml\"\n\ne_unk: yaml.Unmarshal(\"a: *missing\\n\")\ne_cyc: yaml.Unmarshal(\"a: &x\\n  b: *x\\n\")\ne_m1: yaml.Unmarshal(\"<<: 123\\n\")\ne_m2: yaml.Unmarshal(\"<<: [123]\\n\")\ne_multi: yaml.Unmarshal(\"a: 1\\n---\\nb: 2\\n\")\ne_val: yaml.Validate(\"a: 1\\n---\\na: \\\"bad\\\"\\n\", {a: int})\ne_valp: yaml.ValidatePartial(\"a: 1\\n---\\na: \\\"bad\\\"\\n\", {a: int, b: string})\ne_dot: yaml.UnmarshalStream(\"...\\n\")\ne_bare: yaml.UnmarshalStream(\"a: 1\\n...\\nb: 2\\n\")\n"
+    },
+    "expected_error_paths": ["e_unk", "e_cyc", "e_m1", "e_m2", "e_multi", "e_val", "e_valp", "e_dot", "e_bare"]
   }
 ]

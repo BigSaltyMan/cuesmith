@@ -5824,3 +5824,40 @@ test "wave9 vet idna hostname, idn-hostname, and idn-email formats" {
   )
   assert_true(e_imp.stderr.to_string().contains("vocab/format-assertion"))
 }
+
+///|
+test "cli wave 13: multi-doc YAML with anchors and merge keys across vet and export" {
+  let schema = "#S: {\n\tbase?: {\n\t\ta: int\n\t}\n\ta: int\n\tb: int\n}\n"
+  let ok_yaml = "a: &x 1\nb: 2\n---\nbase: &b\n  a: 10\n<<: *b\nb: 20\n"
+  let bad_yaml = "a: 1\nb: 2\n---\na: \"bad\"\nb: 3\n"
+  let vet_ok = MockEnv::new(files=[("s.cue", schema), ("d.yaml", ok_yaml)])
+  assert_eq(
+    @cli.run_cli(["vet", "-d", "#S", "s.cue", "d.yaml"], vet_ok.io()),
+    0,
+  )
+
+  let vet_no_d_ok = MockEnv::new(files=[
+    ("s.cue", "base?: { a: int }\na: int\nb: int\n"),
+    ("d.yaml", ok_yaml),
+  ])
+  assert_eq(@cli.run_cli(["vet", "s.cue", "d.yaml"], vet_no_d_ok.io()), 0)
+
+  let vet_bad = MockEnv::new(files=[("s.cue", schema), ("d.yaml", bad_yaml)])
+  assert_eq(
+    @cli.run_cli(["vet", "-d", "#S", "s.cue", "d.yaml"], vet_bad.io()),
+    1,
+  )
+
+  let exp_ok = MockEnv::new(files=[
+    ("d.yaml", "base: &b\n  a: 1\n---\n<<: *b\nb: 2\n"),
+  ])
+  assert_eq(@cli.run_cli(["export", "--out", "json", "d.yaml"], exp_ok.io()), 0)
+  assert_true(exp_ok.stdout.to_string().contains("\"a\": 1"))
+  assert_true(exp_ok.stdout.to_string().contains("\"b\": 2"))
+
+  let exp_conflict = MockEnv::new(files=[("d.yaml", "a: 1\n---\na: 2\n")])
+  assert_eq(
+    @cli.run_cli(["export", "--out", "json", "d.yaml"], exp_conflict.io()),
+    1,
+  )
+}

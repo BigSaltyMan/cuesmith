@@ -303,5 +303,47 @@
       "schema.cue": "#Payment: {\n\tcredit_card?: string | null\n\tbilling_address?: string\n\t...\n} & matchN(1, [{\n\tbilling_address!: _\n\tcredit_card!: _\n\t...\n}, matchN(0, [{\n\tcredit_card!: _\n\t...\n}])])\n",
       "data.json": "{\"credit_card\": null}\n"
     }
+  },
+  {
+    "id": "s07_w13_vet_multidoc_yaml_anchors_ok",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "ok",
+    "cuesmith_args": ["-d", "#S"],
+    "input_order": ["schema.cue", "data.yaml"],
+    "files": {
+      "schema.cue": "#S: {\n\tbase?: {\n\t\ta: int\n\t}\n\ta: int\n\tb: int\n}\n",
+      "data.yaml": "a: &x 1\nb: 2\n---\nbase: &b\n  a: 10\n<<: *b\nb: 20\n"
+    }
+  },
+  {
+    "id": "s07_w13_vet_multidoc_yaml_doc2_err",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "error",
+    "cuesmith_args": ["-d", "#S"],
+    "input_order": ["schema.cue", "data.yaml"],
+    "files": {
+      "schema.cue": "#S: {\n\ta: int\n}\n",
+      "data.yaml": "a: 1\n---\na: \"bad\"\n"
+    },
+    "expected_error_paths": ["a"]
+  },
+  {
+    "id": "s07_w13_export_multidoc_yaml_disjoint_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["data.yaml"],
+    "files": {
+      "data.yaml": "base: &b\n  a: 1\n---\n<<: *b\nb: 2\n"
+    },
+    "expected_json": {
+      "a": 1,
+      "b": 2,
+      "base": {
+        "a": 1
+      }
+    }
   }
 ]
