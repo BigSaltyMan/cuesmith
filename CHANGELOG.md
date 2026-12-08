@@ -4,6 +4,21 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-08
+
+### Added & Changed (CUE `v0.12.1` Parity, JSON Schema Full Direct Validation & Compliance)
+
+- **CUE `v0.12.1` Core Semantics, 22-Package Stdlib & Module Sandboxing (`eval/`, `builtins/`, `codec/`, `modsys/`, `cli/`)**:
+  - Added RE2 `(?U)`/`(?-U)`/`(?U:...)` ungreedy inline regex flags (`eval/regex.mbt`) and updated `Decimal` division to 34 significant digits round-half-away-from-zero (`eval/decimal.mbt`) aligned with `cue v0.12.1`.
+  - Added linear-time PikeVM capture-group matching (`regexp.FindSubmatch`, `regexp.FindAllSubmatch`, `regexp.FindNamedSubmatch`, `regexp.FindAllNamedSubmatch`, `regexp.ReplaceAll`), custom `list.Sort`/`list.SortStable`/`list.IsSorted` comparator structs, and all 8 remaining pure CUE `v0.12.1` stdlib packages (`math/bits`, `crypto/md5`, `crypto/sha1`, `crypto/sha256`, `crypto/sha512`, `crypto/hmac`, `uuid`, `html`), reaching **337/337 (100.0%)** exported symbol parity across all **22/22** pure CUE standard library packages.
+  - Added file-level `@if(...)`/`@ignore()` build attribute filtering, YAML 1.2 anchors/aliases (`&`/`*`), merge keys (`<<`), and native multi-document streams (`---`/`...`), and module-sandboxed `@extern(embed)` + `@embed(file=..., glob=..., type=..., allowEmptyGlob)` (`modsys/embed.mbt`) with traversal, symlink, nested-module, and `ModLimits` guards plus new additive helpers (`MemoryFs::add_bytes_file`, `MemoryFs::read_bytes_fn`, `resolve_package_with_embed`, `resolve_files_with_embed`, and `cli.run_cli_with_bytes`).
+  - Converged all **4** previously tracked `known_diff` vectors to **0** (`encoding/yaml.Marshal` trailing `\n`, fail-closed `list + list`, fail-closed ambiguous unqualified multi-package directory targets, and self-referential comprehension snapshot/empty convergence), reaching **`325/325` `common` PASS** against `cue v0.12.1` (**`347`** total differential oracle vectors, **`0` `known_diff`**).
+- **JSON Schema Draft-07 & Draft 2020-12 Direct Validation (`codec/json_schema_eval.mbt`, `codec/json_schema_format.mbt`, `codec/json_schema_idna.mbt`, `cli/`)**:
+  - Added direct validation (`@cuesmith.vet_json_schema`, `cuesmith vet --schema-format json-schema`) achieving **100.0% PASS** on Draft 2020-12 Root (`1,302/0/0`), Draft-07 Root (`929/0/0`), Draft 2020-12 `optional/format` (`890/0/0`), Draft-07 `optional/format` (`809/0/0`), and `optional/format-assertion` (`4/0/0`).
+  - Supported embedded `$id`, local `$anchor` / Draft-07 `$id: "#anchor"`, `$dynamicAnchor`/`$dynamicRef`, Draft 2020-12 `unevaluatedProperties`/`unevaluatedItems` annotation propagation, caller-supplied offline `external_resources?` (`--schema-resource`, `--schema-resource-map`), built-in offline official Draft-07/2020-12 meta-schemas, offline custom `$schema` & Core §8.1.2 `$vocabulary` execution, ECMA-262 `/u` regex lowering for JSON Schema import/validation, `contentEncoding`/`contentMediaType`/`contentSchema` (annotation-only default + opt-in `--content-assertion`), and all 20 standard format validators (`--format-assertion` / `vocab/format-assertion`) backed by UCD 16.0.0 IDNA 2008 / UTS #46 lookup tables (`codec/json_schema_idna_tables.mbt`), while keeping non-lossless `import_json_schema` boundaries fail-closed (`InvalidArg`).
+- **Compliance, CI & Code Hygiene**:
+  - Updated `NOTICE`, `README.md`, `README.zh-CN.md`, and audit scripts (`release_audit.py`, `package_release.py`, `test_studio.py`) to attribute `codec/json_schema_idna_tables.mbt` (UCD 16.0.0, `Unicode-3.0`) and `builtins/html_entities.mbt` (WHATWG HTML5 / Python `html.entities.html5`), added CI checks for `gen_idna_unicode.py --check`, `gen_html_entities.py --check`, and the `wasm` target, replaced the final two non-test `abort(...)` calls in `modsys/embed.mbt` with structured `ModError` diagnostics, and bumped version metadata across `moon.mod`, `cli`, `compat`, `lsp`, and `examples/basic-vet` to `0.3.0`.
+
 ## [0.2.1] - 2026-12-06
 
 ### Fixed & Changed (Metadata & Documentation Calibration)

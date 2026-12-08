@@ -13,7 +13,7 @@ flowchart TD
     syntax["syntax\n(lexer, AST, parser, comment-preserving fmt)"]
     eval["eval\n(lattice Value, bounds, unify, disjunction,\nsubsumes, comprehensions, RE2 NFA + UCD 16.0.0, limits)"]
     codec["codec\n(concreteness, strict JSON, YAML 1.2,\nJSON Schema Draft-07/2020-12, OpenAPI 3.0/3.1, format_value)"]
-    builtins["builtins\n(unified registry + 14 stdlib packages)"]
+    builtins["builtins\n(unified registry + 22 stdlib packages)"]
     modsys["modsys\n(ModuleFs, MemoryFs, cue.mod discovery,\nDFS package graph, dep graph Mermaid/DOT/JSON, symlink guards)"]
     trim["trim\n(subsumes-backed redundant field pruning,\nequivalence self-proof, unified_diff)"]
     compat["compat\n(subsumes-backed schema diff,\nCUE / JSON Schema / OpenAPI, text/JSON/Markdown/SARIF 2.1.0)"]
@@ -99,7 +99,7 @@ flowchart TD
                           │           │      │ └──┬───┬───┬────┘ │
                           │           │      │    │   │ ┌─▼──────▼───┐
                           │           │      │    │   │ │  builtins  │
-                          │           │      │    │   │ │(14 stdlib) │
+                          │           │      │    │   │ │(22 stdlib) │
                           │           │      │    │   │ └─┬──┬───┬───┘
                           │           │      │    │   │   │  │   │
                           │           │      │    │   │   │ ┌▼───▼──────┐
@@ -149,7 +149,7 @@ pub(all) enum Value {
 ### Key Design Properties
 
 1. **Exact Arbitrary-Precision Numeric Representation (`eval/decimal.mbt`)**:
-   - Concrete integers use arbitrary-precision `BigInt`; floats use normalized arbitrary-precision base-10 `Decimal { coeff: BigInt, exp: Int32 }` (`Value::decimal` / `Value::float` reject `NaN`/`±Inf`, normalize `-0.0` to `0.0`, bound exponents to `[DECIMAL_MIN_EXP, DECIMAL_MAX_EXP]` = `[-100_000, 100_000]` and scale ops to `DECIMAL_MAX_SCALE_OP = 4096`, and round `/` half-to-even at `DECIMAL_DIV_PRECISION = 24` significant digits aligned with Go CUE `apd.Decimal`).
+   - Concrete integers use arbitrary-precision `BigInt`; floats use normalized arbitrary-precision base-10 `Decimal { coeff: BigInt, exp: Int32 }` (`Value::decimal` / `Value::float` reject `NaN`/`±Inf`, normalize `-0.0` to `0.0`, bound exponents to `[DECIMAL_MIN_EXP, DECIMAL_MAX_EXP]` = `[-100_000, 100_000]` and scale ops to `DECIMAL_MAX_SCALE_OP = 4096`, and round `/` half-away-from-zero at `DECIMAL_DIV_PRECISION = 34` significant digits aligned with `cue v0.12.1`).
    - `NumBounds` tracks `(kind: Number | Int | Float, lower, upper, excluded)` and performs O(1)-magnitude cross-type comparison (`compare_num(Int, Float)`) without allocating `pow10`, plus exact integer tightening (`Decimal::{floor, ceil}`), so `int & >1.00000000000000001 & <1.99999999999999999` immediately simplifies to `Bottom(BoundsConflict)`.
 2. **Canonical Structural Ordering (`write_value_key`)**:
    - Struct fields are normalized in deterministic `(IdentKind, name)` order; patterns, closedness rules, disjunction branches, and errors are sorted and deduplicated via canonical keys (`StructValue::normalized`, `dedup_sorted_errors`).
@@ -270,7 +270,7 @@ When evaluation re-enters an active `(scope_id, key)`:
 
 ## 7. RE2-Style NFA & Unicode 16.0.0 Regex Engine (`eval/regex.mbt`, `eval/regex_unicode.mbt`)
 
-Regular expressions (`=~`, `!~`, `regexp.Match`, `regexp.Find`, `regexp.Valid`) are compiled and executed in pure MoonBit with **zero backtracking**:
+Regular expressions (`=~`, `!~`, `regexp.Match`, `regexp.Find`, `regexp.FindSubmatch`, `regexp.FindAllSubmatch`, `regexp.FindNamedSubmatch`, `regexp.FindAllNamedSubmatch`, `regexp.ReplaceAll`, `regexp.Valid`) are compiled and executed in pure MoonBit with **zero backtracking** (using Thompson NFA and PikeVM submatch simulation):
 
 - **Thompson NFA Architecture**:
   - Patterns parse into a compact regex AST supporting literals, `.`, character classes `[...]` / `[^...]`, POSIX classes `[:alnum:]`..`[:xdigit:]`, Unicode properties `\p{...}` / `\P{...}` (including `\p{^...}` / `\P{^...}`), RE2 inline flags `(?i)`, `(?m)`, `(?s)`, `(?U)` (including negated `(?-...)` and scoped `(?flags:...)`; non-RE2 backreferences and lookarounds fail closed), anchors `^`, `$`, `\A`, `\z`, `\b`, `\B`, alternation `|`, non-capturing/capturing groups, and greedy/lazy quantifiers `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`.
@@ -308,12 +308,12 @@ To keep 100% of CLI argument parsing, command orchestration, formatting, and err
 
 ---
 
-## 9. JSON Schema (Draft-07/2020-12 Import, Draft 2020-12 Export) & OpenAPI 3.0/3.1 Import (`codec/json_schema.mbt`, `codec/openapi.mbt`)
+## 9. JSON Schema (Draft-07/2020-12 Direct Validation & Import, Draft 2020-12 Export) & OpenAPI 3.0/3.1 Import (`codec/json_schema.mbt`, `codec/json_schema_eval.mbt`, `codec/json_schema_format.mbt`, `codec/json_schema_idna.mbt`, `codec/openapi.mbt`)
 
-1. **JSON Schema -> CUE (`import_json_schema`)**:
+1. **JSON Schema -> Direct Validation & CUE (`vet_json_schema`, `import_json_schema`)**:
    - Runs a dedicated strict RFC 8259 parser inside `codec/json_schema.mbt` enforcing `EvalBudget`, preserving exact decimal lexemes, and rejecting duplicate object keys with JSON Pointer paths.
-   - Detects dialect (`Draft07` vs `Draft2020_12`), validates keyword types/ranges, and fails closed on any unsupported validation keyword, remote/dangling `$ref`, base-changing `$id`, or unguarded direct cycle.
-   - Resolves local `$defs`/`definitions` references via percent-decoding + RFC 6901 JSON Pointer unescaping (`~1`/`~0`), building a collision-free `#Def` symbol table and supporting guarded recursive object/array definitions.
+   - Detects dialect (`Draft07` vs `Draft2020_12` or offline custom `$schema` with Core §8.1.2 `$vocabulary`), validates keyword types/ranges, and fails closed on unmapped remote `$schema`/`$ref`, unguarded direct cycles, or non-lossless CUE AST conversions (`unevaluated*`, `content*`, `vocab/format-assertion` under `import_json_schema`, directing callers to `vet_json_schema`).
+   - Resolves local `$defs`/`definitions` references via percent-decoding + RFC 6901 JSON Pointer unescaping (`~1`/`~0`), embedded `$id` subresources, local `$anchor` (and Draft-07 `$id: "#anchor"`), `$dynamicAnchor`/`$dynamicRef`, built-in offline official Draft-07/2020-12 meta-schemas, and explicit caller-provided read-only `external_resources?`, plus Draft 2020-12 `unevaluatedProperties`/`unevaluatedItems` annotation propagation and all 20 standard format validators (including UCD 16.0.0 IDNA 2008 / UTS #46 in `codec/json_schema_idna.mbt` / `json_schema_idna_tables.mbt`) in direct validation (`codec/json_schema_eval.mbt`, `codec/json_schema_format.mbt`).
    - Partitions keywords by JSON type branch so typeless schemas preserve exact JSON Schema semantics, wraps `const`/`enum` object literals recursively in `close({...})`, emits exact bounded tuple disjunctions for `prefixItems` / Draft-07 tuple `items`, tracks output bytes against `max_output_bytes`, and formats the final CUE file via `@syntax.format`.
 2. **CUE -> JSON Schema Draft 2020-12 (`export_json_schema*`)**:
    - Evaluates single or multi-file `@syntax.File` inputs via `@eval.eval_files_with_config`, preserving per-file imports and `let` scopes.
@@ -339,8 +339,9 @@ CueSmith implements multi-file package aggregation, `cue.mod/module.cue` module 
    - `find_module_root` walks ancestor directories from the target directory (or explicit `.cue` file parent) to locate `cue.mod/module.cue`, checking every directory and `cue.mod` entry with `path_kind` so symlinks fail closed immediately.
    - `parse_module_manifest` parses `cue.mod/module.cue` via `@syntax.parse_file` + `@eval.eval_file_with_config`, validating `module` (with optional `@vN` major version suffix) and optional `language.version`.
 3. **Directory Package Discovery, `:pkg` Qualifiers & Ancestor Inheritance**:
-   - `resolve_package` aggregates non-dot `.cue` files in `target_dir` (excluding `*_tool.cue` files), filters by matching `package <name>` clause, and respects explicit `:pkg` qualifiers (`./multi:alpha`, `./multi:beta`, parsed via `parse_package_target`). When multiple packages coexist in one directory without `:pkg`, CueSmith selects a package matching the directory basename (or module suffix for `.`) if present, or fails with `AmbiguousPackage`.
+   - `resolve_package` (and `resolve_package_with_embed`) aggregates non-dot `.cue` files in `target_dir` (excluding `*_tool.cue` files and honoring file-level `@if(...)`/`@ignore()` build attributes), filters by matching `package <name>` clause, and respects explicit `:pkg` qualifiers (`./multi:alpha`, `./multi:beta`, parsed via `parse_package_target`). When multiple packages coexist in one directory without `:pkg`, CueSmith fails closed with `AmbiguousPackage` (matching `cue v0.12.1`).
    - For subdirectories inside a module root, `load_package_from_dir` collects matching-package `.cue` files from ancestor directories down to `target_dir` in parent-to-child order while verifying every intermediate segment against symlinks.
+   - Module-sandboxed `@extern(embed)` + `@embed(file=..., glob=..., type=..., allowEmptyGlob)` (`modsys/embed.mbt`) validates package-header placement and module root containment, decodes JSON/YAML/text/binary embeds under `ModLimits`, and blocks `..` traversal, backslashes, `**`, symlinks, and nested submodules.
 4. **Topological DFS Dependency Graph & Cross-Package Isolation**:
    - `DfsResolver` (used by `resolve_package` and `resolve_files_imports`) resolves non-stdlib imports first against local packages under `manifest.import_prefix` and then against vendored directories under `cue.mod/{pkg,gen,usr}/<import_path>`, producing topologically ordered `Array[@eval.PackageUnit]`.
    - Import cycles (self-imports, 2-node `a -> b -> a`, N-node, or unused cyclic imports) are detected on the active DFS stack and reported as `ModErrorKind::ImportCycle` with the exact cycle chain (`a -> b -> a`).
@@ -433,7 +434,7 @@ The `lsp` package (`BigSaltyMan/cuesmith/lsp`, `lsp/pkg.generated.mbti`) impleme
 3. **Overlay Module Analyzer & Language Features (`lsp/analysis.mbt`)**:
    - `build_overlay_fs(docs, backing_fs)` overlays unsaved in-memory `OpenDoc` buffers on top of an optional `@modsys.ModuleFs` while preserving underlying `SymlinkOrSpecial` rejection checks.
    - `analyze_document` parses the active buffer, recovers mid-edit header/import tokens on syntax errors, resolves multi-file and cross-package `cue.mod` dependencies via `@modsys`, evaluates with `@eval` + `@builtins`, and maps diagnostics back to exact file URIs and `LspRange`s.
-   - Implements `hover_at_position` (Markdown header, evaluated lattice value, resolved default for disjunctions, and leading `//` doc comments), `definition_at_position` & `references_at_position` (local, same-package, and cross-package `cue.mod`), `document_symbols` (hierarchical `LspDocumentSymbol`), `completions_at_position` (exact 14-package stdlib catalog, imported user packages, unfilled schema fields with `!`/`?`, local declarations, and built-in types), `compute_format_replacement` (`@syntax.format_file_with_comments_bounded`), `compute_trim_replacement` (equivalence-verified `@trim`), and `inlay_hints_in_range` (range-filtered evaluated/default inline hints).
+   - Implements `hover_at_position` (Markdown header, evaluated lattice value, resolved default for disjunctions, and leading `//` doc comments), `definition_at_position` & `references_at_position` (local, same-package, and cross-package `cue.mod`), `document_symbols` (hierarchical `LspDocumentSymbol`), `completions_at_position` (exact 22-package / 337-symbol stdlib catalog, imported user packages, unfilled schema fields with `!`/`?`, local declarations, and built-in types), `compute_format_replacement` (`@syntax.format_file_with_comments_bounded`), `compute_trim_replacement` (equivalence-verified `@trim`), and `inlay_hints_in_range` (range-filtered evaluated/default inline hints).
 4. **Stateful Server & Dual-Target Reuse (`lsp/server.mbt`)**:
    - `LspServer` exposes both `feed_bytes(chunk) -> Result[Array[Bytes], LspTransportError]` (used by native `cuesmith lsp` over `LspStdio` + `cuesmith_read_stdin_chunk`) and `handle_json(payload) -> Array[String]` (enabling direct in-worker JSON-RPC dispatch on `wasm-gc` / `js` for the browser Web IDE over `@modsys.MemoryFs`).
    - Enforces the JSON-RPC 2.0 / LSP 3.17 lifecycle (`initialize` -> `initialized` -> `shutdown` -> `exit`), emits standard error codes (`-32700`, `-32600`, `-32601`, `-32602`, `-32002`), tracks `should_exit()` / `exit_code()` (`0` iff `shutdown` preceded `exit`), re-publishes diagnostics across open sibling files on edits, and clears diagnostics on `didClose`.

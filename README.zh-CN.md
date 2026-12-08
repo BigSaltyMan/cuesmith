@@ -4,9 +4,9 @@
 
 **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** 的纯 MoonBit（`moonc >= 1.0.0-rc1`）实现——基于数学值格（Value Lattice）的配置、校验与数据约束语言工具链，除 `moonbitlang/core` 外**零外部库依赖**，完整支持 `wasm-gc`、`js` 与 `native` 三端目标。
 
-> **发布状态（`v0.2.1` — `mooncakes.io`、GitHub Releases 与 GitHub Pages）**
+> **发布状态（`v0.3.0` — `mooncakes.io`、GitHub Releases 与 GitHub Pages）**
 >
-> `BigSaltyMan/cuesmith@0.2.1` 面向 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（可直接 `moon add BigSaltyMan/cuesmith` 安装）与 [GitHub Releases（`v0.2.1`）](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.2.1) 提供 4 平台原生 CLI 发行包，零后端在线 Web IDE 已部署至 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。全部 10 个库包均通过三端（`wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`、`--frozen --deny-warn`）与测试，并完成原生 CLI、LSP 端到端、Web IDE、官方 `cue v0.12.1` 差分预言机与 `Unicode-3.0`/`Apache-2.0` 发布审计。
+> `BigSaltyMan/cuesmith@0.3.0` 面向 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（可直接 `moon add BigSaltyMan/cuesmith` 安装）与 [GitHub Releases（`v0.3.0`）](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.3.0) 提供 4 平台原生 CLI 发行包，零后端在线 Web IDE 已部署至 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。全部 10 个库包均通过多目标（`wasm` / `wasm-gc` / `js` / `native`）严格检查（`moonc >= 1.0.0-rc1`、`--frozen --deny-warn`）与测试，并完成原生 CLI、LSP 端到端、Web IDE、官方 `cue v0.12.1` 差分预言机（`325/325` `common` 一致通过、`0` `known_diff`）与 `Unicode-3.0`/`Apache-2.0` 发布审计。
 
 ---
 
@@ -92,13 +92,13 @@ cuesmith lsp
 
 ## 安装与引入
 
-可直接从 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) 安装最新 `v0.2.1` 发布版：
+可直接从 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) 安装最新 `v0.3.0` 发布版：
 
 ```sh
 moon add BigSaltyMan/cuesmith
 ```
 
-如需基于本地源码检出做开发联调，也可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.2.1`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）：
+如需基于本地源码检出做开发联调，也可在消费端项目的 `moon.work` 中关联本仓库路径，并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.3.0`（完整可运行示例参见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)）：
 
 ```toml
 # moon.pkg
@@ -372,7 +372,7 @@ python3 -m http.server 8080 --directory _build/web-ide
 
 ### 参考文档
 
-- [语言支持矩阵与分阶段兼容路线](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — 明确的 `v0.2.1` 阶段定位、分方言实测与全兼容演进路线、34 位高精度 `Decimal` / RE2 `(?U)` 与依赖字段 Schema 可复现案例、验证完整性与转换可表达性边界，以及 347 条 `cue v0.12.1` 差分预言机统计。
+- [语言支持矩阵与分阶段兼容路线](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — `v0.3.0` 全核心方言直验与长尾演进路线、分方言实测统计、34 位高精度 `Decimal` / RE2 `(?U)` 与依赖字段 Schema 可复现案例、验证完整性与转换可表达性边界，以及 347 条 `cue v0.12.1` 差分预言机结果（`325/325` `common`、`0` `known_diff`）。
 - [架构设计指南](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10 包依赖 DAG、值格表示、AND-of-ORs 封闭性、推导式、环检测、RE2 NFA + UCD 16.0.0 正则引擎、值格包含判定、`trim` 等价自证、`modsys` 依赖图构建器、`compat` Markdown/SARIF 2.1.0 引擎、`lsp` 3.17 引擎、CLI 分层架构以及 13 导出 `cmd/studio` Web Worker Web IDE。
 - [内置函数与标准库参考](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — 9 个全局内置函数与 22 个标准库包（337/337 CUE `v0.12.1` 符号，100.0%）的精确签名与边界语义。
 - [CLI 参考手册](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — 全部子命令（`eval`、`vet`、`export`、`def`、`fmt`、`trim`、`import-schema`、`export-schema`、`diff-schema`、`graph`、`lsp`）、选项、退出码、`vet --json` 输出格式与原子写回。
@@ -420,4 +420,4 @@ python3 scripts/release_audit.py
 ## 许可证与第三方声明
 
 - **CueSmith** 基于 [Apache License, Version 2.0](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSE) 开源；依据 Apache-2.0 第 4(d) 条编写的第三方归属声明见 [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE)。
-- [`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/eval/regex_unicode.mbt)（由 `scripts/gen_regex_unicode.py` 基于 UCD 16.0.0 可复现生成）及 [`builtins/strings.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/builtins/strings.mbt) 中的 `str_lower_ranges` / `str_upper_ranges` 派生查找表遵循 [Unicode License v3（`Unicode-3.0`）](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt)（官方原文链接：[`unicode.org/license.txt`](https://www.unicode.org/license.txt)）。完整的 `Unicode-3.0` 授权正文已随附于 [`LICENSES/Unicode-3.0.txt`](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt)、[`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE)、`eval/regex_unicode.mbt` 源码文件头以及所有 Mooncakes、CLI 发行版和 Web IDE 分发包中。
+- [`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/eval/regex_unicode.mbt)（由 `scripts/gen_regex_unicode.py` 基于 UCD 16.0.0 可复现生成）、[`builtins/strings.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/builtins/strings.mbt) 中的 `str_lower_ranges` / `str_upper_ranges` 查找表，以及 [`codec/json_schema_idna_tables.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/codec/json_schema_idna_tables.mbt)（由 `scripts/gen_idna_unicode.py` 基于 UCD 16.0.0 可复现生成 IDNA 2008 / UTS #46 数据表）均遵循 [Unicode License v3（`Unicode-3.0`）](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt)（官方原文链接：[`unicode.org/license.txt`](https://www.unicode.org/license.txt)）。完整的 `Unicode-3.0` 授权正文已随附于 [`LICENSES/Unicode-3.0.txt`](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt)、[`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE)、相关生成源码文件头以及所有 Mooncakes、CLI 发行版和 Web IDE 分发包中。[`builtins/html_entities.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/builtins/html_entities.mbt)（由 `scripts/gen_html_entities.py` 生成）的命名 HTML5 实体表源于 WHATWG HTML Living Standard（经 Python 标准库 `html.entities.html5` 导出并与 Go `html/entity.go` / CUE `v0.12.1` 对齐），并在 [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE) 中列明来源。

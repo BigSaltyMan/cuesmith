@@ -45,6 +45,12 @@ jobs:
       - name: Verify Unicode 16.0.0 regex tables
         run: python3 scripts/gen_regex_unicode.py --check
 
+      - name: Verify Unicode 16.0.0 IDNA tables
+        run: python3 scripts/gen_idna_unicode.py --check
+
+      - name: Verify HTML5 entity table
+        run: python3 scripts/gen_html_entities.py --check
+
       - name: Run CLI build atomic-copy self-tests
         run: python3 scripts/build_cli.py --self-test
 
@@ -56,6 +62,12 @@ jobs:
 
       - name: Run benchmark harness self-tests
         run: python3 scripts/bench.py --self-test
+
+      - name: Check packages (wasm)
+        run: moon check --frozen --deny-warn --target wasm
+
+      - name: Run tests (wasm)
+        run: moon test --target wasm
 
       - name: Check packages (wasm-gc)
         run: moon check --frozen --deny-warn --target wasm-gc

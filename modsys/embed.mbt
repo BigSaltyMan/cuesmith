@@ -746,7 +746,15 @@ fn load_and_decode_embedded_file(
                 ),
               )
           }
-        EncBinary => abort("unreachable")
+        EncBinary =>
+          Err(
+            mod_err(
+              EvalError,
+              source_path,
+              "@embed: unexpected binary encoding branch",
+              span~,
+            ),
+          )
       }
     }
   }
@@ -1099,7 +1107,15 @@ fn eval_embed_attribute(
       }
       Ok(Struct(decls, attr.span))
     }
-    _ => abort("unreachable")
+    _ =>
+      Err(
+        mod_err(
+          EvalError,
+          source_path,
+          "@embed: unexpected embed target branch",
+          span=attr.span,
+        ),
+      )
   }
 }
 

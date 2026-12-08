@@ -4,9 +4,9 @@
 
 Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** — a typed configuration, validation, and data constraint language toolchain built on a mathematical value lattice with **zero external library dependencies** beyond `moonbitlang/core`.
 
-> **Release Status (`v0.2.1` — `mooncakes.io`, GitHub Releases & GitHub Pages)**
+> **Release Status (`v0.3.0` — `mooncakes.io`, GitHub Releases & GitHub Pages)**
 >
-> `BigSaltyMan/cuesmith@0.2.1` targets [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`), with 4-platform native CLI archives on [GitHub Releases (`v0.2.1`)](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.2.1) and the zero-backend Web IDE live at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). All 10 library packages pass strict 3-target (`wasm-gc`, `js`, `native`) checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests alongside full native CLI, LSP E2E, Web IDE, `cue v0.12.1` differential oracle, and `Unicode-3.0`/`Apache-2.0` release audits.
+> `BigSaltyMan/cuesmith@0.3.0` targets [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`), with 4-platform native CLI archives on [GitHub Releases (`v0.3.0`)](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.3.0) and the zero-backend Web IDE live at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). All 10 library packages pass strict multi-target (`wasm`, `wasm-gc`, `js`, `native`) checks (`moonc >= 1.0.0-rc1`, `--frozen --deny-warn`) and tests alongside full native CLI, LSP E2E, Web IDE, `cue v0.12.1` differential oracle (`325/325` `common` PASS, `0` `known_diff`), and `Unicode-3.0`/`Apache-2.0` release audits.
 
 ---
 
@@ -92,13 +92,13 @@ All **10** library packages (`BigSaltyMan/cuesmith`, `syntax`, `eval`, `codec`, 
 
 ## Installation
 
-Install the latest `v0.2.1` package directly from [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith):
+Install the latest `v0.3.0` package directly from [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith):
 
 ```sh
 moon add BigSaltyMan/cuesmith
 ```
 
-For local source development against an unreleased checkout, you can also link a cloned repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.2.1` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup):
+For local source development against an unreleased checkout, you can also link a cloned repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.3.0` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup):
 
 ```toml
 # moon.pkg
@@ -372,7 +372,7 @@ Compare against official `cue` if installed on `PATH` via `python3 scripts/bench
 
 ### Reference Documentation
 
-- [Language Support Matrix, Staged Roadmap & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Explicit CUE & JSON Schema Draft-07/2020-12 staged compatibility scope (`v0.2.1` staged deliverable -> full-compliance roadmap), per-dialect verification counts, reproducible 34-digit `Decimal` / RE2 `(?U)` / dependent-field Schema case studies, validation-vs-conversion boundaries, and the 347-vector `cue v0.12.1` oracle summary.
+- [Language Support Matrix, Staged Roadmap & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Explicit CUE & JSON Schema Draft-07/2020-12 compatibility matrix (`v0.3.0` full core validation & staged long-tail roadmap), per-dialect verification counts, reproducible 34-digit `Decimal` / RE2 `(?U)` / dependent-field Schema case studies, validation-vs-conversion boundaries, and the 347-vector `cue v0.12.1` oracle summary (`325/325` `common`, `0` `known_diff`).
 - [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `modsys` graph builder, `compat` Markdown/SARIF 2.1.0 engine, `lsp` 3.17 engine, CLI layering, and the 13-export `cmd/studio` Web Worker Web IDE.
 - [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 22 stdlib packages (`337/337` CUE `v0.12.1` symbols, 100.0%).
 - [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`, `graph`, `lsp`), flags, exit codes, structured `vet --json` schema, and atomic writes.
@@ -420,4 +420,4 @@ python3 scripts/release_audit.py
 ## License & Third-Party Notices
 
 - **CueSmith** is licensed under the [Apache License, Version 2.0](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSE). See [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE) for attribution notices under Section 4(d) of the Apache License, Version 2.0.
-- The derived Unicode 16.0.0 character property and case-mapping tables in [`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/eval/regex_unicode.mbt) (reproducibly generated by `scripts/gen_regex_unicode.py` from UCD 16.0.0) and the `str_lower_ranges` / `str_upper_ranges` tables in [`builtins/strings.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/builtins/strings.mbt) are distributed under the [Unicode License v3 (`Unicode-3.0`)](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt) (canonical upstream: [`unicode.org/license.txt`](https://www.unicode.org/license.txt)). The full verbatim Unicode License v3 notice is included in [`LICENSES/Unicode-3.0.txt`](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt), [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE), the `eval/regex_unicode.mbt` source header, and all Mooncakes, CLI release, and Web IDE distribution packages.
+- The derived Unicode 16.0.0 character property, IDNA 2008 / UTS #46, and case-mapping tables in [`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/eval/regex_unicode.mbt) (`scripts/gen_regex_unicode.py`), [`builtins/strings.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/builtins/strings.mbt) (`str_lower_ranges` / `str_upper_ranges`), and [`codec/json_schema_idna_tables.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/codec/json_schema_idna_tables.mbt) (`scripts/gen_idna_unicode.py`) are distributed under the [Unicode License v3 (`Unicode-3.0`)](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt) (canonical upstream: [`unicode.org/license.txt`](https://www.unicode.org/license.txt)). The full verbatim Unicode License v3 notice is included in [`LICENSES/Unicode-3.0.txt`](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt), [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE), the generated table headers, and all Mooncakes, CLI release, and Web IDE distribution packages. The named HTML5 character entity table in [`builtins/html_entities.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/master/builtins/html_entities.mbt) (`scripts/gen_html_entities.py`) is derived from the WHATWG HTML Living Standard named character references via Python stdlib `html.entities.html5` (filtered to match Go `html/entity.go` / CUE `v0.12.1`) and documented in [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE).

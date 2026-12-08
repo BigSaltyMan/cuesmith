@@ -52,6 +52,9 @@ REQUIRED_NOTICE_MARKERS = (
     "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
     "https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt",
     "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039",
+    "codec/json_schema_idna_tables.mbt",
+    "6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c",
+    "builtins/html_entities.mbt",
     "LICENSES/Unicode-3.0.txt",
 )
 UNICODE_LICENSE_V3_TEXT = (
@@ -1073,6 +1076,10 @@ def _synthetic_legal_file_bytes(rel: str) -> bytes:
             "  https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt "
             "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039\n"
             "builtins/strings.mbt: str_lower_ranges, str_upper_ranges\n"
+            "codec/json_schema_idna_tables.mbt:\n"
+            "  https://www.unicode.org/Public/idna/16.0.0/IdnaMappingTable.txt "
+            "6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c\n"
+            "builtins/html_entities.mbt: html.entities.html5 / WHATWG HTML5\n"
             "See LICENSES/Unicode-3.0.txt.\n\n"
             + UNICODE_LICENSE_V3_TEXT
         ).encode("utf-8")

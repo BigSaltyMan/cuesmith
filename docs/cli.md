@@ -45,7 +45,7 @@ Flag-bearing subcommands accept `-h` / `--help`, `--flag=value` syntax, and (whe
 
 `eval`, `vet`, `export`, `def`, `export-schema`, `trim`, `diff-schema`, and `graph` accept CUE directory/package targets in addition to individual files and stdin (`graph` operates exclusively on a single directory/package target):
 
-- `cuesmith export ./app` — discovers `cue.mod/module.cue` upward, unifies all `package app` `.cue` files in `./app` (plus matching-package ancestor files within the module), and resolves cross-package local and vendored (`cue.mod/pkg/...`) imports.
+- `cuesmith export ./app` — discovers `cue.mod/module.cue` upward, unifies all matching-package `.cue` files in `./app` (plus matching-package ancestor files within the module, honoring `@if(...)`/`@ignore()` build attributes and module-sandboxed `@extern(embed)` + `@embed(...)` files), and resolves cross-package local and vendored (`cue.mod/pkg/...`) imports. Unqualified directories containing multiple packages fail closed (`AmbiguousPackage`), matching `cue v0.12.1`.
 - `cuesmith eval ./multi:alpha`, `cuesmith export ./multi:beta` — selects a specific package when a directory contains multiple CUE packages.
 - `cuesmith export app/main.cue` — explicit `.cue` file arguments also resolve `cue.mod/module.cue` upward when they contain non-stdlib imports.
 - `cuesmith vet ./schema data.json` / `cuesmith vet -d "#Service" ./schema data.json` — validates JSON/YAML data inputs against a module package schema.
@@ -278,7 +278,7 @@ cuesmith lsp
   2. `textDocument/hover`: Markdown hover cards displaying declaration kind (`!` / `?`), evaluated lattice value, resolved default value for disjunctions, and leading `//` doc comments.
   3. `textDocument/definition` & `textDocument/references`: jump-to-definition and reference search within a file, across files in the same package, and across `cue.mod` package imports (honoring `context.includeDeclaration`).
   4. `textDocument/documentSymbol`: hierarchical `DocumentSymbol` outlines for `#Def`, `_hidden`, `let`, and concrete fields.
-  5. `textDocument/completion`: context-aware completions for all 14 stdlib packages (`strings.`, `list.`, `math.`, `struct.`, `encoding/json.`, `encoding/yaml.`, `encoding/base64.`, `encoding/hex.`, `encoding/csv.`, `net.`, `time.`, `regexp.`, `strconv.`, `path.`), imported user packages, unfilled schema fields (`!` / `?`), local declarations, and built-in types.
+  5. `textDocument/completion`: context-aware completions for all 22 pure CUE `v0.12.1` stdlib packages (337 symbols, including `strings.`, `list.`, `math.`, `math/bits.`, `struct.`, `encoding/json.`, `encoding/yaml.`, `encoding/base64.`, `encoding/hex.`, `encoding/csv.`, `net.`, `time.`, `regexp.`, `strconv.`, `path.`, `crypto/md5.`, `crypto/sha1.`, `crypto/sha256.`, `crypto/sha512.`, `crypto/hmac.`, `uuid.`, `html.`), imported user packages, unfilled schema fields (`!` / `?`), local declarations, and built-in types.
   6. `textDocument/formatting`: canonical, comment-preserving CUE formatting returning a full-document edit when changes are needed (`[]` when already canonical).
   7. `textDocument/codeAction`: proof-verified `"Trim redundant fields"` quick-fix (`@trim`) and `"Format CUE document"` when unformatted.
   8. `textDocument/inlayHint`: range-filtered compact inline hints showing resolved defaults (`= ...`) or evaluated/constrained values (`: ...`) for computed/referenced/constrained fields.
@@ -288,7 +288,7 @@ cuesmith lsp
 
 ### `cuesmith version` and `cuesmith help`
 
-- `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith <version>` (matching `moon.mod`, e.g. `cuesmith 0.2.1`) to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
+- `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith <version>` (matching `moon.mod`, e.g. `cuesmith 0.3.0`) to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
 - `cuesmith help [COMMAND]` (aliases: `--help`, `-h`): prints global usage or subcommand usage to stdout and exits `0`. Accepts at most one valid subcommand name; unknown subcommands or extra arguments exit `2`.
 
 ---
@@ -400,7 +400,7 @@ python3 scripts/test_lsp_e2e.py
 
 ### Differential Oracle (`scripts/differential_oracle.py`)
 
-Runs the **315** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `10_trim.json`: `289 common`, `22 cuesmith_ext`, `4 known_diff`) covering scalars/bounds, 34-digit half-away-from-zero `Decimal` division, RE2 `(?U)`/`(?-U)`/`(?U:...)` inline flags, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, builtins/stdlib, `vet`/JSON/YAML, comment-preserving `fmt` idempotence & semantic invariance, `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows, and `trim` semantic-equivalence verification:
+Runs the **347** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `10_trim.json`: `325 common`, `22 cuesmith_ext`, `0 known_diff`) covering scalars/bounds, 34-digit half-away-from-zero `Decimal` division, RE2 `(?U)`/`(?-U)`/`(?U:...)` inline flags, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, all 22 stdlib packages (`337/337` symbols, incl. PikeVM `regexp` capture groups and custom `list` comparators), `vet`/JSON/YAML (incl. anchors/aliases `&`/`*`, merge keys `<<`, and multi-document streams `---`/`...`), comment-preserving `fmt` idempotence & semantic invariance, `@if(...)`/`@ignore()`, sandboxed `@extern(embed)` + `@embed(...)`, `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows, and `trim` semantic-equivalence verification:
 
 ```sh
 # Offline self-check (no Go or official `cue` binary required;
