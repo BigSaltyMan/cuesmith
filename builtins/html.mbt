@@ -1,4 +1,19 @@
 ///|
+/// Windows-1252 C1 numeric character reference replacement table (0x80..0x9F)
+/// per WHATWG HTML Living Standard (`#numeric-character-reference-end-state`:
+/// https://html.spec.whatwg.org/multipage/parsing.html#numeric-character-reference-end-state).
+///
+/// Third-Party Notices:
+/// 1. `html_win1252_table` below is derived from the WHATWG HTML Living Standard
+///    (Copyright © WHATWG (Apple, Google, Mozilla, Microsoft), licensed under the
+///    BSD 3-Clause License when incorporated into source code; see `NOTICE` and
+///    `LICENSES/WHATWG-BSD-3-Clause.txt`).
+/// 2. `html_unescape_entity` below is adapted from the Go standard library
+///    `src/html/escape.go` (`unescapeEntity`, Go 1.23.4; Copyright 2010 The Go
+///    Authors, licensed under the BSD 3-Clause License; see `NOTICE` and
+///    `LICENSES/Go-BSD-3-Clause.txt`).
+/// The remaining helper and wrapper code in `builtins/html.mbt` is licensed
+/// under Apache-2.0.
 let html_win1252_table : FixedArray[Int32] = [
   0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030,
   0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C,

@@ -63,7 +63,7 @@ def test_meta_and_usage(binary: Path, tmp: Path) -> None:
     # version
     p = run_cli(binary, ["version"], cwd=tmp)
     assert p.returncode == 0, p.stderr
-    assert p.stdout == b"cuesmith 0.3.0\n", p.stdout
+    assert p.stdout == b"cuesmith 0.3.1\n", p.stdout
     assert p.stderr == b""
     assert_lf_only(p.stdout, "version")
 

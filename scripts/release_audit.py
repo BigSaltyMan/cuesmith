@@ -29,80 +29,28 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from legal_manifest import (  # noqa: E402
+    APACHE_LICENSE_SHA256,
+    METASCHEMA_PROVENANCE,
+    REQUIRED_LICENSE_FILES,
+    REQUIRED_LICENSE_PATHS,
+    REQUIRED_NOTICE_MARKERS,
+    REQUIRED_README_LICENSE_URLS,
+    REQUIRED_SOURCE_ATTRIBUTIONS,
+    load_validated_license_bytes,
+    load_validated_license_text,
+    verify_metaschema_embedded_hashes,
+    verify_notice_bytes,
+)
+
 EXPECTED_MODULE_NAME = "BigSaltyMan/cuesmith"
 EXPECTED_LICENSE = "Apache-2.0"
 MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 CONSUMER_TARGETS = ("wasm-gc", "js", "native")
-APACHE_LICENSE_SHA256 = (
-    "560bf421eb92972125b70ae32f55774c583d656d699c1286c94723b8426983a0"
-)
-UNICODE_LICENSE_SHA256 = (
-    "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"
-)
-REQUIRED_NOTICE_MARKERS = (
-    "CueSmith (BigSaltyMan/cuesmith)",
-    "Apache License, Version 2.0",
-    "eval/regex_unicode.mbt",
-    "builtins/strings.mbt",
-    "str_lower_ranges",
-    "str_upper_ranges",
-    "https://www.unicode.org/Public/16.0.0/ucd/CaseFolding.txt",
-    "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb",
-    "https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt",
-    "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
-    "https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt",
-    "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039",
-    "codec/json_schema_idna_tables.mbt",
-    "6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c",
-    "builtins/html_entities.mbt",
-    "LICENSES/Unicode-3.0.txt",
-)
-UNICODE_LICENSE_V3_TEXT = (
-    "UNICODE LICENSE V3\n"
-    "\n"
-    "COPYRIGHT AND PERMISSION NOTICE\n"
-    "\n"
-    "Copyright \u00a9 1991-2026 Unicode, Inc.\n"
-    "\n"
-    "NOTICE TO USER: Carefully read the following legal agreement. BY\n"
-    "DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR\n"
-    "SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE\n"
-    "TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT\n"
-    "DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.\n"
-    "\n"
-    "Permission is hereby granted, free of charge, to any person obtaining a\n"
-    "copy of data files and any associated documentation (the \"Data Files\") or\n"
-    "software and any associated documentation (the \"Software\") to deal in the\n"
-    "Data Files or Software without restriction, including without limitation\n"
-    "the rights to use, copy, modify, merge, publish, distribute, and/or sell\n"
-    "copies of the Data Files or Software, and to permit persons to whom the\n"
-    "Data Files or Software are furnished to do so, provided that either (a)\n"
-    "this copyright and permission notice appear with all copies of the Data\n"
-    "Files or Software, or (b) this copyright and permission notice appear in\n"
-    "associated Documentation.\n"
-    "\n"
-    "THE DATA FILES AND SOFTWARE ARE PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY\n"
-    "KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n"
-    "MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF\n"
-    "THIRD PARTY RIGHTS.\n"
-    "\n"
-    "IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE\n"
-    "BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,\n"
-    "OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,\n"
-    "WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,\n"
-    "ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA\n"
-    "FILES OR SOFTWARE.\n"
-    "\n"
-    "Except as contained in this notice, the name of a copyright holder shall\n"
-    "not be used in advertising or otherwise to promote the sale, use or other\n"
-    "dealings in these Data Files or Software without prior written\n"
-    "authorization of the copyright holder.\n"
-)
-REQUIRED_README_LICENSE_URLS = (
-    "https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSE",
-    "https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE",
-    "https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt",
-)
 
 REQUIRED_GIT_ARCHIVE_FILES = (
     ".gitattributes",
@@ -110,7 +58,7 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     ".github/workflows/release.yml",
     "LICENSE",
     "NOTICE",
-    "LICENSES/Unicode-3.0.txt",
+    *REQUIRED_LICENSE_PATHS,
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
@@ -118,6 +66,13 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "cuesmith.mbt",
     "cuesmith_test.mbt",
     "eval/regex_unicode.mbt",
+    "builtins/html_entities.mbt",
+    "builtins/html.mbt",
+    "builtins/strconv.mbt",
+    "builtins/math_struct.mbt",
+    "codec/json_schema_idna_tables.mbt",
+    "codec/json_schema_metaschema.mbt",
+    "codec/json_schema_wbtest.mbt",
     "docs/architecture.md",
     "docs/assets/web-ide-compat.png",
     "docs/assets/web-ide-ide.png",
@@ -137,6 +92,7 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "scripts/bench.py",
     "scripts/build_cli.py",
     "scripts/build_studio.py",
+    "scripts/legal_manifest.py",
     "scripts/test_cli_native.py",
     "scripts/test_lsp_e2e.py",
     "scripts/test_studio.py",
@@ -166,13 +122,20 @@ REQUIRED_PKG_FILES = (
     "moon.mod",
     "LICENSE",
     "NOTICE",
-    "LICENSES/Unicode-3.0.txt",
+    *REQUIRED_LICENSE_PATHS,
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
     "cuesmith.mbt",
     "cuesmith_test.mbt",
     "eval/regex_unicode.mbt",
+    "builtins/html_entities.mbt",
+    "builtins/html.mbt",
+    "builtins/strconv.mbt",
+    "builtins/math_struct.mbt",
+    "codec/json_schema_idna_tables.mbt",
+    "codec/json_schema_metaschema.mbt",
+    "codec/json_schema_wbtest.mbt",
     "modsys/modsys.mbt",
     "trim/trim.mbt",
     "compat/compat.mbt",
@@ -996,14 +959,13 @@ def _load_validated_apache_license_bytes() -> bytes:
 def _verify_legal_payloads(
     label: str,
     *,
-    license_bytes: bytes | None = None,
-    unicode_bytes: bytes | None,
-    notice_bytes: bytes | None,
-    regex_unicode_bytes: bytes | None,
+    payloads: dict[str, bytes],
     expected_notice_bytes: bytes | None = None,
     res: AuditSectionResult,
 ) -> None:
-    """Validate full Apache-2.0 LICENSE, Unicode-3.0 license file, NOTICE, and UCD header."""
+    """Validate Apache-2.0 LICENSE, all third-party LICENSES/*.txt, NOTICE, and source attributions."""
+    real_root = repo_root()
+    license_bytes = payloads.get("LICENSE")
     if license_bytes is not None:
         if b"\r" in license_bytes:
             res.fail(f"{label}: LICENSE must use LF-only line endings")
@@ -1012,99 +974,96 @@ def _verify_legal_payloads(
                 f"{label}: LICENSE does not match full Apache License Version 2.0 text"
             )
 
-    if unicode_bytes is not None:
-        if b"\r" in unicode_bytes:
-            res.fail(f"{label}: LICENSES/Unicode-3.0.txt must use LF-only line endings")
-        elif hashlib.sha256(unicode_bytes).hexdigest() != UNICODE_LICENSE_SHA256:
-            res.fail(
-                f"{label}: LICENSES/Unicode-3.0.txt does not match verbatim Unicode-3.0 license text"
-            )
-
-    if notice_bytes is not None:
-        if b"\r" in notice_bytes:
-            res.fail(f"{label}: NOTICE must use LF-only line endings")
-        else:
-            try:
-                notice_text = notice_bytes.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                res.fail(f"{label}: NOTICE is not valid UTF-8: {exc}")
-            else:
-                if UNICODE_LICENSE_V3_TEXT not in notice_text:
-                    res.fail(
-                        f"{label}: NOTICE missing full verbatim Unicode-3.0 license text"
-                    )
-                for marker in REQUIRED_NOTICE_MARKERS:
-                    if marker not in notice_text:
-                        res.fail(
-                            f"{label}: NOTICE missing required attribution {marker!r}"
-                        )
-                if expected_notice_bytes is not None and notice_bytes != expected_notice_bytes:
-                    res.fail(
-                        f"{label}: NOTICE does not match repository NOTICE byte-for-byte"
-                    )
-
-    if regex_unicode_bytes is not None:
-        header_text = _extract_leading_comment_header(
-            regex_unicode_bytes.decode("utf-8", errors="replace")
-        )
-        for marker in ("16.0.0", "Unicode-3.0"):
-            if marker not in header_text:
+    for rel_lic, expected_sha, lic_label in REQUIRED_LICENSE_FILES:
+        payload = payloads.get(rel_lic)
+        if payload is not None:
+            if b"\r" in payload:
+                res.fail(f"{label}: {rel_lic} must use LF-only line endings")
+            elif hashlib.sha256(payload).hexdigest() != expected_sha:
                 res.fail(
-                    f"{label}: eval/regex_unicode.mbt header missing attribution marker: {marker!r}"
+                    f"{label}: {rel_lic} does not match verbatim {lic_label} license text"
                 )
-        if UNICODE_LICENSE_V3_TEXT not in header_text:
-            res.fail(
-                f"{label}: eval/regex_unicode.mbt header missing full verbatim Unicode-3.0 license text"
-            )
+
+    notice_bytes = payloads.get("NOTICE")
+    if notice_bytes is not None:
+        for err in verify_notice_bytes(
+            notice_bytes,
+            label=label,
+            repo_root=real_root,
+            expected_notice_bytes=expected_notice_bytes,
+        ):
+            res.fail(err)
+
+    for (
+        src_rel,
+        header_only,
+        markers,
+        verbatim_lic_rel,
+        forbidden_markers,
+    ) in REQUIRED_SOURCE_ATTRIBUTIONS:
+        src_bytes = payloads.get(src_rel)
+        if src_bytes is None:
+            continue
+        full_text = src_bytes.decode("utf-8", errors="replace")
+        check_text = (
+            _extract_leading_comment_header(full_text) if header_only else full_text
+        )
+        for marker in markers:
+            if marker not in check_text:
+                res.fail(
+                    f"{label}: {src_rel} missing required attribution marker: {marker!r}"
+                )
+        if verbatim_lic_rel is not None:
+            verbatim_text = load_validated_license_text(verbatim_lic_rel, root=real_root)
+            if verbatim_text not in check_text:
+                res.fail(
+                    f"{label}: {src_rel} header missing full verbatim license text ({verbatim_lic_rel})"
+                )
+        for bad_marker in forbidden_markers:
+            if bad_marker in full_text:
+                res.fail(
+                    f"{label}: {src_rel} contains forbidden unlicensed symbol: {bad_marker!r}"
+                )
+        if src_rel == "codec/json_schema_metaschema.mbt":
+            for meta_err in verify_metaschema_embedded_hashes(full_text, label=label):
+                res.fail(meta_err)
 
 
 def _synthetic_legal_file_bytes(rel: str) -> bytes:
+    real_root = repo_root()
     if rel == "LICENSE":
-        return _load_validated_apache_license_bytes()
-    if rel == "LICENSES/Unicode-3.0.txt":
-        return UNICODE_LICENSE_V3_TEXT.encode("utf-8")
+        return load_validated_license_bytes("LICENSE", root=real_root)
+    if rel in REQUIRED_LICENSE_PATHS:
+        return load_validated_license_bytes(rel, root=real_root)
     if rel == "NOTICE":
-        return (
-            "CueSmith (BigSaltyMan/cuesmith)\n"
-            "Copyright 2026 BigSaltyMan\n\n"
-            "Licensed under the Apache License, Version 2.0 (LICENSE).\n"
-            "eval/regex_unicode.mbt:\n"
-            "  https://www.unicode.org/Public/16.0.0/ucd/CaseFolding.txt "
-            "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb\n"
-            "  https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt "
-            "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f\n"
-            "  https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt "
-            "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039\n"
-            "builtins/strings.mbt: str_lower_ranges, str_upper_ranges\n"
-            "codec/json_schema_idna_tables.mbt:\n"
-            "  https://www.unicode.org/Public/idna/16.0.0/IdnaMappingTable.txt "
-            "6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c\n"
-            "builtins/html_entities.mbt: html.entities.html5 / WHATWG HTML5\n"
-            "See LICENSES/Unicode-3.0.txt.\n\n"
-            + UNICODE_LICENSE_V3_TEXT
-        ).encode("utf-8")
+        return (real_root / "NOTICE").read_bytes()
+    if rel == "codec/json_schema_metaschema.mbt":
+        return (real_root / "codec" / "json_schema_metaschema.mbt").read_bytes()
     if rel in ("README.md", "README.zh-CN.md"):
         return ("# CueSmith\n" + _synthetic_readme_legal_footer()).encode("utf-8")
-    if rel == "eval/regex_unicode.mbt":
-        commented = "\n".join(
-            f"// {line}" if line else "//"
-            for line in UNICODE_LICENSE_V3_TEXT.rstrip("\n").splitlines()
-        )
-        return (
-            "// Unicode 16.0.0\n// SPDX-License-Identifier: Unicode-3.0\n//\n"
-            + commented
-            + "\n"
-        ).encode("utf-8")
+    for (
+        src_rel,
+        header_only,
+        markers,
+        verbatim_lic_rel,
+        _forbidden,
+    ) in REQUIRED_SOURCE_ATTRIBUTIONS:
+        if rel != src_rel:
+            continue
+        lines = [f"// {m}" for m in markers]
+        if verbatim_lic_rel is not None:
+            vtext = load_validated_license_text(verbatim_lic_rel, root=real_root)
+            lines.append("//")
+            for ln in vtext.splitlines():
+                lines.append(f"// {ln}" if ln else "//")
+        lines.append("let _synthetic_ok = 1")
+        return ("\n".join(lines) + "\n").encode("utf-8")
     return b"ok\n"
 
 
 def _synthetic_readme_legal_footer() -> str:
-    return (
-        "\n\n## License\n\n"
-        "- [LICENSE](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSE)\n"
-        "- [NOTICE](https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE)\n"
-        "- [Unicode-3.0](https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSES/Unicode-3.0.txt)\n"
-    )
+    links = "\n".join(f"- [{url.rsplit('/', 1)[-1]}]({url})" for url in REQUIRED_README_LICENSE_URLS)
+    return f"\n\n## License\n\n{links}\n"
 
 
 def _audit_readme_content(
@@ -1204,45 +1163,39 @@ def audit_git_archive_tar(
                 res.fail(f"missing required deliverable in git archive HEAD: {req}")
 
         scan_files_for_hygiene(archive_dir, head_files, "git archive HEAD", res)
-        legal_specs = (
-            ("LICENSE", "license_bytes"),
-            ("LICENSES/Unicode-3.0.txt", "unicode_bytes"),
-            ("NOTICE", "notice_bytes"),
-            ("eval/regex_unicode.mbt", "regex_unicode_bytes"),
+        legal_rel_paths = (
+            "LICENSE",
+            "NOTICE",
+            *REQUIRED_LICENSE_PATHS,
+            *(spec[0] for spec in REQUIRED_SOURCE_ATTRIBUTIONS),
         )
-        for rel_path, kw_name in legal_specs:
+        for rel_path in legal_rel_paths:
             if rel_path not in head_set:
                 continue
-            head_kwargs: dict[str, Any] = {
-                "license_bytes": None,
-                "unicode_bytes": None,
-                "notice_bytes": None,
-                "regex_unicode_bytes": None,
-                "expected_notice_bytes": (
-                    expected_notice_bytes if kw_name == "notice_bytes" else None
-                ),
-                kw_name: (archive_dir / rel_path).read_bytes(),
-            }
             head_res = AuditSectionResult(name=f"head_legal_{rel_path}")
-            _verify_legal_payloads("git archive HEAD", **head_kwargs, res=head_res)
+            _verify_legal_payloads(
+                "git archive HEAD",
+                payloads={rel_path: (archive_dir / rel_path).read_bytes()},
+                expected_notice_bytes=(
+                    expected_notice_bytes if rel_path == "NOTICE" else None
+                ),
+                res=head_res,
+            )
             if not head_res.errors:
                 continue
             wt_ok = False
             if allow_dirty and worktree_root is not None:
                 wt_file = worktree_root / rel_path
                 if wt_file.is_file():
-                    wt_kwargs: dict[str, Any] = {
-                        "license_bytes": None,
-                        "unicode_bytes": None,
-                        "notice_bytes": None,
-                        "regex_unicode_bytes": None,
-                        "expected_notice_bytes": (
-                            expected_notice_bytes if kw_name == "notice_bytes" else None
-                        ),
-                        kw_name: wt_file.read_bytes(),
-                    }
                     wt_res = AuditSectionResult(name=f"wt_legal_{rel_path}")
-                    _verify_legal_payloads("working tree", **wt_kwargs, res=wt_res)
+                    _verify_legal_payloads(
+                        "working tree",
+                        payloads={rel_path: wt_file.read_bytes()},
+                        expected_notice_bytes=(
+                            expected_notice_bytes if rel_path == "NOTICE" else None
+                        ),
+                        res=wt_res,
+                    )
                     wt_ok = len(wt_res.errors) == 0
             for err in head_res.errors:
                 if wt_ok:
@@ -1681,20 +1634,18 @@ def audit_mooncakes_zip(
                 break
 
     with zipfile.ZipFile(zip_path, "r") as zf:
+        zip_legal_paths = (
+            "LICENSE",
+            "NOTICE",
+            *REQUIRED_LICENSE_PATHS,
+            *(spec[0] for spec in REQUIRED_SOURCE_ATTRIBUTIONS),
+        )
+        zip_payloads = {
+            rel: zf.read(rel) for rel in zip_legal_paths if rel in zip_set
+        }
         _verify_legal_payloads(
             "Mooncakes zip",
-            license_bytes=zf.read("LICENSE") if "LICENSE" in zip_set else None,
-            unicode_bytes=(
-                zf.read("LICENSES/Unicode-3.0.txt")
-                if "LICENSES/Unicode-3.0.txt" in zip_set
-                else None
-            ),
-            notice_bytes=zf.read("NOTICE") if "NOTICE" in zip_set else None,
-            regex_unicode_bytes=(
-                zf.read("eval/regex_unicode.mbt")
-                if "eval/regex_unicode.mbt" in zip_set
-                else None
-            ),
+            payloads=zip_payloads,
             expected_notice_bytes=expected_notice_bytes,
             res=res,
         )
@@ -2368,21 +2319,34 @@ def audit_metadata_and_links(root: Path) -> tuple[AuditSectionResult, str]:
             )
 
     license_path = root / "LICENSE"
-    unicode_lic_path = root / "LICENSES" / "Unicode-3.0.txt"
+    licenses_dir = root / "LICENSES"
     notice_path = root / "NOTICE"
-    regex_ucd_path = root / "eval" / "regex_unicode.mbt"
     if not license_path.is_file():
         res.fail("missing LICENSE")
-    if not unicode_lic_path.is_file():
-        res.fail("missing LICENSES/Unicode-3.0.txt")
+    for rel_lic, _, _ in REQUIRED_LICENSE_FILES:
+        if not (root / rel_lic).is_file():
+            res.fail(f"missing {rel_lic}")
+    if licenses_dir.is_dir():
+        expected_lic_set = {rel_lic for rel_lic, _, _ in REQUIRED_LICENSE_FILES}
+        for p in sorted(licenses_dir.iterdir()):
+            if p.is_file() and f"LICENSES/{p.name}" not in expected_lic_set:
+                res.fail(f"untracked/unaudited license file in LICENSES/: LICENSES/{p.name}")
     if not notice_path.is_file():
         res.fail("missing NOTICE")
+    wt_legal_paths = (
+        "LICENSE",
+        "NOTICE",
+        *REQUIRED_LICENSE_PATHS,
+        *(spec[0] for spec in REQUIRED_SOURCE_ATTRIBUTIONS),
+    )
+    wt_payloads = {
+        rel: (root / rel).read_bytes()
+        for rel in wt_legal_paths
+        if (root / rel).is_file()
+    }
     _verify_legal_payloads(
         "working tree",
-        license_bytes=license_path.read_bytes() if license_path.is_file() else None,
-        unicode_bytes=unicode_lic_path.read_bytes() if unicode_lic_path.is_file() else None,
-        notice_bytes=notice_path.read_bytes() if notice_path.is_file() else None,
-        regex_unicode_bytes=regex_ucd_path.read_bytes() if regex_ucd_path.is_file() else None,
+        payloads=wt_payloads,
         res=res,
     )
 
@@ -2517,14 +2481,13 @@ def _create_minimal_audit3_repo(root: Path, readme_en: str, readme_zh: str) -> N
     (root / "CHANGELOG.md").write_text("## [0.1.0] - Unreleased\n", encoding="utf-8", newline="\n")
     (root / "LICENSE").write_bytes(_synthetic_legal_file_bytes("LICENSE"))
     (root / "LICENSES").mkdir(parents=True, exist_ok=True)
-    (root / "LICENSES" / "Unicode-3.0.txt").write_bytes(
-        _synthetic_legal_file_bytes("LICENSES/Unicode-3.0.txt")
-    )
+    for rel_lic, _, _ in REQUIRED_LICENSE_FILES:
+        (root / rel_lic).write_bytes(_synthetic_legal_file_bytes(rel_lic))
     (root / "NOTICE").write_bytes(_synthetic_legal_file_bytes("NOTICE"))
-    (root / "eval").mkdir(parents=True, exist_ok=True)
-    (root / "eval" / "regex_unicode.mbt").write_bytes(
-        _synthetic_legal_file_bytes("eval/regex_unicode.mbt")
-    )
+    for src_rel, *_ in REQUIRED_SOURCE_ATTRIBUTIONS:
+        dest = root / src_rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(_synthetic_legal_file_bytes(src_rel))
     (root / "docs").mkdir(parents=True, exist_ok=True)
     (root / "docs" / "cli.md").write_text("# CLI\n", encoding="utf-8", newline="\n")
     (root / "README.md").write_text(readme_en, encoding="utf-8", newline="\n")
@@ -3296,7 +3259,18 @@ def run_self_tests(*, json_output: bool = False) -> int:
         )
 
         two_line_apache = b"Apache License\nVersion 2.0\n"
-        unicode_only_notice = UNICODE_LICENSE_V3_TEXT.encode("utf-8")
+        unicode_only_notice = load_validated_license_bytes(
+            "LICENSES/Unicode-3.0.txt", root=repo_root()
+        )
+        missing_symbol_notice = _synthetic_legal_file_bytes("NOTICE").replace(
+            b"DRAFT2020_12_META_FORMAT_ASSERTION_JSON", b"OMITTED_SYMBOL"
+        )
+        giles_reintroduced_math = _synthetic_legal_file_bytes("builtins/math_struct.mbt") + (
+            b"\nfn mth_giles_erfinv_init(x : Double) -> Double { x }\n"
+        )
+        drifted_metaschema_json = _synthetic_legal_file_bytes(
+            "codec/json_schema_metaschema.mbt"
+        ).replace(b'"Format vocabulary meta-schema for assertion results"', b'"Drifted title"', 1)
         ok_readme = "# CueSmith\n" + _synthetic_readme_legal_footer()
         missing_notice_url = ok_readme.replace(
             "https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE",
@@ -3315,12 +3289,26 @@ def run_self_tests(*, json_output: bool = False) -> int:
         if not res_tar_ok.passed:
             st13.fail(f"baseline TAR unexpectedly failed: {res_tar_ok.errors}")
 
-        for rel_path, bad_bytes in (
+        common_faults: tuple[tuple[str, bytes], ...] = (
             ("LICENSE", two_line_apache),
-            ("LICENSES/Unicode-3.0.txt", truncated_lic.encode("utf-8")),
+            *((rel_lic, b"Truncated license\n") for rel_lic in REQUIRED_LICENSE_PATHS),
             ("NOTICE", truncated_notice.encode("utf-8")),
             ("NOTICE", unicode_only_notice),
+            ("NOTICE", missing_symbol_notice),
             ("eval/regex_unicode.mbt", truncated_regex_ucd.encode("utf-8")),
+            ("codec/json_schema_idna_tables.mbt", truncated_regex_ucd.encode("utf-8")),
+            ("builtins/html_entities.mbt", b"// WHATWG\nlet x = 1\n"),
+            ("builtins/html.mbt", b"// missing attribution\nlet x = 1\n"),
+            ("builtins/strconv.mbt", b"// missing attribution\nlet x = 1\n"),
+            ("builtins/math_struct.mbt", b"// missing attribution\nlet x = 1\n"),
+            ("builtins/math_struct.mbt", giles_reintroduced_math),
+            ("codec/json_schema_metaschema.mbt", b"// JSON Schema\nlet x = 1\n"),
+            ("codec/json_schema_metaschema.mbt", drifted_metaschema_json),
+            ("codec/json_schema_wbtest.mbt", b"// missing attribution\nlet x = 1\n"),
+        )
+
+        for rel_path, bad_bytes in (
+            *common_faults,
             ("README.zh-CN.md", missing_notice_url.encode("utf-8")),
         ):
             fault_tar = _build_synthetic_tar(
@@ -3383,11 +3371,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
                 st13.fail(f"baseline Mooncakes ZIP unexpectedly failed: {res_zip_ok.errors}")
 
             for rel_path, bad_bytes in (
-                ("LICENSE", two_line_apache),
-                ("LICENSES/Unicode-3.0.txt", truncated_lic.encode("utf-8")),
-                ("NOTICE", truncated_notice.encode("utf-8")),
-                ("NOTICE", unicode_only_notice),
-                ("eval/regex_unicode.mbt", truncated_regex_ucd.encode("utf-8")),
+                *common_faults,
                 ("README.zh-CN.md", missing_notice_url.encode("utf-8")),
             ):
                 bad_z = Path(tmp) / f"bad_{rel_path.replace('/', '_')}_{len(bad_bytes)}.zip"
@@ -3422,13 +3406,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             if not any("README.zh-CN.md" in e and "NOTICE" in e for e in res_zh.errors):
                 st13.fail(f"missing expected README.zh-CN.md NOTICE link error: {res_zh.errors}")
 
-        for rel_path, bad_bytes in (
-            ("LICENSE", two_line_apache),
-            ("LICENSES/Unicode-3.0.txt", truncated_lic.encode("utf-8")),
-            ("NOTICE", truncated_notice.encode("utf-8")),
-            ("NOTICE", unicode_only_notice),
-            ("eval/regex_unicode.mbt", truncated_regex_ucd.encode("utf-8")),
-        ):
+        for rel_path, bad_bytes in common_faults:
             with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_wt_lic_") as tmp:
                 troot = Path(tmp)
                 _create_minimal_audit3_repo(troot, ok_readme, ok_readme)

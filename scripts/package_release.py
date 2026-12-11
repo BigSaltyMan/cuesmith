@@ -44,70 +44,17 @@ REQUIRED_BUILD_INFO_KEYS: tuple[str, ...] = (
     "built_at_utc",
 )
 
-APACHE_LICENSE_SHA256 = (
-    "560bf421eb92972125b70ae32f55774c583d656d699c1286c94723b8426983a0"
-)
-UNICODE_LICENSE_SHA256 = (
-    "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"
-)
-REQUIRED_NOTICE_MARKERS = (
-    "CueSmith (BigSaltyMan/cuesmith)",
-    "Apache License, Version 2.0",
-    "eval/regex_unicode.mbt",
-    "builtins/strings.mbt",
-    "str_lower_ranges",
-    "str_upper_ranges",
-    "https://www.unicode.org/Public/16.0.0/ucd/CaseFolding.txt",
-    "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb",
-    "https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt",
-    "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
-    "https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt",
-    "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039",
-    "codec/json_schema_idna_tables.mbt",
-    "6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c",
-    "builtins/html_entities.mbt",
-    "LICENSES/Unicode-3.0.txt",
-)
-UNICODE_LICENSE_V3_TEXT = (
-    "UNICODE LICENSE V3\n"
-    "\n"
-    "COPYRIGHT AND PERMISSION NOTICE\n"
-    "\n"
-    "Copyright \u00a9 1991-2026 Unicode, Inc.\n"
-    "\n"
-    "NOTICE TO USER: Carefully read the following legal agreement. BY\n"
-    "DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR\n"
-    "SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE\n"
-    "TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT\n"
-    "DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.\n"
-    "\n"
-    "Permission is hereby granted, free of charge, to any person obtaining a\n"
-    "copy of data files and any associated documentation (the \"Data Files\") or\n"
-    "software and any associated documentation (the \"Software\") to deal in the\n"
-    "Data Files or Software without restriction, including without limitation\n"
-    "the rights to use, copy, modify, merge, publish, distribute, and/or sell\n"
-    "copies of the Data Files or Software, and to permit persons to whom the\n"
-    "Data Files or Software are furnished to do so, provided that either (a)\n"
-    "this copyright and permission notice appear with all copies of the Data\n"
-    "Files or Software, or (b) this copyright and permission notice appear in\n"
-    "associated Documentation.\n"
-    "\n"
-    "THE DATA FILES AND SOFTWARE ARE PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY\n"
-    "KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n"
-    "MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF\n"
-    "THIRD PARTY RIGHTS.\n"
-    "\n"
-    "IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE\n"
-    "BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,\n"
-    "OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,\n"
-    "WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,\n"
-    "ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA\n"
-    "FILES OR SOFTWARE.\n"
-    "\n"
-    "Except as contained in this notice, the name of a copyright holder shall\n"
-    "not be used in advertising or otherwise to promote the sale, use or other\n"
-    "dealings in these Data Files or Software without prior written\n"
-    "authorization of the copyright holder.\n"
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from legal_manifest import (  # noqa: E402
+    APACHE_LICENSE_SHA256,
+    LEGAL_BUNDLE_ASSETS,
+    REQUIRED_LICENSE_FILES,
+    REQUIRED_NOTICE_MARKERS,
+    load_validated_license_bytes,
+    verify_notice_bytes,
 )
 
 EDITOR_LSP_FILES: tuple[str, ...] = (
@@ -117,9 +64,7 @@ EDITOR_LSP_FILES: tuple[str, ...] = (
 )
 
 COMMON_ARCHIVE_DOCS: tuple[str, ...] = (
-    "LICENSE",
-    "NOTICE",
-    "LICENSES/Unicode-3.0.txt",
+    *LEGAL_BUNDLE_ASSETS,
     "README.md",
     "CHANGELOG.md",
     *EDITOR_LSP_FILES,
@@ -556,7 +501,6 @@ def _verify_legal_archive_contents(
 ) -> None:
     lic_key = f"{expected_root}/LICENSE"
     notice_key = f"{expected_root}/NOTICE"
-    unicode_key = f"{expected_root}/LICENSES/Unicode-3.0.txt"
 
     lic_raw = file_bytes[lic_key]
     if b"\r" in lic_raw:
@@ -568,35 +512,27 @@ def _verify_legal_archive_contents(
             f"archive {archive_name} entry {lic_key} does not match full Apache License Version 2.0 text"
         )
 
-    unicode_raw = file_bytes[unicode_key]
-    if b"\r" in unicode_raw:
-        raise SystemExit(
-            f"archive {archive_name} entry {unicode_key} must use LF-only line endings"
-        )
-    if sha256_bytes(unicode_raw) != UNICODE_LICENSE_SHA256:
-        raise SystemExit(
-            f"archive {archive_name} entry {unicode_key} does not match verbatim Unicode-3.0 license text"
-        )
+    for rel_lic, expected_sha, label in REQUIRED_LICENSE_FILES:
+        entry_key = f"{expected_root}/{rel_lic}"
+        lic_item_raw = file_bytes[entry_key]
+        if b"\r" in lic_item_raw:
+            raise SystemExit(
+                f"archive {archive_name} entry {entry_key} must use LF-only line endings"
+            )
+        if sha256_bytes(lic_item_raw) != expected_sha:
+            raise SystemExit(
+                f"archive {archive_name} entry {entry_key} does not match verbatim {label} license text"
+            )
 
     notice_raw = file_bytes[notice_key]
-    if b"\r" in notice_raw:
-        raise SystemExit(
-            f"archive {archive_name} entry {notice_key} must use LF-only line endings"
-        )
-    notice_text = notice_raw.decode("utf-8")
-    if UNICODE_LICENSE_V3_TEXT not in notice_text:
-        raise SystemExit(
-            f"archive {archive_name} entry {notice_key} missing verbatim Unicode-3.0 license text"
-        )
-    for marker in REQUIRED_NOTICE_MARKERS:
-        if marker not in notice_text:
-            raise SystemExit(
-                f"archive {archive_name} entry {notice_key} missing required attribution {marker!r}"
-            )
-    if expected_notice_bytes is not None and notice_raw != expected_notice_bytes:
-        raise SystemExit(
-            f"archive {archive_name} entry {notice_key} does not match repository NOTICE byte-for-byte"
-        )
+    notice_errs = verify_notice_bytes(
+        notice_raw,
+        label=f"archive {archive_name} entry {notice_key}",
+        repo_root=repo_root(),
+        expected_notice_bytes=expected_notice_bytes,
+    )
+    if notice_errs:
+        raise SystemExit(notice_errs[0])
 
 
 def verify_archive_safety_and_layout(
@@ -660,7 +596,7 @@ def verify_archive_safety_and_layout(
         legal_targets = (
             f"{expected_root}/LICENSE",
             f"{expected_root}/NOTICE",
-            f"{expected_root}/LICENSES/Unicode-3.0.txt",
+            *(f"{expected_root}/{rel_lic}" for rel_lic, _, _ in REQUIRED_LICENSE_FILES),
         )
         _verify_legal_archive_contents(
             name,
@@ -689,7 +625,7 @@ def verify_archive_safety_and_layout(
             "cuesmith-studio.js",
             "LICENSE",
             "NOTICE",
-            "LICENSES/Unicode-3.0.txt",
+            *(rel_lic for rel_lic, _, _ in REQUIRED_LICENSE_FILES),
         ):
             req_rel = f"{expected_root}/{req}"
             if req_rel not in entries or entries[req_rel][0]:
@@ -697,7 +633,7 @@ def verify_archive_safety_and_layout(
         legal_targets = (
             f"{expected_root}/LICENSE",
             f"{expected_root}/NOTICE",
-            f"{expected_root}/LICENSES/Unicode-3.0.txt",
+            *(f"{expected_root}/{rel_lic}" for rel_lic, _, _ in REQUIRED_LICENSE_FILES),
         )
         _verify_legal_archive_contents(
             name,
@@ -1081,45 +1017,25 @@ def _expect_exit(fn, *args, **kwargs) -> str:
     raise AssertionError(f"expected SystemExit from {fn.__name__}")
 
 
-def _synthetic_notice_text() -> str:
-    return (
-        "CueSmith (BigSaltyMan/cuesmith)\n"
-        "Copyright 2026 BigSaltyMan\n\n"
-        "Licensed under the Apache License, Version 2.0 (LICENSE).\n"
-        "eval/regex_unicode.mbt:\n"
-        "  https://www.unicode.org/Public/16.0.0/ucd/CaseFolding.txt "
-        "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb\n"
-        "  https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt "
-        "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f\n"
-        "  https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt "
-        "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039\n"
-        "builtins/strings.mbt: str_lower_ranges, str_upper_ranges\n"
-        "codec/json_schema_idna_tables.mbt:\n"
-        "  https://www.unicode.org/Public/idna/16.0.0/IdnaMappingTable.txt "
-        "6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c\n"
-        "builtins/html_entities.mbt: html.entities.html5 / WHATWG HTML5\n"
-        "See LICENSES/Unicode-3.0.txt.\n\n"
-        + UNICODE_LICENSE_V3_TEXT
-    )
+def _synthetic_notice_bytes() -> bytes:
+    return (repo_root() / "NOTICE").read_bytes()
 
 
 def _write_synthetic_repo(root: Path, *, version: str = "0.1.0") -> None:
-    real_license = repo_root() / "LICENSE"
-    license_bytes = real_license.read_bytes()
-    assert b"\r" not in license_bytes and sha256_bytes(license_bytes) == APACHE_LICENSE_SHA256
+    real_root = repo_root()
+    license_bytes = load_validated_license_bytes("LICENSE", root=real_root)
     (root / "moon.mod").write_text(
         f'name = "BigSaltyMan/cuesmith"\nversion = "{version}"\n',
         encoding="utf-8",
         newline="\n",
     )
     (root / "LICENSE").write_bytes(license_bytes)
-    (root / "NOTICE").write_text(
-        _synthetic_notice_text(), encoding="utf-8", newline="\n"
-    )
+    (root / "NOTICE").write_bytes(_synthetic_notice_bytes())
     (root / "LICENSES").mkdir(parents=True, exist_ok=True)
-    (root / "LICENSES" / "Unicode-3.0.txt").write_text(
-        UNICODE_LICENSE_V3_TEXT, encoding="utf-8", newline="\n"
-    )
+    for rel_lic, _, _ in REQUIRED_LICENSE_FILES:
+        (root / rel_lic).write_bytes(
+            load_validated_license_bytes(rel_lic, root=real_root)
+        )
     (root / "README.md").write_text("# CueSmith\n", encoding="utf-8", newline="\n")
     (root / "CHANGELOG.md").write_text(
         f"## [{version}]\n", encoding="utf-8", newline="\n"
@@ -1226,14 +1142,20 @@ def run_self_tests() -> None:
                 if item.name != "SHA256SUMS":
                     shutil.copy2(item, merged_dir / item.name)
 
-        apache_bytes = (repo_root() / "LICENSE").read_bytes()
-        notice_bytes = _synthetic_notice_text().encode("utf-8")
-        unicode_lic_bytes = UNICODE_LICENSE_V3_TEXT.encode("utf-8")
+        apache_bytes = load_validated_license_bytes("LICENSE", root=repo_root())
+        notice_bytes = _synthetic_notice_bytes()
         web_entries: list[tuple[str, bytes | None, int]] = [
             ("cuesmith-v0.1.0-web-ide/", None, 0o755),
             ("cuesmith-v0.1.0-web-ide/LICENSES/", None, 0o755),
             ("cuesmith-v0.1.0-web-ide/LICENSE", apache_bytes, 0o644),
-            ("cuesmith-v0.1.0-web-ide/LICENSES/Unicode-3.0.txt", unicode_lic_bytes, 0o644),
+            *(
+                (
+                    f"cuesmith-v0.1.0-web-ide/{rel_lic}",
+                    load_validated_license_bytes(rel_lic, root=repo_root()),
+                    0o644,
+                )
+                for rel_lic, _, _ in sorted(REQUIRED_LICENSE_FILES)
+            ),
             ("cuesmith-v0.1.0-web-ide/NOTICE", notice_bytes, 0o644),
             ("cuesmith-v0.1.0-web-ide/app.js", b"// app\n", 0o644),
             ("cuesmith-v0.1.0-web-ide/cuesmith-studio.js", b"// studio\n", 0o644),
@@ -1309,7 +1231,29 @@ def run_self_tests() -> None:
             assert expected_substr in err, f"{label}: expected {expected_substr!r} in {err!r}"
 
         two_line_apache_bytes = b"Apache License\nVersion 2.0\n"
-        unicode_only_notice_bytes = UNICODE_LICENSE_V3_TEXT.encode("utf-8")
+        unicode_only_notice_bytes = load_validated_license_bytes(
+            "LICENSES/Unicode-3.0.txt", root=repo_root()
+        )
+        # Single-line symbol scope omission in NOTICE (even when all license texts remain)
+        missing_symbol_notice_bytes = notice_bytes.replace(
+            b"DRAFT2020_12_META_FORMAT_ASSERTION_JSON", b"OMITTED_SYMBOL"
+        )
+        _check_single_fault_zip(
+            [
+                (e[0], missing_symbol_notice_bytes, e[2])
+                if e[0] == f"{cli_root}/NOTICE"
+                else e
+                for e in baseline_cli_entries
+            ],
+            "DRAFT2020_12_META_FORMAT_ASSERTION_JSON",
+            "cli_notice_missing_single_symbol",
+        )
+        for rel_lic, _, _ in REQUIRED_LICENSE_FILES:
+            _check_single_fault_zip(
+                [e for e in baseline_cli_entries if e[0] != f"{cli_root}/{rel_lic}"],
+                rel_lic,
+                f"cli_missing_{Path(rel_lic).stem}",
+            )
         _check_single_fault_zip(
             [
                 (e[0], two_line_apache_bytes, e[2])
@@ -1339,6 +1283,16 @@ def run_self_tests() -> None:
             [e for e in baseline_cli_entries if e[0] != f"{cli_root}/LICENSES/Unicode-3.0.txt"],
             "LICENSES/Unicode-3.0.txt",
             "cli_missing_unicode",
+        )
+        _check_single_fault_zip(
+            [e for e in baseline_cli_entries if e[0] != f"{cli_root}/LICENSES/WHATWG-BSD-3-Clause.txt"],
+            "LICENSES/WHATWG-BSD-3-Clause.txt",
+            "cli_missing_whatwg",
+        )
+        _check_single_fault_zip(
+            [e for e in baseline_cli_entries if e[0] != f"{cli_root}/LICENSES/JSON-Schema-BSD-3-Clause.txt"],
+            "LICENSES/JSON-Schema-BSD-3-Clause.txt",
+            "cli_missing_json_schema_lic",
         )
         _check_single_fault_zip(
             [

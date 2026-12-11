@@ -774,3 +774,47 @@ test "wave 11 math end-to-end CUE evaluation" {
     _ => fail("expected struct")
   }
 }
+
+///|
+test "wave 11 math Erfinv and Erfcinv boundaries and tails" {
+  let b = ta_budget()
+  let erfinv_cases : Array[(Double, Double)] = [
+    (0.0, 0.0),
+    (0.25, 0.2253120550121781),
+    (0.5, 0.47693627620446977),
+    (0.74999, 0.8134026728398619),
+    (0.75, 0.81341984759761854),
+    (0.75001, 0.81343702283526131),
+    (-0.75, -0.81341984759761854),
+    (0.999999, 3.4589107372754988),
+    (-0.999999, -3.4589107372754988),
+  ]
+  for pair in erfinv_cases {
+    let (x, expected) = pair
+    w11_assert_float_close(
+      @builtins.eval_math_call("Erfinv", [@eval.Value::float(x)], b),
+      expected,
+      tol=1.0e-12,
+    )
+  }
+  let erfcinv_cases : Array[(Double, Double)] = [
+    (1.0, 0.0),
+    (0.5, 0.47693627620446977),
+    (0.25, 0.81341984759761854),
+    (0.24999, 0.81343702283526143),
+    (0.07, 1.2812143237490625),
+    (0.01, 1.8213863677184496),
+    (1.0e-6, 3.4589107372795),
+    (1.0e-15, 5.6758463474676466),
+    (1.0e-100, 15.065574702592645),
+    (1.5, -0.47693627620446977),
+  ]
+  for pair in erfcinv_cases {
+    let (x, expected) = pair
+    w11_assert_float_close(
+      @builtins.eval_math_call("Erfcinv", [@eval.Value::float(x)], b),
+      expected,
+      tol=1.0e-12,
+    )
+  }
+}

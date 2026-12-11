@@ -17,29 +17,16 @@ import tempfile
 import unittest.mock
 from pathlib import Path
 
-APACHE_LICENSE_SHA256 = (
-    "560bf421eb92972125b70ae32f55774c583d656d699c1286c94723b8426983a0"
-)
-UNICODE_LICENSE_SHA256 = (
-    "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"
-)
-REQUIRED_NOTICE_MARKERS = (
-    "CueSmith (BigSaltyMan/cuesmith)",
-    "Apache License, Version 2.0",
-    "eval/regex_unicode.mbt",
-    "builtins/strings.mbt",
-    "str_lower_ranges",
-    "str_upper_ranges",
-    "https://www.unicode.org/Public/16.0.0/ucd/CaseFolding.txt",
-    "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb",
-    "https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt",
-    "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
-    "https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt",
-    "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039",
-    "codec/json_schema_idna_tables.mbt",
-    "6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c",
-    "builtins/html_entities.mbt",
-    "LICENSES/Unicode-3.0.txt",
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from legal_manifest import (  # noqa: E402
+    APACHE_LICENSE_SHA256,
+    LEGAL_BUNDLE_ASSETS,
+    REQUIRED_LICENSE_SHA256,
+    REQUIRED_NOTICE_MARKERS,
+    verify_notice_bytes,
 )
 
 REQUIRED_BUNDLE_FILES = (
@@ -48,9 +35,7 @@ REQUIRED_BUNDLE_FILES = (
     "app.js",
     "worker.js",
     "cuesmith-studio.js",
-    "LICENSE",
-    "NOTICE",
-    "LICENSES/Unicode-3.0.txt",
+    *LEGAL_BUNDLE_ASSETS,
 )
 
 EXPECTED_EXPORTS = (
@@ -119,25 +104,30 @@ def verify_static_bundle(bundle_dir: Path) -> list[str]:
         assert fpath.is_file(), f"missing required bundle file: {fpath}"
         assert fpath.stat().st_size > 0, f"bundle file is empty: {fpath}"
 
-    repo_lic_bytes = (repo_root() / "LICENSES" / "Unicode-3.0.txt").read_bytes()
-    assert b"\r" not in repo_lic_bytes, "repo LICENSES/Unicode-3.0.txt must use LF-only"
-    assert hashlib.sha256(repo_lic_bytes).hexdigest() == UNICODE_LICENSE_SHA256, (
-        "repo LICENSES/Unicode-3.0.txt SHA-256 mismatch"
+    repo_licenses_dir = repo_root() / "LICENSES"
+    actual_license_rels = sorted(
+        f"LICENSES/{p.name}" for p in repo_licenses_dir.iterdir() if p.is_file()
     )
-    bundle_lic_bytes = (bundle_dir / "LICENSES" / "Unicode-3.0.txt").read_bytes()
-    assert bundle_lic_bytes == repo_lic_bytes, (
-        f"bundle LICENSES/Unicode-3.0.txt does not match verbatim LF copy ({bundle_dir})"
+    assert actual_license_rels == sorted(REQUIRED_LICENSE_SHA256.keys()), (
+        f"unexpected LICENSES/ inventory: {actual_license_rels!r}"
     )
-    repo_lic_text = repo_lic_bytes.decode("utf-8")
 
     repo_notice_bytes = (repo_root() / "NOTICE").read_bytes()
-    assert b"\r" not in repo_notice_bytes, "repo NOTICE must use LF-only"
-    repo_notice_text = repo_notice_bytes.decode("utf-8")
-    assert repo_lic_text in repo_notice_text, (
-        "repo NOTICE missing full verbatim Unicode-3.0 license text"
+    notice_errs = verify_notice_bytes(
+        repo_notice_bytes, label="repo", repo_root=repo_root()
     )
-    for marker in REQUIRED_NOTICE_MARKERS:
-        assert marker in repo_notice_text, f"repo NOTICE missing required attribution {marker!r}"
+    assert not notice_errs, "; ".join(notice_errs)
+
+    for rel_lic, expected_sha in REQUIRED_LICENSE_SHA256.items():
+        repo_lic_bytes = (repo_root() / rel_lic).read_bytes()
+        assert b"\r" not in repo_lic_bytes, f"repo {rel_lic} must use LF-only"
+        assert hashlib.sha256(repo_lic_bytes).hexdigest() == expected_sha, (
+            f"repo {rel_lic} SHA-256 mismatch"
+        )
+        bundle_lic_bytes = (bundle_dir / rel_lic).read_bytes()
+        assert bundle_lic_bytes == repo_lic_bytes, (
+            f"bundle {rel_lic} does not match verbatim LF copy ({bundle_dir})"
+        )
 
     bundle_notice_bytes = (bundle_dir / "NOTICE").read_bytes()
     assert b"\r" not in bundle_notice_bytes, "bundle NOTICE must use LF-only"

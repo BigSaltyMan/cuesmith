@@ -1150,7 +1150,20 @@ test "Wave 9 IDNA 2008 / UTS #46 / NFC / Punycode / Bidi / RFC 6531 suite" {
     is Err(_),
   )
 
+  // Third-Party Test Vectors Notice (`SPDX-License-Identifier: MIT`):
+  // The 168 test vectors across sections 3–5 below (`hostname_cases`,
+  // `idn_hostname_cases`, and the first 18 entries of `idn_email_cases`) are
+  // derived from the JSON Schema Test Suite
+  // (`https://github.com/json-schema-org/JSON-Schema-Test-Suite`, pinned commit
+  // `55719286`):
+  // - `tests/draft2020-12/optional/format/hostname.json` (58 string cases)
+  // - `tests/draft2020-12/optional/format/idn-hostname.json` (92 string cases)
+  // - `tests/draft2020-12/optional/format/idn-email.json` (18 string cases)
+  // Copyright (c) 2012 Julian Berman. Licensed under the MIT License; see
+  // `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt` for the full text.
+  //
   // 3. Full JSON Schema Test Suite `hostname.json` string cases (58)
+  //    Source: tests/draft2020-12/optional/format/hostname.json @ 55719286
   let hostname_cases : Array[(String, Bool)] = [
     ("www.example.com", true),
     ("hostname", true),
@@ -1236,6 +1249,7 @@ test "Wave 9 IDNA 2008 / UTS #46 / NFC / Punycode / Bidi / RFC 6531 suite" {
   }
 
   // 4. Full JSON Schema Test Suite `idn-hostname.json` string cases (92)
+  //    Source: tests/draft2020-12/optional/format/idn-hostname.json @ 55719286
   let idn_hostname_cases : Array[(String, Bool)] = [
     ("\u{C2E4}\u{B840}.\u{D14C}\u{C2A4}\u{D2B8}", true),
     ("\u{302E}\u{C2E4}\u{B840}.\u{D14C}\u{C2A4}\u{D2B8}", false),
@@ -1365,6 +1379,7 @@ test "Wave 9 IDNA 2008 / UTS #46 / NFC / Punycode / Bidi / RFC 6531 suite" {
   }
 
   // 5. Full JSON Schema Test Suite `idn-email.json` string cases (18) + RFC 6531 extras
+  //    Source: tests/draft2020-12/optional/format/idn-email.json @ 55719286 (first 18 entries)
   let idn_email_cases : Array[(String, Bool)] = [
     ("\u{C2E4}\u{B840}@\u{C2E4}\u{B840}.\u{D14C}\u{C2A4}\u{D2B8}", true),
     ("2962", false),

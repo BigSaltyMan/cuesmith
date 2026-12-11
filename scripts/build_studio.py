@@ -17,8 +17,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from legal_manifest import LEGAL_BUNDLE_ASSETS  # noqa: E402
+
 WEB_ASSETS = ("index.html", "styles.css", "app.js", "worker.js")
-LEGAL_ASSETS = ("LICENSE", "NOTICE", "LICENSES/Unicode-3.0.txt")
+LEGAL_ASSETS = LEGAL_BUNDLE_ASSETS
 KNOWN_OUTPUT_FILES = (
     *WEB_ASSETS,
     *LEGAL_ASSETS,

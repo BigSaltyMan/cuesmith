@@ -1,4 +1,8 @@
-*.mbti text eol=lf
 LICENSE text eol=lf
-LICENSES/Unicode-3.0.txt text eol=lf
 NOTICE text eol=lf
+LICENSES/*.txt text eol=lf
+.gitattributes text eol=lf
+builtins/html_entities.mbt text eol=lf
+eval/regex_unicode.mbt text eol=lf
+codec/json_schema_idna_tables.mbt text eol=lf
+codec/json_schema_metaschema.mbt text eol=lf

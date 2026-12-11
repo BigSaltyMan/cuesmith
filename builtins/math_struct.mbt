@@ -1156,6 +1156,20 @@ fn mth_remainder(
   Ok(if sign { -x_abs } else { x_abs })
 }
 
+// Third-Party Implementation Notice (Erf / Erfc):
+// `mth_erfcx_large`, `mth_erf_small_p_over_q`, `mth_erf_mid_p_over_q`,
+// `mth_erfc_large_tail`, `mth_erf`, and `mth_erfc` below are adapted from the
+// Go standard library `src/math/erf.go` (Go 1.23.4; Copyright 2010 The Go
+// Authors, BSD-3-Clause, see `LICENSES/Go-BSD-3-Clause.txt`), which is in turn
+// derived from FreeBSD/Sun fdlibm `s_erf.c` (see `LICENSES/fdlibm-Sun.txt` and
+// `NOTICE`):
+//
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+
 ///|
 fn mth_erfcx_large(abs_x : Double) -> Double {
   // Valid for abs_x >= 1.25: returns exp(abs_x^2) * erfc(abs_x).
@@ -1505,35 +1519,9 @@ fn mth_erfc(x : Double) -> Double {
 }
 
 ///|
-fn mth_giles_erfinv_init(x : Double, w_in : Double) -> Double {
-  let mut w = w_in
-  let p = if w < 5.0 {
-    w -= 2.5
-    let mut p = 2.81022636e-08
-    p = 3.43273939e-07 + p * w
-    p = -3.5233877e-06 + p * w
-    p = -4.39150654e-06 + p * w
-    p = 0.00021858087 + p * w
-    p = -0.00125372503 + p * w
-    p = -0.00417768164 + p * w
-    p = 0.246640727 + p * w
-    1.50140941 + p * w
-  } else {
-    w = w.sqrt() - 3.0
-    let mut p = -0.000200214257
-    p = 0.000100950558 + p * w
-    p = 0.00134934322 + p * w
-    p = -0.00367342844 + p * w
-    p = 0.00573950773 + p * w
-    p = -0.0076224613 + p * w
-    p = 0.00943887047 + p * w
-    p = 1.00167406 + p * w
-    2.83297682 + p * w
-  }
-  p * x
-}
-
-///|
+/// Inverse error function `erfinv(x)` computed via textbook initial estimate
+/// (`x * sqrt(pi) / 2` for `|x| <= 0.75`, delegating tail `|x| > 0.75` to
+/// `mth_erfcinv`) refined by Halley's method on `erf(y) - x = 0`.
 fn mth_erfinv(
   x : Double,
   budget : @eval.EvalBudget,
@@ -1557,21 +1545,27 @@ fn mth_erfinv(
       Err(e) => Err(e)
     }
   }
-  let w = -@math.ln_1p(-x * x)
-  let mut y = mth_giles_erfinv_init(x, w)
   let sqrt_pi_half = 0.88622692545275801365
-  for _ in 0..<3 {
+  let mut y = x * sqrt_pi_half
+  for _ in 0..<6 {
     match budget.consume_step() {
       Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
       Ok(_) => ()
     }
     let u = (x - mth_erf(y)) * sqrt_pi_half * @math.exp(y * y)
-    y = y + u / (1.0 - y * u)
+    let delta = u / (1.0 - y * u)
+    y = y + delta
+    if delta.abs() <= 1.0e-16 * y.abs() {
+      break
+    }
   }
   Ok(y)
 }
 
 ///|
+/// Inverse complementary error function `erfcinv(x)` computed via asymptotic
+/// initial estimate `sqrt(s - 0.5 * ln(s))` where `s = -ln(x) - 0.5 * ln(pi)`
+/// (from `erfc(y) ~ exp(-y^2) / (y * sqrt(pi))`) refined by Halley's method.
 fn mth_erfcinv(
   x : Double,
   budget : @eval.EvalBudget,
@@ -1598,13 +1592,12 @@ fn mth_erfcinv(
     return mth_erfinv(1.0 - x, budget)
   }
   let lnx = @math.ln(x)
-  let w = -lnx - @math.ln(2.0 - x)
-  let mut y = mth_giles_erfinv_init(1.0 - x, w)
-  if y < 1.25 {
-    y = 1.25
-  }
+  let half_ln_pi = 0.57236494292470008707
+  let s = -lnx - half_ln_pi
+  let init_arg = s - 0.5 * @math.ln(s)
+  let mut y = if init_arg > 0.5 { init_arg.sqrt() } else { 0.7071067811865476 }
   let sqrt_pi_half = 0.88622692545275801365
-  for _ in 0..<4 {
+  for _ in 0..<7 {
     match budget.consume_step() {
       Err(e) => return Err(@eval.CueError::new(ResourceLimit, e.message()))
       Ok(_) => ()
@@ -1614,10 +1607,26 @@ fn mth_erfcinv(
     } else {
       (mth_erfcx_large(y) - @math.exp(lnx + y * y)) * sqrt_pi_half
     }
-    y = y + u / (1.0 - y * u)
+    let delta = u / (1.0 - y * u)
+    y = y + delta
+    if delta.abs() <= 1.0e-16 * y.abs() {
+      break
+    }
   }
   Ok(y)
 }
+
+// Third-Party Implementation Notice (Gamma):
+// `mth_gamma_stirling`, `mth_gamma_pos`, and `mth_gamma` below are adapted
+// from the Go standard library `src/math/gamma.go` (Go 1.23.4; Copyright 2010
+// The Go Authors, BSD-3-Clause, see `LICENSES/Go-BSD-3-Clause.txt`), which is
+// derived from Cephes Math Library Release 2.8 `gamma.c` (see
+// `LICENSES/Cephes-Moshier.txt` and `NOTICE`):
+//
+// Cephes Math Library Release 2.8:  June, 2000
+// Copyright 1984, 1987, 1989, 1992, 2000 by Stephen L. Moshier
+// What you see here may be used freely but it comes with no support or
+// guarantee.
 
 ///|
 fn mth_gamma_stirling(x : Double) -> Double {

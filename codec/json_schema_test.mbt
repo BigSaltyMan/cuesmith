@@ -5522,6 +5522,33 @@ test "Wave 4 offline built-in Draft-07 and Draft 2020-12 meta-schemas without ex
     )
     is Err(_),
   )
+  // Official Draft-07 meta-schema enforces writeOnly boolean and enum minItems/uniqueItems
+  let d7_root =
+    #|{
+    #|  "$schema": "http://json-schema.org/draft-07/schema#",
+    #|  "$ref": "http://json-schema.org/draft-07/schema#"
+    #|}
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d7_root, "{\"type\":\"string\",\"writeOnly\":true,\"enum\":[\"a\",\"b\"]}",
+      cfg,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      d7_root, "{\"writeOnly\":\"not-bool\"}", cfg,
+    )
+    is Err(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(d7_root, "{\"enum\":[]}", cfg) is Err(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(d7_root, "{\"enum\":[1,1]}", cfg)
+    is Err(_),
+  )
+
   assert_true(
     @codec.vet_json_schema_with_config(
       d20_root, "{\"properties\":{\"a\":{\"minLength\":-1}}}", cfg,
