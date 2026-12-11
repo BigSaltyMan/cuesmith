@@ -68,11 +68,15 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "eval/regex_unicode.mbt",
     "builtins/html_entities.mbt",
     "builtins/html.mbt",
+    "builtins/strings.mbt",
     "builtins/strconv.mbt",
+    "builtins/net_time_regexp.mbt",
+    "builtins/uuid.mbt",
     "builtins/math_struct.mbt",
     "codec/json_schema_idna_tables.mbt",
     "codec/json_schema_metaschema.mbt",
     "codec/json_schema_wbtest.mbt",
+    "codec/json_schema_test.mbt",
     "docs/architecture.md",
     "docs/assets/web-ide-compat.png",
     "docs/assets/web-ide-ide.png",
@@ -131,11 +135,15 @@ REQUIRED_PKG_FILES = (
     "eval/regex_unicode.mbt",
     "builtins/html_entities.mbt",
     "builtins/html.mbt",
+    "builtins/strings.mbt",
     "builtins/strconv.mbt",
+    "builtins/net_time_regexp.mbt",
+    "builtins/uuid.mbt",
     "builtins/math_struct.mbt",
     "codec/json_schema_idna_tables.mbt",
     "codec/json_schema_metaschema.mbt",
     "codec/json_schema_wbtest.mbt",
+    "codec/json_schema_test.mbt",
     "modsys/modsys.mbt",
     "trim/trim.mbt",
     "compat/compat.mbt",
@@ -3268,6 +3276,9 @@ def run_self_tests(*, json_output: bool = False) -> int:
         giles_reintroduced_math = _synthetic_legal_file_bytes("builtins/math_struct.mbt") + (
             b"\nfn mth_giles_erfinv_init(x : Double) -> Double { x }\n"
         )
+        missing_single_math_path = _synthetic_legal_file_bytes(
+            "builtins/math_struct.mbt"
+        ).replace(b"src/math/big/int.go", b"src/math/omitted.go")
         drifted_metaschema_json = _synthetic_legal_file_bytes(
             "codec/json_schema_metaschema.mbt"
         ).replace(b'"Format vocabulary meta-schema for assertion results"', b'"Drifted title"', 1)
@@ -3299,12 +3310,17 @@ def run_self_tests(*, json_output: bool = False) -> int:
             ("codec/json_schema_idna_tables.mbt", truncated_regex_ucd.encode("utf-8")),
             ("builtins/html_entities.mbt", b"// WHATWG\nlet x = 1\n"),
             ("builtins/html.mbt", b"// missing attribution\nlet x = 1\n"),
+            ("builtins/strings.mbt", b"// missing attribution\nlet x = 1\n"),
             ("builtins/strconv.mbt", b"// missing attribution\nlet x = 1\n"),
+            ("builtins/net_time_regexp.mbt", b"// missing attribution\nlet x = 1\n"),
+            ("builtins/uuid.mbt", b"// missing attribution\nlet x = 1\n"),
             ("builtins/math_struct.mbt", b"// missing attribution\nlet x = 1\n"),
+            ("builtins/math_struct.mbt", missing_single_math_path),
             ("builtins/math_struct.mbt", giles_reintroduced_math),
             ("codec/json_schema_metaschema.mbt", b"// JSON Schema\nlet x = 1\n"),
             ("codec/json_schema_metaschema.mbt", drifted_metaschema_json),
             ("codec/json_schema_wbtest.mbt", b"// missing attribution\nlet x = 1\n"),
+            ("codec/json_schema_test.mbt", b"// missing attribution\nlet x = 1\n"),
         )
 
         for rel_path, bad_bytes in (

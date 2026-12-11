@@ -3782,6 +3782,8 @@ test "import_json_schema Draft 2020-12 $anchor and embedded $id relative URI res
   assert_imported_accepts(s_nearest_id, "3.14")
   assert_imported_rejects(s_nearest_id, "\"not-num\"")
 
+  // Adapted from JSON Schema Test Suite @ 55719286 (`tests/draft2020-12/ref.json`,
+  // Copyright (c) 2012 Julian Berman, MIT; see `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`).
   let s_urn =
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4480,6 +4482,8 @@ test "direct vet_json_schema_with_config unevaluatedItems and upfront/budget/sep
   assert_direct_rejects(s_contains_min0, "[0]")
   assert_direct_rejects(s_contains_min0, "[\"a\", 0]")
 
+  // Adapted from JSON Schema Test Suite @ 55719286 (`tests/draft2020-12/unevaluatedItems.json`,
+  // Copyright (c) 2012 Julian Berman, MIT; see `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`).
   let s_if_contains_chain =
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -6363,6 +6367,16 @@ test "Wave 7 custom $schema and $vocabulary execution across Direct Validation a
     }
   }
 
+  // Third-Party Test Fixtures Notice (`SPDX-License-Identifier: MIT`):
+  // The `metaschema_no_validation`, `metaschema_optional_vocab`, and `s_no_val`
+  // fixtures below are adapted from the JSON Schema Test Suite
+  // (`https://github.com/json-schema-org/JSON-Schema-Test-Suite`, pinned commit
+  // `55719286`: `tests/draft2020-12/vocabulary.json`,
+  // `remotes/draft2020-12/metaschema-no-validation.json`, and
+  // `remotes/draft2020-12/metaschema-optional-vocabulary.json`).
+  // Copyright (c) 2012 Julian Berman. Licensed under the MIT License; see
+  // `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`.
+  //
   // 1. Draft 2020-12 vocabulary.json G0: metaschema-no-validation.json
   let metaschema_no_validation =
     #|{

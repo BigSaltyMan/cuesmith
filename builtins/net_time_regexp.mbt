@@ -1788,6 +1788,12 @@ fn net_check_ip_candidate(
   }
 }
 
+// Third-Party Implementation Notice (`SPDX-License-Identifier: BSD-3-Clause`):
+// `net_split_host_port` below is adapted from the Go standard library
+// `src/net/ipsock.go` (`SplitHostPort`, Go 1.23.4; Copyright 2009 The Go
+// Authors, licensed under the BSD 3-Clause License; see `NOTICE` and
+// `LICENSES/Go-BSD-3-Clause.txt`).
+
 ///|
 fn net_split_host_port(
   hostport : String,
@@ -1903,6 +1909,12 @@ fn net_split_host_port(
   let port = re_slice_chars(chars, colon_idx + 1, len)
   Ok((host, port))
 }
+
+// Third-Party Implementation Notice (`SPDX-License-Identifier: BSD-3-Clause`):
+// `net_should_escape_url` below is adapted from the Go standard library
+// `src/net/url/url.go` (`shouldEscape`, Go 1.23.4; Copyright 2009 The Go
+// Authors, licensed under the BSD 3-Clause License; see `NOTICE` and
+// `LICENSES/Go-BSD-3-Clause.txt`).
 
 ///|
 fn net_should_escape_url(b : Int32, is_query : Bool) -> Bool {

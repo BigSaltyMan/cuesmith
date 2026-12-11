@@ -212,13 +212,22 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Distribution scope: Git source archive and Mooncakes package (white-box test
 source).
 
-Affected source file and symbols:
+Affected source files and symbols:
 - `codec/json_schema_wbtest.mbt`: 168 format validation test vectors derived
   from `https://github.com/json-schema-org/JSON-Schema-Test-Suite` at pinned
   commit `55719286`:
   - `tests/draft2020-12/optional/format/hostname.json` (58 cases in `hostname_cases`)
   - `tests/draft2020-12/optional/format/idn-hostname.json` (92 cases in `idn_hostname_cases`)
   - `tests/draft2020-12/optional/format/idn-email.json` (18 cases in `idn_email_cases`)
+- `codec/json_schema_test.mbt`: test fixtures (`metaschema_no_validation`,
+  `metaschema_optional_vocab`, `s_no_val`, `s_urn`, `s_if_contains_chain`)
+  adapted from `https://github.com/json-schema-org/JSON-Schema-Test-Suite` at
+  pinned commit `55719286`:
+  - `tests/draft2020-12/vocabulary.json`
+  - `remotes/draft2020-12/metaschema-no-validation.json`
+  - `remotes/draft2020-12/metaschema-optional-vocabulary.json`
+  - `tests/draft2020-12/ref.json`
+  - `tests/draft2020-12/unevaluatedItems.json`
 
 Upstream license URL: https://github.com/json-schema-org/JSON-Schema-Test-Suite/blob/55719286/LICENSE
 Full license file: `LICENSES/JSON-Schema-Test-Suite-MIT.txt`
@@ -253,7 +262,16 @@ and Web IDE bundle.
 Affected source files and symbols:
 - `builtins/html.mbt`: `html_unescape_entity` is adapted from Go 1.23.4
   `src/html/escape.go` (`unescapeEntity`).
+- `builtins/net_time_regexp.mbt`:
+  - `net_split_host_port` is adapted from Go 1.23.4 `src/net/ipsock.go`
+    (`SplitHostPort`).
+  - `net_should_escape_url` is adapted from Go 1.23.4 `src/net/url/url.go`
+    (`shouldEscape`).
 - `builtins/math_struct.mbt`:
+  - `mth_jacobi`, `mth_frexp`, `mth_ilogb_int`, `mth_mod`, and `mth_remainder`
+    follow Go 1.23.4 `src/math/big/int.go`, `src/math/frexp.go`, `src/math/logb.go`,
+    `src/math/mod.go`, and `src/math/remainder.go` (`mth_remainder` also derived
+    from Sun fdlibm `e_remainder.c`; see Section 6).
   - `mth_erfcx_large`, `mth_erf_small_p_over_q`, `mth_erf_mid_p_over_q`,
     `mth_erfc_large_tail`, `mth_erf`, and `mth_erfc` are adapted from Go 1.23.4
     `src/math/erf.go` (in turn derived from Sun fdlibm `s_erf.c`; see Section 6).
@@ -296,18 +314,21 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-6. Sun Microsystems fdlibm (`s_erf.c`) Notice
+6. Sun Microsystems fdlibm (`s_erf.c`, `e_remainder.c`) Notice
 ================================================================================
 
 Distribution scope: Git source archive, Mooncakes package, native CLI binaries,
 and Web IDE bundle.
 
 Affected source file and symbols:
-- `builtins/math_struct.mbt`: `mth_erfcx_large`, `mth_erf_small_p_over_q`,
-  `mth_erf_mid_p_over_q`, `mth_erfc_large_tail`, `mth_erf`, `mth_erfc`
-  (via Go `src/math/erf.go` / FreeBSD `msun` / Sun fdlibm `s_erf.c`).
+- `builtins/math_struct.mbt`:
+  - `mth_erfcx_large`, `mth_erf_small_p_over_q`, `mth_erf_mid_p_over_q`,
+    `mth_erfc_large_tail`, `mth_erf`, `mth_erfc` (via Go `src/math/erf.go` /
+    FreeBSD `msun` / Sun fdlibm `s_erf.c`).
+  - `mth_remainder` (via Go `src/math/remainder.go` / FreeBSD `msun` / Sun
+    fdlibm `e_remainder.c`).
 
-Upstream reference: https://netlib.org/fdlibm/s_erf.c
+Upstream reference: https://netlib.org/fdlibm/s_erf.c, https://netlib.org/fdlibm/e_remainder.c
 Full notice file: `LICENSES/fdlibm-Sun.txt`
 
 Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
@@ -630,3 +651,45 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+================================================================================
+10. Google UUID (`github.com/google/uuid` v1.6.0) — BSD 3-Clause (`BSD-3-Clause`)
+================================================================================
+
+Distribution scope: Git source archive, Mooncakes package, native CLI binaries,
+and Web IDE bundle.
+
+Affected source file and symbol:
+- `builtins/uuid.mbt`: `uuid_parse_bytes` is adapted from
+  `https://github.com/google/uuid/blob/v1.6.0/uuid.go` (`Parse`/`Validate`).
+
+Upstream license URL: https://github.com/google/uuid/blob/v1.6.0/LICENSE
+Full license file: `LICENSES/Google-UUID-BSD-3-Clause.txt`
+
+Copyright (c) 2009,2014 Google Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

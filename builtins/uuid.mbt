@@ -48,6 +48,12 @@ fn uuid_parse_hex_pair(hi_ch : Char, lo_ch : Char) -> Byte? {
   }
 }
 
+// Third-Party Implementation Notice (`SPDX-License-Identifier: BSD-3-Clause`):
+// `uuid_parse_bytes` below is adapted from `github.com/google/uuid` v1.6.0
+// (`uuid.go` `Parse`/`Validate`; Copyright 2018 Google Inc.; root LICENSE:
+// Copyright (c) 2009,2014 Google Inc. All rights reserved., licensed under the
+// BSD 3-Clause License; see `NOTICE` and `LICENSES/Google-UUID-BSD-3-Clause.txt`).
+
 ///|
 fn uuid_parse_bytes(s : String) -> Result[Array[Byte], String] {
   let chars = s.to_array()

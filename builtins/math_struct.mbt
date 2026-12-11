@@ -949,6 +949,21 @@ fn mth_round_to_even_num(
   }
 }
 
+// Third-Party Implementation Notice (Jacobi / IEEE-754 helpers / Mod / Remainder):
+// `mth_jacobi`, `mth_frexp`, `mth_ilogb_int`, `mth_mod`, and `mth_remainder`
+// below follow algorithms from the Go standard library (`src/math/big/int.go`,
+// `src/math/frexp.go`, `src/math/logb.go`, `src/math/mod.go`,
+// `src/math/remainder.go`; Go 1.23.4, BSD-3-Clause, see
+// `LICENSES/Go-BSD-3-Clause.txt` and `NOTICE`), with `mth_remainder` also
+// preserving the FreeBSD/Sun fdlibm `e_remainder.c` notice (see
+// `LICENSES/fdlibm-Sun.txt` and `NOTICE`):
+//
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+
 ///|
 fn mth_jacobi(
   a0 : BigInt,
