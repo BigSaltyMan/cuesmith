@@ -376,10 +376,20 @@ def build_studio(
             raise SystemExit(f"missing or invalid legal notice asset: {legal_path}")
 
     target_js = expected_js_path(root, mode)
-    # Remove any prior compiled JS output so this build cannot silently reuse a
-    # stale artifact.
-    if target_js.exists():
-        target_js.unlink()
+    generated_outputs = (
+        target_js,
+        target_js.with_suffix(".d.ts"),
+        target_js.parent / "moonbit.d.ts",
+    )
+
+    for output in generated_outputs:
+        if output.is_symlink() or _is_junction(output):
+            raise SystemExit(f"invalid generated studio output: {output}")
+
+        if output.exists():
+            if not output.is_file():
+                raise SystemExit(f"expected generated file: {output}")
+            output.unlink()
 
     identity_before = git_build_identity(root)
     build_start = time.time()

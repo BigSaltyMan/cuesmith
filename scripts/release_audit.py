@@ -1105,8 +1105,13 @@ def _audit_readme_content(
             )
     for line_no, target in links:
         repo_match = re.fullmatch(
-            r"https://github\.com/BigSaltyMan/cuesmith/blob/([^/]+)/"
-            r"(LICENSE|NOTICE|LICENSES/[^?#]+)(?:[?#].*)?",
+            r"https://(?:"
+            r"github\.com/BigSaltyMan/cuesmith/blob/"
+            r"|raw\.githubusercontent\.com/BigSaltyMan/cuesmith/"
+            r")"
+            r"([^?#]+?)/"
+            r"(LICENSE|NOTICE|LICENSES/[^/?#]+)"
+            r"(?:[?#].*)?",
             target,
         )
         if repo_match:
@@ -3444,6 +3449,23 @@ def run_self_tests(*, json_output: bool = False) -> int:
         )
         if mixed_result.passed:
             st13.fail("README containing both pinned and mutable NOTICE links passed")
+
+        for mutable_url in (
+            "https://github.com/BigSaltyMan/cuesmith/blob/refs/heads/master/NOTICE",
+            "https://raw.githubusercontent.com/BigSaltyMan/cuesmith/master/NOTICE",
+            "https://raw.githubusercontent.com/BigSaltyMan/cuesmith/release/current/LICENSE",
+        ):
+            extra_result = AuditSectionResult(name="mutable_legal_reference")
+            _audit_readme_content(
+                "README.md",
+                ok_readme + f"\n[Mutable]({mutable_url})\n",
+                None,
+                extra_result,
+            )
+            if extra_result.passed:
+                st13.fail(
+                    f"README accepted mutable legal reference: {mutable_url}"
+                )
 
         # Baseline git archive TAR passes; single-fault truncations/deletions/README failures name file
         base_tar_13 = _build_synthetic_tar(

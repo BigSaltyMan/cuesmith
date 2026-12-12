@@ -859,6 +859,30 @@ def verify_metaschema_embedded_hashes(src_text: str, *, label: str) -> list[str]
     return errors
 
 
+def validate_pinned_moonc_version(
+    versions: list[str],
+    *,
+    label: str,
+) -> None:
+    compiler_lines = [
+        line.strip()
+        for line in versions
+        if re.match(r"^moonc(?:\s|$)", line.strip())
+    ]
+
+    expected = (
+        r"moonc\s+v?"
+        + re.escape(PINNED_MOONBIT_VERSION)
+        + r"(?:\s+.*)?"
+    )
+
+    if (
+        len(compiler_lines) != 1
+        or re.fullmatch(expected, compiler_lines[0]) is None
+    ):
+        raise SystemExit(f"{label}: unexpected MoonBit toolchain")
+
+
 def validate_release_provenance(
     data: object,
     *,
@@ -900,16 +924,7 @@ def validate_release_provenance(
     ):
         raise SystemExit(f"{label}: missing MoonBit version evidence")
 
-    if not any(
-        re.search(
-            r"(?<![0-9A-Za-z.+-])v?"
-            + re.escape(PINNED_MOONBIT_VERSION)
-            + r"(?![0-9A-Za-z.+-])",
-            line,
-        )
-        for line in versions
-    ):
-        raise SystemExit(f"{label}: unexpected MoonBit toolchain")
+    validate_pinned_moonc_version(versions, label=label)
 
     expected_core = REQUIRED_LICENSE_SHA256["LICENSES/MoonBit-Core-NOTICE.txt"]
     if data.get("moon_core_notice_sha256") != expected_core:

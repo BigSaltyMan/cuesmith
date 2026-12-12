@@ -32,6 +32,7 @@ from legal_manifest import (  # noqa: E402
     PINNED_MOONBIT_ARCHIVE_SHA256,
     PINNED_MOONBIT_VERSION,
     REQUIRED_LICENSE_SHA256,
+    validate_pinned_moonc_version,
 )
 
 
@@ -291,10 +292,10 @@ def install_pinned(moon_home: Path) -> None:
         check=True,
     )
     print(ver_proc.stdout.strip())
-    if PINNED_MOONBIT_VERSION not in ver_proc.stdout:
-        raise SystemExit(
-            f"installed moon version output does not contain pinned {PINNED_MOONBIT_VERSION!r}"
-        )
+    validate_pinned_moonc_version(
+        ver_proc.stdout.splitlines(),
+        label="installed MoonBit",
+    )
 
     github_path = os.environ.get("GITHUB_PATH")
     github_env = os.environ.get("GITHUB_ENV")

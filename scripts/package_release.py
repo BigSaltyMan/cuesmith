@@ -52,7 +52,11 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from build_cli import _parse_pe_imports, inspect_native_binary_header  # noqa: E402
+from build_cli import (  # noqa: E402
+    _parse_pe_imports,
+    git_build_identity,
+    inspect_native_binary_header,
+)
 from legal_manifest import (  # noqa: E402
     APACHE_LICENSE_SHA256,
     LEGAL_BUNDLE_ASSETS,
@@ -429,26 +433,54 @@ def _validate_archive_entry_path(raw_name: str, *, is_dir: bool) -> str:
 
 
 def _inspect_zip_archive(archive_path: Path) -> dict[str, tuple[bool, int]]:
-    """Return {rel_path: (is_dir, posix_mode)} after strict safety validation."""
+    """Validate ZIP names, file types and permission bits consistently."""
     entries: dict[str, tuple[bool, int]] = {}
+
     with zipfile.ZipFile(archive_path, "r") as zf:
         for info in zf.infolist():
+            if info.orig_filename != info.filename:
+                raise SystemExit(
+                    f"zip archive {archive_path.name} contains an invalid "
+                    f"filename: {info.orig_filename!r}"
+                )
+
             mode_bits = (info.external_attr >> 16) & 0xFFFF
+            kind = stat.S_IFMT(mode_bits)
+
             if stat.S_ISLNK(mode_bits):
                 raise SystemExit(
-                    f"zip archive {archive_path.name} contains symlink entry: {info.filename!r}"
+                    f"zip archive {archive_path.name} contains symlink "
+                    f"entry: {info.filename!r}"
                 )
-            if mode_bits != 0 and stat.S_IFMT(mode_bits) not in (0, stat.S_IFREG, stat.S_IFDIR):
+
+            is_dir = info.is_dir()
+            expected_kind = stat.S_IFDIR if is_dir else stat.S_IFREG
+
+            if kind not in (0, expected_kind):
                 raise SystemExit(
-                    f"zip archive {archive_path.name} contains non-regular/non-dir entry: {info.filename!r}"
+                    f"zip archive {archive_path.name} contains inconsistent "
+                    f"entry type: {info.filename!r}"
                 )
-            is_dir = info.is_dir() or stat.S_ISDIR(mode_bits)
-            clean = _validate_archive_entry_path(info.filename, is_dir=is_dir)
+
+            if is_dir and info.file_size != 0:
+                raise SystemExit(
+                    f"zip archive {archive_path.name} contains non-empty "
+                    f"directory entry: {info.filename!r}"
+                )
+
+            clean = _validate_archive_entry_path(
+                info.filename,
+                is_dir=is_dir,
+            )
+
             if clean in entries:
                 raise SystemExit(
-                    f"zip archive {archive_path.name} contains duplicate entry: {clean!r}"
+                    f"zip archive {archive_path.name} contains duplicate "
+                    f"entry: {clean!r}"
                 )
+
             entries[clean] = (is_dir, stat.S_IMODE(mode_bits))
+
     return entries
 
 
@@ -546,6 +578,33 @@ def _verify_legal_archive_contents(
         raise SystemExit(notice_errs[0])
 
 
+def _validate_archive_directories(
+    entries: dict[str, tuple[bool, int]],
+    allowed_files: set[str],
+    *,
+    archive_name: str,
+) -> None:
+    allowed_dirs: set[str] = set()
+
+    for filename in allowed_files:
+        parts = filename.split("/")
+        for index in range(1, len(parts)):
+            allowed_dirs.add("/".join(parts[:index]))
+
+    actual_dirs = {
+        name
+        for name, (is_dir, _) in entries.items()
+        if is_dir
+    }
+
+    unexpected = actual_dirs - allowed_dirs
+    if unexpected:
+        raise SystemExit(
+            f"archive {archive_name} unexpected directories: "
+            f"{sorted(unexpected)}"
+        )
+
+
 def verify_archive_safety_and_layout(
     archive_path: Path,
     *,
@@ -612,6 +671,11 @@ def verify_archive_safety_and_layout(
                 f"archive {name} unexpected CLI files: "
                 f"{sorted(actual_files ^ set(required_files))}"
             )
+        _validate_archive_directories(
+            entries,
+            set(required_files),
+            archive_name=name,
+        )
         legal_targets = (
             bin_rel,
             f"{expected_root}/LICENSE",
@@ -681,6 +745,14 @@ def verify_archive_safety_and_layout(
         if extras:
             raise SystemExit(f"web-ide archive {name} unexpected files: {sorted(extras)}")
 
+        _validate_archive_directories(
+            entries,
+            {
+                f"{expected_root}/{rel}"
+                for rel in actual_web_files
+            },
+            archive_name=name,
+        )
         read_targets = tuple(
             f"{expected_root}/{req}" for req in sorted(actual_web_files)
         )
@@ -808,6 +880,10 @@ def _list_release_archives(directory: Path) -> list[Path]:
         if child.name.endswith((".zip", ".tar.gz")):
             validate_regular_file(child, label=child.name)
             archives.append(child)
+        elif child.name.startswith("cuesmith-v"):
+            raise SystemExit(
+                f"unexpected release asset: {child.name!r}"
+            )
     return archives
 
 
@@ -936,6 +1012,24 @@ def _validate_build_manifest_for_binary(
     return data
 
 
+def require_clean_packaging_checkout(
+    root: Path,
+    expected_commit: str,
+) -> None:
+    actual_commit, dirty = git_build_identity(root)
+
+    if actual_commit != expected_commit:
+        raise SystemExit(
+            f"packaging checkout changed: expected {expected_commit}, "
+            f"got {actual_commit}"
+        )
+
+    if dirty:
+        raise SystemExit(
+            "packaging requires a clean checkout, including untracked files"
+        )
+
+
 def package_release(
     *,
     root: Path,
@@ -946,6 +1040,7 @@ def package_release(
     version_override: str | None = None,
     commit_override: str | None = None,
     toolchain_override: str | None = None,
+    enforce_clean_checkout: bool = False,
 ) -> dict[str, Any]:
     target_plat = validate_platform(plat)
     validate_dir_path(out_dir, must_exist=False)
@@ -1025,6 +1120,10 @@ def package_release(
     digest = sha256_bytes(arc_bytes)
     byte_len = len(arc_bytes)
     arc_path = out_dir / arc_name
+
+    if enforce_clean_checkout:
+        require_clean_packaging_checkout(root, commit)
+
     atomic_write_bytes(arc_path, arc_bytes)
 
     build_info = {
@@ -1367,6 +1466,25 @@ def verify_release_dir(
     }
 
     if merged_file.exists():
+        expected_archives = {
+            archive_name_for(expected_version, platform_name)
+            for platform_name in SUPPORTED_PLATFORMS
+        }
+        expected_archives.add(
+            f"cuesmith-v{expected_version}-web-ide.tar.gz"
+        )
+
+        if set(archive_inspections) != expected_archives:
+            raise SystemExit(
+                "merged release requires exactly four CLI archives "
+                "and one Web IDE archive"
+            )
+
+        if actual_cli_platforms != set(SUPPORTED_PLATFORMS):
+            raise SystemExit(
+                "merged release requires all four CLI platforms"
+            )
+
         if set(plats) != actual_cli_platforms:
             raise SystemExit("merged build-info platform inventory mismatch")
         if per_plat_records and set(per_plat_records) != set(plats):
@@ -1605,7 +1723,14 @@ def run_self_tests() -> None:
             ("mode", "debug", "release build"),
             ("target", "js", "release build"),
             ("git_dirty", True, "dirty build"),
-            ("moon_version_all", ["moonc 0.0.0"], "toolchain"),
+            (
+                "moon_version_all",
+                [
+                    "moonc 0.0.0",
+                    f"other {PINNED_MOONBIT_VERSION}",
+                ],
+                "toolchain",
+            ),
             ("moon_core_notice_sha256", "0" * 64, "Core NOTICE"),
             ("binary_size", 1, "binary_size"),
             ("link_inputs", {}, "dynamic_imports"),
@@ -1839,6 +1964,33 @@ def run_self_tests() -> None:
             )
             err = _expect_exit(verify_release_dir, fault_dir, root=fake_root)
             assert expected_substr in err, f"{label}: expected {expected_substr!r} in {err!r}"
+
+        _check_single_fault_zip(
+            [
+                *baseline_cli_entries,
+                (f"{cli_root}/unexpected.txt", None, 0o755),
+            ],
+            "inconsistent entry type",
+            "zip_directory_mode_without_slash",
+        )
+
+        _check_single_fault_zip(
+            [
+                *baseline_cli_entries,
+                (f"{cli_root}/unexpected/", None, 0o755),
+            ],
+            "unexpected directories",
+            "zip_unexpected_directory",
+        )
+
+        _check_single_fault_zip(
+            [
+                *baseline_cli_entries,
+                (f"{cli_root}/unexpected/", b"payload", 0o644),
+            ],
+            "inconsistent entry type",
+            "zip_regular_mode_with_slash",
+        )
 
         two_line_apache_bytes = b"Apache License\nVersion 2.0\n"
         unicode_only_notice_bytes = load_validated_license_bytes(
@@ -2091,6 +2243,49 @@ def run_self_tests() -> None:
 
         verify_release_dir(metadata_only, root=fake_root, commit_override=commit)
 
+        unexpected_asset = metadata_only / "cuesmith-v0.1.0-extra.exe"
+        unexpected_asset.write_bytes(b"unexpected release asset")
+
+        unexpected_error = _expect_exit(
+            verify_release_dir,
+            metadata_only,
+            root=fake_root,
+            commit_override=commit,
+        )
+        assert "unexpected release asset" in unexpected_error, unexpected_error
+
+        unexpected_asset.unlink()
+
+        missing_web_merged = tmp / "merged_missing_web"
+        shutil.copytree(metadata_only, missing_web_merged)
+        (missing_web_merged / web_arc_name).unlink()
+        sum_web_arc = missing_web_merged / "SHA256SUMS-web-ide"
+        if sum_web_arc.exists():
+            sum_web_arc.unlink()
+        kept_sums = [
+            (d, n)
+            for d, n in parse_sha256sums(missing_web_merged / "SHA256SUMS")
+            if n != web_arc_name
+        ]
+        (missing_web_merged / "SHA256SUMS").write_text(
+            format_sha256sums(kept_sums),
+            encoding="utf-8",
+            newline="\n",
+        )
+        missing_web_info = _load_json_file(missing_web_merged / "build-info.json")
+        missing_web_info["archives"].pop(web_arc_name, None)
+        (missing_web_merged / "build-info.json").write_text(
+            json.dumps(missing_web_info, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        missing_web_err = _expect_exit(
+            verify_release_dir,
+            missing_web_merged,
+            root=fake_root,
+            commit_override=commit,
+        )
+        assert "four CLI archives and one Web IDE archive" in missing_web_err, missing_web_err
+
         merged_path = metadata_only / "build-info.json"
         record = _load_json_file(merged_path)
         record["platforms"]["windows-x86_64"]["binary_sha256"] = "0" * 64
@@ -2241,6 +2436,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
         return 0
 
+    packaging_commit = args.commit or detect_git_commit(root)
+    require_clean_packaging_checkout(root, packaging_commit)
+
     out_dir = Path(args.out_dir) if args.out_dir is not None else (root / "dist")
     bin_path = Path(args.binary) if args.binary is not None else None
     manifest_path = Path(args.build_manifest) if args.build_manifest is not None else None
@@ -2251,7 +2449,8 @@ def main(argv: list[str] | None = None) -> int:
         binary_path=bin_path,
         build_manifest_path=manifest_path,
         version_override=args.version,
-        commit_override=args.commit,
+        commit_override=packaging_commit,
+        enforce_clean_checkout=True,
     )
     if args.as_json:
         print(json.dumps(pkg_res, indent=2, sort_keys=True))
