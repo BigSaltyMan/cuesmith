@@ -407,6 +407,28 @@ fn mth_ldexp(x : Double, exp2 : Int32) -> Double {
   v * scale_bits.reinterpret_as_double()
 }
 
+// Third-Party Implementation Notice (Natural Log & Exponential Range Reduction):
+// `mth_ln` and `mth_exp` below reuse IEEE-754 range-reduction constants
+// (`ln2_hi`, `ln2_lo`, `inv_ln2`, subnormal `2^54` scaling, and exp
+// overflow/underflow thresholds) from the Go standard library `src/math/log.go`
+// and `src/math/exp.go` (Go 1.23.4; Copyright 2009 The Go Authors,
+// `SPDX-License-Identifier: BSD-3-Clause`, see `LICENSES/Go-BSD-3-Clause.txt`
+// and `NOTICE`), which derive from FreeBSD/Sun fdlibm `e_log.c` (1993) and
+// `e_exp.c` (2004) (see `LICENSES/fdlibm-Sun.txt`, `LICENSES/fdlibm-Sun-2004.txt`,
+// and `NOTICE`). The reduced-argument series loops in both functions are
+// CueSmith's own Apache-2.0 implementations.
+//
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+//
+// Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+
 ///|
 fn mth_ln(x : Double) -> Double {
   let ln2_hi = 0.6931471803691238

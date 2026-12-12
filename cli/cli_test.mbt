@@ -1,3 +1,16 @@
+// Third-Party Test Fixtures Notice (`SPDX-License-Identifier: MIT`):
+// Selected CLI JSON Schema tests in this file adapt fixtures from the official
+// JSON Schema Test Suite (`https://github.com/json-schema-org/JSON-Schema-Test-Suite`,
+// pinned commit `55719286`, Copyright (c) 2012 Julian Berman, licensed under
+// the MIT License; see `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`):
+// - `tree_schema` (from `remotes/draft2020-12/tree.json`, descriptions omitted)
+// - `strict_tree` (from `tests/draft2020-12/dynamicRef.json` strict-tree case)
+// - `meta_no_val` / `custom_schema` (adapted from `remotes/draft2020-12/metaschema-no-validation.json`
+//   and `tests/draft2020-12/vocabulary.json`)
+// Distributed in Git source and Mooncakes `.zip` test files (not compiled into
+// release CLI binaries or Web IDE JS bundles). All remaining test code is
+// licensed under Apache-2.0.
+
 ///|
 priv struct MockEnv {
   files : Map[String, String]
@@ -4513,6 +4526,10 @@ test "cli vet & import-schema: resource map JSON errors, IO errors, deduplicated
 
 ///|
 test "cli vet & import-schema: end-to-end cross-document $ref/$dynamicRef and fail-closed file://" {
+  // `tree_schema` matches `remotes/draft2020-12/tree.json` (descriptions omitted)
+  // and `strict_tree` matches the strict-tree case in `tests/draft2020-12/dynamicRef.json`
+  // from JSON-Schema-Test-Suite@55719286 (Copyright (c) 2012 Julian Berman, MIT;
+  // see `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`).
   let tree_schema =
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -5281,6 +5298,9 @@ test "wave7 fail-closed custom $schema and $vocabulary rejections" {
 
 ///|
 test "wave7 custom $schema and $vocabulary direct vet and import-schema" {
+  // Adapted from JSON-Schema-Test-Suite@55719286 (`remotes/draft2020-12/metaschema-no-validation.json`
+  // and `tests/draft2020-12/vocabulary.json`; Copyright (c) 2012 Julian Berman, MIT;
+  // see `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`).
   let meta_uri = "http://localhost:1234/draft2020-12/metaschema-no-validation.json"
   let meta_no_val =
     #|{

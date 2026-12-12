@@ -166,6 +166,12 @@ fn to_nfc(
   out
 }
 
+// Algorithm Provenance Note: `punycode_adapt`, `punycode_decode`, and
+// `punycode_encode` below are independent MoonBit implementations of the
+// RFC 3492 Section 6 (`§6.1` Bias adaptation, `§6.2` Decoding procedure,
+// `§6.3` Encoding procedure) Bootstring algorithm with CueSmith `EvalBudget`
+// accounting (not a translation of RFC 3492 Appendix C sample C code).
+
 ///|
 fn punycode_adapt(
   delta_in : Int32,

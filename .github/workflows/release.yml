@@ -33,19 +33,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install MoonBit (Linux / macOS)
+      - name: Install pinned MoonBit (SHA-256 verified)
         if: runner.os != 'Windows'
         shell: bash
-        run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+        run: python3 scripts/install_moonbit_pinned.py --force
 
-      - name: Install MoonBit (Windows)
+      - name: Install pinned MoonBit (Windows, SHA-256 verified)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
-          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.moon\bin"
+        run: python scripts/install_moonbit_pinned.py --force
 
       - name: Show toolchain versions (Linux / macOS)
         if: runner.os != 'Windows'
@@ -102,6 +98,7 @@ jobs:
           python3 scripts/package_release.py \
             --platform "${{ matrix.platform }}" \
             --binary "$CUESMITH_BIN" \
+            --build-manifest "${CUESMITH_BIN}.build-manifest.json" \
             --out-dir dist
           mv dist/SHA256SUMS "dist/SHA256SUMS-${{ matrix.platform }}"
 
@@ -112,6 +109,7 @@ jobs:
           python scripts/package_release.py `
             --platform "${{ matrix.platform }}" `
             --binary "$env:CUESMITH_BIN" `
+            --build-manifest "$($env:CUESMITH_BIN).build-manifest.json" `
             --out-dir dist
           Move-Item -Force dist/SHA256SUMS "dist/SHA256SUMS-${{ matrix.platform }}"
 
@@ -133,10 +131,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install MoonBit
-        run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Install pinned MoonBit (SHA-256 verified)
+        run: python3 scripts/install_moonbit_pinned.py --force
 
       - name: Show toolchain versions
         run: |
@@ -181,10 +177,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install MoonBit
-        run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Install pinned MoonBit (SHA-256 verified)
+        run: python3 scripts/install_moonbit_pinned.py --force
 
       - name: Show toolchain versions
         run: |
@@ -194,7 +188,9 @@ jobs:
           python3 --version
 
       - name: Run release audit self-tests
-        run: python3 scripts/release_audit.py --self-test
+        run: |
+          python3 scripts/install_moonbit_pinned.py --self-test
+          python3 scripts/release_audit.py --self-test
 
       - name: Run full dual-artifact release audit
         run: python3 scripts/release_audit.py

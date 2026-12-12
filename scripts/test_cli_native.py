@@ -3343,6 +3343,13 @@ def wave7_custom_schema_vocab_e2e_checks(cuesmith_exe: Path | str) -> None:
             p.write_bytes(json.dumps(val, ensure_ascii=False).encode("utf-8"))
             return p
 
+        # Third-Party Test Fixtures Notice (SPDX-License-Identifier: MIT):
+        # `no_val_meta`, `no_val_schema`, and `opt_meta` below are adapted from
+        # `JSON-Schema-Test-Suite@55719286` (`remotes/draft2020-12/metaschema-no-validation.json`,
+        # `remotes/draft2020-12/metaschema-optional-vocabulary.json`, and
+        # `tests/draft2020-12/vocabulary.json`; Copyright (c) 2012 Julian Berman,
+        # MIT; see `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`).
+        # Distributed in Git source only (`scripts/` is excluded from Mooncakes `.zip`).
         # 1. metaschema-no-validation style: applicator=true, core=true (validation omitted per Core §8.1.2)
         no_val_uri = "http://localhost:1234/draft2020-12/metaschema-no-validation.json"
         no_val_meta = write_json(

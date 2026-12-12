@@ -26,6 +26,7 @@ from legal_manifest import (  # noqa: E402
     LEGAL_BUNDLE_ASSETS,
     REQUIRED_LICENSE_SHA256,
     REQUIRED_NOTICE_MARKERS,
+    read_release_version,
     verify_notice_bytes,
 )
 
@@ -35,6 +36,7 @@ REQUIRED_BUNDLE_FILES = (
     "app.js",
     "worker.js",
     "cuesmith-studio.js",
+    "build-manifest.json",
     *LEGAL_BUNDLE_ASSETS,
 )
 
@@ -145,6 +147,31 @@ def verify_static_bundle(bundle_dir: Path) -> list[str]:
     assert bundle_apache_bytes == repo_apache_bytes, (
         f"bundle LICENSE does not match full Apache-2.0 text ({bundle_dir})"
     )
+
+    # Verify build-manifest.json binds version, git commit, toolchain, and exact SHA-256 of every emitted file.
+    manifest_path = bundle_dir / "build-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest.get("schema_version") == 1, f"unexpected build-manifest schema: {manifest}"
+    assert manifest.get("target") == "js", f"unexpected build-manifest target: {manifest}"
+    expected_ver = read_release_version(repo_root())
+    assert manifest.get("version") == expected_ver, (
+        f"build-manifest version {manifest.get('version')!r} != {expected_ver!r}"
+    )
+    files_map = manifest.get("files")
+    assert isinstance(files_map, dict) and files_map, "build-manifest missing files map"
+    for fname in REQUIRED_BUNDLE_FILES:
+        if fname == "build-manifest.json":
+            continue
+        assert fname in files_map, f"build-manifest missing entry for {fname!r}"
+        entry = files_map[fname]
+        actual_bytes = (bundle_dir / fname).read_bytes()
+        assert entry.get("bytes") == len(actual_bytes), (
+            f"build-manifest byte size mismatch for {fname!r}: {entry.get('bytes')} != {len(actual_bytes)}"
+        )
+        actual_sha = hashlib.sha256(actual_bytes).hexdigest()
+        assert entry.get("sha256") == actual_sha, (
+            f"build-manifest SHA-256 mismatch for {fname!r}: {entry.get('sha256')} != {actual_sha}"
+        )
 
     # Verify index.html references resolve locally and have zero CDN links.
     html = (bundle_dir / "index.html").read_text(encoding="utf-8")
@@ -3188,6 +3215,20 @@ def main(argv: list[str] | None = None) -> int:
         else build_default_bundle()
     )
     worker_imports = verify_static_bundle(bundle_dir)
+
+    # Independent negative test: swapping cuesmith-studio.js MUST fail build-manifest SHA-256 verification.
+    with tempfile.TemporaryDirectory(prefix="cuesmith_studio_tamper_") as td:
+        tampered = Path(td) / "web-ide"
+        shutil.copytree(bundle_dir, tampered)
+        js_copy = tampered / "cuesmith-studio.js"
+        js_copy.write_bytes(js_copy.read_bytes() + b"\n// tampered\n")
+        tamper_caught = False
+        try:
+            verify_static_bundle(tampered)
+        except AssertionError as exc:
+            tamper_caught = "SHA-256 mismatch" in str(exc) or "byte size mismatch" in str(exc)
+        assert tamper_caught, "tampered cuesmith-studio.js failed to trigger build-manifest rejection"
+
     run_node_esm_tests(bundle_dir, worker_imports)
     print(f"ALL STUDIO CHECKS PASSED ({bundle_dir})")
     return 0

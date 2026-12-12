@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import datetime
+import hashlib
 import json
 import os
 import shutil
@@ -21,7 +23,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from legal_manifest import LEGAL_BUNDLE_ASSETS  # noqa: E402
+from legal_manifest import LEGAL_BUNDLE_ASSETS, read_release_version  # noqa: E402
 
 WEB_ASSETS = ("index.html", "styles.css", "app.js", "worker.js")
 LEGAL_ASSETS = LEGAL_BUNDLE_ASSETS
@@ -31,6 +33,7 @@ KNOWN_OUTPUT_FILES = (
     "cuesmith-studio.js",
     "cuesmith-studio.d.ts",
     "moonbit.d.ts",
+    "build-manifest.json",
 )
 
 
@@ -185,6 +188,48 @@ def _supports_dir_fd_atomic_copy() -> bool:
     )
 
 
+def _restore_windows_inherited_acl(dst: Path) -> None:
+    """Clear protected staging-dir ACL on Windows so `dst` inherits `dst.parent`'s DACL."""
+    if os.name != "nt":
+        return
+    from ctypes import wintypes
+
+    SE_FILE_OBJECT = 1
+    DACL_SECURITY_INFORMATION = 0x00000004
+    UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
+    ACL_REVISION = 2
+
+    advapi32 = ctypes.WinDLL("advapi32")
+    acl_buf = ctypes.create_string_buffer(8)
+    advapi32.InitializeAcl.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
+    advapi32.InitializeAcl.restype = wintypes.BOOL
+    if not advapi32.InitializeAcl(acl_buf, 8, ACL_REVISION):
+        raise SystemExit(f"failed to initialize empty ACL for {dst}")
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    rc = advapi32.SetNamedSecurityInfoW(
+        str(dst),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        acl_buf,
+        None,
+    )
+    if rc != 0:
+        raise SystemExit(
+            f"failed to restore inherited Windows ACL on {dst} (WinError {rc})"
+        )
+
+
 def _atomic_copy_file(src: Path, dst: Path) -> None:
     """Copy `src` to `dst` through a pinned private 0700 staging dir and fd-based fchmod."""
     staged_name = f"{dst.name}.tmp"
@@ -289,6 +334,7 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
                                 os.fsync(tmp_file.fileno())
                         validate_copy_target(dst)
                         os.replace(staged_path, dst)
+                        _restore_windows_inherited_acl(dst)
                     finally:
                         try:
                             staged_path.unlink(missing_ok=True)
@@ -445,13 +491,70 @@ def build_studio(
         validate_copy_target(dst)
 
     copied_files: list[str] = []
+    file_manifest: dict[str, dict[str, object]] = {}
     for src, dst, rel_name in copy_plan:
         safe_copy_file(src, dst)
         copied_files.append(rel_name)
+        raw_out = dst.read_bytes()
+        file_manifest[rel_name] = {
+            "bytes": len(raw_out),
+            "sha256": hashlib.sha256(raw_out).hexdigest(),
+        }
+
+    def _run_text(argv: list[str]) -> str:
+        try:
+            p = subprocess.run(
+                argv, cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            )
+            return p.stdout.strip() if p.returncode == 0 else ""
+        except OSError:
+            return ""
+
+    moon_home = Path(os.environ.get("MOON_HOME", str(Path.home() / ".moon")))
+    core_notice_path = moon_home / "lib" / "core" / "NOTICE"
+    core_notice_sha = ""
+    if core_notice_path.is_file():
+        core_notice_sha = hashlib.sha256(
+            core_notice_path.read_bytes().replace(b"\r\n", b"\n")
+        ).hexdigest()
+
+    manifest_obj = {
+        "schema_version": 1,
+        "version": read_release_version(root),
+        "git_commit": _run_text(["git", "rev-parse", "HEAD"]) or "unknown",
+        "git_dirty": bool(_run_text(["git", "status", "--porcelain", "--untracked-files=no"])),
+        "mode": mode,
+        "target": "js",
+        "build_command": cmd,
+        "moon_version_all": [
+            ln.strip()
+            for ln in _run_text(["moon", "version", "--all"]).splitlines()
+            if ln.strip()
+        ],
+        "moon_core_notice_sha256": core_notice_sha,
+        "files": file_manifest,
+        "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    manifest_dst = raw_dest_dir / "build-manifest.json"
+    validate_copy_target(manifest_dst)
+    with tempfile.NamedTemporaryFile(
+        dir=str(raw_dest_dir), prefix=".build-manifest.", suffix=".tmp", delete=False
+    ) as tfp:
+        tfp.write((json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        tfp.flush()
+        os.fsync(tfp.fileno())
+        tmp_manifest = Path(tfp.name)
+    try:
+        os.replace(tmp_manifest, manifest_dst)
+        _restore_windows_inherited_acl(manifest_dst)
+    finally:
+        tmp_manifest.unlink(missing_ok=True)
+    copied_files.append("build-manifest.json")
 
     return {
         "out_dir": str(dest_dir),
         "bundle_js": str(bundle_js.resolve()),
+        "build_manifest": str(manifest_dst.resolve()),
         "mode": mode,
         "bytes": bundle_js.stat().st_size,
         "files": copied_files,

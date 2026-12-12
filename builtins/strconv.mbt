@@ -287,6 +287,13 @@ fn scv_check_bit_range(
   Ok(val)
 }
 
+// Compatibility Note: `scv_parse_int_impl`, `scv_format_float`,
+// `scv_write_escaped_rune`, and `scv_unquote` in this file are independent
+// CueSmith implementations verified against CUE v0.12.1 / Go 1.23.4 `strconv`
+// behavior (arbitrary-precision `BigInt`/`Decimal` parsing, half-to-even decimal
+// rounding, and budgeted rune quoting/unquoting); Unicode classification uses
+// `scv_cat_c_ranges` and `scv_is_non_ascii_zs` derived from UCD 16.0.0 below.
+
 ///|
 fn scv_parse_int_impl(
   raw : String,
@@ -1688,6 +1695,10 @@ fn scv_is_graphic(cp : Int32) -> Bool {
 }
 
 ///|
+/// Non-ASCII Unicode 16.0.0 `General_Category=Zs` space separators (16 code
+/// points from UCD 16.0.0 `UnicodeData.txt`, Copyright © 1991-2026 Unicode,
+/// Inc., `SPDX-License-Identifier: Unicode-3.0`; see `NOTICE` and
+/// `LICENSES/Unicode-3.0.txt`).
 fn scv_is_non_ascii_zs(cp : Int32) -> Bool {
   cp == 0x00A0 ||
   cp == 0x1680 ||

@@ -23,6 +23,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.request
 import warnings
 import zipfile
 from dataclasses import dataclass, field
@@ -43,6 +44,8 @@ from legal_manifest import (  # noqa: E402
     REQUIRED_SOURCE_ATTRIBUTIONS,
     load_validated_license_bytes,
     load_validated_license_text,
+    read_release_version,
+    required_readme_license_urls,
     verify_metaschema_embedded_hashes,
     verify_notice_bytes,
 )
@@ -73,10 +76,12 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "builtins/net_time_regexp.mbt",
     "builtins/uuid.mbt",
     "builtins/math_struct.mbt",
+    "codec/json_schema_idna.mbt",
     "codec/json_schema_idna_tables.mbt",
     "codec/json_schema_metaschema.mbt",
     "codec/json_schema_wbtest.mbt",
     "codec/json_schema_test.mbt",
+    "cli/cli_test.mbt",
     "docs/architecture.md",
     "docs/assets/web-ide-compat.png",
     "docs/assets/web-ide-ide.png",
@@ -96,6 +101,7 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "scripts/bench.py",
     "scripts/build_cli.py",
     "scripts/build_studio.py",
+    "scripts/install_moonbit_pinned.py",
     "scripts/legal_manifest.py",
     "scripts/test_cli_native.py",
     "scripts/test_lsp_e2e.py",
@@ -140,10 +146,12 @@ REQUIRED_PKG_FILES = (
     "builtins/net_time_regexp.mbt",
     "builtins/uuid.mbt",
     "builtins/math_struct.mbt",
+    "codec/json_schema_idna.mbt",
     "codec/json_schema_idna_tables.mbt",
     "codec/json_schema_metaschema.mbt",
     "codec/json_schema_wbtest.mbt",
     "codec/json_schema_test.mbt",
+    "cli/cli_test.mbt",
     "modsys/modsys.mbt",
     "trim/trim.mbt",
     "compat/compat.mbt",
@@ -1093,7 +1101,7 @@ def _audit_readme_content(
     for req_url in REQUIRED_README_LICENSE_URLS:
         if req_url not in link_targets:
             res.fail(
-                f"{prefix}{readme_name} missing required license/notice link: {req_url}"
+                f"{prefix}{readme_name} missing required tag-pinned license/notice link: {req_url}"
             )
     for line_no, target in links:
         if not target:
@@ -1105,14 +1113,16 @@ def _audit_readme_content(
                 repo_prefix = "https://github.com/BigSaltyMan/cuesmith/"
                 if target.startswith(repo_prefix):
                     rest = target[len(repo_prefix) :].split("#", 1)[0].split("?", 1)[0]
-                    if rest.startswith("blob/master/"):
-                        rel = rest[len("blob/master/") :]
+                    m_blob = re.match(r"^blob/([^/]+)/(.+)$", rest)
+                    m_tree = re.match(r"^tree/([^/]+)/(.+)$", rest)
+                    if m_blob:
+                        rel = m_blob.group(2)
                         if rel and not (repo_root_for_links / rel).is_file():
                             res.fail(
                                 f"{prefix}{readme_name}:{line_no} links to missing repo file: {target}"
                             )
-                    elif rest.startswith("tree/master/"):
-                        rel = rest[len("tree/master/") :].rstrip("/")
+                    elif m_tree:
+                        rel = m_tree.group(2).rstrip("/")
                         if rel and not (repo_root_for_links / rel).is_dir():
                             res.fail(
                                 f"{prefix}{readme_name}:{line_no} links to missing repo directory: {target}"
@@ -2474,19 +2484,53 @@ def _build_synthetic_tar(
     return buf.getvalue()
 
 
+def audit_remote_release_urls(root: Path, version: str) -> AuditSectionResult:
+    """Verify published raw GitHub tag URLs for LICENSE, NOTICE, and LICENSES/*.txt match local bytes."""
+    res = AuditSectionResult(name="audit_5_remote_tag_legal_urls")
+    tag = f"v{version}"
+    checked: list[str] = []
+    for rel in ("LICENSE", "NOTICE", *REQUIRED_LICENSE_PATHS):
+        local_bytes = (root / rel).read_bytes()
+        raw_url = f"https://raw.githubusercontent.com/BigSaltyMan/cuesmith/{tag}/{rel}"
+        try:
+            req = urllib.request.Request(raw_url, headers={"User-Agent": "cuesmith-release-audit/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                if resp.status != 200:
+                    res.fail(f"remote tag URL returned HTTP {resp.status}: {raw_url}")
+                    continue
+                remote_bytes = resp.read()
+        except Exception as exc:
+            res.fail(f"failed to fetch remote tag URL {raw_url}: {exc}")
+            continue
+        if hashlib.sha256(remote_bytes).hexdigest() != hashlib.sha256(local_bytes).hexdigest():
+            res.fail(
+                f"remote tag payload mismatch for {raw_url}: "
+                f"remote sha256={hashlib.sha256(remote_bytes).hexdigest()} != "
+                f"local sha256={hashlib.sha256(local_bytes).hexdigest()}"
+            )
+            continue
+        checked.append(rel)
+    res.details["tag"] = tag
+    res.details["verified_files"] = checked
+    return res
+
+
 def _create_minimal_audit3_repo(root: Path, readme_en: str, readme_zh: str) -> None:
+    rel_ver = read_release_version(repo_root())
     (root / "moon.mod").write_text(
-        f'name = "{EXPECTED_MODULE_NAME}"\nversion = "0.1.0"\nlicense = "{EXPECTED_LICENSE}"\n',
+        f'name = "{EXPECTED_MODULE_NAME}"\nversion = "{rel_ver}"\nlicense = "{EXPECTED_LICENSE}"\n',
         encoding="utf-8",
         newline="\n",
     )
     (root / "cli").mkdir(parents=True, exist_ok=True)
     (root / "cli" / "cli.mbt").write_text(
-        'const VERSION = "cuesmith 0.1.0\\n"\n',
+        f'const VERSION = "cuesmith {rel_ver}\\n"\n',
         encoding="utf-8",
         newline="\n",
     )
-    (root / "CHANGELOG.md").write_text("## [0.1.0] - Unreleased\n", encoding="utf-8", newline="\n")
+    (root / "CHANGELOG.md").write_text(
+        f"## [{rel_ver}] - Unreleased\n", encoding="utf-8", newline="\n"
+    )
     (root / "LICENSE").write_bytes(_synthetic_legal_file_bytes("LICENSE"))
     (root / "LICENSES").mkdir(parents=True, exist_ok=True)
     for rel_lic, _, _ in REQUIRED_LICENSE_FILES:
@@ -3273,6 +3317,28 @@ def run_self_tests(*, json_output: bool = False) -> int:
         missing_symbol_notice = _synthetic_legal_file_bytes("NOTICE").replace(
             b"DRAFT2020_12_META_FORMAT_ASSERTION_JSON", b"OMITTED_SYMBOL"
         )
+        # Wrong-section fault: move `net_split_host_port` block from Section 5 to end of file
+        raw_notice_text = _synthetic_legal_file_bytes("NOTICE").decode("utf-8")
+        split_line = (
+            "  - `net_split_host_port` is adapted from Go 1.23.4 `src/net/ipsock.go`\n"
+            "    (`SplitHostPort`).\n"
+        )
+        assert split_line in raw_notice_text, "expected net_split_host_port block in NOTICE"
+        wrong_section_notice = (
+            raw_notice_text.replace(split_line, "", 1) + "\n" + split_line
+        ).encode("utf-8")
+        # Wrong-upstream-path fault in NOTICE
+        wrong_path_notice = _synthetic_legal_file_bytes("NOTICE").replace(
+            b"src/net/ipsock.go", b"src/net/wrong_path.go"
+        )
+        # Missing 2004 Sun fdlibm notice fault in NOTICE and math_struct.mbt
+        missing_2004_sun_notice = _synthetic_legal_file_bytes("NOTICE").replace(
+            b"Copyright (C) 2004 by Sun Microsystems, Inc.",
+            b"Copyright (C) 1993 by Sun Microsystems, Inc.",
+        )
+        missing_2004_sun_math = _synthetic_legal_file_bytes(
+            "builtins/math_struct.mbt"
+        ).replace(b"Copyright (C) 2004 by Sun Microsystems, Inc.", b"// omitted 2004 notice")
         giles_reintroduced_math = _synthetic_legal_file_bytes("builtins/math_struct.mbt") + (
             b"\nfn mth_giles_erfinv_init(x : Double) -> Double { x }\n"
         )
@@ -3283,9 +3349,10 @@ def run_self_tests(*, json_output: bool = False) -> int:
             "codec/json_schema_metaschema.mbt"
         ).replace(b'"Format vocabulary meta-schema for assertion results"', b'"Drifted title"', 1)
         ok_readme = "# CueSmith\n" + _synthetic_readme_legal_footer()
+        tag_ver = f"v{read_release_version(repo_root())}"
         missing_notice_url = ok_readme.replace(
+            f"https://github.com/BigSaltyMan/cuesmith/blob/{tag_ver}/NOTICE",
             "https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE",
-            "https://github.com/BigSaltyMan/cuesmith/blob/master/README.md",
         )
 
         # Baseline git archive TAR passes; single-fault truncations/deletions/README failures name file
@@ -3306,6 +3373,9 @@ def run_self_tests(*, json_output: bool = False) -> int:
             ("NOTICE", truncated_notice.encode("utf-8")),
             ("NOTICE", unicode_only_notice),
             ("NOTICE", missing_symbol_notice),
+            ("NOTICE", wrong_section_notice),
+            ("NOTICE", wrong_path_notice),
+            ("NOTICE", missing_2004_sun_notice),
             ("eval/regex_unicode.mbt", truncated_regex_ucd.encode("utf-8")),
             ("codec/json_schema_idna_tables.mbt", truncated_regex_ucd.encode("utf-8")),
             ("builtins/html_entities.mbt", b"// WHATWG\nlet x = 1\n"),
@@ -3316,15 +3386,22 @@ def run_self_tests(*, json_output: bool = False) -> int:
             ("builtins/uuid.mbt", b"// missing attribution\nlet x = 1\n"),
             ("builtins/math_struct.mbt", b"// missing attribution\nlet x = 1\n"),
             ("builtins/math_struct.mbt", missing_single_math_path),
+            ("builtins/math_struct.mbt", missing_2004_sun_math),
             ("builtins/math_struct.mbt", giles_reintroduced_math),
+            ("codec/json_schema_idna.mbt", b"// missing attribution\nlet x = 1\n"),
             ("codec/json_schema_metaschema.mbt", b"// JSON Schema\nlet x = 1\n"),
             ("codec/json_schema_metaschema.mbt", drifted_metaschema_json),
             ("codec/json_schema_wbtest.mbt", b"// missing attribution\nlet x = 1\n"),
             ("codec/json_schema_test.mbt", b"// missing attribution\nlet x = 1\n"),
+            ("cli/cli_test.mbt", b"// missing attribution\nlet x = 1\n"),
+        )
+        git_only_faults: tuple[tuple[str, bytes], ...] = (
+            ("scripts/test_cli_native.py", b"# missing attribution\n"),
         )
 
         for rel_path, bad_bytes in (
             *common_faults,
+            *git_only_faults,
             ("README.zh-CN.md", missing_notice_url.encode("utf-8")),
         ):
             fault_tar = _build_synthetic_tar(
@@ -3500,6 +3577,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Emit machine-readable JSON audit report to stdout.",
     )
     parser.add_argument(
+        "--verify-remote",
+        action="store_true",
+        help="Fetch live raw GitHub tag URLs (v<version>) and verify byte-for-byte SHA-256 match with LICENSE, NOTICE, and LICENSES/*.txt.",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in self-tests for archive symlink rejection, isolated packaging, link parsing, and NUL git paths.",
@@ -3522,6 +3604,8 @@ def main(argv: list[str] | None = None) -> int:
     audit_4 = audit_fmt_and_mbti_drift(root, allow_dirty=args.allow_dirty)
 
     results = [audit_1, audit_2, audit_3, audit_4]
+    if args.verify_remote:
+        results.append(audit_remote_release_urls(root, version or read_release_version(root)))
     elapsed = time.monotonic() - t0
     overall_ok = all(r.passed for r in results)
 

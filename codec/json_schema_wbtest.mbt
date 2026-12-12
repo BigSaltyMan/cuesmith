@@ -1,3 +1,19 @@
+// Third-Party Test Vectors & Fixtures Notice (`SPDX-License-Identifier: MIT`):
+// This whitebox test file incorporates test vectors and adapted fixtures from
+// the official JSON Schema Test Suite
+// (`https://github.com/json-schema-org/JSON-Schema-Test-Suite`, pinned commit
+// `55719286`, Copyright (c) 2012 Julian Berman, licensed under the MIT License;
+// see `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`), specifically:
+// - `tests/draft2020-12/optional/format/hostname.json` (58 verbatim vectors)
+// - `tests/draft2020-12/optional/format/idn-hostname.json` (92 verbatim vectors)
+// - `tests/draft2020-12/optional/format/idn-email.json` (18 verbatim vectors)
+// - `tests/draft2020-12/ref.json` (URN `urn:uuid:deadbeef-1234-ff00-00ff-4321feebdaed` URI-resolution case)
+// - `remotes/draft2020-12/metaschema-no-validation.json` and
+//   `remotes/draft2020-12/metaschema-optional-vocabulary.json` (adapted fixtures)
+// Distributed in Git source and Mooncakes `.zip` test files (not compiled into
+// release CLI binaries or Web IDE JS bundles). All remaining test code is
+// licensed under Apache-2.0.
+
 ///|
 fn count_total_scope_entries(scopes : Array[LocalDefScope]) -> Int32 {
   let mut total = 0
@@ -581,6 +597,9 @@ test "Wave 7 offline $schema resolution, Draft2020VocabSet defaults, cycle detec
     def07.content,
   )
 
+  // Adapted from JSON-Schema-Test-Suite@55719286 (`remotes/draft2020-12/metaschema-no-validation.json`
+  // and `remotes/draft2020-12/metaschema-optional-vocabulary.json`; Copyright (c)
+  // 2012 Julian Berman, MIT; see `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`).
   let no_val_meta =
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",

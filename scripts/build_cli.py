@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import datetime
+import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,7 +21,13 @@ import time
 import unittest.mock
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from legal_manifest import read_release_version  # noqa: E402
 
 
 def repo_root() -> Path:
@@ -341,6 +351,7 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
                                 os.fsync(tmp_file.fileno())
                         validate_copy_target(dst)
                         os.replace(staged_path, dst)
+                        _restore_windows_inherited_acl(dst)
                     finally:
                         try:
                             staged_path.unlink(missing_ok=True)
@@ -410,7 +421,299 @@ def safe_copy_executable(src: Path, dst: Path) -> Path:
     return abs_dst.resolve()
 
 
-def build_cli(debug: bool = False, out_path: Path | str | None = None) -> Path:
+def _restore_windows_inherited_acl(dst: Path) -> None:
+    """Clear protected staging-dir ACL on Windows so `dst` inherits `dst.parent`'s DACL."""
+    if os.name != "nt":
+        return
+    from ctypes import wintypes
+
+    SE_FILE_OBJECT = 1
+    DACL_SECURITY_INFORMATION = 0x00000004
+    UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
+    ACL_REVISION = 2
+
+    advapi32 = ctypes.WinDLL("advapi32")
+    acl_buf = ctypes.create_string_buffer(8)
+    advapi32.InitializeAcl.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
+    advapi32.InitializeAcl.restype = wintypes.BOOL
+    if not advapi32.InitializeAcl(acl_buf, 8, ACL_REVISION):
+        raise SystemExit(f"failed to initialize empty ACL for {dst}")
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    rc = advapi32.SetNamedSecurityInfoW(
+        str(dst),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        acl_buf,
+        None,
+    )
+    if rc != 0:
+        raise SystemExit(
+            f"failed to restore inherited Windows ACL on {dst} (WinError {rc})"
+        )
+
+
+def _detect_host_platform() -> str:
+    sys_name = platform.system().lower()
+    mach = platform.machine().lower()
+    if sys_name == "windows":
+        if mach in ("amd64", "x86_64", "x64"):
+            return "windows-x86_64"
+    elif sys_name == "linux":
+        if mach in ("x86_64", "amd64"):
+            return "linux-x86_64"
+        if mach in ("aarch64", "arm64"):
+            return "linux-arm64"
+    elif sys_name == "darwin":
+        if mach in ("arm64", "aarch64"):
+            return "macos-arm64"
+    return f"{sys_name}-{mach}"
+
+
+def _parse_pe_imports(data: bytes) -> list[str]:
+    """Pure-Python PE/PE32+ import DLL name extractor (zero external tools)."""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return []
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return []
+    num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    if opt_off + opt_size > len(data) or opt_size < 2:
+        return []
+    opt_magic = struct.unpack_from("<H", data, opt_off)[0]
+    dd_off = opt_off + (112 if opt_magic == 0x20B else 96)
+    if dd_off + 16 > opt_off + opt_size:
+        return []
+    import_rva, _import_size = struct.unpack_from("<II", data, dd_off + 8)
+    if import_rva == 0:
+        return []
+
+    sec_off = opt_off + opt_size
+    sections: list[tuple[int, int, int, int]] = []
+    for i in range(num_sections):
+        off = sec_off + i * 40
+        if off + 40 > len(data):
+            break
+        vsize, va, raw_size, raw_ptr = struct.unpack_from("<IIII", data, off + 8)
+        sections.append((va, max(vsize, raw_size), raw_ptr, raw_size))
+
+    def rva_to_off(rva: int) -> int | None:
+        for va, span, raw_ptr, raw_size in sections:
+            if va <= rva < va + span:
+                delta = rva - va
+                if delta < raw_size:
+                    return raw_ptr + delta
+        return None
+
+    imp_off = rva_to_off(import_rva)
+    if imp_off is None:
+        return []
+    dlls: list[str] = []
+    while imp_off + 20 <= len(data):
+        ilt, _ts, _fwd, name_rva, iat = struct.unpack_from("<IIIII", data, imp_off)
+        if ilt == 0 and name_rva == 0 and iat == 0:
+            break
+        name_off = rva_to_off(name_rva)
+        if name_off is not None:
+            end = data.find(b"\x00", name_off, min(len(data), name_off + 256))
+            if end > name_off:
+                dlls.append(data[name_off:end].decode("ascii", errors="replace"))
+        imp_off += 20
+    return sorted(set(dlls))
+
+
+def inspect_native_binary_header(data: bytes, expected_platform: str) -> str:
+    """Validate executable magic & machine architecture; return format tag or raise SystemExit."""
+    if expected_platform == "windows-x86_64":
+        if len(data) < 0x40 or data[:2] != b"MZ":
+            raise SystemExit("windows-x86_64 binary missing MZ header")
+        pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+        if pe_off + 6 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+            raise SystemExit("windows-x86_64 binary missing PE signature")
+        machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+        if machine != 0x8664:
+            raise SystemExit(
+                f"windows-x86_64 binary has unexpected PE machine 0x{machine:04x} (expected 0x8664)"
+            )
+        return "pe-x86_64"
+    if expected_platform in ("linux-x86_64", "linux-arm64"):
+        if len(data) < 20 or data[:4] != b"\x7fELF" or data[4] != 2:
+            raise SystemExit(f"{expected_platform} binary missing 64-bit ELF header")
+        endian = "<" if data[5] == 1 else ">"
+        e_machine = struct.unpack_from(f"{endian}H", data, 18)[0]
+        want = 62 if expected_platform == "linux-x86_64" else 183
+        if e_machine != want:
+            raise SystemExit(
+                f"{expected_platform} binary has unexpected ELF e_machine {e_machine} (expected {want})"
+            )
+        return "elf-x86_64" if want == 62 else "elf-arm64"
+    if expected_platform == "macos-arm64":
+        if len(data) < 8:
+            raise SystemExit("macos-arm64 binary too short for Mach-O header")
+        magic_le = struct.unpack_from("<I", data, 0)[0]
+        magic_be = struct.unpack_from(">I", data, 0)[0]
+        if magic_le == 0xFEEDFACF:
+            cputype = struct.unpack_from("<I", data, 4)[0]
+            if cputype != 0x0100000C:
+                raise SystemExit(
+                    f"macos-arm64 Mach-O has unexpected cputype 0x{cputype:08x} (expected 0x0100000c)"
+                )
+            return "macho-arm64"
+        if magic_be == 0xCAFEBABE:
+            return "macho-fat"
+        raise SystemExit(f"macos-arm64 binary missing 64-bit Mach-O magic (got 0x{magic_le:08x})")
+    raise SystemExit(f"unsupported platform for binary inspection: {expected_platform!r}")
+
+
+def _collect_build_manifest(
+    root: Path,
+    binary_path: Path,
+    *,
+    mode: str,
+    build_cmd: list[str],
+) -> dict[str, Any]:
+    plat = _detect_host_platform()
+    raw = binary_path.read_bytes()
+    bin_format = inspect_native_binary_header(raw, plat)
+    bin_sha256 = hashlib.sha256(raw).hexdigest()
+
+    def _run_text(argv: list[str]) -> str:
+        try:
+            p = subprocess.run(
+                argv, cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            )
+            return p.stdout.strip() if p.returncode == 0 else ""
+        except OSError:
+            return ""
+
+    git_commit = _run_text(["git", "rev-parse", "HEAD"]) or "unknown"
+    git_dirty = bool(_run_text(["git", "status", "--porcelain", "--untracked-files=no"]))
+    moon_ver_all = [ln.strip() for ln in _run_text(["moon", "version", "--all"]).splitlines() if ln.strip()]
+
+    moon_home = Path(os.environ.get("MOON_HOME", str(Path.home() / ".moon")))
+    core_notice_path = moon_home / "lib" / "core" / "NOTICE"
+    core_notice_sha = ""
+    if core_notice_path.is_file():
+        core_notice_sha = hashlib.sha256(
+            core_notice_path.read_bytes().replace(b"\r\n", b"\n")
+        ).hexdigest()
+
+    dynamic_imports: list[str] = []
+    crt_mode = "unknown"
+    c_compiler = "unknown"
+    tinycc_linked = False
+    if plat == "windows-x86_64":
+        dynamic_imports = _parse_pe_imports(raw)
+        obj_dir = root / "_build" / "native" / mode / "build"
+        default_libs: set[str] = set()
+        if obj_dir.is_dir():
+            for obj in obj_dir.rglob("*.obj"):
+                try:
+                    ob = obj.read_bytes()
+                except OSError:
+                    continue
+                for m in re.findall(rb'/DEFAULTLIB:"([^"]+)"', ob):
+                    default_libs.add(m.decode("ascii", errors="replace"))
+        if any(lib.upper() in ("LIBCMT", "LIBCMT.LIB") for lib in default_libs):
+            crt_mode = "msvc-static-libcmt (/MT)"
+        elif any(lib.upper() in ("MSVCRT", "MSVCRT.LIB") for lib in default_libs):
+            crt_mode = "msvc-dynamic-msvcrt (/MD)"
+        else:
+            crt_mode = "windows-native"
+        c_compiler = _run_text(["cl"])
+        if c_compiler:
+            c_compiler = c_compiler.splitlines()[0]
+        else:
+            msvc_dir = Path(r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC")
+            if msvc_dir.is_dir():
+                vers = sorted(p.name for p in msvc_dir.iterdir() if p.is_dir())
+                if vers:
+                    c_compiler = f"MSVC {vers[-1]}"
+        tinycc_linked = any("tcc" in dll.lower() for dll in dynamic_imports)
+    elif plat.startswith("linux-"):
+        crt_mode = "system-dynamic-libc"
+        c_compiler = (_run_text(["cc", "--version"]).splitlines() or ["unknown"])[0]
+        relf = _run_text(["readelf", "-d", str(binary_path)])
+        dynamic_imports = sorted(set(re.findall(r"Shared library:\s*\[([^\]]+)\]", relf)))
+        tinycc_linked = any("libtcc" in lib.lower() for lib in dynamic_imports)
+    elif plat == "macos-arm64":
+        crt_mode = "system-dynamic-libSystem"
+        c_compiler = (_run_text(["cc", "--version"]).splitlines() or ["unknown"])[0]
+        otool = _run_text(["otool", "-L", str(binary_path)])
+        dynamic_imports = sorted(
+            set(
+                ln.strip().split(" ", 1)[0]
+                for ln in otool.splitlines()[1:]
+                if ln.strip()
+            )
+        )
+        tinycc_linked = any("libtcc" in lib.lower() for lib in dynamic_imports)
+
+    if tinycc_linked:
+        raise SystemExit(
+            f"refusing to emit release manifest: TinyCC runtime detected in dynamic imports: {dynamic_imports}"
+        )
+
+    return {
+        "schema_version": 1,
+        "version": read_release_version(root),
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "mode": mode,
+        "target": "native",
+        "platform": plat,
+        "binary_name": binary_path.name,
+        "binary_sha256": bin_sha256,
+        "binary_size": len(raw),
+        "binary_format": bin_format,
+        "build_command": build_cmd,
+        "moon_version_all": moon_ver_all,
+        "moon_core_notice_sha256": core_notice_sha,
+        "c_compiler": c_compiler,
+        "link_inputs": {
+            "crt_mode": crt_mode,
+            "dynamic_imports": dynamic_imports,
+            "tinycc_lgpl_linked": False,
+        },
+        "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
+def _write_manifest_atomic(manifest_path: Path, data: dict[str, Any]) -> None:
+    payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(manifest_path.parent), prefix=f".{manifest_path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(payload)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, manifest_path)
+        _restore_windows_inherited_acl(manifest_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def build_cli(
+    debug: bool = False,
+    out_path: Path | str | None = None,
+    manifest_out: Path | str | None = None,
+) -> Path:
     validated_out: Path | None = None
     if out_path is not None:
         validated_out = validate_out_path(out_path)
@@ -470,11 +773,20 @@ def build_cli(debug: bool = False, out_path: Path | str | None = None) -> Path:
 
     resolved = produced_bin.resolve()
     if validated_out is not None:
-        return safe_copy_executable(resolved, validated_out)
-    if os.name != "nt" and resolved != target_bin.resolve():
-        return safe_copy_executable(resolved, target_bin)
+        final_bin = safe_copy_executable(resolved, validated_out)
+    elif os.name != "nt" and resolved != target_bin.resolve():
+        final_bin = safe_copy_executable(resolved, target_bin)
+    else:
+        final_bin = resolved
 
-    return resolved
+    manifest_path = (
+        Path(manifest_out)
+        if manifest_out is not None
+        else Path(f"{final_bin}.build-manifest.json")
+    )
+    manifest_data = _collect_build_manifest(root, final_bin, mode=mode, build_cmd=cmd)
+    _write_manifest_atomic(manifest_path, manifest_data)
+    return final_bin
 
 
 def _expect_system_exit(fn, *args, **kwargs) -> str:

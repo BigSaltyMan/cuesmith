@@ -1,21 +1,33 @@
 #!/usr/bin/env python3
-"""Shared third-party license, NOTICE, and source-attribution manifest for CueSmith.
+"""Shared third-party license, NOTICE, pinned-toolchain, and attribution manifest.
 
-Imported by `build_studio.py`, `test_studio.py`, `package_release.py`, and
-`release_audit.py` so every distribution path enforces the exact same
-verbatim license inventory, NOTICE mappings, and source-file attributions.
+Imported by `build_cli.py`, `build_studio.py`, `test_studio.py`,
+`package_release.py`, and `release_audit.py` so every distribution path enforces
+the exact same license inventory, section-scoped NOTICE mappings, pinned
+toolchain metadata, and source-file attributions.
 """
 
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 
 APACHE_LICENSE_SHA256 = (
     "560bf421eb92972125b70ae32f55774c583d656d699c1286c94723b8426983a0"
 )
 
-# Exhaustive, exact inventory of LF-only verbatim files in LICENSES/.
+# Pinned MoonBit toolchain used for reproducible release CLI and Web IDE builds.
+PINNED_MOONBIT_VERSION = "1.0.0-rc1+3c0520448"
+PINNED_MOONBIT_ARCHIVE_SHA256: dict[str, str] = {
+    "linux-x86_64": "113527a9037fe12e463e6ac1e7698116bf703730243096328e4ac7e2774307c0",
+    "linux-aarch64": "258cbac118ab59c45fc3b419b6984d2b25cdeab43dd821f3d4cb1d2f671c16d2",
+    "darwin-aarch64": "c0d96efba88ba40f59c0e08fb97dd4a8a44e09c17591536817aea4873351394a",
+    "windows-x86_64": "6f2d0b32a2327decbcee14b39bd037c831ab055b6faf5bb9d1afe5db28fda0ab",
+    "core": "a3f7d82f1195e28ad9aad7b9b8b4cbca490cbf8146b306a376ea3beba4173751",
+}
+
+# Exhaustive, exact inventory of LF-only third-party license/notice files in LICENSES/.
 # Format: (relative_path, expected_sha256, human_label)
 REQUIRED_LICENSE_FILES: tuple[tuple[str, str, str], ...] = (
     (
@@ -46,7 +58,12 @@ REQUIRED_LICENSE_FILES: tuple[tuple[str, str, str], ...] = (
     (
         "LICENSES/fdlibm-Sun.txt",
         "1fad26590385d93b00c0d91989ee71cd1c91c74a126485f1b4f0bb44f7a32354",
-        "Sun fdlibm",
+        "Sun fdlibm (1993)",
+    ),
+    (
+        "LICENSES/fdlibm-Sun-2004.txt",
+        "e288ea1b559cffc33e788a2c8d7eddb78df101c298f06986986865d2090046cc",
+        "Sun fdlibm (2004)",
     ),
     (
         "LICENSES/Cephes-Moshier.txt",
@@ -155,113 +172,292 @@ REQUIRED_LICENSE_PATHS: tuple[str, ...] = tuple(
 
 LEGAL_BUNDLE_ASSETS: tuple[str, ...] = ("LICENSE", "NOTICE", *REQUIRED_LICENSE_PATHS)
 
-REQUIRED_README_LICENSE_URLS: tuple[str, ...] = (
-    "https://github.com/BigSaltyMan/cuesmith/blob/master/LICENSE",
-    "https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE",
-    *(
-        f"https://github.com/BigSaltyMan/cuesmith/blob/master/{rel}"
-        for rel in REQUIRED_LICENSE_PATHS
+
+def default_repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def read_release_version(root: Path | None = None) -> str:
+    base = (root or default_repo_root()).resolve()
+    text = (base / "moon.mod").read_text(encoding="utf-8")
+    m = re.search(r'^\s*version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    if not m:
+        raise ValueError(f"could not parse version from {base / 'moon.mod'}")
+    return m.group(1)
+
+
+def required_readme_license_urls(version: str | None = None) -> tuple[str, ...]:
+    ver = version or read_release_version()
+    tag = f"v{ver}"
+    return (
+        f"https://github.com/BigSaltyMan/cuesmith/blob/{tag}/LICENSE",
+        f"https://github.com/BigSaltyMan/cuesmith/blob/{tag}/NOTICE",
+        *(
+            f"https://github.com/BigSaltyMan/cuesmith/blob/{tag}/{rel}"
+            for rel in REQUIRED_LICENSE_PATHS
+        ),
+    )
+
+
+REQUIRED_README_LICENSE_URLS: tuple[str, ...] = required_readme_license_urls()
+
+# Structured, section-scoped NOTICE verification rules.
+# Format: (section_id, human_title, required_markers, required_license_files)
+# Section "0" is the preamble before Section 1; Sections "1".."11" are numbered
+# headings delimited by `====...====\nN. <title>\n====...====`.
+REQUIRED_NOTICE_SECTIONS: tuple[
+    tuple[str, str, tuple[str, ...], tuple[str, ...]], ...
+] = (
+    (
+        "0",
+        "Preamble",
+        ("CueSmith (BigSaltyMan/cuesmith)", "Apache License, Version 2.0"),
+        (),
+    ),
+    (
+        "1",
+        "Unicode Character Database (UCD) 16.0.0",
+        (
+            "eval/regex_unicode.mbt",
+            "builtins/strings.mbt",
+            "str_lower_ranges",
+            "str_upper_ranges",
+            "str_char_to_title",
+            "str_is_space",
+            "builtins/strconv.mbt",
+            "scv_cat_c_ranges",
+            "scv_is_non_ascii_zs",
+            "codec/json_schema_idna_tables.mbt",
+            "https://www.unicode.org/Public/16.0.0/ucd/CaseFolding.txt",
+            "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb",
+            "https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt",
+            "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
+            "https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt",
+            "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039",
+            "https://www.unicode.org/Public/16.0.0/ucd/PropList.txt",
+            "53d614508e2a0b2305a8aa21cd60d993de9326cdf65993660dfcce4503548583",
+            "https://www.unicode.org/Public/idna/16.0.0/IdnaMappingTable.txt",
+            "6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c",
+            "https://www.unicode.org/Public/16.0.0/ucd/CompositionExclusions.txt",
+            "89e83cf9cc8bef6c1f8bf77e42cf6f0341dfa42e66261f4dbe9b492e7a23c8ee",
+            "https://www.unicode.org/Public/16.0.0/ucd/extracted/DerivedJoiningType.txt",
+            "6bd08b97da66b70ccfdab105a352de2984e02625239ec5695422c99b33d854f0",
+            "https://www.unicode.org/Public/16.0.0/ucd/extracted/DerivedBidiClass.txt",
+            "71ed943a49c58568d8d92e80ecc2ba2f06e62aee9c8ebb0e6e8bd2c3ed8b180e",
+            "LICENSES/Unicode-3.0.txt",
+        ),
+        ("LICENSES/Unicode-3.0.txt",),
+    ),
+    (
+        "2",
+        "WHATWG HTML Living Standard",
+        (
+            "builtins/html_entities.mbt",
+            "builtins/html.mbt",
+            "html_win1252_table",
+            "#numeric-character-reference-end-state",
+            "Copyright \u00a9 WHATWG (Apple, Google, Mozilla, Microsoft).",
+            "LICENSES/WHATWG-BSD-3-Clause.txt",
+        ),
+        ("LICENSES/WHATWG-BSD-3-Clause.txt",),
+    ),
+    (
+        "3",
+        "JSON Schema Official Meta-Schemas",
+        (
+            "codec/json_schema_metaschema.mbt",
+            *(
+                f"`{const}`: `{rel}` @ `{sha}`\n    (SHA-256: {digest})"
+                for const, sha, rel, digest in METASCHEMA_PROVENANCE
+            ),
+            "Copyright (c) 2022 JSON Schema Specification Authors",
+            "LICENSES/JSON-Schema-BSD-3-Clause.txt",
+        ),
+        ("LICENSES/JSON-Schema-BSD-3-Clause.txt",),
+    ),
+    (
+        "4",
+        "JSON Schema Test Suite Vectors & Fixtures",
+        (
+            "codec/json_schema_wbtest.mbt",
+            "codec/json_schema_test.mbt",
+            "cli/cli_test.mbt",
+            "scripts/test_cli_native.py",
+            "55719286",
+            "tests/draft2020-12/optional/format/hostname.json",
+            "tests/draft2020-12/optional/format/idn-hostname.json",
+            "tests/draft2020-12/optional/format/idn-email.json",
+            "tests/draft2020-12/vocabulary.json",
+            "remotes/draft2020-12/metaschema-no-validation.json",
+            "remotes/draft2020-12/metaschema-optional-vocabulary.json",
+            "tests/draft2020-12/ref.json",
+            "tests/draft2020-12/unevaluatedItems.json",
+            "remotes/draft7/subSchemas.json",
+            "remotes/draft2020-12/tree.json",
+            "tests/draft2020-12/dynamicRef.json",
+            "remotes/draft2020-12/extendible-dynamic-ref.json",
+            "remotes/draft2020-12/detached-dynamicref.json",
+            "tests/draft2020-12/refRemote.json",
+            "remotes/draft2020-12/different-id-ref-string.json",
+            "remotes/draft2020-12/nested/foo-ref-string.json",
+            "remotes/draft2020-12/nested-absolute-ref-to-string.json",
+            "Copyright (c) 2012 Julian Berman",
+            "LICENSES/JSON-Schema-Test-Suite-MIT.txt",
+        ),
+        ("LICENSES/JSON-Schema-Test-Suite-MIT.txt",),
+    ),
+    (
+        "5",
+        "Go Standard Library Derived Implementations",
+        (
+            "builtins/html.mbt",
+            "html_unescape_entity",
+            "src/html/escape.go",
+            "builtins/net_time_regexp.mbt",
+            "net_split_host_port",
+            "src/net/ipsock.go",
+            "net_should_escape_url",
+            "net_url_unescape_bytes",
+            "net_check_url_escapes",
+            "net_validate_url",
+            "src/net/url/url.go",
+            "tm_fmt_frac",
+            "tm_format_duration",
+            "src/time/time.go",
+            "builtins/math_struct.mbt",
+            "mth_ln",
+            "src/math/log.go",
+            "mth_exp",
+            "src/math/exp.go",
+            "mth_jacobi",
+            "src/math/big/int.go",
+            "mth_frexp",
+            "src/math/frexp.go",
+            "mth_ilogb_int",
+            "src/math/logb.go",
+            "mth_mod",
+            "src/math/mod.go",
+            "mth_remainder",
+            "src/math/remainder.go",
+            "mth_erf",
+            "mth_erfc",
+            "src/math/erf.go",
+            "mth_gamma_stirling",
+            "mth_gamma_pos",
+            "src/math/gamma.go",
+            "bigint_js.mbt",
+            "Copyright (c) 2009 The Go Authors. All rights reserved.",
+            "LICENSES/Go-BSD-3-Clause.txt",
+        ),
+        ("LICENSES/Go-BSD-3-Clause.txt",),
+    ),
+    (
+        "6",
+        "Sun Microsystems fdlibm Notices",
+        (
+            "builtins/math_struct.mbt",
+            "mth_ln",
+            "e_log.c",
+            "mth_exp",
+            "e_exp.c",
+            "s_erf.c",
+            "e_remainder.c",
+            "Copyright (C) 1993 by Sun Microsystems, Inc.",
+            "Copyright (C) 2004 by Sun Microsystems, Inc.",
+            "LICENSES/fdlibm-Sun.txt",
+            "LICENSES/fdlibm-Sun-2004.txt",
+        ),
+        ("LICENSES/fdlibm-Sun.txt", "LICENSES/fdlibm-Sun-2004.txt"),
+    ),
+    (
+        "7",
+        "Cephes Math Library Release 2.8",
+        (
+            "builtins/math_struct.mbt",
+            "mth_gamma_stirling",
+            "mth_gamma_pos",
+            "mth_gamma",
+            "gamma.c",
+            "Copyright 1984, 1987, 1989, 1992, 2000 by Stephen L. Moshier",
+            "LICENSES/Cephes-Moshier.txt",
+        ),
+        ("LICENSES/Cephes-Moshier.txt",),
+    ),
+    (
+        "8",
+        "MoonBit Standard Library & Ryu",
+        (
+            "moonbitlang/core",
+            PINNED_MOONBIT_VERSION,
+            "bigint_wide.mbt",
+            "bigint_js.mbt",
+            "double_ryu_nonjs.mbt",
+            "Copyright 2018 Ulf Adams",
+            "https://github.com/ulfjack/ryu",
+            "https://github.com/dtolnay/ryu",
+            "LICENSES/MoonBit-Core-NOTICE.txt",
+        ),
+        ("LICENSES/MoonBit-Core-NOTICE.txt",),
+    ),
+    (
+        "9",
+        "MoonBit Native Runtime & Platform Runtime Components",
+        (
+            PINNED_MOONBIT_VERSION,
+            "Copyright 2021 The simdutf authors",
+            "LICENSES/simdutf-MIT.txt",
+            "Copyright (C) 2012-2024 Free Software Foundation, Inc.",
+            "libbacktrace",
+            "LICENSES/libbacktrace-BSD-3-Clause.txt",
+            "Copyright (c) 2018-2021 Microsoft Corporation, Daan Leijen",
+            "mimalloc",
+            "LICENSES/mimalloc-MIT.txt",
+            "libcmt.lib",
+            '/DEFAULTLIB:"LIBCMT"',
+            "Microsoft Visual C++",
+            "dbghelp.dll",
+            "TinyCC",
+        ),
+        (
+            "LICENSES/simdutf-MIT.txt",
+            "LICENSES/libbacktrace-BSD-3-Clause.txt",
+            "LICENSES/mimalloc-MIT.txt",
+        ),
+    ),
+    (
+        "10",
+        "Google UUID",
+        (
+            "builtins/uuid.mbt",
+            "uuid_parse_bytes",
+            "https://github.com/google/uuid/blob/v1.6.0/uuid.go",
+            "Copyright (c) 2009,2014 Google Inc. All rights reserved.",
+            "LICENSES/Google-UUID-BSD-3-Clause.txt",
+        ),
+        ("LICENSES/Google-UUID-BSD-3-Clause.txt",),
+    ),
+    (
+        "11",
+        "Public-Domain & Open-Standard Algorithm Provenance Notes",
+        (
+            "tm_days_from_civil",
+            "tm_civil_from_days",
+            "howardhinnant.github.io",
+            "codec/json_schema_idna.mbt",
+            "RFC 3492",
+        ),
+        (),
     ),
 )
 
-# Exhaustive required attribution markers in NOTICE (every file, symbol,
-# pinned upstream SHA, and license path). Deleting any single mapping fails audit.
-REQUIRED_NOTICE_MARKERS: tuple[str, ...] = (
-    "CueSmith (BigSaltyMan/cuesmith)",
-    "Apache License, Version 2.0",
-    # 1. Unicode UCD 16.0.0
-    "eval/regex_unicode.mbt",
-    "builtins/strings.mbt",
-    "str_lower_ranges",
-    "str_upper_ranges",
-    "builtins/strconv.mbt",
-    "scv_cat_c_ranges",
-    "codec/json_schema_idna_tables.mbt",
-    "https://www.unicode.org/Public/16.0.0/ucd/CaseFolding.txt",
-    "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb",
-    "https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt",
-    "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
-    "https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt",
-    "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039",
-    "6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c",
-    "757d4785772d5e8050131e6e72bf4f275a1a6539aa3b25a34be40f08b90f9430",
-    # 2. WHATWG
-    "builtins/html_entities.mbt",
-    "builtins/html.mbt",
-    "html_win1252_table",
-    "#numeric-character-reference-end-state",
-    "Copyright \u00a9 WHATWG (Apple, Google, Mozilla, Microsoft).",
-    # 3. JSON Schema Official Meta-Schemas (all 10 exact symbol+path+SHA+digest mappings)
-    "codec/json_schema_metaschema.mbt",
-    *(
-        f"`{const}`: `{rel}` @ `{sha}`\n    (SHA-256: {digest})"
-        for const, sha, rel, digest in METASCHEMA_PROVENANCE
-    ),
-    "Copyright (c) 2022 JSON Schema Specification Authors",
-    # 4. JSON Schema Test Suite (168 format vectors + vocabulary fixtures)
-    "codec/json_schema_wbtest.mbt",
-    "codec/json_schema_test.mbt",
-    "55719286",
-    "tests/draft2020-12/optional/format/hostname.json",
-    "tests/draft2020-12/optional/format/idn-hostname.json",
-    "tests/draft2020-12/optional/format/idn-email.json",
-    "tests/draft2020-12/vocabulary.json",
-    "remotes/draft2020-12/metaschema-no-validation.json",
-    "remotes/draft2020-12/metaschema-optional-vocabulary.json",
-    "tests/draft2020-12/ref.json",
-    "tests/draft2020-12/unevaluatedItems.json",
-    "Copyright (c) 2012 Julian Berman",
-    # 5-7. Go stdlib, Sun fdlibm, Cephes
-    "html_unescape_entity",
-    "src/html/escape.go",
-    "builtins/net_time_regexp.mbt",
-    "net_split_host_port",
-    "src/net/ipsock.go",
-    "net_should_escape_url",
-    "src/net/url/url.go",
-    "builtins/math_struct.mbt",
-    "mth_jacobi",
-    "src/math/big/int.go",
-    "mth_frexp",
-    "src/math/frexp.go",
-    "mth_ilogb_int",
-    "src/math/logb.go",
-    "mth_mod",
-    "src/math/mod.go",
-    "mth_remainder",
-    "src/math/remainder.go",
-    "e_remainder.c",
-    "mth_erf",
-    "mth_erfc",
-    "src/math/erf.go",
-    "mth_gamma_stirling",
-    "mth_gamma_pos",
-    "src/math/gamma.go",
-    "Copyright 2009 The Go Authors.",
-    "Copyright (C) 1993 by Sun Microsystems, Inc.",
-    "Copyright 1984, 1987, 1989, 1992, 2000 by Stephen L. Moshier",
-    # 8. MoonBit Core & Ryu
-    "moonbitlang/core",
-    "double_ryu_nonjs.mbt",
-    "Copyright 2018 Ulf Adams",
-    "https://github.com/ulfjack/ryu",
-    "https://github.com/dtolnay/ryu",
-    # 9. Native runtime components
-    "Copyright 2021 The simdutf authors",
-    "Copyright (C) 2012-2024 Free Software Foundation, Inc.",
-    "libbacktrace",
-    "Copyright (c) 2018-2021 Microsoft Corporation, Daan Leijen",
-    "mimalloc",
-    # 10. Google UUID v1.6.0
-    "builtins/uuid.mbt",
-    "uuid_parse_bytes",
-    "https://github.com/google/uuid/blob/v1.6.0/uuid.go",
-    "Copyright (c) 2009,2014 Google Inc. All rights reserved.",
-    # License file cross-references
-    *REQUIRED_LICENSE_PATHS,
+# Flattened markers retained for backwards-compatible imports.
+REQUIRED_NOTICE_MARKERS: tuple[str, ...] = tuple(
+    marker
+    for _, _, markers, _ in REQUIRED_NOTICE_SECTIONS
+    for marker in markers
 )
 
-# Source files carrying third-party data/code that MUST carry attribution notices.
+# Source files carrying third-party data/code/fixtures that MUST carry attribution notices.
 # Tuple fields:
 #   (rel_path, header_only, required_markers, verbatim_license_rel_or_None, forbidden_markers)
 REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
@@ -320,8 +516,11 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
         "builtins/strings.mbt",
         False,
         (
+            "str_is_space",
+            "PropList.txt",
             "str_lower_ranges",
             "str_upper_ranges",
+            "str_char_to_title",
             "Unicode-3.0",
             "LICENSES/Unicode-3.0.txt",
         ),
@@ -333,6 +532,7 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
         False,
         (
             "scv_cat_c_ranges",
+            "scv_is_non_ascii_zs",
             "Unicode-3.0",
             "LICENSES/Unicode-3.0.txt",
         ),
@@ -346,7 +546,14 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
             "net_split_host_port",
             "src/net/ipsock.go",
             "net_should_escape_url",
+            "net_url_unescape_bytes",
+            "net_validate_url",
             "src/net/url/url.go",
+            "tm_fmt_frac",
+            "tm_format_duration",
+            "src/time/time.go",
+            "tm_days_from_civil",
+            "howardhinnant.github.io",
             "LICENSES/Go-BSD-3-Clause.txt",
         ),
         None,
@@ -369,6 +576,14 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
         "builtins/math_struct.mbt",
         False,
         (
+            "mth_ln",
+            "src/math/log.go",
+            "e_log.c",
+            "mth_exp",
+            "src/math/exp.go",
+            "e_exp.c",
+            "Copyright (C) 2004 by Sun Microsystems, Inc.",
+            "LICENSES/fdlibm-Sun-2004.txt",
             "mth_jacobi",
             "src/math/big/int.go",
             "mth_frexp",
@@ -392,6 +607,16 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
         ("mth_giles_erfinv_init",),
     ),
     (
+        "codec/json_schema_idna.mbt",
+        False,
+        (
+            "RFC 3492 Section 6",
+            "punycode_adapt",
+        ),
+        None,
+        (),
+    ),
+    (
         "codec/json_schema_wbtest.mbt",
         False,
         (
@@ -401,6 +626,9 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
             "tests/draft2020-12/optional/format/hostname.json",
             "tests/draft2020-12/optional/format/idn-hostname.json",
             "tests/draft2020-12/optional/format/idn-email.json",
+            "tests/draft2020-12/ref.json",
+            "remotes/draft2020-12/metaschema-no-validation.json",
+            "remotes/draft2020-12/metaschema-optional-vocabulary.json",
         ),
         None,
         (),
@@ -417,6 +645,42 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
             "remotes/draft2020-12/metaschema-optional-vocabulary.json",
             "tests/draft2020-12/ref.json",
             "tests/draft2020-12/unevaluatedItems.json",
+            "remotes/draft7/subSchemas.json",
+            "remotes/draft2020-12/tree.json",
+            "tests/draft2020-12/dynamicRef.json",
+            "remotes/draft2020-12/extendible-dynamic-ref.json",
+            "remotes/draft2020-12/detached-dynamicref.json",
+            "tests/draft2020-12/refRemote.json",
+            "remotes/draft2020-12/different-id-ref-string.json",
+            "remotes/draft2020-12/nested/foo-ref-string.json",
+            "remotes/draft2020-12/nested-absolute-ref-to-string.json",
+        ),
+        None,
+        (),
+    ),
+    (
+        "cli/cli_test.mbt",
+        False,
+        (
+            "55719286",
+            "Copyright (c) 2012 Julian Berman",
+            "LICENSES/JSON-Schema-Test-Suite-MIT.txt",
+            "remotes/draft2020-12/tree.json",
+            "tests/draft2020-12/dynamicRef.json",
+            "remotes/draft2020-12/metaschema-no-validation.json",
+        ),
+        None,
+        (),
+    ),
+    (
+        "scripts/test_cli_native.py",
+        False,
+        (
+            "55719286",
+            "Copyright (c) 2012 Julian Berman",
+            "LICENSES/JSON-Schema-Test-Suite-MIT.txt",
+            "remotes/draft2020-12/metaschema-no-validation.json",
+            "remotes/draft2020-12/metaschema-optional-vocabulary.json",
         ),
         None,
         (),
@@ -424,14 +688,30 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
 )
 
 _LICENSE_CACHE: dict[tuple[Path, str], bytes] = {}
+_NOTICE_SECTION_RE = re.compile(
+    r"^={40,}\n(\d+)\. [^\n]+\n={40,}$",
+    re.MULTILINE,
+)
 
 
-def default_repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+def parse_notice_sections(notice_text: str) -> dict[str, str]:
+    """Split NOTICE into preamble ('0') and numbered sections ('1', '2', ...)."""
+    matches = list(_NOTICE_SECTION_RE.finditer(notice_text))
+    sections: dict[str, str] = {}
+    if not matches:
+        sections["0"] = notice_text
+        return sections
+    sections["0"] = notice_text[: matches[0].start()]
+    for idx, m in enumerate(matches):
+        sec_id = m.group(1)
+        start = m.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(notice_text)
+        sections[sec_id] = notice_text[start:end]
+    return sections
 
 
 def load_validated_license_bytes(rel_path: str, root: Path | None = None) -> bytes:
-    """Load and validate an LF-only verbatim license file from the repository."""
+    """Load and validate an LF-only verbatim license/notice file from the repository."""
     base = (root or default_repo_root()).resolve()
     key = (base, rel_path)
     if key in _LICENSE_CACHE:
@@ -463,7 +743,12 @@ def verify_notice_bytes(
     repo_root: Path | None = None,
     expected_notice_bytes: bytes | None = None,
 ) -> list[str]:
-    """Return a list of error strings (empty if valid) for a NOTICE payload."""
+    """Return a list of error strings (empty if valid) for a NOTICE payload.
+
+    Enforces section-scoped attribution: every source file, symbol, upstream
+    path, and verbatim license text MUST appear inside its designated numbered
+    NOTICE section (not merely anywhere in the document).
+    """
     errors: list[str] = []
     if b"\r" in notice_bytes:
         errors.append(f"{label}: NOTICE must use LF-only line endings")
@@ -474,16 +759,25 @@ def verify_notice_bytes(
         errors.append(f"{label}: NOTICE is not valid UTF-8: {exc}")
         return errors
 
-    for rel_lic, _, lic_label in REQUIRED_LICENSE_FILES:
-        verbatim = load_validated_license_text(rel_lic, root=repo_root)
-        if verbatim not in notice_text:
+    sections = parse_notice_sections(notice_text)
+    for sec_id, sec_title, markers, sec_licenses in REQUIRED_NOTICE_SECTIONS:
+        sec_text = sections.get(sec_id)
+        if sec_text is None:
             errors.append(
-                f"{label}: NOTICE missing full verbatim {lic_label} text ({rel_lic})"
+                f"{label}: NOTICE missing required section {sec_id} ({sec_title})"
             )
-
-    for marker in REQUIRED_NOTICE_MARKERS:
-        if marker not in notice_text:
-            errors.append(f"{label}: NOTICE missing required attribution {marker!r}")
+            continue
+        for rel_lic in sec_licenses:
+            verbatim = load_validated_license_text(rel_lic, root=repo_root)
+            if verbatim not in sec_text:
+                errors.append(
+                    f"{label}: NOTICE section {sec_id} ({sec_title}) missing full verbatim license text ({rel_lic})"
+                )
+        for marker in markers:
+            if marker not in sec_text:
+                errors.append(
+                    f"{label}: NOTICE section {sec_id} ({sec_title}) missing required attribution {marker!r}"
+                )
 
     if expected_notice_bytes is not None and notice_bytes != expected_notice_bytes:
         errors.append(f"{label}: NOTICE does not match repository NOTICE byte-for-byte")

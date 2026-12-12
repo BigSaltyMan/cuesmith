@@ -1,3 +1,22 @@
+// Third-Party Test Fixtures Notice (`SPDX-License-Identifier: MIT`):
+// Selected JSON Schema test fixtures in this file are adapted from the official
+// JSON Schema Test Suite (`https://github.com/json-schema-org/JSON-Schema-Test-Suite`,
+// pinned commit `55719286`, Copyright (c) 2012 Julian Berman, licensed under
+// the MIT License; see `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`),
+// specifically:
+// - `tests/draft2020-12/ref.json` (URN `urn:uuid:deadbeef-1234-ff00-00ff-4321feebdaed` / anchor fixtures)
+// - `tests/draft2020-12/unevaluatedItems.json` (adaptation)
+// - `remotes/draft7/subSchemas.json` (adapted `subSchemas.json#/refToInteger` fixture)
+// - `remotes/draft2020-12/tree.json`, `tests/draft2020-12/dynamicRef.json` (strict-tree / strict-extendible),
+//   `remotes/draft2020-12/extendible-dynamic-ref.json`, `remotes/draft2020-12/detached-dynamicref.json` (adaptations)
+// - `tests/draft2020-12/refRemote.json`, `remotes/draft2020-12/different-id-ref-string.json`,
+//   `remotes/draft2020-12/nested/foo-ref-string.json`, `remotes/draft2020-12/nested-absolute-ref-to-string.json` (adaptations)
+// - `tests/draft2020-12/vocabulary.json`, `remotes/draft2020-12/metaschema-no-validation.json`,
+//   `remotes/draft2020-12/metaschema-optional-vocabulary.json` (adaptations)
+// Distributed in Git source and Mooncakes `.zip` test files (not compiled into
+// release CLI binaries or Web IDE JS bundles). All remaining test logic is
+// licensed under Apache-2.0.
+
 ///|
 fn js_test_validate(
   pkg : String,
@@ -4825,6 +4844,11 @@ test "Wave 3 cross-document $ref (Draft 2020-12 and Draft-07) and multi-doc node
 test "Wave 3 cross-document $dynamicRef (strict-tree, strict-extendible, allOf order, detached-dynamicref)" {
   let cfg = @eval.EvalConfig::default()
 
+  // Adapted from JSON-Schema-Test-Suite@55719286 (`remotes/draft2020-12/tree.json`,
+  // `tests/draft2020-12/dynamicRef.json` strict-tree/strict-extendible,
+  // `remotes/draft2020-12/extendible-dynamic-ref.json`, and
+  // `remotes/draft2020-12/detached-dynamicref.json`; Copyright (c) 2012 Julian
+  // Berman, MIT; see `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`).
   // 1. tree.json / strict-tree.json with unevaluatedProperties: false: direct vet passes & rejects, import fails closed
   let base_tree =
     #|{
@@ -5096,6 +5120,13 @@ test "Wave 3 cross-document $dynamicRef (strict-tree, strict-extendible, allOf o
 test "Wave 3 URI canonicalization: different-id, urn-id, nested relative base, embedded-wins, and stdlib collision" {
   let cfg = @eval.EvalConfig::default()
 
+  // Adapted from JSON-Schema-Test-Suite@55719286 (`tests/draft2020-12/refRemote.json`,
+  // `remotes/draft2020-12/different-id-ref-string.json`,
+  // `remotes/draft2020-12/nested/foo-ref-string.json`,
+  // `remotes/draft2020-12/nested-absolute-ref-to-string.json`, and the URN
+  // identifier `urn:uuid:deadbeef-1234-ff00-00ff-4321feebdaed` from
+  // `tests/draft2020-12/ref.json`; Copyright (c) 2012 Julian Berman, MIT; see
+  // `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`).
   let diff_id_doc =
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",

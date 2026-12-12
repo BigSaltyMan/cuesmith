@@ -2065,6 +2065,15 @@ fn net_decode_utf8_lossy(raw : Array[Byte]) -> String {
   buf.to_string()
 }
 
+// Third-Party Implementation Notice (`SPDX-License-Identifier: BSD-3-Clause`):
+// `net_url_unescape_bytes`, `net_check_url_escapes`, and `net_validate_url`
+// below adapt URL escape-validation, error-fragment formatting, and
+// scheme/userinfo/host-port diagnostic rules from the Go standard library
+// `src/net/url/url.go` (`unescape`, `parse`; Go 1.23.4; Copyright 2009 The Go
+// Authors, licensed under the BSD 3-Clause License; see `NOTICE` and
+// `LICENSES/Go-BSD-3-Clause.txt`). The surrounding budget-checked CueSmith
+// control flow and validators remain under Apache-2.0.
+
 ///|
 fn net_url_unescape_bytes(
   bytes : Array[Byte],
@@ -3182,6 +3191,12 @@ fn tm_is_valid_duration(
   }
 }
 
+// Third-Party Implementation Notice (`SPDX-License-Identifier: BSD-3-Clause`):
+// `tm_fmt_frac` and `tm_format_duration` below are adapted from the Go standard
+// library `src/time/time.go` (`fmtFrac`, `Duration.format`; Go 1.23.4;
+// Copyright 2009 The Go Authors, licensed under the BSD 3-Clause License; see
+// `NOTICE` and `LICENSES/Go-BSD-3-Clause.txt`).
+
 ///|
 fn tm_fmt_frac(u_init : UInt64, prec : Int32) -> (String, UInt64) {
   let mut u = u_init
@@ -3400,6 +3415,12 @@ fn tm_is_upper_ascii(ch : Char) -> Bool {
 fn tm_is_lower_ascii(ch : Char) -> Bool {
   ch >= 'a' && ch <= 'z'
 }
+
+// Compatibility Note: `tm_match_mst` is an independent CueSmith zone-token
+// recognizer targeting CUE v0.12.1 / Go time layout compatibility (recognizing
+// `ChST`, 3-letter uppercase abbreviations, and 4-letter uppercase `...T`
+// abbreviations; unlike Go `src/time/format.go` `parseTimeZone`, it does not
+// accept lowercase abbreviations, `GMT+-N`, or full IANA location lookup).
 
 ///|
 fn tm_match_mst(chars : Array[Char], pos : Int32) -> Int32? {
@@ -4116,6 +4137,12 @@ fn tm_matches_layout(
     Err(errs) => Err(errs)
   }
 }
+
+// Provenance Note (Public Domain):
+// `tm_days_from_civil` and `tm_civil_from_days` below implement Howard
+// Hinnant's proleptic Gregorian civil-date conversion algorithms, explicitly
+// dedicated to the public domain by the author
+// (`https://howardhinnant.github.io/date_algorithms.html#Summary`).
 
 ///|
 fn tm_days_from_civil(y : Int64, m : Int64, d : Int64) -> Int64 {

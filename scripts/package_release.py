@@ -40,7 +40,10 @@ REQUIRED_BUILD_INFO_KEYS: tuple[str, ...] = (
     "archive",
     "sha256",
     "bytes",
+    "binary_sha256",
+    "binary_format",
     "toolchain",
+    "link_inputs",
     "built_at_utc",
 )
 
@@ -48,6 +51,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from build_cli import inspect_native_binary_header  # noqa: E402
 from legal_manifest import (  # noqa: E402
     APACHE_LICENSE_SHA256,
     LEGAL_BUNDLE_ASSETS,
@@ -280,14 +284,17 @@ def _build_native_via_build_cli(plat: str) -> Path:
 
 def _collect_archive_payload(
     root: Path, version: str, plat: str, binary_path: Path
-) -> tuple[str, list[tuple[str, bytes | None, int]]]:
-    """Return (root_dir_name, sorted list of (arcname, data_or_None_for_dir, mode))."""
+) -> tuple[str, list[tuple[str, bytes | None, int]], str, str]:
+    """Return (root_dir_name, sorted entries, binary_sha256, binary_format)."""
     validate_regular_file(binary_path, label="CLI binary")
+    bin_bytes = binary_path.read_bytes()
+    bin_format = inspect_native_binary_header(bin_bytes, plat)
+    bin_sha256 = sha256_bytes(bin_bytes)
     top_dir = f"cuesmith-v{version}-{plat}"
     bin_rel = binary_name_for_platform(plat)
 
     file_entries: dict[str, tuple[bytes, int]] = {}
-    file_entries[f"{top_dir}/{bin_rel}"] = (binary_path.read_bytes(), 0o755)
+    file_entries[f"{top_dir}/{bin_rel}"] = (bin_bytes, 0o755)
 
     for rel in COMMON_ARCHIVE_DOCS:
         src = root / rel
@@ -306,7 +313,7 @@ def _collect_archive_payload(
     for f in sorted(file_entries):
         data, mode = file_entries[f]
         entries.append((f, data, mode))
-    return top_dir, entries
+    return top_dir, entries, bin_sha256, bin_format
 
 
 def build_deterministic_zip_bytes(
@@ -540,7 +547,7 @@ def verify_archive_safety_and_layout(
     *,
     expected_version: str,
     expected_notice_bytes: bytes | None = None,
-) -> None:
+) -> dict[str, Any]:
     validate_regular_file(archive_path, label=archive_path.name)
     name = archive_path.name
     if name.endswith(".zip"):
@@ -594,16 +601,27 @@ def verify_archive_safety_and_layout(
                     f"archive {name} entry {req} has mode {oct(mode)}, expected {oct(expected_mode)}"
                 )
         legal_targets = (
+            bin_rel,
             f"{expected_root}/LICENSE",
             f"{expected_root}/NOTICE",
             *(f"{expected_root}/{rel_lic}" for rel_lic, _, _ in REQUIRED_LICENSE_FILES),
         )
+        member_bytes = _read_archive_member_bytes(archive_path, legal_targets)
+        bin_bytes = member_bytes[bin_rel]
+        bin_format = inspect_native_binary_header(bin_bytes, arc_plat)
+        bin_sha256 = sha256_bytes(bin_bytes)
         _verify_legal_archive_contents(
             name,
             expected_root,
-            _read_archive_member_bytes(archive_path, legal_targets),
+            member_bytes,
             expected_notice_bytes=expected_notice_bytes,
         )
+        return {
+            "kind": "cli",
+            "platform": arc_plat,
+            "binary_sha256": bin_sha256,
+            "binary_format": bin_format,
+        }
     elif web_match:
         arc_ver = web_match.group("version")
         if arc_ver != expected_version:
@@ -617,30 +635,63 @@ def verify_archive_safety_and_layout(
                 raise SystemExit(
                     f"web-ide archive {name} entry {rel!r} outside single root {expected_root!r}"
                 )
-        for req in (
+        web_required = (
             "index.html",
             "styles.css",
             "app.js",
             "worker.js",
             "cuesmith-studio.js",
+            "build-manifest.json",
             "LICENSE",
             "NOTICE",
             *(rel_lic for rel_lic, _, _ in REQUIRED_LICENSE_FILES),
-        ):
+        )
+        for req in web_required:
             req_rel = f"{expected_root}/{req}"
             if req_rel not in entries or entries[req_rel][0]:
                 raise SystemExit(f"web-ide archive {name} missing required file: {req_rel}")
-        legal_targets = (
-            f"{expected_root}/LICENSE",
-            f"{expected_root}/NOTICE",
-            *(f"{expected_root}/{rel_lic}" for rel_lic, _, _ in REQUIRED_LICENSE_FILES),
-        )
+        read_targets = tuple(f"{expected_root}/{req}" for req in web_required)
+        member_bytes = _read_archive_member_bytes(archive_path, read_targets)
         _verify_legal_archive_contents(
             name,
             expected_root,
-            _read_archive_member_bytes(archive_path, legal_targets),
+            member_bytes,
             expected_notice_bytes=expected_notice_bytes,
         )
+        manifest_raw = member_bytes[f"{expected_root}/build-manifest.json"]
+        try:
+            web_manifest = json.loads(manifest_raw.decode("utf-8"))
+        except Exception as exc:
+            raise SystemExit(
+                f"web-ide archive {name} has invalid build-manifest.json: {exc}"
+            ) from exc
+        if web_manifest.get("version") != expected_version:
+            raise SystemExit(
+                f"web-ide archive {name} build-manifest version {web_manifest.get('version')!r} != {expected_version!r}"
+            )
+        files_map = web_manifest.get("files")
+        if not isinstance(files_map, dict):
+            raise SystemExit(f"web-ide archive {name} build-manifest missing 'files'")
+        for req in web_required:
+            if req == "build-manifest.json":
+                continue
+            entry = files_map.get(req)
+            if not isinstance(entry, dict):
+                raise SystemExit(
+                    f"web-ide archive {name} build-manifest missing entry for {req!r}"
+                )
+            actual_raw = member_bytes[f"{expected_root}/{req}"]
+            if entry.get("sha256") != sha256_bytes(actual_raw) or entry.get("bytes") != len(actual_raw):
+                raise SystemExit(
+                    f"web-ide archive {name} entry {req!r} does not match build-manifest.json SHA-256/bytes"
+                )
+        web_commit = web_manifest.get("git_commit")
+        if not isinstance(web_commit, str) or not web_commit.strip():
+            raise SystemExit(
+                f"web-ide archive {name} build-manifest missing non-empty 'git_commit'"
+            )
+        return {"kind": "web-ide", "commit": web_commit}
+    return {"kind": "other"}
 
 
 def validate_build_info_record(
@@ -654,7 +705,17 @@ def validate_build_info_record(
     for key in REQUIRED_BUILD_INFO_KEYS:
         if key not in data:
             raise SystemExit(f"{source_label}: missing required key {key!r}")
-    for str_key in ("version", "commit", "platform", "archive", "sha256", "toolchain", "built_at_utc"):
+    for str_key in (
+        "version",
+        "commit",
+        "platform",
+        "archive",
+        "sha256",
+        "binary_sha256",
+        "binary_format",
+        "toolchain",
+        "built_at_utc",
+    ):
         val = data[str_key]
         if not isinstance(val, str) or not val.strip():
             raise SystemExit(f"{source_label}: {str_key!r} must be a non-empty string")
@@ -668,6 +729,10 @@ def validate_build_info_record(
         raise SystemExit(f"{source_label}: invalid version {data['version']!r}")
     if not re.match(r"^[0-9a-f]{64}$", data["sha256"]):
         raise SystemExit(f"{source_label}: invalid sha256 {data['sha256']!r}")
+    if not re.match(r"^[0-9a-f]{64}$", data["binary_sha256"]):
+        raise SystemExit(f"{source_label}: invalid binary_sha256 {data['binary_sha256']!r}")
+    if not isinstance(data["link_inputs"], dict):
+        raise SystemExit(f"{source_label}: 'link_inputs' must be a JSON object")
     if not isinstance(data["bytes"], int) or isinstance(data["bytes"], bool) or data["bytes"] <= 0:
         raise SystemExit(f"{source_label}: 'bytes' must be a positive integer")
     expected_arc = archive_name_for(data["version"], data["platform"])
@@ -695,12 +760,54 @@ def _list_release_archives(directory: Path) -> list[Path]:
     return archives
 
 
+def _validate_build_manifest_for_binary(
+    manifest_path: Path,
+    *,
+    expected_version: str,
+    expected_commit: str,
+    expected_platform: str,
+    actual_binary_sha256: str,
+    actual_binary_format: str,
+) -> dict[str, Any]:
+    data = _load_json_file(manifest_path)
+    if not isinstance(data, dict):
+        raise SystemExit(f"build manifest must be a JSON object: {manifest_path}")
+    if data.get("schema_version") != 1:
+        raise SystemExit(f"{manifest_path}: unsupported schema_version {data.get('schema_version')!r}")
+    if data.get("platform") != expected_platform:
+        raise SystemExit(
+            f"{manifest_path}: manifest platform {data.get('platform')!r} != target {expected_platform!r}"
+        )
+    if data.get("version") != expected_version:
+        raise SystemExit(
+            f"{manifest_path}: manifest version {data.get('version')!r} != expected {expected_version!r}"
+        )
+    if data.get("git_commit") != expected_commit:
+        raise SystemExit(
+            f"{manifest_path}: manifest git_commit {data.get('git_commit')!r} != expected {expected_commit!r} "
+            "(refusing to stamp current commit onto a binary built from another commit)"
+        )
+    if data.get("binary_sha256") != actual_binary_sha256:
+        raise SystemExit(
+            f"{manifest_path}: binary SHA-256 mismatch: manifest={data.get('binary_sha256')!r}, "
+            f"actual={actual_binary_sha256!r}"
+        )
+    if data.get("binary_format") != actual_binary_format:
+        raise SystemExit(
+            f"{manifest_path}: binary format {data.get('binary_format')!r} != {actual_binary_format!r}"
+        )
+    if not isinstance(data.get("link_inputs"), dict):
+        raise SystemExit(f"{manifest_path}: missing 'link_inputs' runtime metadata")
+    return data
+
+
 def package_release(
     *,
     root: Path,
     out_dir: Path,
     plat: str | None = None,
     binary_path: Path | None = None,
+    build_manifest_path: Path | None = None,
     version_override: str | None = None,
     commit_override: str | None = None,
     toolchain_override: str | None = None,
@@ -711,14 +818,42 @@ def package_release(
     if not SEMVER_RE.match(version):
         raise SystemExit(f"invalid version {version!r}")
     commit = commit_override or detect_git_commit(root)
-    toolchain = toolchain_override or detect_toolchain_version(root)
 
     if binary_path is not None:
         resolved_bin = validate_regular_file(binary_path, label="--binary")
     else:
         resolved_bin = _build_native_via_build_cli(target_plat)
 
-    _, entries = _collect_archive_payload(root, version, target_plat, resolved_bin)
+    manifest_file = (
+        build_manifest_path
+        if build_manifest_path is not None
+        else Path(f"{resolved_bin}.build-manifest.json")
+    )
+    if not manifest_file.is_file():
+        raise SystemExit(
+            f"missing build provenance manifest for {resolved_bin}: expected {manifest_file} "
+            "(build with scripts/build_cli.py or pass --build-manifest)"
+        )
+
+    _, entries, bin_sha256, bin_format = _collect_archive_payload(
+        root, version, target_plat, resolved_bin
+    )
+    manifest = _validate_build_manifest_for_binary(
+        manifest_file,
+        expected_version=version,
+        expected_commit=commit,
+        expected_platform=target_plat,
+        actual_binary_sha256=bin_sha256,
+        actual_binary_format=bin_format,
+    )
+    moon_ver_all = manifest.get("moon_version_all")
+    manifest_toolchain = (
+        moon_ver_all[0]
+        if isinstance(moon_ver_all, list) and moon_ver_all and isinstance(moon_ver_all[0], str)
+        else ""
+    )
+    toolchain = toolchain_override or manifest_toolchain or detect_toolchain_version(root)
+
     arc_name = archive_name_for(version, target_plat)
     if target_plat.startswith("windows-"):
         arc_bytes = build_deterministic_zip_bytes(entries)
@@ -737,8 +872,14 @@ def package_release(
         "archive": arc_name,
         "sha256": digest,
         "bytes": byte_len,
+        "binary_sha256": bin_sha256,
+        "binary_format": bin_format,
         "toolchain": toolchain,
-        "built_at_utc": utc_now_iso(),
+        "toolchain_all": moon_ver_all if isinstance(moon_ver_all, list) else [],
+        "moon_core_notice_sha256": manifest.get("moon_core_notice_sha256", ""),
+        "c_compiler": manifest.get("c_compiler", "unknown"),
+        "link_inputs": manifest["link_inputs"],
+        "built_at_utc": manifest.get("built_at_utc") or utc_now_iso(),
     }
     build_info_path = out_dir / f"build-info-{target_plat}.json"
     atomic_write_text(
@@ -824,6 +965,21 @@ def merge_release_dir(
     if not archives:
         raise SystemExit(f"no release archives found in {merge_dir}")
 
+    expected_notice_bytes = _load_expected_notice_bytes(root)
+    for arc in archives:
+        if WEB_IDE_ARCHIVE_RE.match(arc.name):
+            web_insp = verify_archive_safety_and_layout(
+                arc,
+                expected_version=expected_version,
+                expected_notice_bytes=expected_notice_bytes,
+            )
+            commits.add(web_insp["commit"])
+
+    if len(commits) != 1:
+        raise SystemExit(
+            f"inconsistent commits across build-info-*.json and web-ide archive: {sorted(commits)}"
+        )
+
     sums_entries: list[tuple[str, str]] = []
     archives_meta: dict[str, dict[str, Any]] = {}
     for arc in archives:
@@ -899,10 +1055,11 @@ def verify_release_dir(
     if not archives:
         raise SystemExit(f"no release archives found in {verify_dir}")
     expected_notice_bytes = _load_expected_notice_bytes(root)
+    archive_inspections: dict[str, dict[str, Any]] = {}
     for arc in archives:
         if arc.name not in sum_map:
             raise SystemExit(f"archive {arc.name} is not covered by SHA256SUMS")
-        verify_archive_safety_and_layout(
+        archive_inspections[arc.name] = verify_archive_safety_and_layout(
             arc,
             expected_version=expected_version,
             expected_notice_bytes=expected_notice_bytes,
@@ -923,6 +1080,9 @@ def verify_release_dir(
     commits: set[str] = set()
     if commit_override is not None:
         commits.add(commit_override)
+    for insp in archive_inspections.values():
+        if insp.get("kind") == "web-ide" and isinstance(insp.get("commit"), str):
+            commits.add(insp["commit"])
     per_plat_records: dict[str, dict[str, Any]] = {}
 
     for path in per_plat_files:
@@ -943,6 +1103,11 @@ def verify_release_dir(
         if sum_map[arc_name] != rec["sha256"] or size_map[arc_name] != rec["bytes"]:
             raise SystemExit(
                 f"{path.name}: archive {arc_name!r} metadata does not match SHA256SUMS / disk"
+            )
+        insp = archive_inspections.get(arc_name, {})
+        if insp.get("binary_sha256") != rec["binary_sha256"] or insp.get("binary_format") != rec["binary_format"]:
+            raise SystemExit(
+                f"{path.name}: packaged binary SHA-256/format in {arc_name!r} does not match build-info"
             )
         per_plat_records[rec["platform"]] = rec
 
@@ -980,6 +1145,11 @@ def verify_release_dir(
             if arc_name not in sum_map or sum_map[arc_name] != validated["sha256"]:
                 raise SystemExit(
                     f"build-info.json[{pname}] archive {arc_name!r} mismatch with SHA256SUMS"
+                )
+            insp = archive_inspections.get(arc_name, {})
+            if insp.get("binary_sha256") != validated["binary_sha256"] or insp.get("binary_format") != validated["binary_format"]:
+                raise SystemExit(
+                    f"build-info.json[{pname}] packaged binary SHA-256/format in {arc_name!r} does not match build-info.json"
                 )
         arcs = merged["archives"]
         if not isinstance(arcs, dict):
@@ -1062,16 +1232,120 @@ def run_self_tests() -> None:
 
         bins_dir = tmp / "bins"
         bins_dir.mkdir()
-        win_bin = bins_dir / "cuesmith.exe"
-        win_bin.write_bytes(b"MZ-FAKE-WIN-CLI\n")
-        lin_bin = bins_dir / "cuesmith-linux"
-        lin_bin.write_bytes(b"\x7fELF-FAKE-LINUX-CLI\n")
-        arm_bin = bins_dir / "cuesmith-arm64"
-        arm_bin.write_bytes(b"\x7fELF-FAKE-ARM64-CLI\n")
-        mac_bin = bins_dir / "cuesmith-macos"
-        mac_bin.write_bytes(b"\xcf\xfa\xed\xfe-FAKE-MACOS-CLI\n")
-
         commit = "afec3ca000000000000000000000000000000000"
+
+        def _make_fake_pe_x64(tag: bytes) -> bytes:
+            buf = bytearray(0x80)
+            buf[0:2] = b"MZ"
+            buf[0x3C:0x40] = (0x40).to_bytes(4, "little")
+            buf[0x40:0x44] = b"PE\x00\x00"
+            buf[0x44:0x46] = (0x8664).to_bytes(2, "little")
+            return bytes(buf) + tag
+
+        def _make_fake_elf(machine: int, tag: bytes) -> bytes:
+            buf = bytearray(64)
+            buf[0:4] = b"\x7fELF"
+            buf[4] = 2  # 64-bit
+            buf[5] = 1  # little-endian
+            buf[18:20] = machine.to_bytes(2, "little")
+            return bytes(buf) + tag
+
+        def _make_fake_macho_arm64(tag: bytes) -> bytes:
+            buf = bytearray(32)
+            buf[0:4] = (0xFEEDFACF).to_bytes(4, "little")
+            buf[4:8] = (0x0100000C).to_bytes(4, "little")
+            return bytes(buf) + tag
+
+        def _write_fake_bin_and_manifest(
+            path: Path, raw: bytes, plat_name: str, fmt: str, git_sha: str = commit, ver: str = "0.1.0"
+        ) -> Path:
+            path.write_bytes(raw)
+            mpath = Path(f"{path}.build-manifest.json")
+            mpath.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "version": ver,
+                        "git_commit": git_sha,
+                        "git_dirty": False,
+                        "mode": "release",
+                        "target": "native",
+                        "platform": plat_name,
+                        "binary_name": path.name,
+                        "binary_sha256": sha256_bytes(raw),
+                        "binary_size": len(raw),
+                        "binary_format": fmt,
+                        "moon_version_all": ["moon 0.1.0-test"],
+                        "moon_core_notice_sha256": "",
+                        "c_compiler": "test-cc",
+                        "link_inputs": {"crt_mode": "test", "dynamic_imports": [], "tinycc_lgpl_linked": False},
+                        "built_at_utc": "2026-12-12T00:00:00Z",
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            return mpath
+
+        win_bin = bins_dir / "cuesmith.exe"
+        _write_fake_bin_and_manifest(win_bin, _make_fake_pe_x64(b"WIN-CLI"), "windows-x86_64", "pe-x86_64")
+        lin_bin = bins_dir / "cuesmith-linux"
+        _write_fake_bin_and_manifest(lin_bin, _make_fake_elf(62, b"LIN-CLI"), "linux-x86_64", "elf-x86_64")
+        arm_bin = bins_dir / "cuesmith-arm64"
+        _write_fake_bin_and_manifest(arm_bin, _make_fake_elf(183, b"ARM-CLI"), "linux-arm64", "elf-arm64")
+        mac_bin = bins_dir / "cuesmith-macos"
+        _write_fake_bin_and_manifest(mac_bin, _make_fake_macho_arm64(b"MAC-CLI"), "macos-arm64", "macho-arm64")
+
+        # 0. Provenance negative tests: stale commit, tampered SHA, wrong arch, and non-binary LICENSE
+        stale_bin = bins_dir / "stale.exe"
+        _write_fake_bin_and_manifest(
+            stale_bin, _make_fake_pe_x64(b"STALE"), "windows-x86_64", "pe-x86_64", git_sha="1111" * 10
+        )
+        stale_err = _expect_exit(
+            package_release,
+            root=fake_root,
+            out_dir=tmp / "out_stale",
+            plat="windows-x86_64",
+            binary_path=stale_bin,
+            commit_override=commit,
+        )
+        assert "git_commit" in stale_err, stale_err
+
+        tampered_bin = bins_dir / "tampered.exe"
+        _write_fake_bin_and_manifest(
+            tampered_bin, _make_fake_pe_x64(b"ORIG"), "windows-x86_64", "pe-x86_64"
+        )
+        tampered_bin.write_bytes(_make_fake_pe_x64(b"MODIFIED"))
+        tampered_err = _expect_exit(
+            package_release,
+            root=fake_root,
+            out_dir=tmp / "out_tampered",
+            plat="windows-x86_64",
+            binary_path=tampered_bin,
+            commit_override=commit,
+        )
+        assert "SHA-256 mismatch" in tampered_err, tampered_err
+
+        wrong_arch_err = _expect_exit(
+            package_release,
+            root=fake_root,
+            out_dir=tmp / "out_wrong_arch",
+            plat="windows-x86_64",
+            binary_path=lin_bin,
+            commit_override=commit,
+        )
+        assert "MZ header" in wrong_arch_err, wrong_arch_err
+
+        license_as_exe = bins_dir / "not_exe.exe"
+        license_as_exe.write_bytes(load_validated_license_bytes("LICENSE", root=repo_root()))
+        _expect_exit(
+            package_release,
+            root=fake_root,
+            out_dir=tmp / "out_lic_exe",
+            plat="windows-x86_64",
+            binary_path=license_as_exe,
+            commit_override=commit,
+        )
 
         # 1. Determinism check for .zip and .tar.gz
         out_a = tmp / "out_a"
@@ -1144,24 +1418,45 @@ def run_self_tests() -> None:
 
         apache_bytes = load_validated_license_bytes("LICENSE", root=repo_root())
         notice_bytes = _synthetic_notice_bytes()
+        web_payloads: dict[str, bytes] = {
+            "LICENSE": apache_bytes,
+            "NOTICE": notice_bytes,
+            **{
+                rel_lic: load_validated_license_bytes(rel_lic, root=repo_root())
+                for rel_lic, _, _ in sorted(REQUIRED_LICENSE_FILES)
+            },
+            "app.js": b"// app\n",
+            "cuesmith-studio.js": b"// studio\n",
+            "index.html": b"<!doctype html>\n",
+            "styles.css": b"body{}\n",
+            "worker.js": b"// worker\n",
+        }
+        web_manifest_bytes = (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "version": "0.1.0",
+                    "git_commit": commit,
+                    "mode": "release",
+                    "target": "js",
+                    "files": {
+                        k: {"sha256": sha256_bytes(v), "bytes": len(v)}
+                        for k, v in web_payloads.items()
+                    },
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        ).encode("utf-8")
         web_entries: list[tuple[str, bytes | None, int]] = [
             ("cuesmith-v0.1.0-web-ide/", None, 0o755),
             ("cuesmith-v0.1.0-web-ide/LICENSES/", None, 0o755),
-            ("cuesmith-v0.1.0-web-ide/LICENSE", apache_bytes, 0o644),
             *(
-                (
-                    f"cuesmith-v0.1.0-web-ide/{rel_lic}",
-                    load_validated_license_bytes(rel_lic, root=repo_root()),
-                    0o644,
-                )
-                for rel_lic, _, _ in sorted(REQUIRED_LICENSE_FILES)
+                (f"cuesmith-v0.1.0-web-ide/{k}", v, 0o644)
+                for k, v in sorted(web_payloads.items())
             ),
-            ("cuesmith-v0.1.0-web-ide/NOTICE", notice_bytes, 0o644),
-            ("cuesmith-v0.1.0-web-ide/app.js", b"// app\n", 0o644),
-            ("cuesmith-v0.1.0-web-ide/cuesmith-studio.js", b"// studio\n", 0o644),
-            ("cuesmith-v0.1.0-web-ide/index.html", b"<!doctype html>\n", 0o644),
-            ("cuesmith-v0.1.0-web-ide/styles.css", b"body{}\n", 0o644),
-            ("cuesmith-v0.1.0-web-ide/worker.js", b"// worker\n", 0o644),
+            ("cuesmith-v0.1.0-web-ide/build-manifest.json", web_manifest_bytes, 0o644),
         ]
         web_tar_bytes = build_deterministic_targz_bytes(web_entries)
         web_arc_name = "cuesmith-v0.1.0-web-ide.tar.gz"
@@ -1370,6 +1665,16 @@ def run_self_tests() -> None:
         )
         _check_single_fault_web(
             [
+                (e[0], b"// tampered studio\n", e[2])
+                if e[0] == "cuesmith-v0.1.0-web-ide/cuesmith-studio.js"
+                else e
+                for e in web_entries
+            ],
+            "cuesmith-studio.js",
+            "tampered_studio_js",
+        )
+        _check_single_fault_web(
+            [
                 (e[0], truncated_unicode_bytes, e[2])
                 if e[0] == "cuesmith-v0.1.0-web-ide/LICENSES/Unicode-3.0.txt"
                 else e
@@ -1419,6 +1724,50 @@ def run_self_tests() -> None:
         mac_info_path.write_text(json.dumps(mac_info, indent=2), encoding="utf-8")
         _expect_exit(merge_release_dir, mismatch_dir, root=fake_root)
 
+        # 7b. Web IDE commit mismatch rejected by both --merge-dir and --verify-dir
+        web_mismatch_dir = tmp / "web_commit_mismatch"
+        shutil.copytree(merged_dir, web_mismatch_dir)
+        stale_manifest_entry = next(
+            e[1] for e in web_entries if e[0] == "cuesmith-v0.1.0-web-ide/build-manifest.json"
+        )
+        assert stale_manifest_entry is not None
+        stale_manifest = json.loads(stale_manifest_entry.decode("utf-8"))
+        stale_manifest["git_commit"] = "cafebabe" * 5
+        stale_manifest_bytes = (json.dumps(stale_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        stale_web_entries = [
+            (e[0], stale_manifest_bytes, e[2])
+            if e[0] == "cuesmith-v0.1.0-web-ide/build-manifest.json"
+            else e
+            for e in web_entries
+        ]
+        stale_web_bytes = build_deterministic_targz_bytes(stale_web_entries)
+        (web_mismatch_dir / web_arc_name).write_bytes(stale_web_bytes)
+        (web_mismatch_dir / "SHA256SUMS-web-ide").write_text(
+            format_sha256sums([(sha256_bytes(stale_web_bytes), web_arc_name)]),
+            encoding="utf-8",
+            newline="\n",
+        )
+        merge_web_err = _expect_exit(merge_release_dir, web_mismatch_dir, root=fake_root)
+        assert "inconsistent commits" in merge_web_err, f"unexpected merge err: {merge_web_err!r}"
+        # Also verify verify_release_dir rejects stale Web IDE commit even when SHA256SUMS/build-info.json match disk
+        stale_sum_entries = [
+            (sha256_bytes(stale_web_bytes), web_arc_name) if n == web_arc_name else (d, n)
+            for d, n in parse_sha256sums(web_mismatch_dir / "SHA256SUMS")
+        ]
+        (web_mismatch_dir / "SHA256SUMS").write_text(
+            format_sha256sums(stale_sum_entries), encoding="utf-8", newline="\n"
+        )
+        merged_json = json.loads((web_mismatch_dir / "build-info.json").read_text(encoding="utf-8"))
+        merged_json["archives"][web_arc_name] = {
+            "sha256": sha256_bytes(stale_web_bytes),
+            "bytes": len(stale_web_bytes),
+        }
+        (web_mismatch_dir / "build-info.json").write_text(
+            json.dumps(merged_json, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        verify_web_err = _expect_exit(verify_release_dir, web_mismatch_dir, root=fake_root)
+        assert "inconsistent commit" in verify_web_err, f"unexpected verify err: {verify_web_err!r}"
+
         # 8. Symlink out-dir rejection
         outside = tmp / "outside_dir"
         outside.mkdir()
@@ -1450,6 +1799,12 @@ def main(argv: list[str] | None = None) -> int:
         type=str,
         default=None,
         help="Path to pre-built cuesmith executable (builds via build_cli.py if omitted).",
+    )
+    parser.add_argument(
+        "--build-manifest",
+        type=str,
+        default=None,
+        help="Path to build-manifest.json produced by build_cli.py (defaults to <binary>.build-manifest.json).",
     )
     parser.add_argument(
         "--out-dir",
@@ -1535,11 +1890,13 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir = Path(args.out_dir) if args.out_dir is not None else (root / "dist")
     bin_path = Path(args.binary) if args.binary is not None else None
+    manifest_path = Path(args.build_manifest) if args.build_manifest is not None else None
     pkg_res = package_release(
         root=root,
         out_dir=out_dir,
         plat=args.platform,
         binary_path=bin_path,
+        build_manifest_path=manifest_path,
         version_override=args.version,
         commit_override=args.commit,
     )
