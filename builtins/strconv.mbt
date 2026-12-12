@@ -288,11 +288,11 @@ fn scv_check_bit_range(
 }
 
 // Compatibility Note: `scv_parse_int_impl`, `scv_format_float`,
-// `scv_write_escaped_rune`, and `scv_unquote` in this file are independent
-// CueSmith implementations verified against CUE v0.12.1 / Go 1.23.4 `strconv`
-// behavior (arbitrary-precision `BigInt`/`Decimal` parsing, half-to-even decimal
-// rounding, and budgeted rune quoting/unquoting); Unicode classification uses
-// `scv_cat_c_ranges` and `scv_is_non_ascii_zs` derived from UCD 16.0.0 below.
+// `scv_write_escaped_rune`, and `scv_unquote` implement CueSmith's selected
+// CUE v0.12.1 / Go 1.23.4 `strconv` compatibility behavior using local
+// `BigInt`/`Decimal` operations and budgeted rune quoting/unquoting.
+// Unicode classification uses `scv_cat_c_ranges` and `scv_is_non_ascii_zs`
+// derived from UCD 16.0.0.
 
 ///|
 fn scv_parse_int_impl(

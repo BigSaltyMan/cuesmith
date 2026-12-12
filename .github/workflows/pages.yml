@@ -31,7 +31,7 @@ jobs:
           node-version: "22"
 
       - name: Install pinned MoonBit (SHA-256 verified)
-        run: python3 scripts/install_moonbit_pinned.py --force
+        run: python3 -B scripts/install_moonbit_pinned.py
 
       - name: Show toolchain versions
         run: |

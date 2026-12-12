@@ -21,12 +21,14 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from build_cli import git_build_identity  # noqa: E402
 from legal_manifest import (  # noqa: E402
     APACHE_LICENSE_SHA256,
     LEGAL_BUNDLE_ASSETS,
     REQUIRED_LICENSE_SHA256,
     REQUIRED_NOTICE_MARKERS,
     read_release_version,
+    validate_release_provenance,
     verify_notice_bytes,
 )
 
@@ -148,30 +150,73 @@ def verify_static_bundle(bundle_dir: Path) -> list[str]:
         f"bundle LICENSE does not match full Apache-2.0 text ({bundle_dir})"
     )
 
-    # Verify build-manifest.json binds version, git commit, toolchain, and exact SHA-256 of every emitted file.
     manifest_path = bundle_dir / "build-manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert manifest.get("schema_version") == 1, f"unexpected build-manifest schema: {manifest}"
-    assert manifest.get("target") == "js", f"unexpected build-manifest target: {manifest}"
-    expected_ver = read_release_version(repo_root())
-    assert manifest.get("version") == expected_ver, (
-        f"build-manifest version {manifest.get('version')!r} != {expected_ver!r}"
+
+    current_commit, current_dirty = git_build_identity(repo_root())
+    allow_dirty = os.environ.get("CUESMITH_LOCAL_STUDIO_PREVIEW") == "1"
+
+    if allow_dirty and os.environ.get("GITHUB_ACTIONS") == "true":
+        raise AssertionError("dirty studio preview is forbidden in GitHub Actions")
+
+    validate_release_provenance(
+        manifest,
+        version=read_release_version(repo_root()),
+        commit=current_commit,
+        target="js",
+        label=str(manifest_path),
+        allow_dirty=allow_dirty,
     )
-    files_map = manifest.get("files")
-    assert isinstance(files_map, dict) and files_map, "build-manifest missing files map"
-    for fname in REQUIRED_BUNDLE_FILES:
-        if fname == "build-manifest.json":
+
+    if manifest["git_dirty"] != current_dirty:
+        raise AssertionError("studio source state changed after build")
+
+    if current_dirty and not allow_dirty:
+        raise AssertionError("studio release verification requires a clean checkout")
+
+    actual_files: set[str] = set()
+    for item in bundle_dir.rglob("*"):
+        is_junction = getattr(os.path, "isjunction", lambda _: False)
+        if item.is_symlink() or is_junction(item):
+            raise AssertionError(f"unexpected bundle link: {item}")
+
+        rel = item.relative_to(bundle_dir).as_posix()
+        if item.is_dir():
+            if rel != "LICENSES":
+                raise AssertionError(f"unexpected bundle directory: {rel}")
             continue
-        assert fname in files_map, f"build-manifest missing entry for {fname!r}"
+
+        if not item.is_file():
+            raise AssertionError(f"unexpected bundle object: {item}")
+
+        actual_files.add(rel)
+
+    optional_files = {"cuesmith-studio.d.ts", "moonbit.d.ts", ".nojekyll"}
+    allowed_files = set(REQUIRED_BUNDLE_FILES) | optional_files
+    if actual_files - allowed_files:
+        raise AssertionError(f"unexpected bundle files: {sorted(actual_files - allowed_files)}")
+
+    if ".nojekyll" in actual_files:
+        if (bundle_dir / ".nojekyll").read_bytes() != b"":
+            raise AssertionError(".nojekyll must be empty")
+
+    expected_files = actual_files - {"build-manifest.json", ".nojekyll"}
+    files_map = manifest.get("files")
+    if not isinstance(files_map, dict) or set(files_map) != expected_files:
+        raise AssertionError("build-manifest file inventory mismatch")
+
+    for fname in sorted(expected_files):
         entry = files_map[fname]
+        if not isinstance(entry, dict):
+            raise AssertionError(f"invalid build-manifest entry for {fname!r}")
+
         actual_bytes = (bundle_dir / fname).read_bytes()
-        assert entry.get("bytes") == len(actual_bytes), (
-            f"build-manifest byte size mismatch for {fname!r}: {entry.get('bytes')} != {len(actual_bytes)}"
-        )
+        if entry.get("bytes") != len(actual_bytes):
+            raise AssertionError(f"build-manifest byte size mismatch for {fname!r}")
+
         actual_sha = hashlib.sha256(actual_bytes).hexdigest()
-        assert entry.get("sha256") == actual_sha, (
-            f"build-manifest SHA-256 mismatch for {fname!r}: {entry.get('sha256')} != {actual_sha}"
-        )
+        if entry.get("sha256") != actual_sha:
+            raise AssertionError(f"build-manifest SHA-256 mismatch for {fname!r}")
 
     # Verify index.html references resolve locally and have zero CDN links.
     html = (bundle_dir / "index.html").read_text(encoding="utf-8")
@@ -3197,6 +3242,8 @@ def run_node_esm_tests(bundle_dir: Path, worker_imports: list[str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if not __debug__:
+        raise SystemExit("test_studio.py requires Python assertions enabled")
     parser = argparse.ArgumentParser(
         description="Verify the assembled CueSmith Web IDE static bundle and JS ESM exports."
     )
@@ -3221,13 +3268,23 @@ def main(argv: list[str] | None = None) -> int:
         tampered = Path(td) / "web-ide"
         shutil.copytree(bundle_dir, tampered)
         js_copy = tampered / "cuesmith-studio.js"
-        js_copy.write_bytes(js_copy.read_bytes() + b"\n// tampered\n")
+        changed = bytearray(js_copy.read_bytes())
+        changed[len(changed) // 2] ^= 1
+        js_copy.write_bytes(changed)
         tamper_caught = False
         try:
             verify_static_bundle(tampered)
         except AssertionError as exc:
-            tamper_caught = "SHA-256 mismatch" in str(exc) or "byte size mismatch" in str(exc)
+            tamper_caught = "SHA-256 mismatch" in str(exc)
         assert tamper_caught, "tampered cuesmith-studio.js failed to trigger build-manifest rejection"
+        js_copy.write_bytes((bundle_dir / "cuesmith-studio.js").read_bytes())
+        (tampered / "unexpected.js").write_text("// unexpected\n", encoding="utf-8")
+        try:
+            verify_static_bundle(tampered)
+        except AssertionError as exc:
+            assert "unexpected bundle files" in str(exc), str(exc)
+        else:
+            raise AssertionError("unlisted bundle file was accepted")
 
     run_node_esm_tests(bundle_dir, worker_imports)
     print(f"ALL STUDIO CHECKS PASSED ({bundle_dir})")

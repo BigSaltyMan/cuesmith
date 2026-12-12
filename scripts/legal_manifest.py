@@ -234,16 +234,16 @@ REQUIRED_NOTICE_SECTIONS: tuple[
             "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
             "https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt",
             "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039",
-            "https://www.unicode.org/Public/16.0.0/ucd/PropList.txt",
-            "53d614508e2a0b2305a8aa21cd60d993de9326cdf65993660dfcce4503548583",
-            "https://www.unicode.org/Public/idna/16.0.0/IdnaMappingTable.txt",
-            "6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c",
-            "https://www.unicode.org/Public/16.0.0/ucd/CompositionExclusions.txt",
-            "89e83cf9cc8bef6c1f8bf77e42cf6f0341dfa42e66261f4dbe9b492e7a23c8ee",
-            "https://www.unicode.org/Public/16.0.0/ucd/extracted/DerivedJoiningType.txt",
-            "6bd08b97da66b70ccfdab105a352de2984e02625239ec5695422c99b33d854f0",
-            "https://www.unicode.org/Public/16.0.0/ucd/extracted/DerivedBidiClass.txt",
-            "71ed943a49c58568d8d92e80ecc2ba2f06e62aee9c8ebb0e6e8bd2c3ed8b180e",
+            "https://www.unicode.org/Public/16.0.0/ucd/PropList.txt\n"
+            "  SHA-256: 53d614508e2a0b2305a8aa21cd60d993de9326cdf65993660dfcce4503548583",
+            "https://www.unicode.org/Public/idna/16.0.0/IdnaMappingTable.txt\n"
+            "  SHA-256: 6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c",
+            "https://www.unicode.org/Public/16.0.0/ucd/CompositionExclusions.txt\n"
+            "  SHA-256: 89e83cf9cc8bef6c1f8bf77e42cf6f0341dfa42e66261f4dbe9b492e7a23c8ee",
+            "https://www.unicode.org/Public/16.0.0/ucd/extracted/DerivedJoiningType.txt\n"
+            "  SHA-256: 6bd08b97da66b70ccfdab105a352de2984e02625239ec5695422c99b33d854f0",
+            "https://www.unicode.org/Public/16.0.0/ucd/extracted/DerivedBidiClass.txt\n"
+            "  SHA-256: 71ed943a49c58568d8d92e80ecc2ba2f06e62aee9c8ebb0e6e8bd2c3ed8b180e",
             "LICENSES/Unicode-3.0.txt",
         ),
         ("LICENSES/Unicode-3.0.txt",),
@@ -301,6 +301,8 @@ REQUIRED_NOTICE_SECTIONS: tuple[
             "remotes/draft2020-12/different-id-ref-string.json",
             "remotes/draft2020-12/nested/foo-ref-string.json",
             "remotes/draft2020-12/nested-absolute-ref-to-string.json",
+            "remotes/draft2020-12/urn-ref-string.json",
+            "remotes/draft2020-12/nested/string.json",
             "Copyright (c) 2012 Julian Berman",
             "LICENSES/JSON-Schema-Test-Suite-MIT.txt",
         ),
@@ -347,6 +349,9 @@ REQUIRED_NOTICE_SECTIONS: tuple[
             "src/math/gamma.go",
             "bigint_js.mbt",
             "Copyright (c) 2009 The Go Authors. All rights reserved.",
+            "Copyright 2009 The Go Authors. All rights reserved.",
+            "Copyright 2009-2010 The Go Authors. All rights reserved.",
+            "Copyright 2010 The Go Authors. All rights reserved.",
             "LICENSES/Go-BSD-3-Clause.txt",
         ),
         ("LICENSES/Go-BSD-3-Clause.txt",),
@@ -389,9 +394,12 @@ REQUIRED_NOTICE_SECTIONS: tuple[
         (
             "moonbitlang/core",
             PINNED_MOONBIT_VERSION,
-            "bigint_wide.mbt",
+            "bigint/arith_wide.mbt",
+            "bigint/bigint_wide.mbt",
+            "bigint/bigint_default.mbt",
             "bigint_js.mbt",
             "double_ryu_nonjs.mbt",
+            "builtin/double_ryu_js.mbt",
             "Copyright 2018 Ulf Adams",
             "https://github.com/ulfjack/ryu",
             "https://github.com/dtolnay/ryu",
@@ -413,6 +421,13 @@ REQUIRED_NOTICE_SECTIONS: tuple[
             "mimalloc",
             "LICENSES/mimalloc-MIT.txt",
             "libcmt.lib",
+            "libvcruntime.lib",
+            "libucrt.lib",
+            "Microsoft Software License Terms",
+            "KERNEL32.dll",
+            "ADVAPI32.dll",
+            "SHELL32.dll",
+            "bcrypt.dll",
             '/DEFAULTLIB:"LIBCMT"',
             "Microsoft Visual C++",
             "dbghelp.dll",
@@ -547,12 +562,14 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
             "src/net/ipsock.go",
             "net_should_escape_url",
             "net_url_unescape_bytes",
+            "net_check_url_escapes",
             "net_validate_url",
             "src/net/url/url.go",
             "tm_fmt_frac",
             "tm_format_duration",
             "src/time/time.go",
             "tm_days_from_civil",
+            "tm_civil_from_days",
             "howardhinnant.github.io",
             "LICENSES/Go-BSD-3-Clause.txt",
         ),
@@ -612,6 +629,8 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
         (
             "RFC 3492 Section 6",
             "punycode_adapt",
+            "punycode_decode",
+            "punycode_encode",
         ),
         None,
         (),
@@ -654,6 +673,8 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
             "remotes/draft2020-12/different-id-ref-string.json",
             "remotes/draft2020-12/nested/foo-ref-string.json",
             "remotes/draft2020-12/nested-absolute-ref-to-string.json",
+            "remotes/draft2020-12/urn-ref-string.json",
+            "remotes/draft2020-12/nested/string.json",
         ),
         None,
         (),
@@ -668,6 +689,7 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
             "remotes/draft2020-12/tree.json",
             "tests/draft2020-12/dynamicRef.json",
             "remotes/draft2020-12/metaschema-no-validation.json",
+            "tests/draft2020-12/vocabulary.json",
         ),
         None,
         (),
@@ -681,6 +703,7 @@ REQUIRED_SOURCE_ATTRIBUTIONS: tuple[
             "LICENSES/JSON-Schema-Test-Suite-MIT.txt",
             "remotes/draft2020-12/metaschema-no-validation.json",
             "remotes/draft2020-12/metaschema-optional-vocabulary.json",
+            "tests/draft2020-12/vocabulary.json",
         ),
         None,
         (),
@@ -759,6 +782,21 @@ def verify_notice_bytes(
         errors.append(f"{label}: NOTICE is not valid UTF-8: {exc}")
         return errors
 
+    actual_ids = [
+        match.group(1)
+        for match in _NOTICE_SECTION_RE.finditer(notice_text)
+    ]
+    expected_ids = [
+        section_id
+        for section_id, _, _, _ in REQUIRED_NOTICE_SECTIONS
+        if section_id != "0"
+    ]
+    if actual_ids != expected_ids:
+        errors.append(
+            f"{label}: NOTICE section numbering/order mismatch: "
+            f"expected {expected_ids!r}, got {actual_ids!r}"
+        )
+
     sections = parse_notice_sections(notice_text)
     for sec_id, sec_title, markers, sec_licenses in REQUIRED_NOTICE_SECTIONS:
         sec_text = sections.get(sec_id)
@@ -819,3 +857,65 @@ def verify_metaschema_embedded_hashes(src_text: str, *, label: str) -> list[str]
                 f"content SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
             )
     return errors
+
+
+def validate_release_provenance(
+    data: object,
+    *,
+    version: str,
+    commit: str,
+    target: str,
+    label: str,
+    allow_dirty: bool = False,
+) -> None:
+    if not isinstance(data, dict):
+        raise SystemExit(f"{label}: expected a JSON object")
+
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        raise SystemExit(f"{label}: unsupported schema_version")
+
+    if data.get("version") != version:
+        raise SystemExit(f"{label}: release version mismatch")
+
+    if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        raise SystemExit(f"{label}: invalid expected git_commit")
+
+    if data.get("git_commit") != commit:
+        raise SystemExit(f"{label}: git_commit mismatch")
+
+    dirty = data.get("git_dirty")
+    if type(dirty) is not bool:
+        raise SystemExit(f"{label}: missing or invalid git_dirty")
+    if dirty and not allow_dirty:
+        raise SystemExit(f"{label}: dirty build cannot be distributed")
+
+    if data.get("mode") != "release" or data.get("target") != target:
+        raise SystemExit(f"{label}: expected a release build for {target}")
+
+    versions = data.get("moon_version_all")
+    if (
+        not isinstance(versions, list)
+        or not versions
+        or not all(isinstance(line, str) and line.strip() for line in versions)
+    ):
+        raise SystemExit(f"{label}: missing MoonBit version evidence")
+
+    if not any(
+        re.search(
+            r"(?<![0-9A-Za-z.+-])v?"
+            + re.escape(PINNED_MOONBIT_VERSION)
+            + r"(?![0-9A-Za-z.+-])",
+            line,
+        )
+        for line in versions
+    ):
+        raise SystemExit(f"{label}: unexpected MoonBit toolchain")
+
+    expected_core = REQUIRED_LICENSE_SHA256["LICENSES/MoonBit-Core-NOTICE.txt"]
+    if data.get("moon_core_notice_sha256") != expected_core:
+        raise SystemExit(f"{label}: MoonBit Core NOTICE hash mismatch")
+
+    package = "cmd/cuesmith" if target == "native" else "cmd/studio"
+    expected_command = ["moon", "build", "--target", target, "--release", package]
+    if data.get("build_command") != expected_command:
+        raise SystemExit(f"{label}: unexpected build command")

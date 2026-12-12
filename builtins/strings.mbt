@@ -153,7 +153,7 @@ fn str_expect_int(
 }
 
 ///|
-/// Unicode 16.0.0 `White_Space` codepoint predicate (25 code points from UCD
+/// `str_is_space` implements Unicode 16.0.0 `White_Space` (25 code points from UCD
 /// 16.0.0 `PropList.txt`, Copyright © 1991-2026 Unicode, Inc.,
 /// `SPDX-License-Identifier: Unicode-3.0`; see `NOTICE` and
 /// `LICENSES/Unicode-3.0.txt`).
@@ -625,7 +625,7 @@ fn str_char_to_upper(ch : Char) -> Char {
 }
 
 ///|
-/// Maps a Unicode scalar to its simple title-case equivalent, handling the four
+/// `str_char_to_title` applies uppercase mapping with overrides for the four
 /// Latin digraph `Simple_Titlecase_Mapping` groups from UCD 16.0.0
 /// `UnicodeData.txt` (`U+01C4..U+01CC`, `U+01F1..U+01F3`;
 /// `SPDX-License-Identifier: Unicode-3.0`; see `NOTICE` and

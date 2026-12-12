@@ -985,6 +985,11 @@ fn mth_round_to_even_num(
 // Permission to use, copy, modify, and distribute this
 // software is freely granted, provided that this notice
 // is preserved.
+//
+// Source-file copyrights:
+// Copyright 2009 The Go Authors. All rights reserved. (`int.go`, `frexp.go`)
+// Copyright 2009-2010 The Go Authors. All rights reserved. (`mod.go`)
+// Copyright 2010 The Go Authors. All rights reserved. (`logb.go`, `remainder.go`)
 
 ///|
 fn mth_jacobi(

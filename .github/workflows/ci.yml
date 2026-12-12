@@ -21,10 +21,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install MoonBit
-        run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Install pinned MoonBit (SHA-256 verified)
+        run: python3 -B scripts/install_moonbit_pinned.py
 
       - name: Show toolchain versions
         run: |
@@ -108,19 +106,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install MoonBit (Linux / macOS)
+      - name: Install pinned MoonBit (Linux / macOS, SHA-256 verified)
         if: runner.os != 'Windows'
         shell: bash
-        run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+        run: python3 -B scripts/install_moonbit_pinned.py
 
-      - name: Install MoonBit (Windows)
+      - name: Install pinned MoonBit (Windows, SHA-256 verified)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
-          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.moon\bin"
+        run: python -B scripts/install_moonbit_pinned.py
 
       - name: Show MoonBit toolchain version
         shell: bash
@@ -281,10 +275,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install MoonBit
-        run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Install pinned MoonBit (SHA-256 verified)
+        run: python3 -B scripts/install_moonbit_pinned.py
 
       - name: Build native CLI
         run: |
@@ -325,10 +317,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install MoonBit
-        run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Install pinned MoonBit (SHA-256 verified)
+        run: python3 -B scripts/install_moonbit_pinned.py
 
       - name: Show toolchain versions
         run: |
@@ -360,10 +350,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install MoonBit
-        run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Install pinned MoonBit (SHA-256 verified)
+        run: python3 -B scripts/install_moonbit_pinned.py
 
       - name: Show toolchain versions
         run: |

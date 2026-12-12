@@ -3832,7 +3832,16 @@ def wave9_idna_format_e2e_checks(cuesmith_exe: Path | str) -> None:
 
 
 def main() -> int:
-    binary = build_native_cli()
+    if not __debug__:
+        raise SystemExit("test_cli_native.py requires Python assertions enabled")
+
+    configured_binary = os.environ.get("CUESMITH_BIN")
+    if configured_binary:
+        binary = Path(configured_binary).absolute()
+        if binary.is_symlink() or not binary.is_file():
+            raise SystemExit(f"invalid CUESMITH_BIN: {binary}")
+    else:
+        binary = build_native_cli()
     exe = binary
     tests = [
         test_meta_and_usage,

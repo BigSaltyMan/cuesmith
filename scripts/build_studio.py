@@ -23,6 +23,11 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from build_cli import (  # noqa: E402
+    _write_manifest_atomic,
+    git_build_identity,
+    replace_with_inherited_acl,
+)
 from legal_manifest import LEGAL_BUNDLE_ASSETS, read_release_version  # noqa: E402
 
 WEB_ASSETS = ("index.html", "styles.css", "app.js", "worker.js")
@@ -188,48 +193,6 @@ def _supports_dir_fd_atomic_copy() -> bool:
     )
 
 
-def _restore_windows_inherited_acl(dst: Path) -> None:
-    """Clear protected staging-dir ACL on Windows so `dst` inherits `dst.parent`'s DACL."""
-    if os.name != "nt":
-        return
-    from ctypes import wintypes
-
-    SE_FILE_OBJECT = 1
-    DACL_SECURITY_INFORMATION = 0x00000004
-    UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
-    ACL_REVISION = 2
-
-    advapi32 = ctypes.WinDLL("advapi32")
-    acl_buf = ctypes.create_string_buffer(8)
-    advapi32.InitializeAcl.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
-    advapi32.InitializeAcl.restype = wintypes.BOOL
-    if not advapi32.InitializeAcl(acl_buf, 8, ACL_REVISION):
-        raise SystemExit(f"failed to initialize empty ACL for {dst}")
-    advapi32.SetNamedSecurityInfoW.argtypes = [
-        wintypes.LPWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    ]
-    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
-    rc = advapi32.SetNamedSecurityInfoW(
-        str(dst),
-        SE_FILE_OBJECT,
-        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
-        None,
-        None,
-        acl_buf,
-        None,
-    )
-    if rc != 0:
-        raise SystemExit(
-            f"failed to restore inherited Windows ACL on {dst} (WinError {rc})"
-        )
-
-
 def _atomic_copy_file(src: Path, dst: Path) -> None:
     """Copy `src` to `dst` through a pinned private 0700 staging dir and fd-based fchmod."""
     staged_name = f"{dst.name}.tmp"
@@ -333,8 +296,7 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
                                     fchmod(tmp_file.fileno(), stat.S_IMODE(src_st.st_mode))
                                 os.fsync(tmp_file.fileno())
                         validate_copy_target(dst)
-                        os.replace(staged_path, dst)
-                        _restore_windows_inherited_acl(dst)
+                        replace_with_inherited_acl(staged_path, dst)
                     finally:
                         try:
                             staged_path.unlink(missing_ok=True)
@@ -419,6 +381,7 @@ def build_studio(
     if target_js.exists():
         target_js.unlink()
 
+    identity_before = git_build_identity(root)
     build_start = time.time()
     cmd = ["moon", "build", "--target", "js"]
     cmd.append("--debug" if debug else "--release")
@@ -474,6 +437,17 @@ def build_studio(
     bundle_js = raw_dest_dir / "cuesmith-studio.js"
     copy_plan.append((target_js, bundle_js, "cuesmith-studio.js"))
 
+    expected_optional = {
+        "cuesmith-studio.d.ts": target_js.with_suffix(".d.ts"),
+        "moonbit.d.ts": target_js.parent / "moonbit.d.ts",
+    }
+    for output_name, source_path in expected_optional.items():
+        existing = raw_dest_dir / output_name
+        if existing.exists() and not source_path.is_file():
+            raise SystemExit(
+                f"stale optional studio output requires a fresh --out-dir: {existing}"
+            )
+
     dts_src = target_js.with_suffix(".d.ts")
     if dts_src.is_file():
         copy_plan.append(
@@ -496,6 +470,8 @@ def build_studio(
         safe_copy_file(src, dst)
         copied_files.append(rel_name)
         raw_out = dst.read_bytes()
+        if raw_out != src.read_bytes():
+            raise SystemExit(f"published studio asset differs from source: {rel_name}")
         file_manifest[rel_name] = {
             "bytes": len(raw_out),
             "sha256": hashlib.sha256(raw_out).hexdigest(),
@@ -518,11 +494,15 @@ def build_studio(
             core_notice_path.read_bytes().replace(b"\r\n", b"\n")
         ).hexdigest()
 
+    git_commit, git_dirty = git_build_identity(root)
+    if (git_commit, git_dirty) != identity_before:
+        raise SystemExit("Git source state changed during Web IDE build")
+
     manifest_obj = {
         "schema_version": 1,
         "version": read_release_version(root),
-        "git_commit": _run_text(["git", "rev-parse", "HEAD"]) or "unknown",
-        "git_dirty": bool(_run_text(["git", "status", "--porcelain", "--untracked-files=no"])),
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
         "mode": mode,
         "target": "js",
         "build_command": cmd,
@@ -537,18 +517,7 @@ def build_studio(
     }
     manifest_dst = raw_dest_dir / "build-manifest.json"
     validate_copy_target(manifest_dst)
-    with tempfile.NamedTemporaryFile(
-        dir=str(raw_dest_dir), prefix=".build-manifest.", suffix=".tmp", delete=False
-    ) as tfp:
-        tfp.write((json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n").encode("utf-8"))
-        tfp.flush()
-        os.fsync(tfp.fileno())
-        tmp_manifest = Path(tfp.name)
-    try:
-        os.replace(tmp_manifest, manifest_dst)
-        _restore_windows_inherited_acl(manifest_dst)
-    finally:
-        tmp_manifest.unlink(missing_ok=True)
+    _write_manifest_atomic(manifest_dst, manifest_obj)
     copied_files.append("build-manifest.json")
 
     return {

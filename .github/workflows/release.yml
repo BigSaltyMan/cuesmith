@@ -36,12 +36,12 @@ jobs:
       - name: Install pinned MoonBit (SHA-256 verified)
         if: runner.os != 'Windows'
         shell: bash
-        run: python3 scripts/install_moonbit_pinned.py --force
+        run: python3 -B scripts/install_moonbit_pinned.py
 
       - name: Install pinned MoonBit (Windows, SHA-256 verified)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: python scripts/install_moonbit_pinned.py --force
+        run: python -B scripts/install_moonbit_pinned.py
 
       - name: Show toolchain versions (Linux / macOS)
         if: runner.os != 'Windows'
@@ -68,7 +68,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $bin = (python scripts/build_cli.py).Trim()
+          $bin = python scripts/build_cli.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = ($bin | Out-String).Trim()
+          if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
+            throw "Missing native CLI executable"
+          }
           Add-Content -Path $env:GITHUB_ENV -Value "CUESMITH_BIN=$bin"
 
       - name: Run native CLI E2E tests (Linux / macOS)
@@ -100,6 +105,7 @@ jobs:
             --binary "$CUESMITH_BIN" \
             --build-manifest "${CUESMITH_BIN}.build-manifest.json" \
             --out-dir dist
+          python3 scripts/package_release.py --verify-dir dist --commit "$GITHUB_SHA"
           mv dist/SHA256SUMS "dist/SHA256SUMS-${{ matrix.platform }}"
 
       - name: Package release archive (Windows)
@@ -111,6 +117,9 @@ jobs:
             --binary "$env:CUESMITH_BIN" `
             --build-manifest "$($env:CUESMITH_BIN).build-manifest.json" `
             --out-dir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/package_release.py --verify-dir dist --commit "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Move-Item -Force dist/SHA256SUMS "dist/SHA256SUMS-${{ matrix.platform }}"
 
       - name: Upload CLI release artifact
@@ -132,7 +141,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install pinned MoonBit (SHA-256 verified)
-        run: python3 scripts/install_moonbit_pinned.py --force
+        run: python3 -B scripts/install_moonbit_pinned.py
 
       - name: Show toolchain versions
         run: |
@@ -178,7 +187,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install pinned MoonBit (SHA-256 verified)
-        run: python3 scripts/install_moonbit_pinned.py --force
+        run: python3 -B scripts/install_moonbit_pinned.py
 
       - name: Show toolchain versions
         run: |
@@ -216,7 +225,13 @@ jobs:
           merge-multiple: true
 
       - name: Merge & verify release artifacts
-        run: python3 scripts/package_release.py --merge-dir dist --verify-dir dist
+        run: |
+          set -euo pipefail
+          python3 scripts/package_release.py \
+            --merge-dir dist \
+            --verify-dir dist \
+            --commit "$GITHUB_SHA" \
+            --json
 
       - name: Verify tag matches moon.mod version
         if: startsWith(github.ref, 'refs/tags/v')

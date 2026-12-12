@@ -1104,6 +1104,17 @@ def _audit_readme_content(
                 f"{prefix}{readme_name} missing required tag-pinned license/notice link: {req_url}"
             )
     for line_no, target in links:
+        repo_match = re.fullmatch(
+            r"https://github\.com/BigSaltyMan/cuesmith/blob/([^/]+)/"
+            r"(LICENSE|NOTICE|LICENSES/[^?#]+)(?:[?#].*)?",
+            target,
+        )
+        if repo_match:
+            required_tag = f"v{read_release_version(repo_root())}"
+            if repo_match.group(1) != required_tag:
+                res.fail(
+                    f"{prefix}{readme_name}:{line_no} has non-release legal link: {target}"
+                )
         if not target:
             res.fail(f"{prefix}{readme_name}:{line_no} contains empty Markdown link target")
         elif target.startswith("#"):
@@ -2357,6 +2368,10 @@ def audit_metadata_and_links(root: Path) -> tuple[AuditSectionResult, str]:
         *REQUIRED_LICENSE_PATHS,
         *(spec[0] for spec in REQUIRED_SOURCE_ATTRIBUTIONS),
     )
+    for rel in wt_legal_paths:
+        path = root / rel
+        if path.is_symlink() or not path.is_file():
+            res.fail(f"missing or invalid working-tree legal/source file: {rel}")
     wt_payloads = {
         rel: (root / rel).read_bytes()
         for rel in wt_legal_paths
@@ -2488,17 +2503,67 @@ def audit_remote_release_urls(root: Path, version: str) -> AuditSectionResult:
     """Verify published raw GitHub tag URLs for LICENSE, NOTICE, and LICENSES/*.txt match local bytes."""
     res = AuditSectionResult(name="audit_5_remote_tag_legal_urls")
     tag = f"v{version}"
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag):
+        res.fail(f"invalid remote audit tag: {tag!r}")
+        return res
+
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        ).stdout.strip()
+
+        remote = subprocess.run(
+            [
+                "git",
+                "ls-remote",
+                "--tags",
+                "https://github.com/BigSaltyMan/cuesmith.git",
+                f"refs/tags/{tag}",
+                f"refs/tags/{tag}^{{}}",
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+        refs = {}
+        for line in remote.stdout.splitlines():
+            sha, ref = line.split("\t", 1)
+            refs[ref] = sha
+
+        direct = f"refs/tags/{tag}"
+        if direct not in refs:
+            res.fail(f"remote tag does not exist: {tag}")
+            return res
+
+        remote_commit = refs.get(direct + "^{}", refs[direct])
+        if remote_commit != head:
+            res.fail(f"remote tag commit {remote_commit} differs from HEAD {head}")
+            return res
+
+        res.details["remote_commit"] = remote_commit
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        res.fail(f"cannot resolve remote tag {tag}: {exc}")
+        return res
+
     checked: list[str] = []
     for rel in ("LICENSE", "NOTICE", *REQUIRED_LICENSE_PATHS):
         local_bytes = (root / rel).read_bytes()
-        raw_url = f"https://raw.githubusercontent.com/BigSaltyMan/cuesmith/{tag}/{rel}"
+        raw_url = f"https://raw.githubusercontent.com/BigSaltyMan/cuesmith/{remote_commit}/{rel}"
         try:
             req = urllib.request.Request(raw_url, headers={"User-Agent": "cuesmith-release-audit/1.0"})
             with urllib.request.urlopen(req, timeout=20) as resp:
                 if resp.status != 200:
                     res.fail(f"remote tag URL returned HTTP {resp.status}: {raw_url}")
                     continue
-                remote_bytes = resp.read()
+                remote_bytes = resp.read(len(local_bytes) + 1)
         except Exception as exc:
             res.fail(f"failed to fetch remote tag URL {raw_url}: {exc}")
             continue
@@ -3355,6 +3420,31 @@ def run_self_tests(*, json_output: bool = False) -> int:
             "https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE",
         )
 
+        duplicate_section_notice = (
+            raw_notice_text
+            + "\n"
+            + "=" * 80
+            + "\n5. Duplicate Go attribution section\n"
+            + "=" * 80
+            + "\n"
+        ).encode("utf-8")
+
+        mutable_extra_readme = (
+            ok_readme
+            + "\n[Mutable notice]"
+            + "(https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE)\n"
+        )
+
+        mixed_result = AuditSectionResult(name="mixed_legal_links")
+        _audit_readme_content(
+            "README.md",
+            mutable_extra_readme,
+            None,
+            mixed_result,
+        )
+        if mixed_result.passed:
+            st13.fail("README containing both pinned and mutable NOTICE links passed")
+
         # Baseline git archive TAR passes; single-fault truncations/deletions/README failures name file
         base_tar_13 = _build_synthetic_tar(
             [
@@ -3376,6 +3466,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             ("NOTICE", wrong_section_notice),
             ("NOTICE", wrong_path_notice),
             ("NOTICE", missing_2004_sun_notice),
+            ("NOTICE", duplicate_section_notice),
             ("eval/regex_unicode.mbt", truncated_regex_ucd.encode("utf-8")),
             ("codec/json_schema_idna_tables.mbt", truncated_regex_ucd.encode("utf-8")),
             ("builtins/html_entities.mbt", b"// WHATWG\nlet x = 1\n"),
@@ -3499,7 +3590,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
             if not any("README.zh-CN.md" in e and "NOTICE" in e for e in res_zh.errors):
                 st13.fail(f"missing expected README.zh-CN.md NOTICE link error: {res_zh.errors}")
 
-        for rel_path, bad_bytes in common_faults:
+        for rel_path, bad_bytes in (*common_faults, *git_only_faults):
             with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_wt_lic_") as tmp:
                 troot = Path(tmp)
                 _create_minimal_audit3_repo(troot, ok_readme, ok_readme)

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Install the pinned MoonBit toolchain with cryptographic SHA-256 verification.
 
-Used by GitHub Actions release and Pages workflows so every distributed native
-CLI binary and Web IDE JS bundle is compiled by the exact same verified
+Used by GitHub Actions CI, release, and Pages workflows so every distributed
+native CLI binary and Web IDE JS bundle is compiled by the exact same verified
 toolchain version and `moonbitlang/core` archive recorded in `legal_manifest.py`.
 """
 
@@ -55,15 +55,6 @@ def detect_moonbit_target() -> tuple[str, str]:
     raise SystemExit(f"unsupported OS: {sys_name!r}")
 
 
-def _assert_within_dir(dest_resolved: Path, candidate: Path, raw_name: str) -> Path:
-    resolved = candidate.resolve()
-    try:
-        resolved.relative_to(dest_resolved)
-    except ValueError as exc:
-        raise SystemExit(f"archive entry escapes target dir: {raw_name!r}") from exc
-    return resolved
-
-
 def download_and_verify(url: str, dest: Path, expected_sha256: str) -> None:
     req = urllib.request.Request(url, headers={"User-Agent": "cuesmith-ci/1.0"})
     h = hashlib.sha256()
@@ -85,98 +76,119 @@ def download_and_verify(url: str, dest: Path, expected_sha256: str) -> None:
         )
 
 
+def _archive_path(root: Path, name: str) -> Path:
+    if not name or "\x00" in name or "\\" in name or ":" in name:
+        raise SystemExit(f"unsafe archive member: {name!r}")
+
+    while name.startswith("./"):
+        name = name[2:]
+
+    if name in ("", "."):
+        return root
+
+    parts = name.rstrip("/").split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise SystemExit(f"unsafe archive member: {name!r}")
+
+    target = root.joinpath(*parts)
+    if not target.resolve().is_relative_to(root):
+        raise SystemExit(f"archive member escapes destination: {name!r}")
+    return target
+
+
 def safe_extract_tar(
     archive: Path,
     dest_dir: Path,
     *,
-    allow_internal_symlinks: bool = False,
+    core: bool = False,
 ) -> None:
-    dest_resolved = dest_dir.resolve()
-    deferred_symlinks: list[tuple[Path, str, Path]] = []
-    with tarfile.open(archive, "r:gz") as tf:
-        members = tf.getmembers()
-        for member in members:
-            if "\x00" in member.name or Path(member.name).is_absolute():
-                raise SystemExit(f"unsafe tar entry path: {member.name!r}")
-            target = _assert_within_dir(dest_resolved, dest_resolved / member.name, member.name)
-            if member.islnk():
-                raise SystemExit(f"refusing hardlink in toolchain tar: {member.name!r}")
-            if member.issym():
-                if not allow_internal_symlinks:
-                    raise SystemExit(
-                        f"refusing symlink in toolchain tar: {member.name!r} -> {member.linkname!r}"
-                    )
-                if "\x00" in member.linkname or Path(member.linkname).is_absolute():
-                    raise SystemExit(
-                        f"refusing absolute/unsafe symlink target: {member.name!r} -> {member.linkname!r}"
-                    )
-                link_resolved = _assert_within_dir(
-                    dest_resolved,
-                    target.parent / member.linkname,
-                    f"{member.name} -> {member.linkname}",
-                )
-                deferred_symlinks.append((target, member.linkname, link_resolved))
-                continue
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            if not member.isreg():
-                raise SystemExit(f"refusing special tar entry: {member.name!r}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            src_fp = tf.extractfile(member)
-            if src_fp is None:
-                raise SystemExit(f"failed to extract tar member: {member.name!r}")
-            with src_fp, target.open("wb") as dst_fp:
-                shutil.copyfileobj(src_fp, dst_fp)
-            if os.name == "posix":
-                os.chmod(target, stat.S_IMODE(member.mode))
+    root = dest_dir.resolve()
+    aliases: list[tuple[Path, Path]] = []
+    seen: set[Path] = set()
 
-    for link_path, link_target, resolved_target in deferred_symlinks:
-        link_path.parent.mkdir(parents=True, exist_ok=True)
-        if link_path.exists() or link_path.is_symlink():
-            link_path.unlink()
-        try:
-            os.symlink(link_target, link_path)
-        except OSError:
-            if resolved_target.is_file():
-                shutil.copyfile(resolved_target, link_path)
-            else:
-                raise
+    with tarfile.open(archive, "r:gz") as tf:
+        for member in tf:
+            dst = _archive_path(root, member.name)
+
+            if dst == root:
+                if not member.isdir():
+                    raise SystemExit(f"invalid root member: {member.name!r}")
+                continue
+
+            if dst in seen:
+                raise SystemExit(f"duplicate tar member: {member.name!r}")
+            seen.add(dst)
+
+            if core and not dst.is_relative_to(root / "core"):
+                raise SystemExit(f"unexpected core member: {member.name!r}")
+
+            if member.issym():
+                if (
+                    not core
+                    or dst.name != "README.md"
+                    or member.linkname != "README.mbt.md"
+                ):
+                    raise SystemExit(
+                        f"unexpected symlink: {member.name!r} -> {member.linkname!r}"
+                    )
+                aliases.append((dst, dst.with_name("README.mbt.md")))
+                continue
+
+            if member.isdir():
+                dst.mkdir(parents=True, exist_ok=True)
+                continue
+
+            if not member.isreg():
+                raise SystemExit(f"unexpected tar member type: {member.name!r}")
+
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            source = tf.extractfile(member)
+            if source is None:
+                raise SystemExit(f"unreadable tar member: {member.name!r}")
+
+            with source, dst.open("xb") as output:
+                shutil.copyfileobj(source, output)
+
+    for dst, source in aliases:
+        if source not in seen or source.is_symlink() or not source.is_file():
+            raise SystemExit(f"missing core README target: {source}")
+        with source.open("rb") as src, dst.open("xb") as output:
+            shutil.copyfileobj(src, output)
 
 
 def safe_extract_zip(archive: Path, dest_dir: Path) -> None:
-    dest_resolved = dest_dir.resolve()
+    root = dest_dir.resolve()
+    seen: set[Path] = set()
+
     with zipfile.ZipFile(archive, "r") as zf:
         for info in zf.infolist():
-            if "\x00" in info.filename or Path(info.filename).is_absolute():
-                raise SystemExit(f"unsafe zip entry path: {info.filename!r}")
-            mode_bits = (info.external_attr >> 16) & 0xFFFF
-            if stat.S_ISLNK(mode_bits):
-                raise SystemExit(f"refusing symlink in toolchain zip: {info.filename!r}")
-            target = _assert_within_dir(dest_resolved, dest_resolved / info.filename, info.filename)
+            if info.orig_filename != info.filename:
+                raise SystemExit(f"invalid ZIP filename: {info.orig_filename!r}")
+
+            dst = _archive_path(root, info.filename)
+            if dst == root or dst in seen:
+                raise SystemExit(f"invalid or duplicate ZIP member: {info.filename!r}")
+            seen.add(dst)
+
+            kind = stat.S_IFMT(info.external_attr >> 16)
+            expected_kind = stat.S_IFDIR if info.is_dir() else stat.S_IFREG
+            if kind not in (0, expected_kind):
+                raise SystemExit(f"unexpected ZIP member type: {info.filename!r}")
+
             if info.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
+                dst.mkdir(parents=True, exist_ok=True)
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src_fp, target.open("wb") as dst_fp:
-                shutil.copyfileobj(src_fp, dst_fp)
+
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as source, dst.open("xb") as output:
+                shutil.copyfileobj(source, output)
 
 
-def mark_bin_executables(bin_dir: Path) -> None:
-    """Ensure all non-Wasm binaries under bin/ (including bin/internal/tcc) are +x on POSIX."""
-    if os.name != "posix" or not bin_dir.is_dir():
-        return
-    for child in bin_dir.rglob("*"):
-        if child.is_file() and not child.is_symlink() and child.suffix != ".wasm":
-            child.chmod(child.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-
-def install_pinned(moon_home: Path, *, force: bool = False) -> None:
-    allow_overwrite = force or os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
-    if moon_home.exists() and any(moon_home.iterdir()) and not allow_overwrite:
+def install_pinned(moon_home: Path) -> None:
+    moon_home = Path(os.path.abspath(moon_home))
+    if os.path.lexists(moon_home):
         raise SystemExit(
-            f"refusing to overwrite existing non-empty directory {moon_home}; "
-            "pass --force to replace it"
+            f"refusing to replace an existing MoonBit directory: {moon_home}"
         )
 
     target, ext = detect_moonbit_target()
@@ -199,44 +211,62 @@ def install_pinned(moon_home: Path, *, force: bool = False) -> None:
         download_and_verify(core_url, core_arc, expected_core_sha)
         print(f"Verified SHA-256 ({expected_core_sha}) for {core_arc.name}")
 
-        stage_dir = tmp / "moon_home_stage"
-        stage_dir.mkdir(parents=True, exist_ok=True)
+        moon_home.mkdir(mode=0o700, parents=True, exist_ok=False)
         if ext == "zip":
-            safe_extract_zip(bin_arc, stage_dir)
+            safe_extract_zip(bin_arc, moon_home)
         else:
-            safe_extract_tar(bin_arc, stage_dir, allow_internal_symlinks=False)
+            safe_extract_tar(bin_arc, moon_home)
 
-        lib_dir = stage_dir / "lib"
+        lib_dir = moon_home / "lib"
         lib_dir.mkdir(parents=True, exist_ok=True)
-        safe_extract_tar(core_arc, lib_dir, allow_internal_symlinks=True)
+        safe_extract_tar(core_arc, lib_dir, core=True)
 
-        # Verify core/NOTICE before touching destination moon_home.
-        core_notice = stage_dir / "lib" / "core" / "NOTICE"
-        if not core_notice.is_file():
-            raise SystemExit(f"missing core NOTICE after extraction: {core_notice}")
-        actual_core_notice_sha = hashlib.sha256(
-            core_notice.read_bytes().replace(b"\r\n", b"\n")
-        ).hexdigest()
-        expected_core_notice_sha = REQUIRED_LICENSE_SHA256["LICENSES/MoonBit-Core-NOTICE.txt"]
-        if actual_core_notice_sha != expected_core_notice_sha:
-            raise SystemExit(
-                f"installed core/NOTICE SHA-256 {actual_core_notice_sha} != "
-                f"expected {expected_core_notice_sha}"
-            )
+        bin_dir = moon_home / "bin"
+        if not bin_dir.is_dir():
+            raise SystemExit(f"missing toolchain bin directory: {bin_dir}")
 
-        mark_bin_executables(stage_dir / "bin")
+        if os.name == "posix":
+            for child in sorted(bin_dir.iterdir()):
+                if child.is_file() and child.suffix != ".wasm":
+                    child.chmod(0o755)
 
-        if moon_home.exists():
-            shutil.rmtree(moon_home)
-        moon_home.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(stage_dir), str(moon_home))
+            tcc = bin_dir / "internal" / "tcc"
+            if not tcc.is_file() or tcc.is_symlink():
+                raise SystemExit(f"missing internal tcc executable: {tcc}")
+            tcc.chmod(0o755)
+
+        suffix = ".exe" if os.name == "nt" else ""
+        for tool in ("moon", "moonc", "moonrun"):
+            exe = bin_dir / f"{tool}{suffix}"
+            if not exe.is_file() or exe.is_symlink():
+                raise SystemExit(f"missing toolchain executable: {exe}")
+            if os.name == "posix" and not os.access(exe, os.X_OK):
+                raise SystemExit(f"toolchain executable lacks +x: {exe}")
+
+    # Verify core/NOTICE matches repository LICENSES/MoonBit-Core-NOTICE.txt.
+    core_notice = moon_home / "lib" / "core" / "NOTICE"
+    if not core_notice.is_file():
+        raise SystemExit(f"missing core NOTICE after extraction: {core_notice}")
+    actual_core_notice_sha = hashlib.sha256(
+        core_notice.read_bytes().replace(b"\r\n", b"\n")
+    ).hexdigest()
+    expected_core_notice_sha = REQUIRED_LICENSE_SHA256["LICENSES/MoonBit-Core-NOTICE.txt"]
+    if actual_core_notice_sha != expected_core_notice_sha:
+        raise SystemExit(
+            f"installed core/NOTICE SHA-256 {actual_core_notice_sha} != "
+            f"expected {expected_core_notice_sha}"
+        )
 
     moon_exe = moon_home / "bin" / ("moon.exe" if os.name == "nt" else "moon")
-    env = {**os.environ, "PATH": f"{moon_home / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"}
+    env = {
+        **os.environ,
+        "MOON_HOME": str(moon_home),
+        "PATH": f"{moon_home / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
 
     # Bundle core for all standard targets just like upstream installer.
     for target_args in (
-        ["bundle", "--all"],
+        ["bundle", "--warn-list", "-a", "--all"],
         ["bundle", "--warn-list", "-a", "--target", "wasm-gc", "--quiet"],
     ):
         proc = subprocess.run(
@@ -267,43 +297,51 @@ def install_pinned(moon_home: Path, *, force: bool = False) -> None:
         )
 
     github_path = os.environ.get("GITHUB_PATH")
+    github_env = os.environ.get("GITHUB_ENV")
+
     if github_path:
         with open(github_path, "a", encoding="utf-8") as fp:
             fp.write(f"{moon_home / 'bin'}\n")
+
+    if github_env:
+        with open(github_env, "a", encoding="utf-8") as fp:
+            fp.write(f"MOON_HOME={moon_home}\n")
+
+    print(f"MOON_HOME={moon_home}")
 
 
 def run_self_tests() -> None:
     with tempfile.TemporaryDirectory(prefix="cuesmith_moon_install_st_") as td:
         tmp = Path(td)
 
-        # 1. Internal relative symlink allowed for core archives (README.md -> README.mbt.md)
+        # 1. Core README.md -> README.mbt.md symlink materialized as regular file
         core_tar = tmp / "core_ok.tar.gz"
         with tarfile.open(core_tar, "w:gz") as tf:
             body = b"# Async FS\n"
-            ti = tarfile.TarInfo("core/async/fs/README.mbt.md")
+            ti = tarfile.TarInfo("./core/async/fs/README.mbt.md")
             ti.size = len(body)
             tf.addfile(ti, io.BytesIO(body))
-            sym = tarfile.TarInfo("core/async/fs/README.md")
+            sym = tarfile.TarInfo("./core/async/fs/README.md")
             sym.type = tarfile.SYMTYPE
             sym.linkname = "README.mbt.md"
             tf.addfile(sym)
         dst_ok = tmp / "out_ok"
         dst_ok.mkdir()
-        safe_extract_tar(core_tar, dst_ok, allow_internal_symlinks=True)
+        safe_extract_tar(core_tar, dst_ok, core=True)
         readme = dst_ok / "core" / "async" / "fs" / "README.md"
-        if readme.read_bytes() != body:
-            raise AssertionError("internal relative symlink failed to resolve/materialize")
+        if readme.is_symlink() or readme.read_bytes() != body:
+            raise AssertionError("core README alias was not materialized as a regular file")
 
-        # 2. Same symlink rejected when allow_internal_symlinks=False (toolchain tar)
+        # 2. Toolchain tar (core=False) rejects any symlink
         dst_no_sym = tmp / "out_nosym"
         dst_no_sym.mkdir()
         try:
-            safe_extract_tar(core_tar, dst_no_sym, allow_internal_symlinks=False)
-            raise AssertionError("expected symlink refusal when allow_internal_symlinks=False")
+            safe_extract_tar(core_tar, dst_no_sym, core=False)
+            raise AssertionError("expected symlink refusal when core=False")
         except SystemExit:
             pass
 
-        # 3. Escaping symlink rejected even when allow_internal_symlinks=True
+        # 3. Core tar rejects non-README symlinks or escaping targets
         bad_sym_tar = tmp / "bad_sym.tar.gz"
         with tarfile.open(bad_sym_tar, "w:gz") as tf:
             sym = tarfile.TarInfo("core/escape.txt")
@@ -313,8 +351,8 @@ def run_self_tests() -> None:
         dst_bad = tmp / "out_bad"
         dst_bad.mkdir()
         try:
-            safe_extract_tar(bad_sym_tar, dst_bad, allow_internal_symlinks=True)
-            raise AssertionError("expected escaping symlink to be rejected")
+            safe_extract_tar(bad_sym_tar, dst_bad, core=True)
+            raise AssertionError("expected unexpected symlink to be rejected")
         except SystemExit:
             pass
 
@@ -325,25 +363,20 @@ def run_self_tests() -> None:
             ti.size = 3
             tf.addfile(ti, io.BytesIO(b"bad"))
         try:
-            safe_extract_tar(pref_tar, dst_ok, allow_internal_symlinks=True)
+            safe_extract_tar(pref_tar, dst_ok, core=True)
             raise AssertionError("expected sibling-prefix traversal to be rejected")
         except SystemExit:
             pass
 
-        # 5. Non-empty moon_home refused without --force (outside GITHUB_ACTIONS)
+        # 5. Existing moon_home always refused
         existing = tmp / "existing_moon"
         existing.mkdir()
         (existing / "sentinel").write_text("keep", encoding="utf-8")
-        old_gha = os.environ.pop("GITHUB_ACTIONS", None)
         try:
-            try:
-                install_pinned(existing, force=False)
-                raise AssertionError("expected non-empty moon_home to be refused without --force")
-            except SystemExit:
-                pass
-        finally:
-            if old_gha is not None:
-                os.environ["GITHUB_ACTIONS"] = old_gha
+            install_pinned(existing)
+            raise AssertionError("expected existing moon_home to be refused")
+        except SystemExit:
+            pass
         if not (existing / "sentinel").is_file():
             raise AssertionError("refused install deleted existing moon_home")
 
@@ -355,13 +388,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--moon-home",
         type=Path,
-        default=Path.home() / ".moon",
-        help="Target installation directory (default: ~/.moon).",
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Allow replacing an existing non-empty --moon-home directory.",
+        default=None,
+        help="New, non-existing installation directory.",
     )
     parser.add_argument(
         "--self-test",
@@ -373,7 +401,15 @@ def main(argv: list[str] | None = None) -> int:
         run_self_tests()
         print("PASS: install_moonbit_pinned.py self-tests passed.")
         return 0
-    install_pinned(args.moon_home, force=args.force)
+
+    moon_home = args.moon_home
+    if moon_home is None:
+        runner_temp = os.environ.get("RUNNER_TEMP")
+        if not runner_temp:
+            parser.error("--moon-home is required outside GitHub Actions")
+        moon_home = Path(runner_temp) / "cuesmith-pinned-moon"
+
+    install_pinned(moon_home)
     return 0
 
 

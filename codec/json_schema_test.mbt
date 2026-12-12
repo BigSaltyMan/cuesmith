@@ -11,6 +11,9 @@
 //   `remotes/draft2020-12/extendible-dynamic-ref.json`, `remotes/draft2020-12/detached-dynamicref.json` (adaptations)
 // - `tests/draft2020-12/refRemote.json`, `remotes/draft2020-12/different-id-ref-string.json`,
 //   `remotes/draft2020-12/nested/foo-ref-string.json`, `remotes/draft2020-12/nested-absolute-ref-to-string.json` (adaptations)
+// - `remotes/draft2020-12/urn-ref-string.json` (`urn_doc`, adapted retrieval URI,
+//   URN identifier and integer constraints) and `remotes/draft2020-12/nested/string.json`
+//   (`nested_string_doc`, adapted with a minimum length)
 // - `tests/draft2020-12/vocabulary.json`, `remotes/draft2020-12/metaschema-no-validation.json`,
 //   `remotes/draft2020-12/metaschema-optional-vocabulary.json` (adaptations)
 // Distributed in Git source and Mooncakes `.zip` test files (not compiled into
@@ -5122,11 +5125,13 @@ test "Wave 3 URI canonicalization: different-id, urn-id, nested relative base, e
 
   // Adapted from JSON-Schema-Test-Suite@55719286 (`tests/draft2020-12/refRemote.json`,
   // `remotes/draft2020-12/different-id-ref-string.json`,
+  // `remotes/draft2020-12/urn-ref-string.json`,
   // `remotes/draft2020-12/nested/foo-ref-string.json`,
-  // `remotes/draft2020-12/nested-absolute-ref-to-string.json`, and the URN
-  // identifier `urn:uuid:deadbeef-1234-ff00-00ff-4321feebdaed` from
-  // `tests/draft2020-12/ref.json`; Copyright (c) 2012 Julian Berman, MIT; see
-  // `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`).
+  // `remotes/draft2020-12/nested/string.json`, and
+  // `remotes/draft2020-12/nested-absolute-ref-to-string.json`).
+  // The URN identifier `urn:uuid:deadbeef-1234-ff00-00ff-4321feebdaed` comes from
+  // `tests/draft2020-12/ref.json`. Copyright (c) 2012 Julian Berman, MIT.
+  // See `NOTICE` and `LICENSES/JSON-Schema-Test-Suite-MIT.txt`.
   let diff_id_doc =
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",

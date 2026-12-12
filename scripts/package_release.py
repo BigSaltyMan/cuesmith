@@ -14,6 +14,7 @@ import platform as py_platform
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -51,13 +52,16 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from build_cli import inspect_native_binary_header  # noqa: E402
+from build_cli import _parse_pe_imports, inspect_native_binary_header  # noqa: E402
 from legal_manifest import (  # noqa: E402
     APACHE_LICENSE_SHA256,
     LEGAL_BUNDLE_ASSETS,
+    PINNED_MOONBIT_VERSION,
     REQUIRED_LICENSE_FILES,
+    REQUIRED_LICENSE_SHA256,
     REQUIRED_NOTICE_MARKERS,
     load_validated_license_bytes,
+    validate_release_provenance,
     verify_notice_bytes,
 )
 
@@ -600,6 +604,14 @@ def verify_archive_safety_and_layout(
                 raise SystemExit(
                     f"archive {name} entry {req} has mode {oct(mode)}, expected {oct(expected_mode)}"
                 )
+        actual_files = {
+            rel for rel, (is_dir, _) in entries.items() if not is_dir
+        }
+        if actual_files != set(required_files):
+            raise SystemExit(
+                f"archive {name} unexpected CLI files: "
+                f"{sorted(actual_files ^ set(required_files))}"
+            )
         legal_targets = (
             bin_rel,
             f"{expected_root}/LICENSE",
@@ -621,6 +633,12 @@ def verify_archive_safety_and_layout(
             "platform": arc_plat,
             "binary_sha256": bin_sha256,
             "binary_format": bin_format,
+            "binary_size": len(bin_bytes),
+            "dynamic_imports": (
+                _parse_pe_imports(bin_bytes)
+                if arc_plat == "windows-x86_64"
+                else None
+            ),
         }
     elif web_match:
         arc_ver = web_match.group("version")
@@ -650,7 +668,22 @@ def verify_archive_safety_and_layout(
             req_rel = f"{expected_root}/{req}"
             if req_rel not in entries or entries[req_rel][0]:
                 raise SystemExit(f"web-ide archive {name} missing required file: {req_rel}")
-        read_targets = tuple(f"{expected_root}/{req}" for req in web_required)
+        actual_web_files = {
+            rel[len(expected_root) + 1 :]
+            for rel, (is_dir, _) in entries.items()
+            if not is_dir
+        }
+        allowed_web_files = set(web_required) | {
+            "cuesmith-studio.d.ts",
+            "moonbit.d.ts",
+        }
+        extras = actual_web_files - allowed_web_files
+        if extras:
+            raise SystemExit(f"web-ide archive {name} unexpected files: {sorted(extras)}")
+
+        read_targets = tuple(
+            f"{expected_root}/{req}" for req in sorted(actual_web_files)
+        )
         member_bytes = _read_archive_member_bytes(archive_path, read_targets)
         _verify_legal_archive_contents(
             name,
@@ -665,16 +698,24 @@ def verify_archive_safety_and_layout(
             raise SystemExit(
                 f"web-ide archive {name} has invalid build-manifest.json: {exc}"
             ) from exc
-        if web_manifest.get("version") != expected_version:
-            raise SystemExit(
-                f"web-ide archive {name} build-manifest version {web_manifest.get('version')!r} != {expected_version!r}"
-            )
+        if not isinstance(web_manifest, dict):
+            raise SystemExit(f"web-ide archive {name} manifest must be an object")
+
+        web_commit = web_manifest.get("git_commit")
+        validate_release_provenance(
+            web_manifest,
+            version=expected_version,
+            commit=web_commit,
+            target="js",
+            label=f"web-ide archive {name}",
+        )
+
         files_map = web_manifest.get("files")
-        if not isinstance(files_map, dict):
-            raise SystemExit(f"web-ide archive {name} build-manifest missing 'files'")
-        for req in web_required:
-            if req == "build-manifest.json":
-                continue
+        expected_files = actual_web_files - {"build-manifest.json"}
+        if not isinstance(files_map, dict) or set(files_map) != expected_files:
+            raise SystemExit(f"web-ide archive {name} manifest inventory mismatch")
+
+        for req in sorted(expected_files):
             entry = files_map.get(req)
             if not isinstance(entry, dict):
                 raise SystemExit(
@@ -685,13 +726,8 @@ def verify_archive_safety_and_layout(
                 raise SystemExit(
                     f"web-ide archive {name} entry {req!r} does not match build-manifest.json SHA-256/bytes"
                 )
-        web_commit = web_manifest.get("git_commit")
-        if not isinstance(web_commit, str) or not web_commit.strip():
-            raise SystemExit(
-                f"web-ide archive {name} build-manifest missing non-empty 'git_commit'"
-            )
         return {"kind": "web-ide", "commit": web_commit}
-    return {"kind": "other"}
+    raise SystemExit(f"unrecognized release archive: {name}")
 
 
 def validate_build_info_record(
@@ -740,6 +776,21 @@ def validate_build_info_record(
         raise SystemExit(
             f"{source_label}: archive {data['archive']!r} != expected {expected_arc!r}"
         )
+    validate_release_provenance(
+        data,
+        version=data["version"],
+        commit=data["commit"],
+        target="native",
+        label=source_label,
+    )
+    _validate_link_inputs(data, source_label)
+
+    if type(data.get("binary_size")) is not int or data["binary_size"] <= 0:
+        raise SystemExit(f"{source_label}: invalid binary_size")
+    if data.get("toolchain_all") != data["moon_version_all"]:
+        raise SystemExit(f"{source_label}: inconsistent toolchain_all")
+    if data["toolchain"] != data["moon_version_all"][0]:
+        raise SystemExit(f"{source_label}: inconsistent toolchain")
     return data
 
 
@@ -760,6 +811,64 @@ def _list_release_archives(directory: Path) -> list[Path]:
     return archives
 
 
+def _validate_link_inputs(data: dict[str, Any], label: str) -> None:
+    platform_name = data.get("platform")
+    link = data.get("link_inputs")
+    if not isinstance(link, dict):
+        raise SystemExit(f"{label}: missing link_inputs")
+
+    imports = link.get("dynamic_imports")
+    if (
+        not isinstance(imports, list)
+        or not imports
+        or not all(isinstance(name, str) and name.strip() for name in imports)
+        or imports != sorted(set(imports))
+    ):
+        raise SystemExit(f"{label}: invalid dynamic_imports")
+
+    if (
+        link.get("tinycc_dynamic_dependency") is not False
+        or any("tcc" in name.lower() for name in imports)
+    ):
+        raise SystemExit(f"{label}: TinyCC dependency is present or unverified")
+
+    if platform_name == "windows-x86_64":
+        expected = {
+            "io_native.obj": ["LIBCMT"],
+            "__moonbit_link_core__/cuesmith.obj": ["LIBCMT"],
+        }
+        if link.get("crt_mode") != "msvc-static-libcmt (/MT)":
+            raise SystemExit(f"{label}: expected MSVC /MT")
+        if link.get("msvc_defaultlibs") != expected:
+            raise SystemExit(f"{label}: invalid MSVC object evidence")
+        if "kernel32.dll" not in {name.lower() for name in imports}:
+            raise SystemExit(f"{label}: missing Windows system imports")
+        if any(
+            re.match(r"(?i)^(?:ucrtbase|vcruntime\d+.*|msvcr\d+.*)\.dll$", name)
+            for name in imports
+        ):
+            raise SystemExit(f"{label}: dynamic CRT conflicts with /MT evidence")
+
+    elif platform_name in ("linux-x86_64", "linux-arm64"):
+        if link.get("crt_mode") != "system-dynamic-libc":
+            raise SystemExit(f"{label}: unexpected Linux CRT mode")
+        if not any(name.startswith("libc.so") for name in imports):
+            raise SystemExit(f"{label}: missing Linux libc dependency")
+
+    elif platform_name == "macos-arm64":
+        if link.get("crt_mode") != "system-dynamic-libSystem":
+            raise SystemExit(f"{label}: unexpected macOS CRT mode")
+        if not any("libSystem" in name for name in imports):
+            raise SystemExit(f"{label}: missing macOS libSystem dependency")
+
+    else:
+        raise SystemExit(f"{label}: unsupported link platform")
+
+    compiler = data.get("c_compiler")
+    if not isinstance(compiler, str) or compiler.strip() in ("", "unknown"):
+        raise SystemExit(f"{label}: missing compiler evidence")
+
+
 def _validate_build_manifest_for_binary(
     manifest_path: Path,
     *,
@@ -768,6 +877,9 @@ def _validate_build_manifest_for_binary(
     expected_platform: str,
     actual_binary_sha256: str,
     actual_binary_format: str,
+    actual_binary_size: int,
+    actual_binary_name: str,
+    actual_binary_imports: list[str] | None,
 ) -> dict[str, Any]:
     data = _load_json_file(manifest_path)
     if not isinstance(data, dict):
@@ -796,8 +908,31 @@ def _validate_build_manifest_for_binary(
         raise SystemExit(
             f"{manifest_path}: binary format {data.get('binary_format')!r} != {actual_binary_format!r}"
         )
-    if not isinstance(data.get("link_inputs"), dict):
-        raise SystemExit(f"{manifest_path}: missing 'link_inputs' runtime metadata")
+    validate_release_provenance(
+        data,
+        version=expected_version,
+        commit=expected_commit,
+        target="native",
+        label=str(manifest_path),
+    )
+
+    if data.get("binary_name") != actual_binary_name:
+        raise SystemExit(f"{manifest_path}: binary_name mismatch")
+
+    if (
+        type(data.get("binary_size")) is not int
+        or data["binary_size"] != actual_binary_size
+    ):
+        raise SystemExit(f"{manifest_path}: binary_size mismatch")
+
+    _validate_link_inputs(data, str(manifest_path))
+
+    if (
+        actual_binary_imports is not None
+        and data["link_inputs"]["dynamic_imports"] != actual_binary_imports
+    ):
+        raise SystemExit(f"{manifest_path}: PE import evidence mismatch")
+
     return data
 
 
@@ -838,6 +973,12 @@ def package_release(
     _, entries, bin_sha256, bin_format = _collect_archive_payload(
         root, version, target_plat, resolved_bin
     )
+    binary_member = f"cuesmith-v{version}-{target_plat}/{binary_name_for_platform(target_plat)}"
+    binary_bytes = next(
+        payload
+        for name, payload, _ in entries
+        if name == binary_member and payload is not None
+    )
     manifest = _validate_build_manifest_for_binary(
         manifest_file,
         expected_version=version,
@@ -845,6 +986,13 @@ def package_release(
         expected_platform=target_plat,
         actual_binary_sha256=bin_sha256,
         actual_binary_format=bin_format,
+        actual_binary_size=len(binary_bytes),
+        actual_binary_name=resolved_bin.name,
+        actual_binary_imports=(
+            _parse_pe_imports(binary_bytes)
+            if target_plat == "windows-x86_64"
+            else None
+        ),
     )
     moon_ver_all = manifest.get("moon_version_all")
     manifest_toolchain = (
@@ -852,7 +1000,21 @@ def package_release(
         if isinstance(moon_ver_all, list) and moon_ver_all and isinstance(moon_ver_all[0], str)
         else ""
     )
-    toolchain = toolchain_override or manifest_toolchain or detect_toolchain_version(root)
+    toolchain = toolchain_override or manifest_toolchain
+    if toolchain != manifest_toolchain:
+        raise SystemExit("toolchain override conflicts with build manifest")
+
+    legal_payload = {
+        name: payload
+        for name, payload, _ in entries
+        if payload is not None
+    }
+    _verify_legal_archive_contents(
+        "pending CLI release",
+        f"cuesmith-v{version}-{target_plat}",
+        legal_payload,
+        expected_notice_bytes=_load_expected_notice_bytes(root),
+    )
 
     arc_name = archive_name_for(version, target_plat)
     if target_plat.startswith("windows-"):
@@ -866,6 +1028,14 @@ def package_release(
     atomic_write_bytes(arc_path, arc_bytes)
 
     build_info = {
+        "schema_version": manifest["schema_version"],
+        "git_commit": manifest["git_commit"],
+        "git_dirty": manifest["git_dirty"],
+        "mode": manifest["mode"],
+        "target": manifest["target"],
+        "build_command": manifest["build_command"],
+        "moon_version_all": manifest["moon_version_all"],
+        "binary_size": manifest["binary_size"],
         "version": version,
         "commit": commit,
         "platform": target_plat,
@@ -1109,6 +1279,13 @@ def verify_release_dir(
             raise SystemExit(
                 f"{path.name}: packaged binary SHA-256/format in {arc_name!r} does not match build-info"
             )
+        if insp.get("binary_size") != rec["binary_size"]:
+            raise SystemExit(f"{path.name}: packaged binary size mismatch")
+        if (
+            insp.get("dynamic_imports") is not None
+            and insp["dynamic_imports"] != rec["link_inputs"]["dynamic_imports"]
+        ):
+            raise SystemExit(f"{path.name}: packaged PE imports mismatch")
         per_plat_records[rec["platform"]] = rec
 
     if merged_file.exists():
@@ -1146,11 +1323,22 @@ def verify_release_dir(
                 raise SystemExit(
                     f"build-info.json[{pname}] archive {arc_name!r} mismatch with SHA256SUMS"
                 )
-            insp = archive_inspections.get(arc_name, {})
-            if insp.get("binary_sha256") != validated["binary_sha256"] or insp.get("binary_format") != validated["binary_format"]:
-                raise SystemExit(
-                    f"build-info.json[{pname}] packaged binary SHA-256/format in {arc_name!r} does not match build-info.json"
-                )
+            inspection = archive_inspections.get(arc_name)
+            if not inspection or inspection["kind"] != "cli":
+                raise SystemExit(f"build-info.json[{pname}] missing CLI archive")
+            if (
+                size_map[arc_name] != validated["bytes"]
+                or inspection["binary_sha256"] != validated["binary_sha256"]
+                or inspection["binary_format"] != validated["binary_format"]
+                or inspection["binary_size"] != validated["binary_size"]
+            ):
+                raise SystemExit(f"build-info.json[{pname}] binary metadata mismatch")
+            if (
+                inspection["dynamic_imports"] is not None
+                and inspection["dynamic_imports"]
+                != validated["link_inputs"]["dynamic_imports"]
+            ):
+                raise SystemExit(f"build-info.json[{pname}] PE import mismatch")
         arcs = merged["archives"]
         if not isinstance(arcs, dict):
             raise SystemExit("build-info.json 'archives' must be an object")
@@ -1168,6 +1356,23 @@ def verify_release_dir(
                 raise SystemExit(
                     f"build-info.json archives missing entry for {arc_name!r}"
                 )
+
+    if set(sum_map) != set(archive_inspections):
+        raise SystemExit("SHA256SUMS must cover exactly the release archives")
+
+    actual_cli_platforms = {
+        item["platform"]
+        for item in archive_inspections.values()
+        if item["kind"] == "cli"
+    }
+
+    if merged_file.exists():
+        if set(plats) != actual_cli_platforms:
+            raise SystemExit("merged build-info platform inventory mismatch")
+        if per_plat_records and set(per_plat_records) != set(plats):
+            raise SystemExit("partial and merged platform inventories differ")
+    elif set(per_plat_records) != actual_cli_platforms:
+        raise SystemExit("CLI archive lacks matching platform metadata")
 
     if len(commits) != 1:
         raise SystemExit(f"inconsistent commit values across release metadata: {sorted(commits)}")
@@ -1235,26 +1440,81 @@ def run_self_tests() -> None:
         commit = "afec3ca000000000000000000000000000000000"
 
         def _make_fake_pe_x64(tag: bytes) -> bytes:
-            buf = bytearray(0x80)
-            buf[0:2] = b"MZ"
-            buf[0x3C:0x40] = (0x40).to_bytes(4, "little")
+            buf = bytearray(0x400)
+            buf[:2] = b"MZ"
+            struct.pack_into("<I", buf, 0x3C, 0x40)
             buf[0x40:0x44] = b"PE\x00\x00"
-            buf[0x44:0x46] = (0x8664).to_bytes(2, "little")
+            struct.pack_into(
+                "<HHIIIHH", buf, 0x44,
+                0x8664, 1, 0, 0, 0, 240, 0x22,
+            )
+            optional = 0x58
+            struct.pack_into("<H", buf, optional, 0x20B)
+            struct.pack_into("<I", buf, optional + 16, 0x1080)
+            struct.pack_into("<I", buf, optional + 108, 16)
+            struct.pack_into("<II", buf, optional + 120, 0x1000, 40)
+
+            section = optional + 240
+            buf[section:section + 8] = b".text\x00\x00\x00"
+            struct.pack_into(
+                "<IIII", buf, section + 8,
+                0x200, 0x1000, 0x200, 0x200,
+            )
+            struct.pack_into(
+                "<IIIII", buf, 0x200,
+                0x1060, 0, 0, 0x1040, 0x1050,
+            )
+            dll = b"KERNEL32.dll\x00"
+            buf[0x240:0x240 + len(dll)] = dll
+            buf[0x280] = 0xC3
             return bytes(buf) + tag
 
         def _make_fake_elf(machine: int, tag: bytes) -> bytes:
-            buf = bytearray(64)
-            buf[0:4] = b"\x7fELF"
-            buf[4] = 2  # 64-bit
-            buf[5] = 1  # little-endian
-            buf[18:20] = machine.to_bytes(2, "little")
+            buf = bytearray(0x100)
+            buf[:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<HHI", buf, 16, 2, machine, 1)
+            struct.pack_into("<QQ", buf, 24, 0x400080, 64)
+            struct.pack_into("<HHH", buf, 52, 64, 56, 1)
+            struct.pack_into(
+                "<IIQQQQQQ", buf, 64,
+                1, 5, 0, 0x400000, 0x400000,
+                len(buf), len(buf), 0x1000,
+            )
             return bytes(buf) + tag
 
         def _make_fake_macho_arm64(tag: bytes) -> bytes:
-            buf = bytearray(32)
-            buf[0:4] = (0xFEEDFACF).to_bytes(4, "little")
-            buf[4:8] = (0x0100000C).to_bytes(4, "little")
+            buf = bytearray(0x80)
+            struct.pack_into(
+                "<IIIIIIII", buf, 0,
+                0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0,
+            )
+            struct.pack_into("<IIQQ", buf, 32, 0x80000028, 24, 64, 0)
             return bytes(buf) + tag
+
+        def _fake_links(platform_name: str) -> dict[str, Any]:
+            if platform_name == "windows-x86_64":
+                return {
+                    "crt_mode": "msvc-static-libcmt (/MT)",
+                    "dynamic_imports": ["KERNEL32.dll"],
+                    "tinycc_dynamic_dependency": False,
+                    "msvc_defaultlibs": {
+                        "io_native.obj": ["LIBCMT"],
+                        "__moonbit_link_core__/cuesmith.obj": ["LIBCMT"],
+                    },
+                }
+            if platform_name == "macos-arm64":
+                crt = "system-dynamic-libSystem"
+                imports = ["/usr/lib/libSystem.B.dylib"]
+            else:
+                crt = "system-dynamic-libc"
+                imports = ["libc.so.6"]
+
+            return {
+                "crt_mode": crt,
+                "dynamic_imports": imports,
+                "tinycc_dynamic_dependency": False,
+                "msvc_defaultlibs": {},
+            }
 
         def _write_fake_bin_and_manifest(
             path: Path, raw: bytes, plat_name: str, fmt: str, git_sha: str = commit, ver: str = "0.1.0"
@@ -1275,10 +1535,15 @@ def run_self_tests() -> None:
                         "binary_sha256": sha256_bytes(raw),
                         "binary_size": len(raw),
                         "binary_format": fmt,
-                        "moon_version_all": ["moon 0.1.0-test"],
-                        "moon_core_notice_sha256": "",
+                        "moon_version_all": [f"moonc {PINNED_MOONBIT_VERSION}"],
+                        "moon_core_notice_sha256": REQUIRED_LICENSE_SHA256[
+                            "LICENSES/MoonBit-Core-NOTICE.txt"
+                        ],
+                        "build_command": [
+                            "moon", "build", "--target", "native", "--release", "cmd/cuesmith"
+                        ],
                         "c_compiler": "test-cc",
-                        "link_inputs": {"crt_mode": "test", "dynamic_imports": [], "tinycc_lgpl_linked": False},
+                        "link_inputs": _fake_links(plat_name),
                         "built_at_utc": "2026-12-12T00:00:00Z",
                     },
                     indent=2,
@@ -1336,9 +1601,55 @@ def run_self_tests() -> None:
         )
         assert "MZ header" in wrong_arch_err, wrong_arch_err
 
-        license_as_exe = bins_dir / "not_exe.exe"
-        license_as_exe.write_bytes(load_validated_license_bytes("LICENSE", root=repo_root()))
+        for key, bad_value, expected in (
+            ("mode", "debug", "release build"),
+            ("target", "js", "release build"),
+            ("git_dirty", True, "dirty build"),
+            ("moon_version_all", ["moonc 0.0.0"], "toolchain"),
+            ("moon_core_notice_sha256", "0" * 64, "Core NOTICE"),
+            ("binary_size", 1, "binary_size"),
+            ("link_inputs", {}, "dynamic_imports"),
+        ):
+            bad_bin = bins_dir / f"invalid_{key}.exe"
+            marker = _write_fake_bin_and_manifest(
+                bad_bin,
+                _make_fake_pe_x64(b"BAD-META"),
+                "windows-x86_64",
+                "pe-x86_64",
+            )
+            record = _load_json_file(marker)
+            record[key] = bad_value
+            marker.write_text(json.dumps(record), encoding="utf-8")
+
+            message = _expect_exit(
+                package_release,
+                root=fake_root,
+                out_dir=tmp / f"bad_{key}",
+                plat="windows-x86_64",
+                binary_path=bad_bin,
+                commit_override=commit,
+            )
+            assert expected in message, (key, message)
+
         _expect_exit(
+            inspect_native_binary_header,
+            b"\xca\xfe\xba\xbe" + bytes(28),
+            "macos-arm64",
+        )
+        _expect_exit(
+            inspect_native_binary_header,
+            b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00",
+            "linux-x86_64",
+        )
+
+        license_as_exe = bins_dir / "not_exe.exe"
+        _write_fake_bin_and_manifest(
+            license_as_exe,
+            load_validated_license_bytes("LICENSE", root=repo_root()),
+            "windows-x86_64",
+            "pe-x86_64",
+        )
+        license_err = _expect_exit(
             package_release,
             root=fake_root,
             out_dir=tmp / "out_lic_exe",
@@ -1346,6 +1657,7 @@ def run_self_tests() -> None:
             binary_path=license_as_exe,
             commit_override=commit,
         )
+        assert "MZ header" in license_err, license_err
 
         # 1. Determinism check for .zip and .tar.gz
         out_a = tmp / "out_a"
@@ -1356,7 +1668,6 @@ def run_self_tests() -> None:
             plat="windows-x86_64",
             binary_path=win_bin,
             commit_override=commit,
-            toolchain_override="moon 0.1.0-test",
         )
         res_win_b = package_release(
             root=fake_root,
@@ -1364,7 +1675,6 @@ def run_self_tests() -> None:
             plat="windows-x86_64",
             binary_path=win_bin,
             commit_override=commit,
-            toolchain_override="moon 0.1.0-test",
         )
         assert res_win_a["meta"]["sha256"] == res_win_b["meta"]["sha256"], (
             "windows .zip archive must be deterministic"
@@ -1379,7 +1689,6 @@ def run_self_tests() -> None:
             plat="linux-x86_64",
             binary_path=lin_bin,
             commit_override=commit,
-            toolchain_override="moon 0.1.0-test",
         )
         res_lin_b = package_release(
             root=fake_root,
@@ -1387,7 +1696,6 @@ def run_self_tests() -> None:
             plat="linux-x86_64",
             binary_path=lin_bin,
             commit_override=commit,
-            toolchain_override="moon 0.1.0-test",
         )
         assert res_lin_a["meta"]["sha256"] == res_lin_b["meta"]["sha256"], (
             "linux .tar.gz archive must be deterministic"
@@ -1410,7 +1718,6 @@ def run_self_tests() -> None:
                 plat=plat_name,
                 binary_path=bin_p,
                 commit_override=commit,
-                toolchain_override="moon 0.1.0-test",
             )
             for item in stage.iterdir():
                 if item.name != "SHA256SUMS":
@@ -1437,6 +1744,14 @@ def run_self_tests() -> None:
                     "schema_version": 1,
                     "version": "0.1.0",
                     "git_commit": commit,
+                    "git_dirty": False,
+                    "moon_version_all": [f"moonc {PINNED_MOONBIT_VERSION}"],
+                    "moon_core_notice_sha256": REQUIRED_LICENSE_SHA256[
+                        "LICENSES/MoonBit-Core-NOTICE.txt"
+                    ],
+                    "build_command": [
+                        "moon", "build", "--target", "js", "--release", "cmd/studio"
+                    ],
                     "mode": "release",
                     "target": "js",
                     "files": {
@@ -1768,6 +2083,27 @@ def run_self_tests() -> None:
         verify_web_err = _expect_exit(verify_release_dir, web_mismatch_dir, root=fake_root)
         assert "inconsistent commit" in verify_web_err, f"unexpected verify err: {verify_web_err!r}"
 
+        # 7c. Metadata-only merged build-info.json without per-platform build-info-*.json
+        metadata_only = tmp / "merged_metadata_only"
+        shutil.copytree(merged_dir, metadata_only)
+        for platform_name in SUPPORTED_PLATFORMS:
+            (metadata_only / f"build-info-{platform_name}.json").unlink()
+
+        verify_release_dir(metadata_only, root=fake_root, commit_override=commit)
+
+        merged_path = metadata_only / "build-info.json"
+        record = _load_json_file(merged_path)
+        record["platforms"]["windows-x86_64"]["binary_sha256"] = "0" * 64
+        merged_path.write_text(json.dumps(record), encoding="utf-8")
+
+        meta_err = _expect_exit(
+            verify_release_dir,
+            metadata_only,
+            root=fake_root,
+            commit_override=commit,
+        )
+        assert "binary metadata mismatch" in meta_err, meta_err
+
         # 8. Symlink out-dir rejection
         outside = tmp / "outside_dir"
         outside.mkdir()
@@ -1857,6 +2193,11 @@ def main(argv: list[str] | None = None) -> int:
     root = repo_root()
     results: dict[str, Any] = {}
 
+    if args.commit is not None and args.commit != detect_git_commit(root):
+        raise SystemExit("--commit must match the current checkout")
+    if args.version is not None and args.version != read_moon_mod_version(root):
+        raise SystemExit("--version must match moon.mod")
+
     if args.merge_dir is not None or args.verify_dir is not None:
         if args.merge_dir is not None:
             results["merge"] = merge_release_dir(
@@ -1864,12 +2205,24 @@ def main(argv: list[str] | None = None) -> int:
                 root=root,
                 version_override=args.version,
             )
+            expected_ver = args.version or read_moon_mod_version(root)
+            expected_archives = {
+                archive_name_for(expected_ver, platform_name)
+                for platform_name in SUPPORTED_PLATFORMS
+            }
+            expected_archives.add(f"cuesmith-v{expected_ver}-web-ide.tar.gz")
+            if set(results["merge"]["archives"]) != expected_archives:
+                raise SystemExit(
+                    "release merge requires exactly four CLI archives and one Web IDE archive"
+                )
+            if set(results["merge"]["platforms"]) != set(SUPPORTED_PLATFORMS):
+                raise SystemExit("release merge requires all four CLI platforms")
         if args.verify_dir is not None:
             results["verify"] = verify_release_dir(
                 Path(args.verify_dir),
                 root=root,
                 version_override=args.version,
-                commit_override=args.commit,
+                commit_override=args.commit or detect_git_commit(root),
             )
         if args.as_json:
             print(json.dumps(results, indent=2, sort_keys=True))
