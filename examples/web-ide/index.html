@@ -3,19 +3,43 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>CueSmith Web IDE — Zero-Backend Browser CueSmith Studio</title>
+    <title>CueSmith Studio</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <header class="app-header">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">&amp;</div>
-        <div>
-          <h1>CueSmith Web IDE</h1>
-          <p class="brand-sub">
-            Pure MoonBit CUE Engine · LSP 3.17 · Trim Proof · Schema Diff &amp; SARIF
-          </p>
-        </div>
+        <svg
+          class="brand-mark"
+          width="28"
+          height="28"
+          viewBox="0 0 28 28"
+          fill="none"
+          aria-hidden="true"
+        >
+          <rect
+            x="1.5"
+            y="1.5"
+            width="25"
+            height="25"
+            rx="6"
+            fill="#1456d9"
+          />
+          <path
+            d="M8.5 9.5L14 6.5L19.5 9.5V15.5L14 18.5L8.5 15.5V9.5Z"
+            stroke="#ffffff"
+            stroke-width="1.75"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M14 12.5V21.5M8.5 9.5L14 12.5L19.5 9.5"
+            stroke="#93c5fd"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <h1 class="brand-title">CueSmith</h1>
       </div>
 
       <nav class="view-tabs" role="tablist" aria-label="CueSmith Studio views">
@@ -27,8 +51,9 @@
           aria-selected="true"
           aria-controls="panel-ide"
           data-view="ide"
+          data-i18n="tab.ide"
         >
-          1. Multi-File IDE (LSP &amp; Trim)
+          Multi-File IDE
         </button>
         <button
           type="button"
@@ -38,8 +63,9 @@
           aria-selected="false"
           aria-controls="panel-compat"
           data-view="compat"
+          data-i18n="tab.compat"
         >
-          2. Schema Diff &amp; SARIF
+          Schema Diff
         </button>
         <button
           type="button"
@@ -49,8 +75,9 @@
           aria-selected="false"
           aria-controls="panel-vet"
           data-view="vet"
+          data-i18n="tab.vet"
         >
-          3. Live vet &amp; Export
+          Live vet
         </button>
         <button
           type="button"
@@ -60,8 +87,9 @@
           aria-selected="false"
           aria-controls="panel-lattice"
           data-view="lattice"
+          data-i18n="tab.lattice"
         >
-          4. Lattice Inspector
+          Lattice
         </button>
         <button
           type="button"
@@ -71,22 +99,45 @@
           aria-selected="false"
           aria-controls="panel-schema"
           data-view="schema"
+          data-i18n="tab.schema"
         >
-          5. JSON Schema &amp; Stress Lab
+          Schema &amp; Stress
         </button>
       </nav>
 
       <div class="worker-controls">
+        <div class="segmented-strip lang-switch" role="group" aria-label="Interface language">
+          <button
+            type="button"
+            id="btn-lang-en"
+            class="btn btn-seg btn-sm is-active"
+            data-lang="en"
+            aria-pressed="true"
+          >
+            EN
+          </button>
+          <button
+            type="button"
+            id="btn-lang-zh"
+            class="btn btn-seg btn-sm"
+            data-lang="zh"
+            aria-pressed="false"
+          >
+            中文
+          </button>
+        </div>
         <span id="worker-status" class="status-pill status-idle" aria-live="polite">
           Worker: Booting…
         </span>
         <button
           type="button"
           id="btn-restart-worker"
-          class="btn btn-secondary"
+          class="btn btn-secondary btn-sm"
           title="Cancel any in-flight evaluation and restart the CueSmith Web Worker"
+          data-i18n="btn.restartWorker"
+          data-i18n-title="title.restartWorker"
         >
-          Cancel / Restart Worker
+          Restart worker
         </button>
       </div>
     </header>
@@ -101,222 +152,264 @@
         role="tabpanel"
         aria-labelledby="tab-ide"
       >
-        <div class="toolbar">
-          <div class="toolbar-group">
-            <label for="ide-preset" class="field-label">Workspace</label>
-            <select id="ide-preset" class="select-input">
-              <option value="multi_pkg">Multi-Package cue.mod</option>
-              <option value="trim_redundant">Redundant Fields (Trim Proof)</option>
-              <option value="broken_diag">Diagnostics &amp; Navigation</option>
-            </select>
-            <button type="button" id="btn-ide-reset" class="btn btn-ghost">
-              Reset Workspace
-            </button>
-            <button type="button" id="btn-ide-add-file" class="btn btn-secondary">
-              Add File
-            </button>
-          </div>
-
-          <div class="toolbar-group">
-            <button type="button" id="btn-ide-hover" class="btn btn-secondary btn-sm">
-              Hover
-            </button>
-            <button type="button" id="btn-ide-definition" class="btn btn-secondary btn-sm">
-              Definition
-            </button>
-            <button type="button" id="btn-ide-references" class="btn btn-secondary btn-sm">
-              References
-            </button>
-            <button type="button" id="btn-ide-complete" class="btn btn-secondary btn-sm">
-              Complete
-            </button>
-            <button type="button" id="btn-ide-format" class="btn btn-secondary btn-sm">
-              Format
-            </button>
-            <input
-              type="text"
-              id="ide-rename-input"
-              class="select-input ide-rename-input"
-              placeholder="New symbol name"
-              aria-label="New symbol name for LSP rename"
-            />
-            <button type="button" id="btn-ide-rename" class="btn btn-secondary btn-sm">
-              Rename
-            </button>
-            <button type="button" id="btn-ide-tokens" class="btn btn-secondary btn-sm">
-              Tokens
-            </button>
-            <button type="button" id="btn-ide-trim" class="btn btn-primary btn-sm">
-              Trim Workspace
-            </button>
-            <button
-              type="button"
-              id="btn-ide-apply-trim"
-              class="btn btn-success btn-sm"
-              disabled
-            >
-              Apply Trimmed
-            </button>
-          </div>
-        </div>
-
-        <div class="ide-layout">
-          <div class="card ide-editor-card">
-            <div id="ide-file-tabs" class="ide-file-tabs" role="tablist" aria-label="Workspace files"></div>
-            <div class="card-header ide-editor-meta">
-              <code id="ide-active-path" class="ide-path-label">/workspace/app/main.cue</code>
-              <div class="card-actions">
-                <span id="ide-cursor-pos" class="timing-meta">Ln 1, Col 1</span>
-              </div>
-            </div>
-            <textarea
-              id="ide-editor"
-              class="code-editor ide-code-editor"
-              spellcheck="false"
-              aria-label="Multi-file CUE IDE editor"
-            ></textarea>
-          </div>
-
-          <div class="ide-inspector-col">
-            <div class="card">
-              <div class="card-header">
-                <span class="card-title">LSP Diagnostics</span>
-                <div class="card-actions">
-                  <span id="ide-status-pill" class="status-pill status-idle" aria-live="polite">
-                    Ready
-                  </span>
-                  <span id="ide-timing" class="timing-meta"></span>
-                </div>
-              </div>
-              <div class="table-scroll ide-table-scroll">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>File</th>
-                      <th>Loc</th>
-                      <th>Sev</th>
-                      <th>Message</th>
-                    </tr>
-                  </thead>
-                  <tbody id="ide-diagnostics-body"></tbody>
-                </table>
-              </div>
+        <div class="workbench-sheet">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <label for="ide-preset" class="field-label" data-i18n="ide.workspace">Workspace</label>
+              <select id="ide-preset" class="select-input">
+                <option value="multi_pkg" data-i18n="ide.preset.multi">Multi-Package cue.mod</option>
+                <option value="trim_redundant" data-i18n="ide.preset.trim">Redundant Fields (Trim Proof)</option>
+                <option value="broken_diag" data-i18n="ide.preset.diag">Diagnostics &amp; Navigation</option>
+              </select>
+              <button type="button" id="btn-ide-reset" class="btn btn-ghost btn-sm" data-i18n="btn.reset">
+                Reset
+              </button>
+              <button type="button" id="btn-ide-add-file" class="btn btn-secondary btn-sm" data-i18n="ide.addFile">
+                Add file
+              </button>
             </div>
 
-            <div class="grid-2 ide-sub-grid">
-              <div class="card">
-                <div class="card-header">
-                  <span class="card-title">Document &amp; Workspace Symbols</span>
-                </div>
-                <div class="ide-ws-search-bar">
-                  <input
-                    type="text"
-                    id="ide-ws-symbol-query"
-                    class="select-input ide-ws-query-input"
-                    placeholder="Workspace symbol query…"
-                    aria-label="Workspace symbol search query"
-                  />
-                  <button
-                    type="button"
-                    id="btn-ide-ws-symbols"
-                    class="btn btn-secondary btn-sm"
+            <div class="toolbar-group">
+              <div class="segmented-strip" role="group" aria-label="LSP actions">
+                <button type="button" id="btn-ide-hover" class="btn btn-seg btn-sm" data-i18n="ide.lsp.hover">
+                  Hover
+                </button>
+                <button type="button" id="btn-ide-definition" class="btn btn-seg btn-sm" data-i18n="ide.lsp.def">
+                  Definition
+                </button>
+                <button type="button" id="btn-ide-references" class="btn btn-seg btn-sm" data-i18n="ide.lsp.refs">
+                  References
+                </button>
+                <button type="button" id="btn-ide-complete" class="btn btn-seg btn-sm" data-i18n="ide.lsp.complete">
+                  Complete
+                </button>
+                <button type="button" id="btn-ide-format" class="btn btn-seg btn-sm" data-i18n="ide.lsp.format">
+                  Format
+                </button>
+                <button type="button" id="btn-ide-tokens" class="btn btn-seg btn-sm" data-i18n="ide.lsp.tokens">
+                  Tokens
+                </button>
+              </div>
+
+              <div class="input-action-group">
+                <input
+                  type="text"
+                  id="ide-rename-input"
+                  class="text-input ide-rename-input"
+                  placeholder="New symbol name"
+                  aria-label="New symbol name for LSP rename"
+                  data-i18n-placeholder="ide.renamePlaceholder"
+                />
+                <button
+                  type="button"
+                  id="btn-ide-rename"
+                  class="btn btn-secondary btn-sm"
+                  title="Rename symbol under cursor across workspace (F2)"
+                  data-i18n="ide.lsp.rename"
+                  data-i18n-title="title.rename"
+                >
+                  Rename
+                </button>
+              </div>
+
+              <button type="button" id="btn-ide-trim" class="btn btn-primary btn-sm" data-i18n="ide.trim">
+                Trim workspace
+              </button>
+              <button
+                type="button"
+                id="btn-ide-apply-trim"
+                class="btn btn-success btn-sm"
+                data-i18n="ide.applyTrim"
+                disabled
+              >
+                Apply trimmed
+              </button>
+            </div>
+          </div>
+
+          <div class="ide-layout">
+            <div class="sheet-pane ide-editor-pane">
+              <div id="ide-file-tabs" class="ide-file-tabs" role="tablist" aria-label="Workspace files"></div>
+              <div class="pane-header ide-editor-meta">
+                <code id="ide-active-path" class="ide-path-label">/workspace/app/main.cue</code>
+                <div class="pane-actions">
+                  <label
+                    class="checkbox-label"
+                    title="Toggle live LSP 3.17 semantic syntax highlighting"
+                    data-i18n-title="title.highlightToggle"
                   >
-                    Search
-                  </button>
-                </div>
-                <div id="ide-symbols-list" class="ide-list"></div>
-                <div id="ide-ws-symbols-list" class="ide-list ide-ws-symbols-list"></div>
-              </div>
-
-              <div class="card">
-                <div class="card-header">
-                  <span class="card-title">Hover / References / Tokens / Completions</span>
-                </div>
-                <pre id="ide-inspector-output" class="code-output ide-inspector-pre"></pre>
-                <div id="ide-completions-list" class="ide-completions-list"></div>
-              </div>
-            </div>
-
-            <div class="card">
-              <div class="card-header">
-                <span class="card-title">Trim Equivalence Proof &amp; Unified Diff</span>
-                <div class="card-actions">
-                  <span id="ide-proof-badge" class="status-pill status-idle" aria-live="polite">
-                    Not trimmed
-                  </span>
-                </div>
-              </div>
-              <pre id="ide-trim-diff-pre" class="code-output ide-diff-pre"></pre>
-            </div>
-
-            <div class="card">
-              <div class="card-header">
-                <span class="card-title">Package Dependency Graph</span>
-                <div class="card-actions">
-                  <label class="checkbox-label" title="Include CUE standard library packages">
-                    <input id="ide-graph-stdlib" type="checkbox" />
-                    <span>Include stdlib</span>
+                    <input type="checkbox" id="ide-highlight-toggle" checked />
+                    <span data-i18n="ide.highlightToggle">Semantic highlight</span>
                   </label>
-                  <button
-                    id="btn-ide-graph"
-                    type="button"
-                    class="btn btn-secondary btn-sm"
-                  >
-                    Graph
-                  </button>
-                  <div class="btn-group" role="group" aria-label="Dependency graph format">
+                  <span id="ide-cursor-pos" class="timing-meta">Ln 1, Col 1</span>
+                </div>
+              </div>
+              <div id="ide-editor-stage" class="ide-editor-stage">
+                <pre
+                  id="ide-highlight-backdrop"
+                  class="ide-highlight-backdrop"
+                  aria-hidden="true"
+                ></pre>
+                <textarea
+                  id="ide-editor"
+                  class="code-editor ide-code-editor"
+                  spellcheck="false"
+                  aria-label="Multi-file CUE IDE editor"
+                ></textarea>
+              </div>
+            </div>
+
+            <div class="ide-inspector-col">
+              <div class="sheet-section">
+                <div class="pane-header">
+                  <h2 class="pane-title" data-i18n="ide.diagnostics">Diagnostics</h2>
+                  <div class="pane-actions">
+                    <span id="ide-status-pill" class="status-pill status-idle" aria-live="polite">
+                      Ready
+                    </span>
+                    <span id="ide-timing" class="timing-meta"></span>
+                  </div>
+                </div>
+                <div class="table-scroll ide-table-scroll">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th data-i18n="col.file">File</th>
+                        <th data-i18n="col.location">Location</th>
+                        <th data-i18n="col.severity">Severity</th>
+                        <th data-i18n="col.message">Message</th>
+                      </tr>
+                    </thead>
+                    <tbody id="ide-diagnostics-body"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="ide-sub-grid">
+                <div class="sheet-section ide-sub-left">
+                  <div class="pane-header">
+                    <h2 class="pane-title" data-i18n="ide.symbols">Document &amp; workspace symbols</h2>
+                  </div>
+                  <div class="ide-ws-search-bar">
+                    <input
+                      type="text"
+                      id="ide-ws-symbol-query"
+                      class="text-input ide-ws-query-input"
+                      placeholder="Workspace symbol query…"
+                      aria-label="Workspace symbol search query"
+                      data-i18n-placeholder="ide.wsQueryPlaceholder"
+                    />
                     <button
-                      id="btn-ide-graph-svg"
                       type="button"
-                      class="btn btn-sm is-active"
-                      data-graph-fmt="svg"
-                      aria-pressed="true"
+                      id="btn-ide-ws-symbols"
+                      class="btn btn-secondary btn-sm"
+                      title="Search workspace symbols (Ctrl+Shift+O)"
+                      data-i18n="btn.search"
+                      data-i18n-title="title.wsSearch"
                     >
-                      SVG
-                    </button>
-                    <button
-                      id="btn-ide-graph-mermaid"
-                      type="button"
-                      class="btn btn-sm"
-                      data-graph-fmt="mermaid"
-                      aria-pressed="false"
-                    >
-                      Mermaid
-                    </button>
-                    <button
-                      id="btn-ide-graph-dot"
-                      type="button"
-                      class="btn btn-sm"
-                      data-graph-fmt="dot"
-                      aria-pressed="false"
-                    >
-                      DOT
-                    </button>
-                    <button
-                      id="btn-ide-graph-json"
-                      type="button"
-                      class="btn btn-sm"
-                      data-graph-fmt="json"
-                      aria-pressed="false"
-                    >
-                      JSON
+                      Search
                     </button>
                   </div>
-                  <button
-                    id="btn-ide-graph-copy"
-                    type="button"
-                    class="btn btn-sm"
-                    disabled
-                  >
-                    Copy
-                  </button>
-                  <span id="ide-graph-status" class="status-pill status-idle" aria-live="polite">
-                    Idle
-                  </span>
+                  <div id="ide-symbols-list" class="ide-list"></div>
+                  <div id="ide-ws-symbols-list" class="ide-list ide-ws-symbols-list"></div>
+                </div>
+
+                <div class="sheet-section">
+                  <div class="pane-header">
+                    <h2 class="pane-title" data-i18n="ide.inspector">Inspector &amp; completions</h2>
+                  </div>
+                  <pre id="ide-inspector-output" class="code-output ide-inspector-pre"></pre>
+                  <div id="ide-completions-list" class="ide-completions-list"></div>
                 </div>
               </div>
-              <div id="ide-graph-svg-wrap" class="ide-graph-svg-wrap"></div>
-              <pre id="ide-graph-output-pre" class="code-output ide-graph-pre" hidden></pre>
+
+              <div class="sheet-section">
+                <div class="pane-header">
+                  <h2 class="pane-title" data-i18n="ide.trimProof">Trim equivalence proof</h2>
+                  <div class="pane-actions">
+                    <span id="ide-proof-badge" class="status-pill status-idle" aria-live="polite">
+                      Not trimmed
+                    </span>
+                  </div>
+                </div>
+                <pre id="ide-trim-diff-pre" class="code-output ide-diff-pre"></pre>
+              </div>
+
+              <div class="sheet-section">
+                <div class="pane-header">
+                  <h2 class="pane-title" data-i18n="ide.depGraph">Package dependency graph</h2>
+                  <div class="pane-actions">
+                    <label
+                      class="checkbox-label"
+                      title="Include CUE standard library packages"
+                      data-i18n-title="title.includeStdlib"
+                    >
+                      <input id="ide-graph-stdlib" type="checkbox" />
+                      <span data-i18n="ide.includeStdlib">Include stdlib</span>
+                    </label>
+                    <button
+                      id="btn-ide-graph"
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      data-i18n="ide.graph"
+                    >
+                      Graph
+                    </button>
+                    <div class="segmented-strip" role="group" aria-label="Dependency graph format">
+                      <button
+                        id="btn-ide-graph-svg"
+                        type="button"
+                        class="btn btn-seg btn-sm is-active"
+                        data-graph-fmt="svg"
+                        aria-pressed="true"
+                      >
+                        SVG
+                      </button>
+                      <button
+                        id="btn-ide-graph-mermaid"
+                        type="button"
+                        class="btn btn-seg btn-sm"
+                        data-graph-fmt="mermaid"
+                        aria-pressed="false"
+                      >
+                        Mermaid
+                      </button>
+                      <button
+                        id="btn-ide-graph-dot"
+                        type="button"
+                        class="btn btn-seg btn-sm"
+                        data-graph-fmt="dot"
+                        aria-pressed="false"
+                      >
+                        DOT
+                      </button>
+                      <button
+                        id="btn-ide-graph-json"
+                        type="button"
+                        class="btn btn-seg btn-sm"
+                        data-graph-fmt="json"
+                        aria-pressed="false"
+                      >
+                        JSON
+                      </button>
+                    </div>
+                    <button
+                      id="btn-ide-graph-copy"
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      data-i18n="btn.copy"
+                      disabled
+                    >
+                      Copy
+                    </button>
+                    <span id="ide-graph-status" class="status-pill status-idle" aria-live="polite">
+                      Idle
+                    </span>
+                  </div>
+                </div>
+                <div id="ide-graph-svg-wrap" class="ide-graph-svg-wrap"></div>
+                <pre id="ide-graph-output-pre" class="code-output ide-graph-pre" hidden></pre>
+              </div>
             </div>
           </div>
         </div>
@@ -331,150 +424,158 @@
         role="tabpanel"
         aria-labelledby="tab-compat"
       >
-        <div class="toolbar">
-          <div class="toolbar-group">
-            <label for="compat-preset" class="field-label">Preset</label>
-            <select id="compat-preset" class="select-input">
-              <option value="openapi_breaking">OpenAPI 3.0 Breaking Change</option>
-              <option value="cue_evolution">CUE Schema Evolution</option>
-              <option value="jsonschema_compat">JSON Schema Draft 2020-12 Compat</option>
-            </select>
+        <div class="workbench-sheet">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <label for="compat-preset" class="field-label" data-i18n="lbl.preset">Preset</label>
+              <select id="compat-preset" class="select-input">
+                <option value="openapi_breaking" data-i18n="compat.preset.openapi">OpenAPI 3.0 Breaking Change</option>
+                <option value="cue_evolution" data-i18n="compat.preset.cue">CUE Schema Evolution</option>
+                <option value="jsonschema_compat" data-i18n="compat.preset.js">JSON Schema Draft 2020-12 Compat</option>
+              </select>
 
-            <label for="compat-old-format" class="field-label">Old</label>
-            <select id="compat-old-format" class="select-input">
-              <option value="auto">Auto</option>
-              <option value="cue">CUE</option>
-              <option value="json-schema">JSON Schema</option>
-              <option value="openapi">OpenAPI</option>
-            </select>
+              <label for="compat-old-format" class="field-label" data-i18n="compat.oldFmt">Old format</label>
+              <select id="compat-old-format" class="select-input">
+                <option value="auto" data-i18n="fmt.auto">Auto</option>
+                <option value="cue">CUE</option>
+                <option value="json-schema">JSON Schema</option>
+                <option value="openapi">OpenAPI</option>
+              </select>
 
-            <label for="compat-new-format" class="field-label">New</label>
-            <select id="compat-new-format" class="select-input">
-              <option value="auto">Auto</option>
-              <option value="cue">CUE</option>
-              <option value="json-schema">JSON Schema</option>
-              <option value="openapi">OpenAPI</option>
-            </select>
+              <label for="compat-new-format" class="field-label" data-i18n="compat.newFmt">New format</label>
+              <select id="compat-new-format" class="select-input">
+                <option value="auto" data-i18n="fmt.auto">Auto</option>
+                <option value="cue">CUE</option>
+                <option value="json-schema">JSON Schema</option>
+                <option value="openapi">OpenAPI</option>
+              </select>
 
-            <label for="compat-def-name" class="field-label">-d Def</label>
-            <input
-              id="compat-def-name"
-              type="text"
-              class="text-input input-sm"
-              placeholder="#Def (optional)"
-              spellcheck="false"
-            />
-          </div>
-
-          <div class="toolbar-group">
-            <button type="button" id="btn-compat-run" class="btn btn-primary">
-              Compare Schemas
-            </button>
-            <span id="compat-status-pill" class="status-pill status-idle" aria-live="polite">
-              Ready
-            </span>
-            <span id="compat-summary-counts" class="timing-meta"></span>
-            <span id="compat-timing" class="timing-meta"></span>
-          </div>
-        </div>
-
-        <div id="compat-errors-wrap" class="errors-panel card hidden">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Path</th>
-                <th>Kind</th>
-                <th>Loc</th>
-                <th>Message</th>
-              </tr>
-            </thead>
-            <tbody id="compat-errors-body"></tbody>
-          </table>
-        </div>
-
-        <div class="grid-2 compat-editors">
-          <div class="card editor-card">
-            <div class="card-header">
-              <span class="card-title">Old Schema (v1 / Baseline)</span>
+              <label for="compat-def-name" class="field-label" data-i18n="lbl.defFlag">-d Definition</label>
+              <input
+                id="compat-def-name"
+                type="text"
+                class="text-input input-sm"
+                placeholder="#Def (optional)"
+                data-i18n-placeholder="ph.defOptional"
+                spellcheck="false"
+              />
             </div>
-            <textarea
-              id="compat-old-editor"
-              class="code-editor"
-              spellcheck="false"
-              aria-label="Old schema editor"
-            ></textarea>
-          </div>
 
-          <div class="card editor-card">
-            <div class="card-header">
-              <span class="card-title">New Schema (v2 / Candidate)</span>
-            </div>
-            <textarea
-              id="compat-new-editor"
-              class="code-editor"
-              spellcheck="false"
-              aria-label="New schema editor"
-            ></textarea>
-          </div>
-        </div>
-
-        <div class="grid-lattice-results">
-          <div class="card table-card">
-            <div class="card-header">
-              <span class="card-title">Schema Compatibility Changes</span>
-            </div>
-            <div class="table-scroll">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Severity</th>
-                    <th>Kind</th>
-                    <th>Path</th>
-                    <th>Old → New</th>
-                    <th>Message</th>
-                  </tr>
-                </thead>
-                <tbody id="compat-changes-body"></tbody>
-              </table>
+            <div class="toolbar-group">
+              <span id="compat-summary-counts" class="timing-meta"></span>
+              <span id="compat-timing" class="timing-meta"></span>
+              <span id="compat-status-pill" class="status-pill status-idle" aria-live="polite">
+                Ready
+              </span>
+              <button type="button" id="btn-compat-run" class="btn btn-primary btn-sm" data-i18n="compat.run">
+                Compare schemas
+              </button>
             </div>
           </div>
 
-          <div class="card output-card">
-            <div class="card-header">
-              <span class="card-title">Report &amp; SARIF 2.1.0 Output</span>
-              <div class="card-actions">
-                <button
-                  type="button"
-                  id="btn-compat-view-text"
-                  class="btn btn-sm btn-primary"
-                >
-                  Human Report
-                </button>
-                <button
-                  type="button"
-                  id="btn-compat-view-markdown"
-                  class="btn btn-sm btn-secondary"
-                >
-                  Markdown PR
-                </button>
-                <button
-                  type="button"
-                  id="btn-compat-view-sarif"
-                  class="btn btn-sm btn-secondary"
-                >
-                  SARIF 2.1.0
-                </button>
-                <button
-                  type="button"
-                  id="btn-compat-copy"
-                  class="btn btn-sm btn-ghost"
-                  disabled
-                >
-                  Copy
-                </button>
+          <div id="compat-errors-wrap" class="errors-panel hidden">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th data-i18n="col.path">Path</th>
+                  <th data-i18n="col.kind">Kind</th>
+                  <th data-i18n="col.location">Location</th>
+                  <th data-i18n="col.message">Message</th>
+                </tr>
+              </thead>
+              <tbody id="compat-errors-body"></tbody>
+            </table>
+          </div>
+
+          <div class="split-2 compat-editors">
+            <div class="sheet-pane split-pane-left">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="compat.oldTitle">Baseline schema (Old)</h2>
+              </div>
+              <textarea
+                id="compat-old-editor"
+                class="code-editor"
+                spellcheck="false"
+                aria-label="Old schema editor"
+              ></textarea>
+            </div>
+
+            <div class="sheet-pane">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="compat.newTitle">Candidate schema (New)</h2>
+              </div>
+              <textarea
+                id="compat-new-editor"
+                class="code-editor"
+                spellcheck="false"
+                aria-label="New schema editor"
+              ></textarea>
+            </div>
+          </div>
+
+          <div class="split-results">
+            <div class="sheet-pane split-pane-left">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="compat.changes">Compatibility changes</h2>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="col.severity">Severity</th>
+                      <th data-i18n="col.kind">Kind</th>
+                      <th data-i18n="col.path">Path</th>
+                      <th data-i18n="col.transition">Transition</th>
+                      <th data-i18n="col.message">Message</th>
+                    </tr>
+                  </thead>
+                  <tbody id="compat-changes-body"></tbody>
+                </table>
               </div>
             </div>
-            <pre id="compat-output-pre" class="code-output"></pre>
+
+            <div class="sheet-pane">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="compat.reportTitle">Report &amp; SARIF 2.1.0</h2>
+                <div class="pane-actions">
+                  <div class="btn-group" role="group" aria-label="Compatibility output format">
+                    <button
+                      type="button"
+                      id="btn-compat-view-text"
+                      class="btn btn-sm btn-primary"
+                      data-i18n="compat.viewText"
+                    >
+                      Human report
+                    </button>
+                    <button
+                      type="button"
+                      id="btn-compat-view-markdown"
+                      class="btn btn-sm btn-secondary"
+                      data-i18n="compat.viewMd"
+                    >
+                      Markdown PR
+                    </button>
+                    <button
+                      type="button"
+                      id="btn-compat-view-sarif"
+                      class="btn btn-sm btn-secondary"
+                    >
+                      SARIF 2.1.0
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    id="btn-compat-copy"
+                    class="btn btn-sm btn-ghost"
+                    data-i18n="btn.copy"
+                    disabled
+                  >
+                    Copy
+                  </button>
+                </div>
+              </div>
+              <pre id="compat-output-pre" class="code-output"></pre>
+            </div>
           </div>
         </div>
       </section>
@@ -488,130 +589,134 @@
         role="tabpanel"
         aria-labelledby="tab-vet"
       >
-        <div class="toolbar">
-          <div class="toolbar-group">
-            <label for="vet-preset" class="field-label">Template</label>
-            <select id="vet-preset" class="select-input">
-              <option value="k8s">Kubernetes Deployment</option>
-              <option value="microservice">Microservice Config</option>
-              <option value="api">API Validation</option>
-            </select>
-            <button type="button" id="btn-vet-break" class="btn btn-warning">
-              Inject Invalid Data
-            </button>
-            <button type="button" id="btn-vet-reset" class="btn btn-ghost">
-              Reset Preset
-            </button>
-          </div>
-
-          <div class="toolbar-group">
-            <label for="vet-data-format" class="field-label">Data</label>
-            <select id="vet-data-format" class="select-input">
-              <option value="json">JSON</option>
-              <option value="yaml">YAML</option>
-              <option value="cue">CUE</option>
-            </select>
-
-            <label for="vet-def-name" class="field-label">-d Def</label>
-            <input
-              id="vet-def-name"
-              type="text"
-              class="text-input input-sm"
-              placeholder="#Def (optional)"
-              spellcheck="false"
-            />
-
-            <label for="vet-export-format" class="field-label">Export</label>
-            <select id="vet-export-format" class="select-input">
-              <option value="json">JSON</option>
-              <option value="yaml">YAML</option>
-              <option value="cue">CUE</option>
-            </select>
-
-            <label for="vet-indent" class="field-label">Indent</label>
-            <select id="vet-indent" class="select-input input-xs">
-              <option value="2" selected>2</option>
-              <option value="4">4</option>
-              <option value="0">0</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="grid-3">
-          <div class="card editor-card">
-            <div class="card-header">
-              <span class="card-title">CUE Schema</span>
-              <div class="card-actions">
-                <button type="button" id="btn-vet-format" class="btn btn-sm btn-secondary">
-                  Format CUE
-                </button>
-              </div>
-            </div>
-            <textarea
-              id="vet-schema-editor"
-              class="code-editor"
-              spellcheck="false"
-              aria-label="CUE Schema editor"
-            ></textarea>
-          </div>
-
-          <div class="card editor-card">
-            <div class="card-header">
-              <span class="card-title" id="vet-data-heading">Data Input (JSON)</span>
-              <div class="card-actions">
-                <button type="button" id="btn-vet-run" class="btn btn-sm btn-primary">
-                  Run vet
-                </button>
-              </div>
-            </div>
-            <textarea
-              id="vet-data-editor"
-              class="code-editor"
-              spellcheck="false"
-              aria-label="Data editor"
-            ></textarea>
-          </div>
-
-          <div class="card output-card">
-            <div class="card-header">
-              <span class="card-title">Result &amp; Diagnostics</span>
-              <div class="card-actions">
-                <span id="vet-status-pill" class="status-pill status-idle" aria-live="polite">
-                  Ready
-                </span>
-                <span id="vet-timing" class="timing-meta"></span>
-              </div>
-            </div>
-
-            <div class="subbar">
-              <label for="vet-expr-input" class="field-label">-e Expr</label>
-              <input
-                id="vet-expr-input"
-                type="text"
-                class="text-input flex-1"
-                placeholder="Optional expression on vetted result (e.g. spec.replicas)"
-                spellcheck="false"
-              />
-              <button type="button" id="btn-vet-copy" class="btn btn-sm btn-ghost">
-                Copy
+        <div class="workbench-sheet">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <label for="vet-preset" class="field-label" data-i18n="vet.template">Template</label>
+              <select id="vet-preset" class="select-input">
+                <option value="k8s" data-i18n="vet.preset.k8s">Kubernetes Deployment</option>
+                <option value="microservice" data-i18n="vet.preset.micro">Microservice Config</option>
+                <option value="api" data-i18n="vet.preset.api">API Validation</option>
+              </select>
+              <button type="button" id="btn-vet-break" class="btn btn-warning btn-sm" data-i18n="vet.injectBad">
+                Inject invalid data
+              </button>
+              <button type="button" id="btn-vet-reset" class="btn btn-ghost btn-sm" data-i18n="vet.resetPreset">
+                Reset preset
               </button>
             </div>
 
-            <div id="vet-errors-wrap" class="errors-panel hidden">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Path</th>
-                    <th>Kind</th>
-                    <th>Loc</th>
-                    <th>Message</th>
-                  </tr>
-                </thead>
-                <tbody id="vet-errors-body"></tbody>
-              </table>
+            <div class="toolbar-group">
+              <label for="vet-data-format" class="field-label" data-i18n="vet.inputFmt">Input</label>
+              <select id="vet-data-format" class="select-input">
+                <option value="json">JSON</option>
+                <option value="yaml">YAML</option>
+                <option value="cue">CUE</option>
+              </select>
+
+              <label for="vet-def-name" class="field-label" data-i18n="lbl.defShort">-d Def</label>
+              <input
+                id="vet-def-name"
+                type="text"
+                class="text-input input-sm"
+                placeholder="#Def (optional)"
+                data-i18n-placeholder="ph.defOptional"
+                spellcheck="false"
+              />
+
+              <label for="vet-export-format" class="field-label" data-i18n="vet.exportFmt">Export</label>
+              <select id="vet-export-format" class="select-input">
+                <option value="json">JSON</option>
+                <option value="yaml">YAML</option>
+                <option value="cue">CUE</option>
+              </select>
+
+              <label for="vet-indent" class="field-label" data-i18n="vet.indent">Indent</label>
+              <select id="vet-indent" class="select-input input-xs">
+                <option value="2" selected>2</option>
+                <option value="4">4</option>
+                <option value="0">0</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="split-3">
+            <div class="sheet-pane split-pane-left">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="vet.schemaTitle">CUE schema</h2>
+                <div class="pane-actions">
+                  <button type="button" id="btn-vet-format" class="btn btn-sm btn-secondary" data-i18n="btn.formatCue">
+                    Format CUE
+                  </button>
+                </div>
+              </div>
+              <textarea
+                id="vet-schema-editor"
+                class="code-editor"
+                spellcheck="false"
+                aria-label="CUE Schema editor"
+              ></textarea>
             </div>
 
-            <pre id="vet-output-pre" class="code-output"></pre>
+            <div class="sheet-pane split-pane-left">
+              <div class="pane-header">
+                <h2 class="pane-title" id="vet-data-heading">Data Input (JSON)</h2>
+                <div class="pane-actions">
+                  <button type="button" id="btn-vet-run" class="btn btn-sm btn-primary" data-i18n="vet.run">
+                    Run vet
+                  </button>
+                </div>
+              </div>
+              <textarea
+                id="vet-data-editor"
+                class="code-editor"
+                spellcheck="false"
+                aria-label="Data editor"
+              ></textarea>
+            </div>
+
+            <div class="sheet-pane">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="vet.resultTitle">Result &amp; diagnostics</h2>
+                <div class="pane-actions">
+                  <span id="vet-status-pill" class="status-pill status-idle" aria-live="polite">
+                    Ready
+                  </span>
+                  <span id="vet-timing" class="timing-meta"></span>
+                </div>
+              </div>
+
+              <div class="subbar">
+                <label for="vet-expr-input" class="field-label" data-i18n="vet.expr">-e Expr</label>
+                <input
+                  id="vet-expr-input"
+                  type="text"
+                  class="text-input flex-1"
+                  placeholder="Optional expression (e.g. spec.replicas)"
+                  data-i18n-placeholder="vet.exprPh"
+                  spellcheck="false"
+                />
+                <button type="button" id="btn-vet-copy" class="btn btn-sm btn-ghost" data-i18n="btn.copy">
+                  Copy
+                </button>
+              </div>
+
+              <div id="vet-errors-wrap" class="errors-panel hidden">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="col.path">Path</th>
+                      <th data-i18n="col.kind">Kind</th>
+                      <th data-i18n="col.location">Location</th>
+                      <th data-i18n="col.message">Message</th>
+                    </tr>
+                  </thead>
+                  <tbody id="vet-errors-body"></tbody>
+                </table>
+              </div>
+
+              <pre id="vet-output-pre" class="code-output"></pre>
+            </div>
           </div>
         </div>
       </section>
@@ -625,115 +730,117 @@
         role="tabpanel"
         aria-labelledby="tab-lattice"
       >
-        <div class="toolbar">
-          <div class="toolbar-group">
-            <label for="lattice-preset" class="field-label">Scenario</label>
-            <select id="lattice-preset" class="select-input">
-              <option value="overlay">Base + Prod Overlay</option>
-              <option value="conflict">Conflict Demo</option>
-              <option value="crossfile">Cross-File Reference</option>
-              <option value="decimal">High-Precision Decimal Conflict</option>
-            </select>
-            <button type="button" id="btn-lattice-run" class="btn btn-primary">
-              Inspect A &amp; B
-            </button>
-          </div>
-          <div class="toolbar-group legend-group">
-            <span class="state-pill state-absent">absent</span>
-            <span class="state-pill state-top">top (_)</span>
-            <span class="state-pill state-constraint">constraint</span>
-            <span class="state-pill state-concrete">concrete</span>
-            <span class="state-pill state-conflict">conflict (_|_)</span>
-          </div>
-        </div>
-
-        <div class="grid-2 lattice-editors">
-          <div class="card editor-card">
-            <div class="card-header">
-              <span class="card-title">Config A (Left File)</span>
-              <div class="card-actions">
-                <span id="lattice-left-badge" class="status-pill status-idle">OK</span>
-                <button type="button" id="btn-lattice-fmt-left" class="btn btn-sm btn-secondary">
-                  Format
-                </button>
-              </div>
+        <div class="workbench-sheet">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <label for="lattice-preset" class="field-label" data-i18n="lattice.scenario">Scenario</label>
+              <select id="lattice-preset" class="select-input">
+                <option value="overlay" data-i18n="lattice.preset.overlay">Base + Prod Overlay</option>
+                <option value="conflict" data-i18n="lattice.preset.conflict">Conflict Demo</option>
+                <option value="crossfile" data-i18n="lattice.preset.cross">Cross-File Reference</option>
+                <option value="decimal" data-i18n="lattice.preset.decimal">High-Precision Decimal Conflict</option>
+              </select>
+              <button type="button" id="btn-lattice-run" class="btn btn-primary btn-sm" data-i18n="lattice.run">
+                Inspect A &amp; B
+              </button>
             </div>
-            <textarea
-              id="lattice-left-editor"
-              class="code-editor"
-              spellcheck="false"
-              aria-label="Config A editor"
-            ></textarea>
-          </div>
-
-          <div class="card editor-card">
-            <div class="card-header">
-              <span class="card-title">Config B (Right File)</span>
-              <div class="card-actions">
-                <span id="lattice-right-badge" class="status-pill status-idle">OK</span>
-                <button type="button" id="btn-lattice-fmt-right" class="btn btn-sm btn-secondary">
-                  Format
-                </button>
-              </div>
-            </div>
-            <textarea
-              id="lattice-right-editor"
-              class="code-editor"
-              spellcheck="false"
-              aria-label="Config B editor"
-            ></textarea>
-          </div>
-        </div>
-
-        <div class="grid-lattice-results">
-          <div class="card table-card">
-            <div class="card-header">
-              <span class="card-title">Field-by-Field Lattice Convergence</span>
-              <div class="card-actions">
-                <span id="lattice-summary-pill" class="status-pill status-idle" aria-live="polite">
-                  Ready
-                </span>
-                <span id="lattice-timing" class="timing-meta"></span>
-              </div>
-            </div>
-            <div id="lattice-side-notes" class="side-notes hidden"></div>
-            <div class="table-scroll">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Path</th>
-                    <th>Config A</th>
-                    <th>Config B</th>
-                    <th>Unified (A &amp; B)</th>
-                  </tr>
-                </thead>
-                <tbody id="lattice-rows-body"></tbody>
-              </table>
+            <div class="toolbar-group legend-group">
+              <span class="state-pill state-absent">absent</span>
+              <span class="state-pill state-top">top (_)</span>
+              <span class="state-pill state-constraint">constraint</span>
+              <span class="state-pill state-concrete">concrete</span>
+              <span class="state-pill state-conflict">conflict (_|_)</span>
             </div>
           </div>
 
-          <div class="card output-card">
-            <div class="card-header">
-              <span class="card-title">Unified Output (A &amp; B)</span>
-              <div class="card-actions">
-                <button type="button" id="btn-lattice-copy" class="btn btn-sm btn-ghost">
-                  Copy
-                </button>
+          <div class="split-2 lattice-editors">
+            <div class="sheet-pane split-pane-left">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="lattice.leftTitle">Config A (left)</h2>
+                <div class="pane-actions">
+                  <span id="lattice-left-badge" class="status-pill status-idle">OK</span>
+                  <button type="button" id="btn-lattice-fmt-left" class="btn btn-sm btn-secondary" data-i18n="ide.lsp.format">
+                    Format
+                  </button>
+                </div>
+              </div>
+              <textarea
+                id="lattice-left-editor"
+                class="code-editor"
+                spellcheck="false"
+                aria-label="Config A editor"
+              ></textarea>
+            </div>
+
+            <div class="sheet-pane">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="lattice.rightTitle">Config B (right)</h2>
+                <div class="pane-actions">
+                  <span id="lattice-right-badge" class="status-pill status-idle">OK</span>
+                  <button type="button" id="btn-lattice-fmt-right" class="btn btn-sm btn-secondary" data-i18n="ide.lsp.format">
+                    Format
+                  </button>
+                </div>
+              </div>
+              <textarea
+                id="lattice-right-editor"
+                class="code-editor"
+                spellcheck="false"
+                aria-label="Config B editor"
+              ></textarea>
+            </div>
+          </div>
+
+          <div class="split-results">
+            <div class="sheet-pane split-pane-left">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="lattice.convTitle">Field-by-field convergence</h2>
+                <div class="pane-actions">
+                  <span id="lattice-summary-pill" class="status-pill status-idle" aria-live="polite">
+                    Ready
+                  </span>
+                  <span id="lattice-timing" class="timing-meta"></span>
+                </div>
+              </div>
+              <div id="lattice-side-notes" class="side-notes hidden"></div>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="col.path">Path</th>
+                      <th data-i18n="lattice.colA">Config A</th>
+                      <th data-i18n="lattice.colB">Config B</th>
+                      <th data-i18n="lattice.colUnified">Unified (A &amp; B)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="lattice-rows-body"></tbody>
+                </table>
               </div>
             </div>
-            <div id="lattice-errors-wrap" class="errors-panel hidden">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Path</th>
-                    <th>Kind</th>
-                    <th>Message</th>
-                  </tr>
-                </thead>
-                <tbody id="lattice-errors-body"></tbody>
-              </table>
+
+            <div class="sheet-pane">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="lattice.outTitle">Unified output (A &amp; B)</h2>
+                <div class="pane-actions">
+                  <button type="button" id="btn-lattice-copy" class="btn btn-sm btn-ghost" data-i18n="btn.copy">
+                    Copy
+                  </button>
+                </div>
+              </div>
+              <div id="lattice-errors-wrap" class="errors-panel hidden">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="col.path">Path</th>
+                      <th data-i18n="col.kind">Kind</th>
+                      <th data-i18n="col.message">Message</th>
+                    </tr>
+                  </thead>
+                  <tbody id="lattice-errors-body"></tbody>
+                </table>
+              </div>
+              <pre id="lattice-unified-pre" class="code-output"></pre>
             </div>
-            <pre id="lattice-unified-pre" class="code-output"></pre>
           </div>
         </div>
       </section>
@@ -747,151 +854,183 @@
         role="tabpanel"
         aria-labelledby="tab-schema"
       >
-        <div class="toolbar">
-          <div class="toolbar-group">
-            <label for="schema-def-name" class="field-label">-d Definition</label>
-            <input
-              id="schema-def-name"
-              type="text"
-              class="text-input input-sm"
-              value="#ServiceManifest"
-              spellcheck="false"
-            />
-            <button type="button" id="btn-import-schema" class="btn btn-primary">
-              Import JSON Schema → CUE
-            </button>
-            <button type="button" id="btn-export-schema" class="btn btn-secondary">
-              ← Export CUE → JSON Schema
-            </button>
-          </div>
-
-          <div class="toolbar-group">
-            <button type="button" id="btn-load-into-vet" class="btn btn-success">
-              Load CUE into Live vet ↗
-            </button>
-            <span id="schema-status-pill" class="status-pill status-idle" aria-live="polite">
-              Ready
-            </span>
-            <span id="schema-timing" class="timing-meta"></span>
-          </div>
-        </div>
-
-        <div id="schema-errors-wrap" class="errors-panel card hidden">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Path</th>
-                <th>Kind</th>
-                <th>Loc</th>
-                <th>Message</th>
-              </tr>
-            </thead>
-            <tbody id="schema-errors-body"></tbody>
-          </table>
-        </div>
-
-        <div class="grid-2 schema-editors">
-          <div class="card editor-card">
-            <div class="card-header">
-              <span class="card-title">JSON Schema (Draft-07 / Draft 2020-12)</span>
-              <div class="card-actions">
-                <button type="button" id="btn-schema-sample" class="btn btn-sm btn-ghost">
-                  Load Sample
-                </button>
-                <button type="button" id="btn-schema-sample-dependent" class="btn btn-sm btn-ghost">
-                  Dependent &amp; Conditional
-                </button>
-              </div>
+        <div class="workbench-sheet">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <label for="schema-def-name" class="field-label" data-i18n="lbl.defFlag">-d Definition</label>
+              <input
+                id="schema-def-name"
+                type="text"
+                class="text-input input-sm"
+                value="#ServiceManifest"
+                spellcheck="false"
+              />
+              <button type="button" id="btn-import-schema" class="btn btn-primary btn-sm" data-i18n="schema.import">
+                Import JSON Schema to CUE
+              </button>
+              <button type="button" id="btn-export-schema" class="btn btn-secondary btn-sm" data-i18n="schema.export">
+                Export CUE to JSON Schema
+              </button>
             </div>
-            <textarea
-              id="schema-json-editor"
-              class="code-editor"
-              spellcheck="false"
-              aria-label="JSON Schema editor"
-            ></textarea>
-          </div>
 
-          <div class="card editor-card">
-            <div class="card-header">
-              <span class="card-title">CUE Definition</span>
-              <div class="card-actions">
-                <button type="button" id="btn-schema-fmt-cue" class="btn btn-sm btn-secondary">
-                  Format CUE
-                </button>
-              </div>
-            </div>
-            <textarea
-              id="schema-cue-editor"
-              class="code-editor"
-              spellcheck="false"
-              aria-label="Generated or editable CUE Definition"
-            ></textarea>
-          </div>
-        </div>
-
-        <div class="card stress-card">
-          <div class="card-header">
-            <div>
-              <span class="card-title">Bounded Resource Guardrail Stress Lab</span>
-              <span class="card-subtitle">
-                Runs adversarial inputs inside the Web Worker under EvalLimits::default()
+            <div class="toolbar-group">
+              <button type="button" id="btn-load-into-vet" class="btn btn-success btn-sm" data-i18n="schema.loadVet">
+                Load CUE into Live vet
+              </button>
+              <span id="schema-status-pill" class="status-pill status-idle" aria-live="polite">
+                Ready
               </span>
-            </div>
-            <div class="card-actions">
-              <span id="ui-heartbeat" class="timing-meta" title="Main UI thread animation frame counter">
-                UI Thread Live
-              </span>
-              <span id="stress-status-pill" class="status-pill status-idle" aria-live="polite">
-                Idle
-              </span>
+              <span id="schema-timing" class="timing-meta"></span>
             </div>
           </div>
 
-          <div class="stress-buttons">
-            <button type="button" class="btn btn-danger-outline" data-stress="disjunction_bomb">
-              Disjunction Bomb (2¹² branches)
-            </button>
-            <button type="button" class="btn btn-danger-outline" data-stress="cycle_loop">
-              Cycle Loop (a ↔ b)
-            </button>
-            <button type="button" class="btn btn-danger-outline" data-stress="deep_nesting">
-              Deep Nesting (256 levels)
-            </button>
-            <button type="button" class="btn btn-danger-outline" data-stress="regex_redos">
-              ReDoS NFA ((a+)+b × 80)
-            </button>
+          <div id="schema-errors-wrap" class="errors-panel hidden">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th data-i18n="col.path">Path</th>
+                  <th data-i18n="col.kind">Kind</th>
+                  <th data-i18n="col.location">Location</th>
+                  <th data-i18n="col.message">Message</th>
+                </tr>
+              </thead>
+              <tbody id="schema-errors-body"></tbody>
+            </table>
           </div>
 
-          <div class="stress-result-grid">
-            <div class="stress-meta">
-              <div class="meta-row">
-                <span class="meta-label">Preset</span>
-                <code id="stress-preset-name">—</code>
+          <div class="split-2 schema-editors">
+            <div class="sheet-pane split-pane-left">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="schema.jsonTitle">JSON Schema (Draft-07 / Draft 2020-12)</h2>
+                <div class="pane-actions">
+                  <button type="button" id="btn-schema-sample" class="btn btn-sm btn-ghost" data-i18n="schema.sample">
+                    Load sample
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-schema-sample-dependent"
+                    class="btn btn-sm btn-ghost"
+                    data-i18n="schema.sampleDep"
+                  >
+                    Dependent &amp; conditional
+                  </button>
+                </div>
               </div>
-              <div class="meta-row">
-                <span class="meta-label">Guardrail</span>
-                <span id="stress-guardrail">—</span>
+              <textarea
+                id="schema-json-editor"
+                class="code-editor"
+                spellcheck="false"
+                aria-label="JSON Schema editor"
+              ></textarea>
+            </div>
+
+            <div class="sheet-pane">
+              <div class="pane-header">
+                <h2 class="pane-title" data-i18n="schema.cueTitle">CUE definition</h2>
+                <div class="pane-actions">
+                  <button type="button" id="btn-schema-fmt-cue" class="btn btn-sm btn-secondary" data-i18n="btn.formatCue">
+                    Format CUE
+                  </button>
+                </div>
               </div>
-              <div class="meta-row">
-                <span class="meta-label">Error Kind</span>
-                <code id="stress-error-kind">—</code>
+              <textarea
+                id="schema-cue-editor"
+                class="code-editor"
+                spellcheck="false"
+                aria-label="Generated or editable CUE Definition"
+              ></textarea>
+            </div>
+          </div>
+
+          <div class="stress-band">
+            <div class="pane-header">
+              <div>
+                <h2 class="pane-title" data-i18n="stress.title">Bounded resource guardrail stress lab</h2>
+                <span class="pane-subtitle" data-i18n="stress.subtitle">
+                  Executes adversarial inputs inside the Web Worker under EvalLimits::default()
+                </span>
               </div>
-              <div class="meta-row">
-                <span class="meta-label">Elapsed</span>
-                <code id="stress-elapsed">—</code>
-              </div>
-              <div class="meta-row">
-                <span class="meta-label">Diagnostic</span>
-                <span id="stress-message">Click any stress button above to verify fail-closed guardrails.</span>
-              </div>
-              <div class="meta-row">
-                <span class="meta-label">Recovery Check</span>
-                <span id="stress-recovery">—</span>
+              <div class="pane-actions">
+                <span
+                  id="ui-heartbeat"
+                  class="timing-meta"
+                  title="Main UI thread animation frame counter"
+                  data-i18n-title="title.heartbeat"
+                >
+                  UI thread live
+                </span>
+                <span id="stress-status-pill" class="status-pill status-idle" aria-live="polite">
+                  Idle
+                </span>
               </div>
             </div>
-            <div>
-              <div class="meta-label mb-xs">Adversarial CUE Input</div>
-              <pre id="stress-source-pre" class="code-output code-output-sm"></pre>
+
+            <div class="stress-buttons">
+              <button
+                type="button"
+                class="btn btn-danger-outline btn-sm"
+                data-stress="disjunction_bomb"
+                data-i18n="stress.disj"
+              >
+                Disjunction bomb (2^12 branches)
+              </button>
+              <button
+                type="button"
+                class="btn btn-danger-outline btn-sm"
+                data-stress="cycle_loop"
+                data-i18n="stress.cycle"
+              >
+                Cycle loop (a &lt;-&gt; b)
+              </button>
+              <button
+                type="button"
+                class="btn btn-danger-outline btn-sm"
+                data-stress="deep_nesting"
+                data-i18n="stress.depth"
+              >
+                Deep nesting (256 levels)
+              </button>
+              <button
+                type="button"
+                class="btn btn-danger-outline btn-sm"
+                data-stress="regex_redos"
+                data-i18n="stress.redos"
+              >
+                ReDoS NFA ((a+)+b * 80)
+              </button>
+            </div>
+
+            <div class="stress-result-grid">
+              <div class="stress-meta">
+                <div class="meta-row">
+                  <span class="meta-label" data-i18n="stress.preset">Preset</span>
+                  <code id="stress-preset-name">-</code>
+                </div>
+                <div class="meta-row">
+                  <span class="meta-label" data-i18n="stress.guardrail">Guardrail</span>
+                  <span id="stress-guardrail">-</span>
+                </div>
+                <div class="meta-row">
+                  <span class="meta-label" data-i18n="stress.errKind">Error kind</span>
+                  <code id="stress-error-kind">-</code>
+                </div>
+                <div class="meta-row">
+                  <span class="meta-label" data-i18n="stress.elapsed">Elapsed</span>
+                  <code id="stress-elapsed">-</code>
+                </div>
+                <div class="meta-row">
+                  <span class="meta-label" data-i18n="stress.diag">Diagnostic</span>
+                  <span id="stress-message">Select any stress preset above to verify fail-closed guardrails.</span>
+                </div>
+                <div class="meta-row">
+                  <span class="meta-label" data-i18n="stress.recovery">Recovery check</span>
+                  <span id="stress-recovery">-</span>
+                </div>
+              </div>
+              <div class="stress-source-wrap">
+                <div class="meta-label mb-xs" data-i18n="stress.inputTitle">Adversarial CUE input</div>
+                <pre id="stress-source-pre" class="code-output code-output-sm"></pre>
+              </div>
             </div>
           </div>
         </div>

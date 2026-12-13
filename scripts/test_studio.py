@@ -1023,6 +1023,10 @@ server: port: int & >=1 & <=65535
         this.disabled = false;
         this.selectionStart = 0;
         this.selectionEnd = 0;
+        this.scrollTop = 0;
+        this.scrollLeft = 0;
+        this.clientWidth = 640;
+        this.clientHeight = 500;
         this._textContent = "";
         this._className = "";
         this.classList = new FakeClassList(this);
@@ -1032,7 +1036,13 @@ server: port: int & >=1 & <=65535
         this.children = [];
         this.listeners = new Map();
       }
-      focus() {}
+      focus() {
+        fakeDocument.activeElement = this;
+      }
+      select() {
+        this.selectionStart = 0;
+        this.selectionEnd = String(this.value || "").length;
+      }
       setSelectionRange(start, end) {
         this.selectionStart = Number(start) || 0;
         this.selectionEnd = Number(end) || 0;
@@ -1058,11 +1068,25 @@ server: port: int & >=1 & <=65535
         return this.children.length;
       }
       append(...nodes) {
-        for (const n of nodes) this.children.push(n);
+        for (const n of nodes) {
+          if (n && Array.isArray(n._fragChildren)) {
+            this.children.push(...n._fragChildren);
+          } else {
+            this.children.push(n);
+          }
+        }
       }
       appendChild(node) {
+        if (node && Array.isArray(node._fragChildren)) {
+          this.children.push(...node._fragChildren);
+          return node;
+        }
         this.children.push(node);
         return node;
+      }
+      replaceChildren(...nodes) {
+        this.children = [];
+        this.append(...nodes);
       }
       setAttribute(k, v) {
         const s = String(v);
@@ -1102,6 +1126,7 @@ server: port: int & >=1 & <=65535
     );
 
     const fakeDocument = {
+      activeElement: null,
       getElementById(id) {
         if (!elements.has(id)) {
           elements.set(id, new FakeElement("div", id));
@@ -1111,10 +1136,38 @@ server: port: int & >=1 & <=65535
       querySelectorAll(sel) {
         if (sel === ".tab-btn") return tabBtns;
         if (sel === "[data-stress]") return stressBtns;
+        if (sel === "[data-i18n]") {
+          return [...elements.values()].filter((el) => el.attributes.has("data-i18n"));
+        }
+        if (sel === "[data-i18n-placeholder]") {
+          return [...elements.values()].filter((el) => el.attributes.has("data-i18n-placeholder"));
+        }
+        if (sel === "[data-i18n-title]") {
+          return [...elements.values()].filter((el) => el.attributes.has("data-i18n-title"));
+        }
+        if (sel === ".status-pill") {
+          return [...elements.values()].filter((el) => el.classList.contains("status-pill"));
+        }
         return [];
       },
       createElement(tag) {
         return new FakeElement(tag);
+      },
+      createDocumentFragment() {
+        return {
+          nodeType: 11,
+          _fragChildren: [],
+          appendChild(node) {
+            this._fragChildren.push(node);
+            return node;
+          },
+          append(...nodes) {
+            for (const n of nodes) this._fragChildren.push(n);
+          },
+        };
+      },
+      createTextNode(text) {
+        return { nodeType: 3, textContent: String(text ?? "") };
       },
       createElementNS(_ns, tag) {
         return new FakeElement(tag);
@@ -2616,6 +2669,1049 @@ server: port: int & >=1 & <=65535
       }
       respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: null }));
       await flushMicrotasks();
+    }
+
+    // 5h. Live Semantic Highlighting Backdrop & Keyboard Workflows (A1-A6)
+    {
+      const ideStageEl = fakeDocument.getElementById("ide-editor-stage");
+      const ideBackdropEl = fakeDocument.getElementById("ide-highlight-backdrop");
+      const ideHighlightToggleEl = fakeDocument.getElementById("ide-highlight-toggle");
+      const advLegend = {
+        tokenTypes: [
+          "namespace", "type", "struct", "property", "variable", "function",
+          "keyword", "string", "number", "operator", "comment", "decorator",
+        ],
+        tokenModifiers: ["declaration", "definition", "readonly", "defaultLibrary"],
+      };
+      const drainWithAdvCaps = async () => {
+        let safety = 0;
+        let sawSemanticTokens = false;
+        while (true) {
+          await flushMicrotasks();
+          const pReset = findLastPending("lsp_reset");
+          if (pReset) {
+            respondLast("lsp_reset", { ok: true, root_uri: "file:///workspace", file_count: 4 });
+            continue;
+          }
+          const pGraph = findLastPending("dep_graph_workspace");
+          if (pGraph) {
+            respondLast("dep_graph_workspace", {
+              ok: true,
+              format: "json",
+              graph: { module: "example.com/studio@v0", root: "example.com/studio/app", nodes: [], edges: [] },
+              node_files: {},
+            });
+            continue;
+          }
+          const pLsp = findLastPending("lsp_handle_message");
+          if (!pLsp) break;
+          safety += 1;
+          assert.ok(safety <= 30, "unexpected bootstrap loop with semantic highlight enabled");
+          respondLastLsp((req) => {
+            if (req.method === "initialize") {
+              return {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { capabilities: { semanticTokensProvider: { legend: advLegend } } },
+              };
+            }
+            if (req.method === "initialized") return [];
+            if (req.method === "textDocument/didOpen") {
+              return {
+                jsonrpc: "2.0",
+                method: "textDocument/publishDiagnostics",
+                params: { uri: req.params.textDocument.uri, diagnostics: [] },
+              };
+            }
+            if (req.method === "textDocument/documentSymbol") {
+              return { jsonrpc: "2.0", id: req.id, result: [] };
+            }
+            if (req.method === "textDocument/semanticTokens/full") {
+              sawSemanticTokens = true;
+              // Encode 'package' (len 7 on line 0 col 0, type keyword=6, mod=0) -> triggers valid span
+              return { jsonrpc: "2.0", id: req.id, result: { data: [0, 0, 7, 6, 0] } };
+            }
+            return { jsonrpc: "2.0", id: req.id, result: [] };
+          });
+        }
+        return sawSemanticTokens;
+      };
+
+      // A1: Enabling toggle during bootstrap completes cleanly without deadlock or extra reset,
+      //     and renders backdrop with exact lossless text & no innerHTML.
+      ideHighlightToggleEl.checked = true;
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      const sawSemInit = await drainWithAdvCaps();
+      assert.equal(sawSemInit, true, "A1: initial bootstrap must trigger background semanticTokens/full");
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), true);
+      assert.equal(ideBackdropEl.children[0].className, "tok-keyword");
+      assert.equal(ideBackdropEl.children[0].textContent, "package");
+      const resetCountBeforeEdit = postedRequests.filter((e) => e.msg.action === "lsp_reset").length;
+
+      // Scroll sync check (A4)
+      ideEditorEl.scrollTop = 48;
+      ideEditorEl.scrollLeft = 12;
+      ideEditorEl.dispatch("scroll");
+      assert.equal(ideBackdropEl.scrollTop, 48);
+      assert.equal(ideBackdropEl.scrollLeft, 12);
+
+      // A5: Background semantic token error MUST NOT overwrite inspector or status pill!
+      const prevInspector = ideInspectorOutputEl.textContent;
+      const prevStatus = ideStatusEl.textContent;
+      ideEditorEl.value = 'x: "🚀hello"\n';
+      ideEditorEl.dispatch("input");
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), false, "input clears highlight");
+      clock.advance(200);
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/didChange");
+        return [];
+      });
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/documentSymbol");
+        return { jsonrpc: "2.0", id: req.id, result: [] };
+      });
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/semanticTokens/full");
+        return { jsonrpc: "2.0", id: req.id, error: { code: -32603, message: "bg failure" } };
+      });
+      await flushMicrotasks();
+      assert.equal(ideInspectorOutputEl.textContent, prevInspector, "A5: bg error keeps inspector");
+      assert.equal(ideStatusEl.textContent, prevStatus, "A5: bg error keeps status pill");
+      assert.equal(
+        postedRequests.filter((e) => e.msg.action === "lsp_reset").length,
+        resetCountBeforeEdit,
+        "A1: continuous edit must NOT trigger extra lsp_reset",
+      );
+
+      // A6: Surrogate pair safety + lossless rendering for Emoji line ('x: "🚀hello"\n')
+      ideHighlightToggleEl.dispatch("change");
+      await flushMicrotasks();
+      // Try splitting inside 🚀 (at UTF-16 offset 5, which is between high/low surrogates of 'x: "🚀')
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/semanticTokens/full");
+        return { jsonrpc: "2.0", id: req.id, result: { data: [0, 3, 2, 7, 0] } };
+      });
+      await flushMicrotasks();
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), false, "A6: surrogate split must fall back to plain text");
+
+      // Valid emoji string token covering full '"🚀hello"' (offset 3, len 9) -> renders cleanly + trailing blank node
+      ideHighlightToggleEl.dispatch("change");
+      await flushMicrotasks();
+      respondLastLsp((req) => ({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { data: [0, 0, 1, 4, 0, 0, 3, 9, 7, 0] },
+      }));
+      await flushMicrotasks();
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), true);
+      assert.ok(String(ideBackdropEl.children.at(-1)?.textContent || "").endsWith("\u200b"), "trailing newline spacer");
+
+      // A2 Race 1: on -> off -> in-flight token reply arrives -> MUST stay disabled!
+      ideHighlightToggleEl.checked = false;
+      ideHighlightToggleEl.dispatch("change");
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), false);
+      ideHighlightToggleEl.checked = true;
+      ideHighlightToggleEl.dispatch("change");
+      await flushMicrotasks();
+      const firstToggleReq = findLastPending("lsp_handle_message");
+      ideHighlightToggleEl.checked = false;
+      ideHighlightToggleEl.dispatch("change");
+      // Deliver old firstToggleReq reply after toggle turned OFF:
+      firstToggleReq.replied = true;
+      firstToggleReq.worker.emit("message", {
+        data: {
+          id: firstToggleReq.msg.id,
+          action: "lsp_handle_message",
+          durationMs: 1,
+          result: {
+            ok: true,
+            messages: [
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: JSON.parse(firstToggleReq.msg.payload.jsonMsg).id,
+                result: { data: [0, 0, 1, 4, 0] },
+              }),
+            ],
+          },
+        },
+      });
+      await flushMicrotasks();
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), false, "A2: stale reply after toggle OFF must stay hidden");
+
+      // A6: Manual Tokens click while toggle is OFF keeps backdrop disabled and does not mutate toggle
+      fakeDocument.getElementById("btn-ide-tokens").dispatch("click");
+      await flushMicrotasks();
+      assert.ok(findLastPending("lsp_reset"), "unsynced workspace triggers full sync for manual Tokens");
+      respondLast("lsp_reset", { ok: true, root_uri: "file:///workspace", file_count: 4 });
+      await flushMicrotasks();
+      while (findLastPending("lsp_handle_message")) {
+        const p = findLastPending("lsp_handle_message");
+        const m = JSON.parse(p.msg.payload.jsonMsg);
+        if (m.method === "textDocument/semanticTokens/full") {
+          respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: { data: [0, 0, 1, 4, 0] } }));
+          await flushMicrotasks();
+          break;
+        }
+        respondLastLsp((req) => {
+          if (req.method === "initialize") {
+            return { jsonrpc: "2.0", id: req.id, result: { capabilities: { semanticTokensProvider: { legend: advLegend } } } };
+          }
+          if (req.method === "initialized") return [];
+          if (req.method === "textDocument/documentSymbol") return { jsonrpc: "2.0", id: req.id, result: [] };
+          return [];
+        });
+        await flushMicrotasks();
+      }
+      assert.equal(ideHighlightToggleEl.checked, false, "A6: manual Tokens must not force toggle ON");
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), false, "A6: backdrop stays hidden when toggle is OFF");
+      assert.match(ideInspectorOutputEl.textContent, /Semantic Tokens \(1\)/);
+
+      // A2 Race 2 + B1: A -> edit A (debounce armed) -> switch B -> switch back A -> didChange precedes documentSymbol & semanticTokens/full!
+      ideHighlightToggleEl.checked = true;
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await drainWithAdvCaps();
+      ideEditorEl.value = ideEditorEl.value.replace("8443", "9191");
+      ideEditorEl.dispatch("input"); // edits A, debounce armed
+      const tabB = fakeDocument
+        .getElementById("ide-file-tabs")
+        .children.find((b) => String(b.textContent || "").startsWith("schema/service.cue"));
+      tabB.dispatch("click");
+      await drainWithAdvCaps();
+      const tabA = fakeDocument
+        .getElementById("ide-file-tabs")
+        .children.find((b) => String(b.textContent || "").startsWith("app/main.cue"));
+      tabA.dispatch("click");
+      await flushMicrotasks();
+      const seqDidChangeReq = respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/didChange", "B1/A2: switching back to dirty A must sync didChange before documentSymbol");
+        assert.equal(req.params.textDocument.uri, "file:///workspace/app/main.cue");
+        assert.ok(req.params.contentChanges[0].text.includes("9191"));
+        return [];
+      });
+      assert.equal(seqDidChangeReq.method, "textDocument/didChange");
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/documentSymbol");
+        return { jsonrpc: "2.0", id: req.id, result: [] };
+      });
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/semanticTokens/full");
+        return { jsonrpc: "2.0", id: req.id, result: { data: [0, 0, 7, 6, 0] } };
+      });
+      await flushMicrotasks();
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), true);
+
+      // B1 extra: Format with highlight OFF right after dirty edit A -> B -> A must flush didChange before formatting
+      ideHighlightToggleEl.checked = false;
+      ideEditorEl.value = ideEditorEl.value.replace("9191", "9292");
+      ideEditorEl.dispatch("input");
+      tabB.dispatch("click");
+      await drainWithAdvCaps();
+      tabA.dispatch("click");
+      await flushMicrotasks();
+      // Respond to tabA's sync+documentSymbol cleanly or test direct dirty edit -> immediate Format:
+      await drainWithAdvCaps();
+      ideEditorEl.value = ideEditorEl.value.replace("9292", "9393");
+      ideEditorEl.dispatch("input"); // debounce armed, NOT fired
+      fakeDocument.getElementById("btn-ide-format").dispatch("click");
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/didChange", "B1: Format with armed debounce must send didChange before formatting");
+        assert.ok(req.params.contentChanges[0].text.includes("9393"));
+        return [];
+      });
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/formatting");
+        return {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: [{ range: { start: { line: 0, character: 0 }, end: { line: 10, character: 0 } }, newText: "package app\nport: 9393\n" }],
+        };
+      });
+      await flushMicrotasks();
+      assert.ok(ideEditorEl.value.includes("9393"));
+      await drainWithAdvCaps();
+
+      // N3: Blank lines coalescing + empty semanticTokens fallback
+      ideHighlightToggleEl.checked = true;
+      ideEditorEl.value = "\n".repeat(30000) + "package app\n";
+      ideEditorEl.dispatch("input");
+      clock.advance(200);
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/didChange");
+        return [];
+      });
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/documentSymbol");
+        return { jsonrpc: "2.0", id: req.id, result: [] };
+      });
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/semanticTokens/full");
+        return { jsonrpc: "2.0", id: req.id, result: { data: [30000, 0, 7, 6, 0] } };
+      });
+      await flushMicrotasks();
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), true);
+      assert.ok(ideBackdropEl.children.length <= 5, `N3: expected coalesced backdrop nodes <= 5, got ${ideBackdropEl.children.length}`);
+      // Empty tokens data: [] falls back without enabling .has-semantic-tokens
+      ideHighlightToggleEl.dispatch("change");
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/semanticTokens/full");
+        return { jsonrpc: "2.0", id: req.id, result: { data: [] } };
+      });
+      await flushMicrotasks();
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), false, "N3: empty data fallback keeps backdrop hidden");
+
+      // N1: Manual Tokens click succeeds without false Stale when background semanticTokens/full is active
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await drainWithAdvCaps();
+      ideHighlightToggleEl.checked = true;
+      ideHighlightToggleEl.dispatch("change");
+      await flushMicrotasks();
+      const bgTokReq = findLastPending("lsp_handle_message");
+      assert.ok(bgTokReq);
+      fakeDocument.getElementById("btn-ide-tokens").dispatch("click");
+      await flushMicrotasks();
+      // Finish manual Tokens request first, then arrive stale bgTokReq:
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/semanticTokens/full");
+        return { jsonrpc: "2.0", id: req.id, result: { data: [0, 0, 7, 6, 0] } };
+      });
+      await flushMicrotasks();
+      assert.match(ideInspectorOutputEl.textContent, /Semantic Tokens \(1\)/, "N1: manual Tokens succeeds cleanly");
+      assert.notEqual(ideStatusEl.textContent, "Tokens Stale (discarded)");
+      bgTokReq.replied = true;
+      bgTokReq.worker.emit("message", {
+        data: {
+          id: bgTokReq.msg.id,
+          action: "lsp_handle_message",
+          durationMs: 1,
+          result: {
+            ok: true,
+            messages: [
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: JSON.parse(bgTokReq.msg.payload.jsonMsg).id,
+                result: { data: [0, 0, 7, 6, 0] },
+              }),
+            ],
+          },
+        },
+      });
+      await flushMicrotasks();
+      assert.match(ideInspectorOutputEl.textContent, /Semantic Tokens \(1\)/);
+      assert.notEqual(ideStatusEl.textContent, "Tokens Stale (discarded)");
+
+      // A6: Large file (> 100,000 chars) skips semanticTokens/full request cleanly
+      ideEditorEl.value = "a: 1\n".repeat(20500);
+      ideEditorEl.dispatch("input");
+      assert.ok(ideEditorEl.value.length > 100000);
+      assert.equal(await drainWithAdvCaps(), false, "A6: >100k char document skips semanticTokens request");
+
+      // A2 Race 3: Format invalidates in-flight semantic token reply & clears highlight before applying edit
+      ideHighlightToggleEl.checked = false;
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await drainWithAdvCaps();
+      ideHighlightToggleEl.checked = true;
+      ideHighlightToggleEl.dispatch("change");
+      await flushMicrotasks();
+      const preFmtTok = findLastPending("lsp_handle_message");
+      fakeDocument.getElementById("btn-ide-format").dispatch("click");
+      await flushMicrotasks();
+      const fmtReq = respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/formatting");
+        return {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: [{ range: { start: { line: 0, character: 0 }, end: { line: 10, character: 0 } }, newText: "package app\n" }],
+        };
+      });
+      assert.equal(fmtReq.method, "textDocument/formatting");
+      await flushMicrotasks();
+      // Now deliver stale preFmtTok reply after Format changed text!
+      preFmtTok.replied = true;
+      preFmtTok.worker.emit("message", {
+        data: {
+          id: preFmtTok.msg.id,
+          action: "lsp_handle_message",
+          durationMs: 1,
+          result: {
+            ok: true,
+            messages: [
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: JSON.parse(preFmtTok.msg.payload.jsonMsg).id,
+                result: { data: [0, 0, 3, 6, 0] },
+              }),
+            ],
+          },
+        },
+      });
+      await flushMicrotasks();
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), false, "A2: stale pre-format token reply must not render");
+      await drainWithAdvCaps();
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), true, "post-format fresh tokens render");
+
+      // A3: Bound F2 -> Enter / cursor-move rejection / IME / repeat / Escape / Ctrl+Shift+O
+      ideHighlightToggleEl.checked = false;
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await drainWithAdvCaps();
+      ideRenameInputEl.value = "STALE_OLD_INPUT";
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      // F2 ignores stale input text and only prepares target at cursor
+      ideEditorEl.dispatch("keydown", { key: "F2", preventDefault() {} });
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/prepareRename");
+        return {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+        };
+      });
+      await flushMicrotasks();
+      assert.equal(ideRenameInputEl.value, "#Service", "F2 replaces stale rename input with placeholder");
+      assert.equal(fakeDocument.activeElement, ideRenameInputEl, "F2 focuses rename input");
+
+      // Moving cursor in editor clears bound pendingRename so Enter refuses stale execution
+      ideEditorEl.selectionStart = 0;
+      ideEditorEl.selectionEnd = 0;
+      ideEditorEl.dispatch("click");
+      ideRenameInputEl.value = "#RenamedBad";
+      ideRenameInputEl.dispatch("keydown", { key: "Enter", isComposing: false, repeat: false, preventDefault() {} });
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Rename Target Unprepared", "A3: cursor move invalidates F2 binding");
+      assert.equal(findLastPending("lsp_handle_message"), null);
+
+      // B2 Race: Moving cursor WHILE F2 prepareRename is in flight must discard stale reply
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      ideRenameInputEl.value = "";
+      ideEditorEl.dispatch("keydown", { key: "F2", preventDefault() {} });
+      await flushMicrotasks();
+      ideEditorEl.selectionStart = 0;
+      ideEditorEl.selectionEnd = 0;
+      ideEditorEl.dispatch("click");
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/prepareRename");
+        return {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#StaleTarget" },
+        };
+      });
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Rename Stale (discarded)", "B2: cursor move during prepareRename discards reply");
+      assert.equal(ideRenameInputEl.value, "", "B2: stale prepareRename must not populate input");
+
+      // Re-prepare via F2, test cursor-move stale lock against #btn-ide-rename click
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      ideEditorEl.dispatch("keydown", { key: "F2", preventDefault() {} });
+      await flushMicrotasks();
+      respondLastLsp((req) => ({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+      }));
+      await flushMicrotasks();
+      ideRenameInputEl.value = "#SvcNew";
+      ideRenameInputEl.dispatch("keydown", { key: "Enter", isComposing: true, repeat: false, preventDefault() {} });
+      ideRenameInputEl.dispatch("keydown", { key: "Enter", isComposing: false, repeat: true, preventDefault() {} });
+      await flushMicrotasks();
+      assert.equal(findLastPending("lsp_handle_message"), null, "A3: IME composing and key repeat ignored");
+      // Moving cursor while #SvcNew was typed locks #SvcNew so #btn-ide-rename won't accidentally rename new cursor!
+      ideEditorEl.selectionStart = 20;
+      ideEditorEl.selectionEnd = 20;
+      ideEditorEl.dispatch("click");
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Rename Stale (discarded)", "B2: abandoned #SvcNew cannot rename moved cursor");
+      assert.equal(ideRenameInputEl.value, "", "B2: abandoned rename input is cleared after stale discard");
+      assert.equal(findLastPending("lsp_handle_message"), null);
+
+      // Escape clears input & pendingRename and returns focus to editor
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      ideEditorEl.dispatch("keydown", { key: "F2", preventDefault() {} });
+      await flushMicrotasks();
+      respondLastLsp((req) => ({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+      }));
+      await flushMicrotasks();
+      ideRenameInputEl.value = "#SvcEsc";
+      ideRenameInputEl.dispatch("keydown", { key: "Escape", preventDefault() {} });
+      assert.equal(ideRenameInputEl.value, "", "Escape clears rename input");
+      assert.equal(fakeDocument.activeElement, ideEditorEl, "Escape returns focus to editor");
+      ideRenameInputEl.dispatch("keydown", { key: "Enter", isComposing: false, repeat: false, preventDefault() {} });
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Rename Target Unprepared", "Escape cleared pendingRename");
+
+      // B2 Race: Switching file while F2 lsp_reset is in flight must abort before prepareRename in B
+      ideEditorEl.value += "\n# dirty\n";
+      ideEditorEl.dispatch("input"); // invalidates syncedRev
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      ideEditorEl.dispatch("keydown", { key: "F2", preventDefault() {} });
+      await flushMicrotasks();
+      assert.ok(findLastPending("lsp_reset"));
+      tabB.dispatch("click");
+      respondLast("lsp_reset", { ok: true, root_uri: "file:///workspace", file_count: 4 });
+      await drainWithAdvCaps();
+      assert.equal(ideRenameInputEl.value, "", "B2: file switch during F2 reset must not prepare symbol in B");
+      tabA.dispatch("click");
+      await drainWithAdvCaps();
+
+      // Full valid F2 -> Enter bound rename restores focus to editor
+      ideEditorEl.dispatch("keydown", { key: "F2", preventDefault() {} });
+      await flushMicrotasks();
+      respondLastLsp((req) => ({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+      }));
+      await flushMicrotasks();
+      ideRenameInputEl.value = "#ServiceRenamed";
+      ideRenameInputEl.dispatch("keydown", { key: "Enter", isComposing: false, repeat: false, preventDefault() {} });
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/prepareRename");
+        return {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+        };
+      });
+      await flushMicrotasks();
+      const firstLineEnd = ideEditorEl.value.indexOf("\n");
+      const targetText = ideEditorEl.value.slice(0, firstLineEnd);
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/rename");
+        assert.equal(req.params.newName, "#ServiceRenamed");
+        return {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            changes: {
+              [ideEditorEl ? "file:///workspace/app/main.cue" : ""]: [
+                { range: { start: { line: 0, character: 0 }, end: { line: 0, character: targetText.length } }, newText: "package app_renamed" },
+              ],
+            },
+          },
+        };
+      });
+      await flushMicrotasks();
+      assert.equal(fakeDocument.activeElement, ideEditorEl, "A3: successful Enter rename restores editor focus");
+      await drainWithAdvCaps();
+
+      // B2 residual tests: switch file / edit / jump / reset clear F2 binding cleanly and protect old rename input
+      // 1) F2 -> fill -> switch B -> Rename refuses stale input and sends NO textDocument/rename
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      ideEditorEl.dispatch("keydown", { key: "F2", preventDefault() {} });
+      await flushMicrotasks();
+      respondLastLsp((req) => ({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+      }));
+      await flushMicrotasks();
+      ideRenameInputEl.value = "#FooSwitch";
+      tabB.dispatch("click");
+      await drainWithAdvCaps();
+      ideEditorEl.selectionStart = 4;
+      ideEditorEl.selectionEnd = 4;
+      const beforeSwitchRenameCount = postedRequests.length;
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Rename Stale (discarded)", "B2: switching file after F2 input must lock & discard stale Rename click");
+      assert.equal(ideRenameInputEl.value, "");
+      assert.equal(
+        postedRequests.slice(beforeSwitchRenameCount).some((e) => e.msg.action === "lsp_handle_message" && JSON.parse(e.msg.payload.jsonMsg).method === "textDocument/rename"),
+        false,
+      );
+
+      // 2) F2 -> fill -> edit doc -> move to another position -> click Rename refuses stale input
+      tabA.dispatch("click");
+      await drainWithAdvCaps();
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      ideEditorEl.dispatch("keydown", { key: "F2", preventDefault() {} });
+      await flushMicrotasks();
+      respondLastLsp((req) => ({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+      }));
+      await flushMicrotasks();
+      ideRenameInputEl.value = "#FooEdited";
+      ideEditorEl.value += "\nportExtra: 1\n";
+      ideEditorEl.dispatch("input");
+      ideEditorEl.selectionStart = 2;
+      ideEditorEl.selectionEnd = 2;
+      ideEditorEl.dispatch("click");
+      const beforeEditRenameCount = postedRequests.length;
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Rename Stale (discarded)", "B2: editing after F2 input must lock & discard stale Rename click");
+      assert.equal(ideRenameInputEl.value, "");
+      assert.equal(
+        postedRequests.slice(beforeEditRenameCount).some((e) => e.msg.action === "lsp_handle_message" && JSON.parse(e.msg.payload.jsonMsg).method === "textDocument/rename"),
+        false,
+      );
+
+      // 3) F2 -> fill -> workspace reset -> click Rename sends NO textDocument/rename (clean reset)
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await drainWithAdvCaps();
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      ideEditorEl.dispatch("keydown", { key: "F2", preventDefault() {} });
+      await flushMicrotasks();
+      respondLastLsp((req) => ({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+      }));
+      await flushMicrotasks();
+      ideRenameInputEl.value = "#FooReset";
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await drainWithAdvCaps();
+      assert.equal(ideRenameInputEl.value, "", "B2: preset reset clears stale rename input");
+      const beforeResetRenameCount = postedRequests.length;
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/prepareRename", "B2: after reset, Rename safely enters prepare mode");
+        return { jsonrpc: "2.0", id: req.id, result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" } };
+      });
+      await flushMicrotasks();
+      assert.equal(
+        postedRequests.slice(beforeResetRenameCount).some((e) => e.msg.action === "lsp_handle_message" && JSON.parse(e.msg.payload.jsonMsg).method === "textDocument/rename"),
+        false,
+      );
+
+      // 3b) F2 -> fill -> jump via workspace symbol -> click Rename refuses stale input!
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await drainWithAdvCaps();
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      ideEditorEl.dispatch("keydown", { key: "F2", preventDefault() {} });
+      await flushMicrotasks();
+      respondLastLsp((req) => ({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+      }));
+      await flushMicrotasks();
+      ideRenameInputEl.value = "#FooJump";
+      ideWsQueryEl.value = "Service";
+      fakeDocument.getElementById("btn-ide-ws-symbols").dispatch("click");
+      await flushMicrotasks();
+      respondLastLsp((req) => ({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: [
+          {
+            name: "#Service",
+            kind: 23,
+            location: { uri: "file:///workspace/schema/service.cue", range: { start: { line: 2, character: 0 }, end: { line: 2, character: 8 } } },
+          },
+        ],
+      }));
+      await flushMicrotasks();
+      ideWsSymbolsListEl.children[0].dispatch("click");
+      await drainWithAdvCaps();
+      const beforeJumpRenameCount = postedRequests.length;
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Rename Stale (discarded)", "B2: workspace jump after F2 input locks & discards stale Rename click");
+      assert.equal(ideRenameInputEl.value, "");
+      assert.equal(
+        postedRequests.slice(beforeJumpRenameCount).some((e) => e.msg.action === "lsp_handle_message" && JSON.parse(e.msg.payload.jsonMsg).method === "textDocument/rename"),
+        false,
+      );
+      tabA.dispatch("click");
+      await drainWithAdvCaps();
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/prepareRename");
+        return { jsonrpc: "2.0", id: req.id, result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" } };
+      });
+      await flushMicrotasks();
+
+      // 4) B2 direct-input compatibility: re-typing #DirectNew in input + clicking Rename still executes rename
+      ideRenameInputEl.value = "#DirectNew";
+      ideRenameInputEl.dispatch("input");
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      respondLastLsp((req) => ({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+      }));
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/rename");
+        assert.equal(req.params.newName, "#DirectNew");
+        return { jsonrpc: "2.0", id: req.id, result: { changes: {} } };
+      });
+      await flushMicrotasks();
+      assert.equal(ideRenameInputEl.value, "", "no-op rename clears input cleanly");
+
+      // B3 tests: position-based LSP actions capture trigger context across async sync & RPC boundaries
+      const ideCompletionsEl = fakeDocument.getElementById("ide-completions-list");
+      const ideActivePathEl = fakeDocument.getElementById("ide-active-path");
+
+      // B3 (1): Dirty A -> Complete -> switch B while A's didChange is pending -> Complete must NOT request for B!
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await drainWithAdvCaps();
+      ideEditorEl.value = ideEditorEl.value.replace("8443", "8555");
+      ideEditorEl.dispatch("input");
+      const b3ReqBefore = postedRequests.length;
+      fakeDocument.getElementById("btn-ide-complete").dispatch("click");
+      await flushMicrotasks();
+      tabB.dispatch("click");
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/didChange");
+        return [];
+      });
+      await drainWithAdvCaps();
+      assert.equal(
+        postedRequests.slice(b3ReqBefore).some((e) => e.msg.action === "lsp_handle_message" && JSON.parse(e.msg.payload.jsonMsg).method === "textDocument/completion"),
+        false,
+        "B3: switching to B during A didChange must not issue completion for B",
+      );
+
+      // B3 (2): Clean A -> Complete in flight -> switch B -> late completion reply must NOT populate list!
+      tabA.dispatch("click");
+      await drainWithAdvCaps();
+      ideCompletionsEl.textContent = "";
+      fakeDocument.getElementById("btn-ide-complete").dispatch("click");
+      await flushMicrotasks();
+      const pendingCompReq = findLastPending("lsp_handle_message");
+      assert.equal(JSON.parse(pendingCompReq.msg.payload.jsonMsg).method, "textDocument/completion");
+      tabB.dispatch("click");
+      await drainWithAdvCaps();
+      pendingCompReq.replied = true;
+      pendingCompReq.worker.emit("message", {
+        data: {
+          id: pendingCompReq.msg.id,
+          action: "lsp_handle_message",
+          durationMs: 1,
+          result: {
+            ok: true,
+            messages: [
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: JSON.parse(pendingCompReq.msg.payload.jsonMsg).id,
+                result: [{ label: "staleItemA", insertText: "staleItemA" }],
+              }),
+            ],
+          },
+        },
+      });
+      await flushMicrotasks();
+      assert.equal(ideCompletionsEl.childElementCount, 0, "B3: late completion response after file switch must not render buttons");
+
+      // B3 (3): Rendered completion button from A -> click after switch or keep ref -> must NOT mutate B!
+      tabA.dispatch("click");
+      await drainWithAdvCaps();
+      fakeDocument.getElementById("btn-ide-complete").dispatch("click");
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/completion");
+        return { jsonrpc: "2.0", id: req.id, result: [{ label: "portFromA", insertText: "portFromA" }] };
+      });
+      await flushMicrotasks();
+      assert.equal(ideCompletionsEl.childElementCount, 1);
+      const staleCompBtn = ideCompletionsEl.children[0];
+      tabB.dispatch("click");
+      await drainWithAdvCaps();
+      assert.equal(ideCompletionsEl.childElementCount, 0, "switching tab clears completion buttons");
+      const bContentBeforeClick = ideEditorEl.value;
+      staleCompBtn.dispatch("click");
+      assert.equal(ideEditorEl.value, bContentBeforeClick, "B3: clicking retained completion button from A must not mutate B");
+
+      // B3 (4): Clean A -> Definition in flight -> switch B -> late Definition reply must NOT jump away from B!
+      tabA.dispatch("click");
+      await drainWithAdvCaps();
+      fakeDocument.getElementById("btn-ide-definition").dispatch("click");
+      await flushMicrotasks();
+      const pendingDefReq = findLastPending("lsp_handle_message");
+      assert.equal(JSON.parse(pendingDefReq.msg.payload.jsonMsg).method, "textDocument/definition");
+      tabB.dispatch("click");
+      await drainWithAdvCaps();
+      pendingDefReq.replied = true;
+      pendingDefReq.worker.emit("message", {
+        data: {
+          id: pendingDefReq.msg.id,
+          action: "lsp_handle_message",
+          durationMs: 1,
+          result: {
+            ok: true,
+            messages: [
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: JSON.parse(pendingDefReq.msg.payload.jsonMsg).id,
+                result: { uri: "file:///workspace/app/main.cue", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 7 } } },
+              }),
+            ],
+          },
+        },
+      });
+      await flushMicrotasks();
+      assert.equal(ideActivePathEl.textContent, "/workspace/schema/service.cue", "B3: stale Definition reply must not force jump away from B");
+
+      // N4 test: Highlight ON -> edit -> immediately Hover before debounce fires -> Hover finishes & restores highlight without extra reset!
+      tabA.dispatch("click");
+      await drainWithAdvCaps();
+      ideHighlightToggleEl.checked = true;
+      ideHighlightToggleEl.dispatch("change");
+      await drainWithAdvCaps();
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), true);
+      const resetsBeforeN4 = postedRequests.filter((e) => e.msg.action === "lsp_reset").length;
+      const didChangesBeforeN4 = postedRequests.filter(
+        (e) => e.msg.action === "lsp_handle_message" && JSON.parse(e.msg.payload.jsonMsg).method === "textDocument/didChange",
+      ).length;
+      ideEditorEl.value = ideEditorEl.value.replace("8443", "8666");
+      ideEditorEl.dispatch("input"); // clears highlight, arms debounce
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), false);
+      fakeDocument.getElementById("btn-ide-hover").dispatch("click");
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/didChange");
+        return [];
+      });
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/hover");
+        return { jsonrpc: "2.0", id: req.id, result: { contents: { value: "port: int" } } };
+      });
+      await drainWithAdvCaps();
+      assert.equal(ideInspectorOutputEl.textContent, "port: int", "N4: Hover completes cleanly");
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), true, "N4: post-sync refresh restores semantic highlight");
+      clock.advance(200);
+      await flushMicrotasks();
+      assert.equal(
+        postedRequests.filter((e) => e.msg.action === "lsp_reset").length,
+        resetsBeforeN4,
+        "N4: zero extra lsp_reset",
+      );
+      assert.equal(
+        postedRequests.filter(
+          (e) => e.msg.action === "lsp_handle_message" && JSON.parse(e.msg.payload.jsonMsg).method === "textDocument/didChange",
+        ).length,
+        didChangesBeforeN4 + 1,
+        "N4: debounce cancelled cleanly so only 1 didChange was sent",
+      );
+
+      // B2 Round-3 residual tests:
+      // 1) Non-empty direct input -> Rename -> cursor move WHILE prepareRename in flight -> old reply discarded -> second Rename click refuses old input!
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await drainWithAdvCaps();
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      ideRenameInputEl.value = "#LockDirectInFlight";
+      ideRenameInputEl.dispatch("input");
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      const pendingDirectPrep = findLastPending("lsp_handle_message");
+      assert.equal(JSON.parse(pendingDirectPrep.msg.payload.jsonMsg).method, "textDocument/prepareRename");
+      // Move cursor to bar while prepareRename is in flight:
+      ideEditorEl.selectionStart = 0;
+      ideEditorEl.selectionEnd = 0;
+      ideEditorEl.dispatch("click");
+      pendingDirectPrep.replied = true;
+      pendingDirectPrep.worker.emit("message", {
+        data: {
+          id: pendingDirectPrep.msg.id,
+          action: "lsp_handle_message",
+          durationMs: 1,
+          result: {
+            ok: true,
+            messages: [
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: JSON.parse(pendingDirectPrep.msg.payload.jsonMsg).id,
+                result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+              }),
+            ],
+          },
+        },
+      });
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Rename Stale (discarded)");
+      const beforeInFlightLockCount = postedRequests.length;
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Rename Stale (discarded)", "B2: direct rename cursor move during prepareRename locks old input");
+      assert.equal(ideRenameInputEl.value, "");
+      assert.equal(
+        postedRequests.slice(beforeInFlightLockCount).some((e) => e.msg.action === "lsp_handle_message" && JSON.parse(e.msg.payload.jsonMsg).method === "textDocument/rename"),
+        false,
+      );
+      // Actively typing a fresh name still allows direct rename
+      ideRenameInputEl.value = "#FreshAfterLock";
+      ideRenameInputEl.dispatch("input");
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      respondLastLsp((req) => ({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 7 } }, placeholder: "app" },
+      }));
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/rename");
+        assert.equal(req.params.newName, "#FreshAfterLock");
+        return { jsonrpc: "2.0", id: req.id, result: { changes: {} } };
+      });
+      await flushMicrotasks();
+
+      // 2) Non-empty old input -> F2 -> cursor move WHILE prepareRename in flight -> second Rename click refuses old input!
+      ideEditorEl.selectionStart = 12;
+      ideEditorEl.selectionEnd = 12;
+      ideRenameInputEl.value = "#PreExistingName";
+      ideEditorEl.dispatch("keydown", { key: "F2", preventDefault() {} });
+      await flushMicrotasks();
+      const pendingF2NonEmpty = findLastPending("lsp_handle_message");
+      assert.equal(JSON.parse(pendingF2NonEmpty.msg.payload.jsonMsg).method, "textDocument/prepareRename");
+      ideEditorEl.selectionStart = 2;
+      ideEditorEl.selectionEnd = 2;
+      ideEditorEl.dispatch("click");
+      pendingF2NonEmpty.replied = true;
+      pendingF2NonEmpty.worker.emit("message", {
+        data: {
+          id: pendingF2NonEmpty.msg.id,
+          action: "lsp_handle_message",
+          durationMs: 1,
+          result: {
+            ok: true,
+            messages: [
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: JSON.parse(pendingF2NonEmpty.msg.payload.jsonMsg).id,
+                result: { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } }, placeholder: "#Service" },
+              }),
+            ],
+          },
+        },
+      });
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Rename Stale (discarded)");
+      const beforeF2NonEmptyCount = postedRequests.length;
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Rename Stale (discarded)");
+      assert.equal(ideRenameInputEl.value, "");
+      assert.equal(
+        postedRequests.slice(beforeF2NonEmptyCount).some((e) => e.msg.action === "lsp_handle_message" && JSON.parse(e.msg.payload.jsonMsg).method === "textDocument/rename"),
+        false,
+      );
+
+      // N4 Format continuous-edit test: edit A -> Format -> edit A again while first didChange is in flight -> Format goes stale -> latest highlight restores!
+      ideHighlightToggleEl.checked = true;
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await drainWithAdvCaps();
+      ideEditorEl.value = ideEditorEl.value.replace("8443", "8777");
+      ideEditorEl.dispatch("input");
+      const fmtCountBefore = postedRequests.length;
+      fakeDocument.getElementById("btn-ide-format").dispatch("click");
+      await flushMicrotasks();
+      // Edit again while first didChange is in flight:
+      const latestContinuousText = ideEditorEl.value.replace("8777", "8888");
+      ideEditorEl.value = latestContinuousText;
+      ideEditorEl.dispatch("input");
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/didChange");
+        return [];
+      });
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "textDocument/didChange");
+        assert.ok(req.params.contentChanges[0].text.includes("8888"));
+        return [];
+      });
+      await flushMicrotasks();
+      assert.equal(ideStatusEl.textContent, "Format Stale (discarded)", "N4: continuous edits during Format sync abort stale Format cleanly");
+      assert.equal(
+        postedRequests.slice(fmtCountBefore).some((e) => e.msg.action === "lsp_handle_message" && JSON.parse(e.msg.payload.jsonMsg).method === "textDocument/formatting"),
+        false,
+      );
+      await drainWithAdvCaps();
+      assert.equal(ideEditorEl.value, latestContinuousText, "latest user edit preserved");
+      assert.equal(ideStageEl.classList.contains("has-semantic-tokens"), true, "N4: highlight restores after stale Format abort");
+
+      // Ctrl+Shift+O workspace symbol shortcut & Escape
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await drainWithAdvCaps();
+      ideWsQueryEl.value = "";
+      ideEditorEl.dispatch("keydown", { key: "o", ctrlKey: true, shiftKey: true, preventDefault() {} });
+      assert.equal(fakeDocument.activeElement, ideWsQueryEl);
+      await flushMicrotasks();
+      respondLastLsp((req) => {
+        assert.equal(req.method, "workspace/symbol");
+        return { jsonrpc: "2.0", id: req.id, result: [] };
+      });
+      await flushMicrotasks();
+      ideWsQueryEl.dispatch("keydown", { key: "Escape", preventDefault() {} });
+      assert.equal(fakeDocument.activeElement, ideEditorEl);
+
+      // Leave highlight toggle OFF for subsequent panel tests
+      ideHighlightToggleEl.checked = false;
+    }
+
+    // 5i. Bilingual EN / 中文 Interface Language Toggle
+    {
+      const langEnBtn = fakeDocument.getElementById("btn-lang-en");
+      const langZhBtn = fakeDocument.getElementById("btn-lang-zh");
+      const trimBtn = fakeDocument.getElementById("btn-ide-trim");
+      const renameInput = fakeDocument.getElementById("ide-rename-input");
+      const vetHeading = fakeDocument.getElementById("vet-data-heading");
+      tabBtns[0].textContent = "Multi-File IDE";
+      tabBtns[0].setAttribute("data-i18n", "tab.ide");
+      trimBtn.textContent = "Trim workspace";
+      trimBtn.setAttribute("data-i18n", "ide.trim");
+      renameInput.setAttribute("placeholder", "New symbol name");
+      renameInput.setAttribute("data-i18n-placeholder", "ide.renamePlaceholder");
+
+      // N2: Stress diagnostic message in #stress-message is NOT overwritten on language switch
+      const stressMsgEl = fakeDocument.getElementById("stress-message");
+      stressMsgEl.textContent = "path: AST node count exceeded";
+
+      langZhBtn.dispatch("click");
+      assert.equal(langZhBtn.getAttribute("aria-pressed"), "true");
+      assert.equal(langEnBtn.getAttribute("aria-pressed"), "false");
+      assert.equal(tabBtns[0].textContent, "多文件 IDE");
+      assert.equal(trimBtn.textContent, "裁剪工作区");
+      assert.equal(renameInput.getAttribute("placeholder"), "输入新符号名");
+      assert.equal(fakeDocument.getElementById("worker-status").textContent, "Worker：就绪");
+      assert.equal(stressMsgEl.textContent, "path: AST node count exceeded");
+      assert.match(vetHeading.textContent, /^数据输入/);
+
+      langEnBtn.dispatch("click");
+      assert.equal(langEnBtn.getAttribute("aria-pressed"), "true");
+      assert.equal(langZhBtn.getAttribute("aria-pressed"), "false");
+      assert.equal(tabBtns[0].textContent, "Multi-File IDE");
+      assert.equal(trimBtn.textContent, "Trim workspace");
+      assert.equal(renameInput.getAttribute("placeholder"), "New symbol name");
+      assert.equal(fakeDocument.getElementById("worker-status").textContent, "Worker: Ready");
+      assert.equal(stressMsgEl.textContent, "path: AST node count exceeded");
+      assert.match(vetHeading.textContent, /^Data Input/);
     }
 
     // 5g. Stale diff_schemas write-back rejection & SARIF view toggle

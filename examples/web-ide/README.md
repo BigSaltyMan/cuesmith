@@ -1,12 +1,12 @@
 # CueSmith Zero-Backend Web IDE
 
-An offline, zero-backend browser studio powered by CueSmith compiled directly from MoonBit to a standard ES Module (`cmd/studio`) and isolated inside a Module Web Worker.
+An offline, zero-backend browser studio with built-in **EN / 中文** language switching, powered by CueSmith compiled directly from MoonBit to a standard ES Module (`cmd/studio`) and isolated inside a Module Web Worker.
 
 ## Features
 
 1. **Multi-File `cue.mod` IDE (LSP 3.17 & Trim Proof)**:
    - In-memory multi-file `cue.mod` workspaces (`Multi-Package cue.mod`, `Redundant Fields (Trim Proof)`, `Diagnostics & Navigation`), with **Reset Workspace** and **Add File** controls.
-   - Live LSP 3.17 session running inside the Web Worker (`initialize`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/publishDiagnostics`, `textDocument/documentSymbol`, `textDocument/hover`, `textDocument/definition` with cross-file tab navigation, `textDocument/references`, `textDocument/completion`, and `textDocument/formatting`).
+   - Live LSP 3.17 session running inside the Web Worker (`initialize`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/publishDiagnostics`, `textDocument/documentSymbol`, `workspace/symbol` via `Ctrl+Shift+O`, `textDocument/hover`, `textDocument/definition` with cross-file tab navigation, `textDocument/references`, `textDocument/completion`, `textDocument/formatting`, `textDocument/prepareRename` & atomic `textDocument/rename` via `F2` / `Enter`, and live `textDocument/semanticTokens/full` syntax highlighting).
    - Workspace-wide `cuesmith trim` with **Trim Equivalence Proof** (`subsumes` equivalence verification badge + unified diff) and guarded **Apply Trimmed** write-back.
 2. **Cross-Format Schema Diff & SARIF 2.1.0 Audit**:
    - Lattice-backed compatibility analysis (`diff_schemas_api`) across **OpenAPI 3.0/3.1**, **CUE**, and **JSON Schema** (`Auto`, `CUE`, `JSON Schema`, `OpenAPI`) with optional `-d Def` selection.
