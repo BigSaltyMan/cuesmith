@@ -1465,6 +1465,7 @@ fn YamlParser::parse_plain_scalar_raw(
   self : YamlParser,
   in_flow : Bool,
   min_cont_indent : Int32,
+  fail_on_colon_msg~ : String = "unexpected ': ' inside plain YAML scalar",
 ) -> (String, @syntax.Span) raise YamlParseFail {
   let start = self.pos()
   let out = StringBuilder()
@@ -1487,7 +1488,7 @@ fn YamlParser::parse_plain_scalar_raw(
         if in_flow {
           break
         } else {
-          self.fail(self.pos(), "unexpected ': ' inside plain YAML scalar")
+          self.fail(self.pos(), fail_on_colon_msg)
         }
       }
       if in_flow && is_yaml_flow_indicator(ch) {
@@ -1910,7 +1911,7 @@ fn YamlParser::parse_flow_node(
         YamlNode::Null({ start, end: start, })
       }
       Some('?') if is_yaml_ws_or_eof(self.peek_at(1)) => {
-        self.fail(start, "complex YAML mapping keys are not supported")
+        self.fail(start, "mapping keys are not allowed in this context")
         YamlNode::Null({ start, end: start, })
       }
       Some(',') | Some(']') | Some('}') | None => {
@@ -1931,6 +1932,237 @@ fn YamlParser::parse_flow_node(
       }
     }
   })
+}
+
+///|
+priv struct YamlKeyCandidate {
+  node : YamlNode
+  raw_lexeme : String
+  span : @syntax.Span
+  is_quoted : Bool
+  is_merge : Bool
+  pending_anchor : String?
+}
+
+///|
+fn empty_yaml_key_candidate(pos : @syntax.Position) -> YamlKeyCandidate {
+  let sp : @syntax.Span = { start: pos, end: pos, }
+  {
+    node: YamlNode::Null(sp),
+    raw_lexeme: "",
+    span: sp,
+    is_quoted: false,
+    is_merge: false,
+    pending_anchor: None,
+  }
+}
+
+///|
+fn YamlParser::finalize_yaml_key(
+  self : YamlParser,
+  cand : YamlKeyCandidate,
+) -> (String, @syntax.Span, Bool) raise YamlParseFail {
+  let key = match cand.node {
+    YamlNode::String(s, _) => s
+    YamlNode::Bool(b, _) => if b { "true" } else { "false" }
+    YamlNode::Null(_) => "null"
+    YamlNode::Int(_, _) => cand.raw_lexeme
+    YamlNode::Float(_, _, _, _) => cand.raw_lexeme
+    YamlNode::Seq(_, sp) => {
+      raise YamlParseFail(
+        @eval.CueError::new(SyntaxError, "invalid YAML map key: !!seq", span=sp),
+      )
+      ""
+    }
+    YamlNode::Map(_, sp) => {
+      raise YamlParseFail(
+        @eval.CueError::new(SyntaxError, "invalid YAML map key: !!map", span=sp),
+      )
+      ""
+    }
+  }
+  match cand.pending_anchor {
+    Some(name) => self.anchors[name] = cand.node
+    None => ()
+  }
+  (key, cand.span, cand.is_merge)
+}
+
+///|
+fn YamlParser::is_yaml_flow_explicit_q(self : YamlParser) -> Bool {
+  if self.peek() != Some('?') {
+    return false
+  }
+  match self.peek_at(1) {
+    None
+    | Some(' ')
+    | Some('\t')
+    | Some('\n')
+    | Some('\r')
+    | Some(',')
+    | Some('}')
+    | Some(']')
+    | Some(':')
+    | Some('[')
+    | Some('{') => true
+    _ => false
+  }
+}
+
+///|
+fn YamlParser::parse_flow_key_candidate(
+  self : YamlParser,
+  is_explicit : Bool,
+) -> YamlKeyCandidate raise YamlParseFail {
+  self.skip_flow_ws()
+  let start = self.pos()
+  let (tag, anchor) = self.parse_node_properties(true, None)
+  self.check_forbidden_indicator()
+  if self.peek() == Some('*') {
+    if tag is Some(_) || anchor is Some(_) {
+      self.fail(start, "YAML alias cannot have anchor or tag properties")
+    } else {
+      self.fail(start, "YAML alias cannot be used as a mapping key")
+    }
+  }
+  match self.peek() {
+    Some('[') => {
+      self.fail(start, "invalid YAML map key: !!seq")
+      empty_yaml_key_candidate(start)
+    }
+    Some('{') => {
+      self.fail(start, "invalid YAML map key: !!map")
+      empty_yaml_key_candidate(start)
+    }
+    Some('|') | Some('>') => {
+      self.fail(start, "block scalar is not allowed in YAML flow collection")
+      empty_yaml_key_candidate(start)
+    }
+    Some('"') => {
+      let (raw, sp) = self.parse_double_quoted()
+      let full_span : @syntax.Span = { start, end: sp.end, }
+      let node = match tag {
+        None => YamlNode::String(raw, sp)
+        Some(t) => apply_yaml_tag_to_scalar(t, raw, full_span)
+      }
+      {
+        node,
+        raw_lexeme: raw,
+        span: full_span,
+        is_quoted: true,
+        is_merge: false,
+        pending_anchor: anchor,
+      }
+    }
+    Some('\'') => {
+      let (raw, sp) = self.parse_single_quoted()
+      let full_span : @syntax.Span = { start, end: sp.end, }
+      let node = match tag {
+        None => YamlNode::String(raw, sp)
+        Some(t) => apply_yaml_tag_to_scalar(t, raw, full_span)
+      }
+      {
+        node,
+        raw_lexeme: raw,
+        span: full_span,
+        is_quoted: true,
+        is_merge: false,
+        pending_anchor: anchor,
+      }
+    }
+    Some(':') | Some(',') | Some('}') | Some(']') | None if self.peek() !=
+      Some(':') ||
+      self.is_colon_sep(true) =>
+      if is_explicit || tag is Some(_) || anchor is Some(_) {
+        let sp : @syntax.Span = { start, end: self.pos(), }
+        let node = match tag {
+          None => YamlNode::Null(sp)
+          Some(t) => apply_yaml_tag_to_scalar(t, "", sp)
+        }
+        {
+          node,
+          raw_lexeme: "",
+          span: sp,
+          is_quoted: false,
+          is_merge: false,
+          pending_anchor: anchor,
+        }
+      } else {
+        self.fail(start, "did not find expected key")
+        empty_yaml_key_candidate(start)
+      }
+    _ => {
+      let (raw, sp) = self.parse_plain_scalar_raw(true, 0)
+      let full_span : @syntax.Span = { start, end: sp.end, }
+      let is_merge = tag is None && raw == "<<"
+      let node = if is_merge {
+        YamlNode::String(raw, sp)
+      } else {
+        match tag {
+          None => resolve_yaml_plain_scalar(raw, sp)
+          Some(t) => apply_yaml_tag_to_scalar(t, raw, full_span)
+        }
+      }
+      {
+        node,
+        raw_lexeme: raw,
+        span: full_span,
+        is_quoted: false,
+        is_merge,
+        pending_anchor: anchor,
+      }
+    }
+  }
+}
+
+///|
+fn YamlParser::ensure_single_line_flow_implicit_key(
+  self : YamlParser,
+  cand : YamlKeyCandidate,
+  cand_end_line : Int32,
+) -> Unit raise YamlParseFail {
+  if cand.span.start.line != cand.span.end.line ||
+    cand.span.start.line != cand_end_line ||
+    self.line != cand.span.start.line {
+    self.fail(
+      cand.span.start,
+      "multiline implicit YAML mapping key is not allowed",
+    )
+  }
+}
+
+///|
+fn YamlParser::build_single_pair_flow_map(
+  self : YamlParser,
+  pair_start : @syntax.Position,
+  cand : YamlKeyCandidate,
+  colon_pos_valid : Bool,
+) -> YamlNode raise YamlParseFail {
+  self.enter_depth()
+  defer self.budget.leave_depth()
+  self.count_node()
+  let (key, key_span, is_merge) = self.finalize_yaml_key(cand)
+  let val = if colon_pos_valid {
+    let _ = self.advance() // ':'
+    self.skip_flow_ws()
+    match self.peek() {
+      Some(',') | Some(']') => {
+        self.count_node()
+        YamlNode::Null({ start: self.pos(), end: self.pos(), })
+      }
+      _ => self.parse_flow_node()
+    }
+  } else {
+    self.count_node()
+    YamlNode::Null({ start: key_span.start, end: key_span.start, })
+  }
+  let entries : Array[(String, @syntax.Span, YamlNode)] = []
+  let explicit_keys : Map[String, Bool] = Map([])
+  let entry_idx : Map[String, Int32] = Map([])
+  self.apply_yaml_map_entry(
+    entries, explicit_keys, entry_idx, key, key_span, is_merge, val,
+  )
+  YamlNode::Map(entries, { start: pair_start, end: self.pos(), })
 }
 
 ///|
@@ -1958,7 +2190,97 @@ fn YamlParser::parse_flow_seq(
     if self.peek() == Some(',') {
       self.fail(self.pos(), "unexpected ',' in YAML flow sequence")
     }
-    let item = self.parse_flow_node()
+    let item = if self.peek() == Some('?') && is_yaml_ws_or_eof(self.peek_at(1)) {
+      let pair_start = self.pos()
+      let _ = self.advance() // '?'
+      self.skip_flow_ws()
+      let cand = self.parse_flow_key_candidate(true)
+      self.skip_flow_ws()
+      match self.peek() {
+        Some(',') | Some(']') =>
+          self.build_single_pair_flow_map(pair_start, cand, false)
+        Some(':') if cand.is_quoted || self.is_colon_sep(true) =>
+          self.build_single_pair_flow_map(pair_start, cand, true)
+        _ => {
+          self.fail(
+            self.pos(),
+            "expected ':', ',' or ']' in YAML flow sequence",
+          )
+          YamlNode::Null(cand.span)
+        }
+      }
+    } else if self.peek() == Some('?') &&
+      (
+        self.peek_at(1) == Some(',') ||
+        self.peek_at(1) == Some(']') ||
+        self.peek_at(1) == Some('}') ||
+        self.peek_at(1) == Some(':')
+      ) {
+      self.fail(self.pos(), "unexpected '?' indicator in YAML flow sequence")
+      YamlNode::Null({ start: self.pos(), end: self.pos(), })
+    } else {
+      let item_start = self.pos()
+      let saved_idx = self.idx
+      let saved_offset = self.offset
+      let saved_line = self.line
+      let saved_col = self.col
+      let saved_nodes = self.nodes
+      let _ = self.parse_node_properties(true, None)
+      let starts_col_or_alias = match self.peek() {
+        Some('[') | Some('{') | Some('*') => true
+        _ => false
+      }
+      self.idx = saved_idx
+      self.offset = saved_offset
+      self.line = saved_line
+      self.col = saved_col
+      self.nodes = saved_nodes
+      if starts_col_or_alias {
+        let parsed = self.parse_flow_node()
+        self.skip_flow_ws()
+        if self.peek() == Some(':') {
+          match parsed {
+            YamlNode::Seq(_, sp) =>
+              raise YamlParseFail(
+                @eval.CueError::new(
+                  SyntaxError,
+                  "invalid YAML map key: !!seq",
+                  span=sp,
+                ),
+              )
+            YamlNode::Map(_, sp) =>
+              raise YamlParseFail(
+                @eval.CueError::new(
+                  SyntaxError,
+                  "invalid YAML map key: !!map",
+                  span=sp,
+                ),
+              )
+            _ =>
+              self.fail(
+                item_start, "YAML alias cannot be used as a mapping key",
+              )
+          }
+        }
+        parsed
+      } else {
+        let cand = self.parse_flow_key_candidate(false)
+        let cand_end_line = self.line
+        self.skip_flow_ws()
+        if self.peek() == Some(':') &&
+          (cand.is_quoted || self.is_colon_sep(true)) {
+          self.ensure_single_line_flow_implicit_key(cand, cand_end_line)
+          self.build_single_pair_flow_map(item_start, cand, true)
+        } else {
+          match cand.pending_anchor {
+            Some(name) => self.anchors[name] = cand.node
+            None => ()
+          }
+          self.count_node()
+          cand.node
+        }
+      }
+    }
     items.push(item)
     self.skip_flow_ws()
     match self.peek() {
@@ -1978,77 +2300,6 @@ fn YamlParser::parse_flow_seq(
     }
   }
   YamlNode::Seq(items, { start, end: self.pos(), })
-}
-
-///|
-fn YamlParser::parse_flow_key(
-  self : YamlParser,
-) -> (String, @syntax.Span, Bool, Bool) raise YamlParseFail {
-  self.skip_flow_ws()
-  let start = self.pos()
-  let mut tag : YamlTag? = None
-  if self.peek() == Some('!') {
-    let (t, _) = self.parse_tag(true)
-    tag = Some(t)
-    self.skip_flow_ws()
-    if self.peek() == Some('!') {
-      self.fail(self.pos(), "duplicate YAML tag")
-    }
-  }
-  if self.peek() == Some('*') {
-    self.fail(start, "YAML alias cannot be used as a mapping key")
-  }
-  if self.peek() == Some('&') {
-    self.fail(start, "YAML anchor is not allowed on mapping key")
-  }
-  self.check_forbidden_indicator()
-  match self.peek() {
-    Some('[') | Some('{') => {
-      self.fail(start, "non-string YAML mapping keys are not supported")
-      ("", { start, end: start, }, false, false)
-    }
-    Some('?') if is_yaml_ws_or_eof(self.peek_at(1)) => {
-      self.fail(start, "complex YAML mapping keys are not supported")
-      ("", { start, end: start, }, false, false)
-    }
-    Some('"') => {
-      let (raw, sp) = self.parse_double_quoted()
-      match tag {
-        None | Some(TagStr) => (raw, { start, end: sp.end, }, true, false)
-        Some(_) => {
-          self.fail(start, "non-string YAML mapping keys are not supported")
-          ("", sp, true, false)
-        }
-      }
-    }
-    Some('\'') => {
-      let (raw, sp) = self.parse_single_quoted()
-      match tag {
-        None | Some(TagStr) => (raw, { start, end: sp.end, }, true, false)
-        Some(_) => {
-          self.fail(start, "non-string YAML mapping keys are not supported")
-          ("", sp, true, false)
-        }
-      }
-    }
-    _ => {
-      let (raw, sp) = self.parse_plain_scalar_raw(true, 0)
-      if tag is None && raw == "<<" {
-        return (raw, sp, false, true)
-      }
-      let node = match tag {
-        None => resolve_yaml_plain_scalar(raw, sp)
-        Some(t) => apply_yaml_tag_to_scalar(t, raw, { start, end: sp.end, })
-      }
-      match node {
-        YamlNode::String(k, ksp) => (k, ksp, false, false)
-        _ => {
-          self.fail(start, "non-string YAML mapping keys are not supported")
-          ("", sp, false, false)
-        }
-      }
-    }
-  }
 }
 
 ///|
@@ -2078,19 +2329,42 @@ fn YamlParser::parse_flow_map(
     if self.peek() == Some(',') {
       self.fail(self.pos(), "unexpected ',' in YAML flow mapping")
     }
-    let (key, key_span, is_quoted, is_merge) = self.parse_flow_key()
-    self.skip_flow_ws()
-    if self.peek() != Some(':') || (!is_quoted && !self.is_colon_sep(true)) {
-      self.fail(self.pos(), "expected ':' after YAML flow mapping key")
+    let is_explicit = self.is_yaml_flow_explicit_q()
+    let cand = if is_explicit {
+      let _ = self.advance() // '?'
+      self.skip_flow_ws()
+      self.parse_flow_key_candidate(true)
+    } else {
+      self.parse_flow_key_candidate(false)
     }
-    let _ = self.advance()
+    let cand_end_line = self.line
     self.skip_flow_ws()
+    if !is_explicit &&
+      self.peek() == Some(':') &&
+      (cand.is_quoted || self.is_colon_sep(true)) {
+      self.ensure_single_line_flow_implicit_key(cand, cand_end_line)
+    }
+    let (key, key_span, is_merge) = self.finalize_yaml_key(cand)
     let val = match self.peek() {
       Some(',') | Some('}') => {
         self.count_node()
-        YamlNode::Null({ start: self.pos(), end: self.pos(), })
+        YamlNode::Null({ start: key_span.start, end: key_span.start, })
       }
-      _ => self.parse_flow_node()
+      Some(':') if cand.is_quoted || self.is_colon_sep(true) => {
+        let _ = self.advance() // ':'
+        self.skip_flow_ws()
+        match self.peek() {
+          Some(',') | Some('}') => {
+            self.count_node()
+            YamlNode::Null({ start: self.pos(), end: self.pos(), })
+          }
+          _ => self.parse_flow_node()
+        }
+      }
+      _ => {
+        self.fail(self.pos(), "expected ':' after YAML flow mapping key")
+        YamlNode::Null(key_span)
+      }
     }
     self.apply_yaml_map_entry(
       entries, explicit_keys, entry_idx, key, key_span, is_merge, val,
@@ -2116,20 +2390,20 @@ fn YamlParser::parse_flow_map(
 }
 
 ///|
-/// Attempts to parse a block mapping key followed by `:` at the current cursor.
-/// Returns `Some((key, key_span, is_merge))` with cursor positioned right after `:`,
-/// or restores cursor and returns `None` if no block mapping entry starts here.
+/// Attempts to parse an implicit block mapping key followed by `:` at the current cursor.
+/// Returns `Some(cand)` with cursor positioned right after `:`,
+/// or restores cursor and returns `None` if no implicit block mapping entry starts here.
 fn YamlParser::try_parse_block_map_key(
   self : YamlParser,
-) -> (String, @syntax.Span, Bool)? raise YamlParseFail {
+) -> YamlKeyCandidate? raise YamlParseFail {
   let saved_idx = self.idx
   let saved_offset = self.offset
   let saved_line = self.line
   let saved_col = self.col
   let saved_nodes = self.nodes
   let start = self.pos()
-  if self.peek() == Some('?') && is_yaml_ws_or_eof(self.peek_at(1)) {
-    self.fail(start, "complex YAML mapping keys are not supported")
+  if self.is_colon_sep(false) {
+    self.fail(start, "did not find expected key")
   }
   if self.peek() == Some('*') {
     let _ = self.parse_anchor_or_alias_name('*', false)
@@ -2145,43 +2419,53 @@ fn YamlParser::try_parse_block_map_key(
     return None
   }
   if self.is_seq_indicator_here() ||
-    self.peek() == Some('&') ||
     self.peek() == Some('|') ||
     self.peek() == Some('>') ||
-    self.peek() == Some('#') {
+    self.peek() == Some('#') ||
+    (self.peek() == Some('?') && is_yaml_ws_or_eof(self.peek_at(1))) {
     return None
   }
   self.check_forbidden_indicator()
-  let mut tag : YamlTag? = None
-  if self.peek() == Some('!') {
-    let (t, _) = self.parse_tag(false)
-    tag = Some(t)
-    self.skip_hspaces()
-    if self.peek() == Some('!') {
-      self.fail(self.pos(), "duplicate YAML tag")
+  let (tag, anchor) = self.parse_node_properties(false, None)
+  if self.peek() == Some('*') {
+    self.fail(start, "YAML alias cannot have anchor or tag properties")
+  }
+  if self.peek() is None ||
+    self.peek() == Some('\n') ||
+    self.peek() == Some('\r') ||
+    self.peek() == Some('#') {
+    self.idx = saved_idx
+    self.offset = saved_offset
+    self.line = saved_line
+    self.col = saved_col
+    self.nodes = saved_nodes
+    return None
+  }
+  if self.peek() == Some('[') || self.peek() == Some('{') {
+    self.idx = saved_idx
+    self.offset = saved_offset
+    self.line = saved_line
+    self.col = saved_col
+    self.nodes = saved_nodes
+    return None
+  }
+  if (tag is Some(_) || anchor is Some(_)) && self.is_colon_sep(false) {
+    let key_span : @syntax.Span = { start, end: self.pos(), }
+    let _ = self.advance() // ':'
+    let node = match tag {
+      None => YamlNode::Null(key_span)
+      Some(t) => apply_yaml_tag_to_scalar(t, "", key_span)
     }
-    if self.peek() == Some('&') ||
-      self.peek() == Some('*') ||
-      self.peek() is None ||
-      self.peek() is Some('\n') ||
-      self.peek() is Some('\r') {
-      self.idx = saved_idx
-      self.offset = saved_offset
-      self.line = saved_line
-      self.col = saved_col
-      self.nodes = saved_nodes
-      return None
-    }
+    return Some({
+      node,
+      raw_lexeme: "",
+      span: key_span,
+      is_quoted: false,
+      is_merge: false,
+      pending_anchor: anchor,
+    })
   }
   match self.peek() {
-    Some('[') | Some('{') => {
-      self.idx = saved_idx
-      self.offset = saved_offset
-      self.line = saved_line
-      self.col = saved_col
-      self.nodes = saved_nodes
-      None
-    }
     Some('"') | Some('\'') => {
       let (raw, sp) = if self.peek() == Some('"') {
         self.parse_double_quoted()
@@ -2195,13 +2479,19 @@ fn YamlParser::try_parse_block_map_key(
           self.fail(start, "multiline implicit YAML mapping key is not allowed")
         }
         let _ = self.advance() // ':'
-        match tag {
-          None | Some(TagStr) => Some((raw, { start, end: sp.end, }, false))
-          Some(_) => {
-            self.fail(start, "non-string YAML mapping keys are not supported")
-            None
-          }
+        let full_span : @syntax.Span = { start, end: sp.end, }
+        let node = match tag {
+          None => YamlNode::String(raw, sp)
+          Some(t) => apply_yaml_tag_to_scalar(t, raw, full_span)
         }
+        Some({
+          node,
+          raw_lexeme: raw,
+          span: full_span,
+          is_quoted: true,
+          is_merge: false,
+          pending_anchor: anchor,
+        })
       } else {
         self.idx = saved_idx
         self.offset = saved_offset
@@ -2221,22 +2511,28 @@ fn YamlParser::try_parse_block_map_key(
         }
         if self.is_colon_sep(false) {
           let raw = trim_trailing_hspaces(buf.to_string())
+          if raw.is_empty() && tag is None && anchor is None {
+            self.fail(start, "did not find expected key")
+          }
           let key_span : @syntax.Span = { start, end: last_end, }
           let _ = self.advance() // ':'
-          if tag is None && raw == "<<" {
-            return Some((raw, key_span, true))
-          }
-          let node = match tag {
-            None => resolve_yaml_plain_scalar(raw, key_span)
-            Some(t) => apply_yaml_tag_to_scalar(t, raw, key_span)
-          }
-          match node {
-            YamlNode::String(k, ksp) => return Some((k, ksp, false))
-            _ => {
-              self.fail(start, "non-string YAML mapping keys are not supported")
-              return None
+          let is_merge = tag is None && raw == "<<"
+          let node = if is_merge {
+            YamlNode::String(raw, key_span)
+          } else {
+            match tag {
+              None => resolve_yaml_plain_scalar(raw, key_span)
+              Some(t) => apply_yaml_tag_to_scalar(t, raw, key_span)
             }
           }
+          return Some({
+            node,
+            raw_lexeme: raw,
+            span: key_span,
+            is_quoted: false,
+            is_merge,
+            pending_anchor: anchor,
+          })
         }
         let _ = self.advance()
         buf.write_char(ch)
@@ -2260,6 +2556,7 @@ fn YamlParser::try_parse_block_map_key(
 ///|
 fn YamlParser::expect_eol_after_flow(
   self : YamlParser,
+  collection_kind~ : String? = None,
 ) -> Unit raise YamlParseFail {
   let start_idx = self.idx
   self.skip_hspaces()
@@ -2267,7 +2564,10 @@ fn YamlParser::expect_eol_after_flow(
     self.skip_comment_to_eol()
   }
   if self.is_colon_sep(false) {
-    self.fail(self.pos(), "non-string YAML mapping keys are not supported")
+    match collection_kind {
+      Some(kind) => self.fail(self.pos(), "invalid YAML map key: \{kind}")
+      None => self.fail(self.pos(), "unexpected ': ' on YAML line")
+    }
   }
   match self.peek() {
     None => ()
@@ -2358,6 +2658,7 @@ fn YamlParser::parse_block_value_after_colon(
   self : YamlParser,
   map_indent : Int32,
   colon_pos : @syntax.Position,
+  allow_inline_val_map~ : Bool = false,
 ) -> YamlNode raise YamlParseFail {
   self.skip_hspaces()
   match self.peek() {
@@ -2395,7 +2696,7 @@ fn YamlParser::parse_block_value_after_colon(
       self.parse_block_node(
         val_indent,
         map_indent,
-        false,
+        allow_inline_val_map,
         allow_compact_seq=true,
       )
     }
@@ -2403,12 +2704,226 @@ fn YamlParser::parse_block_value_after_colon(
 }
 
 ///|
-fn YamlParser::parse_block_map_rest(
+fn YamlParser::parse_block_explicit_key_node(
+  self : YamlParser,
+  _cur_indent : Int32,
+  parent_indent : Int32,
+  inherited_tag~ : YamlTag? = None,
+  inherited_anchor~ : String? = None,
+) -> YamlKeyCandidate raise YamlParseFail {
+  self.step()
+  self.enter_depth()
+  defer self.budget.leave_depth()
+  let start = self.pos()
+  if self.is_seq_indicator_here() {
+    self.fail(start, "invalid YAML map key: !!seq")
+  }
+  if self.peek() == Some('?') && is_yaml_ws_or_eof(self.peek_at(1)) {
+    self.fail(start, "invalid YAML map key: !!map")
+  }
+  if self.is_colon_sep(false) {
+    self.fail(start, "did not find expected key")
+  }
+  let (tag, local_anchor) = self.parse_node_properties(false, inherited_tag)
+  let eff_anchor = match (inherited_anchor, local_anchor) {
+    (Some(_), Some(_)) => {
+      self.fail(start, "duplicate YAML anchor on the same node")
+      inherited_anchor
+    }
+    (Some(a), None) => Some(a)
+    (None, Some(b)) => Some(b)
+    (None, None) => None
+  }
+  self.check_forbidden_indicator()
+  if self.peek() == Some('*') {
+    if tag is Some(_) || eff_anchor is Some(_) {
+      self.fail(start, "YAML alias cannot have anchor or tag properties")
+    } else {
+      self.fail(start, "YAML alias cannot be used as a mapping key")
+    }
+  }
+  match self.peek() {
+    Some('[') => {
+      self.fail(start, "invalid YAML map key: !!seq")
+      empty_yaml_key_candidate(start)
+    }
+    Some('{') => {
+      self.fail(start, "invalid YAML map key: !!map")
+      empty_yaml_key_candidate(start)
+    }
+    Some('|') | Some('>') => {
+      let (raw, sp) = self.parse_block_scalar(parent_indent)
+      let full_span : @syntax.Span = { start, end: sp.end, }
+      let node = match tag {
+        None => YamlNode::String(raw, sp)
+        Some(t) => apply_yaml_tag_to_scalar(t, raw, full_span)
+      }
+      {
+        node,
+        raw_lexeme: raw,
+        span: full_span,
+        is_quoted: true,
+        is_merge: false,
+        pending_anchor: eff_anchor,
+      }
+    }
+    Some('"') | Some('\'') => {
+      let (raw, sp) = if self.peek() == Some('"') {
+        self.parse_double_quoted()
+      } else {
+        self.parse_single_quoted()
+      }
+      self.expect_eol_after_flow(collection_kind=Some("!!map"))
+      let full_span : @syntax.Span = { start, end: sp.end, }
+      let node = match tag {
+        None => YamlNode::String(raw, sp)
+        Some(t) => apply_yaml_tag_to_scalar(t, raw, full_span)
+      }
+      {
+        node,
+        raw_lexeme: raw,
+        span: full_span,
+        is_quoted: true,
+        is_merge: false,
+        pending_anchor: eff_anchor,
+      }
+    }
+    None | Some('#') | Some('\n') | Some('\r') => {
+      self.skip_comment_to_eol()
+      let _ = self.consume_break()
+      if tag is None && eff_anchor is None {
+        return empty_yaml_key_candidate(start)
+      }
+      self.skip_blank_and_comment_lines()
+      if !(self.peek() is None ||
+        self.is_doc_start_at_bol() ||
+        self.is_doc_end_at_bol()) {
+        let next_ind = self.peek_content_indent()
+        if next_ind > parent_indent {
+          let _ = self.skip_spaces_only()
+          return self.parse_block_explicit_key_node(
+            next_ind,
+            parent_indent,
+            inherited_tag=tag,
+            inherited_anchor=eff_anchor,
+          )
+        } else if next_ind == parent_indent &&
+          self.peek_at(next_ind) == Some('-') &&
+          is_yaml_ws_or_eof(self.peek_at(next_ind + 1)) {
+          self.fail(self.pos(), "invalid YAML map key: !!seq")
+        }
+      }
+      let sp : @syntax.Span = { start, end: start, }
+      let node = match tag {
+        None => YamlNode::Null(sp)
+        Some(t) => apply_yaml_tag_to_scalar(t, "", sp)
+      }
+      {
+        node,
+        raw_lexeme: "",
+        span: sp,
+        is_quoted: false,
+        is_merge: false,
+        pending_anchor: eff_anchor,
+      }
+    }
+    _ => {
+      let min_cont = if parent_indent < 0 { 0 } else { parent_indent + 1 }
+      let (raw, sp) = self.parse_plain_scalar_raw(
+        false,
+        min_cont,
+        fail_on_colon_msg="invalid YAML map key: !!map",
+      )
+      self.expect_eol_after_flow()
+      let full_span : @syntax.Span = { start, end: sp.end, }
+      let is_merge = tag is None && raw == "<<"
+      let node = if is_merge {
+        YamlNode::String(raw, sp)
+      } else {
+        match tag {
+          None => resolve_yaml_plain_scalar(raw, sp)
+          Some(t) => apply_yaml_tag_to_scalar(t, raw, full_span)
+        }
+      }
+      {
+        node,
+        raw_lexeme: raw,
+        span: full_span,
+        is_quoted: false,
+        is_merge,
+        pending_anchor: eff_anchor,
+      }
+    }
+  }
+}
+
+///|
+fn YamlParser::parse_block_explicit_entry(
   self : YamlParser,
   map_indent : Int32,
-  first_key : String,
-  first_key_span : @syntax.Span,
-  first_is_merge : Bool,
+) -> (String, @syntax.Span, Bool, YamlNode) raise YamlParseFail {
+  let q_pos = self.pos()
+  let _ = self.advance() // '?'
+  self.skip_hspaces()
+  let cand = match self.peek() {
+    None | Some('#') | Some('\n') | Some('\r') => {
+      self.skip_comment_to_eol()
+      let _ = self.consume_break()
+      self.skip_blank_and_comment_lines()
+      if self.peek() is None ||
+        self.is_doc_start_at_bol() ||
+        self.is_doc_end_at_bol() {
+        empty_yaml_key_candidate(q_pos)
+      } else {
+        let next_indent = self.peek_content_indent()
+        if next_indent > map_indent {
+          let _ = self.skip_spaces_only()
+          self.parse_block_explicit_key_node(next_indent, map_indent)
+        } else if next_indent == map_indent &&
+          self.peek_at(next_indent) == Some('-') &&
+          is_yaml_ws_or_eof(self.peek_at(next_indent + 1)) {
+          self.fail(self.pos(), "invalid YAML map key: !!seq")
+          empty_yaml_key_candidate(q_pos)
+        } else {
+          empty_yaml_key_candidate(q_pos)
+        }
+      }
+    }
+    _ => {
+      let key_indent = self.col - 1
+      self.parse_block_explicit_key_node(key_indent, map_indent)
+    }
+  }
+  let (key, key_span, is_merge) = self.finalize_yaml_key(cand)
+  self.skip_blank_and_comment_lines()
+  if !(self.peek() is None ||
+    self.is_doc_start_at_bol() ||
+    self.is_doc_end_at_bol()) &&
+    self.peek_content_indent() == map_indent &&
+    self.peek_at(map_indent) == Some(':') &&
+    is_yaml_ws_or_eof(self.peek_at(map_indent + 1)) {
+    let _ = self.skip_spaces_only()
+    let colon_pos = self.pos()
+    let _ = self.advance() // ':'
+    let val = self.parse_block_value_after_colon(
+      map_indent,
+      colon_pos,
+      allow_inline_val_map=true,
+    )
+    (key, key_span, is_merge, val)
+  } else {
+    self.count_node()
+    (key, key_span, is_merge, YamlNode::Null(key_span))
+  }
+}
+
+///|
+fn YamlParser::parse_block_map_loop(
+  self : YamlParser,
+  map_indent : Int32,
+  map_start : @syntax.Position,
+  first_explicit : Bool,
+  first_implicit_cand : YamlKeyCandidate?,
 ) -> YamlNode raise YamlParseFail {
   self.enter_depth()
   defer self.budget.leave_depth()
@@ -2416,16 +2931,24 @@ fn YamlParser::parse_block_map_rest(
   let entries : Array[(String, @syntax.Span, YamlNode)] = []
   let explicit_keys : Map[String, Bool] = Map([])
   let entry_idx : Map[String, Int32] = Map([])
-  let mut cur_key = first_key
-  let mut cur_key_span = first_key_span
-  let mut cur_is_merge = first_is_merge
-  while true {
-    self.step()
+  let record_implicit = fn(cand : YamlKeyCandidate) raise YamlParseFail {
     let colon_pos = self.pos()
+    let (k, ksp, is_merge) = self.finalize_yaml_key(cand)
     let val = self.parse_block_value_after_colon(map_indent, colon_pos)
     self.apply_yaml_map_entry(
-      entries, explicit_keys, entry_idx, cur_key, cur_key_span, cur_is_merge, val,
+      entries, explicit_keys, entry_idx, k, ksp, is_merge, val,
     )
+  }
+  if first_explicit {
+    let (k, ksp, is_merge, val) = self.parse_block_explicit_entry(map_indent)
+    self.apply_yaml_map_entry(
+      entries, explicit_keys, entry_idx, k, ksp, is_merge, val,
+    )
+  } else {
+    record_implicit(first_implicit_cand.unwrap())
+  }
+  while true {
+    self.step()
     self.skip_blank_and_comment_lines()
     if self.peek() is None ||
       self.is_doc_start_at_bol() ||
@@ -2440,14 +2963,20 @@ fn YamlParser::parse_block_map_rest(
       self.fail(self.pos(), "unexpected indentation inside YAML block mapping")
     }
     let _ = self.skip_spaces_only()
-    match self.try_parse_block_map_key() {
-      Some((next_key, next_key_span, next_is_merge)) => {
-        cur_key = next_key
-        cur_key_span = next_key_span
-        cur_is_merge = next_is_merge
+    if self.peek() == Some('?') && is_yaml_ws_or_eof(self.peek_at(1)) {
+      let (k, ksp, is_merge, val) = self.parse_block_explicit_entry(map_indent)
+      self.apply_yaml_map_entry(
+        entries, explicit_keys, entry_idx, k, ksp, is_merge, val,
+      )
+    } else {
+      match self.try_parse_block_map_key() {
+        Some(cand) => record_implicit(cand)
+        None =>
+          self.fail(
+            self.pos(),
+            "expected YAML mapping key at indentation level",
+          )
       }
-      None =>
-        self.fail(self.pos(), "expected YAML mapping key at indentation level")
     }
   }
   let end = if entries.is_empty() {
@@ -2455,7 +2984,7 @@ fn YamlParser::parse_block_map_rest(
   } else {
     entries[entries.length() - 1].2.span().end
   }
-  YamlNode::Map(entries, { start: first_key_span.start, end, })
+  YamlNode::Map(entries, { start: map_start, end, })
 }
 
 ///|
@@ -2490,9 +3019,18 @@ fn YamlParser::parse_block_node(
 ) -> YamlNode raise YamlParseFail {
   let start = self.pos()
   if allow_inline_map {
+    if self.peek() == Some('?') && is_yaml_ws_or_eof(self.peek_at(1)) {
+      let map = self.parse_block_map_loop(cur_indent, start, true, None)
+      return validate_yaml_collection_tag(inherited_tag, map, start)
+    }
     match self.try_parse_block_map_key() {
-      Some((k, ksp, is_merge)) => {
-        let map = self.parse_block_map_rest(cur_indent, k, ksp, is_merge)
+      Some(cand) => {
+        let map = self.parse_block_map_loop(
+          cur_indent,
+          start,
+          false,
+          Some(cand),
+        )
         return validate_yaml_collection_tag(inherited_tag, map, start)
       }
       None => ()
@@ -2571,12 +3109,12 @@ fn YamlParser::parse_block_node(
         match self.peek() {
           Some('[') => {
             let seq = self.parse_flow_seq()
-            self.expect_eol_after_flow()
+            self.expect_eol_after_flow(collection_kind=Some("!!seq"))
             validate_yaml_collection_tag(tag, seq, start)
           }
           Some('{') => {
             let map = self.parse_flow_map()
-            self.expect_eol_after_flow()
+            self.expect_eol_after_flow(collection_kind=Some("!!map"))
             validate_yaml_collection_tag(tag, map, start)
           }
           Some('"') => {
@@ -2609,7 +3147,7 @@ fn YamlParser::parse_block_node(
             }
           }
           Some('?') if is_yaml_ws_or_eof(self.peek_at(1)) => {
-            self.fail(start, "complex YAML mapping keys are not supported")
+            self.fail(start, "mapping keys are not allowed in this context")
             YamlNode::Null({ start, end: start, })
           }
           _ => {

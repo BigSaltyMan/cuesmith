@@ -345,5 +345,166 @@
         "a": 1
       }
     }
+  },
+  {
+    "id": "s07_w15_export_yaml_scalar_keys_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["data.yaml"],
+    "files": {
+      "data.yaml": "123: a\n+5: b\n0x10: c\n16: d\n1.00: e\nTrue: f\n~: g\n"
+    },
+    "expected_json": {
+      "123": "a",
+      "+5": "b",
+      "0x10": "c",
+      "16": "d",
+      "1.00": "e",
+      "true": "f",
+      "null": "g"
+    }
+  },
+  {
+    "id": "s07_w15_export_yaml_explicit_keys_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["data.yaml"],
+    "files": {
+      "data.yaml": "? exp\n: 1\n? omitted\n?\n: empty\n? |\n  l1\n  l2\n: blk\n? nested\n: a: 1\n  b: 2\n? seqv\n:\n- 1\n- 2\n"
+    },
+    "expected_json": {
+      "exp": 1,
+      "omitted": null,
+      "null": "empty",
+      "l1\nl2\n": "blk",
+      "nested": {
+        "a": 1,
+        "b": 2
+      },
+      "seqv": [1, 2]
+    }
+  },
+  {
+    "id": "s07_w15_export_yaml_flow_keys_and_seq_pairs_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["data.yaml"],
+    "files": {
+      "data.yaml": "m: {? 10: ten, true: yes, null: n, omitted}\ns: [a: 1, ? 2: two, \"b\":3, c:4]\n"
+    },
+    "expected_json": {
+      "m": {
+        "10": "ten",
+        "true": "yes",
+        "null": "n",
+        "omitted": null
+      },
+      "s": [
+        {"a": 1},
+        {"2": "two"},
+        {"b": 3},
+        "c:4"
+      ]
+    }
+  },
+  {
+    "id": "s07_w15_export_yaml_anchor_key_and_merge_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["data.yaml"],
+    "files": {
+      "data.yaml": "&k 123: *k\nbase: &b\n  123: inherited\nout1:\n  \"123\": explicit\n  ? <<\n  : *b\nout2:\n  ? <<\n  : *b\n  \"123\": explicit\n"
+    },
+    "expected_json": {
+      "123": 123,
+      "base": {
+        "123": "inherited"
+      },
+      "out1": {
+        "123": "inherited"
+      },
+      "out2": {
+        "123": "explicit"
+      }
+    }
+  },
+  {
+    "id": "s07_w15_vet_yaml_scalar_keys_ok",
+    "scope": "common",
+    "kind": "vet",
+    "expect": "ok",
+    "cuesmith_args": ["-d", "#S"],
+    "input_order": ["schema.cue", "data.yaml"],
+    "files": {
+      "schema.cue": "#S: {\n\t\"123\": int\n\t\"true\": bool\n\t\"null\": null\n}\n",
+      "data.yaml": "123: 7\ntrue: false\n? ~\n"
+    }
+  },
+  {
+    "id": "s07_w15_encoding_yaml_unmarshal_keys_ok",
+    "scope": "common",
+    "kind": "export",
+    "expect": "ok",
+    "files": {
+      "main.cue": "import \"encoding/yaml\"\n\nout: yaml.Unmarshal(\"123: a\\nTrue: b\\n? k\\n: v\\n&x 42: *x\\ns: [p: 1]\\n\")\n"
+    },
+    "expected_json": {
+      "out": {
+        "123": "a",
+        "true": "b",
+        "k": "v",
+        "42": 42,
+        "s": [{"p": 1}]
+      }
+    }
+  },
+  {
+    "id": "s07_w15_export_yaml_seq_key_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["data.yaml"],
+    "files": {
+      "data.yaml": "? [1, 2]\n: v\n"
+    }
+  },
+  {
+    "id": "s07_w15_export_yaml_map_key_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["data.yaml"],
+    "files": {
+      "data.yaml": "{a: 1}: v\n"
+    }
+  },
+  {
+    "id": "s07_w15_export_yaml_alias_key_err",
+    "scope": "common",
+    "kind": "export",
+    "expect": "error",
+    "input_order": ["data.yaml"],
+    "files": {
+      "data.yaml": "k: &k hello\n? *k\n: v\n"
+    }
+  },
+  {
+    "id": "s07_ext_yaml_negative_and_float_tag_keys_ok",
+    "scope": "cuesmith_ext",
+    "kind": "export",
+    "expect": "ok",
+    "input_order": ["data.yaml"],
+    "files": {
+      "data.yaml": "-5: a\n-1.5: b\n&f !!float 42: *f\n"
+    },
+    "expected_json": {
+      "-5": "a",
+      "-1.5": "b",
+      "42": 42.0
+    }
   }
 ]

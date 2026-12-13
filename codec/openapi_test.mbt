@@ -697,9 +697,9 @@ test "fail-closed adversarial OpenAPI cases" {
       "openapi: 3.0.3\ncomponents:\n  schemas:\n    A:\n      type: string\n      type: integer\n",
       SyntaxError,
     ),
-    // Non-string YAML map key
+    // Collection YAML map key
     (
-      "openapi: 3.0.3\ncomponents:\n  schemas:\n    123:\n      type: string\n",
+      "openapi: 3.0.3\ncomponents:\n  schemas:\n    [1, 2]:\n      type: string\n",
       SyntaxError,
     ),
     // Non-finite YAML float
@@ -854,4 +854,108 @@ test "OpenAPI 3.0 nullable with enum, anyOf, $ref, and metadata validation" {
         "expected InvalidArg for non-string title alongside nullable, got:\n\{s}",
       )
   }
+}
+
+///|
+test "OpenAPI & JSON Schema YAML scalar mapping keys (P6)" {
+  // 1. Numeric schema name (`123`) & `$ref: "#/components/schemas/123"` + collision with `Def_123`
+  let oa_num =
+    #|openapi: 3.0.3
+    #|paths:
+    #|  /items:
+    #|    get:
+    #|      responses:
+    #|        200:
+    #|          description: ok
+    #|components:
+    #|  schemas:
+    #|    123:
+    #|      type: object
+    #|      properties:
+    #|        code:
+    #|          type: integer
+    #|      required: [code]
+    #|    Def_123:
+    #|      type: string
+    #|    Wrapper:
+    #|      type: object
+    #|      properties:
+    #|        status:
+    #|          $ref: "#/components/schemas/123"
+    #|        tag:
+    #|          $ref: "#/components/schemas/Def_123"
+    #|      required: [status, tag]
+  let cue_all = oa_import_all_ok(oa_num)
+  oa_vet_accepts(
+    cue_all,
+    "{\"status\":{\"code\":200},\"tag\":\"ok\"}",
+    def_name="#Wrapper",
+  )
+  oa_vet_rejects(
+    cue_all,
+    "{\"status\":{\"code\":\"bad\"},\"tag\":\"ok\"}",
+    def_name="#Wrapper",
+  )
+  oa_vet_rejects(
+    cue_all,
+    "{\"status\":{\"code\":200},\"tag\":123}",
+    def_name="#Wrapper",
+  )
+
+  // Selecting numeric schema_name="123" directly
+  let cue_123 = match @codec.import_openapi_schemas(oa_num, schema_name="123") {
+    Ok(s) => s
+    Err(errs) => fail("expected schema_name=\"123\" ok, got \{errs[0].message}")
+  }
+  oa_vet_accepts(cue_123, "{\"code\":200}", def_name="#Def_123")
+  oa_vet_rejects(cue_123, "{\"code\":\"no\"}", def_name="#Def_123")
+
+  // Duplicate normalized key (`123` and `"123"`) fails closed
+  let oa_dup =
+    #|openapi: 3.0.3
+    #|components:
+    #|  schemas:
+    #|    123:
+    #|      type: string
+    #|    "123":
+    #|      type: integer
+  match @codec.import_openapi_schemas(oa_dup) {
+    Err(errs) => {
+      assert_eq(errs[0].kind, SyntaxError)
+      assert_true(errs[0].message.contains("duplicate YAML key"))
+    }
+    Ok(s) => fail("expected duplicate key error, got:\n\{s}")
+  }
+
+  // JSON Schema direct validation on YAML with scalar keys: keys are strings, values stay typed
+  let js_schema =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "object",
+    #|  "required": ["123", "true"],
+    #|  "propertyNames": { "pattern": "^(123|true)$" },
+    #|  "properties": {
+    #|    "123": { "type": "integer", "minimum": 100 },
+    #|    "true": { "type": "string" }
+    #|  }
+    #|}
+  let cfg = @eval.EvalConfig::default()
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      js_schema,
+      "123: 456\ntrue: ok\n",
+      cfg,
+      is_yaml_data=true,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      js_schema,
+      "123: \"not-an-int\"\ntrue: ok\n",
+      cfg,
+      is_yaml_data=true,
+    )
+    is Err(_),
+  )
 }

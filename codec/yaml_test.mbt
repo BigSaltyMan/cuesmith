@@ -496,16 +496,37 @@ test "yaml: reject duplicate decoded keys, non-string/complex keys, and tabs" {
       Ok(_) => fail("expected duplicate key error for '\{dup}'")
     }
   }
-  // Complex / non-string keys
+  // Complex collection / alias keys and bare colons fail closed
   for
     bad_key in [
-      "? key\n: val\n", "[1]: 2\n", "{a: 1}: 2\n", "123: a\n", "true: a\n", "null: a\n",
-      "{[1]: 2}", "{123: a}",
+      "? [1]\n: val\n", "? {a: 1}\n: val\n", "?\n- 1\n: 2\n", "? a: 1\n: 2\n", "? \"a\": 1\n: 2\n",
+      "[1]: 2\n", "{a: 1}: 2\n", "{[1]: 2}", "{{a: 1}: 2}", "[[1]: 2]", "[{a: 1}: 2]",
+      "a: 1\n: 2\n", "? : v\n", "--- a: 1\n", "--- ? a\n: 1\n", "{a,,b}", "[?, ? a: 1]",
     ] {
     match @codec.parse_yaml_value(bad_key) {
       Err(errs) => assert_eq(errs[0].kind, SyntaxError)
       Ok(_) =>
-        fail("expected SyntaxError for non-string/complex key '\{bad_key}'")
+        fail("expected SyntaxError for invalid YAML key case '\{bad_key}'")
+    }
+  }
+  for
+    col_case in [
+      ("? [1]\n: val\n", "!!seq"),
+      ("? {a: 1}\n: val\n", "!!map"),
+      ("?\n- 1\n: 2\n", "!!seq"),
+      ("[1]: 2\n", "!!seq"),
+      ("{a: 1}: 2\n", "!!map"),
+      ("{[1]: 2}", "!!seq"),
+      ("{{a: 1}: 2}", "!!map"),
+    ] {
+    match @codec.parse_yaml_value(col_case.0) {
+      Err(errs) => {
+        assert_eq(errs[0].kind, SyntaxError)
+        assert_true(
+          errs[0].message.contains("invalid YAML map key: \{col_case.1}"),
+        )
+      }
+      Ok(_) => fail("expected collection key error for '\{col_case.0}'")
     }
   }
   // Tab indentation rejected
@@ -921,14 +942,14 @@ test "YAML verbatim tag block vs flow delimiter context" {
     }
     _ => fail("expected {\"\": 1} for !<tag:yaml.org,2002:str>: 1")
   }
-  // Verbatim null tag before ': ' passes verbatim-tag separator check (rejected only as non-string key)
+  // Verbatim null tag before ': ' normalizes to "null" key
   match @codec.parse_yaml_value("!<tag:yaml.org,2002:null>: 1") {
-    Err(errs) => {
-      assert_eq(errs[0].kind, SyntaxError)
-      assert_true(errs[0].message.contains("non-string YAML mapping keys"))
+    Ok(Struct(s)) => {
+      assert_eq(s.fields.length(), 1)
+      assert_eq(s.fields[0].name, "null")
+      assert_eq(s.fields[0].value, @eval.Value::Int(BigInt::from_int(1)))
     }
-    Ok(_) =>
-      fail("expected non-string key error for !<tag:yaml.org,2002:null>: 1")
+    _ => fail("expected {\"null\": 1} for !<tag:yaml.org,2002:null>: 1")
   }
   // Flow context still allows ',', ']', '}' immediately after verbatim tag
   assert_eq(
@@ -1157,4 +1178,590 @@ test "yaml: native multi-document stream values and exprs" {
     Err(errs) => assert_eq(errs[0].kind, SyntaxError)
     Ok(_) => fail("expected bare doc after ... error")
   }
+}
+
+///|
+test "yaml: non-string scalar keys (int, float, bool, null, tagged) block and flow" {
+  let block_doc =
+    #|123: a
+    #|+5: b
+    #|0x10: c
+    #|16: d
+    #|0o10: e
+    #|1.5: f
+    #|1.0: g
+    #|1.00: h
+    #|1e5: i
+    #|.5: j
+    #|1.: k
+    #|true: l
+    #|!!bool "False": p
+    #|!!null "": q
+    #|!!str : r
+  let expected_block = y_struct([
+    y_field("", @eval.Value::String("r")),
+    y_field("+5", @eval.Value::String("b")),
+    y_field(".5", @eval.Value::String("j")),
+    y_field("0o10", @eval.Value::String("e")),
+    y_field("0x10", @eval.Value::String("c")),
+    y_field("1.", @eval.Value::String("k")),
+    y_field("1.0", @eval.Value::String("g")),
+    y_field("1.00", @eval.Value::String("h")),
+    y_field("1.5", @eval.Value::String("f")),
+    y_field("123", @eval.Value::String("a")),
+    y_field("16", @eval.Value::String("d")),
+    y_field("1e5", @eval.Value::String("i")),
+    y_field("false", @eval.Value::String("p")),
+    y_field("null", @eval.Value::String("q")),
+    y_field("true", @eval.Value::String("l")),
+  ])
+  assert_eq(@codec.parse_yaml_value(block_doc), Ok(expected_block))
+  let expr = @codec.parse_yaml_expr(block_doc).unwrap()
+  assert_eq(@eval.eval_expr(expr), expected_block)
+}
+
+///|
+test "yaml: non-string scalar keys exact cases, negative & !!float extensions, duplicate checks" {
+  // Block & flow exact scalar key normalization
+  let block =
+    #|123: a
+    #|+5: b
+    #|0x10: c
+    #|16: d
+    #|0o10: e
+    #|1.5: f
+    #|1.0: g
+    #|1.00: h
+    #|1e5: i
+    #|.5: j
+    #|1.: k
+    #|True: l
+    #|FALSE: m
+    #|~: n
+    #|!!int "42": o
+    #|!!str : p
+  let v_block = @codec.parse_yaml_value(block).unwrap()
+  let e_block = @codec.parse_yaml_expr(block).unwrap()
+  assert_eq(@eval.eval_expr(e_block), v_block)
+  assert_eq(
+    v_block,
+    y_struct([
+      y_field("123", @eval.Value::String("a")),
+      y_field("+5", @eval.Value::String("b")),
+      y_field("0x10", @eval.Value::String("c")),
+      y_field("16", @eval.Value::String("d")),
+      y_field("0o10", @eval.Value::String("e")),
+      y_field("1.5", @eval.Value::String("f")),
+      y_field("1.0", @eval.Value::String("g")),
+      y_field("1.00", @eval.Value::String("h")),
+      y_field("1e5", @eval.Value::String("i")),
+      y_field(".5", @eval.Value::String("j")),
+      y_field("1.", @eval.Value::String("k")),
+      y_field("true", @eval.Value::String("l")),
+      y_field("false", @eval.Value::String("m")),
+      y_field("null", @eval.Value::String("n")),
+      y_field("42", @eval.Value::String("o")),
+      y_field("", @eval.Value::String("p")),
+    ]),
+  )
+
+  let flow = "{123: 1, +5: 2, 0x10: 3, 1.00: 4, True: 5, ~: 6, !!int \"42\": 7, !!str : 8}"
+  assert_eq(
+    @codec.parse_yaml_value(flow),
+    Ok(
+      y_struct([
+        y_field("123", y_int(1)),
+        y_field("+5", y_int(2)),
+        y_field("0x10", y_int(3)),
+        y_field("1.00", y_int(4)),
+        y_field("true", y_int(5)),
+        y_field("null", y_int(6)),
+        y_field("42", y_int(7)),
+        y_field("", y_int(8)),
+      ]),
+    ),
+  )
+
+  // CueSmith extension keys: negative numbers & !!float 42 preserve lexeme & anchor Float type
+  let ext_doc =
+    #|-5: a
+    #|-1.5: b
+    #|-0.0: c
+    #|&f !!float 42: *f
+  assert_eq(
+    @codec.parse_yaml_value(ext_doc),
+    Ok(
+      y_struct([
+        y_field("-5", @eval.Value::String("a")),
+        y_field("-1.5", @eval.Value::String("b")),
+        y_field("-0.0", @eval.Value::String("c")),
+        y_field("42", @eval.Value::float(42.0)),
+      ]),
+    ),
+  )
+  assert_eq(
+    @codec.parse_yaml_value("{-5: 1, -1.5: 2, !!float 42: 3}"),
+    Ok(
+      y_struct([
+        y_field("-5", y_int(1)),
+        y_field("-1.5", y_int(2)),
+        y_field("42", y_int(3)),
+      ]),
+    ),
+  )
+
+  // Non-finite float keys rejected with InvalidOp
+  for
+    bad_nf in [".inf: 1\n", "-.inf: 1\n", ".nan: 1\n", "!!float \".inf\": 1\n"] {
+    match @codec.parse_yaml_value(bad_nf) {
+      Err(errs) => assert_eq(errs[0].kind, InvalidOp)
+      Ok(_) => fail("expected InvalidOp for non-finite key '\{bad_nf}'")
+    }
+  }
+
+  // Normalized key collisions fail with duplicate YAML key
+  for
+    dup in [
+      "123: a\n\"123\": b\n", "0x10: a\n\"0x10\": b\n", "true: a\nTrue: b\n", "true: a\n\"true\": b\n",
+      "false: a\nFalse: b\n", "null: a\n~: b\n", "null: a\n\"null\": b\n", "?\n: a\nnull: b\n",
+      "{123: 1, \"123\": 2}", "{true: 1, True: 2}", "{null: 1, ~: 2}",
+    ] {
+    match @codec.parse_yaml_value(dup) {
+      Err(errs) => {
+        assert_eq(errs[0].kind, SyntaxError)
+        assert_true(errs[0].message.contains("duplicate YAML key"))
+      }
+      Ok(_) => fail("expected duplicate key error for '\{dup}'")
+    }
+  }
+}
+
+///|
+test "yaml: explicit complex keys (?), flow mappings, and flow seq single-pair mappings" {
+  // Block explicit ? cases (including omitted value, empty key, block scalars, multiline plain/quoted, comments, inline map value, compact seq value)
+  let block_q =
+    #|? key
+    #|: val
+    #|? 123
+    #|: n
+    #|? omitted
+    #|?
+    #|: empty_k
+    #|? |
+    #|  line1
+    #|  line2
+    #|: block_lit
+    #|? >-
+    #|  fold1
+    #|  fold2
+    #|: block_fold
+    #|? multi
+    #|  plain
+    #|: mp_val
+    #|? "q1
+    #|  q2"
+    #|: q_val
+    #|? k_comment # key comment
+    #|# between comment
+    #|: c_val # val comment
+    #|? inline_map_k
+    #|: a: 1
+    #|  b: 2
+    #|? compact_seq_k
+    #|:
+    #|- 10
+    #|- 20
+    #|implicit_after: done
+  assert_eq(
+    @codec.parse_yaml_value(block_q),
+    Ok(
+      y_struct([
+        y_field("key", @eval.Value::String("val")),
+        y_field("123", @eval.Value::String("n")),
+        y_field("omitted", @eval.Value::Null),
+        y_field("null", @eval.Value::String("empty_k")),
+        y_field("line1\nline2\n", @eval.Value::String("block_lit")),
+        y_field("fold1 fold2", @eval.Value::String("block_fold")),
+        y_field("multi plain", @eval.Value::String("mp_val")),
+        y_field("q1 q2", @eval.Value::String("q_val")),
+        y_field("k_comment", @eval.Value::String("c_val")),
+        y_field(
+          "inline_map_k",
+          y_struct([y_field("a", y_int(1)), y_field("b", y_int(2))]),
+        ),
+        y_field("compact_seq_k", y_list([y_int(10), y_int(20)])),
+        y_field("implicit_after", @eval.Value::String("done")),
+      ]),
+    ),
+  )
+
+  // Explicit block quoted keys with trailing key comments (B1), and rejection of unspaced '#' or inline ':'
+  let explicit_quoted_comments =
+    #|? "a" # comment
+    #|: 1
+    #|? 'b' # comment
+    #|: 2
+    #|? !!str "c" # comment
+    #|: 3
+  assert_eq(
+    @codec.parse_yaml_value(explicit_quoted_comments),
+    Ok(
+      y_struct([
+        y_field("a", y_int(1)),
+        y_field("b", y_int(2)),
+        y_field("c", y_int(3)),
+      ]),
+    ),
+  )
+  for bad_explicit in ["? \"a\"#comment\n: 1", "? 'b'#comment\n: 2"] {
+    match @codec.parse_yaml_value(bad_explicit) {
+      Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+      Ok(_) =>
+        fail(
+          "expected SyntaxError for unspaced '#' after explicit quoted key: \{bad_explicit}",
+        )
+    }
+  }
+  match @codec.parse_yaml_value("? \"a\": 1") {
+    Err(errs) => {
+      assert_eq(errs[0].kind, SyntaxError)
+      assert_true(errs[0].message.contains("invalid YAML map key: !!map"))
+    }
+    Ok(_) => fail("expected !!map rejection for '? \"a\": 1'")
+  }
+
+  // Block explicit inside sequence & nested map with dedent after omitted explicit key
+  let nested =
+    #|outer:
+    #|  ? k1
+    #|  : v1
+    #|  ? k2
+    #|after: 2
+    #|seq:
+    #|  - ? a
+    #|    : 1
+    #|    b: 2
+  assert_eq(
+    @codec.parse_yaml_value(nested),
+    Ok(
+      y_struct([
+        y_field(
+          "outer",
+          y_struct([
+            y_field("k1", @eval.Value::String("v1")),
+            y_field("k2", @eval.Value::Null),
+          ]),
+        ),
+        y_field("after", y_int(2)),
+        y_field(
+          "seq",
+          y_list([y_struct([y_field("a", y_int(1)), y_field("b", y_int(2))])]),
+        ),
+      ]),
+    ),
+  )
+
+  // Flow mappings: explicit ?, omitted values, empty ?, colon-in-plain-scalar vs quoted
+  assert_eq(
+    @codec.parse_yaml_value("{? a: 1, ? 2: b, ? true, ? null: n, c}"),
+    Ok(
+      y_struct([
+        y_field("a", y_int(1)),
+        y_field("2", @eval.Value::String("b")),
+        y_field("true", @eval.Value::Null),
+        y_field("null", @eval.Value::String("n")),
+        y_field("c", @eval.Value::Null),
+      ]),
+    ),
+  )
+  assert_eq(
+    @codec.parse_yaml_value("{?}"),
+    Ok(y_struct([y_field("null", @eval.Value::Null)])),
+  )
+  assert_eq(
+    @codec.parse_yaml_value("{?, a: 1}"),
+    Ok(y_struct([y_field("null", @eval.Value::Null), y_field("a", y_int(1))])),
+  )
+  match @codec.parse_yaml_value("{?, ?: 1}") {
+    Err(errs) => {
+      assert_eq(errs[0].kind, SyntaxError)
+      assert_true(errs[0].message.contains("duplicate YAML key"))
+    }
+    Ok(_) => fail("expected duplicate key error for '{?, ?: 1}'")
+  }
+  assert_eq(
+    @codec.parse_yaml_value("{a:1, \"b\":2}"),
+    Ok(y_struct([y_field("a:1", @eval.Value::Null), y_field("b", y_int(2))])),
+  )
+
+  // Flow sequences with single-pair mappings and scalar colon-literal control
+  assert_eq(
+    @codec.parse_yaml_value("[a, b, a:1, a: 1, \"b\":2, ? 2: x, ? c]"),
+    Ok(
+      y_list([
+        @eval.Value::String("a"),
+        @eval.Value::String("b"),
+        @eval.Value::String("a:1"),
+        y_struct([y_field("a", y_int(1))]),
+        y_struct([y_field("b", y_int(2))]),
+        y_struct([y_field("2", @eval.Value::String("x"))]),
+        y_struct([y_field("c", @eval.Value::Null)]),
+      ]),
+    ),
+  )
+
+  // Leading-colon plain scalars vs separators in flow collections (B2)
+  assert_eq(
+    @codec.parse_yaml_value("[:foo, :123]"),
+    Ok(y_list([@eval.Value::String(":foo"), @eval.Value::String(":123")])),
+  )
+  assert_eq(
+    @codec.parse_yaml_value("{:foo: 1, ? :bar: 2, ? :baz, !!str :qux: 3, ?: 4}"),
+    Ok(
+      y_struct([
+        y_field(":foo", y_int(1)),
+        y_field(":bar", y_int(2)),
+        y_field(":baz", @eval.Value::Null),
+        y_field(":qux", y_int(3)),
+        y_field("null", y_int(4)),
+      ]),
+    ),
+  )
+  for bad_colon_key in ["{: 1}", "[:]", "[: 1]"] {
+    match @codec.parse_yaml_value(bad_colon_key) {
+      Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+      Ok(_) => fail("expected SyntaxError for bare colon key: \{bad_colon_key}")
+    }
+  }
+
+  // Flow single-line implicit key constraint vs allowed multiline plain scalars & explicit ? keys (B3)
+  for
+    bad_ml_implicit in [
+      "[a\n  b: 1]", "[\"a\"\n  : 1]", "[a\n  : 1]", "{\"a\n  b\": 1}", "{a\n  b: 1}",
+      "{a\n  : 1}", "{&k\n  a: 1}", "[&k\n  a: 1]",
+    ] {
+    match @codec.parse_yaml_value(bad_ml_implicit) {
+      Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+      Ok(_) =>
+        fail(
+          "expected SyntaxError for multiline implicit flow key: \{bad_ml_implicit}",
+        )
+    }
+  }
+  assert_eq(
+    @codec.parse_yaml_value("[a\n  b, a:\n  1, ? x\n  y: 2]"),
+    Ok(
+      y_list([
+        @eval.Value::String("a b"),
+        y_struct([y_field("a", y_int(1))]),
+        y_struct([y_field("x y", y_int(2))]),
+      ]),
+    ),
+  )
+  assert_eq(
+    @codec.parse_yaml_value("{a:\n  1, ? x\n  y\n  : 2, ? \"p\n  q\"\n  : 3}"),
+    Ok(
+      y_struct([
+        y_field("a", y_int(1)),
+        y_field("x y", y_int(2)),
+        y_field("p q", y_int(3)),
+      ]),
+    ),
+  )
+  assert_eq(
+    @codec.parse_yaml_value("{a\n  b, c: 1}"),
+    Ok(y_struct([y_field("a b", @eval.Value::Null), y_field("c", y_int(1))])),
+  )
+}
+
+///|
+test "yaml: anchors on keys, alias key rejection, and merge key precedence (P2 + P5)" {
+  // Typed anchors on implicit, explicit, flow, and empty keys
+  let anc_doc =
+    #|&k hello: val
+    #|ref1: *k
+    #|&n 123: *n
+    #|!!str &s 456: *s
+    #|&nil : 1
+    #|ref_nil: *nil
+    #|? &exp 789
+    #|: *exp
+    #|flow: {&fk 42, ref_fk: *fk, ? &fq 99: *fq}
+    #|seq_anc: [&sk 7, *sk]
+    #|whole_map: &wm
+    #|  inner: 1
+    #|copy_map: *wm
+  assert_eq(
+    @codec.parse_yaml_value(anc_doc),
+    Ok(
+      y_struct([
+        y_field("hello", @eval.Value::String("val")),
+        y_field("ref1", @eval.Value::String("hello")),
+        y_field("123", y_int(123)),
+        y_field("456", @eval.Value::String("456")),
+        y_field("null", y_int(1)),
+        y_field("ref_nil", @eval.Value::Null),
+        y_field("789", y_int(789)),
+        y_field(
+          "flow",
+          y_struct([
+            y_field("42", @eval.Value::Null),
+            y_field("ref_fk", y_int(42)),
+            y_field("99", y_int(99)),
+          ]),
+        ),
+        y_field("seq_anc", y_list([y_int(7), y_int(7)])),
+        y_field("whole_map", y_struct([y_field("inner", y_int(1))])),
+        y_field("copy_map", y_struct([y_field("inner", y_int(1))])),
+      ]),
+    ),
+  )
+
+  // Cross-document anchor sharing remains intact when first doc uses key anchor
+  let cross_doc = @codec.parse_yaml_stream_values("&k 123: val\n---\nref: *k\n").unwrap()
+  assert_eq(cross_doc.length(), 2)
+  assert_eq(cross_doc[1], y_struct([y_field("ref", y_int(123))]))
+
+  // Alias keys MUST fail before dereferencing (even when anchor exists)
+  for
+    bad_alias in [
+      "k: &k hello\n*k: 1\n", "k: &k hello\n? *k\n: 1\n", "k: &k 123\n? *k\n: 1\n",
+      "{k: &k hello, *k: 1}", "{k: &k hello, ? *k: 1}", "[*k: 1]",
+    ] {
+    match @codec.parse_yaml_value(bad_alias) {
+      Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+      Ok(_) => fail("expected alias key error for '\{bad_alias}'")
+    }
+  }
+
+  // Invalid anchored collection key does not leak anchor
+  match @codec.parse_yaml_stream_values("&bad [1]: 2\n---\nref: *bad\n") {
+    Err(errs) => assert_eq(errs[0].kind, SyntaxError)
+    Ok(_) => fail("expected SyntaxError on anchored seq key")
+  }
+
+  // Merge key precedence with explicit ? << and non-string keys (P5)
+  let merge_doc =
+    #|base: &b
+    #|  123: inherited
+    #|after_explicit:
+    #|  "123": explicit
+    #|  ? <<
+    #|  : *b
+    #|before_explicit:
+    #|  ? <<
+    #|  : *b
+    #|  "123": explicit
+    #|flow_seq_merge: [<<: *b]
+    #|literal_q:
+    #|  ? "<<"
+    #|  : lit1
+    #|literal_tag:
+    #|  ? !!str <<
+    #|  : lit2
+    #|literal_block:
+    #|  ? |-
+    #|    <<
+    #|  : lit3
+  assert_eq(
+    @codec.parse_yaml_value(merge_doc),
+    Ok(
+      y_struct([
+        y_field(
+          "base",
+          y_struct([y_field("123", @eval.Value::String("inherited"))]),
+        ),
+        y_field(
+          "after_explicit",
+          y_struct([y_field("123", @eval.Value::String("inherited"))]),
+        ),
+        y_field(
+          "before_explicit",
+          y_struct([y_field("123", @eval.Value::String("explicit"))]),
+        ),
+        y_field(
+          "flow_seq_merge",
+          y_list([y_struct([y_field("123", @eval.Value::String("inherited"))])]),
+        ),
+        y_field(
+          "literal_q",
+          y_struct([y_field("<<", @eval.Value::String("lit1"))]),
+        ),
+        y_field(
+          "literal_tag",
+          y_struct([y_field("<<", @eval.Value::String("lit2"))]),
+        ),
+        y_field(
+          "literal_block",
+          y_struct([y_field("<<", @eval.Value::String("lit3"))]),
+        ),
+      ]),
+    ),
+  )
+
+  // EvalLimits depth, ast_nodes, and eval_steps guard nested ? and flow single-pair maps
+  let tiny_depth : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_depth: 2,
+  }
+  match @codec.parse_yaml_value("? a\n: ? b\n  : 1\n", limits=tiny_depth) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit for nested explicit ? depth")
+  }
+  match @codec.parse_yaml_value("[[[a: 1]]]", limits=tiny_depth) {
+    Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+    Ok(_) => fail("expected ResourceLimit for flow single-pair depth")
+  }
+
+  // Exact max_ast_nodes boundary coverage for [a: 1], [? a], and {a, b} (N1)
+  for pair in [("[a: 1]", 4), ("[? a]", 4), ("{a, b}", 5)] {
+    let (yaml_src, exact_nodes) = pair
+    let expected = @codec.parse_yaml_value(yaml_src).unwrap()
+    let pass_lim : @eval.EvalLimits = {
+      ..@eval.EvalLimits::default(),
+      max_ast_nodes: exact_nodes,
+    }
+    let fail_lim : @eval.EvalLimits = {
+      ..@eval.EvalLimits::default(),
+      max_ast_nodes: exact_nodes - 1,
+    }
+    assert_eq(@codec.parse_yaml_value(yaml_src, limits=pass_lim), Ok(expected))
+    match @codec.parse_yaml_value(yaml_src, limits=fail_lim) {
+      Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+      Ok(_) =>
+        fail(
+          "expected ResourceLimit in parse_yaml_value when max_ast_nodes < \{exact_nodes} for \{yaml_src}",
+        )
+    }
+  }
+
+  // Tight max_eval_steps returns ResourceLimit vs consistent result under default limits (N1)
+  let many_explicit = "? a\n: 1\n? b\n: 2\n? c\n: 3\n? d\n: 4\n? e\n: 5\n? f\n: 6\n"
+  let many_flow_pairs = "[a: 1, b: 2, c: 3, d: 4, e: 5, f: 6]"
+  let tiny_steps : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 10,
+  }
+  for src in [many_explicit, many_flow_pairs] {
+    assert_true(@codec.parse_yaml_value(src) is Ok(_))
+    match @codec.parse_yaml_value(src, limits=tiny_steps) {
+      Err(errs) => assert_eq(errs[0].kind, ResourceLimit)
+      Ok(_) => fail("expected ResourceLimit under tight max_eval_steps")
+    }
+  }
+
+  // Serializer round-trip for stringified numeric/bool/null/empty/merge keys
+  let rt_val = y_struct([
+    y_field("-5", y_int(1)),
+    y_field("123", y_int(2)),
+    y_field("true", @eval.Value::Bool(true)),
+    y_field("null", @eval.Value::Null),
+    y_field("", @eval.Value::String("empty")),
+    y_field("<<", @eval.Value::String("merge_lit")),
+  ])
+  let serialized = @codec.write_concrete_yaml_with_budget(
+    rt_val,
+    @eval.EvalBudget::new(@eval.EvalLimits::default()),
+  ).unwrap()
+  assert_eq(@codec.parse_yaml_value(serialized), Ok(rt_val))
 }

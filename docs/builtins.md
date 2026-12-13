@@ -399,13 +399,13 @@ pretty:   json.Indent(encoded, "", "  ")
 
 `import "encoding/yaml"` (`builtins/encoding.mbt`) — **6 / 6** CUE `v0.12.1` symbols.
 
-Operates on CueSmith's YAML 1.2 Core Schema subset with string mapping keys (`codec/yaml.mbt`), including anchors/aliases (`&`/`*` with cycle and expansion-budget guards), merge keys (`<<` single/list/chained), and native multi-document streams (`---`/`...`).
+Operates on CueSmith's YAML 1.2 Core Schema subset (`codec/yaml.mbt`), including scalar mapping keys (preserving numeric lexemes like `123`, `0x10`, `1.00`, `-5`, `true`/`false`, `null`), explicit `?` block/flow keys, single-pair flow sequence mappings `[k: v]`, anchors/aliases (`&`/`*` with cycle and expansion-budget guards, including typed anchors on keys), merge keys (`<<` single/list/chained), and native multi-document streams (`---`/`...`), while failing closed on collection (`!!seq`/`!!map`) and alias (`*k`) mapping keys.
 
 | Symbol | Signature | Kind | Semantics & Notes |
 | --- | --- | --- | --- |
 | `encoding/yaml.Marshal` | `(v: _) -> string` | Function | Concretizes `v` and serializes deterministic YAML 1.2 Core Schema text (sorted mapping keys; `bytes` exported as base64 strings) with a trailing `\n` matching `cue v0.12.1`. |
 | `encoding/yaml.MarshalStream` | `(v: [..._]) -> string` | Function | Serializes a closed list of values as a multi-document `---`-delimited YAML stream. |
-| `encoding/yaml.Unmarshal` | `(data: string \| bytes) -> _` | Function | Parses single-document YAML 1.2 Core Schema with anchors/aliases (`&`/`*`) and merge keys (`<<`; `bytes` decoded as strict UTF-8). Multi-document streams and non-string mapping keys are rejected. |
+| `encoding/yaml.Unmarshal` | `(data: string \| bytes) -> _` | Function | Parses single-document YAML 1.2 Core Schema with scalar/explicit `?` mapping keys, anchors/aliases (`&`/`*`), and merge keys (`<<`; `bytes` decoded as strict UTF-8). Multi-document streams, collection (`!!seq`/`!!map`), and alias (`*k`) mapping keys are rejected. |
 | `encoding/yaml.UnmarshalStream` | `(data: string \| bytes) -> [..._]` | Function | Parses a native `---`/`...` YAML stream (including cross-document anchors/aliases and merge keys `<<`) into a list of decoded values. |
 | `encoding/yaml.Validate` | `(schema: _) -> validator(string \| bytes)` / `(data: string \| bytes, schema: _) -> true \| _\|_` | Validator & Function | 1-arg form returns a `string \| bytes` validator; 2-arg form parses every document in a YAML 1.2 stream `data` (supporting anchors/aliases and merge keys), unifies each with `schema`, checks concreteness, and returns `true` or `_\|_`. |
 | `encoding/yaml.ValidatePartial` | `(schema: _) -> validator(string \| bytes)` / `(data: string \| bytes, schema: _) -> true \| _\|_` | Validator & Function | Parses every document in a YAML 1.2 stream `data` and unifies each with `schema` without requiring full concreteness. |

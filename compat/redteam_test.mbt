@@ -286,7 +286,7 @@ test "redteam openapi: cycles, external refs, missing refs, swagger 2.0, malform
     ("unclosed yaml flow map", "openapi: 3.0.3\ncomponents: { schemas: [ \n"),
     ("yaml tab indent", "openapi: 3.0.3\n\tcomponents:\n\t\tschemas: {}\n"),
     (
-      "yaml non-string key", "openapi: 3.0.3\ncomponents:\n  schemas:\n    42:\n      type: string\n",
+      "yaml collection key", "openapi: 3.0.3\ncomponents:\n  schemas:\n    [1, 2]:\n      type: string\n",
     ),
     (
       "yaml nan float", "openapi: 3.1.0\ncomponents:\n  schemas:\n    A:\n      type: number\n      minimum: .nan\n",
