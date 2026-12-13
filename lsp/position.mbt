@@ -234,6 +234,87 @@ pub fn LineIndex::position_to_offset(
 }
 
 ///|
+/// Monotonic cursor mapping ascending UTF-8 byte offsets within `self.source`
+/// to `LspPosition` in O(source_len + queries) total time, plus helpers for
+/// per-line UTF-16 lengths without quadratic rescanning on long lines.
+priv struct Utf16Cursor {
+  idx : LineIndex
+  mut line : Int32
+  mut cur_u8 : Int32
+  mut cur_u16 : Int32
+}
+
+///|
+fn Utf16Cursor::new(idx : LineIndex) -> Utf16Cursor {
+  let first_u8 = if idx.line_start_utf8.is_empty() {
+    0
+  } else {
+    idx.line_start_utf8[0]
+  }
+  let first_u16 = if idx.line_start_utf16.is_empty() {
+    0
+  } else {
+    idx.line_start_utf16[0]
+  }
+  { idx, line: 0, cur_u8: first_u8, cur_u16: first_u16, }
+}
+
+///|
+fn Utf16Cursor::advance_to(self : Utf16Cursor, offset : Int32) -> LspPosition {
+  let clamped = if offset < 0 {
+    0
+  } else if offset > self.idx.total_utf8 {
+    self.idx.total_utf8
+  } else {
+    offset
+  }
+  let last_line = self.idx.line_start_utf8.length() - 1
+  if clamped < self.cur_u8 {
+    return self.idx.offset_to_position(clamped)
+  }
+  // Advance line index monotonically when `clamped` belongs to a later line
+  if self.line < last_line && self.idx.line_start_utf8[self.line + 1] <= clamped {
+    let mut lo = self.line
+    let mut hi = last_line
+    while lo < hi {
+      let mid = lo + (hi - lo + 1) / 2
+      if self.idx.line_start_utf8[mid] <= clamped {
+        lo = mid
+      } else {
+        hi = mid - 1
+      }
+    }
+    self.line = lo
+    self.cur_u8 = self.idx.line_start_utf8[lo]
+    self.cur_u16 = self.idx.line_start_utf16[lo]
+  }
+  let line_end_u8 = self.idx.line_end_utf8[self.line]
+  let target_u8 = if clamped > line_end_u8 { line_end_u8 } else { clamped }
+  let line_start_u16 = self.idx.line_start_utf16[self.line]
+  let line_end_u16 = self.idx.line_end_utf16[self.line]
+  while self.cur_u16 < line_end_u16 && self.cur_u8 < target_u8 {
+    let (step_u8, step_u16, _) = decode_utf16_step(
+      self.idx.source,
+      self.cur_u16,
+    )
+    if self.cur_u8 + step_u8 > target_u8 {
+      break
+    }
+    self.cur_u8 += step_u8
+    self.cur_u16 += step_u16
+  }
+  { line: self.line, character: self.cur_u16 - line_start_u16, }
+}
+
+///|
+fn LineIndex::line_utf16_length(self : LineIndex, line : Int32) -> Int32 {
+  if line < 0 || line >= self.line_start_utf16.length() {
+    return 0
+  }
+  self.line_end_utf16[line] - self.line_start_utf16[line]
+}
+
+///|
 /// Converts a `@syntax.Span` (UTF-8 byte offsets) to an `LspRange` (UTF-16 positions).
 pub fn LineIndex::span_to_range(
   self : LineIndex,

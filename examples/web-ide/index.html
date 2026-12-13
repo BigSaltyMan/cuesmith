@@ -133,6 +133,19 @@
             <button type="button" id="btn-ide-format" class="btn btn-secondary btn-sm">
               Format
             </button>
+            <input
+              type="text"
+              id="ide-rename-input"
+              class="select-input ide-rename-input"
+              placeholder="New symbol name"
+              aria-label="New symbol name for LSP rename"
+            />
+            <button type="button" id="btn-ide-rename" class="btn btn-secondary btn-sm">
+              Rename
+            </button>
+            <button type="button" id="btn-ide-tokens" class="btn btn-secondary btn-sm">
+              Tokens
+            </button>
             <button type="button" id="btn-ide-trim" class="btn btn-primary btn-sm">
               Trim Workspace
             </button>
@@ -193,14 +206,31 @@
             <div class="grid-2 ide-sub-grid">
               <div class="card">
                 <div class="card-header">
-                  <span class="card-title">Document Symbols</span>
+                  <span class="card-title">Document &amp; Workspace Symbols</span>
+                </div>
+                <div class="ide-ws-search-bar">
+                  <input
+                    type="text"
+                    id="ide-ws-symbol-query"
+                    class="select-input ide-ws-query-input"
+                    placeholder="Workspace symbol query…"
+                    aria-label="Workspace symbol search query"
+                  />
+                  <button
+                    type="button"
+                    id="btn-ide-ws-symbols"
+                    class="btn btn-secondary btn-sm"
+                  >
+                    Search
+                  </button>
                 </div>
                 <div id="ide-symbols-list" class="ide-list"></div>
+                <div id="ide-ws-symbols-list" class="ide-list ide-ws-symbols-list"></div>
               </div>
 
               <div class="card">
                 <div class="card-header">
-                  <span class="card-title">Hover / References / Completions</span>
+                  <span class="card-title">Hover / References / Tokens / Completions</span>
                 </div>
                 <pre id="ide-inspector-output" class="code-output ide-inspector-pre"></pre>
                 <div id="ide-completions-list" class="ide-completions-list"></div>

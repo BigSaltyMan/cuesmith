@@ -5,12 +5,15 @@
 pub struct LspServer {
   backing_fs : @modsys.ModuleFs?
   mut root_uri : String?
+  workspace_roots : Array[String]
   limits : @eval.EvalLimits
   frame_reader : FrameReader
   mut initialized : Bool
   mut initialized_notified : Bool
   mut shutdown_requested : Bool
   mut exited : Bool
+  mut client_prepare_rename : Bool
+  mut client_document_changes : Bool
   docs : Array[OpenDoc]
 }
 
@@ -25,15 +28,23 @@ pub fn LspServer::new(
 ) -> LspServer {
   let eff_limits = limits.unwrap_or(@eval.EvalLimits::default())
   let eff_max_frame = max_frame_bytes.unwrap_or(DEFAULT_MAX_FRAME_BYTES)
+  let roots : Array[String] = []
+  match root_uri {
+    Some(u) if !u.is_empty() => roots.push(mod_normalize_path(uri_to_path(u)))
+    _ => ()
+  }
   {
     backing_fs: fs,
     root_uri,
+    workspace_roots: roots,
     limits: eff_limits,
     frame_reader: FrameReader::new(max_frame_bytes=eff_max_frame),
     initialized: false,
     initialized_notified: false,
     shutdown_requested: false,
     exited: false,
+    client_prepare_rename: false,
+    client_document_changes: false,
     docs: [],
   }
 }
@@ -201,6 +212,14 @@ fn parse_lsp_range(val : JsonValue) -> LspRange? {
     None => return None
   }
   Some({ start, end, })
+}
+
+///|
+fn parse_strict_lsp_range(val : JsonValue) -> LspRange? {
+  match parse_lsp_range(val) {
+    Some(r) => if pos_le(r.start, r.end) { Some(r) } else { None }
+    None => None
+  }
 }
 
 ///|
@@ -376,7 +395,162 @@ fn LspServer::collect_diagnostics_notifications(
 }
 
 ///|
-fn initialize_result_json() -> JsonValue {
+fn text_edit_to_json(edit : LspTextEdit) -> JsonValue {
+  JsonValue::obj([
+    ("range", range_to_json(edit.range)),
+    ("newText", JString(edit.new_text)),
+  ])
+}
+
+///|
+fn workspace_edit_to_json(
+  edit : LspWorkspaceEdit,
+  use_document_changes : Bool,
+) -> JsonValue {
+  if use_document_changes {
+    let doc_edits = edit.document_changes.map(fn(de) {
+      let ver_json : JsonValue = match de.version {
+        Some(v) => JsonValue::int(v)
+        None => JNull
+      }
+      JsonValue::obj([
+        (
+          "textDocument",
+          JsonValue::obj([("uri", JString(de.uri)), ("version", ver_json)]),
+        ),
+        ("edits", JArray(de.edits.map(text_edit_to_json))),
+      ])
+    })
+    JsonValue::obj([("documentChanges", JArray(doc_edits))])
+  } else {
+    let change_pairs = edit.changes.map(fn(pair) {
+      (pair.0, JArray(pair.1.map(text_edit_to_json)))
+    })
+    JsonValue::obj([("changes", JsonValue::obj(change_pairs))])
+  }
+}
+
+///|
+fn workspace_symbol_to_json(sym : LspWorkspaceSymbol) -> JsonValue {
+  let pairs : Array[(String, JsonValue)] = [
+    ("name", JString(sym.name)),
+    ("kind", JsonValue::int(sym.kind)),
+    ("location", location_to_json(sym.location)),
+  ]
+  if !sym.container_name.is_empty() {
+    pairs.push(("containerName", JString(sym.container_name)))
+  }
+  JsonValue::obj(pairs)
+}
+
+///|
+fn LspServer::effective_workspace_roots(self : LspServer) -> Array[String] {
+  if !self.workspace_roots.is_empty() {
+    return self.workspace_roots
+  }
+  match self.root_uri {
+    Some(u) if !u.is_empty() => [mod_normalize_path(uri_to_path(u))]
+    _ => []
+  }
+}
+
+///|
+fn LspServer::apply_initialize_params(
+  self : LspServer,
+  params : JsonValue,
+) -> Unit {
+  self.client_prepare_rename = false
+  self.client_document_changes = false
+  match params.get("capabilities") {
+    Some(caps) => {
+      match caps.get("textDocument") {
+        Some(td) =>
+          match td.get("rename") {
+            Some(r) =>
+              match r.get("prepareSupport") {
+                Some(JBool(true)) => self.client_prepare_rename = true
+                _ => ()
+              }
+            None => ()
+          }
+        None => ()
+      }
+      match caps.get("workspace") {
+        Some(ws) =>
+          match ws.get("workspaceEdit") {
+            Some(we) =>
+              match we.get("documentChanges") {
+                Some(JBool(true)) => self.client_document_changes = true
+                _ => ()
+              }
+            None => ()
+          }
+        None => ()
+      }
+    }
+    None => ()
+  }
+
+  let explicit_roots : Array[String] = []
+  let mut first_uri : String? = None
+  match params.get("workspaceFolders") {
+    Some(JArray(folders)) =>
+      for folder in folders {
+        match folder.get("uri") {
+          Some(JString(u)) if !u.is_empty() => {
+            if first_uri is None {
+              first_uri = Some(u)
+            }
+            explicit_roots.push(mod_normalize_path(uri_to_path(u)))
+          }
+          _ => ()
+        }
+      }
+    _ => ()
+  }
+  if explicit_roots.is_empty() {
+    match params.get("rootUri") {
+      Some(JString(u)) if !u.is_empty() => {
+        first_uri = Some(u)
+        explicit_roots.push(mod_normalize_path(uri_to_path(u)))
+      }
+      _ =>
+        match params.get("rootPath") {
+          Some(JString(p)) if !p.is_empty() => {
+            first_uri = Some(path_to_uri(p))
+            explicit_roots.push(mod_normalize_path(p))
+          }
+          _ => ()
+        }
+    }
+  }
+  if !explicit_roots.is_empty() {
+    self.workspace_roots.clear()
+    for r in explicit_roots {
+      if !self.workspace_roots.contains(r) {
+        self.workspace_roots.push(r)
+      }
+    }
+    if first_uri is Some(u) {
+      self.root_uri = Some(u)
+    }
+  }
+}
+
+///|
+fn initialize_result_json(server : LspServer) -> JsonValue {
+  let rename_cap : JsonValue = if server.client_prepare_rename {
+    JsonValue::obj([("prepareProvider", JBool(true))])
+  } else {
+    JBool(true)
+  }
+  let semantic_legend = JsonValue::obj([
+    ("tokenTypes", JArray(semantic_token_types().map(fn(s) { JString(s) }))),
+    (
+      "tokenModifiers",
+      JArray(semantic_token_modifiers().map(fn(s) { JString(s) })),
+    ),
+  ])
   let capabilities = JsonValue::obj([
     (
       "textDocumentSync",
@@ -390,6 +564,7 @@ fn initialize_result_json() -> JsonValue {
     ("definitionProvider", JBool(true)),
     ("referencesProvider", JBool(true)),
     ("documentSymbolProvider", JBool(true)),
+    ("workspaceSymbolProvider", JBool(true)),
     (
       "completionProvider",
       JsonValue::obj([
@@ -400,6 +575,15 @@ fn initialize_result_json() -> JsonValue {
     ("documentFormattingProvider", JBool(true)),
     ("codeActionProvider", JBool(true)),
     ("inlayHintProvider", JBool(true)),
+    ("renameProvider", rename_cap),
+    (
+      "semanticTokensProvider",
+      JsonValue::obj([
+        ("legend", semantic_legend),
+        ("range", JBool(true)),
+        ("full", JsonValue::obj([("delta", JBool(false))])),
+      ]),
+    ),
   ])
   JsonValue::obj([
     ("capabilities", capabilities),
@@ -633,19 +817,9 @@ fn LspServer::handle_request(
     if self.initialized {
       return [json_rpc_error(id, -32600, "server is already initialized")]
     }
-    if self.root_uri is None {
-      match params.get("rootUri") {
-        Some(JString(u)) if !u.is_empty() => self.root_uri = Some(u)
-        _ =>
-          match params.get("rootPath") {
-            Some(JString(p)) if !p.is_empty() =>
-              self.root_uri = Some(path_to_uri(p))
-            _ => ()
-          }
-      }
-    }
+    self.apply_initialize_params(params)
     self.initialized = true
-    return [json_rpc_result(id, initialize_result_json())]
+    return [json_rpc_result(id, initialize_result_json(self))]
   }
   if !self.initialized {
     return [json_rpc_error(id, -32002, "server not initialized")]
@@ -934,6 +1108,209 @@ fn LspServer::handle_request(
       )
       let hints = inlay_hints_in_range(doc, analyzed, range, self.limits)
       [json_rpc_result(id, JArray(hints.map(inlay_hint_to_json)))]
+    }
+    "workspace/symbol" => {
+      let query = match params.get("query") {
+        Some(v) =>
+          match v.as_string() {
+            Some(s) => s
+            None =>
+              return [json_rpc_error(id, -32602, "query must be a string")]
+          }
+        None => return [json_rpc_error(id, -32602, "missing query")]
+      }
+      let syms = workspace_symbols(
+        query,
+        self.docs,
+        self.backing_fs,
+        self.effective_workspace_roots(),
+        self.limits,
+      )
+      [json_rpc_result(id, JArray(syms.map(workspace_symbol_to_json)))]
+    }
+    "textDocument/prepareRename" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let pos = match params.get("position") {
+        Some(pv) =>
+          match parse_lsp_position(pv) {
+            Some(p) => p
+            None => return [json_rpc_error(id, -32602, "invalid position")]
+          }
+        None => return [json_rpc_error(id, -32602, "missing position")]
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None => return [json_rpc_result(id, JNull)]
+      }
+      match
+        prepare_rename_at_position(
+          doc,
+          self.docs,
+          self.backing_fs,
+          self.effective_workspace_roots(),
+          pos,
+          self.limits,
+        ) {
+        Some(res) =>
+          [
+            json_rpc_result(
+              id,
+              JsonValue::obj([
+                ("range", range_to_json(res.range)),
+                ("placeholder", JString(res.placeholder)),
+              ]),
+            ),
+          ]
+        None => [json_rpc_result(id, JNull)]
+      }
+    }
+    "textDocument/rename" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let pos = match params.get("position") {
+        Some(pv) =>
+          match parse_lsp_position(pv) {
+            Some(p) => p
+            None => return [json_rpc_error(id, -32602, "invalid position")]
+          }
+        None => return [json_rpc_error(id, -32602, "missing position")]
+      }
+      let new_name = match params.get("newName") {
+        Some(nv) =>
+          match nv.as_string() {
+            Some(s) => s
+            None =>
+              return [json_rpc_error(id, -32602, "newName must be a string")]
+          }
+        None => return [json_rpc_error(id, -32602, "missing newName")]
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None =>
+          return [
+            json_rpc_error(id, -32803, "target document is not open: \{uri}"),
+          ]
+      }
+      match params.get("textDocument") {
+        Some(td) =>
+          match td.get("version") {
+            Some(JNull) | None => ()
+            Some(vv) =>
+              match vv.as_int32() {
+                Some(v) =>
+                  if v != doc.version {
+                    return [
+                      json_rpc_error(
+                        id,
+                        -32801,
+                        "document version mismatch: expected \{doc.version}, got \{v}",
+                      ),
+                    ]
+                  }
+                None =>
+                  return [
+                    json_rpc_error(
+                      id, -32602, "textDocument.version must be an integer",
+                    ),
+                  ]
+              }
+          }
+        None => ()
+      }
+      match
+        rename_at_position(
+          doc,
+          self.docs,
+          self.backing_fs,
+          self.effective_workspace_roots(),
+          pos,
+          new_name,
+          self.limits,
+        ) {
+        Ok(edit) =>
+          [
+            json_rpc_result(
+              id,
+              workspace_edit_to_json(edit, self.client_document_changes),
+            ),
+          ]
+        Err(err) => {
+          let code : Int32 = match err.kind {
+            InvalidParams => -32602
+            ContentModified => -32801
+            RequestFailed => -32803
+          }
+          [json_rpc_error(id, code, err.message)]
+        }
+      }
+    }
+    "textDocument/semanticTokens/full" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None =>
+          return [json_rpc_result(id, JsonValue::obj([("data", JArray([]))]))]
+      }
+      let analyzed = analyze_document(
+        doc,
+        self.docs,
+        self.backing_fs,
+        self.limits,
+      )
+      match semantic_tokens_full(doc, analyzed, limits=self.limits) {
+        Ok(data) =>
+          [
+            json_rpc_result(
+              id,
+              JsonValue::obj([("data", JArray(data.map(JsonValue::int)))]),
+            ),
+          ]
+        Err(msg) => [json_rpc_error(id, -32803, msg)]
+      }
+    }
+    "textDocument/semanticTokens/range" => {
+      let uri = match parse_text_document_uri(params) {
+        Some(u) => u
+        None => return [json_rpc_error(id, -32602, "missing textDocument.uri")]
+      }
+      let range = match params.get("range") {
+        Some(rv) =>
+          match parse_strict_lsp_range(rv) {
+            Some(r) => r
+            None =>
+              return [json_rpc_error(id, -32602, "invalid or reversed range")]
+          }
+        None => return [json_rpc_error(id, -32602, "missing range")]
+      }
+      let doc = match self.find_doc(uri) {
+        Some(d) => d
+        None =>
+          return [json_rpc_result(id, JsonValue::obj([("data", JArray([]))]))]
+      }
+      let analyzed = analyze_document(
+        doc,
+        self.docs,
+        self.backing_fs,
+        self.limits,
+      )
+      match semantic_tokens_range(doc, analyzed, range, limits=self.limits) {
+        Ok(data) =>
+          [
+            json_rpc_result(
+              id,
+              JsonValue::obj([("data", JArray(data.map(JsonValue::int)))]),
+            ),
+          ]
+        Err(msg) => [json_rpc_error(id, -32803, msg)]
+      }
     }
     _ => [json_rpc_error(id, -32601, "method not found: \{method_name}")]
   }

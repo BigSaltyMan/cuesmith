@@ -1015,10 +1015,20 @@ function renderErrorsTable(wrapEl, tbodyEl, errors, includeLoc = true) {
 
 function debounce(fn, delayMs) {
   let timer = null;
-  return (...args) => {
+  const wrapped = (...args) => {
     clearTimeout(timer);
-    timer = setTimeout(() => fn(...args), delayMs);
+    timer = setTimeout(() => {
+      timer = null;
+      fn(...args);
+    }, delayMs);
   };
+  wrapped.cancel = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  return wrapped;
 }
 
 function makeStateBadge(state) {
@@ -1225,6 +1235,10 @@ const ideStatusEl = $("ide-status-pill");
 const ideTimingEl = $("ide-timing");
 const ideDiagnosticsBodyEl = $("ide-diagnostics-body");
 const ideSymbolsListEl = $("ide-symbols-list");
+const ideWsQueryEl = $("ide-ws-symbol-query");
+const ideWsSearchBtnEl = $("btn-ide-ws-symbols");
+const ideWsSymbolsListEl = $("ide-ws-symbols-list");
+const ideRenameInputEl = $("ide-rename-input");
 const ideInspectorOutputEl = $("ide-inspector-output");
 const ideCompletionsListEl = $("ide-completions-list");
 const ideProofBadgeEl = $("ide-proof-badge");
@@ -1258,6 +1272,11 @@ const ideState = {
   lspWorkerRef: null,
   lspBootstrapped: false,
   bootstrappingPromise: null,
+  syncedRev: -1,
+  semanticLegend: {
+    tokenTypes: [],
+    tokenModifiers: [],
+  },
 };
 
 const ideGraphState = {
@@ -1526,10 +1545,7 @@ function jumpToWorkspaceLocation(uri, line, character) {
 }
 
 function selectIdeFile(path) {
-  const cur = findIdeFile(ideState.activePath);
-  if (cur && cur.content !== ideEditorEl.value) {
-    cur.content = ideEditorEl.value;
-  }
+  flushActiveEditorToIdeState();
   const next = findIdeFile(path);
   if (!next) {
     return;
@@ -1644,9 +1660,12 @@ function updateIdeDiagnosticSummaryPill(durationMs) {
   }
 }
 
-async function bootstrapIdeLsp() {
+async function bootstrapIdeLsp({ forceReset = false } = {}) {
   if (ideState.bootstrappingPromise) {
-    return ideState.bootstrappingPromise;
+    const prev = await ideState.bootstrappingPromise;
+    if (!forceReset) {
+      return prev;
+    }
   }
   const startRev = ideState.workspaceRev;
   ideState.lspBootstrapped = true;
@@ -1676,10 +1695,36 @@ async function bootstrapIdeLsp() {
       jsonrpc: "2.0",
       id: initId,
       method: "initialize",
-      params: { rootUri: IDE_ROOT_URI, capabilities: {} },
+      params: {
+        rootUri: IDE_ROOT_URI,
+        capabilities: {
+          textDocument: {
+            rename: { prepareSupport: true },
+          },
+          workspace: {
+            workspaceEdit: { documentChanges: true },
+          },
+        },
+      },
     });
     if (!initCall.ok || ideState.workspaceRev !== startRev) {
       return false;
+    }
+    const initReply = initCall.messages.find((m) => m.id === initId);
+    const semProvider =
+      initReply &&
+      initReply.result &&
+      initReply.result.capabilities &&
+      initReply.result.capabilities.semanticTokensProvider;
+    if (semProvider && semProvider.legend) {
+      ideState.semanticLegend = {
+        tokenTypes: Array.isArray(semProvider.legend.tokenTypes)
+          ? semProvider.legend.tokenTypes
+          : [],
+        tokenModifiers: Array.isArray(semProvider.legend.tokenModifiers)
+          ? semProvider.legend.tokenModifiers
+          : [],
+      };
     }
 
     const initedCall = await sendLspRpc("ide", {
@@ -1714,6 +1759,7 @@ async function bootstrapIdeLsp() {
       totalMs += openCall.resp.durationMs || 0;
     }
 
+    ideState.syncedRev = startRev;
     renderIdeDiagnostics();
     renderIdeFileTabs();
     updateIdeDiagnosticSummaryPill(totalMs);
@@ -1736,6 +1782,47 @@ async function ensureIdeLspSynced() {
     return bootstrapIdeLsp();
   }
   return true;
+}
+
+function flushActiveEditorToIdeState() {
+  const cur = findIdeFile(ideState.activePath);
+  if (cur && cur.content !== ideEditorEl.value) {
+    cur.content = ideEditorEl.value;
+    cur.version += 1;
+    ideState.workspaceRev += 1;
+    ideState.syncedRev = -1;
+  }
+}
+
+async function ensureAdvancedWorkspaceSynced() {
+  flushActiveEditorToIdeState();
+  debouncedSyncActiveDocChange.cancel();
+  if (ideState.bootstrappingPromise) {
+    await ideState.bootstrappingPromise;
+  }
+  flushActiveEditorToIdeState();
+  debouncedSyncActiveDocChange.cancel();
+
+  const needsFullSync =
+    !ideState.lspBootstrapped ||
+    ideState.lspWorkerRef !== client.worker ||
+    ideState.syncedRev !== ideState.workspaceRev;
+  if (needsFullSync) {
+    const ok = await bootstrapIdeLsp({ forceReset: true });
+    if (!ok) {
+      return null;
+    }
+  }
+  if (ideState.syncedRev !== ideState.workspaceRev) {
+    return null;
+  }
+  return {
+    workspaceRev: ideState.workspaceRev,
+    workerRef: client.worker,
+    activePath: ideState.activePath,
+    versions: new Map(ideState.files.map((f) => [pathToUri(f.path), f.version])),
+    contents: new Map(ideState.files.map((f) => [f.path, f.content])),
+  };
 }
 
 async function refreshActiveSymbols() {
@@ -1807,6 +1894,7 @@ function onIdeEditorInput() {
     file.version += 1;
   }
   ideState.workspaceRev += 1;
+  ideState.syncedRev = -1;
   invalidateIdeTrim();
   invalidateIdeGraph();
   setPill(ideProofBadgeEl, "idle", "Modified (re-trim)");
@@ -1829,6 +1917,7 @@ function loadIdePreset(key, { runLsp = true } = {}) {
   ideState.diagnosticsByUri.clear();
   ideState.lspWorkerRef = null;
   ideState.lspBootstrapped = false;
+  ideState.syncedRev = -1;
   invalidateIdeTrim();
   invalidateIdeGraph();
 
@@ -1839,8 +1928,9 @@ function loadIdePreset(key, { runLsp = true } = {}) {
   updateIdeCursorReadout();
 
   ideInspectorOutputEl.textContent =
-    "Place cursor on a symbol and click Hover, Definition, References, or Complete.";
+    "Place cursor on a symbol and click Hover, Definition, References, Rename, Tokens, or Complete.";
   ideCompletionsListEl.textContent = "";
+  ideWsSymbolsListEl.textContent = "";
   setPill(ideProofBadgeEl, "idle", "Not trimmed");
   ideTrimDiffPreEl.textContent = "";
   setPill(ideGraphStatusEl, "idle", "Idle");
@@ -1868,10 +1958,7 @@ async function addIdeExtraFile() {
   }
   ideState.extraCounter += 1;
 
-  const cur = findIdeFile(ideState.activePath);
-  if (cur) {
-    cur.content = ideEditorEl.value;
-  }
+  flushActiveEditorToIdeState();
 
   const newFile = {
     path: candidate,
@@ -1881,6 +1968,7 @@ async function addIdeExtraFile() {
   ideState.files.push(newFile);
   ideState.activePath = newFile.path;
   ideState.workspaceRev += 1;
+  ideState.syncedRev = -1;
   invalidateIdeTrim();
   invalidateIdeGraph();
   setPill(ideGraphStatusEl, "idle", "Modified (click Graph)");
@@ -1889,28 +1977,7 @@ async function addIdeExtraFile() {
   renderIdeFileTabs();
   updateIdeCursorReadout();
 
-  const wasFresh = ideState.lspWorkerRef !== client.worker || !ideState.lspBootstrapped;
-  if (!(await ensureIdeLspSynced())) {
-    return;
-  }
-  if (!wasFresh) {
-    const call = await sendLspRpc("ide", {
-      jsonrpc: "2.0",
-      method: "textDocument/didOpen",
-      params: {
-        textDocument: {
-          uri: pathToUri(newFile.path),
-          languageId: "cue",
-          version: newFile.version,
-          text: newFile.content,
-        },
-      },
-    });
-    if (call.ok) {
-      updateIdeDiagnosticSummaryPill(call.resp.durationMs);
-      await refreshActiveSymbols();
-    }
-  }
+  await ensureAdvancedWorkspaceSynced();
 }
 
 async function runIdeHover() {
@@ -2068,6 +2135,425 @@ async function runIdeFormat() {
   }
 }
 
+function computeLineOffsetsUtf16(text) {
+  const lines = [];
+  let lineStart = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      const lineEnd = i > lineStart && text.charCodeAt(i - 1) === 13 ? i - 1 : i;
+      lines.push({ start: lineStart, end: lineEnd });
+      lineStart = i + 1;
+    }
+  }
+  lines.push({ start: lineStart, end: text.length });
+  return lines;
+}
+
+function validateAndApplyFileTextEdits(origText, edits) {
+  if (!Array.isArray(edits)) {
+    return { ok: false, error: "Invalid edits list for file." };
+  }
+  const lineBounds = computeLineOffsetsUtf16(origText);
+  const resolved = [];
+  for (const edit of edits) {
+    if (
+      !edit ||
+      !edit.range ||
+      !edit.range.start ||
+      !edit.range.end ||
+      typeof edit.newText !== "string"
+    ) {
+      return { ok: false, error: "Malformed LSP TextEdit payload." };
+    }
+    const sl = Number(edit.range.start.line);
+    const sc = Number(edit.range.start.character);
+    const el = Number(edit.range.end.line);
+    const ec = Number(edit.range.end.character);
+    if (
+      !Number.isInteger(sl) ||
+      !Number.isInteger(sc) ||
+      !Number.isInteger(el) ||
+      !Number.isInteger(ec) ||
+      sl < 0 ||
+      el < 0 ||
+      sl >= lineBounds.length ||
+      el >= lineBounds.length
+    ) {
+      return { ok: false, error: "Edit line out of document range." };
+    }
+    const sLine = lineBounds[sl];
+    const eLine = lineBounds[el];
+    if (
+      sc < 0 ||
+      ec < 0 ||
+      sc > sLine.end - sLine.start ||
+      ec > eLine.end - eLine.start
+    ) {
+      return { ok: false, error: "Edit character offset out of line bounds." };
+    }
+    const startOffset = sLine.start + sc;
+    const endOffset = eLine.start + ec;
+    if (startOffset > endOffset) {
+      return { ok: false, error: "Reversed edit range." };
+    }
+    resolved.push({ startOffset, endOffset, newText: edit.newText });
+  }
+  resolved.sort((a, b) =>
+    a.startOffset !== b.startOffset
+      ? a.startOffset - b.startOffset
+      : a.endOffset - b.endOffset,
+  );
+  for (let i = 1; i < resolved.length; i += 1) {
+    if (resolved[i].startOffset < resolved[i - 1].endOffset) {
+      return { ok: false, error: "Overlapping text edits rejected." };
+    }
+  }
+  let nextText = origText;
+  for (let i = resolved.length - 1; i >= 0; i -= 1) {
+    const item = resolved[i];
+    nextText =
+      nextText.slice(0, item.startOffset) +
+      item.newText +
+      nextText.slice(item.endOffset);
+  }
+  return { ok: true, text: nextText };
+}
+
+function applyWorkspaceEditAtomic(workspaceEdit, snap) {
+  if (
+    ideState.workspaceRev !== snap.workspaceRev ||
+    client.worker !== snap.workerRef ||
+    ideState.activePath !== snap.activePath
+  ) {
+    setPill(ideStatusEl, "warn", "Rename Stale (discarded)");
+    return { ok: false, stale: true };
+  }
+  if (!workspaceEdit || typeof workspaceEdit !== "object") {
+    return { ok: false, error: "Empty WorkspaceEdit response." };
+  }
+
+  const fileEditEntries = [];
+  if (Array.isArray(workspaceEdit.documentChanges)) {
+    for (const dc of workspaceEdit.documentChanges) {
+      if (
+        !dc ||
+        !dc.textDocument ||
+        typeof dc.textDocument.uri !== "string" ||
+        !Array.isArray(dc.edits)
+      ) {
+        return { ok: false, error: "Malformed documentChanges entry." };
+      }
+      const uri = dc.textDocument.uri;
+      const targetPath = uriToWorkspacePath(uri);
+      const file = findIdeFile(targetPath);
+      if (!file || !snap.contents.has(file.path)) {
+        return { ok: false, error: `Target file not in workspace: ${targetPath}` };
+      }
+      if (dc.textDocument.version !== null && dc.textDocument.version !== undefined) {
+        const expectedVer = snap.versions.get(pathToUri(file.path));
+        if (Number(dc.textDocument.version) !== expectedVer) {
+          return {
+            ok: false,
+            error: `Version mismatch for ${file.path} (expected ${expectedVer}, got ${dc.textDocument.version}).`,
+          };
+        }
+      }
+      fileEditEntries.push({ file, edits: dc.edits });
+    }
+  } else if (workspaceEdit.changes && typeof workspaceEdit.changes === "object") {
+    for (const [uri, edits] of Object.entries(workspaceEdit.changes)) {
+      const targetPath = uriToWorkspacePath(uri);
+      const file = findIdeFile(targetPath);
+      if (!file || !snap.contents.has(file.path)) {
+        return { ok: false, error: `Target file not in workspace: ${targetPath}` };
+      }
+      fileEditEntries.push({ file, edits });
+    }
+  } else {
+    return { ok: false, error: "WorkspaceEdit contains neither documentChanges nor changes." };
+  }
+
+  const staged = new Map();
+  let totalEditCount = 0;
+  for (const entry of fileEditEntries) {
+    const baseText = staged.has(entry.file.path)
+      ? staged.get(entry.file.path)
+      : snap.contents.get(entry.file.path);
+    const applied = validateAndApplyFileTextEdits(baseText, entry.edits);
+    if (!applied.ok) {
+      return { ok: false, error: `${entry.file.path}: ${applied.error}` };
+    }
+    staged.set(entry.file.path, applied.text);
+    totalEditCount += entry.edits.length;
+  }
+
+  if (staged.size === 0 || totalEditCount === 0) {
+    return { ok: true, fileCount: 0, editCount: 0 };
+  }
+
+  for (const path of staged.keys()) {
+    const liveFile = findIdeFile(path);
+    if (
+      !liveFile ||
+      liveFile.content !== snap.contents.get(path) ||
+      liveFile.version !== snap.versions.get(pathToUri(path))
+    ) {
+      setPill(ideStatusEl, "warn", "Rename Stale (discarded)");
+      return { ok: false, stale: true };
+    }
+  }
+
+  for (const [path, updatedText] of staged.entries()) {
+    const targetFile = findIdeFile(path);
+    if (targetFile) {
+      targetFile.content = updatedText;
+      targetFile.version += 1;
+    }
+  }
+  ideState.workspaceRev += 1;
+  ideState.syncedRev = -1;
+  invalidateIdeTrim();
+  invalidateIdeGraph();
+
+  const active = findIdeFile(ideState.activePath);
+  if (active && staged.has(active.path)) {
+    ideEditorEl.value = active.content;
+    updateIdeCursorReadout();
+  }
+  renderIdeFileTabs();
+  return { ok: true, fileCount: staged.size, editCount: totalEditCount };
+}
+
+function decodeSemanticTokens(data, legend) {
+  const tokenTypes = Array.isArray(legend && legend.tokenTypes)
+    ? legend.tokenTypes
+    : [];
+  const tokenModifiers = Array.isArray(legend && legend.tokenModifiers)
+    ? legend.tokenModifiers
+    : [];
+  const out = [];
+  let line = 0;
+  let startChar = 0;
+  for (let i = 0; i + 4 < data.length; i += 5) {
+    const deltaLine = Number(data[i]);
+    const deltaStart = Number(data[i + 1]);
+    const length = Number(data[i + 2]);
+    const typeIdx = Number(data[i + 3]);
+    const modMask = Number(data[i + 4]);
+    line += deltaLine;
+    startChar = deltaLine === 0 ? startChar + deltaStart : deltaStart;
+    const mods = [];
+    for (let bit = 0; bit < tokenModifiers.length; bit += 1) {
+      if ((modMask & (1 << bit)) !== 0) {
+        mods.push(tokenModifiers[bit]);
+      }
+    }
+    out.push({
+      line,
+      startChar,
+      length,
+      type: tokenTypes[typeIdx] || `#${typeIdx}`,
+      modifiers: mods,
+    });
+  }
+  return out;
+}
+
+function renderIdeWorkspaceSymbols(syms) {
+  ideWsSymbolsListEl.textContent = "";
+  if (!Array.isArray(syms) || syms.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "ide-empty-note";
+    empty.textContent = "No matching workspace symbols.";
+    ideWsSymbolsListEl.appendChild(empty);
+    return;
+  }
+  for (const sym of syms) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ide-list-item";
+    const left = document.createElement("span");
+    left.textContent = sym.containerName
+      ? `${sym.containerName}.${sym.name}`
+      : String(sym.name || "<anon>");
+    const right = document.createElement("span");
+    right.className = "ide-list-meta";
+    const loc = sym.location || {};
+    const start = (loc.range && loc.range.start) || { line: 0, character: 0 };
+    const shortFile = uriToWorkspacePath(loc.uri || "").replace(/^\/workspace\//, "");
+    const kindName = SYMBOL_KIND_NAMES[Number(sym.kind)] || "Symbol";
+    right.textContent = `${kindName} · ${shortFile}:${Number(start.line) + 1}`;
+    btn.append(left, right);
+    btn.addEventListener("click", () => {
+      if (loc.uri) {
+        jumpToWorkspaceLocation(loc.uri, start.line, start.character);
+      }
+    });
+    ideWsSymbolsListEl.appendChild(btn);
+  }
+}
+
+async function runIdeRename() {
+  ideCompletionsListEl.textContent = "";
+  const snap = await ensureAdvancedWorkspaceSynced();
+  if (!snap) return;
+
+  const pos = getEditorCursorPos(ideEditorEl);
+  const prepId = ideState.rpcId++;
+  const prepCall = await sendLspRpc("ide-action", {
+    jsonrpc: "2.0",
+    id: prepId,
+    method: "textDocument/prepareRename",
+    params: {
+      textDocument: { uri: pathToUri(snap.activePath) },
+      position: { line: pos.line, character: pos.character },
+    },
+  });
+  if (!prepCall.ok) return;
+  if (
+    ideState.workspaceRev !== snap.workspaceRev ||
+    client.worker !== snap.workerRef ||
+    ideState.activePath !== snap.activePath
+  ) {
+    setPill(ideStatusEl, "warn", "Rename Stale (discarded)");
+    return;
+  }
+  const prepReply = prepCall.messages.find((m) => m.id === prepId);
+  if (prepReply && prepReply.error) {
+    setPill(ideStatusEl, "err", "Rename Refused");
+    ideInspectorOutputEl.textContent = `prepareRename error (${prepReply.error.code}): ${prepReply.error.message}`;
+    return;
+  }
+  const prepRes = prepReply ? prepReply.result : null;
+  if (!prepRes || !prepRes.range) {
+    setPill(ideStatusEl, "warn", "Cannot Rename");
+    ideInspectorOutputEl.textContent = `Cursor at Ln ${pos.line + 1}, Col ${pos.character + 1} is not on a safe renameable symbol.`;
+    return;
+  }
+
+  let newName = ideRenameInputEl ? ideRenameInputEl.value.trim() : "";
+  if (!newName) {
+    if (ideRenameInputEl) {
+      ideRenameInputEl.value = prepRes.placeholder || "";
+    }
+    ideInspectorOutputEl.textContent = `Target ready to rename: '${prepRes.placeholder}'. Enter a new symbol name in the Rename box and click Rename again.`;
+    return;
+  }
+
+  const renameId = ideState.rpcId++;
+  const renameCall = await sendLspRpc("ide-action", {
+    jsonrpc: "2.0",
+    id: renameId,
+    method: "textDocument/rename",
+    params: {
+      textDocument: {
+        uri: pathToUri(snap.activePath),
+        version: snap.versions.get(pathToUri(snap.activePath)),
+      },
+      position: { line: pos.line, character: pos.character },
+      newName,
+    },
+  });
+  if (!renameCall.ok) return;
+  if (
+    ideState.workspaceRev !== snap.workspaceRev ||
+    client.worker !== snap.workerRef ||
+    ideState.activePath !== snap.activePath
+  ) {
+    setPill(ideStatusEl, "warn", "Rename Stale (discarded)");
+    return;
+  }
+  const renameReply = renameCall.messages.find((m) => m.id === renameId);
+  if (renameReply && renameReply.error) {
+    setPill(ideStatusEl, "err", "Rename Rejected");
+    ideInspectorOutputEl.textContent = `Rename error (${renameReply.error.code}): ${renameReply.error.message}`;
+    return;
+  }
+
+  const applied = applyWorkspaceEditAtomic(renameReply ? renameReply.result : null, snap);
+  if (!applied.ok) {
+    if (!applied.stale) {
+      setPill(ideStatusEl, "err", "Rename Aborted");
+      ideInspectorOutputEl.textContent = `Atomic edit rejected: ${applied.error}`;
+    }
+    return;
+  }
+  if (applied.editCount === 0) {
+    ideInspectorOutputEl.textContent = "Rename is a no-op (newName matches existing name).";
+    return;
+  }
+  ideInspectorOutputEl.textContent = `Renamed '${prepRes.placeholder}' -> '${newName}' (${applied.editCount} edits across ${applied.fileCount} file${applied.fileCount === 1 ? "" : "s"}).`;
+  ideTimingEl.textContent = formatMs(renameCall.resp.durationMs);
+  await bootstrapIdeLsp({ forceReset: true });
+  runIdeGraph();
+}
+
+async function runIdeWorkspaceSymbols() {
+  const snap = await ensureAdvancedWorkspaceSynced();
+  if (!snap) return;
+  const query = ideWsQueryEl ? ideWsQueryEl.value : "";
+  const rpcId = ideState.rpcId++;
+  const call = await sendLspRpc("ide-ws-symbols", {
+    jsonrpc: "2.0",
+    id: rpcId,
+    method: "workspace/symbol",
+    params: { query },
+  });
+  if (!call.ok) return;
+  if (ideState.workspaceRev !== snap.workspaceRev || client.worker !== snap.workerRef) {
+    return;
+  }
+  const reply = call.messages.find((m) => m.id === rpcId);
+  if (reply && reply.error) {
+    ideInspectorOutputEl.textContent = `workspace/symbol error (${reply.error.code}): ${reply.error.message}`;
+    return;
+  }
+  const syms = reply && Array.isArray(reply.result) ? reply.result : [];
+  renderIdeWorkspaceSymbols(syms);
+  ideTimingEl.textContent = formatMs(call.resp.durationMs);
+}
+
+async function runIdeSemanticTokens() {
+  ideCompletionsListEl.textContent = "";
+  const snap = await ensureAdvancedWorkspaceSynced();
+  if (!snap) return;
+  const rpcId = ideState.rpcId++;
+  const call = await sendLspRpc("ide-action", {
+    jsonrpc: "2.0",
+    id: rpcId,
+    method: "textDocument/semanticTokens/full",
+    params: {
+      textDocument: { uri: pathToUri(snap.activePath) },
+    },
+  });
+  if (!call.ok) return;
+  if (
+    ideState.workspaceRev !== snap.workspaceRev ||
+    client.worker !== snap.workerRef ||
+    ideState.activePath !== snap.activePath
+  ) {
+    setPill(ideStatusEl, "warn", "Tokens Stale (discarded)");
+    return;
+  }
+  const reply = call.messages.find((m) => m.id === rpcId);
+  if (reply && reply.error) {
+    ideInspectorOutputEl.textContent = `semanticTokens error (${reply.error.code}): ${reply.error.message}`;
+    return;
+  }
+  const data =
+    reply && reply.result && Array.isArray(reply.result.data)
+      ? reply.result.data
+      : [];
+  const decoded = decodeSemanticTokens(data, ideState.semanticLegend);
+  const preview = decoded.slice(0, 40).map((tok) => {
+    const modSuffix = tok.modifiers.length > 0 ? ` [${tok.modifiers.join(",")}]` : "";
+    return `L${tok.line + 1}:${tok.startChar + 1} len=${tok.length} ${tok.type}${modSuffix}`;
+  });
+  const suffix = decoded.length > 40 ? `\n… (+${decoded.length - 40} more)` : "";
+  ideInspectorOutputEl.textContent = `Semantic Tokens (${decoded.length}):\n${preview.join("\n")}${suffix}`;
+  ideTimingEl.textContent = formatMs(call.resp.durationMs);
+}
+
 async function runIdeTrim() {
   const startRev = ideState.workspaceRev;
   setPill(ideProofBadgeEl, "running", "Trimming & Proving…");
@@ -2149,6 +2635,7 @@ function applyIdeTrimmed() {
     }
   }
   ideState.workspaceRev += 1;
+  ideState.syncedRev = -1;
   invalidateIdeTrim();
   invalidateIdeGraph();
   const active = findIdeFile(ideState.activePath);
@@ -2524,6 +3011,18 @@ $("btn-ide-definition").addEventListener("click", () => runIdeDefinition());
 $("btn-ide-references").addEventListener("click", () => runIdeReferences());
 $("btn-ide-complete").addEventListener("click", () => runIdeComplete());
 $("btn-ide-format").addEventListener("click", () => runIdeFormat());
+$("btn-ide-rename").addEventListener("click", () => runIdeRename());
+$("btn-ide-tokens").addEventListener("click", () => runIdeSemanticTokens());
+if (ideWsSearchBtnEl) {
+  ideWsSearchBtnEl.addEventListener("click", () => runIdeWorkspaceSymbols());
+}
+if (ideWsQueryEl) {
+  ideWsQueryEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      runIdeWorkspaceSymbols();
+    }
+  });
+}
 $("btn-ide-trim").addEventListener("click", () => runIdeTrim());
 ideApplyTrimBtnEl.addEventListener("click", () => applyIdeTrimmed());
 ideGraphBtnEl.addEventListener("click", () => runIdeGraph());

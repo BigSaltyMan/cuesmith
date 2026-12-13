@@ -11,6 +11,240 @@ fn rt_bytes_from_ascii_and_raw(header : String, tail : Array[Int32]) -> Bytes {
 }
 
 ///|
+fn rt_rename(
+  srv : @lsp.LspServer,
+  uri : String,
+  line : Int32,
+  col : Int32,
+  new_name : String,
+) -> @lsp.JsonValue raise {
+  parse_json_ok(
+    srv.handle_json(
+      make_req(
+        35,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("position", lsp_pos(line, col)),
+          ("newName", JString(new_name)),
+        ]),
+      ),
+    )[0],
+  )
+}
+
+///|
+fn rt_assert_rename_rejected(
+  res : @lsp.JsonValue,
+  reason : String,
+) -> Unit raise {
+  let err = res.get("error").unwrap()
+  assert_eq(err.get("code"), Some(@lsp.JsonValue::int(-32803)))
+  assert_true(err.get("message").unwrap().as_string().unwrap().contains(reason))
+}
+
+///|
+test "lsp redteam R25-R27: opaque comprehension selectors and string indexes prevent partial rename" {
+  let uri = "file:///ws/main.cue"
+  for
+    (expr, reason) in [
+      ("[for item in [obj] {item.port}]", "unresolved selector '.port'"),
+      ("[for _, item in [obj] {item.port}]", "unresolved selector '.port'"),
+      ("[for item in [obj] {item[\"port\"]}]", "string index"),
+      ("{for item in [obj] {value: item.port}}", "unresolved selector '.port'"),
+    ] {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, "package p\nobj: {port: 1}\nx: \{expr}\n")
+    rt_assert_rename_rejected(rt_rename(srv, uri, 1, 6, "listen"), reason)
+  }
+}
+
+///|
+test "lsp redteam R28: embedded struct bare reference is included in rename" {
+  let srv = @lsp.LspServer::new()
+  init_server(srv, root_uri="file:///ws")
+  let uri = "file:///ws/main.cue"
+  let _ = did_open(
+    srv, uri, 1, "package p\nobj: {port: 1}\nx: {obj, y: port}\n",
+  )
+  let edits = rt_rename(srv, uri, 1, 6, "listen")
+    .get("result")
+    .unwrap()
+    .get("changes")
+    .unwrap()
+    .get(uri)
+    .unwrap()
+    .as_array()
+    .unwrap()
+  assert_eq(edits.length(), 2)
+  assert_eq(edits[1].get("range"), Some(lsp_range(2, 12, 2, 16)))
+  assert_eq(edits[1].get("newText"), Some(JString("listen")))
+}
+
+///|
+test "lsp redteam R29: conjunction with overlapping field rejects rename" {
+  let srv = @lsp.LspServer::new()
+  init_server(srv, root_uri="file:///ws")
+  let uri = "file:///ws/main.cue"
+  let _ = did_open(
+    srv, uri, 1, "package p\nobj: {port: 1}\na: obj & {port: int}\n",
+  )
+  rt_assert_rename_rejected(
+    rt_rename(srv, uri, 1, 6, "listen"),
+    "multiple declarations",
+  )
+}
+
+///|
+test "lsp redteam R29: deep conjunction exceeds analysis safely" {
+  let srv = @lsp.LspServer::new()
+  init_server(srv, root_uri="file:///ws")
+  let uri = "file:///ws/main.cue"
+  let prefix = rt_repeat_str("{nested: ", 18)
+  let suffix = rt_repeat_str("}", 18)
+  let _ = did_open(
+    srv,
+    uri,
+    1,
+    "package p\nobj: \{prefix}{port: 1}\{suffix}\na: obj & \{prefix}{port: int}\{suffix}\n",
+  )
+  rt_assert_rename_rejected(
+    rt_rename(srv, uri, 1, 5 + 18 * 9 + 1, "listen"),
+    "nesting exceeds",
+  )
+}
+
+///|
+test "lsp redteam R30-R31: inherited struct preserves sibling field identity" {
+  let child = "package p\nobj: {port: 1}\nx: obj.port\n"
+  for members in ["", "common: int"] {
+    let fs = @modsys.MemoryFs::from_files([
+      ("/ws/cue.mod/module.cue", "module: \"example.com/advanced@v0\"\n"),
+      ("/ws/root.cue", "package p\nobj: {\{members}}\n"),
+      ("/ws/one/child.cue", child),
+      ("/ws/two/child.cue", child),
+    ]).to_module_fs()
+    let srv = @lsp.LspServer::new(fs~)
+    init_server(srv, root_uri="file:///ws")
+    for dir in ["one", "two"] {
+      let uri = "file:///ws/\{dir}/child.cue"
+      let _ = did_open(srv, uri, 1, child)
+      let res = rt_rename(srv, uri, 1, 6, "listen")
+      let changes = res.get("result").unwrap().get("changes").unwrap()
+      assert_eq(changes.as_object().unwrap().length(), 1)
+      let edits = changes.get(uri).unwrap().as_array().unwrap()
+      assert_eq(edits.length(), 2)
+      assert_eq(edits[1].get("range"), Some(lsp_range(2, 7, 2, 11)))
+    }
+  }
+}
+
+///|
+test "lsp redteam R32-R33: inherited quoted field rejects old and new name collisions" {
+  let parent = "package p\nport: int\n"
+  for quoted in ["port", "listen"] {
+    let fs = @modsys.MemoryFs::from_files([
+      ("/ws/cue.mod/module.cue", "module: \"example.com/advanced@v0\"\n"),
+      ("/ws/root.cue", parent),
+      ("/ws/child/extra.cue", "package p\n\"\{quoted}\": 1\n"),
+    ]).to_module_fs()
+    let srv = @lsp.LspServer::new(fs~)
+    init_server(srv, root_uri="file:///ws")
+    let uri = "file:///ws/root.cue"
+    let _ = did_open(srv, uri, 1, parent)
+    let res = rt_rename(srv, uri, 1, 0, "listen")
+    rt_assert_rename_rejected(res, "quoted string label")
+    if quoted == "listen" {
+      assert_true(
+        res
+        .get("error")
+        .unwrap()
+        .get("message")
+        .unwrap()
+        .as_string()
+        .unwrap()
+        .contains("post-edit"),
+      )
+    }
+  }
+}
+
+///|
+test "lsp redteam R34: invalid imports avoid filesystem probes and unknown packages stay opaque" {
+  let uri = "file:///ws/main.cue"
+  let mem = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/advanced@v0\"\n"),
+  ]).to_module_fs()
+  let touched : Array[String] = []
+  let fs : @modsys.ModuleFs = {
+    read_file: fn(path, max) {
+      touched.push(path)
+      (mem.read_file)(path, max)
+    },
+    list_dir: fn(path, max) {
+      touched.push(path)
+      (mem.list_dir)(path, max)
+    },
+    path_kind: fn(path) {
+      touched.push(path)
+      (mem.path_kind)(path)
+    },
+  }
+  for
+    (import_path, probe, reason) in [
+      (
+        "example.com/advanced/not-a-package:", "not-a-package", "invalid package qualifier",
+      ),
+      ("example.com/advanced/../../outside", "outside", "path traversal"),
+    ] {
+    let source = "package p\nimport \"\{import_path}\"\nlocal: 1\n"
+    let srv = @lsp.LspServer::new(fs~)
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, source)
+    touched.clear()
+    rt_assert_rename_rejected(rt_rename(srv, uri, 2, 0, "renamed"), reason)
+    assert_false(touched.any(fn(path) { path.contains(probe) }))
+  }
+  for import_path in ["list", "ext/unknown"] {
+    let src = "package p\nimport pkg \"\{import_path}\"\nLen: 1\nx: pkg.Len\n"
+    let external_srv = @lsp.LspServer::new()
+    init_server(external_srv, root_uri="file:///ws")
+    let _ = did_open(external_srv, uri, 1, src)
+    let res = rt_rename(external_srv, uri, 2, 0, "renamed")
+    if import_path == "list" {
+      let edits = res
+        .get("result")
+        .unwrap()
+        .get("changes")
+        .unwrap()
+        .get(uri)
+        .unwrap()
+        .as_array()
+        .unwrap()
+      assert_eq(edits.length(), 1)
+    } else {
+      rt_assert_rename_rejected(res, "unresolved selector '.Len'")
+    }
+  }
+}
+
+///|
+test "lsp redteam R35: zero WorkspaceEdit output budget rejects actual rename" {
+  let srv = @lsp.LspServer::new(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 0,
+  })
+  init_server(srv, root_uri="file:///ws")
+  let uri = "file:///ws/main.cue"
+  let _ = did_open(srv, uri, 1, "package p\nport: 1\n")
+  rt_assert_rename_rejected(
+    rt_rename(srv, uri, 1, 0, "listen"),
+    "max_output_bytes",
+  )
+}
+
+///|
 fn rt_repeat_str(s : String, n : Int32) -> String {
   let buf = StringBuilder()
   for _ in 0..<n {
@@ -479,4 +713,2422 @@ test "lsp redteam: overlay ModuleFs rejects symlinks in backing ModuleFs fail-cl
   assert_true(!diags2.is_empty())
   let msg2 = diags2[0].get("message").unwrap().as_string().unwrap()
   assert_true(msg2.contains("symlink"))
+}
+
+///|
+test "lsp redteam: LSP 3.17 error codes, newName validation, and version mismatch" {
+  let src = "package main\n\n#Svc: { port: int }\nsvc: #Svc & { port: 80 }\n"
+  let uri = "file:///ws/main.cue"
+  let srv = @lsp.LspServer::new()
+  init_server(srv, root_uri="file:///ws")
+  let _ = did_open(srv, uri, 5, src)
+
+  // 1. workspace/symbol requires string `query` (-32602)
+  for
+    bad_params in [
+      @lsp.JsonValue::obj([]),
+      @lsp.JsonValue::obj([("query", JNull)]),
+      @lsp.JsonValue::obj([("query", @lsp.JsonValue::int(42))]),
+    ] {
+    let r = parse_json_ok(
+      srv.handle_json(make_req(2, "workspace/symbol", bad_params))[0],
+    )
+    assert_eq(
+      r.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32602)),
+    )
+  }
+
+  // 2. semanticTokens/range rejects reversed range (-32602)
+  let r_rev = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        3,
+        "textDocument/semanticTokens/range",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("range", lsp_range(3, 5, 2, 0)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    r_rev.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32602)),
+  )
+
+  // 3. rename invalid newName cases (-32602)
+  for
+    bad_name in [
+      "", "_", "123", "let", "foo bar", "foo // comment", "#Other", "_hidden",
+    ] {
+    let r = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          4,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(2, 8)),
+            ("newName", JString(bad_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      r.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32602)),
+    )
+  }
+
+  // Wrong IdentKind for `#Svc` (regular name instead of `#...`) -> -32602
+  let r_kind = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        5,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("position", lsp_pos(2, 1)),
+          ("newName", JString("PlainName")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    r_kind.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32602)),
+  )
+
+  // 4. textDocument.version mismatch -> -32801 ContentModified
+  let r_ver = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        6,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString(uri)),
+              ("version", @lsp.JsonValue::int(999)),
+            ]),
+          ),
+          ("position", lsp_pos(2, 8)),
+          ("newName", JString("listenPort")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    r_ver.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32801)),
+  )
+
+  // 5. semanticTokens budget exceeded -> -32803 RequestFailed
+  let tight_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 16,
+  }
+  let srv_tight = @lsp.LspServer::new(limits=tight_limits)
+  init_server(srv_tight, root_uri="file:///ws")
+  let _ = did_open(srv_tight, uri, 1, src)
+  let r_budget = parse_json_ok(
+    srv_tight.handle_json(
+      make_req(
+        7,
+        "textDocument/semanticTokens/full",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    r_budget.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32803)),
+  )
+}
+
+///|
+test "lsp redteam: variable capture, collision, and dynamic risk fail closed" {
+  let uri = "file:///ws/cap.cue"
+  let src = "package main\n\n" +
+    "import \"strings\"\n" +
+    "port: 80\n" +
+    "size: 1\n" +
+    "a: 1\n" +
+    "b: 2\n" +
+    "let p = \"abc\"\n" +
+    "chkLen: len([p])\n" +
+    "svcCaptureOuter: {\n" +
+    "\tlisten: 90\n" +
+    "\tv: port\n" +
+    "}\n" +
+    "svcCaptureInner: {\n" +
+    "\tiPort: 8080\n" +
+    "\tv: size\n" +
+    "}\n" +
+    "mergedStr: 80\n" +
+    "\"mergedStr\": int\n" +
+    "strSelObj: { f: 1 }\n" +
+    "strSelUse: strSelObj.\"f\"\n" +
+    "idxKey: \"g\"\n" +
+    "dynIdxObj: { g: 1 }\n" +
+    "dynIdxUse: dynIdxObj[idxKey]\n" +
+    "dynLabelObj: {\n" +
+    "\t(idxKey): 1\n" +
+    "\th: 2\n" +
+    "}\n" +
+    "arr: [10, 20]\n" +
+    "safeListIdx: arr[0]\n"
+
+  let srv = @lsp.LspServer::new()
+  init_server(srv, root_uri="file:///ws")
+  let _ = did_open(srv, uri, 1, src)
+
+  let expect_rename_err = fn(
+    line : Int32,
+    col : Int32,
+    new_name : String,
+  ) -> Unit raise {
+    let r = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          10,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      r.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+  }
+
+  // 1. Inner binding `listen` would capture outer ref `v: port` if `port -> listen`
+  expect_rename_err(3, 0, "listen")
+  // 2. Inner field `iPort` would capture outer ref `v: size` if `iPort -> size`
+  expect_rename_err(14, 1, "size")
+  // 3. Sibling collision `a -> b`
+  expect_rename_err(5, 0, "b")
+  // 4. Shadowing builtin `len` used in scope (`let p = "abc"` -> `len`)
+  expect_rename_err(7, 4, "len")
+  // 5. Shadowing top-level import `strings`
+  expect_rename_err(5, 0, "strings")
+  // 6. Merged string field `"mergedStr"` alongside `mergedStr: 80`
+  expect_rename_err(17, 0, "mergedOther")
+  // 7. String selector `strSelObj."f"`
+  expect_rename_err(19, 13, "fNew")
+  // 8. Dynamic index `dynIdxObj[idxKey]`
+  expect_rename_err(22, 13, "gNew")
+  // 9. Dynamic label `(idxKey): 1` in same struct blocks field `h`
+  expect_rename_err(26, 1, "hNew")
+
+  // Meanwhile renaming `idxKey` referenced inside `(idxKey): 1` & `dynIdxObj[idxKey]` succeeds!
+  let ok_key = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        20,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("position", lsp_pos(21, 0)),
+          ("newName", JString("keyName")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_true(ok_key.get("result") is Some(_))
+
+  // Builtin `int` cannot be renamed (neither prepareRename nor rename)
+  let prep_bi = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        21,
+        "textDocument/prepareRename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("position", lsp_pos(18, 13)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(prep_bi.get("result"), Some(JNull))
+}
+
+///|
+test "lsp redteam: incomplete workspace (symlink / parse error) fails closed for rename, allows partial workspace/symbol" {
+  let mem = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/inc@v0\"\n"),
+    ("/ws/valid/main.cue", "package valid\nport: 80\nref: port\n"),
+    ("/ws/broken/bad.cue", "package broken\nx: {\n"),
+  ])
+  mem.add_symlink("/ws/valid/evil_link.cue")
+  let srv = @lsp.LspServer::new(
+    fs=mem.to_module_fs(),
+    root_uri="file:///root_fallback",
+  )
+  // Explicit `workspaceFolders` overrides `LspServer::new(root_uri=...)`
+  let init_params = @lsp.JsonValue::obj([
+    (
+      "workspaceFolders",
+      JArray([@lsp.JsonValue::obj([("uri", JString("file:///ws"))])]),
+    ),
+  ])
+  let _ = srv.handle_json(make_req(1, "initialize", init_params))
+  let _ = srv.handle_json(make_notif("initialized", @lsp.JsonValue::obj([])))
+
+  let uri_main = "file:///ws/valid/main.cue"
+  let _ = did_open(srv, uri_main, 1, "package valid\nport: 80\nref: port\n")
+
+  // `prepareRename` on package field fails closed (`null`) & `rename` returns -32803
+  let prep = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        2,
+        "textDocument/prepareRename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_main))])),
+          ("position", lsp_pos(1, 0)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(prep.get("result"), Some(JNull))
+
+  let ren = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        3,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_main))])),
+          ("position", lsp_pos(1, 0)),
+          ("newName", JString("listen")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    ren.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32803)),
+  )
+
+  // `workspace/symbol` still returns partial valid symbols from `/ws/valid/main.cue`!
+  let syms = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        4,
+        "workspace/symbol",
+        @lsp.JsonValue::obj([("query", JString("port"))]),
+      ),
+    )[0],
+  )
+  assert_true(
+    syms
+    .get("result")
+    .unwrap()
+    .as_array()
+    .unwrap()
+    .any(fn(s) { s.get("name") == Some(JString("port")) }),
+  )
+}
+
+///|
+test "lsp redteam R01-R04: no panic on dynamic/pattern embedded structs and import-alias let conflicts" {
+  let mem = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/rt@v0\"\n"),
+    ("/ws/sub/sub.cue", "package sub\nval: 1\n"),
+  ])
+  let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+  init_server(srv, root_uri="file:///ws")
+
+  // R01 & R02: dynamic label + pattern label containing `{a: "test"}.a`
+  let dyn_uri = "file:///ws/dyn_struct.cue"
+  let dyn_src = "package p\nx: 1\n({a: \"test\"}.a): 2\n[({a: \"test\"}).a]: 3\nok: x\n"
+  let _ = did_open(srv, dyn_uri, 1, dyn_src)
+  let prep1 = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        2,
+        "textDocument/prepareRename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(dyn_uri))])),
+          ("position", lsp_pos(1, 0)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(prep1.get("result"), Some(JNull))
+  let ren1 = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        3,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(dyn_uri))])),
+          ("position", lsp_pos(1, 0)),
+          ("newName", JString("y")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    ren1.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32803)),
+  )
+
+  // R03 & R04: stdlib import alias `s` + local import alias `s` conflicting with `let s = 1`
+  let imp1_uri = "file:///ws/imp_std.cue"
+  let _ = did_open(
+    srv, imp1_uri, 1, "package p\nimport s \"strings\"\nlet s = 1\ny: s\n",
+  )
+  let imp2_uri = "file:///ws/imp_loc.cue"
+  let _ = did_open(
+    srv, imp2_uri, 1, "package q\nimport s \"example.com/rt/sub\"\nlet s = 1\nz: s\n",
+  )
+  for u in [imp1_uri, imp2_uri] {
+    let r = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          4,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(u))])),
+            ("position", lsp_pos(2, 4)),
+            ("newName", JString("s2")),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      r.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+    let err_msg = r
+      .get("error")
+      .unwrap()
+      .get("message")
+      .unwrap()
+      .as_string()
+      .unwrap()
+    assert_true(err_msg.contains("conflicting"))
+  }
+
+  // Server remains completely healthy for unrelated valid requests afterward
+  let clean_uri = "file:///ws/clean/good.cue"
+  let _ = did_open(srv, clean_uri, 1, "package clean\ngood: 7\nref: good\n")
+  let ok_ren = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        5,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(clean_uri))])),
+          ("position", lsp_pos(1, 0)),
+          ("newName", JString("better")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_true(ok_ren.get("result") is Some(_))
+}
+
+///|
+test "lsp redteam R11, R12, R14, R15, R16, R17, R18, R23: safety boundaries, conflicts, TOCTOU & budgets" {
+  // R11 (multi-source `c: a & b; x: c.port`) & R12 (post-edit `"other": 2`)
+  let srv1 = @lsp.LspServer::new()
+  init_server(srv1, root_uri="file:///ws")
+  let u1 = "file:///ws/r11_12.cue"
+  let s1 = "package p\n" +
+    "a: { port: 1 }\n" +
+    "b: { port: int }\n" +
+    "c: a & b\n" +
+    "x: c.port\n" +
+    "f: 1\n" +
+    "\"other\": 2\n" +
+    "y: f\n"
+  let _ = did_open(srv1, u1, 1, s1)
+
+  // Baseline valid rename on `f -> safeNew` succeeds BEFORE testing `"other"`
+  let ok_base = parse_json_ok(
+    srv1.handle_json(
+      make_req(
+        2,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(u1))])),
+          ("position", lsp_pos(5, 0)),
+          ("newName", JString("safeNew")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_true(ok_base.get("result") is Some(_))
+
+  // R12: `f -> other` hits existing `"other": 2` -> -32803
+  let r12 = parse_json_ok(
+    srv1.handle_json(
+      make_req(
+        3,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(u1))])),
+          ("position", lsp_pos(5, 0)),
+          ("newName", JString("other")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    r12.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32803)),
+  )
+  assert_true(
+    r12
+    .get("error")
+    .unwrap()
+    .get("message")
+    .unwrap()
+    .as_string()
+    .unwrap()
+    .contains("other"),
+  )
+
+  // R11: `a.port` -> -32803 because `c.port` merges multiple independent sources
+  let r11 = parse_json_ok(
+    srv1.handle_json(
+      make_req(
+        4,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(u1))])),
+          ("position", lsp_pos(1, 5)),
+          ("newName", JString("listen")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    r11.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32803)),
+  )
+  assert_true(
+    r11
+    .get("error")
+    .unwrap()
+    .get("message")
+    .unwrap()
+    .as_string()
+    .unwrap()
+    .contains("merges multiple"),
+  )
+
+  // R14 & R15: Explicit `rootUri = file:///ws/sub` excludes sibling dir, dotfile, `_tool.cue`, and `cue.mod/pkg`
+  let mem2 = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/b@v0\"\n"),
+    ("/ws/cue.mod/pkg/ext/lib/lib.cue", "package lib\nvendorSym: 1\n"),
+    ("/ws/unrelated/sib.cue", "package sib\nsiblingSym: 1\n"),
+    ("/ws/sub/ok.cue", "package p\nport: 80\nx: port\n"),
+    ("/ws/sub/.extra.cue", "package p\nport: int\n"),
+    ("/ws/sub/ok_tool.cue", "package p\ntoolRef: port\n"),
+  ])
+  let srv2 = @lsp.LspServer::new(
+    fs=mem2.to_module_fs(),
+    root_uri="file:///ws/sub",
+  )
+  init_server(srv2, root_uri="file:///ws/sub")
+  let u_sub = "file:///ws/sub/ok.cue"
+  let _ = did_open(srv2, u_sub, 1, "package p\nport: 80\nx: port\n")
+
+  let ws_all = parse_json_ok(
+    srv2.handle_json(
+      make_req(
+        5,
+        "workspace/symbol",
+        @lsp.JsonValue::obj([("query", JString(""))]),
+      ),
+    )[0],
+  )
+  let ws_names = ws_all
+    .get("result")
+    .unwrap()
+    .as_array()
+    .unwrap()
+    .map(fn(s) { s.get("name").unwrap().as_string().unwrap() })
+  assert_true(ws_names.contains("port"))
+  assert_true(!ws_names.contains("siblingSym"))
+  assert_true(!ws_names.contains("vendorSym"))
+  assert_true(!ws_names.contains("toolRef"))
+
+  let r15_ren = parse_json_ok(
+    srv2.handle_json(
+      make_req(
+        6,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(u_sub))])),
+          ("position", lsp_pos(1, 0)),
+          ("newName", JString("listen")),
+        ]),
+      ),
+    )[0],
+  )
+  let ch15 = r15_ren
+    .get("result")
+    .unwrap()
+    .get("changes")
+    .unwrap()
+    .as_object()
+    .unwrap()
+  assert_eq(ch15.length(), 1)
+  assert_eq(ch15[0].0, u_sub)
+
+  // R16: Duplicate open URI normalizing to same path (`a.cue` + `%61.cue`) refuses BOTH!
+  let srv3 = @lsp.LspServer::new()
+  init_server(srv3, root_uri="file:///ws")
+  let ua1 = "file:///ws/a.cue"
+  let ua2 = "file:///ws/%61.cue"
+  let _ = did_open(srv3, ua1, 1, "package p\nport: 1\nx: port\n")
+  let _ = did_open(srv3, ua2, 2, "package p\nport: 2\ny: port\n")
+  for dup_u in [ua1, ua2] {
+    let r16 = parse_json_ok(
+      srv3.handle_json(
+        make_req(
+          7,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(dup_u))])),
+            ("position", lsp_pos(1, 0)),
+            ("newName", JString("listen")),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      r16.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+  }
+
+  // R17: Custom ModuleFs mutating closed disk file between initial read and pre-commit TOCTOU check -> -32801
+  let closed_reads : Ref[Int32] = { val: 0, }
+  let dyn_fs : @modsys.ModuleFs = {
+    read_file: fn(path, _max) {
+      let np = @lsp.mod_normalize_path(path)
+      if np == "/ws/cue.mod/module.cue" {
+        Ok("module: \"example.com/toctou@v0\"\n")
+      } else if np == "/ws/schema/s.cue" {
+        closed_reads.val += 1
+        if closed_reads.val <= 1 {
+          Ok("package schema\n#Port: int\n")
+        } else {
+          Ok("package schema\n#Port: string\n")
+        }
+      } else {
+        Err(@modsys.FsError::NotFound(np))
+      }
+    },
+    list_dir: fn(path, _max) {
+      let np = @lsp.mod_normalize_path(path)
+      if np == "/ws" {
+        Ok(["cue.mod", "schema", "app"])
+      } else if np == "/ws/cue.mod" {
+        Ok(["module.cue"])
+      } else if np == "/ws/schema" {
+        Ok(["s.cue"])
+      } else if np == "/ws/app" {
+        Ok(["main.cue"])
+      } else {
+        Err(@modsys.FsError::NotFound(np))
+      }
+    },
+    path_kind: fn(path) {
+      let np = @lsp.mod_normalize_path(path)
+      if np == "/ws" ||
+        np == "/ws/cue.mod" ||
+        np == "/ws/schema" ||
+        np == "/ws/app" {
+        Ok(Dir)
+      } else if np == "/ws/cue.mod/module.cue" ||
+        np == "/ws/schema/s.cue" ||
+        np == "/ws/app/main.cue" {
+        Ok(File)
+      } else {
+        Ok(Missing)
+      }
+    },
+  }
+  let srv4 = @lsp.LspServer::new(fs=dyn_fs, root_uri="file:///ws")
+  init_server(srv4, root_uri="file:///ws")
+  let um4 = "file:///ws/app/main.cue"
+  let _ = did_open(
+    srv4, um4, 1, "package app\nimport \"example.com/toctou/schema\"\np: schema.#Port\n",
+  )
+  closed_reads.val = 0
+  let r17 = parse_json_ok(
+    srv4.handle_json(
+      make_req(
+        8,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(um4))])),
+          ("position", lsp_pos(2, 10)),
+          ("newName", JString("#TcpPort")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    r17.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32801)),
+  )
+
+  // R18: Small budget rejects large amplification upfront (-32803)
+  let tight_ren : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 300,
+  }
+  let srv5 = @lsp.LspServer::new(limits=tight_ren)
+  init_server(srv5, root_uri="file:///ws")
+  let u5 = "file:///ws/big_ren.cue"
+  let _ = did_open(
+    srv5, u5, 1, "package p\na: 1\nx1: a\nx2: a\nx3: a\nx4: a\nx5: a\n",
+  )
+  let r18 = parse_json_ok(
+    srv5.handle_json(
+      make_req(
+        9,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(u5))])),
+          ("position", lsp_pos(1, 0)),
+          ("newName", JString("veryLongReplacementFieldName")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    r18.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32803)),
+  )
+
+  // R23: semanticTokens/full exceeds tight max_output_bytes, while narrow range succeeds!
+  let sem_lim : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 120, // allows 5 tokens (120 / 24)
+  }
+  let srv6 = @lsp.LspServer::new(limits=sem_lim)
+  init_server(srv6, root_uri="file:///ws")
+  let u6 = "file:///ws/sem_budget.cue"
+  let _ = did_open(srv6, u6, 1, "package p\na: 1\nb: 2\nc: 3\nd: 4\n")
+  let full6 = parse_json_ok(
+    srv6.handle_json(
+      make_req(
+        10,
+        "textDocument/semanticTokens/full",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(u6))])),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    full6.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32803)),
+  )
+  let rng6 = parse_json_ok(
+    srv6.handle_json(
+      make_req(
+        11,
+        "textDocument/semanticTokens/range",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(u6))])),
+          ("range", lsp_range(1, 0, 2, 0)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    rng6
+    .get("result")
+    .unwrap()
+    .get("data")
+    .unwrap()
+    .as_array()
+    .unwrap()
+    .length(),
+    10,
+  )
+
+  // R23 zero budget rejects non-empty output
+  let zero_srv = @lsp.LspServer::new(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 0,
+  })
+  init_server(zero_srv, root_uri="file:///ws")
+  let _ = did_open(zero_srv, u6, 1, "package p\na: 1\n")
+  let z_rng = parse_json_ok(
+    zero_srv.handle_json(
+      make_req(
+        12,
+        "textDocument/semanticTokens/range",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(u6))])),
+          ("range", lsp_range(0, 0, 2, 0)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    z_rng.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32803)),
+  )
+}
+
+///|
+test "lsp redteam R25-R27, R29, R32-R35: comprehension iterators, unification, ancestor strings, import boundary & zero budget" {
+  let expect_err = fn(
+    srv : @lsp.LspServer,
+    id : Int32,
+    uri : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+    needle : String,
+  ) raise {
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      resp.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+    let msg = resp
+      .get("error")
+      .unwrap()
+      .get("message")
+      .unwrap()
+      .as_string()
+      .unwrap()
+    if !msg.contains(needle) {
+      fail("id=\{id} expected '\{needle}' in '\{msg}'")
+    }
+  }
+
+  // R25, R26, R27: comprehension iterators (`for item in [obj]`) never leave partial broken edits
+  let srv1 = @lsp.LspServer::new()
+  init_server(srv1, root_uri="file:///ws")
+  let u25 = "file:///ws/r25.cue"
+  let _ = did_open(
+    srv1, u25, 1, "package p\nobj: { port: 80 }\nres: { for item in [obj] { x: item.port } }\n",
+  )
+  expect_err(srv1, 2, u25, 1, 7, "listen", "unresolved selector")
+
+  let srv2 = @lsp.LspServer::new()
+  init_server(srv2, root_uri="file:///ws")
+  let u26 = "file:///ws/r26.cue"
+  let _ = did_open(
+    srv2, u26, 1, "package p\nobj: { port: 80 }\nx: [for item in [obj] { item.port }]\n",
+  )
+  expect_err(srv2, 3, u26, 1, 7, "listen", "unresolved selector")
+
+  let srv3 = @lsp.LspServer::new()
+  init_server(srv3, root_uri="file:///ws")
+  let u27 = "file:///ws/r27.cue"
+  let _ = did_open(
+    srv3, u27, 1, "package p\nobj: { port: 80 }\nx: [for item in [obj] { item[\"port\"] }]\n",
+  )
+  expect_err(srv3, 4, u27, 1, 7, "listen", "string index")
+
+  // R29: pre-edit and post-edit `&` field unification must NOT split constraints
+  let srv4 = @lsp.LspServer::new()
+  init_server(srv4, root_uri="file:///ws")
+  let u29a = "file:///ws/r29a.cue"
+  let _ = did_open(
+    srv4, u29a, 1, "package p\nobj: { port: 80 }\na: obj & { port: int }\n",
+  )
+  expect_err(srv4, 5, u29a, 1, 7, "xyz", "unified")
+
+  let srv5 = @lsp.LspServer::new()
+  init_server(srv5, root_uri="file:///ws")
+  let u29b = "file:///ws/r29b.cue"
+  let _ = did_open(
+    srv5, u29b, 1, "package p\nobj: { port: 80 }\na: obj & { xyz: int }\n",
+  )
+  expect_err(srv5, 6, u29b, 1, 7, "xyz", "unified")
+
+  // R32 & R33: string field risk propagates across ancestor/child packages (both oldName and newName)
+  let mem32 = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/str32@v0\"\n"),
+    ("/ws/a.cue", "package p\nport: int\n"),
+    ("/ws/sub/b.cue", "package p\n\"port\": 80\nx: port\n"),
+  ])
+  let srv32 = @lsp.LspServer::new(
+    fs=mem32.to_module_fs(),
+    root_uri="file:///ws",
+  )
+  init_server(srv32, root_uri="file:///ws")
+  let _ = did_open(srv32, "file:///ws/a.cue", 1, "package p\nport: int\n")
+  expect_err(
+    srv32, 7, "file:///ws/a.cue", 1, 0, "newport", "quoted string label",
+  )
+
+  let mem33 = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/str33@v0\"\n"),
+    ("/ws/a.cue", "package p\nport: int\n"),
+    ("/ws/sub/b.cue", "package p\n\"newport\": 80\n"),
+  ])
+  let srv33 = @lsp.LspServer::new(
+    fs=mem33.to_module_fs(),
+    root_uri="file:///ws",
+  )
+  init_server(srv33, root_uri="file:///ws")
+  let _ = did_open(srv33, "file:///ws/a.cue", 1, "package p\nport: int\n")
+  expect_err(
+    srv33, 8, "file:///ws/a.cue", 1, 0, "newport", "quoted string label",
+  )
+
+  // R34: recording ModuleFs proves ZERO unauthorized FS calls on illegal imports,
+  // and unresolved non-stdlib imports stay opaque (NOT treated as stdlib)
+  let fs_calls : Array[String] = []
+  let rec_fs : @modsys.ModuleFs = {
+    read_file: fn(path, _max) {
+      let np = @lsp.mod_normalize_path(path)
+      fs_calls.push("read:\{path}->\{np}")
+      if np == "/ws/cue.mod/module.cue" {
+        Ok("module: \"example.com/r34@v0\"\n")
+      } else {
+        Err(@modsys.FsError::NotFound(np))
+      }
+    },
+    list_dir: fn(path, _max) {
+      let np = @lsp.mod_normalize_path(path)
+      fs_calls.push("list:\{path}->\{np}")
+      if np == "/ws" {
+        Ok(["cue.mod", "app"])
+      } else if np == "/ws/cue.mod" {
+        Ok(["module.cue"])
+      } else if np == "/ws/app" {
+        Ok(["bad.cue"])
+      } else {
+        Err(@modsys.FsError::NotFound(np))
+      }
+    },
+    path_kind: fn(path) {
+      let np = @lsp.mod_normalize_path(path)
+      fs_calls.push("kind:\{path}->\{np}")
+      if np == "/ws" ||
+        np == "/ws/cue.mod" ||
+        np == "/ws/cue.mod/pkg" ||
+        np == "/ws/app" {
+        Ok(Dir)
+      } else if np == "/ws/cue.mod/module.cue" || np == "/ws/app/bad.cue" {
+        Ok(File)
+      } else {
+        Ok(Missing)
+      }
+    },
+  }
+  let srv34 = @lsp.LspServer::new(fs=rec_fs, root_uri="file:///ws")
+  init_server(srv34, root_uri="file:///ws")
+  let bad_src = "package app\nimport bad \"example.com/r34/../../outside\"\nimport win \"a\\\\b\"\nimport q \"strings:bad\"\nimport cm \"cue.mod/pkg/x\"\nport: 1\n"
+  let _ = did_open(srv34, "file:///ws/app/bad.cue", 1, bad_src)
+  expect_err(
+    srv34, 9, "file:///ws/app/bad.cue", 5, 0, "port2", "incomplete workspace",
+  )
+  for entry in fs_calls {
+    assert_true(
+      !entry.contains("outside") &&
+      !entry.contains("..") &&
+      !entry.contains("\\") &&
+      !entry.contains("strings") &&
+      !entry.contains("/cue.mod/pkg/x"),
+    )
+  }
+
+  // Unresolved non-stdlib external import must NOT be classified as stdlib
+  let ext_src = "package app\nimport ext \"example.com/missing/pkg\"\na: ext & { port: 1 }\n"
+  let mem34b = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/r34b@v0\"\n"),
+    ("/ws/app/ext.cue", ext_src),
+  ])
+  let srv34b = @lsp.LspServer::new(
+    fs=mem34b.to_module_fs(),
+    root_uri="file:///ws",
+  )
+  init_server(srv34b, root_uri="file:///ws")
+  let _ = did_open(srv34b, "file:///ws/app/ext.cue", 1, ext_src)
+  expect_err(srv34b, 10, "file:///ws/app/ext.cue", 2, 11, "port2", "opaque")
+
+  // R35: max_output_bytes == 0 rejects non-empty rename (while allowing same-name no-op),
+  // and tiny positive budget rejects with explicit `max_output_bytes` reason
+  let zero_srv = @lsp.LspServer::new(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 0,
+  })
+  init_server(zero_srv, root_uri="file:///ws")
+  let u35 = "file:///ws/r35.cue"
+  let _ = did_open(zero_srv, u35, 1, "package p\na: 1\n")
+  expect_err(zero_srv, 11, u35, 1, 0, "b", "max_output_bytes")
+
+  let noop_r35 = parse_json_ok(
+    zero_srv.handle_json(
+      make_req(
+        12,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(u35))])),
+          ("position", lsp_pos(1, 0)),
+          ("newName", JString("a")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_true(noop_r35.get("result") is Some(_))
+
+  let tiny_srv = @lsp.LspServer::new(limits={
+    ..@eval.EvalLimits::default(),
+    max_output_bytes: 120,
+  })
+  init_server(tiny_srv, root_uri="file:///ws")
+  let _ = did_open(tiny_srv, u35, 1, "package p\na: 1\n")
+  expect_err(tiny_srv, 13, u35, 1, 0, "b", "max_output_bytes")
+}
+
+///|
+test "lsp redteam R37 & R39: list-element `&` unification & modsys-equivalent cue.mod/{pkg,gen,usr} resolution" {
+  let expect_err_code = fn(
+    srv : @lsp.LspServer,
+    id : Int32,
+    uri : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+    needle : String,
+  ) raise {
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      resp.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+    let msg = resp
+      .get("error")
+      .unwrap()
+      .get("message")
+      .unwrap()
+      .as_string()
+      .unwrap()
+    if !msg.contains(needle) {
+      fail("id=\{id} expected '\{needle}' in '\{msg}'")
+    }
+  }
+
+  // R37: `&` unification inside list elements must reject BOTH pre-edit and post-edit collisions
+  let srv37a = @lsp.LspServer::new()
+  init_server(srv37a, root_uri="file:///ws")
+  let u37a = "file:///ws/r37a.cue"
+  let _ = did_open(
+    srv37a, u37a, 1, "package p\nobj: { port: 80 }\na: [obj & { port: int }]\n",
+  )
+  expect_err_code(srv37a, 2, u37a, 1, 7, "newport", "unified")
+
+  let srv37b = @lsp.LspServer::new()
+  init_server(srv37b, root_uri="file:///ws")
+  let u37b = "file:///ws/r37b.cue"
+  let _ = did_open(
+    srv37b, u37b, 1, "package p\nobj: { port: 80 }\na: [obj & { newport: int }]\n",
+  )
+  expect_err_code(srv37b, 3, u37b, 1, 7, "newport", "unified")
+
+  // R39a: cue.mod/{pkg,gen,usr} buckets resolve `lib.obj.port` cleanly (and reject as outside-workspace, NOT unresolved!)
+  for bucket in ["pkg", "gen", "usr"] {
+    let mem = @modsys.MemoryFs::from_files([
+      ("/ws/cue.mod/module.cue", "module: \"example.com/r39@v0\"\n"),
+      (
+        "/ws/cue.mod/\{bucket}/example.com/lib/lib.cue",
+        "package lib\nobj: { port: 80 }\n",
+      ),
+      (
+        "/ws/app/main.cue", "package app\nimport \"example.com/lib\"\nx: lib.obj.port\n",
+      ),
+    ])
+    let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+    init_server(srv, root_uri="file:///ws")
+    let main_src = "package app\nimport \"example.com/lib\"\nx: lib.obj.port\n"
+    let _ = did_open(srv, "file:///ws/app/main.cue", 1, main_src)
+    expect_err_code(
+      srv, 4, "file:///ws/app/main.cue", 2, 11, "p2", "outside workspace root",
+    )
+  }
+
+  // R39b: Same-module local path missing on disk falls back to cue.mod/gen/example.com/r39fb/sub
+  let mem_fb = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/r39fb@v0\"\n"),
+    (
+      "/ws/cue.mod/gen/example.com/r39fb/sub/sub.cue", "package sub\nobj: { port: 80 }\n",
+    ),
+    (
+      "/ws/app/main.cue", "package app\nimport \"example.com/r39fb/sub\"\nx: sub.obj.port\n",
+    ),
+  ])
+  let srv_fb = @lsp.LspServer::new(
+    fs=mem_fb.to_module_fs(),
+    root_uri="file:///ws",
+  )
+  init_server(srv_fb, root_uri="file:///ws")
+  let fb_src = "package app\nimport \"example.com/r39fb/sub\"\nx: sub.obj.port\n"
+  let _ = did_open(srv_fb, "file:///ws/app/main.cue", 1, fb_src)
+  expect_err_code(
+    srv_fb, 5, "file:///ws/app/main.cue", 2, 11, "p2", "outside workspace root",
+  )
+
+  // R39c: Per-segment symlink check halts BEFORE probing deeper child segments or list_dir
+  let calls39 : Array[String] = []
+  let sym_fs : @modsys.ModuleFs = {
+    read_file: fn(path, _max) {
+      let np = @lsp.mod_normalize_path(path)
+      calls39.push("read:\{np}")
+      if np == "/ws/cue.mod/module.cue" {
+        Ok("module: \"example.com/r39sym@v0\"\n")
+      } else {
+        Err(@modsys.FsError::NotFound(np))
+      }
+    },
+    list_dir: fn(path, _max) {
+      let np = @lsp.mod_normalize_path(path)
+      calls39.push("list:\{np}")
+      if np == "/ws" {
+        Ok(["cue.mod", "app"])
+      } else if np == "/ws/cue.mod" {
+        Ok(["module.cue", "pkg"])
+      } else if np == "/ws/app" {
+        Ok(["main.cue"])
+      } else {
+        Err(@modsys.FsError::NotFound(np))
+      }
+    },
+    path_kind: fn(path) {
+      let np = @lsp.mod_normalize_path(path)
+      calls39.push("kind:\{np}")
+      if np == "/ws" ||
+        np == "/ws/cue.mod" ||
+        np == "/ws/cue.mod/pkg" ||
+        np == "/ws/app" {
+        Ok(Dir)
+      } else if np == "/ws/cue.mod/pkg/example.com" {
+        Ok(SymlinkOrSpecial)
+      } else if np == "/ws/cue.mod/module.cue" || np == "/ws/app/main.cue" {
+        Ok(File)
+      } else {
+        Ok(Missing)
+      }
+    },
+  }
+  let srv_sym = @lsp.LspServer::new(fs=sym_fs, root_uri="file:///ws")
+  init_server(srv_sym, root_uri="file:///ws")
+  let sym_src = "package app\nimport \"example.com/lib\"\nport: 1\n"
+  let _ = did_open(srv_sym, "file:///ws/app/main.cue", 1, sym_src)
+  calls39.clear()
+  expect_err_code(
+    srv_sym, 6, "file:///ws/app/main.cue", 2, 0, "p2", "incomplete workspace",
+  )
+  assert_true(calls39.contains("kind:/ws/cue.mod/pkg"))
+  assert_true(calls39.contains("kind:/ws/cue.mod/pkg/example.com"))
+  for c in calls39 {
+    assert_true(
+      !c.contains("/example.com/lib") &&
+      !c.has_prefix("list:/ws/cue.mod/pkg/example.com"),
+    )
+  }
+}
+
+///|
+test "lsp redteam R40 & R41: nested ref conjunctions/embeds & order-independent visited keys" {
+  let expect_err_code = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+    needle : String,
+  ) raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      resp.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+    let msg = resp
+      .get("error")
+      .unwrap()
+      .get("message")
+      .unwrap()
+      .as_string()
+      .unwrap()
+    if !msg.contains(needle) {
+      fail("id=\{id} expected '\{needle}' in '\{msg}'")
+    }
+  }
+
+  // R40a: Nested reference through `base: { cfg: obj }` in list-element conjunction (old-name split)
+  expect_err_code(
+    2, "file:///ws/r40a.cue", "package p\nobj: { port: 80 }\nbase: { cfg: obj }\na: [base & { cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R40b: Nested reference through `base: { cfg: obj }` in list-element conjunction (new-name merge)
+  expect_err_code(
+    3, "file:///ws/r40b.cue", "package p\nobj: { port: 80 }\nbase: { cfg: obj }\na: [base & { cfg: { newport: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R40c: Nested reference through `Embed` (`base`) combined with `cfg: { port: int }`
+  expect_err_code(
+    4, "file:///ws/r40c.cue", "package p\nobj: { port: 80 }\nbase: { cfg: obj }\nx: {\n\tbase\n\tcfg: { port: int }\n}\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R40d: Negative control — disjoint sibling field in `base & { other: 1 }` MUST still allow safe rename
+  let srv40d = @lsp.LspServer::new()
+  init_server(srv40d, root_uri="file:///ws")
+  let u40d = "file:///ws/r40d.cue"
+  let src40d = "package p\nobj: { port: 80 }\nbase: { cfg: obj }\na: [base & { other: 1 }]\n"
+  let _ = did_open(srv40d, u40d, 1, src40d)
+  let resp40d = parse_json_ok(
+    srv40d.handle_json(
+      make_req(
+        5,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(u40d))])),
+          ("position", lsp_pos(1, 7)),
+          ("newName", JString("newport")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_true(resp40d.get("result") is Some(_))
+
+  // R41a: List order `[other, port]` MUST reject `obj.cfg.port -> newport`
+  expect_err_code(
+    6, "file:///ws/r41a.cue", "package p\nobj: { cfg: { port: 80 } }\na: [\n\tobj & { cfg: { other: 3 } },\n\tobj & { cfg: { port: int } },\n]\n",
+    1, 14, "newport", "unified",
+  )
+
+  // R41b: Reversed list order `[port, other]` MUST agree with `[other, port]`
+  expect_err_code(
+    7, "file:///ws/r41b.cue", "package p\nobj: { cfg: { port: 80 } }\na: [\n\tobj & { cfg: { port: int } },\n\tobj & { cfg: { other: 3 } },\n]\n",
+    1, 14, "newport", "unified",
+  )
+
+  // R41c & R41d: Both orders with new-name collision MUST reject cleanly
+  expect_err_code(
+    8, "file:///ws/r41c.cue", "package p\nobj: { cfg: { port: 80 } }\na: [\n\tobj & { cfg: { other: 3 } },\n\tobj & { cfg: { newport: int } },\n]\n",
+    1, 14, "newport", "unified",
+  )
+  expect_err_code(
+    9, "file:///ws/r41d.cue", "package p\nobj: { cfg: { port: 80 } }\na: [\n\tobj & { cfg: { newport: int } },\n\tobj & { cfg: { other: 3 } },\n]\n",
+    1, 14, "newport", "unified",
+  )
+}
+
+///|
+test "lsp redteam R43 & R44: StringLit middle-layer unification & nested list corresponding-element unification" {
+  let expect_err_code = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+    needle : String,
+  ) raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      resp.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+    let msg = resp
+      .get("error")
+      .unwrap()
+      .get("message")
+      .unwrap()
+      .as_string()
+      .unwrap()
+    if !msg.contains(needle) {
+      fail("id=\{id} expected '\{needle}' in '\{msg}'")
+    }
+  }
+
+  let rename_and_eval = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+  ) -> String raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    let res = match resp.get("result") {
+      Some(r) => r
+      None => {
+        let emsg = resp
+          .get("error")
+          .unwrap()
+          .get("message")
+          .unwrap()
+          .as_string()
+          .unwrap()
+        fail("id=\{id} unexpected rename error: \{emsg}")
+      }
+    }
+    let after = adv_verify_workspace_edit_parses(Map([(uri, src)]), res, false)
+    after.get(uri).unwrap()
+  }
+
+  // R43a: cfg + "cfg" old-name split
+  expect_err_code(
+    2, "file:///ws/r43a.cue", "package p\nobj: { port: 80 }\nbase: { cfg: obj }\na: [base & { \"cfg\": { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R43b: "cfg" + cfg old-name split
+  expect_err_code(
+    3, "file:///ws/r43b.cue", "package p\nobj: { port: 80 }\nbase: { \"cfg\": obj }\na: [base & { cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R43c: "cfg" + "cfg" old-name split
+  expect_err_code(
+    4, "file:///ws/r43c.cue", "package p\nobj: { port: 80 }\nbase: { \"cfg\": obj }\na: [base & { \"cfg\": { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R43d: cfg + "cfg" new-name merge
+  expect_err_code(
+    5, "file:///ws/r43d.cue", "package p\nobj: { port: 80 }\nbase: { cfg: obj }\na: [base & { \"cfg\": { newport: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R43e: "cfg" + "cfg" new-name merge
+  expect_err_code(
+    6, "file:///ws/r43e.cue", "package p\nobj: { port: 80 }\nbase: { \"cfg\": obj }\na: [base & { \"cfg\": { newport: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R43f: Same-struct `cfg: obj` and `"cfg": { port: int }`
+  expect_err_code(
+    7, "file:///ws/r43f.cue", "package p\nobj: { port: 80 }\ncfg: obj\n\"cfg\": { port: int }\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R43g: Negative control — `"cfg"` + `"cfg"` with disjoint inner field `other: 1` MUST succeed & preserve eval
+  let updated43g = rename_and_eval(
+    8, "file:///ws/r43g.cue", "package p\nobj: { port: 80 }\nbase: { \"cfg\": obj }\na: [base & { \"cfg\": { other: 1 } }]\n",
+    1, 7, "newport",
+  )
+  let j43g = match @codec.export_json([updated43g]) {
+    Ok(s) => s
+    Err(_) => fail("eval R43g failed")
+  }
+  assert_true(
+    j43g.contains("\"newport\":80") &&
+    j43g.contains("\"other\":1") &&
+    !j43g.contains("\"port\""),
+  )
+
+  // R44a: Nested fixed list old-name split (`base: { cfg: [obj] }`, `a: [base & { cfg: [{ port: int }] }]`)
+  expect_err_code(
+    9, "file:///ws/r44a.cue", "package p\nobj: { port: 80 }\nbase: { cfg: [obj] }\na: [base & { cfg: [{ port: int }] }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R44b: Nested fixed list new-name merge (`[{ newport: int }]`)
+  expect_err_code(
+    10, "file:///ws/r44b.cue", "package p\nobj: { port: 80 }\nbase: { cfg: [obj] }\na: [base & { cfg: [{ newport: int }] }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R44c: Nested list-of-lists, top-level list `&`, open list ellipsis, and opaque comprehension list MUST all reject
+  expect_err_code(
+    11, "file:///ws/r44c1.cue", "package p\nobj: { port: 80 }\nbase: { cfg: [[obj]] }\na: [base & { cfg: [[{ port: int }]] }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    12, "file:///ws/r44c2.cue", "package p\nobj: { port: 80 }\na: [obj] & [{ port: int }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    13, "file:///ws/r44c3.cue", "package p\nobj: { port: 80 }\nbase: { cfg: [obj] }\na: [base & { cfg: [...{ port: int }] }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    14, "file:///ws/r44c4.cue", "package p\nxs: [1]\nobj: { port: 80 }\nbase: { cfg: [obj] }\na: [base & { cfg: [for _ in xs { port: int }] }]\n",
+    2, 7, "newport", "unified",
+  )
+
+  // R44d: No-conflict list element (`[{ other: 1 }]`) MUST succeed & preserve eval
+  let updated44d = rename_and_eval(
+    15, "file:///ws/r44d.cue", "package p\nobj: { port: 80 }\nbase: { cfg: [obj] }\na: [base & { cfg: [{ other: 1 }] }]\n",
+    1, 7, "newport",
+  )
+  let j44d = match @codec.export_json([updated44d]) {
+    Ok(s) => s
+    Err(_) => fail("eval R44d failed")
+  }
+  assert_true(
+    j44d.contains("\"newport\":80") &&
+    j44d.contains("\"other\":1") &&
+    !j44d.contains("\"port\""),
+  )
+
+  // R44e: Independent indices `[obj0, obj1]` vs `[{ other: 1 }, { port: int }]`:
+  //   index 0 (`obj0.port -> p0`) MUST succeed and NOT touch `obj1.port`;
+  //   index 1 (`obj1.port -> p1`) MUST reject (`-32803`).
+  let src44e = "package p\nobj0: { port: 80 }\nobj1: { port: 90 }\nbase: { cfg: [obj0, obj1] }\na: [base & { cfg: [{ other: 1 }, { port: int }] }]\n"
+  let updated44e = rename_and_eval(
+    16, "file:///ws/r44e.cue", src44e, 1, 8, "p0",
+  )
+  assert_true(
+    updated44e.contains("obj0: { p0: 80 }") &&
+    updated44e.contains("obj1: { port: 90 }"),
+  )
+  let j44e = match @codec.export_json([updated44e]) {
+    Ok(s) => s
+    Err(_) => fail("eval R44e failed")
+  }
+  assert_true(
+    j44e.contains("\"p0\":80") &&
+    j44e.contains("\"other\":1") &&
+    j44e.contains("\"port\":90"),
+  )
+  expect_err_code(17, "file:///ws/r44e.cue", src44e, 2, 8, "p1", "unified")
+}
+
+///|
+test "lsp redteam R45 & R46: repeated regular-field implicit unification & comprehension target sources" {
+  let expect_err_code = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+    needle : String,
+  ) raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      resp.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+    let msg = resp
+      .get("error")
+      .unwrap()
+      .get("message")
+      .unwrap()
+      .as_string()
+      .unwrap()
+    if !msg.contains(needle) {
+      fail("id=\{id} expected '\{needle}' in '\{msg}'")
+    }
+  }
+
+  let rename_and_eval = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+  ) -> String raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    let res = match resp.get("result") {
+      Some(r) => r
+      None => {
+        let emsg = resp
+          .get("error")
+          .unwrap()
+          .get("message")
+          .unwrap()
+          .as_string()
+          .unwrap()
+        fail("id=\{id} unexpected rename error: \{emsg}")
+      }
+    }
+    let after = adv_verify_workspace_edit_parses(Map([(uri, src)]), res, false)
+    after.get(uri).unwrap()
+  }
+
+  // R45a: Fixed list + open list repeated declarations (both orders + new-name collision)
+  expect_err_code(
+    2, "file:///ws/r45a1.cue", "package p\nobj: { port: 80 }\na: [obj]\na: [...{ port: int }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    3, "file:///ws/r45a2.cue", "package p\nobj: { port: 80 }\na: [...{ port: int }]\na: [obj]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    4, "file:///ws/r45a3.cue", "package p\nobj: { port: 80 }\na: [obj]\na: [...{ newport: int }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R45b: List via identifier reference + fixed list repeated declarations (old & new name)
+  expect_err_code(
+    5, "file:///ws/r45b1.cue", "package p\nobj: { port: 80 }\nitems: [obj]\na: items\na: [{ port: int }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    6, "file:///ws/r45b2.cue", "package p\nobj: { port: 80 }\nitems: [obj]\na: items\na: [{ newport: int }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R45c: Struct ref + struct literal repeated declarations (both orders + new-name collision)
+  expect_err_code(
+    7, "file:///ws/r45c1.cue", "package p\nobj: { port: 80 }\na: obj\na: { port: int }\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    8, "file:///ws/r45c2.cue", "package p\nobj: { port: 80 }\na: { port: int }\na: obj\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    9, "file:///ws/r45c3.cue", "package p\nobj: { port: 80 }\na: obj\na: { newport: int }\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R45d: Direct repeated struct literals sharing one binding MUST still rename BOTH together
+  let updated45d = rename_and_eval(
+    10, "file:///ws/r45d.cue", "package p\na: { port: 80 }\na: { port: int }\n",
+    1, 5, "newport",
+  )
+  assert_true(
+    updated45d.contains("a: { newport: 80 }") &&
+    updated45d.contains("a: { newport: int }"),
+  )
+  let j45d = match @codec.export_json([updated45d]) {
+    Ok(s) => s
+    Err(_) => fail("eval R45d failed")
+  }
+  assert_true(j45d.contains("\"newport\":80") && !j45d.contains("\"port\""))
+
+  // R45e: Disjoint repeated declarations negative controls MUST succeed & preserve eval
+  let updated45e1 = rename_and_eval(
+    11, "file:///ws/r45e1.cue", "package p\nobj: { port: 80 }\na: obj\na: { other: 1 }\n",
+    1, 7, "newport",
+  )
+  let j45e1 = match @codec.export_json([updated45e1]) {
+    Ok(s) => s
+    Err(_) => fail("eval R45e1 failed")
+  }
+  assert_true(
+    j45e1.contains("\"newport\":80") &&
+    j45e1.contains("\"other\":1") &&
+    !j45e1.contains("\"port\""),
+  )
+  let updated45e2 = rename_and_eval(
+    12, "file:///ws/r45e2.cue", "package p\nobj: { port: 80 }\na: [obj]\na: [{ other: 1 }]\n",
+    1, 7, "newport",
+  )
+  let j45e2 = match @codec.export_json([updated45e2]) {
+    Ok(s) => s
+    Err(_) => fail("eval R45e2 failed")
+  }
+  assert_true(
+    j45e2.contains("\"newport\":80") &&
+    j45e2.contains("\"other\":1") &&
+    !j45e2.contains("\"port\""),
+  )
+
+  // R46a-c: Comprehension list supplying target object (both `&` sides + new-name collision)
+  expect_err_code(
+    13, "file:///ws/r46a.cue", "package p\nxs: [1]\nobj: { port: 80 }\na: [for _ in xs { obj }] & [{ port: int }]\n",
+    2, 7, "newport", "unified",
+  )
+  expect_err_code(
+    14, "file:///ws/r46b.cue", "package p\nxs: [1]\nobj: { port: 80 }\na: [{ port: int }] & [for _ in xs { obj }]\n",
+    2, 7, "newport", "unified",
+  )
+  expect_err_code(
+    15, "file:///ws/r46c.cue", "package p\nxs: [1]\nobj: { port: 80 }\na: [for _ in xs { obj }] & [{ newport: int }]\n",
+    2, 7, "newport", "unified",
+  )
+
+  // R46d: Nested field comprehension list + repeated comprehension list field
+  expect_err_code(
+    16, "file:///ws/r46d1.cue", "package p\nxs: [1]\nobj: { port: 80 }\nbase: { cfg: [for _ in xs { obj }] }\na: [base & { cfg: [{ port: int }] }]\n",
+    2, 7, "newport", "unified",
+  )
+  expect_err_code(
+    17, "file:///ws/r46d2.cue", "package p\nxs: [1]\nobj: { port: 80 }\na: [for _ in xs { obj }]\na: [{ port: int }]\n",
+    2, 7, "newport", "unified",
+  )
+
+  // R46e: Iterator-forwarded comprehension `[for x in xs { x }] & [{ port: int }]`
+  expect_err_code(
+    18, "file:///ws/r46e.cue", "package p\nobj: { port: 80 }\nxs: [obj]\na: [for x in xs { x }] & [{ port: int }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R46f: Negative controls — unrelated sibling & standalone non-unified comprehension MUST succeed
+  let updated46f1 = rename_and_eval(
+    19, "file:///ws/r46f1.cue", "package p\nxs: [1]\nother: { port: 90 }\nobj: { port: 80 }\na: [for _ in xs { obj }] & [{ port: int }]\n",
+    2, 9, "otherport",
+  )
+  let j46f1 = match @codec.export_json([updated46f1]) {
+    Ok(s) => s
+    Err(_) => fail("eval R46f1 failed")
+  }
+  assert_true(
+    j46f1.contains("\"otherport\":90") && j46f1.contains("\"port\":80"),
+  )
+  let updated46f2 = rename_and_eval(
+    20, "file:///ws/r46f2.cue", "package p\nxs: [1]\nobj: { port: 80 }\na: [for _ in xs { obj }]\n",
+    2, 7, "newport",
+  )
+  let j46f2 = match @codec.export_json([updated46f2]) {
+    Ok(s) => s
+    Err(_) => fail("eval R46f2 failed")
+  }
+  assert_true(j46f2.contains("\"newport\":80") && !j46f2.contains("\"port\""))
+}
+
+///|
+test "lsp redteam R47-R49: field shorthand repeated decls, wrapped comp vars & struct iteration" {
+  let expect_err_code = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+    needle : String,
+  ) raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      resp.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+    let msg = resp
+      .get("error")
+      .unwrap()
+      .get("message")
+      .unwrap()
+      .as_string()
+      .unwrap()
+    if !msg.contains(needle) {
+      fail("id=\{id} expected '\{needle}' in '\{msg}'")
+    }
+  }
+
+  let rename_and_eval = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+  ) -> String raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    let res = match resp.get("result") {
+      Some(r) => r
+      None => {
+        let emsg = resp
+          .get("error")
+          .unwrap()
+          .get("message")
+          .unwrap()
+          .as_string()
+          .unwrap()
+        fail("id=\{id} unexpected rename error: \{emsg}")
+      }
+    }
+    let after = adv_verify_workspace_edit_parses(Map([(uri, src)]), res, false)
+    after.get(uri).unwrap()
+  }
+
+  // R47a: Field shorthand repeated declaration (`a: obj; a: port: int`, swapped, newport)
+  expect_err_code(
+    2, "file:///ws/r47a1.cue", "package p\nobj: { port: 80 }\na: obj\na: port: int\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    3, "file:///ws/r47a2.cue", "package p\nobj: { port: 80 }\na: port: int\na: obj\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    4, "file:///ws/r47a3.cue", "package p\nobj: { port: 80 }\na: obj\na: newport: int\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R47b: Deep field shorthand (`a: obj; a: cfg: port: int` and `a: { cfg: obj }; a: cfg: port: int`)
+  expect_err_code(
+    5, "file:///ws/r47b1.cue", "package p\nobj: { cfg: { port: 80 } }\na: obj\na: cfg: port: int\n",
+    1, 14, "newport", "unified",
+  )
+  expect_err_code(
+    6, "file:///ws/r47b2.cue", "package p\nobj: { port: 80 }\na: { cfg: obj }\na: cfg: port: int\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R47c: Direct repeated same-binding shorthand (`a: { port: 80 }; a: port: int`) MUST rename both!
+  let updated47c = rename_and_eval(
+    7, "file:///ws/r47c.cue", "package p\na: { port: 80 }\na: port: int\n", 1, 5,
+    "newport",
+  )
+  assert_true(
+    updated47c.contains("a: { newport: 80 }") &&
+    updated47c.contains("a: newport: int"),
+  )
+  let j47c = match @codec.export_json([updated47c]) {
+    Ok(s) => s
+    Err(_) => fail("eval R47c failed")
+  }
+  assert_true(j47c.contains("\"newport\":80") && !j47c.contains("\"port\""))
+
+  // R47d: Disjoint shorthand negative control (`a: obj; a: other: 1`) MUST succeed & preserve eval
+  let updated47d = rename_and_eval(
+    8, "file:///ws/r47d.cue", "package p\nobj: { port: 80 }\na: obj\na: other: 1\n",
+    1, 7, "newport",
+  )
+  let j47d = match @codec.export_json([updated47d]) {
+    Ok(s) => s
+    Err(_) => fail("eval R47d failed")
+  }
+  assert_true(
+    j47d.contains("\"newport\":80") &&
+    j47d.contains("\"other\":1") &&
+    !j47d.contains("\"port\""),
+  )
+
+  // R48a-c: Comprehension body wrapping iteration variable (`{ cfg: x }`) both orders + newport
+  expect_err_code(
+    9, "file:///ws/r48a.cue", "package p\nobj: { port: 80 }\nxs: [obj]\na: [for x in xs { cfg: x }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    10, "file:///ws/r48b.cue", "package p\nobj: { port: 80 }\nxs: [obj]\na: [{ cfg: { port: int } }] & [for x in xs { cfg: x }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    11, "file:///ws/r48c.cue", "package p\nobj: { port: 80 }\nxs: [obj]\na: [for x in xs { cfg: x }] & [{ cfg: { newport: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R48d: Multi-level wrapper + comprehension `let` + struct comprehension `{ for x in xs { cfg: x } }`
+  expect_err_code(
+    12, "file:///ws/r48d1.cue", "package p\nobj: { port: 80 }\nxs: [obj]\na: [for x in xs, let y = x { outer: { inner: y } }] & [{ outer: { inner: { port: int } } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    13, "file:///ws/r48d2.cue", "package p\nobj: { port: 80 }\nxs: [obj]\na: { for x in xs { cfg: x } } & { cfg: { port: int } }\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R48e: Independent sibling field alongside wrapped comprehension MUST succeed
+  let updated48e = rename_and_eval(
+    14, "file:///ws/r48e.cue", "package p\nother: { port: 90 }\nobj: { port: 80 }\nxs: [obj]\na: [for x in xs { cfg: x }] & [{ cfg: { port: int } }]\n",
+    1, 9, "otherport",
+  )
+  let j48e = match @codec.export_json([updated48e]) {
+    Ok(s) => s
+    Err(_) => fail("eval R48e failed")
+  }
+  assert_true(j48e.contains("\"otherport\":90") && j48e.contains("\"port\":80"))
+
+  // R49a-b: Struct iteration source (`xs: { first: obj }`, both `&` orders + newport)
+  expect_err_code(
+    15, "file:///ws/r49a.cue", "package p\nobj: { port: 80 }\nxs: { first: obj }\na: [for x in xs { x }] & [{ port: int }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    16, "file:///ws/r49b1.cue", "package p\nobj: { port: 80 }\nxs: { first: obj }\na: [{ port: int }] & [for x in xs { x }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    17, "file:///ws/r49b2.cue", "package p\nobj: { port: 80 }\nxs: { first: obj }\na: [for x in xs { x }] & [{ newport: int }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R49c: String-labeled struct field + `for k, v in xs` wrapped body
+  expect_err_code(
+    18, "file:///ws/r49c1.cue", "package p\nobj: { port: 80 }\nxs: { \"first\": obj }\na: [for k, v in xs { v }] & [{ port: int }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    19, "file:///ws/r49c2.cue", "package p\nobj: { port: 80 }\nxs: { \"first\": obj }\na: [for k, v in xs { cfg: v }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R49d: Key-only loop (`for k, _ in xs`) negative control MUST succeed & preserve eval
+  let updated49d = rename_and_eval(
+    20, "file:///ws/r49d.cue", "package p\nobj: { port: 80 }\nxs: { first: obj }\na: [for k, _ in xs { label: k }] & [{ label: string }]\n",
+    1, 7, "newport",
+  )
+  let j49d = match @codec.export_json([updated49d]) {
+    Ok(s) => s
+    Err(_) => fail("eval R49d failed")
+  }
+  assert_true(
+    j49d.contains("\"newport\":80") &&
+    j49d.contains("\"label\":\"first\"") &&
+    !j49d.contains("\"port\""),
+  )
+
+  // R49e: Independent sibling alongside struct iteration MUST succeed
+  let updated49e = rename_and_eval(
+    21, "file:///ws/r49e.cue", "package p\nother: { port: 90 }\nobj: { port: 80 }\nxs: { first: obj }\na: [for k, v in xs { v }] & [{ port: int }]\n",
+    1, 9, "otherport",
+  )
+  let j49e = match @codec.export_json([updated49e]) {
+    Ok(s) => s
+    Err(_) => fail("eval R49e failed")
+  }
+  assert_true(j49e.contains("\"otherport\":90") && j49e.contains("\"port\":80"))
+}
+
+///|
+test "lsp redteam R50-R51: comprehension index expressions & string-key indexing" {
+  let expect_err_code = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+    needle : String,
+  ) raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      resp.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+    let msg = resp
+      .get("error")
+      .unwrap()
+      .get("message")
+      .unwrap()
+      .as_string()
+      .unwrap()
+    if !msg.contains(needle) {
+      fail("id=\{id} expected '\{needle}' in '\{msg}'")
+    }
+  }
+
+  let rename_and_eval = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+  ) -> String raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    let res = match resp.get("result") {
+      Some(r) => r
+      None => {
+        let emsg = resp
+          .get("error")
+          .unwrap()
+          .get("message")
+          .unwrap()
+          .as_string()
+          .unwrap()
+        fail("id=\{id} unexpected rename error: \{emsg}")
+      }
+    }
+    let after = adv_verify_workspace_edit_parses(Map([(uri, src)]), res, false)
+    after.get(uri).unwrap()
+  }
+
+  // R50a-b: `[x][0]` inside comprehension (`port` and `newport` collisions)
+  expect_err_code(
+    2, "file:///ws/r50a.cue", "package p\nobj: { port: 80 }\nxs: [obj]\na: [for x in xs { cfg: [x][0] }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    3, "file:///ws/r50b.cue", "package p\nobj: { port: 80 }\nxs: [obj]\na: [for x in xs { cfg: [x][0] }] & [{ cfg: { newport: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R50c-d: Nested list iteration `xs: [[obj]]; a: [for x in xs { cfg: x[0] }]` (`port` and `newport`)
+  expect_err_code(
+    4, "file:///ws/r50c.cue", "package p\nobj: { port: 80 }\nxs: [[obj]]\na: [for x in xs { cfg: x[0] }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    5, "file:///ws/r50d.cue", "package p\nobj: { port: 80 }\nxs: [[obj]]\na: [for x in xs { cfg: x[0] }] & [{ cfg: { newport: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R50e: Nested `for`, struct-held list iteration, comprehension-list indexing & dynamic index
+  expect_err_code(
+    6, "file:///ws/r50e1.cue", "package p\nobj: { port: 80 }\nxs: [[obj]]\na: [for x in xs for y in x { cfg: y }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    7, "file:///ws/r50e2.cue", "package p\nobj: { port: 80 }\nxs: { first: [obj] }\na: [for x in xs { cfg: x[0] }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    8, "file:///ws/r50e3.cue", "package p\nobj: { port: 80 }\nxs: [obj]\na: [for x in xs { x }][0] & { port: int }\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    9, "file:///ws/r50e4.cue", "package p\nobj: { port: 80 }\nxs: [obj]\ni: 0\na: xs[i] & { port: int }\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R50f: Negative controls MUST succeed and preserve eval
+  let updated50f1 = rename_and_eval(
+    10, "file:///ws/r50f1.cue", "package p\nother: { port: 90 }\nobj: { port: 80 }\nxs: [[obj]]\na: [for x in xs { cfg: x[0] }] & [{ cfg: { port: int } }]\n",
+    1, 9, "otherport",
+  )
+  let j50f1 = match @codec.export_json([updated50f1]) {
+    Ok(s) => s
+    Err(_) => fail("eval R50f1 failed")
+  }
+  assert_true(
+    j50f1.contains("\"otherport\":90") && j50f1.contains("\"port\":80"),
+  )
+  let updated50f2 = rename_and_eval(
+    11, "file:///ws/r50f2.cue", "package p\nother: { port: 90 }\nobj: { port: 80 }\nxs: [other, obj]\na: xs[1] & { port: int }\n",
+    1, 9, "otherport",
+  )
+  let j50f2 = match @codec.export_json([updated50f2]) {
+    Ok(s) => s
+    Err(_) => fail("eval R50f2 failed")
+  }
+  assert_true(
+    j50f2.contains("\"otherport\":90") && j50f2.contains("\"port\":80"),
+  )
+
+  // R51a-b: Static string index `x["first"]` (`port` and `newport` collisions)
+  expect_err_code(
+    12, "file:///ws/r51a.cue", "package p\nobj: { port: 80 }\nxs: [{ first: obj }]\na: [for x in xs { cfg: x[\"first\"] }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    13, "file:///ws/r51b.cue", "package p\nobj: { port: 80 }\nxs: [{ first: obj }]\na: [for x in xs { cfg: x[\"first\"] }] & [{ cfg: { newport: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R51c: String-labeled field, nested string index, parenthesized key & dynamic string key
+  expect_err_code(
+    14, "file:///ws/r51c1.cue", "package p\nobj: { port: 80 }\nxs: [{ \"first\": obj }]\na: [for x in xs { cfg: x[\"first\"] }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    15, "file:///ws/r51c2.cue", "package p\nobj: { port: 80 }\nxs: [{ \"first\": obj }]\na: [for x in xs { cfg: x.first }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    22, "file:///ws/r51c2b.cue", "package p\nobj: { port: 80 }\nxs: [{ first: obj }]\na: [for x in xs { cfg: x.\"first\" }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    16, "file:///ws/r51c3.cue", "package p\nobj: { port: 80 }\nxs: [{ \"first\": { \"second\": obj } }]\na: [for x in xs { cfg: x[\"first\"][\"second\"] }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    17, "file:///ws/r51c4.cue", "package p\nobj: { port: 80 }\nxs: [{ first: obj }]\na: [for x in xs { cfg: x[(\"first\")] }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    18, "file:///ws/r51c5.cue", "package p\nobj: { port: 80 }\nxs: [{ first: obj }]\nk: \"first\"\na: [for x in xs { cfg: x[k] }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R51d: Equivalence check with `x.first`
+  expect_err_code(
+    19, "file:///ws/r51d.cue", "package p\nobj: { port: 80 }\nxs: [{ first: obj }]\na: [for x in xs { cfg: x.first }] & [{ cfg: { port: int } }]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R51e: Negative controls (`other` in sibling field `second` and unrelated binding)
+  let updated51e1 = rename_and_eval(
+    20, "file:///ws/r51e1.cue", "package p\nother: { port: 90 }\nobj: { port: 80 }\nxs: [{ first: obj, second: other }]\na: [for x in xs { cfg: x[\"first\"] }] & [{ cfg: { port: int } }]\n",
+    1, 9, "otherport",
+  )
+  let j51e1 = match @codec.export_json([updated51e1]) {
+    Ok(s) => s
+    Err(_) => fail("eval R51e1 failed")
+  }
+  assert_true(
+    j51e1.contains("\"otherport\":90") && j51e1.contains("\"port\":80"),
+  )
+  let updated51e2 = rename_and_eval(
+    21, "file:///ws/r51e2.cue", "package p\nother: { port: 90 }\nobj: { port: 80 }\nxs: [{ first: obj }]\na: [for x in xs { cfg: x[\"first\"] }] & [{ cfg: { port: int } }]\n",
+    1, 9, "otherport",
+  )
+  let j51e2 = match @codec.export_json([updated51e2]) {
+    Ok(s) => s
+    Err(_) => fail("eval R51e2 failed")
+  }
+  assert_true(
+    j51e2.contains("\"otherport\":90") && j51e2.contains("\"port\":80"),
+  )
+}
+
+///|
+test "lsp redteam R52: shared base object across conjunction branches (B10)" {
+  let expect_err_code = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+    needle : String,
+  ) raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      resp.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+    let msg = resp
+      .get("error")
+      .unwrap()
+      .get("message")
+      .unwrap()
+      .as_string()
+      .unwrap()
+    if !msg.contains(needle) {
+      fail("id=\{id} expected '\{needle}' in '\{msg}'")
+    }
+  }
+
+  let rename_and_eval = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+  ) -> String raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    let res = match resp.get("result") {
+      Some(r) => r
+      None => {
+        let emsg = resp
+          .get("error")
+          .unwrap()
+          .get("message")
+          .unwrap()
+          .as_string()
+          .unwrap()
+        fail("id=\{id} unexpected rename error: \{emsg}")
+      }
+    }
+    let after = adv_verify_workspace_edit_parses(Map([(uri, src)]), res, false)
+    after.get(uri).unwrap()
+  }
+
+  // R52a-c: Shared base object (`xs.first & xs.second` & swapped) for `port` and `newport`
+  expect_err_code(
+    2, "file:///ws/r52a.cue", "package p\nobj: { port: 80 }\nxs: { first: obj, second: { port: int } }\na: xs.first & xs.second\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    3, "file:///ws/r52b.cue", "package p\nobj: { port: 80 }\nxs: { first: obj, second: { newport: int } }\na: xs.first & xs.second\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    4, "file:///ws/r52c1.cue", "package p\nobj: { port: 80 }\nxs: { first: obj, second: { port: int } }\na: xs.second & xs.first\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    5, "file:///ws/r52c2.cue", "package p\nobj: { port: 80 }\nxs: { first: obj, second: { newport: int } }\na: xs.second & xs.first\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R52d-e: String index & mixed selector/index across conjunction
+  expect_err_code(
+    6, "file:///ws/r52d1.cue", "package p\nobj: { port: 80 }\nxs: { first: obj, second: { port: int } }\na: xs[\"first\"] & xs[\"second\"]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    7, "file:///ws/r52d2.cue", "package p\nobj: { port: 80 }\nxs: { first: obj, second: { newport: int } }\na: xs[\"second\"] & xs[\"first\"]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    8, "file:///ws/r52e1.cue", "package p\nobj: { port: 80 }\nxs: { first: obj, second: { port: int } }\na: xs.first & xs[\"second\"]\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    9, "file:///ws/r52e2.cue", "package p\nobj: { port: 80 }\nxs: { first: obj, second: { port: int } }\na: xs[\"second\"] & xs.first\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R52f: Deeper shared base, repeated field decls, indirect base reuse & shared list index
+  expect_err_code(
+    10, "file:///ws/r52f1.cue", "package p\nobj: { port: 80 }\nxs: { group: { first: obj, second: { port: int } } }\na: xs.group.first & xs.group.second\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    11, "file:///ws/r52f2.cue", "package p\nobj: { port: 80 }\nxs: { group: { first: obj, second: { newport: int } } }\na: xs.group.first & xs.group.second\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    12, "file:///ws/r52f3.cue", "package p\nobj: { port: 80 }\nxs: { first: obj, second: { port: int } }\na: xs.first\na: xs.second\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    13, "file:///ws/r52f4.cue", "package p\nobj: { port: 80 }\nxs: { other: obj, group: { first: xs.other } }\na: xs.group.first & { port: int }\n",
+    1, 7, "newport", "unified",
+  )
+  expect_err_code(
+    14, "file:///ws/r52f5.cue", "package p\nobj: { port: 80 }\nxs: [obj, { port: int }]\na: xs[0] & xs[1]\n",
+    1, 7, "newport", "unified",
+  )
+
+  // R52g-h: Negative controls (`second: { other: 1 }` and `xs.first & xs.first`) MUST succeed & preserve eval
+  let updated52g = rename_and_eval(
+    15, "file:///ws/r52g.cue", "package p\nobj: { port: 80 }\nxs: { first: obj, second: { other: 1 } }\na: xs.first & xs.second\n",
+    1, 7, "newport",
+  )
+  let j52g = match @codec.export_json([updated52g]) {
+    Ok(s) => s
+    Err(_) => fail("eval R52g failed")
+  }
+  assert_true(
+    j52g.contains("\"newport\":80") &&
+    j52g.contains("\"other\":1") &&
+    !j52g.contains("\"port\""),
+  )
+
+  let updated52h = rename_and_eval(
+    16, "file:///ws/r52h.cue", "package p\nobj: { port: 80 }\nxs: { first: obj }\na: xs.first & xs.first\n",
+    1, 7, "newport",
+  )
+  let j52h = match @codec.export_json([updated52h]) {
+    Ok(s) => s
+    Err(_) => fail("eval R52h failed")
+  }
+  assert_true(j52h.contains("\"newport\":80") && !j52h.contains("\"port\""))
+
+  // R52i: Mutual cycle & 16-level diamond DAG resilience (must safely reject without hanging)
+  expect_err_code(
+    17, "file:///ws/r52i1.cue", "package p\na: b & { port: 80 }\nb: a\n", 1, 9, "newport",
+    "unified",
+  )
+  let dag = StringBuilder()
+  dag.write_string("package p\nc0: { port: 80 }\n")
+  for k in 1..<17 {
+    dag.write_string("c\{k}: c\{k - 1} & c\{k - 1}\n")
+  }
+  expect_err_code(
+    18,
+    "file:///ws/r52i2.cue",
+    dag.to_string(),
+    1,
+    6,
+    "newport",
+    "unification",
+  )
+}
+
+///|
+test "lsp redteam R53: dynamic-index self-recursion bounded & service recovery (B11)" {
+  let expect_err_code_on_srv = fn(
+    srv : @lsp.LspServer,
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+  ) raise {
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      resp.get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32803)),
+    )
+  }
+
+  let expect_err_fresh = fn(
+    id : Int32,
+    uri : String,
+    src : String,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+  ) raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    expect_err_code_on_srv(srv, id, uri, src, line, col, new_name)
+  }
+
+  // Repro 1: optional field self-recursion via dynamic index `xs[k]`
+  let srv_rec = @lsp.LspServer::new()
+  init_server(srv_rec, root_uri="file:///ws")
+  expect_err_code_on_srv(
+    srv_rec, 2, "file:///ws/r53_opt.cue", "package p\nobj: { port: 80 }\nk: \"first\"\nxs: { first: obj, second?: xs[k] }\na: xs[k] & { port: int }\n",
+    1, 7, "newport",
+  )
+
+  // Repro 6: same LspServer instance must remain healthy for subsequent valid renames
+  let ok_uri = "file:///ws/r53_ok.cue"
+  let ok_src = "package q\nobj: { port: 80 }\nx: obj.port\n"
+  let _ = did_open(srv_rec, ok_uri, 1, ok_src)
+  let ok_resp = parse_json_ok(
+    srv_rec.handle_json(
+      make_req(
+        3,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(ok_uri))])),
+          ("position", lsp_pos(1, 7)),
+          ("newName", JString("newport")),
+        ]),
+      ),
+    )[0],
+  )
+  let ok_res = match ok_resp.get("result") {
+    Some(r) => r
+    None => fail("R53 recovery rename failed after bounded dynamic recursion")
+  }
+  let after = adv_verify_workspace_edit_parses(
+    Map([(ok_uri, ok_src)]),
+    ok_res,
+    false,
+  )
+  let j_ok = match @codec.export_json([after.get(ok_uri).unwrap()]) {
+    Ok(s) => s
+    Err(_) => fail("eval R53 recovery failed")
+  }
+  assert_true(
+    j_ok.contains("\"newport\":80") &&
+    j_ok.contains("\"x\":80") &&
+    !j_ok.contains("\"port\""),
+  )
+
+  // Repro 2-5: regular, def, hidden, static control, and embed cycle via xs[k]
+  expect_err_fresh(
+    4, "file:///ws/r53_reg.cue", "package p\nobj: { port: 80 }\nk: \"first\"\nxs: { first: obj, second: xs[k] }\na: xs[k] & { port: int }\n",
+    1, 7, "newport",
+  )
+  expect_err_fresh(
+    5, "file:///ws/r53_def.cue", "package p\nobj: { port: 80 }\nk: \"first\"\nxs: { first: obj, #second: xs[k] }\na: xs[k] & { port: int }\n",
+    1, 7, "newport",
+  )
+  expect_err_fresh(
+    6, "file:///ws/r53_hid.cue", "package p\nobj: { port: 80 }\nk: \"first\"\nxs: { first: obj, _second: xs[k] }\na: xs[k] & { port: int }\n",
+    1, 7, "newport",
+  )
+  expect_err_fresh(
+    7, "file:///ws/r53_static.cue", "package p\nobj: { port: 80 }\nxs: { first: obj, second?: xs[\"first\"] }\na: xs[\"first\"] & { port: int }\n",
+    1, 7, "newport",
+  )
+  expect_err_fresh(
+    8, "file:///ws/r53_embed.cue", "package p\nobj: { port: 80 }\nk: \"first\"\nxs: { first: obj, second: { xs[k] } }\na: xs[k] & { port: int }\n",
+    1, 7, "newport",
+  )
 }

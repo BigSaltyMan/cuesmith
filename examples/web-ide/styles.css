@@ -501,6 +501,33 @@ body {
   padding: 8px;
 }
 
+.ide-rename-input {
+  width: 140px;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.ide-ws-search-bar {
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.ide-ws-query-input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.ide-ws-symbols-list:not(:empty) {
+  border-top: 1px solid var(--border);
+}
+
 .ide-inspector-pre {
   min-height: 120px;
   max-height: 180px;

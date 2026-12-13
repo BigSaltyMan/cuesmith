@@ -2192,6 +2192,432 @@ server: port: int & >=1 & <=65535
     ideGraphCopyBtnEl.dispatch("click");
     assert.ok(!copiedTexts[copiedTexts.length - 1].includes("STALE_DOT_CLOBBER"));
 
+    // 5i. Web IDE LSP 3.17 Rename sync barrier, stale response discard, atomic rollback, Workspace Symbols & Semantic Tokens
+    fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+    await drainIdeLspBootstrap();
+    if (findLastPending("dep_graph_workspace")) {
+      respondLast("dep_graph_workspace", {
+        ok: true,
+        format: "json",
+        graph: { module: "example.com/studio@v0", root: "example.com/studio/app", nodes: [], edges: [] },
+        node_files: {},
+      });
+      await flushMicrotasks();
+    }
+    const ideRenameInputEl = fakeDocument.getElementById("ide-rename-input");
+    const ideWsQueryEl = fakeDocument.getElementById("ide-ws-symbol-query");
+    const ideWsSymbolsListEl = fakeDocument.getElementById("ide-ws-symbols-list");
+
+    // Edit active main.cue and immediately switch tab to schema/service.cue BEFORE 180ms debounce fires,
+    // then click Rename: sync barrier must cancel debounce and full-sync modified content before prepareRename!
+    const editedMainContent = ideEditorEl.value.replace("8443", "9090");
+    ideEditorEl.value = editedMainContent;
+    ideEditorEl.dispatch("input");
+    const schemaTabForRename = fakeDocument
+      .getElementById("ide-file-tabs")
+      .children.find((b) => String(b.textContent || "").startsWith("schema/service.cue"));
+    assert.ok(schemaTabForRename, "expected schema/service.cue tab");
+    schemaTabForRename.dispatch("click");
+    await flushMicrotasks();
+    respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
+    await flushMicrotasks();
+
+    ideEditorEl.selectionStart = 0;
+    ideEditorEl.selectionEnd = 0;
+    ideRenameInputEl.value = "#AppSvc";
+    fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+    await flushMicrotasks();
+
+    // Sync barrier must trigger lsp_reset containing the unsynced edit to main.cue!
+    const resetBeforeRename = findLastPending("lsp_reset");
+    assert.ok(resetBeforeRename, "sync barrier must reset LSP with dirty modified workspace");
+    const syncedMainFile = JSON.parse(resetBeforeRename.msg.payload.files ? JSON.stringify(resetBeforeRename.msg.payload.files) : resetBeforeRename.msg.payload.files_json || "[]")
+      .find((f) => f.path === "/workspace/app/main.cue");
+    assert.ok(syncedMainFile && syncedMainFile.content.includes("9090"), "sync barrier must flush edited main.cue");
+    respondLast("lsp_reset", { ok: true, root_uri: "file:///workspace", file_count: 4 });
+    await flushMicrotasks();
+    let syncStep = 0;
+    const syncedVersions = {};
+    while (findLastPending("lsp_handle_message")) {
+      const pending = findLastPending("lsp_handle_message");
+      const peekReq = JSON.parse(pending.msg.payload.jsonMsg);
+      if (peekReq.method === "textDocument/prepareRename") {
+        break;
+      }
+      syncStep += 1;
+      assert.ok(syncStep <= 20, "unexpected loop during rename sync barrier");
+      respondLastLsp((req) => {
+        if (req.method === "initialize") {
+          assert.equal(req.params.capabilities.textDocument.rename.prepareSupport, true);
+          assert.equal(req.params.capabilities.workspace.workspaceEdit.documentChanges, true);
+          return {
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              capabilities: {
+                semanticTokensProvider: {
+                  legend: { tokenTypes: ["namespace", "type"], tokenModifiers: ["declaration", "definition"] },
+                },
+              },
+            },
+          };
+        }
+        if (req.method === "initialized") return [];
+        if (req.method === "textDocument/didOpen") {
+          syncedVersions[req.params.textDocument.uri] = req.params.textDocument.version;
+          return {
+            jsonrpc: "2.0",
+            method: "textDocument/publishDiagnostics",
+            params: { uri: req.params.textDocument.uri, diagnostics: [] },
+          };
+        }
+        if (req.method === "textDocument/documentSymbol") {
+          return { jsonrpc: "2.0", id: req.id, result: [] };
+        }
+        return [];
+      });
+      await flushMicrotasks();
+    }
+
+    // Respond prepareRename + atomic multi-file rename (first test rollback on version mismatch!)
+    const prepReq = respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/prepareRename");
+      return {
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { range: { start: { line: 5, character: 0 }, end: { line: 5, character: 8 } }, placeholder: "#Service" },
+      };
+    });
+    assert.equal(prepReq.method, "textDocument/prepareRename");
+    await flushMicrotasks();
+
+    const preRollbackEditor = ideEditorEl.value;
+    respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/rename");
+      assert.equal(req.params.newName, "#AppSvc");
+      return {
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          documentChanges: [
+            {
+              textDocument: { uri: "file:///workspace/schema/service.cue", version: syncedVersions["file:///workspace/schema/service.cue"] },
+              edits: [{ range: { start: { line: 5, character: 0 }, end: { line: 5, character: 8 } }, newText: "#AppSvc" }],
+            },
+            {
+              textDocument: { uri: "file:///workspace/app/main.cue", version: 9999 },
+              edits: [{ range: { start: { line: 4, character: 12 }, end: { line: 4, character: 20 } }, newText: "#AppSvc" }],
+            },
+          ],
+        },
+      };
+    });
+    await flushMicrotasks();
+    assert.equal(ideStatusEl.textContent, "Rename Aborted", "version mismatch in second file must roll back atomically");
+    assert.equal(ideEditorEl.value, preRollbackEditor, "atomic rollback must leave schema/service.cue untouched");
+
+    // Now test stale rename discard when user edits mid-RPC
+    fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+    await flushMicrotasks();
+    respondLastLsp((req) => ({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { range: { start: { line: 5, character: 0 }, end: { line: 5, character: 8 } }, placeholder: "#Service" },
+    }));
+    await flushMicrotasks();
+    const userEditDuringRename = ideEditorEl.value + "\n// concurrent edit\n";
+    ideEditorEl.value = userEditDuringRename;
+    ideEditorEl.dispatch("input");
+    respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/rename");
+      return {
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          documentChanges: [
+            {
+              textDocument: { uri: "file:///workspace/schema/service.cue", version: syncedVersions["file:///workspace/schema/service.cue"] },
+              edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, newText: "STALE_OVERWRITE\n" }],
+            },
+          ],
+        },
+      };
+    });
+    await flushMicrotasks();
+    assert.equal(ideStatusEl.textContent, "Rename Stale (discarded)");
+    assert.equal(ideEditorEl.value, userEditDuringRename);
+
+    // Cancel debounce via sync barrier on semanticTokens + workspace/symbol
+    ideWsQueryEl.value = "Service";
+    fakeDocument.getElementById("btn-ide-ws-symbols").dispatch("click");
+    await flushMicrotasks();
+    respondLast("lsp_reset", { ok: true, root_uri: "file:///workspace", file_count: 4 });
+    await flushMicrotasks();
+    let wsSyncStep = 0;
+    while (findLastPending("lsp_handle_message")) {
+      const pending = findLastPending("lsp_handle_message");
+      const peekReq = JSON.parse(pending.msg.payload.jsonMsg);
+      if (peekReq.method === "workspace/symbol") {
+        break;
+      }
+      wsSyncStep += 1;
+      assert.ok(wsSyncStep <= 20, "unexpected loop during workspace/symbol sync barrier");
+      respondLastLsp((req) => {
+        if (req.method === "initialize") {
+          return { jsonrpc: "2.0", id: req.id, result: { capabilities: {} } };
+        }
+        if (req.method === "initialized") return [];
+        if (req.method === "textDocument/didOpen") {
+          return {
+            jsonrpc: "2.0",
+            method: "textDocument/publishDiagnostics",
+            params: { uri: req.params.textDocument.uri, diagnostics: [] },
+          };
+        }
+        if (req.method === "textDocument/documentSymbol") {
+          return { jsonrpc: "2.0", id: req.id, result: [] };
+        }
+        return [];
+      });
+      await flushMicrotasks();
+    }
+    respondLastLsp((req) => {
+      assert.equal(req.method, "workspace/symbol");
+      assert.equal(req.params.query, "Service");
+      return {
+        jsonrpc: "2.0",
+        id: req.id,
+        result: [
+          {
+            name: "#Service",
+            kind: 23,
+            location: {
+              uri: "file:///workspace/schema/service.cue",
+              range: { start: { line: 5, character: 0 }, end: { line: 5, character: 8 } },
+            },
+          },
+        ],
+      };
+    });
+    await flushMicrotasks();
+    assert.ok(ideWsSymbolsListEl.childElementCount >= 1);
+
+    fakeDocument.getElementById("btn-ide-tokens").dispatch("click");
+    await flushMicrotasks();
+    respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/semanticTokens/full");
+      return { jsonrpc: "2.0", id: req.id, result: { data: [0, 0, 7, 1, 3] } };
+    });
+    await flushMicrotasks();
+    assert.match(ideInspectorOutputEl.textContent, /Semantic Tokens \(1\)/);
+
+    // R21 (B8 regression): Edit A -> switch B immediately -> let 180ms debounce sync B ONLY ->
+    // clicking Rename on B MUST still trigger full lsp_reset containing A's unsynced edit!
+    fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+    await drainIdeLspBootstrap();
+    if (findLastPending("dep_graph_workspace")) {
+      respondLast("dep_graph_workspace", {
+        ok: true,
+        format: "json",
+        graph: { module: "example.com/studio@v0", root: "example.com/studio/app", nodes: [], edges: [] },
+        node_files: {},
+      });
+      await flushMicrotasks();
+    }
+    const r21MainEdit = ideEditorEl.value.replace("8443", "7777");
+    ideEditorEl.value = r21MainEdit;
+    ideEditorEl.dispatch("input"); // arms debounce timer
+    const r21SchemaTab = fakeDocument
+      .getElementById("ide-file-tabs")
+      .children.find((b) => String(b.textContent || "").startsWith("schema/service.cue"));
+    r21SchemaTab.dispatch("click"); // switch to B while debounce timer still armed!
+    await flushMicrotasks();
+    respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
+    await flushMicrotasks();
+
+    // Let debounce fire & complete didChange on B (service.cue) ONLY!
+    clock.advance(200);
+    await flushMicrotasks();
+    const r21DidChange = respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/didChange");
+      assert.equal(req.params.textDocument.uri, "file:///workspace/schema/service.cue");
+      return [];
+    });
+    assert.equal(r21DidChange.method, "textDocument/didChange");
+    await flushMicrotasks();
+    respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
+    await flushMicrotasks();
+
+    // Now click Rename on B: B8 fix requires sync barrier NOT trust B's didChange as full workspace sync!
+    ideRenameInputEl.value = "#ServiceV2";
+    fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+    await flushMicrotasks();
+    const r21Reset = findLastPending("lsp_reset");
+    assert.ok(r21Reset, "B8: single-file didChange on B must NOT suppress full workspace lsp_reset before rename");
+    const r21SyncedMain = JSON.parse(JSON.stringify(r21Reset.msg.payload.files || [])).find(
+      (f) => f.path === "/workspace/app/main.cue",
+    );
+    assert.ok(r21SyncedMain && r21SyncedMain.content.includes("7777"), "B8: full reset must include earlier A edit");
+    respondLast("lsp_reset", { ok: true, root_uri: "file:///workspace", file_count: 4 });
+    await flushMicrotasks();
+    let r21Step = 0;
+    while (findLastPending("lsp_handle_message")) {
+      const p = findLastPending("lsp_handle_message");
+      if (JSON.parse(p.msg.payload.jsonMsg).method === "textDocument/prepareRename") break;
+      r21Step += 1;
+      assert.ok(r21Step <= 20);
+      respondLastLsp((req) => {
+        if (req.method === "initialize") return { jsonrpc: "2.0", id: req.id, result: { capabilities: {} } };
+        if (req.method === "initialized") return [];
+        if (req.method === "textDocument/didOpen") {
+          return { jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: req.params.textDocument.uri, diagnostics: [] } };
+        }
+        return { jsonrpc: "2.0", id: req.id, result: [] };
+      });
+      await flushMicrotasks();
+    }
+
+    // R22: Switch active tab while rename is in flight -> stale response discarded!
+    respondLastLsp((req) => ({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { range: { start: { line: 5, character: 0 }, end: { line: 5, character: 8 } }, placeholder: "#Service" },
+    }));
+    await flushMicrotasks();
+    const r22MainTab = fakeDocument
+      .getElementById("ide-file-tabs")
+      .children.find((b) => String(b.textContent || "").startsWith("app/main.cue"));
+    r22MainTab.dispatch("click");
+    await flushMicrotasks();
+    if (findLastPending("lsp_handle_message") && JSON.parse(findLastPending("lsp_handle_message").msg.payload.jsonMsg).method === "textDocument/documentSymbol") {
+      respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
+      await flushMicrotasks();
+    }
+    respondLastLsp((req) => {
+      assert.equal(req.method, "textDocument/rename");
+      return {
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          changes: {
+            "file:///workspace/schema/service.cue": [
+              { range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, newText: "SHOULD_NOT_APPLY\n" },
+            ],
+          },
+        },
+      };
+    });
+    await flushMicrotasks();
+    assert.equal(ideStatusEl.textContent, "Rename Stale (discarded)");
+    assert.ok(ideEditorEl.value.includes("7777"), "switching tab mid-rename must discard rename cleanly");
+
+
+
+
+
+    // R36: Adding a file while an older file has pending edits must sync both
+    // before the next workspace-wide request and open the new file only once.
+    const r36Start = postedRequests.length;
+    ideEditorEl.value = ideEditorEl.value.replace("7777", "6666");
+    ideEditorEl.dispatch("input");
+    fakeDocument.getElementById("btn-ide-add-file").dispatch("click");
+    await flushMicrotasks();
+    const r36Reset = findLastPending("lsp_reset");
+    assert.ok(r36Reset, "adding a file must sync the entire workspace");
+    const r36Files = r36Reset.msg.payload.files;
+    assert.match(r36Files.find((f) => f.path === "/workspace/app/main.cue").content, /6666/);
+    const r36New = r36Files.find((f) => /^\/workspace\/app\/extra_\d+\.cue$/.test(f.path));
+    assert.ok(r36New, "workspace reset must include the new file");
+    await drainIdeLspBootstrap();
+    const r36Opens = postedRequests.slice(r36Start)
+      .filter((entry) => entry.msg.action === "lsp_handle_message")
+      .map((entry) => JSON.parse(entry.msg.payload.jsonMsg))
+      .filter((req) => req.method === "textDocument/didOpen" &&
+        req.params.textDocument.uri === "file://" + r36New.path);
+    assert.equal(r36Opens.length, 1);
+    fakeDocument.getElementById("btn-ide-ws-symbols").dispatch("click");
+    await flushMicrotasks();
+    assert.ok(!findLastPending("lsp_reset"), "fully synced add must not cause a second reset");
+    respondLastLsp((req) => {
+      assert.equal(req.method, "workspace/symbol");
+      return { jsonrpc: "2.0", id: req.id, result: [] };
+    });
+    await flushMicrotasks();
+
+    // R36-N2: Creating a new file on an unbootstrapped/fresh worker and editing
+    // during async bootstrap MUST NOT overwrite `syncedRev = workspaceRev`; subsequent rename
+    // must trigger a fresh `lsp_reset` carrying the mid-bootstrap edit!
+    {
+      fakeDocument.getElementById("btn-ide-reset").dispatch("click");
+      await flushMicrotasks();
+      respondLast("lsp_reset", { ok: false, error: "simulated offline reset" });
+      await flushMicrotasks();
+      if (findLastPending("dep_graph_workspace")) {
+        respondLast("dep_graph_workspace", {
+          ok: true,
+          format: "json",
+          graph: { module: "example.com/studio@v0", root: "example.com/studio/app", nodes: [], edges: [] },
+          node_files: {},
+        });
+        await flushMicrotasks();
+      }
+      fakeDocument.getElementById("btn-ide-add-file").dispatch("click");
+      await flushMicrotasks();
+      assert.ok(findLastPending("lsp_reset"), "addIdeExtraFile on fresh worker must start bootstrap lsp_reset");
+      respondLast("lsp_reset", { ok: true, root_uri: "file:///workspace", file_count: 5 });
+      await flushMicrotasks();
+      let r36SawDidOpen = false;
+      let r36N2Boot = 0;
+      while (findLastPending("lsp_handle_message")) {
+        r36N2Boot += 1;
+        assert.ok(r36N2Boot <= 20, "unexpected bootstrap loop in R36-N2");
+        const req = respondLastLsp((m) => {
+          if (m.method === "initialize") return { jsonrpc: "2.0", id: m.id, result: { capabilities: {} } };
+          if (m.method === "initialized") return [];
+          if (m.method === "textDocument/didOpen") {
+            return { jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: m.params.textDocument.uri, diagnostics: [] } };
+          }
+          return { jsonrpc: "2.0", id: m.id, result: [] };
+        });
+        if (!r36SawDidOpen && req.method === "textDocument/didOpen") {
+          r36SawDidOpen = true;
+          ideEditorEl.value = ideEditorEl.value.replace("8080", "9292");
+          ideEditorEl.dispatch("input");
+        }
+        await flushMicrotasks();
+      }
+      assert.ok(r36SawDidOpen, "R36-N2 must send didOpen during fresh add-file bootstrap");
+
+      ideRenameInputEl.value = "#ServiceV3";
+      fakeDocument.getElementById("btn-ide-rename").dispatch("click");
+      await flushMicrotasks();
+      const r36N2Reset = findLastPending("lsp_reset");
+      assert.ok(r36N2Reset, "N2: edit during fresh addIdeExtraFile bootstrap MUST force full lsp_reset before rename");
+      const r36N2Files = JSON.parse(JSON.stringify(r36N2Reset.msg.payload.files || []));
+      const r36N2Extra = r36N2Files.find((f) => f.content && f.content.includes("9292"));
+      assert.ok(r36N2Extra, "N2: lsp_reset before rename must carry the mid-bootstrap edit (9292)");
+      respondLast("lsp_reset", { ok: true, root_uri: "file:///workspace", file_count: r36N2Files.length });
+      await flushMicrotasks();
+      let r36N2SyncStep = 0;
+      while (findLastPending("lsp_handle_message")) {
+        const p = findLastPending("lsp_handle_message");
+        if (JSON.parse(p.msg.payload.jsonMsg).method === "textDocument/prepareRename") break;
+        r36N2SyncStep += 1;
+        assert.ok(r36N2SyncStep <= 25);
+        respondLastLsp((req) => {
+          if (req.method === "initialize") return { jsonrpc: "2.0", id: req.id, result: { capabilities: {} } };
+          if (req.method === "initialized") return [];
+          if (req.method === "textDocument/didOpen") {
+            return { jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: req.params.textDocument.uri, diagnostics: [] } };
+          }
+          return { jsonrpc: "2.0", id: req.id, result: [] };
+        });
+        await flushMicrotasks();
+      }
+      respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: null }));
+      await flushMicrotasks();
+    }
+
     // 5g. Stale diff_schemas write-back rejection & SARIF view toggle
     const compatStatusEl = fakeDocument.getElementById("compat-status-pill");
     const compatNewEl = fakeDocument.getElementById("compat-new-editor");
@@ -2566,6 +2992,141 @@ server: port: int & >=1 & <=65535
   const fmtAct = caReply.result.find((a) => a.title === "Format CUE document");
   assert.ok(trimAct, "codeAction must include Trim redundant fields");
   assert.ok(fmtAct, "codeAction must include Format CUE document");
+
+  // LSP 3.17 advanced methods in WASM Studio (workspace/symbol, prepareRename, rename, semanticTokens)
+  {
+    const advFiles = [
+      { path: "/workspace/cue.mod/module.cue", content: 'module: "example.com/studio@v0"\n' },
+      { path: "/workspace/schema/service.cue", content: "package schema\n\n#Service: {\n\tname: string\n\tport: int\n}\n" },
+      { path: "/workspace/app/main.cue", content: 'package app\n\nimport "example.com/studio/schema"\n\nsvc: schema.#Service & {\n\tname: "orders"\n\tport: 8080\n}\n' },
+    ];
+    assert.equal(parse(mod.lsp_reset(JSON.stringify(advFiles), "file:///workspace"), "lsp_reset adv").ok, true);
+    const advInit = rpc({
+      jsonrpc: "2.0",
+      id: 20,
+      method: "initialize",
+      params: {
+        rootUri: "file:///workspace",
+        capabilities: {
+          textDocument: { rename: { prepareSupport: true } },
+          workspace: { workspaceEdit: { documentChanges: true } },
+        },
+      },
+    }, "lsp adv init").find((m) => m.id === 20);
+    assert.deepEqual(advInit.result.capabilities.renameProvider, { prepareProvider: true });
+    assert.equal(advInit.result.capabilities.workspaceSymbolProvider, true);
+    assert.equal(advInit.result.capabilities.semanticTokensProvider.legend.tokenTypes.length, 12);
+    assert.equal(rpc({ jsonrpc: "2.0", method: "initialized", params: {} }, "lsp adv initialized").length, 0);
+    rpc({
+      jsonrpc: "2.0",
+      method: "textDocument/didOpen",
+      params: { textDocument: { uri: "file:///workspace/app/main.cue", languageId: "cue", version: 2, text: advFiles[2].content } },
+    }, "lsp adv open main");
+
+    const wsSym = rpc({ jsonrpc: "2.0", id: 21, method: "workspace/symbol", params: { query: "Service" } }, "ws sym").find((m) => m.id === 21);
+    assert.ok(wsSym.result.some((s) => s.name === "#Service" && s.location.uri === "file:///workspace/schema/service.cue"));
+    const wsBad = rpc({ jsonrpc: "2.0", id: 22, method: "workspace/symbol", params: {} }, "ws sym bad").find((m) => m.id === 22);
+    assert.equal(wsBad.error.code, -32602);
+
+    const prepOk = rpc({
+      jsonrpc: "2.0",
+      id: 23,
+      method: "textDocument/prepareRename",
+      params: { textDocument: { uri: "file:///workspace/app/main.cue" }, position: { line: 4, character: 12 } },
+    }, "prepareRename ok").find((m) => m.id === 23);
+    assert.equal(prepOk.result.placeholder, "#Service");
+
+    const renOk = rpc({
+      jsonrpc: "2.0",
+      id: 24,
+      method: "textDocument/rename",
+      params: { textDocument: { uri: "file:///workspace/app/main.cue" }, position: { line: 4, character: 12 }, newName: "#MicroService" },
+    }, "rename ok").find((m) => m.id === 24);
+    assert.equal(renOk.result.changes, undefined);
+    assert.equal(renOk.result.documentChanges.length, 2);
+    const closedEntry = renOk.result.documentChanges.find((d) => d.textDocument.uri === "file:///workspace/schema/service.cue");
+    assert.equal(closedEntry.textDocument.version, null);
+
+    const renInvalid = rpc({
+      jsonrpc: "2.0",
+      id: 25,
+      method: "textDocument/rename",
+      params: { textDocument: { uri: "file:///workspace/app/main.cue" }, position: { line: 4, character: 12 }, newName: "let" },
+    }, "rename invalid name").find((m) => m.id === 25);
+    assert.equal(renInvalid.error.code, -32602);
+
+    const semFull = rpc({
+      jsonrpc: "2.0",
+      id: 26,
+      method: "textDocument/semanticTokens/full",
+      params: { textDocument: { uri: "file:///workspace/app/main.cue" } },
+    }, "sem full").find((m) => m.id === 26);
+    assert.ok(Array.isArray(semFull.result.data) && semFull.result.data.length >= 15);
+    const semRng = rpc({
+      jsonrpc: "2.0",
+      id: 27,
+      method: "textDocument/semanticTokens/range",
+      params: {
+        textDocument: { uri: "file:///workspace/app/main.cue" },
+        range: { start: { line: 4, character: 0 }, end: { line: 5, character: 0 } },
+      },
+    }, "sem range").find((m) => m.id === 27);
+    assert.ok(semRng.result.data.length > 0 && semRng.result.data.length < semFull.result.data.length);
+  }
+
+  // Regression B11: dynamic-index self-recursion in Studio WASM JS must fail closed without RangeError
+  {
+    const b11Files = [
+      {
+        path: "/workspace/b11.cue",
+        content: 'package p\nobj: { port: 80 }\nk: "first"\nxs: { first: obj, second?: xs[k] }\na: xs[k] & { port: int }\n',
+      },
+      {
+        path: "/workspace/ok.cue",
+        content: "package q\nobj: { port: 80 }\nx: obj.port\n",
+      },
+    ];
+    assert.equal(parse(mod.lsp_reset(JSON.stringify(b11Files), "file:///workspace"), "lsp_reset b11").ok, true);
+    rpc({
+      jsonrpc: "2.0",
+      id: 28,
+      method: "initialize",
+      params: {
+        rootUri: "file:///workspace",
+        capabilities: {
+          textDocument: { rename: { prepareSupport: true } },
+          workspace: { workspaceEdit: { documentChanges: true } },
+        },
+      },
+    }, "lsp b11 init");
+    rpc({ jsonrpc: "2.0", method: "initialized", params: {} }, "lsp b11 initialized");
+    rpc({
+      jsonrpc: "2.0",
+      method: "textDocument/didOpen",
+      params: { textDocument: { uri: "file:///workspace/b11.cue", languageId: "cue", version: 1, text: b11Files[0].content } },
+    }, "lsp b11 open");
+    const b11Ren = rpc({
+      jsonrpc: "2.0",
+      id: 29,
+      method: "textDocument/rename",
+      params: { textDocument: { uri: "file:///workspace/b11.cue" }, position: { line: 1, character: 7 }, newName: "newport" },
+    }, "lsp b11 rename").find((m) => m.id === 29);
+    assert.equal(b11Ren.error.code, -32803);
+
+    rpc({
+      jsonrpc: "2.0",
+      method: "textDocument/didOpen",
+      params: { textDocument: { uri: "file:///workspace/ok.cue", languageId: "cue", version: 1, text: b11Files[1].content } },
+    }, "lsp b11 ok open");
+    const okRen = rpc({
+      jsonrpc: "2.0",
+      id: 30,
+      method: "textDocument/rename",
+      params: { textDocument: { uri: "file:///workspace/ok.cue" }, position: { line: 1, character: 7 }, newName: "newport" },
+    }, "lsp b11 recovery rename").find((m) => m.id === 30);
+    assert.ok(okRen.result && okRen.result.documentChanges && okRen.result.documentChanges.length === 1);
+    assert.equal(okRen.result.documentChanges[0].edits.length, 2);
+  }
 
   // Guardrails: invalid JSON, >64 files, oversized payload
   const rBadJson = parse(mod.lsp_reset("{bad json", "file:///workspace"), "lsp_reset invalid json");

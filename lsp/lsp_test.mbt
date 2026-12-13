@@ -1387,3 +1387,1434 @@ test "capabilities: Wave 12 stdlib hover and completion across all 22 packages" 
     ),
   )
 }
+
+///|
+fn decode_sem_tokens_for_test(
+  data : Array[Int32],
+) -> Array[(Int32, Int32, Int32, Int32, Int32)] {
+  let out : Array[(Int32, Int32, Int32, Int32, Int32)] = []
+  let mut line : Int32 = 0
+  let mut ch : Int32 = 0
+  let mut i : Int32 = 0
+  while i + 4 < data.length() {
+    let dl = data[i]
+    let ds = data[i + 1]
+    let len = data[i + 2]
+    let ty = data[i + 3]
+    let mods = data[i + 4]
+    line += dl
+    ch = if dl == 0 { ch + ds } else { ds }
+    out.push((line, ch, len, ty, mods))
+    i += 5
+  }
+  out
+}
+
+///|
+fn adv_test_apply_text_edits(
+  orig : String,
+  edits : Array[@lsp.JsonValue],
+) -> String {
+  let mut cur = orig
+  let items = edits.map(fn(e) {
+    let r = e.get("range").unwrap()
+    let s = r.get("start").unwrap()
+    let en = r.get("end").unwrap()
+    let sl = s.get("line").unwrap().as_int32().unwrap()
+    let sc = s.get("character").unwrap().as_int32().unwrap()
+    let el = en.get("line").unwrap().as_int32().unwrap()
+    let ec = en.get("character").unwrap().as_int32().unwrap()
+    let nt = e.get("newText").unwrap().as_string().unwrap()
+    (sl, sc, el, ec, nt)
+  })
+  items.sort_by(fn(a, b) { if a.0 != b.0 { b.0 - a.0 } else { b.1 - a.1 } })
+  for item in items {
+    let rng : @lsp.LspRange = {
+      start: { line: item.0, character: item.1, },
+      end: { line: item.2, character: item.3, },
+    }
+    cur = @lsp.apply_text_change(cur, Some(rng), item.4)
+  }
+  cur
+}
+
+///|
+fn adv_verify_workspace_edit_parses(
+  files : Map[String, String],
+  edit_json : @lsp.JsonValue,
+  use_doc_changes : Bool,
+) -> Map[String, String] raise {
+  let updated : Map[String, String] = Map([])
+  for k, v in files {
+    updated.set(k, v)
+  }
+  if use_doc_changes {
+    assert_true(edit_json.get("changes") is None)
+    let dcs = edit_json.get("documentChanges").unwrap().as_array().unwrap()
+    for dc in dcs {
+      let td = dc.get("textDocument").unwrap()
+      let uri = td.get("uri").unwrap().as_string().unwrap()
+      let edits = dc.get("edits").unwrap().as_array().unwrap()
+      let prev = updated.get(uri).unwrap()
+      updated.set(uri, adv_test_apply_text_edits(prev, edits))
+    }
+  } else {
+    assert_true(edit_json.get("documentChanges") is None)
+    let ch = edit_json.get("changes").unwrap().as_object().unwrap()
+    for pair in ch {
+      let uri = pair.0
+      let edits = pair.1.as_array().unwrap()
+      let prev = updated.get(uri).unwrap()
+      updated.set(uri, adv_test_apply_text_edits(prev, edits))
+    }
+  }
+  for _u, src in updated {
+    match @syntax.parse_file(src) {
+      Ok(_) => ()
+      Err(se) =>
+        fail("post-rename file failed to parse: \{se.message()}\n\{src}")
+    }
+  }
+  updated
+}
+
+///|
+test "lsp 3.17 capabilities negotiation and workspace roots" {
+  // 1. Default `{}` capabilities -> renameProvider: true
+  let srv1 = @lsp.LspServer::new()
+  let r1 = parse_json_ok(
+    srv1.handle_json(make_req(1, "initialize", @lsp.JsonValue::obj([])))[0],
+  )
+  let caps1 = r1.get("result").unwrap().get("capabilities").unwrap()
+  assert_eq(caps1.get("workspaceSymbolProvider"), Some(JBool(true)))
+  assert_eq(caps1.get("renameProvider"), Some(JBool(true)))
+  let sem = caps1.get("semanticTokensProvider").unwrap()
+  assert_eq(sem.get("range"), Some(JBool(true)))
+  assert_eq(sem.get("full").unwrap().get("delta"), Some(JBool(false)))
+  let legend = sem.get("legend").unwrap()
+  assert_eq(legend.get("tokenTypes").unwrap().as_array().unwrap().length(), 12)
+  assert_eq(
+    legend.get("tokenModifiers").unwrap().as_array().unwrap().length(),
+    4,
+  )
+
+  // 2. Client advertising prepareSupport: true & documentChanges: true
+  let srv2 = @lsp.LspServer::new(root_uri="file:///old_cwd")
+  let init2 = @lsp.JsonValue::obj([
+    ("rootUri", JString("file:///new_root")),
+    (
+      "capabilities",
+      @lsp.JsonValue::obj([
+        (
+          "textDocument",
+          @lsp.JsonValue::obj([
+            ("rename", @lsp.JsonValue::obj([("prepareSupport", JBool(true))])),
+          ]),
+        ),
+        (
+          "workspace",
+          @lsp.JsonValue::obj([
+            (
+              "workspaceEdit",
+              @lsp.JsonValue::obj([("documentChanges", JBool(true))]),
+            ),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+  let r2 = parse_json_ok(srv2.handle_json(make_req(1, "initialize", init2))[0])
+  let caps2 = r2.get("result").unwrap().get("capabilities").unwrap()
+  assert_eq(
+    caps2.get("renameProvider"),
+    Some(@lsp.JsonValue::obj([("prepareProvider", JBool(true))])),
+  )
+}
+
+///|
+test "lsp semantic tokens: legend, builtins/shadowing, multiline CRLF, range property" {
+  let src = "package app\r\n" +
+    "import \"strings\"\r\n" +
+    "// header comment\r\n" +
+    "let int = 1\r\n" +
+    "#Def: {\r\n" +
+    "\t_#Priv: \"\"\"\r\n" +
+    "\ta 😀\r\n" +
+    "\tb\r\n" +
+    "\t\"\"\"\r\n" +
+    "\tx: int\r\n" +
+    "\ty: string\r\n" +
+    "\tz?: bool\r\n" +
+    "\tr: strings.ToUpper(#Def)\r\n" +
+    "}\r\n"
+  let uri = "file:///ws/sem.cue"
+  let srv = @lsp.LspServer::new()
+  init_server(srv, root_uri="file:///ws")
+  let _ = did_open(srv, uri, 1, src)
+
+  let full_resp = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        10,
+        "textDocument/semanticTokens/full",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+        ]),
+      ),
+    )[0],
+  )
+  let raw_data = full_resp
+    .get("result")
+    .unwrap()
+    .get("data")
+    .unwrap()
+    .as_array()
+    .unwrap()
+    .map(fn(v) { v.as_int32().unwrap() })
+  let decoded = decode_sem_tokens_for_test(raw_data)
+  assert_true(!decoded.is_empty())
+
+  // Line 3: `let int = 1` -> `int` is shadowed (`defaultLibrary` bit 8 must be 0!)
+  let shadowed_int = decoded.filter(fn(t) { t.0 == 3 && t.1 == 4 })
+  assert_eq(shadowed_int.length(), 1)
+  assert_eq(shadowed_int[0].3, 4) // variable
+  assert_eq(shadowed_int[0].4 & 8, 0) // NOT defaultLibrary
+
+  // Line 9: `x: int` -> reference to shadowed `let int`, NOT defaultLibrary
+  let ref_shadowed = decoded.filter(fn(t) { t.0 == 9 && t.1 == 4 })
+  assert_eq(ref_shadowed.length(), 1)
+  assert_eq(ref_shadowed[0].4 & 8, 0)
+
+  // Line 10: `y: string` -> real builtin `string` MUST have TOK_TYPE (1) & defaultLibrary (bit 8)
+  let real_builtin = decoded.filter(fn(t) { t.0 == 10 && t.1 == 4 })
+  assert_eq(real_builtin.length(), 1)
+  assert_eq(real_builtin[0].3, 1)
+  assert_eq(real_builtin[0].4 & 8, 8)
+
+  // Line 4: `#Def` token length is 4 (`#` included!) with type=2 (struct), declaration|definition|readonly (7)
+  let def_tok = decoded.filter(fn(t) { t.0 == 4 && t.1 == 0 })
+  assert_eq(def_tok.length(), 1)
+  assert_eq(def_tok[0].2, 4)
+  assert_eq(def_tok[0].3, 2)
+  assert_eq(def_tok[0].4, 7)
+
+  // Line 5: `_#Priv` length is 6 (`_#` included), multiline string on line 6 has CRLF excluded
+  let hdef_tok = decoded.filter(fn(t) { t.0 == 5 && t.1 == 1 })
+  assert_eq(hdef_tok.length(), 1)
+  assert_eq(hdef_tok[0].2, 6)
+  let str_line6 = decoded.filter(fn(t) { t.0 == 6 && t.3 == 7 })
+  assert_eq(str_line6.length(), 1)
+  assert_eq(str_line6[0].2, 5) // `\ta 😀` = 1+1+1+2 = 5 UTF-16 units (no `\r\n`)
+
+  // Property check across multiple ranges: decode(range) == filter_intersecting(decode(full), range)
+  let ranges : Array[@lsp.LspRange] = [
+    { start: { line: 4, character: 2, }, end: { line: 10, character: 7, }, },
+    { start: { line: 5, character: 9, }, end: { line: 7, character: 2, }, },
+    { start: { line: 0, character: 0, }, end: { line: 0, character: 0, }, },
+  ]
+  for ri, r in ranges {
+    let r_resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          20 + ri,
+          "textDocument/semanticTokens/range",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            (
+              "range",
+              lsp_range(
+                r.start.line,
+                r.start.character,
+                r.end.line,
+                r.end.character,
+              ),
+            ),
+          ]),
+        ),
+      )[0],
+    )
+    let r_raw = r_resp
+      .get("result")
+      .unwrap()
+      .get("data")
+      .unwrap()
+      .as_array()
+      .unwrap()
+      .map(fn(v) { v.as_int32().unwrap() })
+    let r_decoded = decode_sem_tokens_for_test(r_raw)
+    let expected = decoded.filter(fn(t) {
+      let tl = t.0
+      let ts = t.1
+      let te = t.1 + t.2
+      let after_start = tl > r.start.line ||
+        (tl == r.start.line && te > r.start.character)
+      let before_end = tl < r.end.line ||
+        (tl == r.end.line && ts < r.end.character)
+      after_start && before_end
+    })
+    assert_eq(r_decoded, expected)
+  }
+
+  // Lex error returns empty data array, not RPC error
+  let bad_uri = "file:///ws/bad_lex.cue"
+  let _ = did_open(srv, bad_uri, 1, "a: \"unterminated\n")
+  let bad_resp = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        30,
+        "textDocument/semanticTokens/full",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(bad_uri))])),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(bad_resp.get("result").unwrap().get("data"), Some(JArray([])))
+}
+
+///|
+test "lsp prepareRename and rename: scoping, compound paths, aliases, comprehensions, closed files" {
+  let mod_cue = "module: \"example.com/ren@v0\"\n"
+  let schema_src = "package schema\n\n" +
+    "#Service: {\n" +
+    "\tname: string\n" +
+    "\tport: int\n" +
+    "}\n"
+  let app_a_src = "package app\n\n" +
+    "import s \"example.com/ren/schema\"\n\n" +
+    "let localPort = 8080\n" +
+    "app: s.#Service & {\n" +
+    "\tname: \"api\"\n" +
+    "\tport: localPort\n" +
+    "\tdesc: \"http://:\\(port)\"\n" +
+    "}\n" +
+    "nested: a: b: c: 1\n" +
+    "val: nested.a.b.c\n" +
+    "dyn: [K=string]: (K): int\n" +
+    "comp: [for k, v in {x: 1} { (k): v }]\n" +
+    "outerPort: 80\n" +
+    "innerShadow: {\n" +
+    "\touterPort: 90\n" +
+    "\tused: outerPort\n" +
+    "}\n"
+  let app_b_src = "package app\n\n" +
+    "let localPort = 7070\n" +
+    "app: tag: localPort\n" +
+    "other: app.tag + outerPort\n"
+
+  let mem = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", mod_cue),
+    ("/ws/schema/service.cue", schema_src),
+    ("/ws/app/a.cue", app_a_src),
+    ("/ws/app/b.cue", app_b_src),
+  ])
+  let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+  let init_params = @lsp.JsonValue::obj([
+    ("rootUri", JString("file:///ws")),
+    (
+      "capabilities",
+      @lsp.JsonValue::obj([
+        (
+          "textDocument",
+          @lsp.JsonValue::obj([
+            ("rename", @lsp.JsonValue::obj([("prepareSupport", JBool(true))])),
+          ]),
+        ),
+        (
+          "workspace",
+          @lsp.JsonValue::obj([
+            (
+              "workspaceEdit",
+              @lsp.JsonValue::obj([("documentChanges", JBool(true))]),
+            ),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+  let _ = srv.handle_json(make_req(1, "initialize", init_params))
+  let _ = srv.handle_json(make_notif("initialized", @lsp.JsonValue::obj([])))
+
+  let uri_a = "file:///ws/app/a.cue"
+  let uri_b = "file:///ws/app/b.cue"
+  let uri_schema = "file:///ws/schema/service.cue"
+  // Leave `schema/service.cue` CLOSED on disk! Open only a.cue and b.cue.
+  let _ = did_open(srv, uri_a, 2, app_a_src)
+  let _ = did_open(srv, uri_b, 3, app_b_src)
+
+  let disk_map : Map[String, String] = Map([
+    (uri_schema, schema_src),
+    (uri_a, app_a_src),
+    (uri_b, app_b_src),
+  ])
+
+  // 1. Half-open span on `let localPort = 8080` (line 4: `let localPort`):
+  //    Cursor on `let` (col 0) -> null; cursor on `localPort` end (col 13) -> null; col 4 -> valid!
+  let prep_let_kw = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        2,
+        "textDocument/prepareRename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_a))])),
+          ("position", lsp_pos(4, 1)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(prep_let_kw.get("result"), Some(JNull))
+
+  let prep_let_end = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        3,
+        "textDocument/prepareRename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_a))])),
+          ("position", lsp_pos(4, 13)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(prep_let_end.get("result"), Some(JNull))
+
+  let prep_let_ok = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        4,
+        "textDocument/prepareRename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_a))])),
+          ("position", lsp_pos(4, 4)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    prep_let_ok.get("result").unwrap().get("placeholder"),
+    Some(JString("localPort")),
+  )
+
+  // Renaming file-private `localPort` in a.cue -> a_local MUST NOT touch b.cue!
+  let ren_let = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        5,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_a))])),
+          ("position", lsp_pos(4, 4)),
+          ("newName", JString("basePort")),
+        ]),
+      ),
+    )[0],
+  )
+  let edit_let = ren_let.get("result").unwrap()
+  let dcs_let = edit_let.get("documentChanges").unwrap().as_array().unwrap()
+  assert_eq(dcs_let.length(), 1)
+  assert_eq(
+    dcs_let[0].get("textDocument").unwrap().get("uri"),
+    Some(JString(uri_a)),
+  )
+  let after_let = adv_verify_workspace_edit_parses(disk_map, edit_let, true)
+  assert_true(after_let.get(uri_a).unwrap().contains("let basePort = 8080"))
+  assert_true(after_let.get(uri_a).unwrap().contains("port: basePort"))
+  assert_eq(after_let.get(uri_b).unwrap(), app_b_src)
+
+  // 2. Rename cross-package `#Service` from `app/a.cue` -> updates open a.cue (v2) AND closed disk schema/service.cue (version: null)!
+  // Line 5: `app: s.#Service & {` -> `#Service` at col 7
+  let ren_def = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        6,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_a))])),
+          ("position", lsp_pos(5, 7)),
+          ("newName", JString("#SvcConfig")),
+        ]),
+      ),
+    )[0],
+  )
+  let edit_def = ren_def.get("result").unwrap()
+  let dcs_def = edit_def.get("documentChanges").unwrap().as_array().unwrap()
+  assert_eq(dcs_def.length(), 2)
+  let schema_entry = dcs_def.filter(fn(d) {
+      d.get("textDocument").unwrap().get("uri") == Some(JString(uri_schema))
+    })[0]
+  assert_eq(
+    schema_entry.get("textDocument").unwrap().get("version"),
+    Some(JNull),
+  )
+  let after_def = adv_verify_workspace_edit_parses(disk_map, edit_def, true)
+  assert_true(after_def.get(uri_schema).unwrap().contains("#SvcConfig: {"))
+  assert_true(after_def.get(uri_a).unwrap().contains("s.#SvcConfig & {"))
+
+  // 3. Compound path segment `b` in `nested: a: b: c: 1` (line 10, col 11) updates both `b` decl & `nested.a.b.c`!
+  let ren_comp = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        7,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_a))])),
+          ("position", lsp_pos(10, 11)),
+          ("newName", JString("mid")),
+        ]),
+      ),
+    )[0],
+  )
+  let after_comp = adv_verify_workspace_edit_parses(
+    disk_map,
+    ren_comp.get("result").unwrap(),
+    true,
+  )
+  assert_true(after_comp.get(uri_a).unwrap().contains("nested: a: mid: c: 1"))
+  assert_true(after_comp.get(uri_a).unwrap().contains("val: nested.a.mid.c"))
+
+  // 4. Explicit import alias `s` in `import s "example.com/ren/schema"` (line 2, col 7) renames both import & `s.#Service`
+  let ren_imp = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        8,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_a))])),
+          ("position", lsp_pos(2, 7)),
+          ("newName", JString("sc")),
+        ]),
+      ),
+    )[0],
+  )
+  let after_imp = adv_verify_workspace_edit_parses(
+    disk_map,
+    ren_imp.get("result").unwrap(),
+    true,
+  )
+  assert_true(
+    after_imp
+    .get(uri_a)
+    .unwrap()
+    .contains("import sc \"example.com/ren/schema\""),
+  )
+  assert_true(after_imp.get(uri_a).unwrap().contains("app: sc.#Service & {"))
+
+  // 5. Same-package `outerPort` in `a.cue` + `b.cue` does NOT rename shadowed inner `innerShadow.outerPort`!
+  // Line 14: `outerPort: 80`
+  let ren_outer = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        9,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_a))])),
+          ("position", lsp_pos(14, 0)),
+          ("newName", JString("publicPort")),
+        ]),
+      ),
+    )[0],
+  )
+  let after_outer = adv_verify_workspace_edit_parses(
+    disk_map,
+    ren_outer.get("result").unwrap(),
+    true,
+  )
+  assert_true(after_outer.get(uri_a).unwrap().contains("publicPort: 80"))
+  assert_true(
+    after_outer
+    .get(uri_a)
+    .unwrap()
+    .contains("\touterPort: 90\n\tused: outerPort"),
+  )
+  assert_true(
+    after_outer.get(uri_b).unwrap().contains("other: app.tag + publicPort"),
+  )
+
+  // 6. Pattern alias `[K=string]: (K): int` (line 12, col 6): renames K -> Key
+  let ren_pat = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        10,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_a))])),
+          ("position", lsp_pos(12, 6)),
+          ("newName", JString("Key")),
+        ]),
+      ),
+    )[0],
+  )
+  let after_pat = adv_verify_workspace_edit_parses(
+    disk_map,
+    ren_pat.get("result").unwrap(),
+    true,
+  )
+  assert_true(
+    after_pat.get(uri_a).unwrap().contains("dyn: [Key=string]: (Key): int"),
+  )
+
+  // 7. Identical name -> empty edits no-op
+  let ren_noop = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        11,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_a))])),
+          ("position", lsp_pos(14, 0)),
+          ("newName", JString("outerPort")),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    ren_noop.get("result").unwrap().get("documentChanges"),
+    Some(JArray([])),
+  )
+}
+
+///|
+test "lsp workspace/symbol: raw names, Package=4, global sort & 200 cap" {
+  let mem = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/syms@v0\"\n"),
+    (
+      "/ws/disk_only.cue", "package mypkg\nportHint?: int\nreqName!: string\nlet secretVar = 1\nexactMatch: 2\n",
+    ),
+  ])
+  let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+  init_server(srv, root_uri="file:///ws")
+
+  // Query "port" finds normalized raw name `portHint` (no trailing `?`), plus `mypkg` with Package kind 4
+  let r_port = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        2,
+        "workspace/symbol",
+        @lsp.JsonValue::obj([("query", JString("port"))]),
+      ),
+    )[0],
+  )
+  let items = r_port.get("result").unwrap().as_array().unwrap()
+  assert_true(items.any(fn(s) { s.get("name") == Some(JString("portHint")) }))
+
+  let r_pkg = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        3,
+        "workspace/symbol",
+        @lsp.JsonValue::obj([("query", JString("mypkg"))]),
+      ),
+    )[0],
+  )
+  let pkg_items = r_pkg.get("result").unwrap().as_array().unwrap()
+  assert_true(
+    pkg_items.any(fn(s) {
+      s.get("name") == Some(JString("mypkg")) &&
+      s.get("kind") == Some(@lsp.JsonValue::int(4))
+    }),
+  )
+
+  // Open another file with >205 symbols AND an exact match in `z_last.cue`: global sort puts exact match FIRST despite being last alphabetically!
+  let buf = StringBuilder()
+  buf.write_string("package big\n")
+  for i in 0..<210 {
+    buf.write_string("zzField\{i}: \{i}\n")
+  }
+  let _ = did_open(srv, "file:///ws/a_first.cue", 1, buf.to_string())
+  let _ = did_open(
+    srv, "file:///ws/z_last.cue", 1, "package zzz\nzzField: 999\n",
+  )
+
+  let r_all = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        4,
+        "workspace/symbol",
+        @lsp.JsonValue::obj([("query", JString(""))]),
+      ),
+    )[0],
+  )
+  assert_eq(r_all.get("result").unwrap().as_array().unwrap().length(), 200)
+
+  let r_best = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        5,
+        "workspace/symbol",
+        @lsp.JsonValue::obj([("query", JString("zzField"))]),
+      ),
+    )[0],
+  )
+  let best = r_best.get("result").unwrap().as_array().unwrap()
+  assert_eq(best.length(), 200)
+  assert_eq(best[0].get("name"), Some(JString("zzField")))
+  assert_eq(
+    best[0].get("location").unwrap().get("uri"),
+    Some(JString("file:///ws/z_last.cue")),
+  )
+}
+
+///|
+test "lsp 3.17 R05-R10, R13, R19, R20, R24, NB1: scoping, selectors, ancestor merge, eval preservation" {
+  // R05 + R06 + R07 + R08 + R09 + R10 + R24 + NB1
+  let src = "package app\n\n" +
+    "a: {\n" +
+    "\tlet x = 1\n" +
+    "\tv: x\n" +
+    "}\n" +
+    "a: {\n" +
+    "\tlet x = 2\n" +
+    "\tw: x\n" +
+    "}\n" +
+    "outerX: 99\n" +
+    "c1: { for outerX in [1] { value: outerX } }\n" +
+    "c2: { for _ in [1] { let z = 5\n\tcval: z } }\n" +
+    "c3: [for k, v in {m: 7} { \"\\(k)\": v }]\n" +
+    "obj: { port: 80 }\n" +
+    "arr: [obj]\n" +
+    "fromArr: arr[0].port\n" +
+    "A=al: obj\n" +
+    "fromAlias: A.port\n" +
+    "emoji: \"😀\" // 😀 utf16 test\n" +
+    "multiLen: 1 + 2\n" +
+    "sumMulti: multiLen + multiLen + 0\n" +
+    "len: 42\n" +
+    "useLen: len\n"
+
+  let uri = "file:///ws/main.cue"
+  let srv = @lsp.LspServer::new()
+  init_server(srv, root_uri="file:///ws")
+  let _ = did_open(srv, uri, 1, src)
+  let base_map : Map[String, String] = Map([(uri, src)])
+
+  let do_rename = fn(
+    id : Int32,
+    line : Int32,
+    col : Int32,
+    new_name : String,
+  ) -> Map[String, String] raise {
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          id,
+          "textDocument/rename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, col)),
+            ("newName", JString(new_name)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_true(resp.get("result") is Some(_))
+    adv_verify_workspace_edit_parses(
+      base_map,
+      resp.get("result").unwrap(),
+      false,
+    )
+  }
+
+  // R05: Renaming first merged `a`'s `let x = 1` (line 3 col 5) ONLY touches lines 3-4, NOT lines 7-8!
+  let after_r05 = do_rename(2, 3, 5, "x1").get(uri).unwrap()
+  assert_true(after_r05.contains("\tlet x1 = 1\n\tv: x1\n"))
+  assert_true(after_r05.contains("\tlet x = 2\n\tw: x\n"))
+  assert_eq(@codec.export_json([after_r05]), @codec.export_json([src]))
+
+  // R06: Renaming `outerX` (line 10 col 0) -> `xyz` preserves `c1.value == 1`, NOT 99!
+  let after_r06 = do_rename(3, 10, 0, "xyz").get(uri).unwrap()
+  assert_true(after_r06.contains("xyz: 99\n"))
+  assert_true(after_r06.contains("for outerX in [1] { value: outerX }"))
+  let j06 = match @codec.export_json([after_r06]) {
+    Ok(s) => s
+    Err(_) => fail("eval after R06 failed")
+  }
+  assert_true(j06.contains("\"value\":1"))
+
+  // R07: Renaming `for outerX` binder (line 11 col 10) updates binder & `value: outerX` without touching line 10
+  let after_r07 = do_rename(4, 11, 10, "item").get(uri).unwrap()
+  assert_true(after_r07.contains("outerX: 99\n"))
+  assert_true(after_r07.contains("for item in [1] { value: item }"))
+  assert_eq(@codec.export_json([after_r07]), @codec.export_json([src]))
+
+  // R08a: Comprehension body `let z = 5` (line 12 col 25) updates decl & `cval: z`
+  let after_r08a = do_rename(5, 12, 25, "zLocal").get(uri).unwrap()
+  assert_true(after_r08a.contains("let zLocal = 5\n\tcval: zLocal"))
+  assert_eq(@codec.export_json([after_r08a]), @codec.export_json([src]))
+
+  // R08b: List comprehension binder `v` (line 14 col 12) updates binder & `"\\(k)": v`
+  let after_r08b = do_rename(6, 14, 12, "val").get(uri).unwrap()
+  assert_true(after_r08b.contains("for k, val in {m: 7} { \"\\(k)\": val }"))
+  assert_eq(@codec.export_json([after_r08b]), @codec.export_json([src]))
+
+  // R09 + R10: Renaming `obj.port` (line 15 col 7) updates BOTH `arr[0].port` AND `A.port`!
+  let after_r09 = do_rename(7, 15, 7, "listen").get(uri).unwrap()
+  assert_true(after_r09.contains("obj: { listen: 80 }"))
+  assert_true(after_r09.contains("fromArr: arr[0].listen"))
+  assert_true(after_r09.contains("fromAlias: A.listen"))
+  let j09 = match @codec.export_json([after_r09]) {
+    Ok(s) => s
+    Err(_) => fail("eval after R09 failed")
+  }
+  assert_true(
+    j09.contains("\"listen\":80") &&
+    j09.contains("\"fromArr\":80") &&
+    j09.contains("\"fromAlias\":80") &&
+    !j09.contains("\"port\""),
+  )
+
+  // R24: Emoji on earlier line + multiple variable-length edits (`multiLen` -> `longerMetricName`) on line 21-22
+  let after_r24 = do_rename(8, 21, 0, "longerMetricName").get(uri).unwrap()
+  assert_true(after_r24.contains("longerMetricName: 1 + 2"))
+  assert_true(
+    after_r24.contains("sumMulti: longerMetricName + longerMetricName + 0"),
+  )
+  let j24 = match @codec.export_json([after_r24]) {
+    Ok(s) => s
+    Err(_) => fail("eval after R24 failed")
+  }
+  assert_true(j24.contains("\"sumMulti\":6"))
+
+  // NB1: User-declared `len: 42; useLen: len` CAN be renamed cleanly
+  let after_nb1 = do_rename(9, 23, 0, "userLen").get(uri).unwrap()
+  assert_true(after_nb1.contains("userLen: 42\nuseLen: userLen"))
+  let jnb1 = match @codec.export_json([after_nb1]) {
+    Ok(s) => s
+    Err(_) => fail("eval after NB1 failed")
+  }
+  assert_true(jnb1.contains("\"useLen\":42"))
+}
+
+///|
+test "lsp 3.17 R13: ancestor and child same-package merged field closure" {
+  let anc_src = "package p\n\nport: int\n"
+  let sub_src = "package p\n\nport: 80\nx: port\n"
+  let mem = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/anc@v0\"\n"),
+    ("/ws/a.cue", anc_src),
+    ("/ws/sub/b.cue", sub_src),
+  ])
+  let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+  init_server(srv, root_uri="file:///ws")
+  let uri_a = "file:///ws/a.cue"
+  let uri_b = "file:///ws/sub/b.cue"
+  let _ = did_open(srv, uri_a, 1, anc_src)
+
+  let ren = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        2,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_a))])),
+          ("position", lsp_pos(2, 0)),
+          ("newName", JString("listen")),
+        ]),
+      ),
+    )[0],
+  )
+  let edit = ren.get("result").unwrap()
+  let after = adv_verify_workspace_edit_parses(
+    Map([(uri_a, anc_src), (uri_b, sub_src)]),
+    edit,
+    false,
+  )
+  let new_a = after.get(uri_a).unwrap()
+  let new_b = after.get(uri_b).unwrap()
+  assert_true(new_a.contains("listen: int"))
+  assert_true(new_b.contains("listen: 80\nx: listen\n"))
+  let j = match @codec.export_json([new_a, new_b]) {
+    Ok(s) => s
+    Err(_) => fail("unified ancestor+child eval failed")
+  }
+  assert_true(j.contains("\"listen\":80") && j.contains("\"x\":80"))
+}
+
+///|
+test "lsp 3.17 R19 & R20: semanticTokens top-level field alias & workspace/symbol exact spans" {
+  let uri = "file:///ws/tok_sym.cue"
+  let src = "package app\nlet      port = 1\nlen=field: 4\nx: len\nfoo: port\n"
+  let srv = @lsp.LspServer::new()
+  init_server(srv, root_uri="file:///ws")
+  let _ = did_open(srv, uri, 1, src)
+
+  // R19: `x: len` (line 3 col 3) refers to top-level alias `len=field`, must NOT have defaultLibrary (bit 8)
+  let sem_resp = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        2,
+        "textDocument/semanticTokens/full",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+        ]),
+      ),
+    )[0],
+  )
+  let decoded = decode_sem_tokens_for_test(
+    sem_resp
+    .get("result")
+    .unwrap()
+    .get("data")
+    .unwrap()
+    .as_array()
+    .unwrap()
+    .map(fn(v) { v.as_int32().unwrap() }),
+  )
+  let ref_len = decoded.filter(fn(t) { t.0 == 3 && t.1 == 3 })
+  assert_eq(ref_len.length(), 1)
+  assert_eq(ref_len[0].3, 4) // variable
+  assert_eq(ref_len[0].4 & 8, 0) // NOT defaultLibrary
+
+  // R20: `app` exact span [0,8]..[0,11] & `port` exact span [1,9]..[1,13], qualified `app.port` matches!
+  let syms_resp = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        3,
+        "workspace/symbol",
+        @lsp.JsonValue::obj([("query", JString("app.port"))]),
+      ),
+    )[0],
+  )
+  let items = syms_resp.get("result").unwrap().as_array().unwrap()
+  assert_true(!items.is_empty())
+  let port_sym = items[0]
+  assert_eq(port_sym.get("name"), Some(JString("port")))
+  assert_eq(port_sym.get("containerName"), Some(JString("app")))
+  let pr = port_sym.get("location").unwrap().get("range").unwrap()
+  assert_eq(pr.get("start").unwrap().get("line"), Some(@lsp.JsonValue::int(1)))
+  assert_eq(
+    pr.get("start").unwrap().get("character"),
+    Some(@lsp.JsonValue::int(9)),
+  )
+  assert_eq(
+    pr.get("end").unwrap().get("character"),
+    Some(@lsp.JsonValue::int(13)),
+  )
+
+  let pkg_resp = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        4,
+        "workspace/symbol",
+        @lsp.JsonValue::obj([("query", JString("app"))]),
+      ),
+    )[0],
+  )
+  let pkg_sym = pkg_resp
+    .get("result")
+    .unwrap()
+    .as_array()
+    .unwrap()
+    .filter(fn(s) { s.get("kind") == Some(@lsp.JsonValue::int(4)) })[0]
+  let pkg_r = pkg_sym.get("location").unwrap().get("range").unwrap()
+  assert_eq(
+    pkg_r.get("start").unwrap().get("character"),
+    Some(@lsp.JsonValue::int(8)),
+  )
+  assert_eq(
+    pkg_r.get("end").unwrap().get("character"),
+    Some(@lsp.JsonValue::int(11)),
+  )
+}
+
+///|
+test "lsp 3.17 R28: embedded struct bare reference rename & eval preservation" {
+  let uri = "file:///ws/embed_bare.cue"
+  let src = "package app\nobj: { port: 80 }\nx: { obj, y: port }\n"
+  let srv = @lsp.LspServer::new()
+  init_server(srv, root_uri="file:///ws")
+  let _ = did_open(srv, uri, 1, src)
+  let ren = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        2,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("position", lsp_pos(1, 7)),
+          ("newName", JString("listen")),
+        ]),
+      ),
+    )[0],
+  )
+  let edit = ren.get("result").unwrap()
+  let after = adv_verify_workspace_edit_parses(Map([(uri, src)]), edit, false)
+  let updated = after.get(uri).unwrap()
+  assert_true(updated.contains("obj: { listen: 80 }"))
+  assert_true(updated.contains("x: { obj, y: listen }"))
+  let j = match @codec.export_json([updated]) {
+    Ok(s) => s
+    Err(_) => fail("eval after R28 failed")
+  }
+  assert_true(j.contains("\"listen\":80") && j.contains("\"y\":80"))
+}
+
+///|
+test "lsp 3.17 R30 & R31: ancestor/child isolation across sibling subpackages" {
+  // R30: ancestor `obj: {}` must NOT leak left sibling `obj.port` into right sibling `obj.port`
+  let mod_cue = "module: \"example.com/sib@v0\"\n"
+  let root_src = "package p\nobj: {}\n"
+  let left_src = "package p\nobj: { port: 1 }\nx: obj.port\n"
+  let right_src = "package p\nobj: { port: 2 }\ny: obj.port\n"
+  let mem30 = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", mod_cue),
+    ("/ws/root.cue", root_src),
+    ("/ws/left/a.cue", left_src),
+    ("/ws/right/b.cue", right_src),
+  ])
+  let srv30 = @lsp.LspServer::new(
+    fs=mem30.to_module_fs(),
+    root_uri="file:///ws",
+  )
+  init_server(srv30, root_uri="file:///ws")
+  let uri_l = "file:///ws/left/a.cue"
+  let uri_r = "file:///ws/right/b.cue"
+  let uri_root = "file:///ws/root.cue"
+  let _ = did_open(srv30, uri_l, 1, left_src)
+
+  let ren30 = parse_json_ok(
+    srv30.handle_json(
+      make_req(
+        2,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_l))])),
+          ("position", lsp_pos(1, 7)),
+          ("newName", JString("newport")),
+        ]),
+      ),
+    )[0],
+  )
+  let edit30 = ren30.get("result").unwrap()
+  let after30 = adv_verify_workspace_edit_parses(
+    Map([(uri_root, root_src), (uri_l, left_src), (uri_r, right_src)]),
+    edit30,
+    false,
+  )
+  let new_left30 = after30.get(uri_l).unwrap()
+  assert_true(
+    new_left30.contains("obj: { newport: 1 }") &&
+    new_left30.contains("x: obj.newport"),
+  )
+  // Sibling `right/b.cue` and `root.cue` MUST remain completely untouched!
+  assert_eq(after30.get(uri_r).unwrap(), right_src)
+  assert_eq(after30.get(uri_root).unwrap(), root_src)
+  let j30_l = match @codec.export_json([root_src, new_left30]) {
+    Ok(s) => s
+    Err(_) => fail("eval R30 left failed")
+  }
+  assert_true(j30_l.contains("\"newport\":1") && j30_l.contains("\"x\":1"))
+  let j30_r = match @codec.export_json([root_src, right_src]) {
+    Ok(s) => s
+    Err(_) => fail("eval R30 right failed")
+  }
+  assert_true(j30_r.contains("\"port\":2") && j30_r.contains("\"y\":2"))
+
+  // R31: ancestor `obj: { common: 3 }`: sibling `port` stays isolated, while ancestor `common` updates all 3
+  let mod31 = "module: \"example.com/sib2@v0\"\n"
+  let root31 = "package p\nobj: { common: 3 }\n"
+  let left31 = "package p\nobj: { common: 3, port: 1 }\nlx: obj.common + obj.port\n"
+  let right31 = "package p\nobj: { common: int, port: 2 }\nrx: obj.common + obj.port\n"
+  let mem31 = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", mod31),
+    ("/ws/root.cue", root31),
+    ("/ws/left/a.cue", left31),
+    ("/ws/right/b.cue", right31),
+  ])
+  let srv31 = @lsp.LspServer::new(
+    fs=mem31.to_module_fs(),
+    root_uri="file:///ws",
+  )
+  init_server(srv31, root_uri="file:///ws")
+  let _ = did_open(srv31, uri_root, 1, root31)
+  let _ = did_open(srv31, uri_l, 1, left31)
+
+  // Step 1: rename left `port` -> `lport` (touches ONLY left/a.cue)
+  let ren31_port = parse_json_ok(
+    srv31.handle_json(
+      make_req(
+        3,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_l))])),
+          ("position", lsp_pos(1, 18)),
+          ("newName", JString("lport")),
+        ]),
+      ),
+    )[0],
+  )
+  let edit31_port = ren31_port.get("result").unwrap()
+  let after31_port = adv_verify_workspace_edit_parses(
+    Map([(uri_root, root31), (uri_l, left31), (uri_r, right31)]),
+    edit31_port,
+    false,
+  )
+  let left31_after_port = after31_port.get(uri_l).unwrap()
+  assert_true(
+    left31_after_port.contains("obj: { common: 3, lport: 1 }") &&
+    left31_after_port.contains("lx: obj.common + obj.lport"),
+  )
+  assert_eq(after31_port.get(uri_r).unwrap(), right31)
+  assert_eq(after31_port.get(uri_root).unwrap(), root31)
+
+  // Sync updated left/a.cue into open document, then rename ancestor `common` -> `shared` across all 3 files!
+  let _ = srv31.handle_json(
+    make_notif(
+      "textDocument/didChange",
+      @lsp.JsonValue::obj([
+        (
+          "textDocument",
+          @lsp.JsonValue::obj([
+            ("uri", JString(uri_l)),
+            ("version", @lsp.JsonValue::int(2)),
+          ]),
+        ),
+        (
+          "contentChanges",
+          JArray([@lsp.JsonValue::obj([("text", JString(left31_after_port))])]),
+        ),
+      ]),
+    ),
+  )
+  let ren31_common = parse_json_ok(
+    srv31.handle_json(
+      make_req(
+        4,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_root))])),
+          ("position", lsp_pos(1, 7)),
+          ("newName", JString("shared")),
+        ]),
+      ),
+    )[0],
+  )
+  let edit31_common = ren31_common.get("result").unwrap()
+  let after31_all = adv_verify_workspace_edit_parses(
+    Map([(uri_root, root31), (uri_l, left31_after_port), (uri_r, right31)]),
+    edit31_common,
+    false,
+  )
+  let final_root31 = after31_all.get(uri_root).unwrap()
+  let final_left31 = after31_all.get(uri_l).unwrap()
+  let final_right31 = after31_all.get(uri_r).unwrap()
+  assert_true(final_root31.contains("obj: { shared: 3 }"))
+  assert_true(
+    final_left31.contains("obj: { shared: 3, lport: 1 }") &&
+    final_left31.contains("lx: obj.shared + obj.lport"),
+  )
+  assert_true(
+    final_right31.contains("obj: { shared: int, port: 2 }") &&
+    final_right31.contains("rx: obj.shared + obj.port"),
+  )
+  let j31_l = match @codec.export_json([final_root31, final_left31]) {
+    Ok(s) => s
+    Err(_) => fail("eval R31 left after shared rename failed")
+  }
+  assert_true(j31_l.contains("\"shared\":3") && j31_l.contains("\"lx\":4"))
+  let j31_r = match @codec.export_json([final_root31, final_right31]) {
+    Ok(s) => s
+    Err(_) => fail("eval R31 right after shared rename failed")
+  }
+  assert_true(j31_r.contains("\"shared\":3") && j31_r.contains("\"rx\":5"))
+}
+
+///|
+test "lsp 3.17 R38: 3-level same-package cross-layer member unification & sibling isolation" {
+  let mod_cue = "module: \"example.com/tri@v0\"\n"
+  let root_src = "package p\nobj: { port: int }\n"
+  let mid_src = "package p\nobj: { mid: 1 }\n"
+  let leaf_src = "package p\nobj: { port: 80, leafOnly: 2 }\n"
+  let other_src = "package p\nobj: { leafOnly: 9 }\n"
+  let mem = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", mod_cue),
+    ("/ws/root.cue", root_src),
+    ("/ws/mid/m.cue", mid_src),
+    ("/ws/mid/leaf/l.cue", leaf_src),
+    ("/ws/other/o.cue", other_src),
+  ])
+  let uri_root = "file:///ws/root.cue"
+  let uri_mid = "file:///ws/mid/m.cue"
+  let uri_leaf = "file:///ws/mid/leaf/l.cue"
+  let uri_other = "file:///ws/other/o.cue"
+
+  // Case A: Initiate rename from root -> updates BOTH root AND mid/leaf, preserving other/o.cue
+  let srv_a = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+  init_server(srv_a, root_uri="file:///ws")
+  let _ = did_open(srv_a, uri_root, 1, root_src)
+  let _ = did_open(srv_a, uri_leaf, 1, leaf_src)
+  let ren_a = parse_json_ok(
+    srv_a.handle_json(
+      make_req(
+        2,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_root))])),
+          ("position", lsp_pos(1, 7)),
+          ("newName", JString("newport")),
+        ]),
+      ),
+    )[0],
+  )
+  let edit_a = ren_a.get("result").unwrap()
+  let after_a = adv_verify_workspace_edit_parses(
+    Map([
+      (uri_root, root_src),
+      (uri_mid, mid_src),
+      (uri_leaf, leaf_src),
+      (uri_other, other_src),
+    ]),
+    edit_a,
+    false,
+  )
+  let root_a = after_a.get(uri_root).unwrap()
+  let leaf_a = after_a.get(uri_leaf).unwrap()
+  assert_true(root_a.contains("obj: { newport: int }"))
+  assert_true(leaf_a.contains("obj: { newport: 80, leafOnly: 2 }"))
+  assert_eq(after_a.get(uri_mid).unwrap(), mid_src)
+  assert_eq(after_a.get(uri_other).unwrap(), other_src)
+  let ja = match @codec.export_json([root_a, mid_src, leaf_a]) {
+    Ok(s) => s
+    Err(_) => fail("eval R38 root->leaf failed")
+  }
+  assert_true(
+    ja.contains("\"newport\":80") &&
+    ja.contains("\"mid\":1") &&
+    !ja.contains("\"port\""),
+  )
+
+  // Case B: Initiate rename from leaf -> updates BOTH leaf AND root!
+  let srv_b = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+  init_server(srv_b, root_uri="file:///ws")
+  let _ = did_open(srv_b, uri_leaf, 1, leaf_src)
+  let ren_b = parse_json_ok(
+    srv_b.handle_json(
+      make_req(
+        3,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_leaf))])),
+          ("position", lsp_pos(1, 7)),
+          ("newName", JString("leafport")),
+        ]),
+      ),
+    )[0],
+  )
+  let edit_b = ren_b.get("result").unwrap()
+  let after_b = adv_verify_workspace_edit_parses(
+    Map([
+      (uri_root, root_src),
+      (uri_mid, mid_src),
+      (uri_leaf, leaf_src),
+      (uri_other, other_src),
+    ]),
+    edit_b,
+    false,
+  )
+  let root_b = after_b.get(uri_root).unwrap()
+  let leaf_b = after_b.get(uri_leaf).unwrap()
+  assert_true(root_b.contains("obj: { leafport: int }"))
+  assert_true(leaf_b.contains("obj: { leafport: 80, leafOnly: 2 }"))
+  let jb = match @codec.export_json([root_b, mid_src, leaf_b]) {
+    Ok(s) => s
+    Err(_) => fail("eval R38 leaf->root failed")
+  }
+  assert_true(jb.contains("\"leafport\":80") && !jb.contains("\"port\""))
+
+  // Case C: Sibling isolation preserved — renaming `leafOnly` inside `mid/leaf` never touches `other/o.cue`
+  let ren_c = parse_json_ok(
+    srv_b.handle_json(
+      make_req(
+        4,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_leaf))])),
+          ("position", lsp_pos(1, 17)),
+          ("newName", JString("leafPriv")),
+        ]),
+      ),
+    )[0],
+  )
+  let edit_c = ren_c.get("result").unwrap()
+  let after_c = adv_verify_workspace_edit_parses(
+    Map([
+      (uri_root, root_src),
+      (uri_mid, mid_src),
+      (uri_leaf, leaf_src),
+      (uri_other, other_src),
+    ]),
+    edit_c,
+    false,
+  )
+  assert_true(after_c.get(uri_leaf).unwrap().contains("leafPriv: 2"))
+  assert_eq(after_c.get(uri_other).unwrap(), other_src)
+}
+
+///|
+test "lsp 3.17 R42: 3-level cross-layer nested member obj.cfg.port bidirectional rename & sibling isolation" {
+  let mod_cue = "module: \"example.com/tri2@v0\"\n"
+  let root_src = "package p\nobj: { cfg: {} }\n"
+  let mid_src = "package p\nobj: { cfg: { port: int } }\nmref: obj.cfg.port\n"
+  let leaf_src = "package p\nobj: { cfg: { port: 80 } }\nlref: obj.cfg.port\n"
+  let other_src = "package p\nobj: { cfg: { port: 99 } }\noref: obj.cfg.port\n"
+  let mem = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", mod_cue),
+    ("/ws/a.cue", root_src),
+    ("/ws/mid/a.cue", mid_src),
+    ("/ws/mid/leaf/a.cue", leaf_src),
+    ("/ws/other/a.cue", other_src),
+  ])
+  let uri_root = "file:///ws/a.cue"
+  let uri_mid = "file:///ws/mid/a.cue"
+  let uri_leaf = "file:///ws/mid/leaf/a.cue"
+  let uri_other = "file:///ws/other/a.cue"
+
+  // Case A: Initiate rename from mid/a.cue -> updates BOTH mid AND mid/leaf (including mref & lref), leaving root & other intact
+  let srv_a = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+  init_server(srv_a, root_uri="file:///ws")
+  let _ = did_open(srv_a, uri_mid, 1, mid_src)
+  let _ = did_open(srv_a, uri_leaf, 1, leaf_src)
+  let ren_a = parse_json_ok(
+    srv_a.handle_json(
+      make_req(
+        2,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_mid))])),
+          ("position", lsp_pos(1, 14)),
+          ("newName", JString("newport")),
+        ]),
+      ),
+    )[0],
+  )
+  let res_a = match ren_a.get("result") {
+    Some(r) => r
+    None => {
+      let emsg = ren_a
+        .get("error")
+        .unwrap()
+        .get("message")
+        .unwrap()
+        .as_string()
+        .unwrap()
+      fail("R42 Case A failed: \{emsg}")
+    }
+  }
+  let after_a = adv_verify_workspace_edit_parses(
+    Map([
+      (uri_root, root_src),
+      (uri_mid, mid_src),
+      (uri_leaf, leaf_src),
+      (uri_other, other_src),
+    ]),
+    res_a,
+    false,
+  )
+  let mid_a = after_a.get(uri_mid).unwrap()
+  let leaf_a = after_a.get(uri_leaf).unwrap()
+  assert_true(
+    mid_a.contains("obj: { cfg: { newport: int } }") &&
+    mid_a.contains("mref: obj.cfg.newport"),
+  )
+  assert_true(
+    leaf_a.contains("obj: { cfg: { newport: 80 } }") &&
+    leaf_a.contains("lref: obj.cfg.newport"),
+  )
+  assert_eq(after_a.get(uri_root).unwrap(), root_src)
+  assert_eq(after_a.get(uri_other).unwrap(), other_src)
+  let ja = match @codec.export_json([root_src, mid_a, leaf_a]) {
+    Ok(s) => s
+    Err(_) => fail("eval R42 mid->leaf failed")
+  }
+  assert_true(
+    ja.contains("\"newport\":80") &&
+    ja.contains("\"mref\":80") &&
+    ja.contains("\"lref\":80") &&
+    !ja.contains("\"port\""),
+  )
+
+  // Case B: Initiate rename from mid/leaf/a.cue -> updates BOTH mid/leaf AND mid!
+  let srv_b = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+  init_server(srv_b, root_uri="file:///ws")
+  let _ = did_open(srv_b, uri_leaf, 1, leaf_src)
+  let ren_b = parse_json_ok(
+    srv_b.handle_json(
+      make_req(
+        3,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_leaf))])),
+          ("position", lsp_pos(1, 14)),
+          ("newName", JString("leafport")),
+        ]),
+      ),
+    )[0],
+  )
+  let after_b = adv_verify_workspace_edit_parses(
+    Map([
+      (uri_root, root_src),
+      (uri_mid, mid_src),
+      (uri_leaf, leaf_src),
+      (uri_other, other_src),
+    ]),
+    ren_b.get("result").unwrap(),
+    false,
+  )
+  let mid_b = after_b.get(uri_mid).unwrap()
+  let leaf_b = after_b.get(uri_leaf).unwrap()
+  assert_true(
+    mid_b.contains("obj: { cfg: { leafport: int } }") &&
+    mid_b.contains("mref: obj.cfg.leafport"),
+  )
+  assert_true(
+    leaf_b.contains("obj: { cfg: { leafport: 80 } }") &&
+    leaf_b.contains("lref: obj.cfg.leafport"),
+  )
+  assert_eq(after_b.get(uri_root).unwrap(), root_src)
+  assert_eq(after_b.get(uri_other).unwrap(), other_src)
+  let jb = match @codec.export_json([root_src, mid_b, leaf_b]) {
+    Ok(s) => s
+    Err(_) => fail("eval R42 leaf->mid failed")
+  }
+  assert_true(
+    jb.contains("\"leafport\":80") &&
+    jb.contains("\"mref\":80") &&
+    jb.contains("\"lref\":80") &&
+    !jb.contains("\"port\""),
+  )
+
+  // Case C: Sibling branch isolation — renaming `other/a.cue`'s `obj.cfg.port` touches ONLY `other/a.cue`
+  let srv_c = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+  init_server(srv_c, root_uri="file:///ws")
+  let _ = did_open(srv_c, uri_other, 1, other_src)
+  let ren_c = parse_json_ok(
+    srv_c.handle_json(
+      make_req(
+        4,
+        "textDocument/rename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri_other))])),
+          ("position", lsp_pos(1, 14)),
+          ("newName", JString("otherport")),
+        ]),
+      ),
+    )[0],
+  )
+  let after_c = adv_verify_workspace_edit_parses(
+    Map([
+      (uri_root, root_src),
+      (uri_mid, mid_src),
+      (uri_leaf, leaf_src),
+      (uri_other, other_src),
+    ]),
+    ren_c.get("result").unwrap(),
+    false,
+  )
+  let other_c = after_c.get(uri_other).unwrap()
+  assert_true(
+    other_c.contains("obj: { cfg: { otherport: 99 } }") &&
+    other_c.contains("oref: obj.cfg.otherport"),
+  )
+  assert_eq(after_c.get(uri_root).unwrap(), root_src)
+  assert_eq(after_c.get(uri_mid).unwrap(), mid_src)
+  assert_eq(after_c.get(uri_leaf).unwrap(), leaf_src)
+}

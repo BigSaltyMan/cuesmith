@@ -41,9 +41,23 @@ pub fn mod_normalize_path(String) -> String
 
 pub fn path_to_uri(String) -> String
 
+pub fn prepare_rename_at_position(OpenDoc, Array[OpenDoc], @modsys.ModuleFs?, Array[String], LspPosition, @eval.EvalLimits) -> LspPrepareRenameResult?
+
 pub fn references_at_position(OpenDoc, Array[OpenDoc], @modsys.ModuleFs?, AnalyzedPackage, LspPosition, Bool, @eval.EvalLimits) -> Array[LspLocation]
 
+pub fn rename_at_position(OpenDoc, Array[OpenDoc], @modsys.ModuleFs?, Array[String], LspPosition, String, @eval.EvalLimits) -> Result[LspWorkspaceEdit, LspRequestError]
+
+pub fn semantic_token_modifiers() -> Array[String]
+
+pub fn semantic_token_types() -> Array[String]
+
+pub fn semantic_tokens_full(OpenDoc, AnalyzedPackage, limits? : @eval.EvalLimits) -> Result[Array[Int32], String]
+
+pub fn semantic_tokens_range(OpenDoc, AnalyzedPackage, LspRange, limits? : @eval.EvalLimits) -> Result[Array[Int32], String]
+
 pub fn uri_to_path(String) -> String
+
+pub fn workspace_symbols(String, Array[OpenDoc], @modsys.ModuleFs?, Array[String], @eval.EvalLimits) -> Array[LspWorkspaceSymbol]
 
 // Errors
 
@@ -162,20 +176,42 @@ pub(all) struct LspPosition {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) struct LspPrepareRenameResult {
+  range : LspRange
+  placeholder : String
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) struct LspRange {
   start : LspPosition
   end : LspPosition
 }
 
+#derive(Eq, @debug.Debug)
+pub(all) struct LspRequestError {
+  kind : LspRequestErrorKind
+  message : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum LspRequestErrorKind {
+  InvalidParams
+  RequestFailed
+  ContentModified
+}
+
 pub struct LspServer {
   backing_fs : @modsys.ModuleFs?
   mut root_uri : String?
+  workspace_roots : Array[String]
   limits : @eval.EvalLimits
   frame_reader : FrameReader
   mut initialized : Bool
   mut initialized_notified : Bool
   mut shutdown_requested : Bool
   mut exited : Bool
+  mut client_prepare_rename : Bool
+  mut client_document_changes : Bool
   docs : Array[OpenDoc]
 }
 pub fn LspServer::exit_code(Self) -> Int32
@@ -186,6 +222,19 @@ pub fn LspServer::open_document_uris(Self) -> Array[String]
 pub fn LspServer::should_exit(Self) -> Bool
 
 #derive(Eq, @debug.Debug)
+pub(all) struct LspTextDocumentEdit {
+  uri : String
+  version : Int32?
+  edits : Array[LspTextEdit]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LspTextEdit {
+  range : LspRange
+  new_text : String
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) enum LspTransportError {
   HeaderTooLarge(Int32)
   InvalidHeader(String)
@@ -194,6 +243,20 @@ pub(all) enum LspTransportError {
   InvalidUtf8(String)
 }
 pub fn LspTransportError::format(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LspWorkspaceEdit {
+  changes : Array[(String, Array[LspTextEdit])]
+  document_changes : Array[LspTextDocumentEdit]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LspWorkspaceSymbol {
+  name : String
+  kind : Int32
+  location : LspLocation
+  container_name : String
+}
 
 pub struct OpenDoc {
   uri : String

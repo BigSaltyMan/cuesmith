@@ -361,20 +361,47 @@ def test_initialize_capabilities(binary: Path, tmp: Path) -> None:
         assert sync.get("change") == 2, f"expected incremental change=2, got {sync}"
         assert sync.get("save", {}).get("includeText") is True, sync
 
-        # All 8 capability providers enabled
+        # All capability providers enabled
         assert caps.get("hoverProvider") is True, caps
         assert caps.get("definitionProvider") is True, caps
         assert caps.get("referencesProvider") is True, caps
         assert caps.get("documentSymbolProvider") is True, caps
+        assert caps.get("workspaceSymbolProvider") is True, caps
         comp = caps.get("completionProvider")
         assert isinstance(comp, dict) and "." in comp.get("triggerCharacters", []), caps
         assert caps.get("documentFormattingProvider") is True, caps
         assert caps.get("codeActionProvider") is True, caps
         assert caps.get("inlayHintProvider") is True, caps
+        # Without client prepareSupport capability, renameProvider must be boolean True
+        assert caps.get("renameProvider") is True, caps
+        sem = caps.get("semanticTokensProvider")
+        assert isinstance(sem, dict) and sem.get("range") is True, caps
+        assert sem.get("full") == {"delta": False}, caps
+        legend = sem.get("legend", {})
+        assert len(legend.get("tokenTypes", [])) == 12, caps
+        assert len(legend.get("tokenModifiers", [])) == 4, caps
 
         rc = client.shutdown_and_exit()
         assert rc == 0, f"expected exit 0, got {rc}; stderr={client.stderr_text()}"
         assert client.stderr_text() == "", client.stderr_text()
+
+    with LspClient(binary, cwd=tmp) as client2:
+        init_res2 = client2.request(
+            "initialize",
+            {
+                "processId": None,
+                "rootUri": path_to_uri(tmp),
+                "capabilities": {
+                    "textDocument": {"rename": {"prepareSupport": True}},
+                    "workspace": {"workspaceEdit": {"documentChanges": True}},
+                },
+            },
+        )["result"]
+        client2.notify("initialized", {})
+        assert init_res2["capabilities"].get("renameProvider") == {
+            "prepareProvider": True
+        }, init_res2
+        assert client2.shutdown_and_exit() == 0
 
 
 # ---------------------------------------------------------------------------
@@ -992,6 +1019,173 @@ def test_inlay_hints(binary: Path, tmp: Path) -> None:
         assert client.stderr_text() == "", client.stderr_text()
 
 
+def test_lsp_317_advanced_e2e(binary: Path, tmp: Path) -> None:
+    ws = tmp / "adv_ws"
+    other_cwd = tmp / "other_cwd"
+    other_cwd.mkdir(parents=True, exist_ok=True)
+    (ws / "cue.mod").mkdir(parents=True, exist_ok=True)
+    (ws / "schema").mkdir(parents=True, exist_ok=True)
+    (ws / "app").mkdir(parents=True, exist_ok=True)
+
+    (ws / "cue.mod" / "module.cue").write_text(
+        'module: "example.com/adv@v0"\n', encoding="utf-8"
+    )
+    schema_path = ws / "schema" / "service.cue"
+    schema_path.write_text(
+        "package schema\n\n#Service: {\n\tname: string\n\tport: int\n}\n",
+        encoding="utf-8",
+    )
+    main_path = ws / "app" / "main.cue"
+    main_src = (
+        'package app\n\nimport "example.com/adv/schema"\n\n'
+        'svc: schema.#Service & {\n\tname: "api"\n\tport: 8080\n}\n'
+    )
+    main_path.write_text(main_src, encoding="utf-8")
+
+    main_uri = path_to_uri(main_path)
+    schema_uri = path_to_uri(schema_path)
+
+    # Start server from unrelated cwd so initialize rootUri override is tested
+    with LspClient(binary, cwd=other_cwd) as client:
+        init_resp = client.request(
+            "initialize",
+            {
+                "processId": None,
+                "rootUri": path_to_uri(ws),
+                "capabilities": {
+                    "textDocument": {"rename": {"prepareSupport": True}},
+                    "workspace": {"workspaceEdit": {"documentChanges": True}},
+                },
+            },
+        )["result"]
+        assert init_resp["capabilities"].get("renameProvider") == {
+            "prepareProvider": True
+        }, init_resp
+        client.notify("initialized", {})
+
+        # Open ONLY app/main.cue; leave schema/service.cue closed on disk
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": main_uri,
+                    "languageId": "cue",
+                    "version": 4,
+                    "text": main_src,
+                }
+            },
+        )
+        client.wait_notification("textDocument/publishDiagnostics", uri=main_uri)
+
+        # workspace/symbol finds closed disk schema.#Service + package entries
+        ws_syms = client.request("workspace/symbol", {"query": "Service"})["result"]
+        assert any(
+            s["name"] == "#Service" and s["location"]["uri"] == schema_uri
+            for s in ws_syms
+        ), ws_syms
+        ws_err = client.request("workspace/symbol", {})
+        assert ws_err.get("error", {}).get("code") == -32602, ws_err
+
+        # prepareRename + rename on schema.#Service (`main.cue` line 4 col 12)
+        prep = client.request(
+            "textDocument/prepareRename",
+            {
+                "textDocument": {"uri": main_uri},
+                "position": {"line": 4, "character": 12},
+            },
+        )["result"]
+        assert prep is not None and prep["placeholder"] == "#Service", prep
+
+        ren = client.request(
+            "textDocument/rename",
+            {
+                "textDocument": {"uri": main_uri},
+                "position": {"line": 4, "character": 12},
+                "newName": "#AppService",
+            },
+        )["result"]
+        assert "changes" not in ren, ren
+        dcs = ren["documentChanges"]
+        assert len(dcs) == 2, ren
+        by_uri = {dc["textDocument"]["uri"]: dc for dc in dcs}
+        assert by_uri[main_uri]["textDocument"]["version"] == 4, by_uri
+        assert by_uri[schema_uri]["textDocument"]["version"] is None, by_uri
+
+        # Apply edits to disk texts, verify exact sliced "#Service" spans, and re-verify definition after rename
+        def apply_edits(src: str, edits: list[dict[str, Any]]) -> str:
+            lines = src.splitlines(keepends=True)
+            offsets: list[int] = [0]
+            for ln in lines:
+                offsets.append(offsets[-1] + len(ln))
+
+            def to_off(pos: dict[str, int]) -> int:
+                return offsets[pos["line"]] + pos["character"]
+
+            resolved = sorted(
+                [(to_off(e["range"]["start"]), to_off(e["range"]["end"]), e["newText"]) for e in edits],
+                reverse=True,
+            )
+            cur = src
+            for s_off, e_off, new_t in resolved:
+                assert cur[s_off:e_off] == "#Service", f"unexpected old slice: {cur[s_off:e_off]!r}"
+                cur = cur[:s_off] + new_t + cur[e_off:]
+            return cur
+
+        schema_after = apply_edits(schema_path.read_text(encoding="utf-8"), by_uri[schema_uri]["edits"])
+        main_after = apply_edits(main_src, by_uri[main_uri]["edits"])
+        assert "#AppService: {" in schema_after, schema_after
+        assert "schema.#AppService & {" in main_after, main_after
+        schema_path.write_text(schema_after, encoding="utf-8")
+        main_path.write_text(main_after, encoding="utf-8")
+        client.notify(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": main_uri, "version": 5},
+                "contentChanges": [{"text": main_after}],
+            },
+        )
+        post_diag = client.wait_notification("textDocument/publishDiagnostics", uri=main_uri)
+        assert post_diag["params"]["diagnostics"] == [], post_diag
+        post_def = client.request(
+            "textDocument/definition",
+            {"textDocument": {"uri": main_uri}, "position": {"line": 4, "character": 12}},
+        )["result"]
+        assert len(post_def) == 1 and post_def[0]["uri"] == schema_uri, post_def
+
+        # semanticTokens/full & range + reversed range -32602
+        sem_full = client.request(
+            "textDocument/semanticTokens/full",
+            {"textDocument": {"uri": main_uri}},
+        )["result"]
+        assert isinstance(sem_full.get("data"), list) and len(sem_full["data"]) >= 15
+        sem_rng = client.request(
+            "textDocument/semanticTokens/range",
+            {
+                "textDocument": {"uri": main_uri},
+                "range": {
+                    "start": {"line": 4, "character": 0},
+                    "end": {"line": 5, "character": 0},
+                },
+            },
+        )["result"]
+        assert 0 < len(sem_rng["data"]) < len(sem_full["data"]), sem_rng
+        sem_rev = client.request(
+            "textDocument/semanticTokens/range",
+            {
+                "textDocument": {"uri": main_uri},
+                "range": {
+                    "start": {"line": 5, "character": 0},
+                    "end": {"line": 4, "character": 0},
+                },
+            },
+        )
+        assert sem_rev.get("error", {}).get("code") == -32602, sem_rev
+
+        rc = client.shutdown_and_exit()
+        assert rc == 0, f"expected exit 0, got {rc}; stderr={client.stderr_text()}"
+        assert client.stderr_text() == "", client.stderr_text()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run real-subprocess E2E tests for `cuesmith lsp`."
@@ -1014,6 +1208,7 @@ def main(argv: list[str] | None = None) -> int:
         test_multifile_workspace_navigation_symbols_completion,
         test_formatting_and_code_action,
         test_inlay_hints,
+        test_lsp_317_advanced_e2e,
         test_protocol_resilience,
         test_exit_without_shutdown_and_bad_framing,
     ]
