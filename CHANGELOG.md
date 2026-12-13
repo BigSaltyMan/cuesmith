@@ -4,6 +4,23 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-13 (Release Candidate)
+
+### Added & Changed (LSP 3.17 Advanced Capabilities, YAML 1.2 Complex/Scalar Keys & Studio Redesign)
+
+- **LSP 3.17 Workspace Symbols, Rename & Semantic Tokens (`lsp/advanced.mbt`, `lsp/semantic_tokens.mbt`, `lsp/server.mbt`, `lsp/position.mbt`)**:
+  - Added `workspace/symbol`, two-phase `textDocument/prepareRename` + atomic cross-file `textDocument/rename` (`LspWorkspaceEdit` with `changes` and versioned `documentChanges`), and `textDocument/semanticTokens/full` + `textDocument/semanticTokens/range` (`12` fixed token types / `4` modifiers, UTF-16 delta encoding with surrogate-pair safety, `MAX_SEMANTIC_TOKENS = 50000` budget) across `wasm-gc`, `js`, and `native`.
+  - Additive public exports strictly confined to `lsp/pkg.generated.mbti` (`workspace_symbols`, `prepare_rename_at_position`, `rename_at_position`, `semantic_token_types`, `semantic_token_modifiers`, `semantic_tokens_full`, `semantic_tokens_range`, `LineIndex::position_to_utf16_offset`, and supporting types); all 9 other library `.mbti` files unchanged.
+  - Added `test_lsp_317_advanced_e2e` to `scripts/test_lsp_e2e.py` (**11/11** native LSP E2E groups PASS).
+- **YAML 1.2 Non-String Scalar & Explicit `?` Mapping Keys (`codec/yaml.mbt`)**:
+  - Added decoding support for YAML 1.2 non-string scalar keys (integers, floats, booleans, null normalized to CUE string field labels), explicit `?` complex scalar keys, and single-pair flow sequence maps under `EvalBudget`, matching common `cue v0.12.1` behavior while failing closed on collection (`!!seq`/`!!map`) keys, alias keys, and duplicate decoded keys. Signed numeric keys and tagged integral float keys preserve their lexical spelling as CueSmith extensions, and non-finite `.inf`/`-.inf`/`.nan` floats remain unsupported.
+  - Expanded `testdata/oracle/07_vet_json_yaml.json`, bringing `scripts/differential_oracle.py` to **357** total vectors: **`334/334` `common` PASS** against pinned official `cue v0.12.1`, **`23/23` `cuesmith_ext` PASS**, and **`0` `known_diff`**.
+- **Web IDE Studio Redesign, EN / 中文 Bilingual UI & Live Semantic Highlighting (`examples/web-ide/`)**:
+  - Redesigned the 5-view offline Web IDE in Architectural Drafting Studio palette (light `#f3f5f8` mineral stone + `#ffffff` sheets + `#1456d9` signal cobalt, zero CDN, zero `innerHTML`) and added an instant **EN / 中文** bilingual UI switcher preserving runtime diagnostics cleanly.
+  - Added live synced LSP 3.17 semantic token highlighting backdrop (`MAX_HIGHLIGHT_DOM_NODES = 12000` + `DocumentFragment` node coalescing and bounded fallback), `F2` / `Enter` / `Escape` bound rename & `Ctrl+Shift+O` workspace symbol keyboard workflows, and hardened single-document `didChange` coalescing (`ensureIdeDocumentSynced`), trigger-context cursor snapshots across Hover/Definition/References/Complete, and `try/finally` post-sync refresh.
+- **Version Metadata, Documentation & Release Readiness**:
+  - Bumped version strings to `0.3.2` across `moon.mod`, `cli`, `compat`, `lsp`, `examples/basic-vet`, `scripts/test_cli_native.py`, and reference docs (`README.md`, `README.zh-CN.md`, `CHANGELOG.md`, `docs/language-support.md`, `docs/cli.md`, `docs/architecture.md`), updating README release-tag references to `v0.3.2` matching `moon.mod`.
+
 ## [0.3.1] - 2026-12-12 (Release Candidate)
 
 ### Fixed & Changed (Third-Party Licensing, Math Provenance and Revised LSP Docs, Provenance-Bound Builds & Audit Hardening)

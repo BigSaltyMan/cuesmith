@@ -273,22 +273,25 @@ cuesmith lsp
 ```
 
 - Accepts `-h` / `--help` (exit `0`). Any unknown flag or unexpected positional argument is rejected on stderr with exit code `2`.
-- **Supported LSP 3.17 Capabilities (8)**:
+- **Supported LSP 3.17 Capabilities (11)**:
   1. `textDocument/publishDiagnostics`: live syntax, `cue.mod` resolution, and lattice evaluation diagnostics on `didOpen`, incremental/full `didChange` (UTF-16 offsets), and `didSave`; clears diagnostics on `didClose` and re-publishes diagnostics for open sibling files in the same package.
   2. `textDocument/hover`: Markdown hover cards displaying declaration kind (`!` / `?`), evaluated lattice value, resolved default value for disjunctions, and leading `//` doc comments.
   3. `textDocument/definition` & `textDocument/references`: jump-to-definition and reference search within a file, across files in the same package, and across `cue.mod` package imports (honoring `context.includeDeclaration`).
   4. `textDocument/documentSymbol`: hierarchical `DocumentSymbol` outlines for `#Def`, `_hidden`, `let`, and concrete fields.
-  5. `textDocument/completion`: context-aware completions for all 22 pure CUE `v0.12.1` stdlib packages (337 symbols, including `strings.`, `list.`, `math.`, `math/bits.`, `struct.`, `encoding/json.`, `encoding/yaml.`, `encoding/base64.`, `encoding/hex.`, `encoding/csv.`, `net.`, `time.`, `regexp.`, `strconv.`, `path.`, `crypto/md5.`, `crypto/sha1.`, `crypto/sha256.`, `crypto/sha512.`, `crypto/hmac.`, `uuid.`, `html.`), imported user packages, unfilled schema fields (`!` / `?`), local declarations, and built-in types.
-  6. `textDocument/formatting`: canonical, comment-preserving CUE formatting returning a full-document edit when changes are needed (`[]` when already canonical).
-  7. `textDocument/codeAction`: proof-verified `"Trim redundant fields"` quick-fix (`@trim`) and `"Format CUE document"` when unformatted.
-  8. `textDocument/inlayHint`: range-filtered compact inline hints showing resolved defaults (`= ...`) or evaluated/constrained values (`: ...`) for computed/referenced/constrained fields.
+  5. `workspace/symbol`: case-insensitive workspace-wide `#Def`, `_hidden`, and top-level symbol search across open documents and `cue.mod` packages (`SymbolInformation[]`).
+  6. `textDocument/completion`: context-aware completions for all 22 pure CUE `v0.12.1` stdlib packages (337 symbols, including `strings.`, `list.`, `math.`, `math/bits.`, `struct.`, `encoding/json.`, `encoding/yaml.`, `encoding/base64.`, `encoding/hex.`, `encoding/csv.`, `net.`, `time.`, `regexp.`, `strconv.`, `path.`, `crypto/md5.`, `crypto/sha1.`, `crypto/sha256.`, `crypto/sha512.`, `crypto/hmac.`, `uuid.`, `html.`), imported user packages, unfilled schema fields (`!` / `?`), local declarations, and built-in types.
+  7. `textDocument/formatting`: canonical, comment-preserving CUE formatting returning a full-document edit when changes are needed (`[]` when already canonical).
+  8. `textDocument/codeAction`: proof-verified `"Trim redundant fields"` quick-fix (`@trim`) and `"Format CUE document"` when unformatted.
+  9. `textDocument/inlayHint`: range-filtered compact inline hints showing resolved defaults (`= ...`) or evaluated/constrained values (`: ...`) for computed/referenced/constrained fields.
+  10. `textDocument/prepareRename` & `textDocument/rename`: two-phase safe rename guard and atomic cross-file `WorkspaceEdit` (`changes` or versioned `documentChanges`) across same-package and `cue.mod` cross-package references.
+  11. `textDocument/semanticTokens/full` & `textDocument/semanticTokens/range`: relative delta-encoded semantic token arrays using the fixed 12-type / 4-modifier legend (`namespace`, `type`, `struct`, `property`, `variable`, `function`, `keyword`, `string`, `number`, `operator`, `comment`, `decorator`) with UTF-16 surrogate-pair accuracy and `MAX_SEMANTIC_TOKENS = 50000` budget.
 - **Multi-file `cue.mod` overlays**: Unsaved open editor buffers are overlaid on top of on-disk workspace files (while preserving symlink rejection checks), updating cross-file diagnostics, navigation, and completions immediately without saving to disk.
 - **Exit code contract**: Exits `0` only when `shutdown` was received before `exit`; exits `1` on `exit` without `shutdown` or malformed/oversized `Content-Length` framing errors.
 - **Editor setup & protocol reference**: See [`examples/editor-lsp/README.md`](../examples/editor-lsp/README.md) (with ready-to-use [`vscode/settings.json`](../examples/editor-lsp/vscode/settings.json) and [`neovim/cuesmith_lsp.lua`](../examples/editor-lsp/neovim/cuesmith_lsp.lua)) and [`testdata/lsp/basic_session.json`](../testdata/lsp/basic_session.json).
 
 ### `cuesmith version` and `cuesmith help`
 
-- `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith <version>` (matching `moon.mod`, e.g. `cuesmith 0.3.1`) to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
+- `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith <version>` (matching `moon.mod`, e.g. `cuesmith 0.3.2`) to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
 - `cuesmith help [COMMAND]` (aliases: `--help`, `-h`): prints global usage or subcommand usage to stdout and exits `0`. Accepts at most one valid subcommand name; unknown subcommands or extra arguments exit `2`.
 
 ---
@@ -392,7 +395,7 @@ python3 scripts/test_cli_native.py
 
 ### LSP 3.17 End-to-End Tests (`scripts/test_lsp_e2e.py`)
 
-Builds (or accepts `--cuesmith-bin`) the native `cuesmith` binary and drives real `cuesmith lsp` stdio subprocesses through timeout-safe binary `Content-Length` framing across CLI flags, `initialize` capabilities, incremental `didChange` diagnostics, UTF-16 `🚀` surrogate-pair offsets, Markdown `hover`, multi-file `cue.mod` `definition` & `references`, `documentSymbol`, stdlib/package/schema `completion`, `formatting`, `codeAction` (`"Trim redundant fields"` + `"Format CUE document"`), `inlayHint`, JSON-RPC error resilience (`-32700`, `-32600`, `-32601`), clean `shutdown` + `exit` (`0`), `exit` without `shutdown` (`1`), and malformed/oversized `Content-Length` framing guardrails:
+Builds (or accepts `--cuesmith-bin`) the native `cuesmith` binary and drives real `cuesmith lsp` stdio subprocesses through timeout-safe binary `Content-Length` framing across CLI flags, `initialize` capabilities, incremental `didChange` diagnostics, UTF-16 `🚀` surrogate-pair offsets, Markdown `hover`, multi-file `cue.mod` `definition` & `references`, `documentSymbol`, `workspace/symbol`, stdlib/package/schema `completion`, `formatting`, `codeAction` (`"Trim redundant fields"` + `"Format CUE document"`), `inlayHint`, two-phase `prepareRename`/`rename`, `semanticTokens/full` & `semanticTokens/range`, JSON-RPC error resilience (`-32700`, `-32600`, `-32601`), clean `shutdown` + `exit` (`0`), `exit` without `shutdown` (`1`), and malformed/oversized `Content-Length` framing guardrails:
 
 ```sh
 python3 scripts/test_lsp_e2e.py
@@ -400,7 +403,7 @@ python3 scripts/test_lsp_e2e.py
 
 ### Differential Oracle (`scripts/differential_oracle.py`)
 
-Runs the **347** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `10_trim.json`: `325 common`, `22 cuesmith_ext`, `0 known_diff`) covering scalars/bounds, 34-digit half-away-from-zero `Decimal` division, RE2 `(?U)`/`(?-U)`/`(?U:...)` inline flags, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, all 22 stdlib packages (`337/337` symbols, incl. PikeVM `regexp` capture groups and custom `list` comparators), `vet`/JSON/YAML (incl. anchors/aliases `&`/`*`, merge keys `<<`, and multi-document streams `---`/`...`), comment-preserving `fmt` idempotence & semantic invariance, `@if(...)`/`@ignore()`, sandboxed `@extern(embed)` + `@embed(...)`, `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows, and `trim` semantic-equivalence verification:
+Runs the **357** structured test vectors in `testdata/oracle/` (`01_scalars_bounds.json` through `10_trim.json`: `334 common`, `23 cuesmith_ext`, `0 known_diff`) covering scalars/bounds, 34-digit half-away-from-zero `Decimal` division, RE2 `(?U)`/`(?-U)`/`(?U:...)` inline flags, lattice unification, disjunctions/defaults, closedness/patterns, comprehensions/cycles, all 22 stdlib packages (`337/337` symbols, incl. PikeVM `regexp` capture groups and custom `list` comparators), `vet`/JSON/YAML (incl. anchors/aliases `&`/`*`, merge keys `<<`, multi-document streams `---`/`...`, non-string scalar keys, and explicit `?` complex scalar keys), comment-preserving `fmt` idempotence & semantic invariance, `@if(...)`/`@ignore()`, sandboxed `@extern(embed)` + `@embed(...)`, `cue.mod` multi-file / cross-package / `:pkg` / vendored package workflows, and `trim` semantic-equivalence verification:
 
 ```sh
 # Offline self-check (no Go or official `cue` binary required;
