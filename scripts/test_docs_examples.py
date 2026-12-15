@@ -53,7 +53,7 @@ from package_release import archive_name_for, read_moon_mod_version  # noqa: E40
 # Latest publicly published GitHub Release / Mooncakes baseline whose downloadable
 # release tarball + SHA256SUMS are live today. Distinct from `moon.mod`'s local
 # source candidate version until the new version is actually tagged and published.
-PUBLISHED_RELEASE_VERSION = "0.3.2"
+PUBLISHED_RELEASE_VERSION = "0.3.3"
 
 REQUIRED_EDITOR_LSP_CAPABILITIES: tuple[str, ...] = (
     "textDocument/publishDiagnostics",
