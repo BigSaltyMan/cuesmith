@@ -4,7 +4,7 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.3] - 2026-12-15 (Release Candidate)
+## [0.3.3] - 2026-12-15
 
 ### Security, Hardening, Performance, Release Verification & Documentation
 
@@ -46,7 +46,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Version Metadata, Documentation & Release Readiness**:
   - Bumped version strings to `0.3.2` across `moon.mod`, `cli`, `compat`, `lsp`, `examples/basic-vet`, `scripts/test_cli_native.py`, and reference docs (`README.md`, `README.zh-CN.md`, `CHANGELOG.md`, `docs/language-support.md`, `docs/cli.md`, `docs/architecture.md`), updating README release-tag references to `v0.3.2` matching `moon.mod`.
 
-## [0.3.1] - 2026-12-12 (Release Candidate)
+## [0.3.1] - 2026-12-12
 
 ### Fixed & Changed (Third-Party Licensing, Math Provenance and Revised LSP Docs, Provenance-Bound Builds & Audit Hardening)
 

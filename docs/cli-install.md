@@ -24,7 +24,7 @@ Each tagged GitHub Release publishes 4 native CLI archives, the offline Web IDE 
 ### Runtime Linkage Verification Policy
 
 - **Published `v0.3.2` baseline**: Verified standard host OS dynamic imports (`libc.so.6` / `libm.so.6` on Linux `x86_64`, `ld-linux-aarch64.so.1` / `libc.so.6` / `libm.so.6` on Linux `arm64`, `/usr/lib/libSystem.B.dylib` on macOS `arm64`, and static MSVC `/MT` `LIBCMT` + standard Windows system DLLs on Windows `x86_64`, rejecting TinyCC dynamic dependencies).
-- **`v0.3.3` candidate release pipeline (`scripts/build_cli.py`, `scripts/package_release.py`)**: Additionally enforces strict automated dynamic-linker gates (zero `RPATH`/`RUNPATH` and `linux-vdso.so*`-only pathless allowlist on Linux via `readelf -d`/`ldd`, zero `LC_RPATH` on macOS via `otool -l`, `api-ms-win-crt-*` dynamic-CRT rejection on Windows) plus isolated extraction smoke testing on all 4 native runners and the Web IDE archive.
+- **`v0.3.3` release pipeline (`scripts/build_cli.py`, `scripts/package_release.py`)**: Additionally enforces strict automated dynamic-linker gates (zero `RPATH`/`RUNPATH` and `linux-vdso.so*`-only pathless allowlist on Linux via `readelf -d`/`ldd`, zero `LC_RPATH` on macOS via `otool -l`, `api-ms-win-crt-*` dynamic-CRT rejection on Windows) plus isolated extraction smoke testing on all 4 native runners and the Web IDE archive.
 
 ---
 

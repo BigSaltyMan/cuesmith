@@ -4,9 +4,9 @@
 
 **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** 的纯 MoonBit（`moonc >= 1.0.0-rc1`）实现——基于数学值格（Value Lattice）的配置、校验与数据约束语言工具链，除 `moonbitlang/core` 外**零外部库依赖**，完整支持 `wasm`、`wasm-gc`、`js` 与 `native` 目标。
 
-> **发布状态（已发布基线：`v0.3.2` | 当前源码树：`v0.3.3` 发布候选）**
+> **CueSmith `v0.3.3`**
 >
-> [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（`moon add BigSaltyMan/cuesmith`）与 [GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.3.2) 最新公开发布基线为 **`v0.3.2`**（`2dd2c2e`），零后端在线 Web IDE 已部署至 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。当前本地源码树准备 **`v0.3.3` 发布候选**：统一 CLI no-follow 与特殊文件安全读取、线性哈希 LSP JSON-RPC 与 fail-closed 打开文档会话限额、解耦 `1 MiB` 单文件与 `16 MiB` 工作区累计预算、4 桶重命名风险索引与请求内词法复用、4 平台发行归档隔离冒烟、全 7 示例回归（`scripts/test_examples.py`）、`scripts/acceptance.py` 编排入口、语义等价校验的 20 轮基准（`docs/benchmarks.md`）与 `SECURITY.md`，并保持全部 10 个库包 **`.mbti` 零漂移**（`wasm` **689/689**、`wasm-gc` **689/689**、`js` **716/716**、`native` **692/692**，`cue v0.12.1` 差分预言机 `334/334` `common` 一致通过）。
+> 分发入口：MoonBit 库见 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（`moon add BigSaltyMan/cuesmith`），四平台预编译原生 CLI 归档见 [GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases)，零后端在线 Web IDE 见 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。`v0.3.3` 提供统一 CLI no-follow 与特殊文件安全读取、线性哈希 LSP JSON-RPC 与 fail-closed 打开文档会话限额、解耦 `1 MiB` 单文件与 `16 MiB` 工作区累计预算、4 桶重命名风险索引与请求内词法复用、4 平台发行归档隔离冒烟、全 7 示例回归（`scripts/test_examples.py`）、`scripts/acceptance.py` 验收编排、语义等价校验的 20 轮基准（`docs/benchmarks.md`）与 `SECURITY.md`，并保持全部 10 个库包 **`.mbti` 零漂移**（`wasm` **689/689**、`wasm-gc` **689/689**、`js` **716/716**、`native` **692/692**，`cue v0.12.1` 差分预言机 `334/334` `common` 一致通过）。
 
 ---
 
@@ -40,7 +40,7 @@
 
 ### 预编译原生 CLI（`linux-x86_64`、`linux-arm64`、`macos-arm64`、`windows-x86_64`）
 
-从 [GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.3.2) 获取零外部运行时依赖的预编译包（附 `SHA256SUMS` 与 `build-info.json`），四平台下载、校验与安装步骤详见 [`docs/cli-install.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli-install.md)。
+从 [GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases) 获取零外部运行时依赖的预编译包（附 `SHA256SUMS` 与 `build-info.json`），四平台下载、校验与安装步骤详见 [`docs/cli-install.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli-install.md)。
 
 也可在本地源码检出直接构建（仅需 Python 3 标准库）：
 
@@ -287,7 +287,7 @@ python3 scripts/acceptance.py --full --cue-bin /path/to/cue --json
 
 - **安全策略与信任边界**：详见 [`SECURITY.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/SECURITY.md)（CLI no-follow 读取与原子写、离线默认 JSON Schema 与 `modsys` 沙箱、LSP 会话与工作区预算、逻辑预算与 OS 内存差异披露及 `SHA256SUMS` 校验范围）。
 
-> **版本引用说明**：下方许可与声明链接使用与 `moon.mod` 一致的 `v0.3.3` 版本引用。当前候选版本仍在本地验收，请先查阅本地同名文件。发布后可用 `scripts/release_audit.py --verify-remote` 核对远端版本对应的提交及法律文件内容。
+> **版本引用说明**：下方许可与声明链接对应与 `moon.mod` 一致的 `v0.3.3` 标签（当前仓库检出、Mooncakes 发布包及各发行归档内均随附完全一致的本地副本；发布后可用 `scripts/release_audit.py --verify-remote` 核对远端标签一致性）。
 
 - **CueSmith** 基于 [Apache License, Version 2.0](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSE) 开源；依据 Apache-2.0 第 4(d) 条编写的分章节第三方版权声明、适用许可正文、免责条款与分产物映射全文见 [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/NOTICE)。
 - **Unicode UCD 16.0.0（`Unicode-3.0`）**：[`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/eval/regex_unicode.mbt)（`scripts/gen_regex_unicode.py`）、[`builtins/strings.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/strings.mbt)（`str_lower_ranges`、`str_upper_ranges`、`str_char_to_title`、`str_is_space`）、[`builtins/strconv.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/strconv.mbt)（`scv_cat_c_ranges`、`scv_is_non_ascii_zs`）与 [`codec/json_schema_idna_tables.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/codec/json_schema_idna_tables.mbt)（`scripts/gen_idna_unicode.py`）派生查找表遵循 [Unicode License v3（`Unicode-3.0`）](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/Unicode-3.0.txt)（官方原文：[`unicode.org/license.txt`](https://www.unicode.org/license.txt)）。

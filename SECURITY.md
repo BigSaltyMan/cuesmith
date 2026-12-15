@@ -4,7 +4,7 @@
 
 | Version | Status | Notes |
 | --- | --- | --- |
-| `0.3.x` | Supported | Active release line (published baseline `v0.3.2`; current source tree `v0.3.3`) |
+| `0.3.x` | Supported | Active release line (`v0.3.3`) |
 | `< 0.3.0` | Unsupported | Please upgrade to the latest `0.3.x` release |
 
 ## Reporting a Vulnerability
