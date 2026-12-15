@@ -111,6 +111,14 @@ def compute_stats(samples_ms: list[float]) -> dict[str, float]:
 
 
 def git_status_metadata(root: Path) -> dict[str, Any]:
+    full_proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    commit_full = full_proc.stdout.strip() if full_proc.returncode == 0 and full_proc.stdout.strip() else "unknown"
     sha_proc = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"],
         cwd=str(root),
@@ -127,17 +135,26 @@ def git_status_metadata(root: Path) -> dict[str, Any]:
         text=True,
     )
     dirty = bool(dirty_proc.stdout.strip()) if dirty_proc.returncode == 0 else False
-    return {"commit": commit, "tracked_worktree_dirty": dirty}
+    return {
+        "commit": commit,
+        "commit_full": commit_full,
+        "tracked_worktree_dirty": dirty,
+    }
 
 
-def file_sha256_short(path: Path) -> str:
+def file_sha256_full(path: Path) -> str:
     if not path.is_file():
         return "unknown"
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest()[:12]
+    return h.hexdigest()
+
+
+def file_sha256_short(path: Path) -> str:
+    full = file_sha256_full(path)
+    return full[:12] if full != "unknown" else "unknown"
 
 
 def probe_cli_version(cuesmith_bin: Path) -> str:
@@ -1128,19 +1145,23 @@ def run_suite(
         raise ValueError("--warmup must be >= 0")
 
     git_meta = git_status_metadata(root)
+    primary_sha_full = file_sha256_full(primary_bin)
     primary_meta = {
         "binary": str(primary_bin),
         "source": primary_source,
         "version": probe_cli_version(primary_bin),
-        "sha256": file_sha256_short(primary_bin),
+        "sha256": primary_sha_full,
+        "sha256_short": primary_sha_full[:12] if primary_sha_full != "unknown" else "unknown",
     }
     compare_meta: Optional[dict[str, Any]] = None
     if compare_bin is not None:
+        cmp_sha_full = file_sha256_full(compare_bin)
         compare_meta = {
             "binary": str(compare_bin),
             "source": "baseline_explicit",
             "version": probe_cli_version(compare_bin),
-            "sha256": file_sha256_short(compare_bin),
+            "sha256": cmp_sha_full,
+            "sha256_short": cmp_sha_full[:12] if cmp_sha_full != "unknown" else "unknown",
         }
 
     results: list[dict[str, Any]] = []
@@ -1235,9 +1256,9 @@ def format_markdown(report: dict[str, Any]) -> str:
         f"- **Methodology:** {report['methodology']}",
         (
             f"- **Environment:** HEAD `{git_info['commit']}`{dirty_note}, "
-            f"primary `{p['version']}` (`{p['source']}`, sha256 prefix `{p['sha256']}`), "
+            f"primary `{p['version']}` (`{p['source']}`, sha256 `{p['sha256']}`), "
             + (
-                f"baseline `{report['baseline']['version']}` (`{report['baseline']['source']}`, sha256 prefix `{report['baseline']['sha256']}`), "
+                f"baseline `{report['baseline']['version']}` (`{report['baseline']['source']}`, sha256 `{report['baseline']['sha256']}`), "
                 if has_base
                 else ""
             )

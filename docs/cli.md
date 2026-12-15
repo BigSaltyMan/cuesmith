@@ -364,8 +364,9 @@ Stdin (`-`, `cue:-`, `json:-`, or `yaml:-`) may be specified at most once per CL
 
 When multiple JSON or YAML data files are passed to `cuesmith vet`, each data file is validated **independently** against the CUE schema (or `-d` expression). Data files are never unified with one another, so a valid field in `data1.json` cannot mask a missing or conflicting field in `data2.json`.
 
-### Comment-Preserving Atomic `fmt` & `trim --write`
+### No-Follow File Reading & Comment-Preserving Atomic Writes
 
+- **Uniform no-follow file reads**: Every explicit CLI file argument (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`) is opened via `cuesmith_read_file_nofollow` (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` `S_ISREG` on POSIX; `FILE_FLAG_OPEN_REPARSE_POINT` + `GetFileType == FILE_TYPE_DISK` on Windows). Final-component symlinks, Windows reparse points, FIFOs/sockets/devices, and directories fail closed with exit code `2` without blocking or mutating targets. Standard input (`-`) remains a streaming pipe. See [`SECURITY.md`](../SECURITY.md) for the complete trust boundary model.
 - Preserves leading, inline, between-declaration, nested/empty-struct, list, and EOF `//` comments idempotently (`trim` removes only comments exclusively attached to pruned declarations).
 - Skips rewriting files whose formatted content already matches disk bytes (preserving mtime).
 - Writes atomically via a uniquely named temporary file in the target's parent directory:
@@ -373,11 +374,12 @@ When multiple JSON or YAML data files are passed to `cuesmith vet`, each data fi
   - **Windows**: creates the temporary file with `CreateFileW(..., CREATE_NEW)` preserving the existing target's DACL, flushes with `FlushFileBuffers`, and replaces existing targets with `ReplaceFileW` (`dwReplaceFlags = 0`) using a same-directory backup and rollback on failure; if rollback cannot restore the target (for example, when another process concurrently recreates it), the backup file is preserved on disk and its recovery path is reported in the error message (new targets use `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`).
 - Explicitly rejects symlinks / Windows reparse points and directories with exit code `2`, leaving both the link and its target untouched.
 
-### Streaming `EvalLimits` & UTF-8 Guardrails
+### Streaming `EvalLimits`, LSP Governance & UTF-8 Guardrails
 
 - **File count cap**: `MAX_CLI_FILES = 256` inputs per invocation (exceeding exits `1`).
 - **Streaming byte cap**: cumulative input bytes across all files, stdin, and `-e`/`-d` expressions (including bytes read from inputs that fail UTF-8 validation) are capped by `EvalLimits::default().max_source_bytes` (`1,048,576` bytes / 1 MiB). The native C shim reads in 8 KiB chunks and stops at `remaining_budget + 1` bytes before allocating oversized buffers.
 - **Evaluation guardrails** (`EvalLimits::default()`): `max_ast_nodes = 100,000`, `max_eval_steps = 200,000`, `max_depth = 128`, `max_disjunction_branches = 256`, `max_output_bytes = 4,194,304` (4 MiB).
+- **LSP session & workspace budgets**: JSON-RPC headers (`8 KiB`), payload frames (`4 MiB`), JSON nesting (`64`), JSON value nodes (`262,144`), open documents (`64` docs / `1 MiB` per doc / `16 MiB` cumulative UTF-8 / `1,024` `contentChanges` per notification, failing closed on violation), and workspace scans (`512` files / `512` dirs / `4,096` entries per dir / `16 MiB` cumulative UTF-8 decoupled from the per-file `1 MiB` limit / `2,000,000` binding work units). See [`SECURITY.md`](../SECURITY.md) for the distinction between logical budgets and OS memory limits.
 - **Cumulative output budget & multi-file write atomicity**: `eval`, `vet --json`, `export`, `import-schema`, `export-schema`, `fmt`, and `trim` enforce `max_output_bytes` cumulatively across stdout emissions and multi-file write-backs. In multi-file `fmt` and `trim --write` / `--check` / `--diff`, all files are formatted or trimmed and checked against the cumulative byte budget in memory **before** any file on disk is overwritten; exceeding the budget fails with exit code `1` and writes zero files.
 - **Strict UTF-8 decoding**: rejects invalid leading/continuation bytes, overlong encodings, UTF-16 surrogates, code points above `U+10FFFF`, and truncated multi-byte sequences with exit code `1`.
 
@@ -426,35 +428,22 @@ Additional runner options:
 
 ### CLI Latency Benchmark (`scripts/bench.py`)
 
-Measures reproducible end-to-end native CLI wall-clock latency (including OS process startup; build time excluded) across 6 immutable `examples/` workloads (`eval --out json`, `vet`, `diff-schema --format json --fail-on-breaking`, `trim --check`, `graph --format json --include-stdlib`, and stdin `fmt -`):
+Measures reproducible end-to-end native CLI wall-clock latency (including OS process startup; build time excluded) across 6 immutable `examples/` workloads (`eval --out json`, `vet`, `diff-schema --format json --fail-on-breaking`, `trim --check`, `graph --format json --include-stdlib`, and stdin `fmt -`), verifying exact `Decimal` JSON, `vet` pass/fail, and `fmt` validity/idempotence/semantic equivalence when comparing against official `cue`:
 
 ```sh
 python3 scripts/bench.py --self-test
-python3 scripts/bench.py --runs 7 --markdown
-python3 scripts/bench.py --compare-cue   # optional side-by-side comparison if `cue` is in PATH
+python3 scripts/bench.py --runs 20 --warmup 3 --markdown
+python3 scripts/bench.py --runs 20 --warmup 3 --compare-cue --cue-bin /path/to/cue --markdown
 ```
 
 ### Multi-File Workspace LSP 3.17 Benchmark (`scripts/bench_lsp.py`)
 
-Generates deterministic synthetic multi-package `cue.mod` workspaces with exact business `.cue` file counts (`50`, `200`, `500`) across both **`standard`** and **`risk-dense`** (per-file static string-selector risks scaling `idx.risks` proportionally with workspace size while keeping `#Service` isolated and verifying fail-closed rejection on risky fields) workloads. Each `(workload, scale)` launches a dedicated native `cuesmith lsp` stdio subprocess, waits for a zero-diagnostic `publishDiagnostics` barrier, verifies exact affected URIs (`50`/`200`/`500`) and edit counts (`51`/`201`/`501`) on `textDocument/rename`, and records per-process memory in MiB (`PeakWorkingSetSize` on Windows, `VmHWM` on Linux, sampled `ps -o rss=` on macOS):
+Generates deterministic synthetic multi-package `cue.mod` workspaces with exact business `.cue` file counts (`50`, `200`, `500`) across `standard`, `risk-dense`, and `large-source` (`0.28` / `1.15` / `2.89 MiB`, exercising the decoupled `16 MiB` cumulative workspace budget) workloads plus optional `>16 MiB` fail-closed over-budget verification (`--verify-over-budget`):
 
 ```sh
 python3 scripts/bench_lsp.py --self-test
-python3 scripts/bench_lsp.py --scales 50,200,500 --workload both --warmup 3 --runs 20 --markdown
-python3 scripts/bench_lsp.py --scales 50,200,500 --compare-bin /path/to/cuesmith-v0.3.2 --markdown
+python3 scripts/bench_lsp.py --workload all --scales 50,200,500 --warmup 3 --runs 20 --verify-over-budget --markdown
+python3 scripts/bench_lsp.py --workload all --scales 50,200,500 --compare-bin /path/to/cuesmith-v0.3.2 --markdown
 ```
 
-Observed local comparison (quiet machine, `v0.3.3` release binary 12-char SHA-256 prefix `91c566993e96` vs frozen published `v0.3.2` [`2dd2c2e`] 12-char SHA-256 prefix `7f6bf368da80`, OS `Windows-11-10.0.26300-SP0` `AMD64`, Python `3.14.6`, `warmup=3`, `runs=20`):
-
-| Workload | `.cue` Files (Pkgs) | Rename Edits | Cold Open (ms) | `workspace/symbol` P50/P95 (ms) | `prepareRename` P50/P95 (ms) | `rename` P50/P95 (ms) | `v0.3.2` `rename` P50/P95 (ms) | `rename` Speedup | `semanticTokens` [1 file, 520 B / 69 tok] P50/P95 (ms) | Memory |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `standard` | 50 (11) | 51 (50 URIs) | 29.16 | 23.60 / 25.22 | 33.44 / 36.64 | **55.43** / 57.55 | 52.92 / 56.27 | **0.95x** | 1.55 / 2.11 | 19.04 MiB (peak WS) |
-| `standard` | 200 (41) | 201 (200 URIs) | 29.52 | 84.19 / 86.25 | 132.05 / 139.22 | **218.66** / 226.48 | 224.38 / 230.38 | **1.03x** | 1.47 / 1.84 | 40.47 MiB (peak WS) |
-| `standard` | 500 (101) | 501 (500 URIs) | 30.13 | 204.40 / 215.54 | 337.28 / 356.00 | **560.54** / 598.47 | 549.94 / 567.43 | **0.98x** | 1.95 / 2.67 | 84.45 MiB (peak WS) |
-| `risk-dense` | 50 (11) | 51 (50 URIs) | 31.27 | 29.09 / 31.08 | 45.71 / 48.70 | **79.49** / 84.87 | 81.39 / 88.16 | **1.02x** | 1.64 / 2.49 | 24.65 MiB (peak WS) |
-| `risk-dense` | 200 (41) | 201 (200 URIs) | 30.03 | 107.89 / 111.07 | 187.32 / 196.18 | **330.82** / 345.64 | 342.75 / 359.59 | **1.04x** | 1.56 / 2.07 | 63.71 MiB (peak WS) |
-| `risk-dense` | 500 (101) | 501 (500 URIs) | 29.47 | 264.10 / 279.76 | 468.10 / 503.76 | **858.32** / 912.30 | 925.17 / 959.30 | **1.08x** | 1.64 / 2.04 | 141.25 MiB (peak WS) |
-
-Notes:
-- `workspace/symbol` intentionally returns up to `MAX_WORKSPACE_SYMBOLS = 200` matches (`200` returned on all rows above).
-- In this 20-run local comparison, standard-workload rename median latency varied from `-2.55%` to `+4.74%` relative to `v0.3.2` (`0.95x–1.03x`). Risk-dense workloads showed measured median speedups of `1.02x`, `1.04x`, and `1.08x` at 50, 200, and 500 files respectively (at 500 files with `239,990` UTF-8 bytes and `1,996` generated static string-index expressions, combined `prepareRename + rename` median improved from `1447.69 ms` to **`1328.60 ms`**, `1.09x`). These results describe the measured environment and do not establish a universal performance guarantee. Under hash-table average lookup, `attach_binding_risks` scales as `O(R + Σ(V_f + E_f) + Σ(1 + k_str + k_risk))` time and `O(R + Σ(1 + k_str + k_risk))` space while remaining semantically identical to the prior linear scan.
+See [`docs/benchmarks.md`](./benchmarks.md) for the complete 20-run CLI vs. `cue v0.12.1` and LSP 50/200/500-file tables (including full 64-char binary SHA-256 hashes, P50/P95 latencies, peak memory, and methodology notes), and [`docs/cli-install.md`](./cli-install.md) for prebuilt 4-platform installation and `SHA256SUMS` verification instructions.

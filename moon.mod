@@ -20,4 +20,4 @@ keywords = [
 
 preferred_target = "wasm-gc"
 
-description = "Pure MoonBit CUE toolchain with JSON Schema (Draft-07/2020-12 import, Draft 2020-12 export), OpenAPI 3.0/3.1 import, and cross-target LSP."
+description = "Pure MoonBit CUE engine and toolchain for configuration validation, JSON Schema and OpenAPI interoperability, schema compatibility analysis, semantic trimming, and cross-platform LSP 3.17."

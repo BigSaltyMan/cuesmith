@@ -70,6 +70,18 @@ Or copy the snippet into `~/.config/nvim/lua/cuesmith_lsp.lua` and `require("cue
 - **Neovim 0.10**: Automatically falls back to `vim.lsp.start` in a `FileType` (`cue`) autocmd using `vim.fs.root`.
 - **Custom binary path**: Set `CUESMITH_BIN=/path/to/cuesmith` in your environment if `cuesmith` is not on `PATH`.
 
-## 6. Protocol Session Reference
+## 6. Protocol Session Reference & Automated E2E Verification
 
 See [`../../testdata/lsp/basic_session.json`](../../testdata/lsp/basic_session.json) for a canonical JSON-RPC 2.0 / LSP 3.17 session walkthrough (`initialize` through `exit`).
+
+Run the full native LSP 3.17 end-to-end test suite and editor example verification from the repository root:
+
+```sh
+# Full native `cuesmith lsp` E2E suite (framing, all 11 capabilities, UTF-16, resource guardrails)
+python3 scripts/test_lsp_e2e.py
+
+# Editor config validation + live 10-step replay of testdata/lsp/basic_session.json (plus all other examples)
+python3 scripts/test_examples.py
+```
+
+On Windows PowerShell, substitute `python` for `python3`.

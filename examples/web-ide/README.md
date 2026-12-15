@@ -2,12 +2,15 @@
 
 An offline, zero-backend browser studio with built-in **EN / 中文** language switching, powered by CueSmith compiled directly from MoonBit to a standard ES Module (`cmd/studio`) and isolated inside a Module Web Worker.
 
+- **Live Online Deployment**: [https://bigsaltyman.github.io/cuesmith/](https://bigsaltyman.github.io/cuesmith/) (deployed automatically after all CI checks pass via `.github/workflows/ci.yml::deploy-pages`, with manual fallback in `.github/workflows/pages.yml`).
+
 ## Features
 
-1. **Multi-File `cue.mod` IDE (LSP 3.17 & Trim Proof)**:
+1. **Multi-File `cue.mod` IDE (LSP 3.17, Trim Proof & Interactive Dependency Graph)**:
    - In-memory multi-file `cue.mod` workspaces (`Multi-Package cue.mod`, `Redundant Fields (Trim Proof)`, `Diagnostics & Navigation`), with **Reset Workspace** and **Add File** controls.
    - Live LSP 3.17 session running inside the Web Worker (`initialize`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/publishDiagnostics`, `textDocument/documentSymbol`, `workspace/symbol` via `Ctrl+Shift+O`, `textDocument/hover`, `textDocument/definition` with cross-file tab navigation, `textDocument/references`, `textDocument/completion`, `textDocument/formatting`, `textDocument/prepareRename` & atomic `textDocument/rename` via `F2` / `Enter`, and live `textDocument/semanticTokens/full` syntax highlighting).
    - Workspace-wide `cuesmith trim` with **Trim Equivalence Proof** (`subsumes` equivalence verification badge + unified diff) and guarded **Apply Trimmed** write-back.
+   - Interactive **Package Dependency Graph** (`dep_graph_workspace`): DOM-safe zero-`innerHTML` SVG visualization with click-to-jump verified package nodes, `Include stdlib` toggle, and Mermaid / Graphviz DOT / RFC 8259 JSON export views.
 2. **Cross-Format Schema Diff & SARIF 2.1.0 Audit**:
    - Lattice-backed compatibility analysis (`diff_schemas_api`) across **OpenAPI 3.0/3.1**, **CUE**, and **JSON Schema** (`Auto`, `CUE`, `JSON Schema`, `OpenAPI`) with optional `-d Def` selection.
    - Built-in presets (`OpenAPI 3.0 Breaking Change`, `CUE Schema Evolution`, `JSON Schema Draft 2020-12 Compat`), structured change severity table (`breaking`, `compatible`, `info`), and **Human Report** / **Markdown PR** / **SARIF 2.1.0** toggle with one-click copy.
