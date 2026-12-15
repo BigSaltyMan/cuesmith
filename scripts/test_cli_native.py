@@ -648,7 +648,7 @@ def _test_nofollow_and_special_files(binary: Path, tmp: Path) -> None:
         ]:
             p = run_cli(binary, cmd, cwd=sub, timeout=5.0)
             assert p.returncode == 2, f"{label}: expected exit 2, got {p.returncode}: {p.stderr}"
-            assert b"regular file" in p.stderr.lower(), f"{label}: expected regular-file error: {p.stderr}"
+            assert b"path is not a regular file" in p.stderr.lower(), f"{label}: expected read-stage regular-file error: {p.stderr}"
         assert stat.S_ISFIFO(os.lstat(fifo_cue).st_mode), "FIFO cue was modified"
         assert stat.S_ISFIFO(os.lstat(fifo_json).st_mode), "FIFO json was modified"
 
@@ -1197,7 +1197,6 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
     # 6. POSIX non-regular file (FIFO) atomic write rejection
     if hasattr(os, "mkfifo"):
         import stat
-        import threading
 
         fifo_dir = schema_dir / "posix_fifo"
         fifo_dir.mkdir()
@@ -1220,44 +1219,19 @@ def test_schema_commands(binary: Path, tmp: Path) -> None:
         )
         _assert_no_cuesmith_temp_files(fifo_dir, "posix_fifo export-schema")
 
-        # fmt <fifo>: feed unformatted CUE via a writer thread so fmt reads it
-        # and attempts atomic write-back -> exit 2, FIFO remains a FIFO
-        writer_errors: list[BaseException] = []
-
-        def _feed_fifo() -> None:
-            try:
-                fd = os.open(str(fifo_path), os.O_WRONLY)
-                try:
-                    os.write(fd, b"a:1\n")
-                finally:
-                    os.close(fd)
-            except BaseException as exc:  # pragma: no cover
-                writer_errors.append(exc)
-
-        writer = threading.Thread(target=_feed_fifo, daemon=True)
-        writer.start()
-        try:
-            p_fifo_fmt = subprocess.run(
-                [str(binary), "fmt", str(fifo_path)],
-                cwd=str(fifo_dir),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=15,
-            )
-        finally:
-            if writer.is_alive():
-                try:
-                    rfd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
-                    os.close(rfd)
-                except OSError:
-                    pass
-            writer.join(timeout=5)
-        assert not writer.is_alive(), "FIFO writer thread did not exit"
-        assert not writer_errors, f"FIFO writer failed: {writer_errors}"
+        # fmt <fifo>: with uniform no-follow / O_NONBLOCK regular-file reads,
+        # fmt rejects the FIFO immediately at read time without blocking or
+        # touching the FIFO -> exit 2, FIFO remains a FIFO, zero temp files.
+        p_fifo_fmt = run_cli(
+            binary,
+            ["fmt", str(fifo_path)],
+            cwd=fifo_dir,
+            timeout=5.0,
+        )
         assert p_fifo_fmt.returncode == 2, (
             f"expected fmt <fifo> exit 2, got {p_fifo_fmt.returncode}: {p_fifo_fmt.stderr}"
         )
-        assert b"non-regular" in p_fifo_fmt.stderr.lower(), p_fifo_fmt.stderr
+        assert b"path is not a regular file" in p_fifo_fmt.stderr.lower(), p_fifo_fmt.stderr
         assert stat.S_ISFIFO(os.lstat(fifo_path).st_mode), (
             "fmt replaced FIFO instead of preserving it"
         )
