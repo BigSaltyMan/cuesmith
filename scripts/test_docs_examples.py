@@ -500,37 +500,52 @@ def validate_schema_compat_workflow(
 
 
 def _find_posix_bash_toolchain() -> Optional[str]:
-    """Return path to `bash` if `bash`, `awk`, `sha256sum`, and `tar` are usable."""
-    bash_path = shutil.which("bash")
-    if bash_path is None and os.name == "nt":
-        candidates: list[Path] = []
+    """Return path to native/MSYS2 `bash` if `bash`, `awk`, `sha256sum`, and `tar` are usable.
+
+    On Windows, prefer Git Bash (MSYS2) and explicitly skip `System32\\bash.exe`
+    (WSL launcher, which does not pass Windows env vars or C:/ paths without WSLENV).
+    """
+    candidates: list[str] = []
+    if os.name == "nt":
         git_path = shutil.which("git")
         if git_path is not None:
             git_root = Path(git_path).resolve().parent.parent
-            candidates.extend([git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"])
-        candidates.extend(
-            [
-                Path(r"C:\Program Files\Git\bin\bash.exe"),
-                Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
-            ]
-        )
-        for cand in candidates:
-            if cand.is_file():
-                bash_path = str(cand)
-                break
-    if bash_path is None:
-        return None
-    try:
-        probe = subprocess.run(
-            [bash_path, "-c", "command -v awk >/dev/null && command -v sha256sum >/dev/null && command -v tar >/dev/null"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=5,
-        )
-        if probe.returncode == 0:
-            return bash_path
-    except (OSError, subprocess.SubprocessError):
-        pass
+            for cand in (git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"):
+                if cand.is_file():
+                    candidates.append(str(cand))
+        for fallback in (
+            Path(r"C:\Program Files\Git\bin\bash.exe"),
+            Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+        ):
+            if fallback.is_file() and str(fallback) not in candidates:
+                candidates.append(str(fallback))
+        which_bash = shutil.which("bash")
+        if which_bash is not None:
+            norm_b = os.path.normcase(os.path.abspath(which_bash))
+            if not norm_b.endswith(os.path.normcase(os.path.join("system32", "bash.exe"))):
+                if which_bash not in candidates:
+                    candidates.append(which_bash)
+    else:
+        which_bash = shutil.which("bash")
+        if which_bash is not None:
+            candidates.append(which_bash)
+
+    for bash_path in candidates:
+        try:
+            probe = subprocess.run(
+                [
+                    bash_path,
+                    "-c",
+                    "command -v awk >/dev/null && command -v sha256sum >/dev/null && command -v tar >/dev/null",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+            )
+            if probe.returncode == 0:
+                return bash_path
+        except (OSError, subprocess.SubprocessError):
+            continue
     return None
 
 
@@ -571,12 +586,21 @@ def _run_extracted_bash_verify(
         gh_path = tmp_path / "github_path.txt"
         gh_path.write_text("", encoding="utf-8", newline="\n")
 
+        script_file = tmp_path / "verify_install.sh"
+        script_file.write_text(test_script + "\n", encoding="utf-8", newline="\n")
+
+        def _to_bash_path(p: Path) -> str:
+            s = p.resolve().as_posix()
+            if os.name == "nt" and len(s) >= 2 and s[1] == ":":
+                return "/" + s[0].lower() + s[2:]
+            return s
+
         env = os.environ.copy()
         env["CUESMITH_VERSION"] = version
-        env["RUNNER_TEMP"] = tmp_path.as_posix()
-        env["GITHUB_PATH"] = gh_path.as_posix()
+        env["RUNNER_TEMP"] = _to_bash_path(tmp_path)
+        env["GITHUB_PATH"] = _to_bash_path(gh_path)
         proc = subprocess.run(
-            [bash_path, "-c", test_script],
+            [bash_path, _to_bash_path(script_file)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
