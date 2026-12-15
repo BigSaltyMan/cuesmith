@@ -11,6 +11,9 @@ pub const DEFAULT_MAX_HEADER_BYTES : Int32 = 8192
 pub const MAX_JSON_DEPTH : Int32 = 64
 
 ///|
+const MAX_JSON_NODES : Int32 = 262144
+
+///|
 /// Transport-level framing and UTF-8 decoding errors for LSP over byte streams.
 #derive(Eq, Debug)
 pub(all) enum LspTransportError {
@@ -526,11 +529,19 @@ priv struct JsonParser {
   chars : Array[Char]
   len : Int32
   mut pos : Int32
+  mut nodes : Int32
 }
 
 ///|
 priv suberror JsonParseError {
   JsonParseError(String)
+  JsonResourceError(String)
+}
+
+///|
+priv enum JsonParseFailure {
+  SyntaxFailure(String)
+  ResourceFailure(String)
 }
 
 ///|
@@ -690,25 +701,16 @@ fn JsonParser::expect_literal(
 }
 
 ///|
-fn upsert_json_pair(
-  pairs : Array[(String, JsonValue)],
-  key : String,
-  val : JsonValue,
-) -> Unit {
-  for i in 0..<pairs.length() {
-    if pairs[i].0 == key {
-      pairs[i] = (key, val)
-      return
-    }
-  }
-  pairs.push((key, val))
-}
-
-///|
 fn JsonParser::parse_value(
   self : JsonParser,
   depth : Int32,
 ) -> JsonValue raise JsonParseError {
+  self.nodes += 1
+  if self.nodes > MAX_JSON_NODES {
+    raise JsonResourceError(
+      "JSON value count exceeds limit (\{MAX_JSON_NODES})",
+    )
+  }
   self.skip_ws()
   if self.pos >= self.len {
     raise JsonParseError("unexpected end of JSON input")
@@ -731,7 +733,7 @@ fn JsonParser::parse_value(
     '[' => {
       let next_depth = depth + 1
       if next_depth > MAX_JSON_DEPTH {
-        raise JsonParseError(
+        raise JsonResourceError(
           "JSON nesting depth exceeds limit (\{MAX_JSON_DEPTH})",
         )
       }
@@ -764,13 +766,14 @@ fn JsonParser::parse_value(
     '{' => {
       let next_depth = depth + 1
       if next_depth > MAX_JSON_DEPTH {
-        raise JsonParseError(
+        raise JsonResourceError(
           "JSON nesting depth exceeds limit (\{MAX_JSON_DEPTH})",
         )
       }
       self.pos += 1
       self.skip_ws()
       let pairs : Array[(String, JsonValue)] = []
+      let positions : Map[String, Int32] = Map([])
       if self.pos < self.len && self.chars[self.pos] == '}' {
         self.pos += 1
         return JObject(pairs)
@@ -784,7 +787,13 @@ fn JsonParser::parse_value(
         }
         self.pos += 1
         let val = self.parse_value(next_depth)
-        upsert_json_pair(pairs, key, val)
+        match positions.get(key) {
+          Some(idx) => pairs[idx] = (key, val)
+          None => {
+            positions.set(key, pairs.length())
+            pairs.push((key, val))
+          }
+        }
         self.skip_ws()
         if self.pos >= self.len {
           raise JsonParseError("unterminated JSON object")
@@ -808,18 +817,28 @@ fn JsonParser::parse_value(
 }
 
 ///|
-/// Parses a strict RFC 8259 JSON document with bounded nesting depth (`<= 64`).
-pub fn JsonValue::parse(input : String) -> Result[JsonValue, String] {
+fn parse_json_classified(input : String) -> Result[JsonValue, JsonParseFailure] {
   let chars = input.to_array()
-  let parser : JsonParser = { chars, len: chars.length(), pos: 0, }
+  let parser : JsonParser = { chars, len: chars.length(), pos: 0, nodes: 0, }
   let val = parser.parse_value(0) catch {
-    JsonParseError(msg) => return Err(msg)
+    JsonParseError(msg) => return Err(SyntaxFailure(msg))
+    JsonResourceError(msg) => return Err(ResourceFailure(msg))
   }
   parser.skip_ws()
   if parser.pos < parser.len {
-    return Err("trailing characters after JSON root value")
+    return Err(SyntaxFailure("trailing characters after JSON root value"))
   }
   Ok(val)
+}
+
+///|
+/// Parses a strict RFC 8259 JSON document with bounded nesting depth (`<= 64`)
+/// and bounded value node count.
+pub fn JsonValue::parse(input : String) -> Result[JsonValue, String] {
+  match parse_json_classified(input) {
+    Ok(v) => Ok(v)
+    Err(SyntaxFailure(msg)) | Err(ResourceFailure(msg)) => Err(msg)
+  }
 }
 
 ///|

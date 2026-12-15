@@ -2420,6 +2420,35 @@ function handleIdeWorkerFailure(resp, label) {
   return false;
 }
 
+function handleIdeLspSessionTerminated(messages, { quiet = false } = {}) {
+  ideState.syncedDocVersions.clear();
+  ideState.inFlightDocSyncs.clear();
+  ideState.pendingPostSyncRefresh.clear();
+  ideState.syncedRev = -1;
+  ideState.lspBootstrapped = false;
+  ideState.lspWorkerRef = null;
+  ideState.lastRefreshedKey = "";
+  clearPendingRename();
+  clearIdeSemanticHighlight();
+  const showMsg = Array.isArray(messages)
+    ? messages.find(
+        (m) =>
+          m &&
+          m.method === "window/showMessage" &&
+          m.params &&
+          typeof m.params.message === "string",
+      )
+    : null;
+  const termMsg = showMsg
+    ? showMsg.params.message
+    : "LSP session terminated due to resource or sync limit; workspace will re-initialize on next action.";
+  if (!quiet) {
+    setPill(ideStatusEl, "err", "LSP Reset Required");
+    ideTimingEl.textContent = "";
+    ideInspectorOutputEl.textContent = termMsg;
+  }
+}
+
 async function sendLspRpc(panelKey, payloadObj) {
   const resp = await client.call(panelKey, "lsp_handle_message", {
     jsonMsg: JSON.stringify(payloadObj),
@@ -2441,6 +2470,10 @@ async function sendLspRpc(panelKey, payloadObj) {
     return { ok: false, stale: false, messages: [], resp };
   }
   const messages = parseJsonRpcMessages(res.messages);
+  if (res.should_exit) {
+    handleIdeLspSessionTerminated(messages, { quiet: false });
+    return { ok: false, stale: false, terminated: true, messages, resp };
+  }
   applyDiagnosticsFromMessages(messages);
   return { ok: true, stale: false, messages, resp };
 }
@@ -2460,6 +2493,10 @@ async function sendLspRpcQuiet(panelKey, payloadObj) {
     return { ok: false, messages: [], resp };
   }
   const messages = parseJsonRpcMessages(resp.result.messages);
+  if (resp.result.should_exit) {
+    handleIdeLspSessionTerminated(messages, { quiet: true });
+    return { ok: false, terminated: true, messages, resp };
+  }
   return { ok: true, messages, resp };
 }
 

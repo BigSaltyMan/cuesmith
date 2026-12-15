@@ -2,10 +2,6 @@
 extern "C" fn cuesmith_init_stdio() -> Unit = "cuesmith_init_stdio"
 
 ///|
-#borrow(path)
-extern "C" fn cuesmith_read_file(path : Bytes, max_bytes : Int32) -> Bytes = "cuesmith_read_file"
-
-///|
 extern "C" fn cuesmith_read_stdin(max_bytes : Int32) -> Bytes = "cuesmith_read_stdin"
 
 ///|
@@ -251,7 +247,10 @@ fn handle_write_result(raw : Bytes) -> Result[Unit, @cli.CliIoError] {
 fn native_cli_io() -> @cli.CliIo {
   {
     read_file: fn(path, max_bytes) {
-      let raw = cuesmith_read_file(encode_utf8(path), max_bytes)
+      if has_nul_byte(path) {
+        return Err(IoFailure("path contains embedded NUL byte"))
+      }
+      let raw = cuesmith_read_file_nofollow(encode_utf8(path), max_bytes)
       handle_read_result(raw, max_bytes)
     },
     write_file_atomic: fn(path, content) {

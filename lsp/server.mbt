@@ -253,6 +253,101 @@ fn LspServer::find_doc(self : LspServer, uri : String) -> OpenDoc? {
 }
 
 ///|
+const LSP_MAX_OPEN_DOCS : Int32 = 64
+
+///|
+const LSP_MAX_TOTAL_OPEN_BYTES : Int64 = 16L * 1024L * 1024L
+
+///|
+const LSP_MAX_CONTENT_CHANGES : Int32 = 1024
+
+///|
+const LSP_MAX_CHANGE_WORK_BYTES : Int64 = 32L * 1024L * 1024L
+
+///|
+fn lsp_utf8_byte_len64(s : String) -> Int64 {
+  let mut total : Int64 = 0L
+  let mut i : Int32 = 0
+  let n : Int32 = s.length()
+  while i < n {
+    let (u8, u16, _) = decode_utf16_step(s, i)
+    total += u8.to_int64()
+    i += u16
+  }
+  total
+}
+
+///|
+fn LspServer::other_open_docs_bytes(
+  self : LspServer,
+  exclude_uri : String,
+) -> Int64 {
+  let mut total : Int64 = 0L
+  for doc in self.docs {
+    if doc.uri != exclude_uri {
+      total += lsp_utf8_byte_len64(doc.text)
+    }
+  }
+  total
+}
+
+///|
+fn LspServer::check_doc_budget(
+  self : LspServer,
+  uri : String,
+  candidate_text : String,
+) -> Result[Unit, String] {
+  let doc_bytes = lsp_utf8_byte_len64(candidate_text)
+  let single_limit = self.limits.max_source_bytes.to_int64()
+  if doc_bytes > single_limit {
+    return Err(
+      "document '\{uri}' size (\{doc_bytes} UTF-8 bytes) exceeds max_source_bytes (\{single_limit})",
+    )
+  }
+  let is_existing = self.find_doc_index(uri) is Some(_)
+  let next_count = if is_existing {
+    self.docs.length()
+  } else {
+    self.docs.length() + 1
+  }
+  if next_count > LSP_MAX_OPEN_DOCS {
+    return Err(
+      "open document count (\{next_count}) exceeds limit (\{LSP_MAX_OPEN_DOCS})",
+    )
+  }
+  let total_bytes = self.other_open_docs_bytes(uri) + doc_bytes
+  if total_bytes > LSP_MAX_TOTAL_OPEN_BYTES {
+    return Err(
+      "cumulative open document bytes (\{total_bytes}) exceed limit (\{LSP_MAX_TOTAL_OPEN_BYTES})",
+    )
+  }
+  Ok(())
+}
+
+///|
+fn is_reversed_lsp_range(r : LspRange) -> Bool {
+  r.start.line > r.end.line ||
+  (r.start.line == r.end.line && r.start.character > r.end.character)
+}
+
+///|
+fn LspServer::terminate_invalid_session(
+  self : LspServer,
+  reason : String,
+) -> Array[String] {
+  self.docs.clear()
+  self.exited = true
+  self.shutdown_requested = false
+  let msg = "CueSmith LSP session terminated: \{reason}. Re-initialize the LSP session to resynchronize open documents."
+  [
+    json_rpc_notification(
+      "window/showMessage",
+      JsonValue::obj([("type", JsonValue::int(1)), ("message", JString(msg))]),
+    ),
+  ]
+}
+
+///|
 fn LspServer::upsert_doc(
   self : LspServer,
   uri : String,
@@ -673,6 +768,9 @@ fn LspServer::handle_notification(
   method_name : String,
   params : JsonValue,
 ) -> Array[String] {
+  if self.exited {
+    return []
+  }
   if method_name == "exit" {
     self.exited = true
     return []
@@ -710,6 +808,11 @@ fn LspServer::handle_notification(
         Some(v) => v.as_int32().unwrap_or(0)
         None => 0
       }
+      match self.check_doc_budget(uri, text) {
+        Ok(_) => ()
+        Err(reason) =>
+          return self.terminate_invalid_session("resource limit: \{reason}")
+      }
       let doc = self.upsert_doc(uri, version, text)
       self.collect_diagnostics_notifications(Some(doc), None)
     }
@@ -738,29 +841,109 @@ fn LspServer::handle_notification(
         Some(v) =>
           match v.as_array() {
             Some(arr) => arr
-            None => return []
+            None =>
+              return self.terminate_invalid_session(
+                "invalid didChange for '\{uri}': contentChanges must be an array",
+              )
           }
-        None => return []
+        None =>
+          return self.terminate_invalid_session(
+            "invalid didChange for '\{uri}': missing contentChanges array",
+          )
       }
+      if changes.length() > LSP_MAX_CONTENT_CHANGES {
+        return self.terminate_invalid_session(
+          "resource limit: didChange contentChanges count (\{changes.length()}) exceeds limit (\{LSP_MAX_CONTENT_CHANGES})",
+        )
+      }
+      let single_limit = self.limits.max_source_bytes.to_int64()
+      let other_bytes = self.other_open_docs_bytes(uri)
       let mut cur_text = existing.text
+      let mut cur_bytes = lsp_utf8_byte_len64(cur_text)
+      let mut work_bytes : Int64 = 0L
       for ch in changes {
         let new_text = match ch.get("text") {
           Some(v) =>
             match v.as_string() {
               Some(s) => s
-              None => return []
+              None =>
+                return self.terminate_invalid_session(
+                  "invalid didChange for '\{uri}': contentChange 'text' must be a string",
+                )
             }
-          None => return []
+          None =>
+            return self.terminate_invalid_session(
+              "invalid didChange for '\{uri}': contentChange missing 'text'",
+            )
         }
         let range_opt = match ch.get("range") {
           Some(JNull) | None => None
           Some(rv) =>
             match parse_lsp_range(rv) {
-              Some(r) => Some(r)
-              None => return []
+              Some(r) =>
+                if is_reversed_lsp_range(r) {
+                  return self.terminate_invalid_session(
+                    "invalid didChange for '\{uri}': contentChange range start exceeds end",
+                  )
+                } else {
+                  Some(r)
+                }
+              None =>
+                return self.terminate_invalid_session(
+                  "invalid didChange for '\{uri}': malformed contentChange range",
+                )
             }
         }
-        cur_text = apply_text_change(cur_text, range_opt, new_text)
+        let new_bytes = lsp_utf8_byte_len64(new_text)
+        if new_bytes > single_limit {
+          return self.terminate_invalid_session(
+            "resource limit: document '\{uri}' change text (\{new_bytes} UTF-8 bytes) exceeds max_source_bytes (\{single_limit})",
+          )
+        }
+        match range_opt {
+          None => {
+            work_bytes += new_bytes
+            if work_bytes > LSP_MAX_CHANGE_WORK_BYTES {
+              return self.terminate_invalid_session(
+                "resource limit: didChange cumulative processed bytes (\{work_bytes}) exceed limit (\{LSP_MAX_CHANGE_WORK_BYTES})",
+              )
+            }
+            if other_bytes + new_bytes > LSP_MAX_TOTAL_OPEN_BYTES {
+              return self.terminate_invalid_session(
+                "resource limit: cumulative open document bytes (\{other_bytes + new_bytes}) exceed limit (\{LSP_MAX_TOTAL_OPEN_BYTES})",
+              )
+            }
+            cur_text = new_text
+            cur_bytes = new_bytes
+          }
+          Some(_) => {
+            work_bytes += cur_bytes + new_bytes
+            if work_bytes > LSP_MAX_CHANGE_WORK_BYTES {
+              return self.terminate_invalid_session(
+                "resource limit: didChange cumulative processed bytes (\{work_bytes}) exceed limit (\{LSP_MAX_CHANGE_WORK_BYTES})",
+              )
+            }
+            let next_text = apply_text_change(cur_text, range_opt, new_text)
+            let next_bytes = lsp_utf8_byte_len64(next_text)
+            if next_bytes > single_limit {
+              return self.terminate_invalid_session(
+                "resource limit: document '\{uri}' size (\{next_bytes} UTF-8 bytes) exceeds max_source_bytes (\{single_limit})",
+              )
+            }
+            if other_bytes + next_bytes > LSP_MAX_TOTAL_OPEN_BYTES {
+              return self.terminate_invalid_session(
+                "resource limit: cumulative open document bytes (\{other_bytes + next_bytes}) exceed limit (\{LSP_MAX_TOTAL_OPEN_BYTES})",
+              )
+            }
+            cur_text = next_text
+            cur_bytes = next_bytes
+          }
+        }
+      }
+      match self.check_doc_budget(uri, cur_text) {
+        Ok(_) => ()
+        Err(reason) =>
+          return self.terminate_invalid_session("resource limit: \{reason}")
       }
       let doc = self.upsert_doc(uri, version, cur_text)
       self.collect_diagnostics_notifications(Some(doc), None)
@@ -771,9 +954,18 @@ fn LspServer::handle_notification(
         None => return []
       }
       let doc = match (params.get("text"), self.find_doc(uri)) {
+        (Some(JNull), Some(d)) => d
+        (Some(JNull), None) => return []
         (Some(tv), existing) =>
           match tv.as_string() {
             Some(new_text) => {
+              match self.check_doc_budget(uri, new_text) {
+                Ok(_) => ()
+                Err(reason) =>
+                  return self.terminate_invalid_session(
+                    "resource limit: \{reason}",
+                  )
+              }
               let ver = match existing {
                 Some(d) => d.version
                 None => 0
@@ -782,7 +974,10 @@ fn LspServer::handle_notification(
             }
             None =>
               match existing {
-                Some(d) => d
+                Some(_) =>
+                  return self.terminate_invalid_session(
+                    "invalid didSave for '\{uri}': 'text' must be a string",
+                  )
                 None => return []
               }
           }
@@ -810,6 +1005,13 @@ fn LspServer::handle_request(
   method_name : String,
   params : JsonValue,
 ) -> Array[String] {
+  if self.exited {
+    return [
+      json_rpc_error(
+        id, -32600, "server session has terminated; re-initialize a new LSP session",
+      ),
+    ]
+  }
   if self.shutdown_requested {
     return [json_rpc_error(id, -32600, "server has received shutdown request")]
   }
@@ -1334,9 +1536,21 @@ pub fn LspServer::handle_json(
   self : LspServer,
   payload : String,
 ) -> Array[String] {
-  let root = match JsonValue::parse(payload) {
+  let root = match parse_json_classified(payload) {
     Ok(v) => v
-    Err(msg) => return [json_rpc_error(JNull, -32700, "parse error: \{msg}")]
+    Err(SyntaxFailure(msg)) =>
+      return [json_rpc_error(JNull, -32700, "parse error: \{msg}")]
+    Err(ResourceFailure(msg)) => {
+      let err_resp = json_rpc_error(JNull, -32700, "parse error: \{msg}")
+      if self.docs.is_empty() {
+        return [err_resp]
+      }
+      let out : Array[String] = [err_resp]
+      for notif in self.terminate_invalid_session("JSON resource limit: \{msg}") {
+        out.push(notif)
+      }
+      return out
+    }
   }
   match root {
     JObject(_) => ()
@@ -1406,6 +1620,9 @@ pub fn LspServer::feed_bytes(
   }
   let out : Array[Bytes] = []
   for payload in payloads {
+    if self.exited {
+      break
+    }
     let responses = self.handle_json(payload)
     for resp in responses {
       out.push(encode_frame(resp))

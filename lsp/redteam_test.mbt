@@ -506,12 +506,25 @@ test "lsp redteam: high-frequency incremental edit burst, surrogate-pair boundar
   let uri = "file:///burst.cue"
   let _ = did_open(server, uri, 1, "package main\nmsg: \"🚀a\"\n")
 
-  // 35 incremental didChange edits including surrogate-pair splits, reversed ranges, and OOB ranges
+  // Direct public apply_text_change preserves safe reversed-range clamping without panicking
+  assert_eq(
+    @lsp.apply_text_change(
+      "package main\nmsg: \"🚀a\"\n",
+      Some({
+        start: { line: 1, character: 8, },
+        end: { line: 1, character: 5, },
+      }),
+      "!",
+    ),
+    "package main\nmsg: \"🚀!a\"\n",
+  )
+
+  // 40 incremental didChange edits including surrogate-pair splits and OOB range clamping
   let mut ver : Int32 = 2
   for i in 0..<10 {
-    // Reversed range inside line 1 (start > end) -> treated safely as insertion at start
+    // Valid intra-line deletion inside line 1
     let _ = rt_did_change(server, uri, ver, [
-      rt_change_event(Some(lsp_range(1, 8, 1, 5)), ""),
+      rt_change_event(Some(lsp_range(1, 5, 1, 8)), "\"🚀"),
     ])
     ver += 1
     // Surrogate-pair boundary: `msg: "` is 6 UTF-16 chars, `🚀` occupies [6, 8)
@@ -520,15 +533,15 @@ test "lsp redteam: high-frequency incremental edit burst, surrogate-pair boundar
       rt_change_event(Some(lsp_range(1, 7, 1, 7)), "x"),
     ])
     ver += 1
-    // Out-of-bounds line and character clamping + reversed multiline range
+    // Out-of-bounds line and character clamping (non-reversed OOB range)
     let _ = rt_did_change(server, uri, ver, [
-      rt_change_event(Some(lsp_range(999, 999, 1, 0)), "// tail \{i}\n"),
+      rt_change_event(Some(lsp_range(999, 999, 999, 999)), "// tail \{i}\n"),
     ])
     ver += 1
     // Multi-change batch in a single didChange notification
     let _ = rt_did_change(server, uri, ver, [
       rt_change_event(Some(lsp_range(0, 0, 0, 0)), "// h\n"),
-      rt_change_event(Some(lsp_range(0, 5, 0, 0)), ""),
+      rt_change_event(Some(lsp_range(0, 0, 0, 5)), ""),
     ])
     ver += 1
   }
@@ -3131,4 +3144,717 @@ test "lsp redteam R53: dynamic-index self-recursion bounded & service recovery (
     8, "file:///ws/r53_embed.cue", "package p\nobj: { port: 80 }\nk: \"first\"\nxs: { first: obj, second: { xs[k] } }\na: xs[k] & { port: int }\n",
     1, 7, "newport",
   )
+}
+
+///|
+fn rt_assert_session_terminated(
+  srv : @lsp.LspServer,
+  raw_msgs : Array[String],
+  expected_substr : String,
+) -> Unit raise {
+  assert_true(srv.should_exit())
+  assert_eq(srv.exit_code(), 1)
+  assert_eq(srv.open_document_uris().length(), 0)
+  assert_eq(raw_msgs.length(), 1)
+  let notif = parse_json_ok(raw_msgs[0])
+  assert_eq(notif.get("method"), Some(JString("window/showMessage")))
+  let params = notif.get("params").unwrap()
+  assert_eq(params.get("type"), Some(@lsp.JsonValue::int(1)))
+  let msg = params.get("message").unwrap().as_string().unwrap()
+  assert_true(msg.contains(expected_substr))
+  // Subsequent requests on the terminated server must fail closed (-32600)
+  let after_fmt = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        999,
+        "textDocument/formatting",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([("uri", JString("file:///ws/d0.cue"))]),
+          ),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    after_fmt.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32600)),
+  )
+}
+
+///|
+test "lsp redteam B3.1: flat JSON object linear parsing, duplicate-key order, and node count cap" {
+  // 1. 10,000 distinct keys + duplicate key overwrite preserves first-seen key order
+  let obj_buf = StringBuilder()
+  obj_buf.write_char('{')
+  for i in 0..<10000 {
+    if i > 0 {
+      obj_buf.write_char(',')
+    }
+    obj_buf.write_string("\"k\{i}\":\{i}")
+  }
+  obj_buf.write_string(",\"k0\":424242,\"k5000\":999999}")
+  let parsed = match @lsp.JsonValue::parse(obj_buf.to_string()) {
+    Ok(v) => v
+    Err(msg) => fail("10k-key JSON object should parse: \{msg}")
+  }
+  match parsed {
+    JObject(pairs) => {
+      assert_eq(pairs.length(), 10000)
+      assert_eq(pairs[0].0, "k0")
+      assert_eq(pairs[0].1, JNumber("424242"))
+      assert_eq(pairs[5000].0, "k5000")
+      assert_eq(pairs[5000].1, JNumber("999999"))
+      assert_eq(pairs[9999].0, "k9999")
+      assert_eq(pairs[9999].1, JNumber("9999"))
+    }
+    _ => fail("expected JObject")
+  }
+
+  // 2. Flat array exceeding MAX_JSON_NODES (262144) -> Err + JSON-RPC -32700
+  let arr_buf = StringBuilder()
+  arr_buf.write_char('[')
+  for i in 0..<262144 {
+    if i > 0 {
+      arr_buf.write_char(',')
+    }
+    arr_buf.write_char('0')
+  }
+  arr_buf.write_char(']')
+  let arr_json = arr_buf.to_string()
+  match @lsp.JsonValue::parse(arr_json) {
+    Ok(_) => fail("expected node count limit rejection on 262144-element array")
+    Err(msg) => assert_true(msg.contains("JSON value count exceeds limit"))
+  }
+  let srv = @lsp.LspServer::new()
+  let rpc_err = parse_json_ok(srv.handle_json(arr_json)[0])
+  assert_eq(
+    rpc_err.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32700)),
+  )
+
+  // 3. Duplicate-key object exceeding MAX_JSON_NODES must still charge overwritten values
+  let dup_buf = StringBuilder()
+  dup_buf.write_char('{')
+  for i in 0..<262144 {
+    if i > 0 {
+      dup_buf.write_char(',')
+    }
+    dup_buf.write_string("\"a\":0")
+  }
+  dup_buf.write_char('}')
+  match @lsp.JsonValue::parse(dup_buf.to_string()) {
+    Ok(_) =>
+      fail("expected node count limit rejection on 262144 duplicate-key object")
+    Err(msg) => assert_true(msg.contains("JSON value count exceeds limit"))
+  }
+}
+
+///|
+test "lsp redteam B3.2: open-doc count, single-doc, cumulative bytes, didChange, and didSave budgets fail-closed" {
+  // Case 1: Open document count limit (64), replacement & close-then-open allowed, 65th fails closed
+  {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    for i in 0..<64 {
+      let _ = did_open(
+        srv,
+        "file:///ws/d\{i}.cue",
+        1,
+        "package p\nv\{i}: \{i}\n",
+      )
+      assert_false(srv.should_exit())
+    }
+    assert_eq(srv.open_document_uris().length(), 64)
+    // Replacing an existing open doc keeps count at 64
+    let _ = did_open(srv, "file:///ws/d0.cue", 2, "package p\nv0: 100\n")
+    assert_false(srv.should_exit())
+    assert_eq(srv.open_document_uris().length(), 64)
+    // Closing one doc and opening a new one keeps count at 64
+    let _ = srv.handle_json(
+      make_notif(
+        "textDocument/didClose",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([("uri", JString("file:///ws/d0.cue"))]),
+          ),
+        ]),
+      ),
+    )
+    assert_eq(srv.open_document_uris().length(), 63)
+    let _ = did_open(srv, "file:///ws/d64.cue", 1, "package p\nv64: 64\n")
+    assert_false(srv.should_exit())
+    assert_eq(srv.open_document_uris().length(), 64)
+    // Opening 65th distinct doc fails closed without keeping stale buffers
+    let term_raw = srv.handle_json(
+      make_notif(
+        "textDocument/didOpen",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString("file:///ws/d65.cue")),
+              ("languageId", JString("cue")),
+              ("version", @lsp.JsonValue::int(1)),
+              ("text", JString("package p\nv65: 65\n")),
+            ]),
+          ),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, term_raw, "open document count")
+  }
+
+  // Case 2: didOpen / didChange (full, incremental, mid-batch peak) / didSave exceeding max_source_bytes
+  let small_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_source_bytes: 256,
+  }
+  let over_256 = "a: \"" + rt_repeat_str("x", 260) + "\"\n"
+  {
+    let srv = @lsp.LspServer::new(limits=small_limits)
+    init_server(srv, root_uri="file:///ws")
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didOpen",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString("file:///ws/d0.cue")),
+              ("languageId", JString("cue")),
+              ("version", @lsp.JsonValue::int(1)),
+              ("text", JString(over_256)),
+            ]),
+          ),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "max_source_bytes")
+  }
+  // didChange mid-batch intermediate expansion (>256 bytes on step 1, shrunk on step 2)
+  {
+    let srv = @lsp.LspServer::new(limits=small_limits)
+    init_server(srv, root_uri="file:///ws")
+    let uri = "file:///ws/d0.cue"
+    let base = "a: \"" + rt_repeat_str("x", 180) + "\"\n"
+    let _ = did_open(srv, uri, 1, base)
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didChange",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString(uri)),
+              ("version", @lsp.JsonValue::int(2)),
+            ]),
+          ),
+          (
+            "contentChanges",
+            JArray([
+              @lsp.JsonValue::obj([
+                ("range", lsp_range(0, 4, 0, 4)),
+                ("text", JString(rt_repeat_str("y", 100))),
+              ]),
+              @lsp.JsonValue::obj([("text", JString("a: 1\n"))]),
+            ]),
+          ),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "max_source_bytes")
+  }
+  // didSave with oversized text on existing open doc
+  {
+    let srv = @lsp.LspServer::new(limits=small_limits)
+    init_server(srv, root_uri="file:///ws")
+    let uri = "file:///ws/d0.cue"
+    let _ = did_open(srv, uri, 1, "a: 1\n")
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didSave",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("text", JString(over_256)),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "max_source_bytes")
+  }
+  // didSave with text on a 65th unopened doc when 64 docs are already open
+  {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    for i in 0..<64 {
+      let _ = did_open(srv, "file:///ws/s\{i}.cue", 1, "v\{i}: \{i}\n")
+    }
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didSave",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([("uri", JString("file:///ws/s64.cue"))]),
+          ),
+          ("text", JString("v64: 64\n")),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "open document count")
+  }
+
+  // Case 3: didChange > 1024 contentChanges fails closed
+  {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let uri = "file:///ws/d0.cue"
+    let _ = did_open(srv, uri, 1, "a: 1\n")
+    let changes : Array[@lsp.JsonValue] = []
+    for _ in 0..<1025 {
+      changes.push(
+        @lsp.JsonValue::obj([
+          ("range", lsp_range(0, 0, 0, 0)),
+          ("text", JString("")),
+        ]),
+      )
+    }
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didChange",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString(uri)),
+              ("version", @lsp.JsonValue::int(2)),
+            ]),
+          ),
+          ("contentChanges", JArray(changes)),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "contentChanges count")
+  }
+
+  // Case 4: didChange cumulative processed work > 32 MiB without exceeding single-doc or 1024 changes
+  {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let uri = "file:///ws/d0.cue"
+    let doc_512k = "// " + rt_repeat_str("a", 524280) + "\na: 1\n"
+    let _ = did_open(srv, uri, 1, doc_512k)
+    let changes : Array[@lsp.JsonValue] = []
+    for _ in 0..<70 {
+      changes.push(
+        @lsp.JsonValue::obj([
+          ("range", lsp_range(0, 0, 0, 0)),
+          ("text", JString("")),
+        ]),
+      )
+    }
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didChange",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString(uri)),
+              ("version", @lsp.JsonValue::int(2)),
+            ]),
+          ),
+          ("contentChanges", JArray(changes)),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "cumulative processed bytes")
+  }
+
+  // Case 5: Cumulative open document bytes > 16 MiB (16 x 1 MiB ok + replace ok, 17th fails closed)
+  {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let one_mib = "// " + rt_repeat_str("b", 1048567) + "\na: 1\n"
+    assert_eq(one_mib.length(), 1048576)
+    for i in 0..<16 {
+      let _ = did_open(srv, "file:///ws/m\{i}.cue", 1, one_mib)
+      assert_false(srv.should_exit())
+    }
+    // Replacing an existing 1 MiB doc subtracts old bytes first -> still 16 MiB -> ok
+    let _ = did_open(srv, "file:///ws/m15.cue", 2, one_mib)
+    assert_false(srv.should_exit())
+    // Opening a 17th small doc pushes cumulative bytes over 16 MiB -> fails closed
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didOpen",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString("file:///ws/m16.cue")),
+              ("languageId", JString("cue")),
+              ("version", @lsp.JsonValue::int(1)),
+              ("text", JString("x: 1\n")),
+            ]),
+          ),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "cumulative open document bytes")
+  }
+
+  // Case 6: Pipelined feed_bytes chunk stops immediately on session termination
+  {
+    let srv = @lsp.LspServer::new(limits=small_limits)
+    init_server(srv, root_uri="file:///ws")
+    let uri = "file:///ws/d0.cue"
+    let _ = did_open(srv, uri, 1, "a: 1\n")
+    let f1 = @lsp.encode_frame(
+      make_notif(
+        "textDocument/didOpen",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString(uri)),
+              ("languageId", JString("cue")),
+              ("version", @lsp.JsonValue::int(2)),
+              ("text", JString(over_256)),
+            ]),
+          ),
+        ]),
+      ),
+    )
+    let f2 = @lsp.encode_frame(
+      make_req(
+        10,
+        "textDocument/formatting",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+        ]),
+      ),
+    )
+    let combined : Array[Byte] = []
+    for b in f1 {
+      combined.push(b)
+    }
+    for b in f2 {
+      combined.push(b)
+    }
+    let frames = srv.feed_bytes(Bytes::from_array(combined)).unwrap()
+    // Only the window/showMessage frame is emitted; pipelined formatting is NOT answered
+    assert_eq(frames.length(), 1)
+    assert_true(srv.should_exit())
+    assert_eq(srv.exit_code(), 1)
+  }
+
+  // Case 7: Fresh LspServer recovers cleanly
+  let fresh = @lsp.LspServer::new()
+  init_server(fresh, root_uri="file:///ws")
+  let _ = did_open(fresh, "file:///ws/ok.cue", 1, "a: 1\n")
+  assert_false(fresh.should_exit())
+  assert_eq(fresh.open_document_uris().length(), 1)
+}
+
+///|
+test "lsp redteam B1/B2 (Round 2): malformed didChange and JSON resource limit with open docs fail-closed without stale edits" {
+  let uri = "file:///ws/main.cue"
+  let v1 = "a:1\nb:a\n"
+
+  // Helper to open v1 on a fresh server
+  let open_v1 = fn() -> @lsp.LspServer raise {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(srv, uri, 1, v1)
+    srv
+  }
+
+  // B1.1a: First change valid, second change missing `text`
+  {
+    let srv = open_v1()
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didChange",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString(uri)),
+              ("version", @lsp.JsonValue::int(2)),
+            ]),
+          ),
+          (
+            "contentChanges",
+            JArray([
+              @lsp.JsonValue::obj([("text", JString("x:2\ny:x\n"))]),
+              @lsp.JsonValue::obj([]),
+            ]),
+          ),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "invalid didChange")
+  }
+
+  // B1.1b: First change valid, second change has non-string `text: 123`
+  {
+    let srv = open_v1()
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didChange",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString(uri)),
+              ("version", @lsp.JsonValue::int(2)),
+            ]),
+          ),
+          (
+            "contentChanges",
+            JArray([
+              @lsp.JsonValue::obj([("text", JString("x:2\ny:x\n"))]),
+              @lsp.JsonValue::obj([("text", @lsp.JsonValue::int(123))]),
+            ]),
+          ),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "invalid didChange")
+  }
+
+  // B1.2: First change valid, second change has malformed `range`
+  {
+    let srv = open_v1()
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didChange",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString(uri)),
+              ("version", @lsp.JsonValue::int(2)),
+            ]),
+          ),
+          (
+            "contentChanges",
+            JArray([
+              @lsp.JsonValue::obj([("text", JString("x:2\ny:x\n"))]),
+              @lsp.JsonValue::obj([
+                ("range", @lsp.JsonValue::obj([("start", JString("bad"))])),
+                ("text", JString("z: 3\n")),
+              ]),
+            ]),
+          ),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "malformed contentChange range")
+  }
+
+  // B1.3: Reversed `range` (both cross-line and same-line reversed)
+  for bad_rng in [lsp_range(1, 0, 0, 1), lsp_range(0, 3, 0, 1)] {
+    let srv = open_v1()
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didChange",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString(uri)),
+              ("version", @lsp.JsonValue::int(2)),
+            ]),
+          ),
+          (
+            "contentChanges",
+            JArray([
+              @lsp.JsonValue::obj([("range", bad_rng), ("text", JString("z"))]),
+            ]),
+          ),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "range start exceeds end")
+  }
+
+  // B1.4: Non-array `contentChanges` & missing `contentChanges`
+  for
+    bad_params in [
+      @lsp.JsonValue::obj([
+        (
+          "textDocument",
+          @lsp.JsonValue::obj([
+            ("uri", JString(uri)),
+            ("version", @lsp.JsonValue::int(2)),
+          ]),
+        ),
+        ("contentChanges", JString("not-an-array")),
+      ]),
+      @lsp.JsonValue::obj([
+        (
+          "textDocument",
+          @lsp.JsonValue::obj([
+            ("uri", JString(uri)),
+            ("version", @lsp.JsonValue::int(2)),
+          ]),
+        ),
+      ]),
+    ] {
+    let srv = open_v1()
+    let raw = srv.handle_json(make_notif("textDocument/didChange", bad_params))
+    rt_assert_session_terminated(srv, raw, "contentChanges")
+  }
+
+  // B1.5: Malformed non-string `text` in `didSave` on an open doc
+  {
+    let srv = open_v1()
+    let raw = srv.handle_json(
+      make_notif(
+        "textDocument/didSave",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("text", @lsp.JsonValue::int(42)),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, raw, "invalid didSave")
+  }
+
+  // B1.6: Pipelined feed_bytes chunk `[malformed didChange, formatting]` emits ONLY showMessage, no stale edits
+  {
+    let srv = open_v1()
+    let f1 = @lsp.encode_frame(
+      make_notif(
+        "textDocument/didChange",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString(uri)),
+              ("version", @lsp.JsonValue::int(2)),
+            ]),
+          ),
+          (
+            "contentChanges",
+            JArray([
+              @lsp.JsonValue::obj([("text", JString("x:2\ny:x\n"))]),
+              @lsp.JsonValue::obj([("text", @lsp.JsonValue::int(123))]),
+            ]),
+          ),
+        ]),
+      ),
+    )
+    let f2 = @lsp.encode_frame(
+      make_req(
+        11,
+        "textDocument/formatting",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+        ]),
+      ),
+    )
+    let combined : Array[Byte] = []
+    for b in f1 {
+      combined.push(b)
+    }
+    for b in f2 {
+      combined.push(b)
+    }
+    let frames = srv.feed_bytes(Bytes::from_array(combined)).unwrap()
+    assert_eq(frames.length(), 1)
+    assert_true(srv.should_exit())
+    assert_eq(srv.exit_code(), 1)
+  }
+
+  // B2.1: Ordinary JSON syntax error with open docs returns -32700 and keeps session alive
+  {
+    let srv = open_v1()
+    let raw = srv.handle_json("{bad-json")
+    assert_eq(raw.length(), 1)
+    assert_eq(
+      parse_json_ok(raw[0]).get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32700)),
+    )
+    assert_false(srv.should_exit())
+    assert_eq(srv.open_document_uris().length(), 1)
+  }
+
+  // B2.2: JSON node-count bomb (array + duplicate-key object) & depth bomb with open doc terminate session fail-closed
+  let arr_buf = StringBuilder()
+  arr_buf.write_char('[')
+  for i in 0..<262144 {
+    if i > 0 {
+      arr_buf.write_char(',')
+    }
+    arr_buf.write_char('0')
+  }
+  arr_buf.write_char(']')
+  let dup_buf = StringBuilder()
+  dup_buf.write_char('{')
+  for i in 0..<262144 {
+    if i > 0 {
+      dup_buf.write_char(',')
+    }
+    dup_buf.write_string("\"a\":0")
+  }
+  dup_buf.write_char('}')
+  let depth_bomb = rt_repeat_str("[", @lsp.MAX_JSON_DEPTH + 1) +
+    rt_repeat_str("]", @lsp.MAX_JSON_DEPTH + 1)
+
+  for bomb in [arr_buf.to_string(), dup_buf.to_string(), depth_bomb] {
+    let srv = open_v1()
+    let raw = srv.handle_json(bomb)
+    assert_eq(raw.length(), 2)
+    assert_eq(
+      parse_json_ok(raw[0]).get("error").unwrap().get("code"),
+      Some(@lsp.JsonValue::int(-32700)),
+    )
+    rt_assert_session_terminated(srv, [raw[1]], "JSON resource limit")
+  }
+
+  // B2.3: Pipelined feed_bytes `[node-count bomb while open, formatting]` emits ONLY [-32700, showMessage]
+  {
+    let srv = open_v1()
+    let f1 = @lsp.encode_frame(arr_buf.to_string())
+    let f2 = @lsp.encode_frame(
+      make_req(
+        12,
+        "textDocument/formatting",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+        ]),
+      ),
+    )
+    let combined : Array[Byte] = []
+    for b in f1 {
+      combined.push(b)
+    }
+    for b in f2 {
+      combined.push(b)
+    }
+    let frames = srv.feed_bytes(Bytes::from_array(combined)).unwrap()
+    assert_eq(frames.length(), 2)
+    assert_true(srv.should_exit())
+    assert_eq(srv.exit_code(), 1)
+  }
+
+  // Recovery: fresh instance opens and formats cleanly
+  let fresh = open_v1()
+  let fmt = parse_json_ok(
+    fresh.handle_json(
+      make_req(
+        13,
+        "textDocument/formatting",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+        ]),
+      ),
+    )[0],
+  )
+  assert_true(fmt.get("result") is Some(_))
 }

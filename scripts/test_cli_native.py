@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,7 @@ def run_cli(
     *,
     stdin_bytes: bytes | None = None,
     cwd: Path | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         [str(binary), *args],
@@ -52,6 +54,7 @@ def run_cli(
         cwd=str(cwd) if cwd is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=timeout,
     )
 
 
@@ -424,32 +427,230 @@ def test_fmt(binary: Path, tmp: Path) -> None:
         "unchanged file was rewritten instead of skipped"
     )
 
-    # Symlink rejection: symlink and target remain byte-for-byte intact
-    target = tmp / "symlink_target.cue"
-    target_bytes = b"x:1\ny:  2\n"
-    target.write_bytes(target_bytes)
-    link = tmp / "symlink_link.cue"
+    # Symlink & special-file rejection across all CLI file-reading commands
+    _test_nofollow_and_special_files(binary, tmp)
+
+    if os.name == "nt":
+        _test_fmt_windows_acl_and_rollback(binary, tmp)
+
+
+def _test_nofollow_and_special_files(binary: Path, tmp: Path) -> None:
+    sub = tmp / "nofollow_sec"
+    sub.mkdir(exist_ok=True)
+    schema = sub / "schema.cue"
+    schema.write_bytes(b"x: int\ny: int\n")
+
+    formatted_target = sub / "formatted_target.cue"
+    formatted_bytes = b"x: 1\ny: 2\n"
+    formatted_target.write_bytes(formatted_bytes)
+
+    unformatted_target = sub / "unformatted_target.cue"
+    unformatted_bytes = b"x:1\ny:  2\n"
+    unformatted_target.write_bytes(unformatted_bytes)
+
+    data_target = sub / "data_target.json"
+    data_bytes = b'{"x": 1, "y": 2}\n'
+    data_target.write_bytes(data_bytes)
+
+    # Regular files and stdin pipes must continue working cleanly
+    assert run_cli(binary, ["fmt", "--check", str(formatted_target)], cwd=sub).returncode == 0
+    assert run_cli(binary, ["eval", str(formatted_target)], cwd=sub).returncode == 0
+    assert run_cli(binary, ["vet", str(schema), str(data_target)], cwd=sub).returncode == 0
+    assert run_cli(binary, ["export", str(formatted_target)], cwd=sub).returncode == 0
+    p_stdin_eval = run_cli(binary, ["eval", "-"], stdin_bytes=b"x: 1 + 2\n", cwd=sub)
+    assert p_stdin_eval.returncode == 0 and b"x: 3" in p_stdin_eval.stdout, p_stdin_eval.stderr
+    p_stdin_fmt = run_cli(binary, ["fmt", "-"], stdin_bytes=b"x:1\n", cwd=sub)
+    assert p_stdin_fmt.returncode == 0 and p_stdin_fmt.stdout == b"x: 1\n", p_stdin_fmt.stderr
+    p_stdin_exp = run_cli(binary, ["export", "-"], stdin_bytes=b"x: 1\n", cwd=sub)
+    assert p_stdin_exp.returncode == 0 and b'"x": 1' in p_stdin_exp.stdout, p_stdin_exp.stderr
+
+    # Valid symlinks (formatted, unformatted, JSON data) & broken symlink
+    link_fmt = sub / "link_formatted.cue"
+    link_unfmt = sub / "link_unformatted.cue"
+    link_data = sub / "link_data.json"
+    link_broken = sub / "link_broken.cue"
     symlink_created = False
     try:
-        os.symlink(target, link)
+        os.symlink(formatted_target, link_fmt)
+        os.symlink(unformatted_target, link_unfmt)
+        os.symlink(data_target, link_data)
+        os.symlink(sub / "does_not_exist.cue", link_broken)
         symlink_created = True
     except OSError as exc:
         if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
-            print("NOTE: Windows symlink privilege unavailable; skipping symlink creation check")
+            print("NOTE: Windows symlink privilege unavailable; skipping file-symlink check")
         else:
             raise
 
     if symlink_created:
-        p_sym = run_cli(binary, ["fmt", str(link)], cwd=tmp)
-        assert p_sym.returncode == 2, (
-            f"expected symlink fmt exit 2, got {p_sym.returncode}: {p_sym.stderr}"
-        )
-        assert b"symlink" in p_sym.stderr.lower(), p_sym.stderr
-        assert link.is_symlink(), "symlink was replaced instead of preserved"
-        assert target.read_bytes() == target_bytes, "symlink target was modified!"
+        for label, cmd, target_file, expected_bytes, link_path in [
+            ("fmt unformatted symlink", ["fmt", str(link_unfmt)], unformatted_target, unformatted_bytes, link_unfmt),
+            ("fmt formatted symlink", ["fmt", str(link_fmt)], formatted_target, formatted_bytes, link_fmt),
+            ("fmt --check formatted symlink", ["fmt", "--check", str(link_fmt)], formatted_target, formatted_bytes, link_fmt),
+            ("fmt --check unformatted symlink", ["fmt", "--check", str(link_unfmt)], unformatted_target, unformatted_bytes, link_unfmt),
+            ("eval symlink", ["eval", str(link_fmt)], formatted_target, formatted_bytes, link_fmt),
+            ("export symlink", ["export", str(link_fmt)], formatted_target, formatted_bytes, link_fmt),
+            ("vet schema symlink", ["vet", str(link_fmt), str(data_target)], formatted_target, formatted_bytes, link_fmt),
+            ("vet data symlink", ["vet", str(schema), str(link_data)], data_target, data_bytes, link_data),
+        ]:
+            p = run_cli(binary, cmd, cwd=sub)
+            assert p.returncode == 2, f"{label}: expected exit 2, got {p.returncode}: {p.stderr}"
+            assert b"symlink" in p.stderr.lower(), f"{label}: missing symlink error: {p.stderr}"
+            assert link_path.is_symlink(), f"{label}: symlink was replaced!"
+            assert target_file.read_bytes() == expected_bytes, f"{label}: target modified!"
+
+        for label, cmd in [
+            ("fmt broken symlink", ["fmt", str(link_broken)]),
+            ("fmt --check broken symlink", ["fmt", "--check", str(link_broken)]),
+            ("eval broken symlink", ["eval", str(link_broken)]),
+            ("export broken symlink", ["export", str(link_broken)]),
+            ("vet broken symlink", ["vet", str(link_broken)]),
+        ]:
+            p = run_cli(binary, cmd, cwd=sub)
+            assert p.returncode == 2, f"{label}: expected exit 2, got {p.returncode}: {p.stderr}"
+            assert b"symlink" in p.stderr.lower(), f"{label}: missing symlink error: {p.stderr}"
+            assert link_broken.is_symlink(), f"{label}: broken symlink altered!"
 
     if os.name == "nt":
-        _test_fmt_windows_acl_and_rollback(binary, tmp)
+        # Windows: NUL character device must be rejected as special file by fmt / fmt --check
+        for label, cmd in [
+            ("fmt --check NUL", ["fmt", "--check", "NUL"]),
+            ("fmt NUL", ["fmt", "NUL"]),
+        ]:
+            p = run_cli(binary, cmd, cwd=sub)
+            assert p.returncode == 2, f"{label}: expected exit 2, got {p.returncode}: {p.stderr}"
+            assert b"special" in p.stderr.lower(), f"{label}: expected special file error: {p.stderr}"
+
+        # Windows: Real named pipe with .cue / .json suffix must be rejected via GetFileType != FILE_TYPE_DISK
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateNamedPipeW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        PIPE_ACCESS_OUTBOUND = 0x00000002
+        PIPE_TYPE_BYTE = 0x00000000
+        PIPE_NOWAIT = 0x00000001
+
+        for ext, cmds in [
+            ("cue", [
+                ("eval named pipe", ["eval"]),
+                ("export named pipe", ["export"]),
+                ("fmt --check named pipe", ["fmt", "--check"]),
+                ("fmt named pipe", ["fmt"]),
+            ]),
+            ("json", [
+                ("vet data named pipe", ["vet", str(schema)]),
+            ]),
+        ]:
+            for idx, (label, prefix_cmd) in enumerate(cmds):
+                pipe_name = f"\\\\.\\pipe\\cuesmith_test_{os.getpid()}_{ext}_{idx}.{ext}"
+                h_pipe = kernel32.CreateNamedPipeW(
+                    pipe_name,
+                    PIPE_ACCESS_OUTBOUND,
+                    PIPE_TYPE_BYTE | PIPE_NOWAIT,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    None,
+                )
+                assert h_pipe != INVALID_HANDLE_VALUE, f"CreateNamedPipeW failed: {ctypes.get_last_error()}"
+                try:
+                    p = run_cli(binary, [*prefix_cmd, pipe_name], cwd=sub, timeout=5.0)
+                    assert p.returncode == 2, f"{label}: expected exit 2, got {p.returncode}: {p.stderr}"
+                    assert b"special" in p.stderr.lower(), f"{label}: expected special file error: {p.stderr}"
+                finally:
+                    kernel32.CloseHandle(h_pipe)
+
+        # Windows: NTFS directory junction (requires no admin/Developer Mode) must be rejected as reparse point
+        jtarget = sub / "jtarget_dir"
+        jtarget.mkdir(exist_ok=True)
+        jlink = sub / "junction_dir.cue"
+        mkj = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(jlink), str(jtarget)],
+            capture_output=True,
+            text=True,
+            cwd=sub,
+        )
+        if mkj.returncode != 0:
+            # Query volume filesystem type; fail loudly on NTFS or CI instead of silently skipping
+            fs_buf = ctypes.create_unicode_buffer(64)
+            root_path = str(sub.resolve().anchor)
+            kernel32.GetVolumeInformationW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.LPWSTR,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                wintypes.LPWSTR,
+                wintypes.DWORD,
+            ]
+            kernel32.GetVolumeInformationW.restype = wintypes.BOOL
+            got_fs = kernel32.GetVolumeInformationW(
+                root_path, None, 0, None, None, None, fs_buf, len(fs_buf)
+            )
+            if not got_fs:
+                raise AssertionError(
+                    f"mklink /J failed ({mkj.returncode}) and GetVolumeInformationW failed "
+                    f"(winerror={ctypes.get_last_error()}): stdout={mkj.stdout!r}, stderr={mkj.stderr!r}"
+                )
+            fs_name = fs_buf.value.upper()
+            if os.environ.get("GITHUB_ACTIONS") == "true" or fs_name in ("NTFS", "REFS"):
+                raise AssertionError(
+                    f"mklink /J failed on {fs_name} ({mkj.returncode}): "
+                    f"stdout={mkj.stdout!r}, stderr={mkj.stderr!r}"
+                )
+            print(
+                f"NOTE: skipping Windows junction check on non-NTFS filesystem "
+                f"({fs_name}): {mkj.stderr.strip() or mkj.stdout.strip()}"
+            )
+        else:
+            try:
+                for label, cmd in [
+                    ("eval junction", ["eval", str(jlink)]),
+                    ("export junction", ["export", str(jlink)]),
+                    ("fmt --check junction", ["fmt", "--check", str(jlink)]),
+                    ("fmt junction", ["fmt", str(jlink)]),
+                    ("vet junction", ["vet", str(jlink), str(data_target)]),
+                ]:
+                    p_j = run_cli(binary, cmd, cwd=sub)
+                    assert p_j.returncode == 2, f"{label}: expected exit 2, got {p_j.returncode}: {p_j.stderr}"
+                    assert b"symlink" in p_j.stderr.lower(), f"{label}: expected symlink/reparse error: {p_j.stderr}"
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(jlink)], capture_output=True, cwd=sub)
+    else:
+        # POSIX: FIFO (named pipe) with .cue/.json extension and no writer must fail immediately (O_NONBLOCK)
+        fifo_cue = sub / "no_writer.cue"
+        fifo_json = sub / "no_writer.json"
+        os.mkfifo(fifo_cue)
+        os.mkfifo(fifo_json)
+        for label, cmd in [
+            ("eval FIFO", ["eval", str(fifo_cue)]),
+            ("export FIFO", ["export", str(fifo_cue)]),
+            ("fmt --check FIFO", ["fmt", "--check", str(fifo_cue)]),
+            ("fmt FIFO", ["fmt", str(fifo_cue)]),
+            ("vet schema FIFO", ["vet", str(fifo_cue), str(data_target)]),
+            ("vet data FIFO", ["vet", str(schema), str(fifo_json)]),
+        ]:
+            p = run_cli(binary, cmd, cwd=sub, timeout=5.0)
+            assert p.returncode == 2, f"{label}: expected exit 2, got {p.returncode}: {p.stderr}"
+            assert b"regular file" in p.stderr.lower(), f"{label}: expected regular-file error: {p.stderr}"
+        assert stat.S_ISFIFO(os.lstat(fifo_cue).st_mode), "FIFO cue was modified"
+        assert stat.S_ISFIFO(os.lstat(fifo_json).st_mode), "FIFO json was modified"
 
 
 def _win_get_current_user_sid() -> str:

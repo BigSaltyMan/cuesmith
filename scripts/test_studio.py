@@ -3372,6 +3372,55 @@ server: port: int & >=1 & <=65535
       await flushMicrotasks();
       assert.equal(ideRenameInputEl.value, "", "no-op rename clears input cleanly");
 
+      // N1: should_exit: true from lsp_handle_message must NOT confirm syncedDocVersions and must force lsp_reset on next action
+      {
+        tabA.dispatch("click");
+        await drainWithAdvCaps();
+        ideEditorEl.value += "\n// trigger terminated didChange\n";
+        ideEditorEl.dispatch("input");
+        clock.advance(400);
+        await flushMicrotasks();
+        const termPending = findLastPending("lsp_handle_message");
+        assert.ok(termPending, "expected didChange lsp_handle_message after edit");
+        assert.equal(JSON.parse(termPending.msg.payload.jsonMsg).method, "textDocument/didChange");
+        termPending.replied = true;
+        termPending.worker.emit("message", {
+          data: {
+            id: termPending.msg.id,
+            action: "lsp_handle_message",
+            durationMs: 1,
+            result: {
+              ok: true,
+              should_exit: true,
+              exit_code: 1,
+              messages: [
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  method: "window/showMessage",
+                  params: { type: 1, message: "CueSmith LSP session terminated: resource limit test." },
+                }),
+              ],
+            },
+          },
+        });
+        await flushMicrotasks();
+        assert.equal(ideStatusEl.textContent, "LSP Reset Required", "N1: should_exit must surface reset-required status");
+        assert.match(ideInspectorOutputEl.textContent, /session terminated/i);
+        // No auto-infinite lsp_reset loop should have fired yet
+        assert.equal(findLastPending("lsp_reset"), null, "N1: termination must not spin an infinite lsp_reset loop");
+        // Next explicit IDE action (e.g. Format) MUST trigger a fresh controlled lsp_reset (proving sync state was cleared!)
+        fakeDocument.getElementById("btn-ide-format").dispatch("click");
+        await flushMicrotasks();
+        const recoveryReset = findLastPending("lsp_reset");
+        assert.ok(recoveryReset, "N1: next action after should_exit must trigger controlled lsp_reset");
+        await drainWithAdvCaps();
+        const fmtPending = findLastPending("lsp_handle_message");
+        if (fmtPending && JSON.parse(fmtPending.msg.payload.jsonMsg).method === "textDocument/formatting") {
+          respondLastLsp((req) => ({ jsonrpc: "2.0", id: req.id, result: [] }));
+          await flushMicrotasks();
+        }
+      }
+
       // B3 tests: position-based LSP actions capture trigger context across async sync & RPC boundaries
       const ideCompletionsEl = fakeDocument.getElementById("ide-completions-list");
       const ideActivePathEl = fakeDocument.getElementById("ide-active-path");
@@ -4258,6 +4307,123 @@ server: port: int & >=1 & <=65535
   );
   assert.equal(rHugeRpc.ok, false);
   assert.equal(rHugeRpc.errors[0].kind, "ResourceLimit");
+
+  // B3.1: JSON node-count bomb (262,145 values, ~524 KiB < 1 MiB) with NO open docs returns -32700 without exiting
+  assert.equal(parse(mod.lsp_reset("[]", "file:///workspace"), "lsp_reset clean for node bomb").ok, true);
+  const nodeBomb = "[" + "0,".repeat(262144) + "0]";
+  const rNodeBomb = parse(mod.lsp_handle_message(nodeBomb), "lsp_handle_message JSON node bomb (no open docs)");
+  assert.equal(rNodeBomb.ok, true);
+  assert.equal(rNodeBomb.should_exit, false);
+  const nodeBombErr = typeof rNodeBomb.messages[0] === "string" ? JSON.parse(rNodeBomb.messages[0]) : rNodeBomb.messages[0];
+  assert.equal(nodeBombErr.error.code, -32700);
+
+  // B2 (Round 2): JSON node-count bomb WITH an open doc returns -32700 + window/showMessage and terminates session
+  assert.equal(parse(mod.lsp_reset("[]", "file:///workspace"), "lsp_reset for open-doc node bomb").ok, true);
+  parse(
+    mod.lsp_handle_message(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { rootUri: "file:///workspace", capabilities: {} } })),
+    "lsp init for open-doc node bomb",
+  );
+  parse(
+    mod.lsp_handle_message(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "textDocument/didOpen",
+        params: { textDocument: { uri: "file:///workspace/a.cue", languageId: "cue", version: 1, text: "a: 1\n" } },
+      }),
+    ),
+    "lsp didOpen before node bomb",
+  );
+  const rNodeBombOpen = parse(mod.lsp_handle_message(nodeBomb), "lsp_handle_message JSON node bomb (open doc)");
+  assert.equal(rNodeBombOpen.ok, true);
+  assert.equal(rNodeBombOpen.should_exit, true);
+  assert.equal(rNodeBombOpen.exit_code, 1);
+  assert.equal(rNodeBombOpen.messages.length, 2);
+  const openBombErr = typeof rNodeBombOpen.messages[0] === "string" ? JSON.parse(rNodeBombOpen.messages[0]) : rNodeBombOpen.messages[0];
+  const openBombNotif = typeof rNodeBombOpen.messages[1] === "string" ? JSON.parse(rNodeBombOpen.messages[1]) : rNodeBombOpen.messages[1];
+  assert.equal(openBombErr.error.code, -32700);
+  assert.equal(openBombNotif.method, "window/showMessage");
+  assert.equal(openBombNotif.params.type, 1);
+  // Subsequent formatting request must fail closed (-32600), and lsp_reset restores a fresh session
+  const rAfterBomb = parse(
+    mod.lsp_handle_message(JSON.stringify({ jsonrpc: "2.0", id: 77, method: "textDocument/formatting", params: { textDocument: { uri: "file:///workspace/a.cue" } } })),
+    "lsp formatting after open-doc node bomb",
+  );
+  const afterBombErr = typeof rAfterBomb.messages[0] === "string" ? JSON.parse(rAfterBomb.messages[0]) : rAfterBomb.messages[0];
+  assert.equal(afterBombErr.error.code, -32600);
+  assert.equal(parse(mod.lsp_reset("[]", "file:///workspace"), "lsp_reset recovery after open-doc node bomb").ok, true);
+
+  // B3.2: Exceeding 64 open LSP docs terminates session fail-closed, then lsp_reset recovers cleanly
+  assert.equal(parse(mod.lsp_reset("[]", "file:///workspace"), "lsp_reset for doc-limit").ok, true);
+  parse(
+    mod.lsp_handle_message(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { rootUri: "file:///workspace", capabilities: {} } })),
+    "lsp init for doc-limit",
+  );
+  for (let i = 0; i < 64; i += 1) {
+    const rOpen = parse(
+      mod.lsp_handle_message(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "textDocument/didOpen",
+          params: {
+            textDocument: {
+              uri: `file:///workspace/d${i}.cue`,
+              languageId: "cue",
+              version: 1,
+              text: `a: ${i}\n`,
+            },
+          },
+        }),
+      ),
+      `lsp didOpen ${i}`,
+    );
+    assert.equal(rOpen.should_exit, false);
+  }
+  const rOverflow = parse(
+    mod.lsp_handle_message(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "textDocument/didOpen",
+        params: {
+          textDocument: {
+            uri: "file:///workspace/d64.cue",
+            languageId: "cue",
+            version: 1,
+            text: "a: 64\n",
+          },
+        },
+      }),
+    ),
+    "lsp didOpen 65th overflow",
+  );
+  assert.equal(rOverflow.ok, true);
+  assert.equal(rOverflow.should_exit, true);
+  assert.equal(rOverflow.exit_code, 1);
+  const ovfNotif = typeof rOverflow.messages[0] === "string" ? JSON.parse(rOverflow.messages[0]) : rOverflow.messages[0];
+  assert.equal(ovfNotif.method, "window/showMessage");
+  assert.equal(ovfNotif.params.type, 1);
+
+  const rAfterTerm = parse(
+    mod.lsp_handle_message(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "textDocument/formatting",
+        params: { textDocument: { uri: "file:///workspace/d0.cue" } },
+      }),
+    ),
+    "lsp request after budget termination",
+  );
+  const afterTermErr = typeof rAfterTerm.messages[0] === "string" ? JSON.parse(rAfterTerm.messages[0]) : rAfterTerm.messages[0];
+  assert.equal(afterTermErr.error.code, -32600);
+
+  // Clean recovery via lsp_reset
+  assert.equal(parse(mod.lsp_reset("[]", "file:///workspace"), "lsp_reset recovery").ok, true);
+  const rRecovered = parse(
+    mod.lsp_handle_message(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { rootUri: "file:///workspace", capabilities: {} } })),
+    "lsp re-init after reset",
+  );
+  assert.equal(rRecovered.ok, true);
+  assert.equal(rRecovered.should_exit, false);
 }
 
 // 12. trim_workspace (single-file + multi-file cue.mod package + guardrails)

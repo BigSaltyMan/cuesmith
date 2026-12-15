@@ -2,6 +2,9 @@
 extern "C" fn cuesmith_test_win_replace_recovery() -> Bytes = "cuesmith_test_win_replace_recovery"
 
 ///|
+extern "C" fn wb_cuesmith_is_windows() -> Int32 = "cuesmith_test_is_windows"
+
+///|
 test "io_native: windows ReplaceFileW rollback and backup preservation" {
   let raw = cuesmith_test_win_replace_recovery()
   assert_true(raw.length() > 0)
@@ -166,6 +169,30 @@ test "io_native: path_kind, getcwd, list_dir, and read_file_nofollow" {
     65536,
   )
   assert_eq(file_dir[0].to_int(), 3)
+  match decode_utf8_strict(file_dir, 1) {
+    Ok(msg) => assert_eq(msg, "path is a directory")
+    Err(e) => fail("invalid UTF-8 error message for dir: \{e}")
+  }
+
+  // Special / device file rejection (NUL on Windows, /dev/null on POSIX)
+  if wb_cuesmith_is_windows() != 0 {
+    let dev_raw = wb_cuesmith_read_file_nofollow(encode_utf8("NUL"), 65536)
+    assert_eq(dev_raw[0].to_int(), 3)
+    match decode_utf8_strict(dev_raw, 1) {
+      Ok(msg) => assert_eq(msg, "special file not allowed")
+      Err(e) => fail("invalid UTF-8 error message for NUL: \{e}")
+    }
+  } else {
+    let dev_raw = wb_cuesmith_read_file_nofollow(
+      encode_utf8("/dev/null"),
+      65536,
+    )
+    assert_eq(dev_raw[0].to_int(), 3)
+    match decode_utf8_strict(dev_raw, 1) {
+      Ok(msg) => assert_eq(msg, "path is not a regular file")
+      Err(e) => fail("invalid UTF-8 error message for /dev/null: \{e}")
+    }
+  }
 
   let file_missing = wb_cuesmith_read_file_nofollow(
     encode_utf8("missing_cuesmith_wbtest_file.cue"),

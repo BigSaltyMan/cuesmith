@@ -1186,6 +1186,173 @@ def test_lsp_317_advanced_e2e(binary: Path, tmp: Path) -> None:
         assert client.stderr_text() == "", client.stderr_text()
 
 
+def test_lsp_resource_guardrails_and_session_termination(binary: Path, tmp: Path) -> None:
+    # 1. Flat 5,000-key JSON object + node-count bomb (-32700) without killing server
+    with LspClient(binary, cwd=tmp) as client:
+        initialize_client(client, root_uri=path_to_uri(tmp))
+        big_obj = {f"k{i}": i for i in range(5000)}
+        client.notify("$/bigFlatObject", big_obj)
+        # Node-count bomb (262,145 JSON values, ~524 KiB < 4 MiB frame limit)
+        bomb_json = "[" + ",".join(["0"] * 262144) + "]"
+        client.send_raw(encode_lsp_frame(bomb_json))
+        err_resp = client.wait_response(None, timeout=10.0)
+        assert err_resp["error"]["code"] == -32700, err_resp
+        assert "JSON value count exceeds limit" in err_resp["error"]["message"], err_resp
+        # Server stays alive after -32700 and shuts down cleanly with exit 0
+        rc = client.shutdown_and_exit()
+        assert rc == 0, f"expected exit 0 after -32700 recovery, got {rc}"
+
+    # 2. Oversized didOpen (> 1 MiB) emits window/showMessage error and exits with code 1
+    with LspClient(binary, cwd=tmp) as client:
+        initialize_client(client, root_uri=path_to_uri(tmp))
+        huge_doc = "// " + ("x" * (1048576 + 16)) + "\na: 1\n"
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": path_to_uri(tmp / "huge.cue"),
+                    "languageId": "cue",
+                    "version": 1,
+                    "text": huge_doc,
+                }
+            },
+        )
+        show_msg = client.wait_notification("window/showMessage", timeout=10.0)
+        assert show_msg["params"]["type"] == 1, show_msg
+        assert "max_source_bytes" in show_msg["params"]["message"], show_msg
+        rc = client.proc.wait(timeout=5.0)
+        client._closed = True
+        assert rc == 1, f"expected exit 1 after oversized didOpen, got {rc}"
+
+    # 3. didChange with > 1024 contentChanges emits window/showMessage and exits with code 1
+    with LspClient(binary, cwd=tmp) as client:
+        initialize_client(client, root_uri=path_to_uri(tmp))
+        uri = path_to_uri(tmp / "many_changes.cue")
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "cue",
+                    "version": 1,
+                    "text": "a: 1\n",
+                }
+            },
+        )
+        client.wait_notification("textDocument/publishDiagnostics", uri=uri)
+        client.notify(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [
+                    {
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 0},
+                        },
+                        "text": "",
+                    }
+                    for _ in range(1025)
+                ],
+            },
+        )
+        show_msg = client.wait_notification("window/showMessage", timeout=10.0)
+        assert show_msg["params"]["type"] == 1, show_msg
+        assert "contentChanges" in show_msg["params"]["message"], show_msg
+        rc = client.proc.wait(timeout=5.0)
+        client._closed = True
+        assert rc == 1, f"expected exit 1 after >1024 didChange, got {rc}"
+
+    # 4. didSave with oversized text emits window/showMessage and exits with code 1
+    with LspClient(binary, cwd=tmp) as client:
+        initialize_client(client, root_uri=path_to_uri(tmp))
+        uri = path_to_uri(tmp / "save_huge.cue")
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "cue",
+                    "version": 1,
+                    "text": "a: 1\n",
+                }
+            },
+        )
+        client.wait_notification("textDocument/publishDiagnostics", uri=uri)
+        huge_doc = "// " + ("z" * (1048576 + 16)) + "\na: 1\n"
+        client.notify(
+            "textDocument/didSave",
+            {"textDocument": {"uri": uri}, "text": huge_doc},
+        )
+        show_msg = client.wait_notification("window/showMessage", timeout=10.0)
+        assert show_msg["params"]["type"] == 1, show_msg
+        assert "max_source_bytes" in show_msg["params"]["message"], show_msg
+        rc = client.proc.wait(timeout=5.0)
+        client._closed = True
+        assert rc == 1, f"expected exit 1 after oversized didSave, got {rc}"
+
+    # 5. Malformed didChange on an open document terminates session fail-closed (exit 1)
+    with LspClient(binary, cwd=tmp) as client:
+        initialize_client(client, root_uri=path_to_uri(tmp))
+        uri = path_to_uri(tmp / "malformed_change.cue")
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "cue",
+                    "version": 1,
+                    "text": "a:1\nb:a\n",
+                }
+            },
+        )
+        client.wait_notification("textDocument/publishDiagnostics", uri=uri)
+        client.notify(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [{"text": "x:2\ny:x\n"}, {"text": 123}],
+            },
+        )
+        show_msg = client.wait_notification("window/showMessage", timeout=10.0)
+        assert show_msg["params"]["type"] == 1, show_msg
+        assert "invalid didChange" in show_msg["params"]["message"], show_msg
+        rc = client.proc.wait(timeout=5.0)
+        client._closed = True
+        assert rc == 1, f"expected exit 1 after malformed didChange, got {rc}"
+
+    # 6. JSON node-count bomb while a document is open returns -32700 + window/showMessage and exits 1
+    with LspClient(binary, cwd=tmp) as client:
+        initialize_client(client, root_uri=path_to_uri(tmp))
+        uri = path_to_uri(tmp / "node_bomb_open.cue")
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "cue",
+                    "version": 1,
+                    "text": "a: 1\n",
+                }
+            },
+        )
+        client.wait_notification("textDocument/publishDiagnostics", uri=uri)
+        bomb_json = (
+            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"extra":['
+            + ",".join(["0"] * 262144)
+            + "]}}"
+        )
+        client.send_raw(encode_lsp_frame(bomb_json))
+        err_resp = client.wait_response(None, timeout=10.0)
+        assert err_resp["error"]["code"] == -32700, err_resp
+        show_msg = client.wait_notification("window/showMessage", timeout=10.0)
+        assert show_msg["params"]["type"] == 1, show_msg
+        assert "JSON resource limit" in show_msg["params"]["message"], show_msg
+        rc = client.proc.wait(timeout=5.0)
+        client._closed = True
+        assert rc == 1, f"expected exit 1 after JSON node bomb with open doc, got {rc}"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run real-subprocess E2E tests for `cuesmith lsp`."
@@ -1211,6 +1378,7 @@ def main(argv: list[str] | None = None) -> int:
         test_lsp_317_advanced_e2e,
         test_protocol_resilience,
         test_exit_without_shutdown_and_bad_framing,
+        test_lsp_resource_guardrails_and_session_termination,
     ]
     with tempfile.TemporaryDirectory(prefix="cuesmith_lsp_e2e_") as td:
         tmp = Path(td)
