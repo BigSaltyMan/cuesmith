@@ -5725,29 +5725,123 @@ fn build_binding_index(snapshot : WorkspaceSnapshot) -> BindingIndex {
     }
   }
 
-  // Attach dynamic/string/ambiguity risks across inheritance family (C4)
+  attach_binding_risks(idx)
+  idx
+}
+
+///|
+priv struct ScopeFamilySummary {
+  first_dynamic_pos : Int32
+  string_field_scopes : Array[Int32]
+  min_scope_any_risk : Int32?
+  scope_named_risk_scopes : Array[Int32]
+}
+
+///|
+fn min_opt_i32(a : Int32?, b : Int32?) -> Int32? {
+  match (a, b) {
+    (Some(x), Some(y)) => Some(if x < y { x } else { y })
+    (Some(x), None) => Some(x)
+    (None, Some(y)) => Some(y)
+    (None, None) => None
+  }
+}
+
+///|
+/// Attaches quoted-string, dynamic-label, and `idx.risks` safety reasons to
+/// canonical package/struct field bindings across each scope's inheritance
+/// family (C4).
+///
+/// Semantically identical to the original linear scan over `idx.risks`:
+/// - `idx.risks` is pre-indexed once into 4 disjoint buckets storing the
+///   minimum original risk index `ri` per key so earliest-risk precedence is
+///   preserved.
+/// - `ScopeFamilySummary` is built lazily on first eligible canonical field
+///   binding per distinct `b.scope_id`, stops collecting string-field scopes
+///   after `first_dynamic_pos`, and skips risk-bucket summary work whenever
+///   `first_dynamic_pos >= 0` (since dynamic-label rejection always exits
+///   before `idx.risks` lookup).
+fn attach_binding_risks(idx : BindingIndex) -> Unit {
+  let mut global_any : Int32? = None
+  let by_name_any_scope : Map[String, Int32] = Map([])
+  let by_scope_any_name : Map[Int32, Int32] = Map([])
+  let by_scope_and_name : Map[Int32, Map[String, Int32]] = Map([])
+
+  for ri in 0..<idx.risks.length() {
+    let risk = idx.risks[ri]
+    match (risk.target_scope, risk.target_field_name) {
+      (None, None) => if global_any is None { global_any = Some(ri) }
+      (None, Some(tn)) =>
+        if !by_name_any_scope.contains(tn) {
+          by_name_any_scope.set(tn, ri)
+        }
+      (Some(ts), None) =>
+        if !by_scope_any_name.contains(ts) {
+          by_scope_any_name.set(ts, ri)
+        }
+      (Some(ts), Some(tn)) =>
+        match by_scope_and_name.get(ts) {
+          Some(inner) => if !inner.contains(tn) { inner.set(tn, ri) }
+          None => by_scope_and_name.set(ts, Map([(tn, ri)]))
+        }
+    }
+  }
+
+  let family_cache : Map[Int32, ScopeFamilySummary] = Map([])
+
   for bi in 0..<idx.bindings.length() {
     let b = idx.bindings[bi]
     if idx.canonical_bid(bi) != bi || b.unsafe_reason is Some(_) {
       continue
     }
     if b.kind == BPackageField || b.kind == BStructField {
-      let fam = collect_scope_inheritance_family(idx, b.scope_id)
+      let summary = match family_cache.get(b.scope_id) {
+        Some(s) => s
+        None => {
+          let fam = collect_scope_inheritance_family(idx, b.scope_id)
+          let mut first_dynamic_pos : Int32 = -1
+          let string_field_scopes : Array[Int32] = []
+          for pos in 0..<fam.length() {
+            let fam_sc_id = fam[pos]
+            let fsc = idx.scopes[fam_sc_id]
+            if !fsc.string_fields.is_empty() {
+              string_field_scopes.push(fam_sc_id)
+            }
+            if fsc.has_dynamic_label {
+              first_dynamic_pos = pos
+              break
+            }
+          }
+          let mut min_scope_any_risk : Int32? = None
+          let scope_named_risk_scopes : Array[Int32] = []
+          if first_dynamic_pos < 0 {
+            for fam_sc_id in fam {
+              min_scope_any_risk = min_opt_i32(
+                min_scope_any_risk,
+                by_scope_any_name.get(fam_sc_id),
+              )
+              if by_scope_and_name.contains(fam_sc_id) {
+                scope_named_risk_scopes.push(fam_sc_id)
+              }
+            }
+          }
+          let built : ScopeFamilySummary = {
+            first_dynamic_pos,
+            string_field_scopes,
+            min_scope_any_risk,
+            scope_named_risk_scopes,
+          }
+          family_cache.set(b.scope_id, built)
+          built
+        }
+      }
+
       let mut tainted = false
-      for fam_sc_id in fam {
-        let fsc = idx.scopes[fam_sc_id]
-        if fsc.string_fields.contains(b.name) {
+      for fam_sc_id in summary.string_field_scopes {
+        if idx.scopes[fam_sc_id].string_fields.contains(b.name) {
           idx.mark_unsafe(
             bi,
             "cannot safely rename field '\{b.name}' merged with quoted string label",
-          )
-          tainted = true
-          break
-        }
-        if fsc.has_dynamic_label {
-          idx.mark_unsafe(
-            bi,
-            "cannot safely rename field '\{b.name}' in struct with dynamic field labels",
           )
           tainted = true
           break
@@ -5756,24 +5850,28 @@ fn build_binding_index(snapshot : WorkspaceSnapshot) -> BindingIndex {
       if tainted {
         continue
       }
-      for risk in idx.risks {
-        let name_matches = match risk.target_field_name {
-          Some(tn) => tn == b.name
-          None => true
+      if summary.first_dynamic_pos >= 0 {
+        idx.mark_unsafe(
+          bi,
+          "cannot safely rename field '\{b.name}' in struct with dynamic field labels",
+        )
+        continue
+      }
+
+      let mut best_ri = min_opt_i32(global_any, by_name_any_scope.get(b.name))
+      best_ri = min_opt_i32(best_ri, summary.min_scope_any_risk)
+      for fam_sc_id in summary.scope_named_risk_scopes {
+        match by_scope_and_name.get(fam_sc_id) {
+          Some(inner) => best_ri = min_opt_i32(best_ri, inner.get(b.name))
+          None => ()
         }
-        let scope_matches = match risk.target_scope {
-          Some(ts) => fam.contains(ts)
-          None => true
-        }
-        if name_matches && scope_matches {
-          idx.mark_unsafe(bi, risk.unsafe_reason)
-          break
-        }
+      }
+      match best_ri {
+        Some(ri) => idx.mark_unsafe(bi, idx.risks[ri].unsafe_reason)
+        None => ()
       }
     }
   }
-
-  idx
 }
 
 ///|

@@ -121,7 +121,7 @@ Format CUE source files (or stdin) into canonical, comment-preserving CUE syntax
 cuesmith fmt [--check] [-w|--write] [FILES...]
 ```
 
-- `--check`: do not modify files; print each unformatted input path to stdout (one per line) and exit `1` if any input needs formatting (`0` if all are already canonical).
+- `--check`: do not modify files; print each unformatted input path to stdout (one per line) and exit `1` if any input needs formatting (`0` if all are already canonical). Note: canonical output always uses LF (`\n`); on Windows checkouts with `core.autocrlf=true`, CRLF `.cue` files are therefore reported as needing formatting (`exit 1`) until normalized to LF or checked out with LF endings.
 - `-w`, `--write`: write formatted changes in-place (default behavior for file arguments; accepted for flag compatibility).
 - `FILES...`: CUE inputs only (`cue:<path>` and `cue:-` prefixes are accepted; `json:` and `yaml:` prefixes are rejected with exit code `2`). Defaults to `-` (stdin), which writes formatted CUE to stdout. File arguments are formatted in-place atomically; already-canonical files are skipped without rewriting or changing mtime.
 
@@ -291,7 +291,7 @@ cuesmith lsp
 
 ### `cuesmith version` and `cuesmith help`
 
-- `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith <version>` (matching `moon.mod`, e.g. `cuesmith 0.3.2`) to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
+- `cuesmith version` (aliases: `--version`, `-V`): prints `cuesmith <version>` (matching `moon.mod`, e.g. `cuesmith 0.3.3`) to stdout and exits `0`. Extra arguments are validated and rejected with exit code `2`.
 - `cuesmith help [COMMAND]` (aliases: `--help`, `-h`): prints global usage or subcommand usage to stdout and exits `0`. Accepts at most one valid subcommand name; unknown subcommands or extra arguments exit `2`.
 
 ---
@@ -433,3 +433,28 @@ python3 scripts/bench.py --self-test
 python3 scripts/bench.py --runs 7 --markdown
 python3 scripts/bench.py --compare-cue   # optional side-by-side comparison if `cue` is in PATH
 ```
+
+### Multi-File Workspace LSP 3.17 Benchmark (`scripts/bench_lsp.py`)
+
+Generates deterministic synthetic multi-package `cue.mod` workspaces with exact business `.cue` file counts (`50`, `200`, `500`) across both **`standard`** and **`risk-dense`** (per-file static string-selector risks scaling `idx.risks` proportionally with workspace size while keeping `#Service` isolated and verifying fail-closed rejection on risky fields) workloads. Each `(workload, scale)` launches a dedicated native `cuesmith lsp` stdio subprocess, waits for a zero-diagnostic `publishDiagnostics` barrier, verifies exact affected URIs (`50`/`200`/`500`) and edit counts (`51`/`201`/`501`) on `textDocument/rename`, and records per-process memory in MiB (`PeakWorkingSetSize` on Windows, `VmHWM` on Linux, sampled `ps -o rss=` on macOS):
+
+```sh
+python3 scripts/bench_lsp.py --self-test
+python3 scripts/bench_lsp.py --scales 50,200,500 --workload both --warmup 3 --runs 20 --markdown
+python3 scripts/bench_lsp.py --scales 50,200,500 --compare-bin /path/to/cuesmith-v0.3.2 --markdown
+```
+
+Observed local comparison (quiet machine, `v0.3.3` release binary 12-char SHA-256 prefix `91c566993e96` vs frozen published `v0.3.2` [`2dd2c2e`] 12-char SHA-256 prefix `7f6bf368da80`, OS `Windows-11-10.0.26300-SP0` `AMD64`, Python `3.14.6`, `warmup=3`, `runs=20`):
+
+| Workload | `.cue` Files (Pkgs) | Rename Edits | Cold Open (ms) | `workspace/symbol` P50/P95 (ms) | `prepareRename` P50/P95 (ms) | `rename` P50/P95 (ms) | `v0.3.2` `rename` P50/P95 (ms) | `rename` Speedup | `semanticTokens` [1 file, 520 B / 69 tok] P50/P95 (ms) | Memory |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `standard` | 50 (11) | 51 (50 URIs) | 29.16 | 23.60 / 25.22 | 33.44 / 36.64 | **55.43** / 57.55 | 52.92 / 56.27 | **0.95x** | 1.55 / 2.11 | 19.04 MiB (peak WS) |
+| `standard` | 200 (41) | 201 (200 URIs) | 29.52 | 84.19 / 86.25 | 132.05 / 139.22 | **218.66** / 226.48 | 224.38 / 230.38 | **1.03x** | 1.47 / 1.84 | 40.47 MiB (peak WS) |
+| `standard` | 500 (101) | 501 (500 URIs) | 30.13 | 204.40 / 215.54 | 337.28 / 356.00 | **560.54** / 598.47 | 549.94 / 567.43 | **0.98x** | 1.95 / 2.67 | 84.45 MiB (peak WS) |
+| `risk-dense` | 50 (11) | 51 (50 URIs) | 31.27 | 29.09 / 31.08 | 45.71 / 48.70 | **79.49** / 84.87 | 81.39 / 88.16 | **1.02x** | 1.64 / 2.49 | 24.65 MiB (peak WS) |
+| `risk-dense` | 200 (41) | 201 (200 URIs) | 30.03 | 107.89 / 111.07 | 187.32 / 196.18 | **330.82** / 345.64 | 342.75 / 359.59 | **1.04x** | 1.56 / 2.07 | 63.71 MiB (peak WS) |
+| `risk-dense` | 500 (101) | 501 (500 URIs) | 29.47 | 264.10 / 279.76 | 468.10 / 503.76 | **858.32** / 912.30 | 925.17 / 959.30 | **1.08x** | 1.64 / 2.04 | 141.25 MiB (peak WS) |
+
+Notes:
+- `workspace/symbol` intentionally returns up to `MAX_WORKSPACE_SYMBOLS = 200` matches (`200` returned on all rows above).
+- In this 20-run local comparison, standard-workload rename median latency varied from `-2.55%` to `+4.74%` relative to `v0.3.2` (`0.95x–1.03x`). Risk-dense workloads showed measured median speedups of `1.02x`, `1.04x`, and `1.08x` at 50, 200, and 500 files respectively (at 500 files with `239,990` UTF-8 bytes and `1,996` generated static string-index expressions, combined `prepareRename + rename` median improved from `1447.69 ms` to **`1328.60 ms`**, `1.09x`). These results describe the measured environment and do not establish a universal performance guarantee. Under hash-table average lookup, `attach_binding_risks` scales as `O(R + Σ(V_f + E_f) + Σ(1 + k_str + k_risk))` time and `O(R + Σ(1 + k_str + k_risk))` space while remaining semantically identical to the prior linear scan.

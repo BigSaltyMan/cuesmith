@@ -1,7 +1,7 @@
 ///|
 /// Stateful pure-MoonBit LSP 3.17 / JSON-RPC 2.0 server engine supporting
 /// incremental document synchronization, multi-file `cue.mod` overlays,
-/// and 7 core IDE capabilities across all 3 MoonBit targets.
+/// and 11 core IDE capabilities across all 3 MoonBit targets.
 pub struct LspServer {
   backing_fs : @modsys.ModuleFs?
   mut root_uri : String?
@@ -591,7 +591,7 @@ fn initialize_result_json(server : LspServer) -> JsonValue {
       "serverInfo",
       JsonValue::obj([
         ("name", JString("cuesmith-lsp")),
-        ("version", JString("0.3.2")),
+        ("version", JString("0.3.3")),
       ]),
     ),
   ])

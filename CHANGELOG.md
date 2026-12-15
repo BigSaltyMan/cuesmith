@@ -4,7 +4,24 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.2] - 2026-12-13 (Release Candidate)
+## [0.3.3] - 2026-12-15 (Release Candidate)
+
+### Added, Optimized & Fixed (Large-Workspace LSP Risk Indexing, Executable Docs Gate & CI Polish)
+
+- **Large-Workspace LSP Rename Risk-Indexing Optimization (`lsp/advanced.mbt`, `lsp/advanced_wbtest.mbt`)**:
+  - Replaced the per-binding linear scan over `idx.risks` and repeated `collect_scope_inheritance_family` traversal in `build_binding_index` with `attach_binding_risks`: a single `O(R)` 4-bucket pre-index preserving minimum original risk index `ri` precedence plus lazy per-scope `ScopeFamilySummary` caching (halting string-field scanning after `first_dynamic_pos` and skipping risk-bucket summary work whenever a family carries dynamic labels). Under hash-table average lookup, time scales as `O(R + Σ(V_f + E_f) + Σ(1 + k_str + k_risk))` and auxiliary space as `O(R + Σ(1 + k_str + k_risk))`, keeping **zero `.mbti` diff** across all 10 library packages.
+  - Added `lsp/advanced_wbtest.mbt` containing an independent legacy linear-scan reference verifier proving binding-by-binding equivalence across pre-existing `unsafe_reason`, `binding_redirect`, duplicate risk keys, empty/global-wildcard risks, interleaved `string_fields`/`has_dynamic_label` precedence (`pos_str < / == / > pos_dyn`), inheritance chains, and a deterministic `120 × 120` multi-scope scale graph (`wasm` **682/682**, `wasm-gc` **682/682**, `js` **709/709**, `native` **685/685** under `--frozen --deny-warn`).
+- **Reproducible Multi-File Workspace LSP 3.17 Benchmark (`scripts/bench_lsp.py`)**:
+  - Added stdlib-only `scripts/bench_lsp.py` (with `--self-test`, `--scales`, `--workload standard|risk-dense|both`, `--compare-bin`, `--out-json`, `--markdown`) measuring exact `50` / `200` / `500` business `.cue` file `cue.mod` workspaces across cold open (`publishDiagnostics` barrier with 0 diagnostics), `workspace/symbol`, `prepareRename`, `rename` (exact affected URI set & edit count plus fail-closed risky-field rejection), single-file `semanticTokens/full`, and platform-honest MiB memory (`PeakWorkingSetSize` on Windows, `VmHWM` on Linux, sampled RSS on macOS).
+  - In this 20-run local comparison (`v0.3.3` vs frozen published `v0.3.2` [`2dd2c2e`]), standard-workload rename median latency varied from `-2.55%` to `+4.74%` (`0.95x–1.03x`), while risk-dense workloads showed measured median speedups of `1.02x`, `1.04x`, and `1.08x` at 50, 200, and 500 files respectively (`1.09x` for combined `prepareRename + rename` at 500 files). These results describe the measured environment and do not establish a universal performance guarantee.
+- **Hardened CI Schema-Compat Workflow, Executable Quickstart Verification & Doc Drift Fixes (`examples/`, `scripts/test_docs_examples.py`, `.github/workflows/ci.yml`, docs)**:
+  - Fixed `examples/schema-compat-gate/README.md` GitHub Actions workflow to download, strictly SHA-256-verify (`awk` unique 2-field match + 64-hex check + `sha256sum -c -`), unpack in `${RUNNER_TEMP}`, add to `$GITHUB_PATH`, and version-check pinned published `cuesmith` (`0.3.2`) before running `cuesmith diff-schema`, cleaning stale `schema-compat.sarif` and binding `github/codeql-action/upload-sarif@v4` to `steps.sarif_gate.outputs.generated == 'true'` (verified SARIF 2.1.0 output from the current run) under `actions/checkout@v6`.
+  - Updated `examples/editor-lsp/README.md` from outdated `8` features to all **11** implemented LSP 3.17 capability groups (and fixed the stale top comment in `lsp/server.mbt`).
+  - Improved `README.md` / `README.zh-CN.md` 30-second flagship showcase (visible `trim --diff -` output with Bash & PowerShell forms, separated expected-exit-1 SARIF gate and long-running `cuesmith lsp` blocks), moved `# moon.pkg` outside code fences, and added Windows CRLF `fmt --check` note in `docs/cli.md`.
+  - Added `scripts/test_docs_examples.py` (with 9 fault-injection `--self-test` cases) extracting and compiling/executing `README.md` and `README.zh-CN.md` Quickstart functions verbatim against the local source tree with strict 7-section ordered output & JSON validation, wired into `.github/workflows/ci.yml` alongside `bench_lsp.py --self-test` and `moon test --frozen --deny-warn`.
+  - Bumped source candidate version to `0.3.3` across `moon.mod`, `cli`, `compat`, `lsp`, `examples/basic-vet`, `scripts/test_cli_native.py`, and reference docs (while leaving the published `v0.3.2` tag untouched).
+
+## [0.3.2] - 2026-12-14
 
 ### Added & Changed (LSP 3.17 Advanced Capabilities, YAML 1.2 Complex/Scalar Keys & Studio Redesign)
 

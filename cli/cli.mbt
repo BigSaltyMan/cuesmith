@@ -6038,7 +6038,7 @@ pub fn run_cli_with_bytes(
         )
         2
       } else {
-        write_stdout_checked(io, "cuesmith 0.3.2\n")
+        write_stdout_checked(io, "cuesmith 0.3.3\n")
       }
     "help" | "--help" | "-h" =>
       if rest.is_empty() {

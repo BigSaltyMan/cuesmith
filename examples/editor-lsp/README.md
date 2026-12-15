@@ -25,16 +25,19 @@ cuesmith --help
 
 ## 2. Supported LSP 3.17 Capabilities
 
-`cuesmith lsp` implements the 8 core LSP 3.17 features:
+`cuesmith lsp` implements **11** core LSP 3.17 capability groups:
 
 1. **`textDocument/publishDiagnostics`** — Live syntax, module-resolution, and CUE evaluation diagnostics on `didOpen`, `didChange` (full and incremental UTF-16 edits), and `didSave`; diagnostics are cleared on `didClose`, and edits re-publish diagnostics for open sibling files in the same package.
-2. **`textDocument/hover`** — Markdown hover cards showing declaration kind, evaluated lattice value, default value (when present), and adjacent `//` doc comments.
+2. **`textDocument/hover`** — Markdown hover cards showing declaration kind (`!` / `?`), evaluated lattice value, default value (when present), and adjacent `//` doc comments.
 3. **`textDocument/definition` & `textDocument/references`** — Navigation and reference search within a file, across files in the same package, and across `cue.mod` package imports (respecting `context.includeDeclaration`).
 4. **`textDocument/documentSymbol`** — Hierarchical `DocumentSymbol` outline for definitions, hidden fields, `let` bindings, and concrete fields.
-5. **`textDocument/completion`** — Context-aware completions for all 22 pure CUE `v0.12.1` stdlib packages (337 symbols, including `strings.`, `list.`, `math.`, `math/bits.`, `struct.`, `encoding/json.`, `encoding/yaml.`, `encoding/base64.`, `encoding/hex.`, `encoding/csv.`, `net.`, `time.`, `regexp.`, `strconv.`, `path.`, `crypto/*`, `uuid.`, `html.`), imported user packages, unfilled schema fields (annotated with `!` / `?`), local definitions, built-in types, and keywords.
-6. **`textDocument/formatting`** — Comment-preserving canonical CUE formatting (`@syntax.format`) returning full-document edits when changes are needed.
-7. **`textDocument/codeAction`** — Proof-verified `"Trim redundant fields"` quick-fix / source action (only offered when trimming changes the source and preserves semantics) plus `"Format CUE document"` when unformatted.
-8. **`textDocument/inlayHint`** — Range-filtered inline hints showing resolved defaults (`= ...`) or evaluated/constrained values (`: ...`) for computed, referenced, defaulted, or schema-constrained fields.
+5. **`workspace/symbol`** — Case-insensitive workspace-wide `#Def`, `_hidden`, and top-level symbol search across open documents and `cue.mod` packages (`SymbolInformation[]`, capped at `200` results).
+6. **`textDocument/completion`** — Context-aware completions for all 22 pure CUE `v0.12.1` stdlib packages (337 symbols, including `strings.`, `list.`, `math.`, `math/bits.`, `struct.`, `encoding/json.`, `encoding/yaml.`, `encoding/base64.`, `encoding/hex.`, `encoding/csv.`, `net.`, `time.`, `regexp.`, `strconv.`, `path.`, `crypto/*`, `uuid.`, `html.`), imported user packages, unfilled schema fields (annotated with `!` / `?`), local definitions, built-in types, and keywords.
+7. **`textDocument/formatting`** — Comment-preserving canonical CUE formatting (`@syntax.format`) returning full-document edits when changes are needed.
+8. **`textDocument/codeAction`** — Proof-verified `"Trim redundant fields"` quick-fix / source action (only offered when trimming changes the source and preserves semantics) plus `"Format CUE document"` when unformatted.
+9. **`textDocument/inlayHint`** — Range-filtered inline hints showing resolved defaults (`= ...`) or evaluated/constrained values (`: ...`) for computed, referenced, defaulted, or schema-constrained fields.
+10. **`textDocument/prepareRename` & `textDocument/rename`** — Two-phase safe rename guard and atomic cross-file `WorkspaceEdit` (`changes` or versioned `documentChanges`) across same-package and `cue.mod` cross-package references.
+11. **`textDocument/semanticTokens/full` & `textDocument/semanticTokens/range`** — Relative delta-encoded semantic token arrays using the fixed 12-type / 4-modifier legend (`namespace`, `type`, `struct`, `property`, `variable`, `function`, `keyword`, `string`, `number`, `operator`, `comment`, `decorator`) with UTF-16 surrogate-pair accuracy and `MAX_SEMANTIC_TOKENS = 50000` budget.
 
 ## 3. Multi-File `cue.mod` Support
 

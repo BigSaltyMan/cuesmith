@@ -59,37 +59,45 @@ jobs:
         run: python3 scripts/package_release.py --self-test
 
       - name: Run benchmark harness self-tests
-        run: python3 scripts/bench.py --self-test
+        run: |
+          python3 scripts/bench.py --self-test
+          python3 scripts/bench_lsp.py --self-test
+
+      - name: Run docs & Quickstart verifier self-tests
+        run: python3 scripts/test_docs_examples.py --self-test
 
       - name: Check packages (wasm)
         run: moon check --frozen --deny-warn --target wasm
 
       - name: Run tests (wasm)
-        run: moon test --target wasm
+        run: moon test --frozen --deny-warn --target wasm
 
       - name: Check packages (wasm-gc)
         run: moon check --frozen --deny-warn --target wasm-gc
 
       - name: Run tests (wasm-gc)
-        run: moon test --target wasm-gc
+        run: moon test --frozen --deny-warn --target wasm-gc
 
       - name: Check packages (js)
         run: moon check --frozen --deny-warn --target js
 
       - name: Run tests (js)
-        run: moon test --target js
+        run: moon test --frozen --deny-warn --target js
 
       - name: Check packages (native)
         run: moon check --frozen --deny-warn --target native
 
       - name: Run tests (native)
-        run: moon test --target native
+        run: moon test --frozen --deny-warn --target native
 
       - name: Smoke check examples/basic-vet
         run: |
           cd examples/basic-vet
           moon check --deny-warn --target wasm-gc .
           moon run --target wasm-gc .
+
+      - name: Verify README Quickstart & docs examples
+        run: python3 scripts/test_docs_examples.py
 
   cli-matrix:
     strategy:

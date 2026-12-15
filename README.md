@@ -4,9 +4,9 @@
 
 Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** — a typed configuration, validation, and data constraint language toolchain built on a mathematical value lattice with **zero external library dependencies** beyond `moonbitlang/core`.
 
-> **Release Status (Previous Baseline: `v0.3.1` | Current Source Tree: `v0.3.2` Release Candidate)**
+> **Release Status (Published Baseline: `v0.3.2` | Current Source Tree: `v0.3.3` Release Candidate)**
 >
-> The prior published baseline on [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`) and [GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases) covers `v0.3.0` / `v0.3.1`, with the zero-backend Web IDE live at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). This local source tree prepares the **`v0.3.2` release candidate** (adding full LSP 3.17 `workspace/symbol`, `prepareRename`/`rename`, and `semanticTokens`; YAML 1.2 non-string scalar and explicit `?` mapping keys; and the Architectural Drafting Studio Web IDE redesign with EN/中文 bilingual UI and live semantic highlighting). Local multi-target checks/tests (`wasm` **679/679**, `wasm-gc` **679/679**, `js` **706/706**, `native` **682/682**), native CLI E2E (**18/18** groups), LSP 3.17 E2E (**11/11** groups), Part A Web IDE Studio preview checks, `cue v0.12.1` differential oracle (**`334/334`** `common` PASS + **`23/23`** `cuesmith_ext` PASS, **`0`** `known_diff`), and `release_audit.py`/`package_release.py` self-tests have passed; the committed candidate must pass strict clean-checkout source/legal/license audits and non-preview Web IDE bundle acceptance before release tagging or publishing `v0.3.2`.
+> The latest published baseline on [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`) and [GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.3.2) is **`v0.3.2`** (`2dd2c2e`), with the zero-backend Web IDE live at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). This local source tree prepares the **`v0.3.3` release candidate** (indexed 4-bucket large-workspace LSP rename risk attachment + white-box equivalence suite, reproducible 50/200/500-file LSP workspace benchmarks, hardened SHA-256-verified GitHub Actions CI example in `examples/schema-compat-gate`, synced 11-capability `examples/editor-lsp` docs, and CI-compiled verbatim README Quickstart verification via `scripts/test_docs_examples.py`). Local multi-target strict `--frozen --deny-warn` checks and tests (`wasm` **682/682**, `wasm-gc` **682/682**, `js` **709/709**, `native` **685/685**, **0 `.mbti` diffs** across all 10 library packages), native CLI E2E, LSP 3.17 E2E, executable README Quickstart verification (`wasm-gc`/`js`/`native`), `cue v0.12.1` differential oracle (**`334/334`** `common` PASS + **`23/23`** `cuesmith_ext` PASS, **`0`** `known_diff`), and `release_audit.py`/`package_release.py` self-tests are verified locally; the committed candidate must pass strict clean-checkout source/legal/license audits and non-preview Web IDE bundle acceptance before release tagging or publishing `v0.3.3`.
 
 ---
 
@@ -24,17 +24,27 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
 ### 30-Second Flagship CLI Showcase
 
 ```sh
-# 1. Cross-format OpenAPI / CUE / JSON Schema compatibility gate (Markdown PR Summary + SARIF 2.1.0)
+# 1. Cross-format OpenAPI compatibility report (Markdown PR Summary)
 cuesmith diff-schema --format markdown examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
-cuesmith diff-schema --format sarif --fail-on-breaking -o compat.sarif examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
 
-# 2. Equivalence-self-proved trimming of redundant concrete fields
-cuesmith trim --diff examples/k8s-template/base.cue examples/k8s-template/prod.cue
+# 2. Equivalence-self-proved trimming of redundant concrete fields (visible unified diff; Bash / POSIX sh)
+printf '#Server: { host: string | *"127.0.0.1", port: int | *8080 }\nsrv: #Server & { host: "127.0.0.1", port: 9090 }\n' | cuesmith trim --diff -
+# PowerShell equivalent:
+# "#Server: { host: string | *`"127.0.0.1`", port: int | *8080 }`nsrv: #Server & { host: `"127.0.0.1`", port: 9090 }`n" | cuesmith trim --diff -
 
 # 3. Module dependency graph visualization (Mermaid / Graphviz DOT / RFC 8259 JSON)
 cuesmith graph --format mermaid examples/multi-pkg-mod/app
+```
 
-# 4. Pure-MoonBit LSP 3.17 language server over stdio (VS Code / Neovim)
+Expected-failure CI gate (writes `compat.sarif` atomically and intentionally exits `1` when breaking changes are detected):
+
+```sh
+cuesmith diff-schema --format sarif --fail-on-breaking -o compat.sarif examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
+```
+
+Long-running pure-MoonBit LSP 3.17 language server over binary JSON-RPC 2.0 `stdio` (launched by editors such as VS Code / Neovim rather than exiting immediately):
+
+```sh
 cuesmith lsp
 ```
 
@@ -98,10 +108,9 @@ Install the latest published package from [mooncakes.io](https://mooncakes.io/do
 moon add BigSaltyMan/cuesmith
 ```
 
-For local source development against an unreleased checkout, you can also link a cloned repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.3.2` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup):
+For local source development against an unreleased checkout, you can also link a cloned repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.3.3` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet) for a complete runnable setup). Then import the library in your package's `moon.pkg`:
 
-```toml
-# moon.pkg
+```text
 import {
   "BigSaltyMan/cuesmith",
 }
@@ -356,6 +365,21 @@ Measured locally with [`scripts/bench.py`](https://github.com/BigSaltyMan/cuesmi
 
 Compare against official `cue` if installed on `PATH` via `python3 scripts/bench.py --compare-cue`.
 
+### Multi-File Workspace LSP 3.17 Benchmarks (`scripts/bench_lsp.py`)
+
+Measured locally with [`scripts/bench_lsp.py`](https://github.com/BigSaltyMan/cuesmith/blob/master/scripts/bench_lsp.py) (`python3 scripts/bench_lsp.py --scales 50,200,500 --workload both --warmup 3 --runs 20 --compare-bin /path/to/cuesmith-v0.3.2 --markdown`) on exact `50` / `200` / `500` business `.cue` file `cue.mod` workspaces, comparing `cuesmith 0.3.3` (indexed risk attachment, 12-char SHA-256 prefix `91c566993e96`) against frozen published `cuesmith 0.3.2` (`2dd2c2e`, 12-char SHA-256 prefix `7f6bf368da80`) on `Windows-11-10.0.26300-SP0` (`AMD64`), Python `3.14.6`:
+
+| Workload | `.cue` Files (Pkgs) | Rename Edits | Cold Open (ms) | `workspace/symbol` P50/P95 (ms) | `prepareRename` P50/P95 (ms) | `rename` P50/P95 (ms) | `v0.3.2` `rename` P50/P95 (ms) | `rename` Speedup | `semanticTokens` [1 file] P50/P95 (ms) | Peak WS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `standard` | 50 (11) | 51 (50 URIs) | 29.16 | 23.60 / 25.22 | 33.44 / 36.64 | **55.43** / 57.55 | 52.92 / 56.27 | **0.95x** | 1.55 / 2.11 | 19.04 MiB |
+| `standard` | 200 (41) | 201 (200 URIs) | 29.52 | 84.19 / 86.25 | 132.05 / 139.22 | **218.66** / 226.48 | 224.38 / 230.38 | **1.03x** | 1.47 / 1.84 | 40.47 MiB |
+| `standard` | 500 (101) | 501 (500 URIs) | 30.13 | 204.40 / 215.54 | 337.28 / 356.00 | **560.54** / 598.47 | 549.94 / 567.43 | **0.98x** | 1.95 / 2.67 | 84.45 MiB |
+| `risk-dense` | 50 (11) | 51 (50 URIs) | 31.27 | 29.09 / 31.08 | 45.71 / 48.70 | **79.49** / 84.87 | 81.39 / 88.16 | **1.02x** | 1.64 / 2.49 | 24.65 MiB |
+| `risk-dense` | 200 (41) | 201 (200 URIs) | 30.03 | 107.89 / 111.07 | 187.32 / 196.18 | **330.82** / 345.64 | 342.75 / 359.59 | **1.04x** | 1.56 / 2.07 | 63.71 MiB |
+| `risk-dense` | 500 (101) | 501 (500 URIs) | 29.47 | 264.10 / 279.76 | 468.10 / 503.76 | **858.32** / 912.30 | 925.17 / 959.30 | **1.08x** | 1.64 / 2.04 | 141.25 MiB |
+
+In this 20-run local comparison, standard-workload rename median latency varied from `-2.55%` to `+4.74%` relative to `v0.3.2`, while risk-dense workloads showed measured median speedups of `1.02x`, `1.04x`, and `1.08x` at 50, 200, and 500 files respectively (`1.09x` for combined `prepareRename + rename` at 500 files). These results describe the measured environment and do not establish a universal performance guarantee. (`semanticTokens` measures single-file `schema/types.cue` [520 bytes, 69 tokens]; `workspace/symbol` caps responses at `MAX_WORKSPACE_SYMBOLS = 200`; `risk-dense` scales static string-index expressions linearly with workspace size while verifying fail-closed rejection on risky fields — see [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) for methodology and complexity notes.)
+
 ---
 
 ## Examples & Documentation
@@ -372,7 +396,7 @@ Compare against official `cue` if installed on `PATH` via `python3 scripts/bench
 
 ### Reference Documentation
 
-- [Language Support Matrix, Staged Roadmap & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Explicit CUE & JSON Schema Draft-07/2020-12 compatibility matrix (`v0.3.2` candidate with full core validation & staged long-tail roadmap), per-dialect verification counts, reproducible 34-digit `Decimal` / RE2 `(?U)` / dependent-field Schema case studies, validation-vs-conversion boundaries, and the 357-vector `cue v0.12.1` oracle summary (`334/334` `common`, `23/23` `cuesmith_ext`, `0` `known_diff`).
+- [Language Support Matrix, Staged Roadmap & Guardrails](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) — Explicit CUE & JSON Schema Draft-07/2020-12 compatibility matrix (`v0.3.3` candidate building on published `v0.3.2`, with full core validation & staged long-tail roadmap), per-dialect verification counts, reproducible 34-digit `Decimal` / RE2 `(?U)` / dependent-field Schema case studies, validation-vs-conversion boundaries, and the 357-vector `cue v0.12.1` oracle summary (`334/334` `common`, `23/23` `cuesmith_ext`, `0` `known_diff`).
 - [Architecture Guide](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) — 10-package DAG, lattice representation, AND-of-ORs closedness, comprehensions, cycle detection, RE2 NFA + UCD 16.0.0 engine, lattice subsumption, `trim` self-proof, `modsys` graph builder, `compat` Markdown/SARIF 2.1.0 engine, `lsp` 3.17 engine, CLI layering, and the 13-export `cmd/studio` Web Worker Web IDE.
 - [Built-ins & Standard Library Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) — Exact signatures and edge cases for all 9 global built-ins and 22 stdlib packages (`337/337` CUE `v0.12.1` symbols, 100.0%).
 - [CLI Reference](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) — Subcommands (`eval`, `vet`, `export`, `def`, `fmt`, `trim`, `import-schema`, `export-schema`, `diff-schema`, `graph`, `lsp`), flags, exit codes, structured `vet --json` schema, and atomic writes.
@@ -391,23 +415,27 @@ moon fmt --check
 moon info --frozen && git diff --exit-code -- '*.mbti'
 
 # 2. Strict typechecks (--frozen --deny-warn) and test suites across all 3 targets
-moon check --frozen --deny-warn --target wasm-gc && moon test --target wasm-gc
-moon check --frozen --deny-warn --target js      && moon test --target js
-moon check --frozen --deny-warn --target native  && moon test --target native
+moon check --frozen --deny-warn --target wasm-gc && moon test --frozen --deny-warn --target wasm-gc
+moon check --frozen --deny-warn --target js      && moon test --frozen --deny-warn --target js
+moon check --frozen --deny-warn --target native  && moon test --frozen --deny-warn --target native
 
-# 3. Native CLI build, real-subprocess CLI & LSP E2E tests, and 357-vector differential oracle
+# 3. Native CLI build, real-subprocess CLI & LSP E2E tests, executable README Quickstart checks, and 357-vector differential oracle
 python3 scripts/build_cli.py --self-test
 python3 scripts/build_cli.py
 python3 scripts/test_cli_native.py
 python3 scripts/test_lsp_e2e.py
+python3 scripts/test_docs_examples.py --self-test
+python3 scripts/test_docs_examples.py
 python3 scripts/differential_oracle.py --self-test
 python3 scripts/differential_oracle.py --mode self
 
-# 4. Web IDE static bundle, Node ESM acceptance suite, and CLI benchmark
+# 4. Web IDE static bundle, Node ESM acceptance suite, and CLI / LSP benchmarks
 python3 scripts/build_studio.py
 python3 scripts/test_studio.py
 python3 scripts/bench.py --self-test
 python3 scripts/bench.py --runs 7 --markdown
+python3 scripts/bench_lsp.py --self-test
+python3 scripts/bench_lsp.py --scales 50,200,500 --warmup 3 --runs 20 --markdown
 
 # 5. Release packager self-tests and full dual-artifact Clean-Source & Mooncakes package release audit
 python3 scripts/package_release.py --self-test
@@ -419,12 +447,12 @@ python3 scripts/release_audit.py
 
 ## License & Third-Party Notices
 
-> **Release references**: The license and notice links below use the `v0.3.2` release reference matching `moon.mod`. While this candidate remains local, inspect the files in the current checkout. The optional `scripts/release_audit.py --verify-remote` check compares the remote release commit and legal files with the local checkout.
+> **Release references**: The license and notice links below use the `v0.3.3` release reference matching `moon.mod`. While this candidate remains local, inspect the files in the current checkout. The optional `scripts/release_audit.py --verify-remote` check compares the remote release commit and legal files with the local checkout once published.
 
-- **CueSmith** is licensed under the [Apache License, Version 2.0](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSE). See [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/NOTICE) for section-scoped third-party copyright notices, applicable license texts, disclaimers, and per-artifact distribution mappings under Section 4(d) of Apache-2.0.
-- **Unicode UCD 16.0.0 (`Unicode-3.0`)**: Derived tables/predicates in [`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/eval/regex_unicode.mbt) (`scripts/gen_regex_unicode.py`), [`builtins/strings.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/builtins/strings.mbt) (`str_lower_ranges`, `str_upper_ranges`, `str_char_to_title`, `str_is_space`), [`builtins/strconv.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/builtins/strconv.mbt) (`scv_cat_c_ranges`, `scv_is_non_ascii_zs`), and [`codec/json_schema_idna_tables.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/codec/json_schema_idna_tables.mbt) (`scripts/gen_idna_unicode.py`) are distributed under the [Unicode License v3 (`Unicode-3.0`)](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/Unicode-3.0.txt) (canonical upstream: [`unicode.org/license.txt`](https://www.unicode.org/license.txt)).
-- **WHATWG HTML Living Standard (`BSD-3-Clause`)**: The named character entity table in [`builtins/html_entities.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/builtins/html_entities.mbt) (`scripts/gen_html_entities.py`, matching CUE `v0.12.1` / Go `html/entity.go`) and the Windows-1252 C1 replacement table (`html_win1252_table`, `#numeric-character-reference-end-state`) in [`builtins/html.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/builtins/html.mbt) are distributed under the [WHATWG BSD 3-Clause License](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/WHATWG-BSD-3-Clause.txt).
-- **JSON Schema Official Meta-Schemas (`BSD-3-Clause`)**: The 10 verbatim pinned Draft-07 (`567f768506aaa33a38e552c85bf0586029ef1b32`) and Draft 2020-12 (`601a66c8b0f25246bf0e1fb488c5b5f030a79b72`) official meta-schema documents in [`codec/json_schema_metaschema.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/codec/json_schema_metaschema.mbt) (upstream `json-schema-org/json-schema-spec`, dual-licensed `BSD-3-Clause OR AFL-3.0`) are redistributed under the [JSON Schema BSD 3-Clause License](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/JSON-Schema-BSD-3-Clause.txt).
-- **JSON Schema Test Suite Vectors & Fixtures (`MIT`)**: Pinned commit `55719286` vectors and adapted test fixtures in [`codec/json_schema_wbtest.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/codec/json_schema_wbtest.mbt) (168 verbatim format vectors + adapted `metaschema-*.json` / `ref.json` URN), [`codec/json_schema_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/codec/json_schema_test.mbt), [`cli/cli_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/cli/cli_test.mbt), and [`scripts/test_cli_native.py`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/scripts/test_cli_native.py) (Git source only) are distributed under the [JSON Schema Test Suite MIT License](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/JSON-Schema-Test-Suite-MIT.txt) (test sources only; not compiled into release binaries).
-- **Go Stdlib / Google UUID / Sun fdlibm (1993 & 2004) / Cephes Derived Helpers**: `html_unescape_entity` in [`builtins/html.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/builtins/html.mbt) (`src/html/escape.go`), `net_split_host_port`/`net_should_escape_url`/`net_url_unescape_bytes`/`net_check_url_escapes`/`net_validate_url`/`tm_fmt_frac`/`tm_format_duration` in [`builtins/net_time_regexp.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/builtins/net_time_regexp.mbt) (`src/net/ipsock.go`, `src/net/url/url.go`, `src/time/time.go`), `uuid_parse_bytes` in [`builtins/uuid.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/builtins/uuid.mbt) (`google/uuid` v1.6.0), and `mth_ln`/`mth_exp`/`Jacobi`/`Frexp`/`Ilogb`/`Mod`/`Remainder`/`Erf`/`Erfc`/`Gamma` helpers in [`builtins/math_struct.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/builtins/math_struct.mbt) preserve the [Go BSD 3-Clause License](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/Go-BSD-3-Clause.txt), [Google UUID BSD 3-Clause License](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/Google-UUID-BSD-3-Clause.txt), [Sun fdlibm 1993 Notice](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/fdlibm-Sun.txt), [Sun fdlibm 2004 Notice](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/fdlibm-Sun-2004.txt), and [Cephes Notice](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/Cephes-Moshier.txt).
-- **Compiled `moonbitlang/core`, MoonBit Native Runtime & Platform Runtime Libraries**: Release binaries and Web IDE bundles are built with pinned MoonBit toolchain `1.0.0-rc1+3c0520448` (`scripts/install_moonbit_pinned.py`, SHA-256 verified) and local CLI build manifests, a separate release `build-info.json`, and a Web IDE `build-manifest.json`. Native CLI binaries compile `moonbitlang/core` (Apache-2.0 + [`LICENSES/MoonBit-Core-NOTICE.txt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/MoonBit-Core-NOTICE.txt), including Go-derived `bigint/arith_wide.mbt` and `bigint/bigint_wide.mbt` for native and wasm and Ryu `double_ryu_nonjs.mbt`; JS Web IDE bundles use JS `bigint_js.mbt` and exclude Ryu) and carry MoonBit runtime notices for [simdutf (`MIT`)](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/simdutf-MIT.txt), [GCC libbacktrace (`BSD-3-Clause`)](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/libbacktrace-BSD-3-Clause.txt), and [Microsoft mimalloc v2.1.7 (`MIT`)](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.2/LICENSES/mimalloc-MIT.txt), plus platform C/OS runtime disclosures in `NOTICE` Section 9d (Windows MSVC `/MT` static `libcmt.lib` under Microsoft Visual Studio / Visual C++ Redistributable terms; Linux/macOS host OS shared libs & `libgcc`/`compiler-rt`; checks for TinyCC dynamic dependencies). All source archives, CLI archives, and Web IDE bundles ship and SHA-256-verify `LICENSE`, `NOTICE`, and all 13 `LICENSES/*.txt` files.
+- **CueSmith** is licensed under the [Apache License, Version 2.0](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSE). See [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/NOTICE) for section-scoped third-party copyright notices, applicable license texts, disclaimers, and per-artifact distribution mappings under Section 4(d) of Apache-2.0.
+- **Unicode UCD 16.0.0 (`Unicode-3.0`)**: Derived tables/predicates in [`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/eval/regex_unicode.mbt) (`scripts/gen_regex_unicode.py`), [`builtins/strings.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/strings.mbt) (`str_lower_ranges`, `str_upper_ranges`, `str_char_to_title`, `str_is_space`), [`builtins/strconv.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/strconv.mbt) (`scv_cat_c_ranges`, `scv_is_non_ascii_zs`), and [`codec/json_schema_idna_tables.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/codec/json_schema_idna_tables.mbt) (`scripts/gen_idna_unicode.py`) are distributed under the [Unicode License v3 (`Unicode-3.0`)](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/Unicode-3.0.txt) (canonical upstream: [`unicode.org/license.txt`](https://www.unicode.org/license.txt)).
+- **WHATWG HTML Living Standard (`BSD-3-Clause`)**: The named character entity table in [`builtins/html_entities.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/html_entities.mbt) (`scripts/gen_html_entities.py`, matching CUE `v0.12.1` / Go `html/entity.go`) and the Windows-1252 C1 replacement table (`html_win1252_table`, `#numeric-character-reference-end-state`) in [`builtins/html.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/html.mbt) are distributed under the [WHATWG BSD 3-Clause License](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/WHATWG-BSD-3-Clause.txt).
+- **JSON Schema Official Meta-Schemas (`BSD-3-Clause`)**: The 10 verbatim pinned Draft-07 (`567f768506aaa33a38e552c85bf0586029ef1b32`) and Draft 2020-12 (`601a66c8b0f25246bf0e1fb488c5b5f030a79b72`) official meta-schema documents in [`codec/json_schema_metaschema.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/codec/json_schema_metaschema.mbt) (upstream `json-schema-org/json-schema-spec`, dual-licensed `BSD-3-Clause OR AFL-3.0`) are redistributed under the [JSON Schema BSD 3-Clause License](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/JSON-Schema-BSD-3-Clause.txt).
+- **JSON Schema Test Suite Vectors & Fixtures (`MIT`)**: Pinned commit `55719286` vectors and adapted test fixtures in [`codec/json_schema_wbtest.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/codec/json_schema_wbtest.mbt) (168 verbatim format vectors + adapted `metaschema-*.json` / `ref.json` URN), [`codec/json_schema_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/codec/json_schema_test.mbt), [`cli/cli_test.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/cli/cli_test.mbt), and [`scripts/test_cli_native.py`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/scripts/test_cli_native.py) (Git source only) are distributed under the [JSON Schema Test Suite MIT License](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/JSON-Schema-Test-Suite-MIT.txt) (test sources only; not compiled into release binaries).
+- **Go Stdlib / Google UUID / Sun fdlibm (1993 & 2004) / Cephes Derived Helpers**: `html_unescape_entity` in [`builtins/html.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/html.mbt) (`src/html/escape.go`), `net_split_host_port`/`net_should_escape_url`/`net_url_unescape_bytes`/`net_check_url_escapes`/`net_validate_url`/`tm_fmt_frac`/`tm_format_duration` in [`builtins/net_time_regexp.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/net_time_regexp.mbt) (`src/net/ipsock.go`, `src/net/url/url.go`, `src/time/time.go`), `uuid_parse_bytes` in [`builtins/uuid.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/uuid.mbt) (`google/uuid` v1.6.0), and `mth_ln`/`mth_exp`/`Jacobi`/`Frexp`/`Ilogb`/`Mod`/`Remainder`/`Erf`/`Erfc`/`Gamma` helpers in [`builtins/math_struct.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/math_struct.mbt) preserve the [Go BSD 3-Clause License](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/Go-BSD-3-Clause.txt), [Google UUID BSD 3-Clause License](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/Google-UUID-BSD-3-Clause.txt), [Sun fdlibm 1993 Notice](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/fdlibm-Sun.txt), [Sun fdlibm 2004 Notice](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/fdlibm-Sun-2004.txt), and [Cephes Notice](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/Cephes-Moshier.txt).
+- **Compiled `moonbitlang/core`, MoonBit Native Runtime & Platform Runtime Libraries**: Release binaries and Web IDE bundles are built with pinned MoonBit toolchain `1.0.0-rc1+3c0520448` (`scripts/install_moonbit_pinned.py`, SHA-256 verified) and local CLI build manifests, a separate release `build-info.json`, and a Web IDE `build-manifest.json`. Native CLI binaries compile `moonbitlang/core` (Apache-2.0 + [`LICENSES/MoonBit-Core-NOTICE.txt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/MoonBit-Core-NOTICE.txt), including Go-derived `bigint/arith_wide.mbt` and `bigint/bigint_wide.mbt` for native and wasm and Ryu `double_ryu_nonjs.mbt`; JS Web IDE bundles use JS `bigint_js.mbt` and exclude Ryu) and carry MoonBit runtime notices for [simdutf (`MIT`)](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/simdutf-MIT.txt), [GCC libbacktrace (`BSD-3-Clause`)](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/libbacktrace-BSD-3-Clause.txt), and [Microsoft mimalloc v2.1.7 (`MIT`)](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/mimalloc-MIT.txt), plus platform C/OS runtime disclosures in `NOTICE` Section 9d (Windows MSVC `/MT` static `libcmt.lib` under Microsoft Visual Studio / Visual C++ Redistributable terms; Linux/macOS host OS shared libs & `libgcc`/`compiler-rt`; checks for TinyCC dynamic dependencies). All source archives, CLI archives, and Web IDE bundles ship and SHA-256-verify `LICENSE`, `NOTICE`, and all 13 `LICENSES/*.txt` files.
