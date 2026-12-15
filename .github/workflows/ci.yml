@@ -21,6 +21,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
       - name: Install pinned MoonBit (SHA-256 verified)
         run: python3 -B scripts/install_moonbit_pinned.py
 
@@ -49,8 +54,10 @@ jobs:
       - name: Verify HTML5 entity table
         run: python3 scripts/gen_html_entities.py --check
 
-      - name: Run CLI build atomic-copy self-tests
-        run: python3 scripts/build_cli.py --self-test
+      - name: Run CLI build & installer self-tests
+        run: |
+          python3 scripts/install_moonbit_pinned.py --self-test
+          python3 scripts/build_cli.py --self-test
 
       - name: Run differential oracle harness self-tests
         run: python3 scripts/differential_oracle.py --self-test
@@ -63,47 +70,44 @@ jobs:
           python3 scripts/bench.py --self-test
           python3 scripts/bench_lsp.py --self-test
 
-      - name: Run docs & Quickstart verifier self-tests
-        run: python3 scripts/test_docs_examples.py --self-test
+      - name: Run docs, examples & acceptance self-tests
+        run: |
+          python3 -O scripts/test_docs_examples.py --self-test
+          python3 -O scripts/test_examples.py --self-test
+          python3 -O scripts/acceptance.py --self-test
 
       - name: Check packages (wasm)
         run: moon check --frozen --deny-warn --target wasm
 
-      - name: Run tests (wasm)
-        run: moon test --frozen --deny-warn --target wasm
+      - name: Run tests (wasm, zero-test guarded)
+        run: python3 scripts/acceptance.py --run-moon-test wasm
 
       - name: Check packages (wasm-gc)
         run: moon check --frozen --deny-warn --target wasm-gc
 
-      - name: Run tests (wasm-gc)
-        run: moon test --frozen --deny-warn --target wasm-gc
+      - name: Run tests (wasm-gc, zero-test guarded)
+        run: python3 scripts/acceptance.py --run-moon-test wasm-gc
 
       - name: Check packages (js)
         run: moon check --frozen --deny-warn --target js
 
-      - name: Run tests (js)
-        run: moon test --frozen --deny-warn --target js
+      - name: Run tests (js, zero-test guarded)
+        run: python3 scripts/acceptance.py --run-moon-test js
 
       - name: Check packages (native)
         run: moon check --frozen --deny-warn --target native
 
-      - name: Run tests (native)
-        run: moon test --frozen --deny-warn --target native
+      - name: Run tests (native, zero-test guarded)
+        run: python3 scripts/acceptance.py --run-moon-test native
 
-      - name: Smoke check examples/basic-vet
-        run: |
-          cd examples/basic-vet
-          moon check --deny-warn --target wasm-gc .
-          moon run --target wasm-gc .
-
-      - name: Verify README Quickstart & docs examples
-        run: python3 scripts/test_docs_examples.py
+      - name: Verify README Quickstart & docs examples (all targets)
+        run: python3 -O scripts/test_docs_examples.py --all-targets
 
   cli-matrix:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -113,6 +117,11 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
 
       - name: Install pinned MoonBit (Linux / macOS, SHA-256 verified)
         if: runner.os != 'Windows'
@@ -182,85 +191,31 @@ jobs:
         shell: pwsh
         run: python scripts/test_lsp_e2e.py --cuesmith-bin "$env:CUESMITH_BIN"
 
-      - name: Smoke check examples/multi-pkg-mod (Linux / macOS)
-        if: runner.os != 'Windows'
+      - name: Run native strict check & tests (Linux arm64 / macOS)
+        if: runner.os == 'macOS' || matrix.os == 'ubuntu-24.04-arm'
         shell: bash
         run: |
-          set -euo pipefail
-          cd examples/multi-pkg-mod
-          "$CUESMITH_BIN" export ./app >/dev/null
-          "$CUESMITH_BIN" vet ./app
-          "$CUESMITH_BIN" trim --check ./app
-          mmd="$("$CUESMITH_BIN" graph --format mermaid --include-stdlib ./app)"
-          printf '%s\n' "$mmd" | grep -Fq "graph TD"
-          printf '%s\n' "$mmd" | grep -Fq "strings"
-          "$CUESMITH_BIN" graph --format json ./app | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "root" in d and "nodes" in d and len(d["nodes"]) >= 1'
+          moon check --frozen --deny-warn --target native
+          python3 scripts/acceptance.py --run-moon-test native
 
-      - name: Smoke check examples/multi-pkg-mod (Windows)
+      - name: Run native strict check & tests (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Push-Location examples/multi-pkg-mod
-          try {
-            & $env:CUESMITH_BIN export ./app | Out-Null
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $env:CUESMITH_BIN vet ./app
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $env:CUESMITH_BIN trim --check ./app
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $mmd = (& $env:CUESMITH_BIN graph --format mermaid --include-stdlib ./app | Out-String)
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            if (-not ($mmd.Contains("graph TD") -and $mmd.Contains("strings"))) {
-              throw "Unexpected mermaid graph output: $mmd"
-            }
-            $graphJson = (& $env:CUESMITH_BIN graph --format json ./app | Out-String)
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $graphJson | python -c 'import json,sys; d=json.load(sys.stdin); assert "root" in d and "nodes" in d and len(d["nodes"]) >= 1'
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
+          moon check --frozen --deny-warn --target native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/acceptance.py --run-moon-test native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Smoke check examples/schema-compat-gate (Linux / macOS)
+      - name: Run all-examples verification suite (Linux / macOS)
         if: runner.os != 'Windows'
         shell: bash
-        run: |
-          set -euo pipefail
-          "$CUESMITH_BIN" diff-schema \
-            examples/schema-compat-gate/openapi-v1.yaml \
-            examples/schema-compat-gate/openapi-v2.yaml >/dev/null
-          "$CUESMITH_BIN" diff-schema --format json \
-            examples/schema-compat-gate/openapi-v1.yaml \
-            examples/schema-compat-gate/openapi-v2.yaml >/dev/null
-          "$CUESMITH_BIN" diff-schema --format sarif \
-            examples/schema-compat-gate/schema-v1.cue \
-            examples/schema-compat-gate/schema-v2.cue >/dev/null
-          set +e
-          md_out="$("$CUESMITH_BIN" diff-schema --format markdown --fail-on-breaking \
-            examples/schema-compat-gate/openapi-v1.yaml \
-            examples/schema-compat-gate/openapi-v2.yaml)"
-          rc=$?
-          set -e
-          test "$rc" -eq 1
-          printf '%s\n' "$md_out" | grep -Fq "## CueSmith Schema Compatibility Report"
-          printf '%s\n' "$md_out" | grep -Fq "BREAKING"
+        run: python3 -O scripts/test_examples.py --cuesmith-bin "$CUESMITH_BIN"
 
-      - name: Smoke check examples/schema-compat-gate (Windows)
+      - name: Run all-examples verification suite (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          & $env:CUESMITH_BIN diff-schema examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:CUESMITH_BIN diff-schema --format json examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:CUESMITH_BIN diff-schema --format sarif examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $mdOut = (& $env:CUESMITH_BIN diff-schema --format markdown --fail-on-breaking examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml | Out-String)
-          if ($LASTEXITCODE -ne 1) { throw "Expected exit code 1 for --fail-on-breaking, got $LASTEXITCODE" }
-          if (-not ($mdOut.Contains("## CueSmith Schema Compatibility Report") -and $mdOut.Contains("BREAKING"))) {
-            throw "Unexpected markdown diff-schema output"
-          }
-          exit 0
+        run: python -O scripts/test_examples.py --cuesmith-bin "$env:CUESMITH_BIN"
 
       - name: Run differential oracle self-check (Linux / macOS)
         if: runner.os != 'Windows'
@@ -325,6 +280,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
       - name: Install pinned MoonBit (SHA-256 verified)
         run: python3 -B scripts/install_moonbit_pinned.py
 
@@ -358,6 +318,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
       - name: Install pinned MoonBit (SHA-256 verified)
         run: python3 -B scripts/install_moonbit_pinned.py
 
@@ -373,3 +338,71 @@ jobs:
 
       - name: Run full dual-artifact release audit
         run: python3 scripts/release_audit.py
+
+  deploy-pages:
+    needs: [check-and-test, cli-matrix, differential-oracle, web-ide, release-audit]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'BigSaltyMan/cuesmith'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Install pinned MoonBit (SHA-256 verified)
+        run: python3 -B scripts/install_moonbit_pinned.py
+
+      - name: Download CI-verified Web IDE artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: web-ide
+          path: _build/web-ide
+
+      - name: Disable Jekyll processing for Pages artifact
+        run: touch _build/web-ide/.nojekyll
+
+      - name: Re-verify final Pages upload directory against HEAD commit
+        run: python3 -B scripts/test_studio.py --bundle-dir _build/web-ide
+
+      - name: Check current master before deployment
+        id: freshness
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest="$(git ls-remote --exit-code origin refs/heads/master | cut -f1)"
+          test -n "$latest"
+          if [[ "$latest" == "$GITHUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping superseded deployment: $GITHUB_SHA (current master is $latest)"
+          fi
+
+      - name: Upload GitHub Pages artifact
+        if: steps.freshness.outputs.current == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _build/web-ide
+
+      - name: Deploy to GitHub Pages
+        if: steps.freshness.outputs.current == 'true'
+        id: deployment
+        uses: actions/deploy-pages@v5

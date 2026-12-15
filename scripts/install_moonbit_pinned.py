@@ -13,6 +13,7 @@ import hashlib
 import io
 import os
 import platform as py_platform
+import re
 import shutil
 import stat
 import subprocess
@@ -34,6 +35,88 @@ from legal_manifest import (  # noqa: E402
     REQUIRED_LICENSE_SHA256,
     validate_pinned_moonc_version,
 )
+
+PINNED_MOON_CLI_VERSION = "0.1.20261126"
+
+
+def _normalize_reported_tool_path(
+    raw_path: str,
+    *,
+    is_windows: bool,
+    home_dir: Path | None = None,
+) -> str:
+    cleaned = raw_path.strip()
+    if cleaned.startswith("~/") or cleaned.startswith("~\\"):
+        base_home = home_dir if home_dir is not None else Path.home()
+        rel_tail = cleaned[2:].replace("\\", "/")
+        expanded = str(base_home / rel_tail)
+    else:
+        expanded = cleaned
+    if is_windows == (os.name == "nt"):
+        p = Path(expanded)
+        if p.exists():
+            expanded = str(p.resolve())
+    if is_windows:
+        return os.path.normcase(os.path.normpath(expanded.replace("/", "\\")))
+    return os.path.normpath(expanded)
+
+
+def validate_installed_toolchain_versions(
+    lines: list[str],
+    moon_home: Path,
+    *,
+    is_windows: bool | None = None,
+    home_dir: Path | None = None,
+) -> None:
+    """Verify moon, moonc, and moonrun versions AND resolved executable paths."""
+    win = (os.name == "nt") if is_windows is None else is_windows
+    suffix = ".exe" if win else ""
+
+    validate_pinned_moonc_version(lines, label="installed MoonBit")
+
+    expected_specs = (
+        (
+            "moon",
+            rf"^moon\s+{re.escape(PINNED_MOON_CLI_VERSION)}\s+\([^)]+\)\s+(.+)$",
+        ),
+        (
+            "moonc",
+            rf"^moonc\s+v?{re.escape(PINNED_MOONBIT_VERSION)}\s+\([^)]+\)\s+(.+)$",
+        ),
+        (
+            "moonrun",
+            rf"^moonrun\s+{re.escape(PINNED_MOON_CLI_VERSION)}\s+\([^)]+\)\s+(.+)$",
+        ),
+    )
+
+    non_empty = [ln.strip() for ln in lines if ln.strip()]
+    for tool_name, pattern in expected_specs:
+        matching_lines = [
+            ln for ln in non_empty if re.match(rf"^{re.escape(tool_name)}(?:\s|$)", ln)
+        ]
+        if len(matching_lines) != 1:
+            raise SystemExit(
+                f"installed MoonBit: expected exactly 1 `{tool_name}` line in `moon version --all`, "
+                f"got {matching_lines!r}"
+            )
+        m = re.fullmatch(pattern, matching_lines[0])
+        if m is None:
+            raise SystemExit(
+                f"installed MoonBit: unexpected `{tool_name}` version line: {matching_lines[0]!r}"
+            )
+        reported_norm = _normalize_reported_tool_path(
+            m.group(1), is_windows=win, home_dir=home_dir
+        )
+        expected_norm = _normalize_reported_tool_path(
+            str(moon_home / "bin" / f"{tool_name}{suffix}"),
+            is_windows=win,
+            home_dir=home_dir,
+        )
+        if reported_norm != expected_norm:
+            raise SystemExit(
+                f"installed MoonBit: `{tool_name}` resolved to unexpected path "
+                f"{m.group(1)!r} (expected {expected_norm!r})"
+            )
 
 
 def detect_moonbit_target() -> tuple[str, str]:
@@ -292,10 +375,20 @@ def install_pinned(moon_home: Path) -> None:
         check=True,
     )
     print(ver_proc.stdout.strip())
-    validate_pinned_moonc_version(
+    validate_installed_toolchain_versions(
         ver_proc.stdout.splitlines(),
-        label="installed MoonBit",
+        moon_home,
     )
+
+    suffix = ".exe" if os.name == "nt" else ""
+    for tool in ("moon", "moonc", "moonrun"):
+        expected_exe = (moon_home / "bin" / f"{tool}{suffix}").resolve()
+        found_on_path = shutil.which(tool, path=env["PATH"])
+        if not found_on_path or Path(found_on_path).resolve() != expected_exe:
+            raise SystemExit(
+                f"installed MoonBit: PATH lookup for `{tool}` resolved to "
+                f"{found_on_path!r}, expected {str(expected_exe)!r}"
+            )
 
     github_path = os.environ.get("GITHUB_PATH")
     github_env = os.environ.get("GITHUB_ENV")
@@ -380,6 +473,98 @@ def run_self_tests() -> None:
             pass
         if not (existing / "sentinel").is_file():
             raise AssertionError("refused install deleted existing moon_home")
+
+        # 6. Toolchain version & executable-path verification across all 4 observed v0.3.2 runner layouts
+        runner_fixtures = (
+            (
+                "linux-x86_64",
+                Path("/home/runner"),
+                Path("/home/runner/work/_temp/cuesmith-pinned-moon"),
+                False,
+                [
+                    f"moon {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moon",
+                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonc",
+                    f"moonrun {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonrun",
+                ],
+            ),
+            (
+                "linux-arm64",
+                Path("/home/runner"),
+                Path("/home/runner/work/_temp/cuesmith-pinned-moon"),
+                False,
+                [
+                    f"moon {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moon",
+                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonc",
+                    f"moonrun {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonrun",
+                ],
+            ),
+            (
+                "macos-arm64",
+                Path("/Users/runner"),
+                Path("/Users/runner/work/_temp/cuesmith-pinned-moon"),
+                False,
+                [
+                    f"moon {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moon",
+                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonc",
+                    f"moonrun {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonrun",
+                ],
+            ),
+            (
+                "windows-x86_64",
+                None,
+                Path(r"D:\a\_temp\cuesmith-pinned-moon"),
+                True,
+                [
+                    f"moon {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) D:\\a\\_temp\\cuesmith-pinned-moon\\bin\\moon.exe",
+                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-11-26) D:\\a\\_temp\\cuesmith-pinned-moon\\bin\\moonc.exe",
+                    f"moonrun {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) D:\\a\\_temp\\cuesmith-pinned-moon\\bin\\moonrun.exe",
+                ],
+            ),
+        )
+        for _plat_lbl, f_home, f_mhome, f_win, f_lines in runner_fixtures:
+            validate_installed_toolchain_versions(
+                f_lines,
+                f_mhome,
+                is_windows=f_win,
+                home_dir=f_home,
+            )
+
+        fake_home = Path("/home/runner")
+        posix_moon_home = Path("/home/runner/work/_temp/cuesmith-pinned-moon")
+        valid_posix_lines = runner_fixtures[0][4]
+
+        for bad_label, bad_lines in (
+            (
+                "wrong moon version",
+                [valid_posix_lines[0].replace(PINNED_MOON_CLI_VERSION, "0.1.20250101"), *valid_posix_lines[1:]],
+            ),
+            (
+                "wrong moonrun version",
+                [*valid_posix_lines[:2], valid_posix_lines[2].replace(PINNED_MOON_CLI_VERSION, "0.1.20250101")],
+            ),
+            (
+                "missing moonrun line",
+                valid_posix_lines[:2],
+            ),
+            (
+                "wrong moon path",
+                [f"moon {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) /usr/local/bin/moon", *valid_posix_lines[1:]],
+            ),
+            (
+                "wrong moonrun path",
+                [*valid_posix_lines[:2], f"moonrun {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) /usr/local/bin/moonrun"],
+            ),
+        ):
+            try:
+                validate_installed_toolchain_versions(
+                    bad_lines,
+                    posix_moon_home,
+                    is_windows=False,
+                    home_dir=fake_home,
+                )
+                raise AssertionError(f"expected toolchain check failure for {bad_label}")
+            except SystemExit:
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:

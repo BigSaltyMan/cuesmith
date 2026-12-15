@@ -1,9 +1,10 @@
-name: Deploy Web IDE to GitHub Pages
+name: Deploy Web IDE to GitHub Pages (Manual)
 
+# Automatic master deployments run in `.github/workflows/ci.yml` (`deploy-pages`)
+# ONLY after all CI jobs (check-and-test, cli-matrix, differential-oracle,
+# web-ide, and release-audit) pass for the exact same commit SHA.
+# This workflow provides manual dispatch while enforcing pre-deploy verification.
 on:
-  push:
-    branches:
-      - master
   workflow_dispatch:
 
 permissions:
@@ -15,6 +16,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/master' && github.repository == 'BigSaltyMan/cuesmith'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -39,6 +41,12 @@ jobs:
           node --version
           python3 --version
 
+      - name: Verify formatting and JS test suite before Pages build
+        run: |
+          moon fmt --check
+          moon check --frozen --deny-warn --target js
+          python3 scripts/acceptance.py --run-moon-test js
+
       - name: Build static Web IDE bundle
         run: python3 -B scripts/build_studio.py --out-dir _build/web-ide --json
 
@@ -58,14 +66,36 @@ jobs:
 
   deploy:
     needs: build
+    if: github.ref == 'refs/heads/master' && github.repository == 'BigSaltyMan/cuesmith'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Checkout repository for remote master freshness check
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Check current master before deployment
+        id: freshness
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest="$(git ls-remote --exit-code origin refs/heads/master | cut -f1)"
+          test -n "$latest"
+          if [[ "$latest" == "$GITHUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping superseded deployment: $GITHUB_SHA (current master is $latest)"
+          fi
+
       - name: Deploy to GitHub Pages
+        if: steps.freshness.outputs.current == 'true'
         id: deployment
         uses: actions/deploy-pages@v5

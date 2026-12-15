@@ -15,8 +15,8 @@ Verifies:
      currently published release version (`PUBLISHED_RELEASE_VERSION`, distinct
      from unreleased source candidate versions), matches `scripts/package_release.py`
      archive naming/layout, installs and strictly SHA-256-verifies `cuesmith`
-     before invoking `cuesmith diff-schema`, cleans stale SARIF output, and guards
-     `upload-sarif@v4` with `hashFiles(...)`.
+     before invoking `cuesmith diff-schema`, cleans stale SARIF output, and binds
+     `upload-sarif@v4` to `steps.sarif_gate.outputs.generated == 'true'`.
   5. `--self-test` executes behavioral fault-injection tests (including a single
      failing Quickstart sub-step with exit code 0, SHA256SUMS missing/prefix-`.bak`/
      duplicate/mismatch, wrong archive extraction layout, misordered install step,
@@ -779,11 +779,21 @@ def run_self_tests() -> int:
         match="demo_format_and_schema",
     )
 
-    # 9. Fault injection: using unpublished 0.3.3 as CUESMITH_VERSION in download workflow
-    unpub_md = real_compat_md.replace(f'CUESMITH_VERSION: "{ver}"', 'CUESMITH_VERSION: "0.3.3"')
+    # 9. Fault injection: using a dynamically generated unpublished version in download workflow
+    ver_parts = ver.split(".")
+    _require(
+        len(ver_parts) == 3 and all(part.isdigit() for part in ver_parts),
+        f"unexpected published release SemVer format: {ver!r}",
+    )
+    unpub_ver = f"{ver_parts[0]}.{ver_parts[1]}.{int(ver_parts[2]) + 1}"
+    _require(unpub_ver != ver, "generated unpublished version must differ from published version")
+    unpub_md = real_compat_md.replace(
+        f'CUESMITH_VERSION: "{ver}"',
+        f'CUESMITH_VERSION: "{unpub_ver}"',
+    )
     _expect_raises(
         lambda: validate_schema_compat_workflow(unpub_md, expected_published_version=ver),
-        "unpublished 0.3.3 pinned in download workflow",
+        f"unpublished {unpub_ver} pinned in download workflow",
         match=f"expected published release {ver!r}",
     )
 
