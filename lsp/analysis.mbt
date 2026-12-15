@@ -2749,15 +2749,13 @@ fn parse_import_binding(spec : @syntax.ImportSpec) -> ImportBinding {
 }
 
 ///|
-fn build_parsed_doc_unit(
+fn build_parsed_doc_unit_from_lexed(
   uri : String,
   norm_path : String,
   source : String,
+  tokens : Array[@syntax.Token],
+  comments : Array[@syntax.Comment],
 ) -> Result[ParsedDocUnit, @syntax.SyntaxError] {
-  let (tokens, comments) = match @syntax.tokenize_with_comments(source) {
-    Ok(pair) => pair
-    Err(le) => return Err(@syntax.SyntaxError::Lex(le))
-  }
   let ast = match @syntax.parse_file(source) {
     Ok(f) => f
     Err(se) => return Err(se)
@@ -2778,6 +2776,19 @@ fn build_parsed_doc_unit(
     code_lines: build_code_line_set(tokens),
     imports,
   })
+}
+
+///|
+fn build_parsed_doc_unit(
+  uri : String,
+  norm_path : String,
+  source : String,
+) -> Result[ParsedDocUnit, @syntax.SyntaxError] {
+  let (tokens, comments) = match @syntax.tokenize_with_comments(source) {
+    Ok(pair) => pair
+    Err(le) => return Err(@syntax.SyntaxError::Lex(le))
+  }
+  build_parsed_doc_unit_from_lexed(uri, norm_path, source, tokens, comments)
 }
 
 ///|
@@ -4905,27 +4916,24 @@ fn collect_workspace_units(
   match mod_root {
     Some(root) => {
       let queue : Array[String] = [root]
+      let mut q_head : Int32 = 0
       let visited_dirs : Map[String, Bool] = Map([])
+      let mut dirs_scanned : Int32 = 0
       let mut files_scanned : Int32 = 0
-      while !queue.is_empty() && files_scanned < mod_limits.max_files {
-        let dir = queue[0]
-        // pop front
-        let next_q : Array[String] = []
-        for i in 1..<queue.length() {
-          next_q.push(queue[i])
-        }
-        queue.clear()
-        for q in next_q {
-          queue.push(q)
-        }
+      while q_head < queue.length() &&
+            files_scanned < mod_limits.max_files &&
+            dirs_scanned < ADV_MAX_SCAN_DIRS {
+        let dir = queue[q_head]
+        q_head += 1
         if visited_dirs.contains(dir) {
           continue
         }
         visited_dirs.set(dir, true)
+        dirs_scanned += 1
         match (overlay_fs.list_dir)(dir, mod_limits.max_dir_entries) {
           Ok(entries) =>
             for entry in entries {
-              if entry.has_prefix(".") || entry == "cue.mod" {
+              if adv_should_skip_scan_dir(entry) {
                 continue
               }
               let full = if dir == "." {
@@ -4936,9 +4944,15 @@ fn collect_workspace_units(
                 "\{dir}/\{entry}"
               }
               match (overlay_fs.path_kind)(full) {
-                Ok(Dir) => queue.push(full)
-                Ok(File) if entry.has_suffix(".cue") &&
-                  !entry.has_suffix("_tool.cue") => {
+                Ok(Dir) =>
+                  if queue.length() < ADV_MAX_SCAN_DIRS &&
+                    !visited_dirs.contains(full) {
+                    queue.push(full)
+                  }
+                Ok(File) if adv_is_cue_file_entry(entry) => {
+                  if files_scanned >= mod_limits.max_files {
+                    break
+                  }
                   files_scanned += 1
                   let norm = mod_normalize_path(full)
                   if !seen_norm.contains(norm) {

@@ -478,4 +478,316 @@ test "wb: attach_binding_risks matches legacy on deterministic 120x120 multi-sco
   }
   assert_true(safe_count > 0)
   assert_true(unsafe_count > 0)
+  // Verify normal 120-binding graph stays far below cumulative request work budget
+  assert_true(idx.work_budget.used > 0 && idx.work_budget.used < 5000)
+  assert_false(idx.work_budget.exhausted)
+  assert_false(idx.unification_truncated)
+}
+
+///|
+test "wb: build_indexed_doc_unit matches separate lex/parse and BindingIndex work budget fails closed" {
+  // 1. Single-lex build_indexed_doc_unit matches TokenIndex::from_tokens + build_parsed_doc_unit
+  let src = "package demo\n// doc comment\n#Svc: {\n\tport: int | *8080\n}\n"
+  let (tok_idx, unit) = match
+    build_indexed_doc_unit("file:///ws/a.cue", "/ws/a.cue", src) {
+    Ok(pair) => pair
+    Err(e) => fail("build_indexed_doc_unit failed: \{e.message()}")
+  }
+  let separate_unit = match
+    build_parsed_doc_unit("file:///ws/a.cue", "/ws/a.cue", src) {
+    Ok(u) => u
+    Err(e) => fail("build_parsed_doc_unit failed: \{e.message()}")
+  }
+  assert_true(tok_idx.tokens.length() > 5)
+  assert_eq(unit.comments.length(), separate_unit.comments.length())
+  assert_eq(unit.code_lines.length(), separate_unit.code_lines.length())
+  assert_eq(unit.imports.length(), separate_unit.imports.length())
+
+  // 2. Request-level cumulative work budget fails closed without Int32 overflow
+  let budget = BindingWorkBudget::new()
+  let idx = BindingIndex::new(work_budget=budget)
+  let sc0 = idx.add_scope(None, None)
+  let sc1 = idx.add_scope(None, None)
+  idx.scopes[sc1].anc_scopes.push(sc0)
+  idx.scopes[sc0].child_scopes.push(sc1)
+  budget.used = ADV_MAX_BINDING_WORK_STEPS
+  assert_false(idx.consume_work(1))
+  assert_true(budget.exhausted)
+  assert_true(idx.unification_truncated)
+  let fam = collect_scope_inheritance_family(idx, sc1)
+  assert_eq(fam, [sc1])
+  assert_true(idx.unification_truncated)
+
+  // 2b. Shared BindingWorkBudget accumulates across multiple build_binding_index phases
+  let shared = BindingWorkBudget::new()
+  let mem_s = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/share\"\n"),
+    ("/ws/app/a.cue", "package app\nport: 80\nx: port\n"),
+  ])
+  let doc_s : OpenDoc = {
+    uri: "file:///ws/app/a.cue",
+    path: "/ws/app/a.cue",
+    norm_path: "/ws/app/a.cue",
+    version: 1,
+    text: "package app\nport: 80\nx: port\n",
+    line_index: LineIndex::new("package app\nport: 80\nx: port\n"),
+  }
+  let snap_s = build_workspace_snapshot(
+    [doc_s],
+    Some(mem_s.to_module_fs()),
+    ["/ws"],
+    @eval.EvalLimits::default(),
+  )
+  let idx_before = build_binding_index(snap_s, work_budget=shared)
+  let used_after_first = shared.used
+  assert_true(used_after_first > 0)
+  let idx_after = build_binding_index(snap_s, work_budget=shared)
+  assert_true(shared.used > used_after_first)
+  assert_false(idx_before.work_budget.exhausted)
+  assert_false(idx_after.work_budget.exhausted)
+
+  // 2c. Real list-unification work-budget exhaustion (NOT synthetic counter pre-set):
+  // Small control succeeds; ~300 open-lists x 7,000-element fixed list (~2.1M slots > 2M budget) fails closed!
+  let build_list_src = fn(open_count : Int32, fixed_len : Int32) -> String {
+    let buf = StringBuilder()
+    buf.write_string("package app\nport: 8080\n")
+    for _ in 0..<open_count {
+      buf.write_string("a: [...int]\n")
+    }
+    buf.write_string("a: [")
+    for i in 0..<fixed_len {
+      if i > 0 {
+        buf.write_char(',')
+      }
+      buf.write_char('1')
+    }
+    buf.write_string("]\n")
+    buf.to_string()
+  }
+  let small_src = build_list_src(4, 10)
+  let small_doc : OpenDoc = {
+    uri: "file:///ws/app/list_small.cue",
+    path: "/ws/app/list_small.cue",
+    norm_path: "/ws/app/list_small.cue",
+    version: 1,
+    text: small_src,
+    line_index: LineIndex::new(small_src),
+  }
+  let small_prep = prepare_rename_at_position(
+    small_doc,
+    [small_doc],
+    None,
+    ["/ws"],
+    { line: 1, character: 0, },
+    @eval.EvalLimits::default(),
+  )
+  assert_true(small_prep is Some(_))
+  let small_ren = rename_at_position(
+    small_doc,
+    [small_doc],
+    None,
+    ["/ws"],
+    { line: 1, character: 0, },
+    "listen",
+    @eval.EvalLimits::default(),
+  )
+  assert_true(small_ren is Ok(_))
+
+  let heavy_src = build_list_src(300, 7000)
+  assert_true(heavy_src.length() < 1048576)
+  let heavy_doc : OpenDoc = {
+    uri: "file:///ws/app/list_heavy.cue",
+    path: "/ws/app/list_heavy.cue",
+    norm_path: "/ws/app/list_heavy.cue",
+    version: 1,
+    text: heavy_src,
+    line_index: LineIndex::new(heavy_src),
+  }
+  let heavy_prep = prepare_rename_at_position(
+    heavy_doc,
+    [heavy_doc],
+    None,
+    ["/ws"],
+    { line: 1, character: 0, },
+    @eval.EvalLimits::default(),
+  )
+  assert_eq(heavy_prep, None)
+  match
+    rename_at_position(
+      heavy_doc,
+      [heavy_doc],
+      None,
+      ["/ws"],
+      { line: 1, character: 0, },
+      "listen",
+      @eval.EvalLimits::default(),
+    ) {
+    Ok(_) =>
+      fail("expected list unification work budget exhaustion to reject rename")
+    Err(err) => {
+      assert_eq(err.kind, RequestFailed)
+      assert_true(err.message.contains("rename analysis work budget exceeded"))
+    }
+  }
+
+  // 3. Direct zero and negative max_source_bytes budgets reject non-empty rename fail-closed
+  for bad_max in [0, -1] {
+    let bad_limits : @eval.EvalLimits = {
+      ..@eval.EvalLimits::default(),
+      max_source_bytes: bad_max,
+    }
+    assert_eq(adv_effective_total_budget(bad_limits), 0L)
+    let mem = @modsys.MemoryFs::from_files([
+      ("/ws/cue.mod/module.cue", "module: \"example.com/zero\"\n"),
+      ("/ws/app/a.cue", "package app\nport: 80\n"),
+    ])
+    let doc : OpenDoc = {
+      uri: "file:///ws/app/a.cue",
+      path: "/ws/app/a.cue",
+      norm_path: "/ws/app/a.cue",
+      version: 1,
+      text: "package app\nport: 80\n",
+      line_index: LineIndex::new("package app\nport: 80\n"),
+    }
+    assert_eq(
+      prepare_rename_at_position(
+        doc,
+        [doc],
+        Some(mem.to_module_fs()),
+        ["/ws"],
+        { line: 1, character: 0, },
+        bad_limits,
+      ),
+      None,
+    )
+    assert_true(
+      rename_at_position(
+        doc,
+        [doc],
+        Some(mem.to_module_fs()),
+        ["/ws"],
+        { line: 1, character: 0, },
+        "listen",
+        bad_limits,
+      )
+      is Err(_),
+    )
+  }
+}
+
+///|
+test "wb: repeated string-label unification scales linearly without O(N^2) dedup and preserves R43 rejection" {
+  let make_str_repeat_src = fn(repeats : Int32) -> String {
+    let buf = StringBuilder()
+    buf.write_string("package app\nport: 8080\n")
+    for _ in 0..<repeats {
+      buf.write_string("\"cfg\": 1\n")
+    }
+    buf.to_string()
+  }
+
+  // 1. Small repeated `"cfg": 1` -> unrelated `port` renames cleanly
+  let small_src = make_str_repeat_src(4)
+  let small_doc : OpenDoc = {
+    uri: "file:///ws/app/str_small.cue",
+    path: "/ws/app/str_small.cue",
+    norm_path: "/ws/app/str_small.cue",
+    version: 1,
+    text: small_src,
+    line_index: LineIndex::new(small_src),
+  }
+  assert_true(
+    prepare_rename_at_position(
+      small_doc,
+      [small_doc],
+      None,
+      ["/ws"],
+      { line: 1, character: 0, },
+      @eval.EvalLimits::default(),
+    )
+    is Some(_),
+  )
+  assert_true(
+    rename_at_position(
+      small_doc,
+      [small_doc],
+      None,
+      ["/ws"],
+      { line: 1, character: 0, },
+      "listen",
+      @eval.EvalLimits::default(),
+    )
+    is Ok(_),
+  )
+
+  // 2. Large repeated `"cfg": 1` (500 vs 2000): work_budget scales linearly and `port` renames cleanly
+  let measure_work = fn(n : Int32) -> (Int32, Bool) {
+    let src = make_str_repeat_src(n)
+    let doc : OpenDoc = {
+      uri: "file:///ws/app/str_n.cue",
+      path: "/ws/app/str_n.cue",
+      norm_path: "/ws/app/str_n.cue",
+      version: 1,
+      text: src,
+      line_index: LineIndex::new(src),
+    }
+    let snap = build_workspace_snapshot(
+      [doc],
+      None,
+      ["/ws"],
+      @eval.EvalLimits::default(),
+    )
+    let wb = BindingWorkBudget::new()
+    let idx = build_binding_index(snap, work_budget=wb)
+    (wb.used, idx.unification_truncated)
+  }
+  let (used_500, trunc_500) = measure_work(500)
+  let (used_2000, trunc_2000) = measure_work(2000)
+  assert_false(trunc_500)
+  assert_false(trunc_2000)
+  assert_true(used_500 > 0 && used_2000 > used_500)
+  // 4x input size must scale ~linearly (well below 6x, whereas quadratic would be ~16x)
+  assert_true(used_2000 < used_500 * 6)
+
+  // 3. Mixed regular + quoted string label unification preserves R43 rejection reason
+  let mixed_src = "package app\ncfg: { port: 80 }\n\"cfg\": { host: \"x\" }\n"
+  let mixed_doc : OpenDoc = {
+    uri: "file:///ws/app/mixed.cue",
+    path: "/ws/app/mixed.cue",
+    norm_path: "/ws/app/mixed.cue",
+    version: 1,
+    text: mixed_src,
+    line_index: LineIndex::new(mixed_src),
+  }
+  assert_eq(
+    prepare_rename_at_position(
+      mixed_doc,
+      [mixed_doc],
+      None,
+      ["/ws"],
+      { line: 1, character: 0, },
+      @eval.EvalLimits::default(),
+    ),
+    None,
+  )
+  match
+    rename_at_position(
+      mixed_doc,
+      [mixed_doc],
+      None,
+      ["/ws"],
+      { line: 1, character: 0, },
+      "config",
+      @eval.EvalLimits::default(),
+    ) {
+    Ok(_) => fail("expected mixed regular+string label rename to be rejected")
+    Err(err) => {
+      assert_eq(err.kind, RequestFailed)
+      assert_true(
+        err.message.contains(
+          "cannot safely rename field 'cfg' merged with quoted string label",
+        ),
+      )
+    }
+  }
 }

@@ -2,11 +2,14 @@
 """Reproducible multi-file workspace LSP 3.17 benchmark for CueSmith.
 
 Generates deterministic synthetic multi-package `cue.mod` workspaces with exact
-business `.cue` file counts (default: 50, 200, 500) across two workloads:
+business `.cue` file counts (default: 50, 200, 500) across three workloads:
   - `standard`: Realistic cross-package engineering workspace (`schema/` + service packages).
   - `risk-dense`: Same exact topology and rename target plus per-file string-selector
     risks on isolated local structs so `idx.risks` scales proportionally with workspace
     size, directly exercising `lsp/advanced.mbt`'s risk-attachment index.
+  - `large-source`: Realistic multi-field service/config CUE workspace totaling ~2.5-3.5 MiB
+    at 500 files (each file ~5-7 KiB < 1 MiB, total > 1 MiB and < 16 MiB), directly verifying
+    the decoupled per-file vs. 16 MiB cumulative workspace source budget.
 
 Measures per scale in a dedicated `cuesmith lsp` subprocess over stdio:
   - `cold_open_ms`: subprocess spawn + `initialize` + `initialized` + `didOpen` until
@@ -50,6 +53,7 @@ from urllib.parse import unquote
 ADV_MAX_SCAN_DIRS = 512
 ADV_MAX_SCAN_FILES = 512
 ADV_MAX_TOTAL_SOURCE_BYTES = 16 * 1024 * 1024
+LEGACY_1MIB_BYTES = 1024 * 1024
 MAX_WORKSPACE_SYMBOLS = 200
 
 
@@ -518,7 +522,7 @@ def generate_workspace(ws_root: Path, scale: int, workload: str) -> WorkspaceInf
         raise ValueError(f"scale must be >= 2, got {scale}")
     if scale > ADV_MAX_SCAN_FILES:
         raise ValueError(f"scale {scale} exceeds ADV_MAX_SCAN_FILES ({ADV_MAX_SCAN_FILES})")
-    if workload not in ("standard", "risk-dense"):
+    if workload not in ("standard", "risk-dense", "large-source"):
         raise ValueError(f"unknown workload: {workload!r}")
 
     ws_root.mkdir(parents=True, exist_ok=True)
@@ -636,6 +640,45 @@ def generate_workspace(ws_root: Path, scale: int, workload: str) -> WorkspaceInf
                 '\ttags: tier: "backend"',
                 "}",
             ]
+            if workload == "large-source":
+                # Realistic multi-section CUE workload (~5.5-6.5 KiB per file, real CUE declarations)
+                # so 500 files total ~3.0 MiB (> 2 MiB, < 4 MiB), crossing the legacy 1 MiB cap.
+                lines.extend(
+                    [
+                        "",
+                        f"// Detailed deployment, routing, observability, and SLO schema for {pkg_name}-{fi}.",
+                        f"#Deployment_{pkg_idx:03d}_{fi}: {{",
+                        f'\tcluster:   "prod-us-east-{(pkg_idx % 4) + 1}"',
+                        f'\tnamespace: "{pkg_name}"',
+                        "\tstrategy: {",
+                        '\t\ttype:           *"RollingUpdate" | "Recreate"',
+                        "\t\tmaxUnavailable: int & >=0 & <=2 | *1",
+                        "\t\tmaxSurge:       int & >=1 & <=4 | *1",
+                        "\t}",
+                        "\tresources: {",
+                        '\t\trequests: { cpu: string | *"250m", memory: string | *"512Mi" }',
+                        '\t\tlimits:   { cpu: string | *"1000m", memory: string | *"2Gi" }',
+                        "\t}",
+                        "\tprobes: {",
+                        '\t\tliveness:  { path: "/healthz", initialDelaySeconds: 10, periodSeconds: 15, timeoutSeconds: 3 }',
+                        '\t\treadiness: { path: "/readyz",  initialDelaySeconds: 5,  periodSeconds: 10, timeoutSeconds: 2 }',
+                        "\t}",
+                        "}",
+                    ]
+                )
+                for route_idx in range(18):
+                    lines.extend(
+                        [
+                            f"route_{pkg_idx:03d}_{fi}_{route_idx:02d}: {{",
+                            f'\tpath:        "/api/v1/{pkg_name}/s{fi}/r{route_idx:02d}"',
+                            '\tmethod:      "GET" | "POST" | "PUT" | *"GET"',
+                            f"\ttimeoutMs:   int & >=50 & <=30000 | *{250 + route_idx * 50}",
+                            f"\tretries:     int & >=0 & <=5 | *{route_idx % 3}",
+                            f'\trateLimit:   {{ burst: {20 + route_idx * 5}, rps: {100 + route_idx * 10} }}',
+                            f'\ttelemetry:   {{ metric: "{pkg_name}_r{route_idx:02d}_latency_ms", sampleRate: 0.25 }}',
+                            "}",
+                        ]
+                    )
             if workload == "risk-dense":
                 cfg_name = f"risk_cfg_{pkg_idx:03d}_{fi}"
                 lines.extend(
@@ -796,6 +839,39 @@ def verify_risk_rejection_responses(rej_prep: Any, rej_ren: Any, expected_reason
         )
 
 
+def verify_legacy_budget_rejection(
+    prep_resp: Any,
+    ren_resp: Any,
+    *,
+    workload: str,
+    total_utf8_bytes: int,
+    exit_code: int,
+) -> tuple[int, str]:
+    """Validate that a baseline rejection is strictly the expected legacy >1 MiB cap rejection."""
+    if workload != "large-source" or total_utf8_bytes <= LEGACY_1MIB_BYTES:
+        raise RuntimeError(
+            f"unexpected baseline rejection for workload={workload!r}, "
+            f"total_utf8_bytes={total_utf8_bytes} (<= {LEGACY_1MIB_BYTES})"
+        )
+    if exit_code != 0:
+        raise RuntimeError(
+            f"baseline server exited with non-zero code {exit_code} after rejection"
+        )
+    expected_reason = "workspace scan truncated at resource limit"
+    verify_risk_rejection_responses(prep_resp, ren_resp, expected_reason)
+    err = ren_resp["error"]
+    return int(err["code"]), str(err["message"])
+
+
+class BaselineRejectedError(RuntimeError):
+    """Raised ONLY when a baseline LSP server cleanly rejects >1 MiB large-source with -32803."""
+
+    def __init__(self, message: str, *, error_code: int, error_message: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.error_message = error_message
+
+
 def benchmark_single_scale(
     binary: Path,
     ws_root: Path,
@@ -804,6 +880,7 @@ def benchmark_single_scale(
     warmup: int,
     runs: int,
     timeout: float = 60.0,
+    allow_legacy_budget_rejection: bool = False,
 ) -> dict[str, Any]:
     t_cold0 = time.perf_counter()
     client = BenchLspClient(binary, cwd=ws_root)
@@ -921,8 +998,32 @@ def benchmark_single_scale(
             t_p1 = time.perf_counter()
             if "error" in p_resp:
                 raise RuntimeError(f"prepareRename failed: {p_resp['error']}")
-            p_res = p_resp.get("result") or {}
-            if p_res.get("placeholder") != "#Service":
+            p_res = p_resp.get("result")
+            if p_res is None and allow_legacy_budget_rejection:
+                # Verify strict expected legacy >1 MiB rejection + clean exit 0
+                diag_ren = client.request(
+                    "textDocument/rename",
+                    {
+                        "textDocument": {"uri": ws.schema_uri},
+                        "position": pos_param,
+                        "newName": "#ServiceV2",
+                    },
+                    timeout=timeout,
+                )
+                _, rc = client.shutdown_and_close()
+                err_code, err_msg = verify_legacy_budget_rejection(
+                    p_resp,
+                    diag_ren,
+                    workload=ws.workload,
+                    total_utf8_bytes=ws.total_utf8_bytes,
+                    exit_code=rc,
+                )
+                raise BaselineRejectedError(
+                    f"baseline cleanly rejected >1 MiB workspace ({err_code}: {err_msg})",
+                    error_code=err_code,
+                    error_message=err_msg,
+                )
+            if not isinstance(p_res, dict) or p_res.get("placeholder") != "#Service":
                 raise RuntimeError(f"unexpected prepareRename placeholder: {p_res!r}")
 
             t_r0 = time.perf_counter()
@@ -985,6 +1086,7 @@ def benchmark_single_scale(
                 "packages": ws.package_count,
                 "directories": ws.directory_count,
                 "total_utf8_bytes": ws.total_utf8_bytes,
+                "total_mib": round(ws.total_utf8_bytes / (1024.0 * 1024.0), 2),
                 "rename_affected_uris": verified_uris,
                 "rename_total_edits": verified_edits,
                 "workspace_symbol_returned": ws_symbol_count,
@@ -1052,22 +1154,40 @@ def run_suite(
                     primary_bin, ws_dir, ws, warmup=warmup, runs=runs
                 )
                 if compare_bin is not None:
-                    base_entry = benchmark_single_scale(
-                        compare_bin, ws_dir, ws, warmup=warmup, runs=runs
+                    allow_legacy_rej = (
+                        workload == "large-source" and ws.total_utf8_bytes > LEGACY_1MIB_BYTES
                     )
-                    entry["baseline"] = base_entry
-                    speedups: dict[str, Optional[float]] = {}
-                    for op in (
-                        "workspace_symbol",
-                        "prepare_rename",
-                        "rename",
-                        "prepare_and_rename",
-                        "semantic_tokens_single_file",
-                    ):
-                        b_med = base_entry[op]["median_ms"]
-                        p_med = entry[op]["median_ms"]
-                        speedups[op] = round(b_med / p_med, 2) if p_med > 0 else None
-                    entry["speedup_vs_baseline_median"] = speedups
+                    try:
+                        base_entry = benchmark_single_scale(
+                            compare_bin,
+                            ws_dir,
+                            ws,
+                            warmup=warmup,
+                            runs=runs,
+                            allow_legacy_budget_rejection=allow_legacy_rej,
+                        )
+                    except BaselineRejectedError as exc:
+                        entry["baseline"] = {
+                            "rejected": True,
+                            "error_code": exc.error_code,
+                            "error_message": exc.error_message,
+                            "error": str(exc),
+                        }
+                        entry["speedup_vs_baseline_median"] = None
+                    else:
+                        entry["baseline"] = base_entry
+                        speedups: dict[str, Optional[float]] = {}
+                        for op in (
+                            "workspace_symbol",
+                            "prepare_rename",
+                            "rename",
+                            "prepare_and_rename",
+                            "semantic_tokens_single_file",
+                        ):
+                            b_med = base_entry[op]["median_ms"]
+                            p_med = entry[op]["median_ms"]
+                            speedups[op] = round(b_med / p_med, 2) if p_med > 0 else None
+                        entry["speedup_vs_baseline_median"] = speedups
                 results.append(entry)
 
     return {
@@ -1149,9 +1269,16 @@ def format_markdown(report: dict[str, Any]) -> str:
         st = row["semantic_tokens_single_file"]
         mem_str = _fmt_mem(row["memory"])
         if has_base:
-            brn = row["baseline"]["rename"]
-            sp = row["speedup_vs_baseline_median"].get("rename")
-            sp_s = f"**{sp:.2f}x**" if sp is not None else "n/a"
+            base = row["baseline"]
+            if base.get("rejected"):
+                code = base.get("error_code")
+                base_col = f"rejected ({code})" if code is not None else "rejected"
+                sp_s = "n/a (baseline rejected)"
+            else:
+                brn = base["rename"]
+                base_col = f"{brn['median_ms']:.2f} / {brn['p95_ms']:.2f}"
+                sp = (row.get("speedup_vs_baseline_median") or {}).get("rename")
+                sp_s = f"**{sp:.2f}x**" if sp is not None else "n/a"
             lines.append(
                 f"| `{row['workload']}` | {ws['business_cue_files']} ({ws['packages']}) | "
                 f"{ws['rename_total_edits']} ({ws['rename_affected_uris']} URIs) | "
@@ -1159,7 +1286,7 @@ def format_markdown(report: dict[str, Any]) -> str:
                 f"{ws_s['median_ms']:.2f} / {ws_s['p95_ms']:.2f} | "
                 f"{pr['median_ms']:.2f} / {pr['p95_ms']:.2f} | "
                 f"**{rn['median_ms']:.2f}** / {rn['p95_ms']:.2f} | "
-                f"{brn['median_ms']:.2f} / {brn['p95_ms']:.2f} | "
+                f"{base_col} | "
                 f"{sp_s} | "
                 f"{st['median_ms']:.2f} / {st['p95_ms']:.2f} | "
                 f"{mem_str} |"
@@ -1184,6 +1311,98 @@ def _require(cond: bool, msg: str) -> None:
         raise RuntimeError(f"bench_lsp self-test failed: {msg}")
 
 
+def verify_over_budget_rejection(binary: Path, *, timeout: float = 60.0) -> dict[str, Any]:
+    """Verify that a workspace exceeding ADV_MAX_TOTAL_SOURCE_BYTES (16 MiB) is rejected fail-closed."""
+    with tempfile.TemporaryDirectory(prefix="cuesmith-lsp-over16m-") as tmp:
+        ws_root = Path(tmp)
+        (ws_root / "cue.mod").mkdir(parents=True, exist_ok=True)
+        (ws_root / "cue.mod" / "module.cue").write_text(
+            'module: "example.com/over16m"\n', encoding="utf-8", newline="\n"
+        )
+        app_dir = ws_root / "app"
+        app_dir.mkdir(parents=True, exist_ok=True)
+        target_file = app_dir / "main.cue"
+        target_src = "package app\n#Svc: { port: int }\n"
+        target_file.write_text(target_src, encoding="utf-8", newline="\n")
+        total_bytes = len(target_src.encode("utf-8"))
+        # 18 files x ~980,000 bytes (~16.82 MiB / 17.64 MB total > 16 MiB; each file < 1 MiB)
+        pad_line = "// " + ("x" * 96) + "\n"  # 100 bytes
+        pad_block = pad_line * 9800  # 980,000 bytes
+        for i in range(18):
+            fsrc = f"package app\nv{i}: #Svc & {{ port: {8000 + i} }}\n" + pad_block
+            fpath = app_dir / f"pad_{i:02d}.cue"
+            fpath.write_text(fsrc, encoding="utf-8", newline="\n")
+            total_bytes += len(fsrc.encode("utf-8"))
+        _require(
+            total_bytes > ADV_MAX_TOTAL_SOURCE_BYTES,
+            f"over-budget fixture too small: {total_bytes} <= {ADV_MAX_TOTAL_SOURCE_BYTES}",
+        )
+
+        client = BenchLspClient(binary, cwd=ws_root)
+        try:
+            init_resp = client.request(
+                "initialize",
+                {
+                    "processId": os.getpid(),
+                    "rootUri": path_to_uri(ws_root),
+                    "capabilities": {"textDocument": {"rename": {"prepareSupport": True}}},
+                },
+                timeout=timeout,
+            )
+            _require("error" not in init_resp, f"initialize error: {init_resp}")
+            client.send_notification("initialized", {})
+            target_uri = path_to_uri(target_file)
+            client.send_notification(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": target_uri,
+                        "languageId": "cue",
+                        "version": 1,
+                        "text": target_src,
+                    }
+                },
+            )
+            client.wait_for_diagnostics(target_uri, timeout=timeout)
+            prep = client.request(
+                "textDocument/prepareRename",
+                {
+                    "textDocument": {"uri": target_uri},
+                    "position": {"line": 1, "character": 0},
+                },
+                timeout=timeout,
+            )
+            ren = client.request(
+                "textDocument/rename",
+                {
+                    "textDocument": {"uri": target_uri},
+                    "position": {"line": 1, "character": 0},
+                    "newName": "#Service",
+                },
+                timeout=timeout,
+            )
+            verify_risk_rejection_responses(
+                prep, ren, "workspace scan truncated at resource limit"
+            )
+            _, rc = client.shutdown_and_close()
+            _require(rc == 0, f"expected clean shutdown exit 0, got {rc}")
+            return {
+                "over_budget_total_utf8_bytes": total_bytes,
+                "over_budget_total_mib": round(total_bytes / (1024.0 * 1024.0), 2),
+                "limit_bytes": ADV_MAX_TOTAL_SOURCE_BYTES,
+                "limit_mib": round(ADV_MAX_TOTAL_SOURCE_BYTES / (1024.0 * 1024.0), 2),
+                "rejected_fail_closed": True,
+                "error_code": ren["error"]["code"],
+                "error_message": ren["error"]["message"],
+            }
+        except Exception:
+            try:
+                client.shutdown_and_close()
+            except Exception:
+                pass
+            raise
+
+
 def run_self_tests() -> int:
     # 1. Exact statistics verification (including 20-sample P95 = index 18, not max)
     s20 = compute_stats([float(i) for i in range(1, 21)])
@@ -1192,9 +1411,9 @@ def run_self_tests() -> int:
     _require(s20["p95_ms"] == 19.0, f"bad 20-sample p95 (expected 19.0): {s20}")
     _require(s20["max_ms"] == 20.0, f"bad max: {s20}")
 
-    # 2. Exact business .cue file counts (50, 200, 500) and budget safety for both workloads
+    # 2. Exact business .cue file counts (50, 200, 500) and budget safety for all 3 workloads
     with tempfile.TemporaryDirectory(prefix="cuesmith-lsp-bench-self-") as tmp:
-        for workload in ("standard", "risk-dense"):
+        for workload in ("standard", "risk-dense", "large-source"):
             for scale in (50, 200, 500):
                 ws_dir = Path(tmp) / f"{workload}_{scale}"
                 info = generate_workspace(ws_dir, scale, workload)
@@ -1225,6 +1444,11 @@ def run_self_tests() -> int:
                     _require(
                         info.risk_reject_file is not None and info.risk_reject_line >= 0,
                         f"{workload}/{scale}: missing risk_reject anchor",
+                    )
+                if workload == "large-source" and scale == 500:
+                    _require(
+                        2 * 1024 * 1024 <= info.total_utf8_bytes <= 4 * 1024 * 1024,
+                        f"large-source/500 total_utf8_bytes ({info.total_utf8_bytes}) outside expected [2 MiB, 4 MiB]",
                     )
 
     # 3. Verify WorkspaceEdit validator checks exact ranges and rejects missing URIs or shifted spans
@@ -1293,6 +1517,72 @@ def run_self_tests() -> int:
     else:
         raise RuntimeError("expected verify_risk_rejection_responses to reject missing 'result' key")
 
+    # 3c. Verify strict legacy baseline rejection classifier rejects unexpected errors / exits / small workspaces
+    trunc_msg = "cannot rename safely with incomplete workspace: workspace scan truncated at resource limit"
+    ok_code, ok_msg = verify_legacy_budget_rejection(
+        {"jsonrpc": "2.0", "id": 1, "result": None},
+        {"jsonrpc": "2.0", "id": 2, "error": {"code": -32803, "message": trunc_msg}},
+        workload="large-source",
+        total_utf8_bytes=2 * 1024 * 1024,
+        exit_code=0,
+    )
+    _require(ok_code == -32803 and "truncated" in ok_msg, f"unexpected valid legacy rejection: {ok_code}, {ok_msg}")
+
+    for label, prep_case, ren_case, wl_case, bytes_case, rc_case in [
+        (
+            "internal error -32603",
+            {"jsonrpc": "2.0", "id": 1, "result": None},
+            {"jsonrpc": "2.0", "id": 2, "error": {"code": -32603, "message": trunc_msg}},
+            "large-source",
+            2 * 1024 * 1024,
+            0,
+        ),
+        (
+            "wrong placeholder instead of null",
+            {"jsonrpc": "2.0", "id": 1, "result": {"placeholder": "#Other"}},
+            {"jsonrpc": "2.0", "id": 2, "error": {"code": -32803, "message": trunc_msg}},
+            "large-source",
+            2 * 1024 * 1024,
+            0,
+        ),
+        (
+            "below legacy 1 MiB cap",
+            {"jsonrpc": "2.0", "id": 1, "result": None},
+            {"jsonrpc": "2.0", "id": 2, "error": {"code": -32803, "message": trunc_msg}},
+            "large-source",
+            512 * 1024,
+            0,
+        ),
+        (
+            "non-zero exit code",
+            {"jsonrpc": "2.0", "id": 1, "result": None},
+            {"jsonrpc": "2.0", "id": 2, "error": {"code": -32803, "message": trunc_msg}},
+            "large-source",
+            2 * 1024 * 1024,
+            1,
+        ),
+        (
+            "wrong workload standard",
+            {"jsonrpc": "2.0", "id": 1, "result": None},
+            {"jsonrpc": "2.0", "id": 2, "error": {"code": -32803, "message": trunc_msg}},
+            "standard",
+            2 * 1024 * 1024,
+            0,
+        ),
+    ]:
+        try:
+            verify_legacy_budget_rejection(
+                prep_case,
+                ren_case,
+                workload=wl_case,
+                total_utf8_bytes=bytes_case,
+                exit_code=rc_case,
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError(f"expected verify_legacy_budget_rejection to fail on: {label}")
+
     # 4. Verify process memory tracker works on current Python PID cleanly
     tracker = ProcessMemoryTracker(os.getpid())
     mem = tracker.snapshot_before_shutdown()
@@ -1359,7 +1649,17 @@ def run_self_tests() -> int:
     md = format_markdown(fake_report)
     _require("4.00x" in md and "14.50 MiB (peak RSS)" in md and "semanticTokens` [1 file]" in md, f"bad markdown:\n{md}")
 
-    print("PASS: scripts/bench_lsp.py self-tests verified (exact 50/200/500 counts, stats, edit validation, memory, Markdown).")
+    # 5b. Verify baseline-rejected Markdown formatting does not compute a bogus speedup
+    fake_report_rej = dict(fake_report)
+    rej_row = dict(fake_report["results"][0])
+    rej_row["workload"] = "large-source"
+    rej_row["baseline"] = {"rejected": True, "error_code": -32803, "error_message": "workspace scan truncated"}
+    rej_row["speedup_vs_baseline_median"] = None
+    fake_report_rej["results"] = [rej_row]
+    md_rej = format_markdown(fake_report_rej)
+    _require("rejected (-32803)" in md_rej and "n/a (baseline rejected)" in md_rej, f"bad rejected markdown:\n{md_rej}")
+
+    print("PASS: scripts/bench_lsp.py self-tests verified (exact 50/200/500 counts across 3 workloads, stats, edit validation, memory, Markdown).")
     return 0
 
 
@@ -1391,9 +1691,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument(
         "--workload",
-        choices=("standard", "risk-dense", "both"),
+        choices=("standard", "risk-dense", "large-source", "both", "all"),
         default="both",
-        help="Workspace workload(s) to benchmark (default: both).",
+        help="Workspace workload(s) to benchmark (default: both = standard + risk-dense; all = includes large-source).",
+    )
+    parser.add_argument(
+        "--verify-over-budget",
+        action="store_true",
+        help="Also verify that a >16 MiB cumulative workspace is rejected fail-closed (-32803).",
     )
     parser.add_argument("--warmup", type=int, default=3, help="Warmup iterations per operation (default: 3).")
     parser.add_argument("--runs", type=int, default=20, help="Measured iterations per operation (default: 20).")
@@ -1414,7 +1719,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     root = repo_root()
     scales = parse_scales(args.scales)
-    workloads = ["standard", "risk-dense"] if args.workload == "both" else [args.workload]
+    if args.workload == "both":
+        workloads = ["standard", "risk-dense"]
+    elif args.workload == "all":
+        workloads = ["standard", "risk-dense", "large-source"]
+    else:
+        workloads = [args.workload]
     primary_bin, primary_source = resolve_or_build_cli_bin(root, args.cuesmith_bin)
     compare_bin: Optional[Path] = None
     if args.compare_bin:
@@ -1432,6 +1742,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         warmup=args.warmup,
         runs=args.runs,
     )
+    if args.verify_over_budget:
+        report["over_budget_verification"] = verify_over_budget_rejection(primary_bin)
     if args.out_json:
         Path(args.out_json).write_text(
             json.dumps(report, indent=2, ensure_ascii=False) + "\n",

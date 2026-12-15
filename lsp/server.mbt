@@ -1154,18 +1154,22 @@ fn LspServer::handle_request(
         Some(d) => d
         None => return [json_rpc_result(id, JArray([]))]
       }
-      let analyzed = analyze_document(
-        doc,
-        self.docs,
-        self.backing_fs,
-        self.limits,
-      )
-      match analyzed.target_unit {
-        Some(unit) => {
+      match @syntax.parse_file(doc.text) {
+        Ok(ast) => {
+          let unit : ParsedDocUnit = {
+            uri: doc.uri,
+            norm_path: doc.norm_path,
+            source: doc.text,
+            line_index: doc.line_index,
+            ast,
+            comments: [],
+            code_lines: Map([]),
+            imports: [],
+          }
           let syms = document_symbols(unit)
           [json_rpc_result(id, JArray(syms.map(symbol_to_json)))]
         }
-        None => [json_rpc_result(id, JArray([]))]
+        Err(_) => [json_rpc_result(id, JArray([]))]
       }
     }
     "textDocument/completion" => {

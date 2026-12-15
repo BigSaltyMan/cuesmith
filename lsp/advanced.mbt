@@ -133,13 +133,12 @@ fn adv_utf8_byte_len(s : String) -> Int32 {
 }
 
 ///|
+const ADV_MAX_BINDING_WORK_STEPS : Int32 = 2000000
+
+///|
 fn adv_effective_total_budget(limits : @eval.EvalLimits) -> Int64 {
-  let caller_max = limits.max_source_bytes.to_int64()
-  if caller_max <= 0L {
-    return 0L
-  }
-  if caller_max < ADV_MAX_TOTAL_SOURCE_BYTES {
-    caller_max
+  if limits.max_source_bytes <= 0 {
+    0L
   } else {
     ADV_MAX_TOTAL_SOURCE_BYTES
   }
@@ -177,21 +176,35 @@ priv struct TokenIndex {
 }
 
 ///|
-fn TokenIndex::build(
-  source : String,
-) -> Result[TokenIndex, @syntax.SyntaxError] {
-  match @syntax.tokenize_with_comments(source) {
-    Ok((raw, _)) => {
-      let tokens : Array[@syntax.Token] = []
-      for tok in raw {
-        if tok.kind != Eof {
-          tokens.push(tok)
-        }
-      }
-      Ok({ tokens, })
+fn TokenIndex::from_tokens(raw : Array[@syntax.Token]) -> TokenIndex {
+  let tokens : Array[@syntax.Token] = []
+  for tok in raw {
+    if tok.kind != Eof {
+      tokens.push(tok)
     }
-    Err(le) => Err(Lex(le))
   }
+  { tokens, }
+}
+
+///|
+fn build_indexed_doc_unit(
+  uri : String,
+  norm_path : String,
+  source : String,
+) -> Result[(TokenIndex, ParsedDocUnit), @syntax.SyntaxError] {
+  let (raw_tokens, comments) = match @syntax.tokenize_with_comments(source) {
+    Ok(pair) => pair
+    Err(le) => return Err(Lex(le))
+  }
+  let tokens = TokenIndex::from_tokens(raw_tokens)
+  let unit = match
+    build_parsed_doc_unit_from_lexed(
+      uri, norm_path, source, raw_tokens, comments,
+    ) {
+    Ok(u) => u
+    Err(se) => return Err(se)
+  }
+  Ok((tokens, unit))
 }
 
 ///|
@@ -1322,23 +1335,20 @@ fn build_workspace_snapshot(
     }
 
     let u8_len = adv_utf8_byte_len(source).to_int64()
-    if u8_len > per_file_max.to_int64() || total_bytes + u8_len > total_budget {
+    if u8_len > per_file_max.to_int64() {
+      file_errors.push((p, "source file exceeds max_source_bytes limit"))
+      truncated = true
+      continue
+    }
+    if total_bytes + u8_len > total_budget {
       file_errors.push((p, "cumulative workspace bytes limit exceeded"))
       truncated = true
       continue
     }
     total_bytes += u8_len
 
-    let tokens = match TokenIndex::build(source) {
-      Ok(t) => t
-      Err(se) => {
-        file_errors.push((p, se.message()))
-        continue
-      }
-    }
-
-    let unit = match build_parsed_doc_unit(uri, p, source) {
-      Ok(u) => u
+    let (tokens, unit) = match build_indexed_doc_unit(uri, p, source) {
+      Ok(pair) => pair
       Err(se) => {
         file_errors.push((p, se.message()))
         continue
@@ -1492,15 +1502,9 @@ fn rebuild_snapshot_from_frozen(
           continue
         }
         total_bytes += u8_len
-        let tokens = match TokenIndex::build(new_src) {
-          Ok(t) => t
-          Err(se) => {
-            file_errors.push((bf.norm_path, se.message()))
-            continue
-          }
-        }
-        let unit = match build_parsed_doc_unit(bf.uri, bf.norm_path, new_src) {
-          Ok(u) => u
+        let (tokens, unit) = match
+          build_indexed_doc_unit(bf.uri, bf.norm_path, new_src) {
+          Ok(pair) => pair
           Err(se) => {
             file_errors.push((bf.norm_path, se.message()))
             continue
@@ -1517,7 +1521,15 @@ fn rebuild_snapshot_from_frozen(
         files.push({ ..bf, source: new_src, unit, tokens, pkg_name, pkg_key, })
       }
       None => {
-        total_bytes += adv_utf8_byte_len(bf.source).to_int64()
+        let u8_len = adv_utf8_byte_len(bf.source).to_int64()
+        if u8_len > per_file_max || total_bytes + u8_len > total_budget {
+          file_errors.push(
+            (bf.norm_path, "post-edit source exceeds resource limit"),
+          )
+          truncated = true
+          continue
+        }
+        total_bytes += u8_len
         files.push(bf)
       }
     }
@@ -1643,6 +1655,22 @@ priv struct RiskInfo {
 }
 
 ///|
+priv struct BindingWorkBudget {
+  mut used : Int32
+  mut exhausted : Bool
+}
+
+///|
+fn pack_i32_pair(a : Int32, b : Int32) -> Int64 {
+  ((a.to_int64() & 0xFFFFFFFFL) << 32) | (b.to_int64() & 0xFFFFFFFFL)
+}
+
+///|
+fn BindingWorkBudget::new() -> BindingWorkBudget {
+  { used: 0, exhausted: false, }
+}
+
+///|
 priv struct BindingIndex {
   scopes : Array[ScopeNode]
   bindings : Array[BindingInfo]
@@ -1657,6 +1685,7 @@ priv struct BindingIndex {
   conjunctions : Array[(String, Int32, @syntax.Expr)]
   risks : Array[RiskInfo]
   index_errors : Array[String]
+  work_budget : BindingWorkBudget
   mut unification_truncated : Bool
 }
 
@@ -1671,7 +1700,11 @@ fn ast_key(tag : String, uri : String, span : @syntax.Span) -> String {
 }
 
 ///|
-fn BindingIndex::new() -> BindingIndex {
+fn BindingIndex::new(work_budget? : BindingWorkBudget) -> BindingIndex {
+  let eff_budget = match work_budget {
+    Some(b) => b
+    None => BindingWorkBudget::new()
+  }
   {
     scopes: [],
     bindings: [],
@@ -1686,8 +1719,27 @@ fn BindingIndex::new() -> BindingIndex {
     conjunctions: [],
     risks: [],
     index_errors: [],
-    unification_truncated: false,
+    work_budget: eff_budget,
+    unification_truncated: eff_budget.exhausted,
   }
+}
+
+///|
+fn BindingIndex::consume_work(self : BindingIndex, cost : Int32) -> Bool {
+  if self.unification_truncated || self.work_budget.exhausted {
+    self.unification_truncated = true
+    return false
+  }
+  if cost <= 0 {
+    return true
+  }
+  if self.work_budget.used > ADV_MAX_BINDING_WORK_STEPS - cost {
+    self.work_budget.exhausted = true
+    self.unification_truncated = true
+    return false
+  }
+  self.work_budget.used += cost
+  true
 }
 
 ///|
@@ -1952,11 +2004,21 @@ fn collect_scope_inheritance_family(
   idx : BindingIndex,
   root_sc : Int32,
 ) -> Array[Int32] {
+  if !idx.consume_work(1) {
+    return [root_sc]
+  }
+  let root = idx.scopes[root_sc]
+  if root.anc_scopes.is_empty() && root.child_scopes.is_empty() {
+    return [root_sc]
+  }
   let out : Array[Int32] = [root_sc]
   let seen : Map[Int32, Bool] = Map([(root_sc, true)])
   let up_q : Array[Int32] = [root_sc]
   let mut up_head : Int32 = 0
   while up_head < up_q.length() {
+    if !idx.consume_work(1) {
+      return out
+    }
     let cur = up_q[up_head]
     up_head += 1
     for a in idx.scopes[cur].anc_scopes {
@@ -1970,6 +2032,9 @@ fn collect_scope_inheritance_family(
   let down_q : Array[Int32] = [root_sc]
   let mut down_head : Int32 = 0
   while down_head < down_q.length() {
+    if !idx.consume_work(1) {
+      return out
+    }
     let cur = down_q[down_head]
     down_head += 1
     for c in idx.scopes[cur].child_scopes {
@@ -2835,6 +2900,9 @@ fn collect_list_expr_targets(
   rdepth~ : Int32 = 0,
   budget~ : TargetResolveBudget? = None,
 ) -> ExprTargetScopes {
+  if !idx.consume_work(1) {
+    return empty_targets(true)
+  }
   let eff_budget = match budget {
     Some(b) => b
     None => { remaining: TARGET_RESOLVE_BUDGET, }
@@ -3219,6 +3287,9 @@ fn collect_embed_member_scopes(
   rdepth~ : Int32 = 0,
   budget~ : TargetResolveBudget? = None,
 ) -> (Array[Int32], Bool) {
+  if !idx.consume_work(1) {
+    return ([], true)
+  }
   let eff_budget = match budget {
     Some(b) => b
     None => { remaining: TARGET_RESOLVE_BUDGET, }
@@ -3453,6 +3524,7 @@ fn expand_for_iter_source(
           }
           let sc = idx.scopes[ms]
           let sub_scopes : Array[Int32] = []
+          let sub_seen : Map[Int32, Bool] = Map([])
           ignore(
             expand_expr_targets_filtered(
               idx,
@@ -3460,6 +3532,7 @@ fn expand_for_iter_source(
               sc.inherited_exprs,
               pkg_ctx,
               sub_scopes,
+              sub_seen,
               None,
               None,
               visited=Some(ms_vis.copy()),
@@ -3474,6 +3547,7 @@ fn expand_for_iter_source(
               sc.embed_exprs,
               pkg_ctx,
               sub_scopes,
+              sub_seen,
               None,
               None,
               visited=Some(ms_vis.copy()),
@@ -3551,6 +3625,9 @@ fn resolve_expr_targets(
   rdepth~ : Int32 = 0,
   budget~ : TargetResolveBudget? = None,
 ) -> ExprTargetScopes {
+  if !idx.consume_work(1) {
+    return empty_targets(true)
+  }
   let eff_budget = match budget {
     Some(b) => b
     None => { remaining: TARGET_RESOLVE_BUDGET, }
@@ -4753,12 +4830,16 @@ fn expand_expr_targets_filtered(
   exprs : Array[(String, Int32, @syntax.Expr)],
   ctx_pkg : Int32,
   out : Array[Int32],
+  out_seen : Map[Int32, Bool],
   skip_anc_root : Int32?,
   skip_anc_set : Map[Int32, Bool]?,
   visited~ : Map[Int32, Bool]? = None,
   rdepth~ : Int32 = 0,
   budget~ : TargetResolveBudget? = None,
 ) -> Bool {
+  if !idx.consume_work(1) {
+    return true
+  }
   let eff_budget = match budget {
     Some(b) => b
     None => { remaining: TARGET_RESOLVE_BUDGET, }
@@ -4774,6 +4855,9 @@ fn expand_expr_targets_filtered(
   }
   let mut is_opaque = false
   for triple in exprs {
+    if idx.unification_truncated {
+      return true
+    }
     let el_uri = triple.0
     let el_lex = triple.1
     let el_expr = triple.2
@@ -4820,7 +4904,11 @@ fn expand_expr_targets_filtered(
       match (skip_anc_root, skip_anc_set) {
         (Some(root_id), Some(anc_set)) if s != root_id && anc_set.contains(s) =>
           ()
-        _ => if !out.contains(s) { out.push(s) }
+        _ =>
+          if !out_seen.contains(s) {
+            out_seen.set(s, true)
+            out.push(s)
+          }
       }
     }
     if sub.has_opaque_base {
@@ -4837,12 +4925,17 @@ fn collect_scope_effective_scopes(
   raw_sub_ms : Int32,
   ctx_pkg : Int32,
   out : Array[Int32],
+  out_seen : Map[Int32, Bool],
 ) -> Bool {
   let eff_sub_ms = idx.specialize_member_scope(ctx_pkg, raw_sub_ms)
   let fam = collect_scope_inheritance_family(idx, eff_sub_ms)
   let mut is_opaque = false
   for ms in fam {
-    if !out.contains(ms) {
+    if idx.unification_truncated {
+      return true
+    }
+    if !out_seen.contains(ms) {
+      out_seen.set(ms, true)
       out.push(ms)
     }
     let sc = idx.scopes[ms]
@@ -4852,6 +4945,7 @@ fn collect_scope_effective_scopes(
         sc.inherited_exprs,
         ctx_pkg,
         out,
+        out_seen,
         None,
         None,
       ) {
@@ -4863,6 +4957,7 @@ fn collect_scope_effective_scopes(
         sc.embed_exprs,
         ctx_pkg,
         out,
+        out_seen,
         None,
         None,
       ) {
@@ -4878,6 +4973,7 @@ fn collect_scope_upward_effective_scopes(
   p1 : Pass1Result,
   sc_id : Int32,
   out : Array[Int32],
+  out_seen : Map[Int32, Bool],
 ) -> Bool {
   let upward_chain : Array[Int32] = [sc_id]
   let upward_set : Map[Int32, Bool] = Map([(sc_id, true)])
@@ -4887,12 +4983,16 @@ fn collect_scope_upward_effective_scopes(
       upward_chain.push(anc)
     }
   }
-  if !out.contains(sc_id) {
+  if !out_seen.contains(sc_id) {
+    out_seen.set(sc_id, true)
     out.push(sc_id)
   }
   let ctx_pkg = idx.scope_pkg.get(sc_id).unwrap_or(-1)
   let mut is_opaque = false
   for ms in upward_chain {
+    if idx.unification_truncated {
+      return true
+    }
     let sc = idx.scopes[ms]
     if expand_expr_targets_filtered(
         idx,
@@ -4900,6 +5000,7 @@ fn collect_scope_upward_effective_scopes(
         sc.inherited_exprs,
         ctx_pkg,
         out,
+        out_seen,
         Some(sc_id),
         Some(upward_set),
       ) {
@@ -4911,6 +5012,7 @@ fn collect_scope_upward_effective_scopes(
         sc.embed_exprs,
         ctx_pkg,
         out,
+        out_seen,
         Some(sc_id),
         Some(upward_set),
       ) {
@@ -4927,6 +5029,7 @@ fn collect_binding_effective_scopes(
   cbid : Int32,
   ctx_pkg : Int32,
   out : Array[Int32],
+  out_seen : Map[Int32, Bool],
 ) -> Bool {
   let b = idx.bindings[cbid]
   if b.is_opaque_binding {
@@ -4935,7 +5038,9 @@ fn collect_binding_effective_scopes(
   match b.member_scope {
     None => false
     Some(raw_sub_ms) =>
-      collect_scope_effective_scopes(idx, p1, raw_sub_ms, ctx_pkg, out)
+      collect_scope_effective_scopes(
+        idx, p1, raw_sub_ms, ctx_pkg, out, out_seen,
+      )
   }
 }
 
@@ -4948,6 +5053,9 @@ fn check_unified_list_sources_safety(
   depth : Int32,
   visited : Map[String, Bool],
 ) -> Unit {
+  if !idx.consume_work(1) {
+    return
+  }
   if depth > 16 {
     idx.unification_truncated = true
     return
@@ -4956,8 +5064,13 @@ fn check_unified_list_sources_safety(
     return
   }
   let item_keys : Array[String] = []
+  let seen_item_keys : Map[String, Bool] = Map([])
   let dedup_lists : Array[AdvListSource] = []
   for ls in list_sources {
+    let ls_cost = 1 + ls.elems.length() + ls.comp_bodies.length()
+    if !idx.consume_work(ls_cost) {
+      return
+    }
     let eb = StringBuilder()
     eb.write_string("\{ls.file_uri}@\{ls.lex_sc}[")
     for j, e in ls.elems {
@@ -4983,7 +5096,8 @@ fn check_unified_list_sources_safety(
       None => ()
     }
     let ik = eb.to_string()
-    if !item_keys.contains(ik) {
+    if !seen_item_keys.contains(ik) {
+      seen_item_keys.set(ik, true)
       item_keys.push(ik)
       dedup_lists.push(ls)
     }
@@ -5011,15 +5125,25 @@ fn check_unified_list_sources_safety(
     slot_exprs : Array[(String, Int32, @syntax.Expr)],
     force_opaque : Bool,
   ) {
+    if idx.unification_truncated {
+      return
+    }
     let slot_op = has_opaque || force_opaque
     if slot_exprs.length() <= 1 && !slot_op {
       return
     }
+    if !idx.consume_work(slot_exprs.length()) {
+      return
+    }
     let elem_scopes : Array[Int32] = []
+    let seen_elem_scopes : Map[Int32, Bool] = Map([])
     let elem_lists : Array[AdvListSource] = []
     let mut elem_opaque = slot_op
     let seen_sub_fsc : Map[Int32, Bool] = Map([])
     for triple in slot_exprs {
+      if idx.unification_truncated {
+        return
+      }
       let el_uri = triple.0
       let el_lex = triple.1
       let el_expr = triple.2
@@ -5048,14 +5172,21 @@ fn check_unified_list_sources_safety(
             Map([]),
             expand_for_vals=true,
           )
+          if idx.unification_truncated {
+            return
+          }
           if sub.has_opaque_base {
             elem_opaque = true
           }
           for s in sub.scopes {
-            if !elem_scopes.contains(s) {
+            if !seen_elem_scopes.contains(s) {
+              seen_elem_scopes.set(s, true)
               elem_scopes.push(s)
             }
             for fsc_id in collect_scope_inheritance_family(idx, s) {
+              if idx.unification_truncated {
+                return
+              }
               if !seen_sub_fsc.contains(fsc_id) {
                 seen_sub_fsc.set(fsc_id, true)
                 if collect_scope_list_sources(idx, p1, fsc_id, elem_lists) {
@@ -5067,6 +5198,9 @@ fn check_unified_list_sources_safety(
         }
       }
     }
+    if idx.unification_truncated {
+      return
+    }
     if !elem_scopes.is_empty() && (elem_scopes.length() > 1 || elem_opaque) {
       check_unified_member_scopes_safety(
         idx,
@@ -5076,6 +5210,9 @@ fn check_unified_list_sources_safety(
         depth + 1,
         visited,
       )
+      if idx.unification_truncated {
+        return
+      }
     }
     if !elem_lists.is_empty() && (elem_lists.length() > 1 || elem_opaque) {
       check_unified_list_sources_safety(
@@ -5099,6 +5236,9 @@ fn check_unified_list_sources_safety(
   if any_comp {
     let all_slot_exprs : Array[(String, Int32, @syntax.Expr)] = []
     for ls in dedup_lists {
+      if !idx.consume_work(1 + ls.elems.length() + ls.comp_bodies.length()) {
+        return
+      }
       for e in ls.elems {
         all_slot_exprs.push((ls.file_uri, ls.lex_sc, e))
       }
@@ -5118,6 +5258,9 @@ fn check_unified_list_sources_safety(
       }
     }
     for i in 0..<max_fixed_len {
+      if !idx.consume_work(dedup_lists.length()) {
+        return
+      }
       let slot_exprs : Array[(String, Int32, @syntax.Expr)] = []
       for ls in dedup_lists {
         if i < ls.elems.length() {
@@ -5127,6 +5270,12 @@ fn check_unified_list_sources_safety(
         }
       }
       check_aligned_slot(slot_exprs, false)
+      if idx.unification_truncated {
+        return
+      }
+    }
+    if !idx.consume_work(dedup_lists.length()) {
+      return
     }
     let ell_exprs : Array[(String, Int32, @syntax.Expr)] = []
     for ls in dedup_lists {
@@ -5149,13 +5298,18 @@ fn check_unified_member_scopes_safety(
   depth : Int32,
   visited : Map[String, Bool],
 ) -> Unit {
+  if !idx.consume_work(1 + all_scopes.length()) {
+    return
+  }
   if depth > 16 {
     idx.unification_truncated = true
     return
   }
   let canon_scopes : Array[Int32] = []
+  let seen_canon : Map[Int32, Bool] = Map([])
   for sc_id in all_scopes {
-    if !canon_scopes.contains(sc_id) {
+    if !seen_canon.contains(sc_id) {
+      seen_canon.set(sc_id, true)
       canon_scopes.push(sc_id)
     }
   }
@@ -5179,8 +5333,11 @@ fn check_unified_member_scopes_safety(
 
   let mut any_has_dyn = false
   let members_by_name : Map[String, Array[Int32]] = Map([])
+  let members_seen_by_name : Map[String, Map[Int32, Bool]] = Map([])
   let member_entries_by_name : Map[String, Array[(Int32, Int32)]] = Map([])
+  let member_entries_seen_by_name : Map[String, Map[Int64, Bool]] = Map([])
   let string_scopes_by_name : Map[String, Array[(Int32, Int32)]] = Map([])
+  let string_scopes_seen_by_name : Map[String, Map[Int64, Bool]] = Map([])
   let all_field_names : Map[String, Bool] = Map([])
   let string_names : Map[String, Bool] = Map([])
   let scope_lists : Array[AdvListSource] = []
@@ -5188,13 +5345,27 @@ fn check_unified_member_scopes_safety(
   let seen_fsc : Map[Int32, Bool] = Map([])
 
   for sc_id in canon_scopes {
+    if idx.unification_truncated {
+      return
+    }
     let fam = collect_scope_inheritance_family(idx, sc_id)
     for fsc_id in fam {
+      if idx.unification_truncated {
+        return
+      }
       if seen_fsc.contains(fsc_id) {
         continue
       }
       seen_fsc.set(fsc_id, true)
       let fsc = idx.scopes[fsc_id]
+      if !idx.consume_work(
+          1 +
+          fsc.fields.length() +
+          fsc.string_fields.length() +
+          fsc.string_field_scopes.length(),
+        ) {
+        return
+      }
       let fsc_pkg = idx.scope_pkg.get(fsc_id).unwrap_or(-1)
       if fsc.has_dynamic_label {
         any_has_dyn = true
@@ -5207,25 +5378,63 @@ fn check_unified_member_scopes_safety(
       }
       for sval, sms_arr in fsc.string_field_scopes {
         all_field_names.set(sval, true)
+        if !idx.consume_work(sms_arr.length()) {
+          return
+        }
+        let s_seen = match string_scopes_seen_by_name.get(sval) {
+          Some(m) => m
+          None => {
+            let m : Map[Int64, Bool] = Map([])
+            string_scopes_seen_by_name.set(sval, m)
+            m
+          }
+        }
         for sms in sms_arr {
-          let entry = (sms, fsc_pkg)
-          match string_scopes_by_name.get(sval) {
-            Some(arr) => if !arr.contains(entry) { arr.push(entry) }
-            None => string_scopes_by_name.set(sval, [entry])
+          let pair_key = pack_i32_pair(sms, fsc_pkg)
+          if !s_seen.contains(pair_key) {
+            s_seen.set(pair_key, true)
+            let entry = (sms, fsc_pkg)
+            match string_scopes_by_name.get(sval) {
+              Some(arr) => arr.push(entry)
+              None => string_scopes_by_name.set(sval, [entry])
+            }
           }
         }
       }
       for fname, raw_bid in fsc.fields {
         all_field_names.set(fname, true)
         let cbid = idx.canonical_bid(raw_bid)
-        match members_by_name.get(fname) {
-          Some(arr) => if !arr.contains(cbid) { arr.push(cbid) }
-          None => members_by_name.set(fname, [cbid])
+        let m_seen = match members_seen_by_name.get(fname) {
+          Some(m) => m
+          None => {
+            let m : Map[Int32, Bool] = Map([])
+            members_seen_by_name.set(fname, m)
+            m
+          }
         }
-        let entry = (cbid, fsc_pkg)
-        match member_entries_by_name.get(fname) {
-          Some(arr) => if !arr.contains(entry) { arr.push(entry) }
-          None => member_entries_by_name.set(fname, [entry])
+        if !m_seen.contains(cbid) {
+          m_seen.set(cbid, true)
+          match members_by_name.get(fname) {
+            Some(arr) => arr.push(cbid)
+            None => members_by_name.set(fname, [cbid])
+          }
+        }
+        let me_seen = match member_entries_seen_by_name.get(fname) {
+          Some(m) => m
+          None => {
+            let m : Map[Int64, Bool] = Map([])
+            member_entries_seen_by_name.set(fname, m)
+            m
+          }
+        }
+        let entry_key = pack_i32_pair(cbid, fsc_pkg)
+        if !me_seen.contains(entry_key) {
+          me_seen.set(entry_key, true)
+          let entry = (cbid, fsc_pkg)
+          match member_entries_by_name.get(fname) {
+            Some(arr) => arr.push(entry)
+            None => member_entries_by_name.set(fname, [entry])
+          }
         }
       }
     }
@@ -5242,11 +5451,17 @@ fn check_unified_member_scopes_safety(
       depth + 1,
       visited,
     )
+    if idx.unification_truncated {
+      return
+    }
   }
   if all_field_names.is_empty() && !has_opaque && !any_has_dyn {
     return
   }
   for fname, _ in all_field_names {
+    if !idx.consume_work(1) {
+      return
+    }
     let bids = members_by_name.get(fname).unwrap_or([])
     let str_entries = string_scopes_by_name.get(fname).unwrap_or([])
     let total_sources = bids.length() + str_entries.length()
@@ -5260,28 +5475,40 @@ fn check_unified_member_scopes_safety(
     }
     if total_sources > 1 || any_has_dyn || has_opaque {
       let nested_scopes : Array[Int32] = []
+      let nested_seen : Map[Int32, Bool] = Map([])
       let mut nested_opaque = has_opaque || any_has_dyn
       for entry in member_entries_by_name.get(fname).unwrap_or([]) {
+        if idx.unification_truncated {
+          return
+        }
         if collect_binding_effective_scopes(
             idx,
             p1,
             entry.0,
             entry.1,
             nested_scopes,
+            nested_seen,
           ) {
           nested_opaque = true
         }
       }
       for sentry in str_entries {
+        if idx.unification_truncated {
+          return
+        }
         if collect_scope_effective_scopes(
             idx,
             p1,
             sentry.0,
             sentry.1,
             nested_scopes,
+            nested_seen,
           ) {
           nested_opaque = true
         }
+      }
+      if idx.unification_truncated {
+        return
       }
       if !nested_scopes.is_empty() &&
         (nested_scopes.length() > 1 || nested_opaque) {
@@ -5293,6 +5520,9 @@ fn check_unified_member_scopes_safety(
           depth + 1,
           visited,
         )
+        if idx.unification_truncated {
+          return
+        }
       }
     }
     if string_names.contains(fname) {
@@ -5377,8 +5607,11 @@ fn collect_conjunction_list_sources(
 }
 
 ///|
-fn build_binding_index(snapshot : WorkspaceSnapshot) -> BindingIndex {
-  let idx = BindingIndex::new()
+fn build_binding_index(
+  snapshot : WorkspaceSnapshot,
+  work_budget? : BindingWorkBudget,
+) -> BindingIndex {
+  let idx = BindingIndex::new(work_budget?)
   let p1 : Pass1Result = { index: idx, scope_map: Map([]), }
 
   // Create canonical package scopes
@@ -5617,6 +5850,9 @@ fn build_binding_index(snapshot : WorkspaceSnapshot) -> BindingIndex {
   // C2 Scenario B: check implicit `&` and `Embed` unification member sets across scopes
   let unified_visited : Map[String, Bool] = Map([])
   for sc_id in 0..<idx.scopes.length() {
+    if idx.unification_truncated {
+      break
+    }
     let sc = idx.scopes[sc_id]
     if sc.embed_exprs.is_empty() {
       continue
@@ -5650,6 +5886,9 @@ fn build_binding_index(snapshot : WorkspaceSnapshot) -> BindingIndex {
   // their upward package chain (covering mixed list/open-list/ref/shorthand/struct repeated
   // declarations while keeping direct repeated same-binding struct literals safe & isolated).
   for sc_id in 0..<idx.scopes.length() {
+    if idx.unification_truncated {
+      break
+    }
     let sc = idx.scopes[sc_id]
     let mut total_rhs : Int32 = sc.list_elems.length() +
       sc.inherited_exprs.length() +
@@ -5662,8 +5901,9 @@ fn build_binding_index(snapshot : WorkspaceSnapshot) -> BindingIndex {
     }
     if !sc.string_field_scopes.is_empty() || total_rhs > 1 {
       let eff_scopes : Array[Int32] = []
+      let eff_seen : Map[Int32, Bool] = Map([])
       let is_op = collect_scope_upward_effective_scopes(
-        idx, p1, sc_id, eff_scopes,
+        idx, p1, sc_id, eff_scopes, eff_seen,
       )
       if !sc.string_field_scopes.is_empty() ||
         eff_scopes.length() > 1 ||
@@ -5679,6 +5919,9 @@ fn build_binding_index(snapshot : WorkspaceSnapshot) -> BindingIndex {
   // C2 Scenario C: check general `Binary(And, ...)` conjunctions in arbitrary expression positions
   // (e.g. list elements `a: [obj & { port: int }]` and list conjunctions `[obj] & [{ port: int }]`)
   for conj in idx.conjunctions {
+    if idx.unification_truncated {
+      break
+    }
     let c_uri = conj.0
     let c_lex_sc = conj.1
     let c_expr = conj.2
@@ -5725,7 +5968,9 @@ fn build_binding_index(snapshot : WorkspaceSnapshot) -> BindingIndex {
     }
   }
 
-  attach_binding_risks(idx)
+  if !idx.unification_truncated {
+    attach_binding_risks(idx)
+  }
   idx
 }
 
@@ -5983,6 +6228,9 @@ fn check_rename_target_safety(
       )
     }
   }
+  if idx.work_budget.exhausted {
+    return Err(adv_err(RequestFailed, "rename analysis work budget exceeded"))
+  }
   if idx.unification_truncated {
     return Err(
       adv_err(
@@ -6108,6 +6356,9 @@ fn check_rename_target_safety(
 /// LSP 3.17 `textDocument/prepareRename`.
 /// Returns `None` (`null`) when the cursor is not on a valid renameable target
 /// or workspace completeness/safety preconditions fail.
+/// Single-file reads enforce `limits.max_source_bytes` (default 1 MiB);
+/// cumulative workspace source reads enforce a separate 16 MiB budget
+/// (or 0 when `limits.max_source_bytes <= 0`).
 pub fn prepare_rename_at_position(
   doc : OpenDoc,
   docs : Array[OpenDoc],
@@ -6119,7 +6370,8 @@ pub fn prepare_rename_at_position(
   let snapshot = build_workspace_snapshot(
     docs, backing_fs, workspace_roots, limits,
   )
-  let idx = build_binding_index(snapshot)
+  let work_budget = BindingWorkBudget::new()
+  let idx = build_binding_index(snapshot, work_budget~)
   match check_rename_target_safety(snapshot, idx, doc.uri, pos) {
     Ok((f, occ, _b)) =>
       Some({
@@ -6287,7 +6539,13 @@ fn verify_virtual_post_edit(
     }
   }
 
-  let after_idx = build_binding_index(after_snap)
+  let after_idx = build_binding_index(
+    after_snap,
+    work_budget=before_idx.work_budget,
+  )
+  if after_idx.work_budget.exhausted {
+    return Err("post-edit rename analysis work budget exceeded")
+  }
   if after_idx.unification_truncated {
     return Err(
       "post-edit struct unification nesting exceeds rename analysis limit",
@@ -6468,7 +6726,8 @@ pub fn rename_at_position(
   let snapshot = build_workspace_snapshot(
     docs, backing_fs, workspace_roots, limits,
   )
-  let idx = build_binding_index(snapshot)
+  let work_budget = BindingWorkBudget::new()
+  let idx = build_binding_index(snapshot, work_budget~)
   match find_occurrence_at_cursor(snapshot, idx, doc.uri, pos) {
     Some((_, tok, _)) =>
       match adv_is_ident_tok(tok.kind) {

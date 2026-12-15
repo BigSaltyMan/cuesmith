@@ -3858,3 +3858,390 @@ test "lsp redteam B1/B2 (Round 2): malformed didChange and JSON resource limit w
   )
   assert_true(fmt.get("result") is Some(_))
 }
+
+///|
+test "lsp redteam Batch 2 (B1): decoupled 16 MiB workspace budget vs per-file max_source_bytes" {
+  // Helper: deterministic real CUE comment + binding payload of target byte size
+  let pad_line = "// " + rt_repeat_str("x", 96) + "\n" // 100 bytes
+  let make_padded_cue = fn(
+    pkg : String,
+    body : String,
+    pad_lines : Int32,
+  ) -> String {
+    let buf = StringBuilder()
+    buf.write_string("package \{pkg}\n")
+    buf.write_string(body)
+    for _ in 0..<pad_lines {
+      buf.write_string(pad_line)
+    }
+    buf.to_string()
+  }
+
+  // 1. Multiple valid files totaling > 1 MiB (4 x ~300 KiB = ~1.2 MiB): rename MUST succeed!
+  {
+    let mem = @modsys.MemoryFs::from_files([
+      ("/ws/cue.mod/module.cue", "module: \"example.com/bigws\"\n"),
+      ("/ws/app/a.cue", make_padded_cue("app", "#Svc: { port: int }\n", 3000)),
+      (
+        "/ws/app/b.cue",
+        make_padded_cue("app", "b: #Svc & { port: 80 }\n", 3000),
+      ),
+      (
+        "/ws/app/c.cue",
+        make_padded_cue("app", "c: #Svc & { port: 81 }\n", 3000),
+      ),
+      (
+        "/ws/app/d.cue",
+        make_padded_cue("app", "d: #Svc & { port: 82 }\n", 3000),
+      ),
+    ])
+    let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+    init_server(srv, root_uri="file:///ws")
+    let a_uri = "file:///ws/app/a.cue"
+    let _ = did_open(
+      srv,
+      a_uri,
+      1,
+      make_padded_cue("app", "#Svc: { port: int }\n", 3000),
+    )
+    let prep = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          2,
+          "textDocument/prepareRename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(a_uri))])),
+            ("position", lsp_pos(1, 0)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(
+      prep.get("result").unwrap().get("placeholder"),
+      Some(JString("#Svc")),
+    )
+    let ren = rt_rename(srv, a_uri, 1, 0, "#Service")
+    let changes = ren.get("result").unwrap().get("changes").unwrap()
+    for fname in ["a.cue", "b.cue", "c.cue", "d.cue"] {
+      let edits = changes
+        .get("file:///ws/app/\{fname}")
+        .unwrap()
+        .as_array()
+        .unwrap()
+      assert_eq(edits.length(), 1)
+    }
+  }
+
+  // 2. Single file exceeding 1 MiB (max_source_bytes) -> rejected fail-closed
+  {
+    let big_file = make_padded_cue("app", "b: #Svc & { port: 80 }\n", 10600)
+    assert_true(big_file.length() > 1048576)
+    let mem = @modsys.MemoryFs::from_files([
+      ("/ws/cue.mod/module.cue", "module: \"example.com/bigsingle\"\n"),
+      ("/ws/app/a.cue", "package app\n#Svc: { port: int }\n"),
+      ("/ws/app/oversized.cue", big_file),
+    ])
+    let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+    init_server(srv, root_uri="file:///ws")
+    let a_uri = "file:///ws/app/a.cue"
+    let _ = did_open(srv, a_uri, 1, "package app\n#Svc: { port: int }\n")
+    rt_assert_rename_rejected(
+      rt_rename(srv, a_uri, 1, 0, "#Service"),
+      "incomplete workspace",
+    )
+  }
+
+  // 3. Cumulative workspace exceeding 16 MiB (17 files x ~1 MiB, each <= 1 MiB) -> rejected with no partial edits
+  {
+    let chunk_1m = make_padded_cue("app", "v_pad: 1\n", 10400) // ~1,040,021 bytes < 1 MiB
+    assert_true(chunk_1m.length() > 1000000 && chunk_1m.length() <= 1048576)
+    let files : Array[(String, String)] = [
+      ("/ws/cue.mod/module.cue", "module: \"example.com/over16m\"\n"),
+      ("/ws/app/a.cue", "package app\n#Svc: { port: int }\n"),
+    ]
+    for i in 0..<17 {
+      files.push(
+        (
+          "/ws/app/f\{i}.cue",
+          make_padded_cue("app", "v\{i}: #Svc & { port: \{80 + i} }\n", 10400),
+        ),
+      )
+    }
+    let mem = @modsys.MemoryFs::from_files(files)
+    let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+    init_server(srv, root_uri="file:///ws")
+    let a_uri = "file:///ws/app/a.cue"
+    let _ = did_open(srv, a_uri, 1, "package app\n#Svc: { port: int }\n")
+    let prep = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          3,
+          "textDocument/prepareRename",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(a_uri))])),
+            ("position", lsp_pos(1, 0)),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(prep.get("result"), Some(JNull))
+    rt_assert_rename_rejected(
+      rt_rename(srv, a_uri, 1, 0, "#Service"),
+      "workspace scan truncated at resource limit",
+    )
+  }
+
+  // 4. Valid BEFORE edit (<= 16 MiB), exceeds 16 MiB AFTER rename expansion -> rejected fail-closed
+  // 16 files x 1,048,500 bytes = 16,776,000 bytes (only 1,216 bytes below 16 MiB = 16,777,216!)
+  {
+    let pad_10484 = make_padded_cue("app", "", 10484) // 12 + 1,048,400 = 1,048,412 bytes
+    let files : Array[(String, String)] = [
+      ("/ws/cue.mod/module.cue", "module: \"example.com/post16m\"\n"),
+    ]
+    for i in 0..<15 {
+      files.push(("/ws/app/fill_\{i}.cue", pad_10484 + "f\{i}: 1\n"))
+    }
+    // 16th file: ~1,048,300 bytes with 100 occurrences of `p` -> renaming `p` -> `very_long_renamed_identifier`
+    // adds 100 * 27 = 2,700 bytes (> 1,216 headroom, while file itself stays <= 1 MiB or triggers total budget!)
+    // Actually keep 16th file slightly smaller so single-file stays <= 1 MiB and TOTAL crosses 16 MiB!
+    let target_buf = StringBuilder()
+    target_buf.write_string("package app\np: 1\n")
+    for j in 0..<100 {
+      target_buf.write_string("r\{j}: p\n")
+    }
+    // target_buf is ~700 bytes; add 10,450 lines (1,045,000 bytes) -> ~1,045,700 bytes (2,876 bytes below 1 MiB!)
+    for _ in 0..<10450 {
+      target_buf.write_string(pad_line)
+    }
+    let target_src = target_buf.to_string()
+    assert_true(target_src.length() < 1048576)
+    // Add 17th tiny filler file of 3,500 bytes so total is ~16,776,000 (within ~1,200 bytes of 16 MiB!)
+    files.push(("/ws/app/target.cue", target_src))
+    let filler_needed = 16 * 1024 * 1024 -
+      15 * (pad_10484.length() + 7) -
+      target_src.length() -
+      600
+    assert_true(filler_needed > 200 && filler_needed < 50000)
+    let filler_lines = (filler_needed - 20) / 100
+    files.push(
+      ("/ws/app/cap.cue", make_padded_cue("app", "z: 1\n", filler_lines)),
+    )
+
+    let mem = @modsys.MemoryFs::from_files(files)
+    let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+    init_server(srv, root_uri="file:///ws")
+    let t_uri = "file:///ws/app/target.cue"
+    let _ = did_open(srv, t_uri, 1, target_src)
+    rt_assert_rename_rejected(
+      rt_rename(srv, t_uri, 1, 0, "very_long_renamed_identifier"),
+      "post-edit cumulative workspace size exceeds limit",
+    )
+  }
+
+  // 5. Custom smaller single-file limit (512 bytes): two 400-byte files succeed (800 > 512), one 600-byte file rejects
+  {
+    let custom_limits : @eval.EvalLimits = {
+      ..@eval.EvalLimits::default(),
+      max_source_bytes: 512,
+    }
+    let src_a = make_padded_cue("app", "#Svc: { port: int }\n", 3) // ~332 bytes <= 512
+    let src_b = make_padded_cue("app", "b: #Svc & { port: 80 }\n", 3) // ~335 bytes <= 512
+    assert_true(src_a.length() + src_b.length() > 512)
+    let mem_ok = @modsys.MemoryFs::from_files([
+      ("/ws/cue.mod/module.cue", "module: \"example.com/custom\"\n"),
+      ("/ws/app/a.cue", src_a),
+      ("/ws/app/b.cue", src_b),
+    ])
+    let srv_ok = @lsp.LspServer::new(
+      fs=mem_ok.to_module_fs(),
+      root_uri="file:///ws",
+      limits=custom_limits,
+    )
+    init_server(srv_ok, root_uri="file:///ws")
+    let _ = did_open(srv_ok, "file:///ws/app/a.cue", 1, src_a)
+    let ren_ok = rt_rename(srv_ok, "file:///ws/app/a.cue", 1, 0, "#Service")
+    assert_true(ren_ok.get("result") is Some(_))
+
+    // Adding a 600-byte file (> 512) must fail closed
+    let mem_bad = @modsys.MemoryFs::from_files([
+      ("/ws/cue.mod/module.cue", "module: \"example.com/custom\"\n"),
+      ("/ws/app/a.cue", src_a),
+      ("/ws/app/big.cue", make_padded_cue("app", "c: 1\n", 6)),
+    ])
+    let srv_bad = @lsp.LspServer::new(
+      fs=mem_bad.to_module_fs(),
+      root_uri="file:///ws",
+      limits=custom_limits,
+    )
+    init_server(srv_bad, root_uri="file:///ws")
+    let _ = did_open(srv_bad, "file:///ws/app/a.cue", 1, src_a)
+    rt_assert_rename_rejected(
+      rt_rename(srv_bad, "file:///ws/app/a.cue", 1, 0, "#Service"),
+      "incomplete workspace",
+    )
+  }
+
+  // 6. Zero and negative max_source_bytes budgets reject non-empty workspace fail-closed
+  // (direct prepare_rename_at_position / rename_at_position also tested in advanced_wbtest.mbt)
+  for bad_max in [0, -1] {
+    let bad_limits : @eval.EvalLimits = {
+      ..@eval.EvalLimits::default(),
+      max_source_bytes: bad_max,
+    }
+    let mem = @modsys.MemoryFs::from_files([
+      ("/ws/cue.mod/module.cue", "module: \"example.com/zero\"\n"),
+      ("/ws/app/a.cue", "package app\nport: 80\n"),
+    ])
+    let srv = @lsp.LspServer::new(
+      fs=mem.to_module_fs(),
+      root_uri="file:///ws",
+      limits=bad_limits,
+    )
+    init_server(srv, root_uri="file:///ws")
+    let open_raw = srv.handle_json(
+      make_notif(
+        "textDocument/didOpen",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([
+              ("uri", JString("file:///ws/app/a.cue")),
+              ("languageId", JString("cue")),
+              ("version", @lsp.JsonValue::int(1)),
+              ("text", JString("package app\nport: 80\n")),
+            ]),
+          ),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, open_raw, "max_source_bytes")
+  }
+}
+
+///|
+test "lsp redteam Batch 2 (B4): pure documentSymbol skips backing FS/eval and references skips build/node_modules & caps dirs" {
+  // 1. documentSymbol works purely from single-file AST even with a backing-FS symlink trap and broken import
+  {
+    let mem = @modsys.MemoryFs::from_files([
+      ("/ws/cue.mod/module.cue", "module: \"example.com/dsym\"\n"),
+      ("/ws/app/trap.cue", "package app\nleak: 1\n"),
+    ])
+    mem.add_symlink("/ws/app/trap.cue")
+    let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+    init_server(srv, root_uri="file:///ws")
+    let uri = "file:///ws/app/main.cue"
+    let src = "package app\nimport \"missing.example/nonexistent\"\n#Svc: {\n\tport: int\n}\n"
+    let _ = did_open(srv, uri, 1, src)
+    let resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          2,
+          "textDocument/documentSymbol",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ]),
+        ),
+      )[0],
+    )
+    let syms = resp.get("result").unwrap().as_array().unwrap()
+    assert_eq(syms.length(), 1)
+    assert_eq(syms[0].get("name"), Some(JString("#Svc")))
+    // Syntax-error fallback still returns empty array []
+    let bad_uri = "file:///ws/app/bad.cue"
+    let _ = did_open(srv, bad_uri, 1, "package app\n#Broken: {\n")
+    let bad_resp = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          3,
+          "textDocument/documentSymbol",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(bad_uri))])),
+          ]),
+        ),
+      )[0],
+    )
+    assert_eq(bad_resp.get("result"), Some(JArray([])))
+  }
+
+  // 2. references skips node_modules / _build / target auto-discovery and bounds empty-dir flood (>512 dirs)
+  let files : Array[(String, String)] = [
+    ("/ws/cue.mod/module.cue", "module: \"example.com/refws\"\n"),
+    ("/ws/app/main.cue", "package app\n#Target: { port: int }\n"),
+    ("/ws/app/use.cue", "package app\nreal_use: #Target & { port: 80 }\n"),
+    ("/ws/node_modules/pkg/ignored.cue", "package app\nnm: #Target\n"),
+    ("/ws/_build/out/ignored.cue", "package app\nbld: #Target\n"),
+    ("/ws/target/debug/ignored.cue", "package app\ntgt: #Target\n"),
+  ]
+  for i in 0..<600 {
+    files.push(("/ws/z_empty_\{i}/readme.txt", "no cue files"))
+  }
+  let mem = @modsys.MemoryFs::from_files(files)
+  let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+  init_server(srv, root_uri="file:///ws")
+  let main_uri = "file:///ws/app/main.cue"
+  let _ = did_open(srv, main_uri, 1, "package app\n#Target: { port: int }\n")
+  let refs_resp = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        4,
+        "textDocument/references",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(main_uri))])),
+          ("position", lsp_pos(1, 0)),
+          (
+            "context",
+            @lsp.JsonValue::obj([("includeDeclaration", JBool(true))]),
+          ),
+        ]),
+      ),
+    )[0],
+  )
+  let locs = refs_resp.get("result").unwrap().as_array().unwrap()
+  let uris : Array[String] = []
+  for loc in locs {
+    uris.push(loc.get("uri").unwrap().as_string().unwrap())
+  }
+  assert_true(uris.contains("file:///ws/app/main.cue"))
+  assert_true(uris.contains("file:///ws/app/use.cue"))
+  assert_false(uris.contains("file:///ws/node_modules/pkg/ignored.cue"))
+  assert_false(uris.contains("file:///ws/_build/out/ignored.cue"))
+  assert_false(uris.contains("file:///ws/target/debug/ignored.cue"))
+
+  // 3. Real list-unification work-budget exhaustion via LspServer JSON-RPC returns null / -32803 without partial edits
+  let buf = StringBuilder()
+  buf.write_string("package app\nport: 8080\n")
+  for _ in 0..<300 {
+    buf.write_string("a: [...int]\n")
+  }
+  buf.write_string("a: [")
+  for i in 0..<7000 {
+    if i > 0 {
+      buf.write_char(',')
+    }
+    buf.write_char('1')
+  }
+  buf.write_string("]\n")
+  let heavy_src = buf.to_string()
+  assert_true(heavy_src.length() < 1048576)
+  let heavy_srv = @lsp.LspServer::new()
+  init_server(heavy_srv, root_uri="file:///ws")
+  let heavy_uri = "file:///ws/app/list_bomb.cue"
+  let _ = did_open(heavy_srv, heavy_uri, 1, heavy_src)
+  let heavy_prep = parse_json_ok(
+    heavy_srv.handle_json(
+      make_req(
+        5,
+        "textDocument/prepareRename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(heavy_uri))])),
+          ("position", lsp_pos(1, 0)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(heavy_prep.get("result"), Some(JNull))
+  rt_assert_rename_rejected(
+    rt_rename(heavy_srv, heavy_uri, 1, 0, "listen"),
+    "rename analysis work budget exceeded",
+  )
+}
