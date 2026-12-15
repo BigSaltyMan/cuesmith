@@ -750,6 +750,359 @@ def git_build_identity(root: Path) -> tuple[str, bool]:
     return commit, bool(status)
 
 
+ALLOWED_LINUX_SYSTEM_LIB_RE = re.compile(
+    r"^(?:"
+    r"(?:libc|libm|libpthread|libdl|librt|libgcc_s|libatomic|libutil)\.so(?:\.[0-9]+)*"
+    r"|ld-linux(?:-[a-z0-9_-]+)?\.so(?:\.[0-9]+)*"
+    r"|linux-vdso\.so(?:\.[0-9]+)*"
+    r")$"
+)
+LINUX_VIRTUAL_DSO_RE = re.compile(r"^linux-vdso\.so(?:\.[0-9]+)*$")
+WINDOWS_DYNAMIC_CRT_RE = re.compile(
+    r"(?i)^(?:ucrtbase|vcruntime\d+.*|msvcr\d+.*|api-ms-win-crt-[a-z0-9-]+)\.dll$"
+)
+ALLOWED_LINUX_LIB_DIR_PREFIXES: tuple[str, ...] = (
+    "/lib/",
+    "/lib64/",
+    "/usr/lib/",
+    "/usr/lib64/",
+)
+ALLOWED_MACOS_SYSTEM_LIB_PREFIXES: tuple[str, ...] = (
+    "/usr/lib/",
+    "/System/Library/",
+)
+
+
+def is_linux_virtual_dso(name: str) -> bool:
+    return bool(name) and LINUX_VIRTUAL_DSO_RE.fullmatch(name) is not None
+
+
+def is_windows_dynamic_crt_import(name: str) -> bool:
+    return bool(name) and WINDOWS_DYNAMIC_CRT_RE.fullmatch(name) is not None
+
+
+def is_allowed_linux_dynamic_import(name: str) -> bool:
+    if not name or "/" in name or "\\" in name or "\x00" in name:
+        return False
+    if "tcc" in name.lower():
+        return False
+    return ALLOWED_LINUX_SYSTEM_LIB_RE.fullmatch(name) is not None
+
+
+def is_allowed_macos_dynamic_import(path: str) -> bool:
+    if not path or "\\" in path or "\x00" in path:
+        return False
+    if "tcc" in path.lower():
+        return False
+    if not path.startswith(ALLOWED_MACOS_SYSTEM_LIB_PREFIXES):
+        return False
+    if ".." in path.split("/"):
+        return False
+    return True
+
+
+def _parse_readelf_dynamic(readelf_output: str) -> tuple[list[str], list[str]]:
+    dynamic_imports = sorted(
+        set(re.findall(r"Shared library:\s*\[([^\]]+)\]", readelf_output))
+    )
+    rpaths: set[str] = set()
+    for line in readelf_output.splitlines():
+        if re.search(r"\((?:RPATH|RUNPATH)\)", line):
+            m = re.search(r"\[([^\]]*)\]", line)
+            if not m:
+                rpaths.add("<unparsed rpath/runpath>")
+                continue
+            raw_val = m.group(1)
+            if not raw_val.strip():
+                rpaths.add("<empty rpath/runpath>")
+                continue
+            for item in raw_val.split(":"):
+                cleaned = item.strip()
+                rpaths.add(cleaned if cleaned else "<empty rpath/runpath>")
+    return dynamic_imports, sorted(rpaths)
+
+
+def _parse_ldd_output(
+    ldd_output: str,
+) -> tuple[list[str], list[str], list[str]]:
+    """Parse `ldd` output into (resolved_sonames, unresolved_entries, unexpected_entries)."""
+    resolved: set[str] = set()
+    unresolved: set[str] = set()
+    unexpected: set[str] = set()
+
+    for raw_line in ldd_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "=>" in line:
+            left, right = (part.strip() for part in line.split("=>", 1))
+            if re.match(r"^not found\b", right):
+                unresolved.add(left or line)
+                continue
+            if re.fullmatch(r"\(0x[0-9a-fA-F]+\)", right):
+                # Older glibc `ldd` emits `linux-vdso.so.1 =>  (0x00007fff...)` without a path.
+                # Only kernel virtual DSOs may omit a resolved filesystem path.
+                if left and is_linux_virtual_dso(left):
+                    resolved.add(left)
+                else:
+                    unresolved.add(line)
+                continue
+            path_part = re.sub(r"\s+\(0x[0-9a-fA-F]+\)\s*$", "", right).strip()
+            if not path_part:
+                unresolved.add(left or line)
+                continue
+            resolved.add(left)
+            base_name = path_part.rsplit("/", 1)[-1]
+            if (
+                not is_allowed_linux_dynamic_import(left)
+                or not path_part.startswith(ALLOWED_LINUX_LIB_DIR_PREFIXES)
+                or ".." in path_part.split("/")
+                or not is_allowed_linux_dynamic_import(base_name)
+            ):
+                unexpected.add(f"{left} => {path_part}")
+            continue
+
+        m_addr = re.match(r"^(\S+)\s+\(0x[0-9a-fA-F]+\)\s*$", line)
+        if m_addr:
+            token = m_addr.group(1)
+            if token.startswith("/"):
+                base_name = token.rsplit("/", 1)[-1]
+                resolved.add(base_name)
+                if (
+                    not token.startswith(ALLOWED_LINUX_LIB_DIR_PREFIXES)
+                    or ".." in token.split("/")
+                    or not is_allowed_linux_dynamic_import(base_name)
+                ):
+                    unexpected.add(token)
+            elif is_linux_virtual_dso(token):
+                resolved.add(token)
+            else:
+                unresolved.add(line)
+            continue
+
+        unresolved.add(line)
+
+    return sorted(resolved), sorted(unresolved), sorted(unexpected)
+
+
+def _parse_otool_shared_libs(otool_output: str) -> tuple[list[str], list[str]]:
+    libs: set[str] = set()
+    for raw_line in otool_output.splitlines()[1:]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = re.match(r"^(.+?)\s+\(compatibility version\b", line)
+        if m:
+            lib_path = m.group(1).strip()
+        else:
+            lib_path = line.split(" (", 1)[0].strip()
+        if lib_path:
+            libs.add(lib_path)
+    dynamic_imports = sorted(libs)
+    unexpected = sorted(
+        lib for lib in dynamic_imports if not is_allowed_macos_dynamic_import(lib)
+    )
+    return dynamic_imports, unexpected
+
+
+def _parse_otool_rpaths(otool_l_output: str) -> list[str]:
+    rpaths: set[str] = set()
+    in_rpath_cmd = False
+    saw_path = False
+
+    for raw_line in otool_l_output.splitlines():
+        if re.match(r"^\s*(?:Load command|Section)\b", raw_line):
+            if in_rpath_cmd and not saw_path:
+                rpaths.add("<unparsed LC_RPATH>")
+            in_rpath_cmd = False
+            saw_path = False
+            continue
+        if re.match(r"^\s*cmd\s+LC_RPATH\b", raw_line):
+            in_rpath_cmd = True
+            saw_path = False
+            continue
+        if in_rpath_cmd:
+            m = re.match(
+                r"^\s*path\s+(.+?)(?:\s+\(offset\s+\d+\))?\s*$",
+                raw_line,
+            )
+            if m:
+                cleaned = m.group(1).strip()
+                rpaths.add(cleaned or "<empty LC_RPATH>")
+                saw_path = True
+
+    if in_rpath_cmd and not saw_path:
+        rpaths.add("<unparsed LC_RPATH>")
+    return sorted(rpaths)
+
+
+def _inspect_platform_dynamic_links(
+    *,
+    plat: str,
+    binary_path: Path,
+    raw: bytes,
+    mode: str,
+    root: Path,
+    run_text,
+) -> tuple[str, dict[str, Any]]:
+    dynamic_imports: list[str] = []
+    crt_by_object: dict[str, list[str]] = {}
+    rpaths: list[str] = []
+    unresolved_dynamic_imports: list[str] = []
+    unexpected_dynamic_imports: list[str] = []
+    crt_mode = "unknown"
+    dynamic_linker_check = "unknown"
+    c_compiler = "unknown"
+    tinycc_linked = False
+
+    if plat == "windows-x86_64":
+        dynamic_linker_check = "pe-imports+msvc-defaultlib"
+        dynamic_imports = _parse_pe_imports(raw)
+        obj_dir = root / "_build" / "native" / mode / "build" / "cmd" / "cuesmith"
+        objects = (
+            obj_dir / "io_native.obj",
+            obj_dir / "__moonbit_link_core__" / "cuesmith.obj",
+        )
+
+        for obj in objects:
+            if not obj.is_file() or obj.is_symlink():
+                raise SystemExit(f"missing expected native build object: {obj}")
+
+            directives = {
+                value.decode("ascii").upper().removesuffix(".LIB")
+                for value in re.findall(
+                    rb'(?i)[/-]DEFAULTLIB:"?([A-Z0-9_.+-]+)"?',
+                    obj.read_bytes(),
+                )
+            }
+            crt = sorted(
+                directives & {"LIBCMT", "LIBCMTD", "MSVCRT", "MSVCRTD"}
+            )
+            crt_by_object[obj.relative_to(obj_dir).as_posix()] = crt
+
+        if mode == "release" and any(
+            libs != ["LIBCMT"] for libs in crt_by_object.values()
+        ):
+            raise SystemExit(f"unverified MSVC release CRT: {crt_by_object}")
+
+        crt_mode = (
+            "msvc-static-libcmt (/MT)"
+            if all(libs == ["LIBCMT"] for libs in crt_by_object.values())
+            else "msvc-development"
+        )
+
+        compiler_banner = run_text(["cl"])
+        c_compiler = (
+            compiler_banner.splitlines()[0]
+            if compiler_banner
+            else "MSVC (object directives; compiler version unavailable)"
+        )
+        tinycc_linked = any("tcc" in dll.lower() for dll in dynamic_imports)
+        unexpected_dynamic_imports = sorted(
+            dll for dll in dynamic_imports if is_windows_dynamic_crt_import(dll)
+        )
+        if mode == "release" and unexpected_dynamic_imports:
+            raise SystemExit(
+                f"dynamic Windows CRT conflicts with /MT release build: {unexpected_dynamic_imports}"
+            )
+    elif plat.startswith("linux-"):
+        crt_mode = "system-dynamic-libc"
+        dynamic_linker_check = "readelf+ldd"
+        c_compiler = (run_text(["cc", "--version"]).splitlines() or ["unknown"])[0]
+        relf = run_text(["readelf", "-d", str(binary_path)])
+        dynamic_imports, rpaths = _parse_readelf_dynamic(relf)
+        tinycc_linked = any("tcc" in lib.lower() for lib in dynamic_imports)
+
+        ldd_out = run_text(["ldd", str(binary_path)])
+        if mode == "release" and not ldd_out:
+            raise SystemExit(
+                f"ldd dynamic dependency verification failed or returned empty output for {binary_path}"
+            )
+        ldd_resolved, unresolved_dynamic_imports, ldd_unexpected = _parse_ldd_output(
+            ldd_out
+        )
+        needed_unexpected = [
+            lib for lib in dynamic_imports if not is_allowed_linux_dynamic_import(lib)
+        ]
+        unexpected_dynamic_imports = sorted(set(needed_unexpected) | set(ldd_unexpected))
+        if ldd_out:
+            resolved_set = set(ldd_resolved)
+            missing_from_ldd = [
+                lib
+                for lib in dynamic_imports
+                if lib not in resolved_set and lib not in unresolved_dynamic_imports
+            ]
+            unresolved_dynamic_imports = sorted(
+                set(unresolved_dynamic_imports) | set(missing_from_ldd)
+            )
+    elif plat == "macos-arm64":
+        crt_mode = "system-dynamic-libSystem"
+        dynamic_linker_check = "otool-L+otool-l"
+        c_compiler = (run_text(["cc", "--version"]).splitlines() or ["unknown"])[0]
+        otool = run_text(["otool", "-L", str(binary_path)])
+        dynamic_imports, unexpected_dynamic_imports = _parse_otool_shared_libs(otool)
+        tinycc_linked = any("tcc" in lib.lower() for lib in dynamic_imports)
+
+        otool_l = run_text(["otool", "-l", str(binary_path)])
+        if mode == "release" and not otool_l:
+            raise SystemExit(
+                f"otool -l load-command inspection failed or returned empty output for {binary_path}"
+            )
+        rpaths = _parse_otool_rpaths(otool_l)
+
+    if tinycc_linked:
+        raise SystemExit(
+            f"refusing to emit release manifest: TinyCC runtime detected in dynamic imports: {dynamic_imports}"
+        )
+
+    if mode == "release" and not dynamic_imports:
+        raise SystemExit(
+            f"missing dynamic dependency evidence for {plat}: {binary_path}"
+        )
+
+    if mode == "release" and plat.startswith("linux-"):
+        if not any(name.startswith("libc.so") for name in dynamic_imports):
+            raise SystemExit(f"expected dynamic Linux libc: {dynamic_imports}")
+        if rpaths:
+            raise SystemExit(
+                f"refusing release binary with ELF RPATH/RUNPATH entries: {rpaths}"
+            )
+        if unresolved_dynamic_imports:
+            raise SystemExit(
+                f"unresolved Linux dynamic libraries reported by ldd: {unresolved_dynamic_imports}"
+            )
+        if unexpected_dynamic_imports:
+            raise SystemExit(
+                f"unexpected non-system Linux dynamic libraries: {unexpected_dynamic_imports}"
+            )
+
+    if mode == "release" and plat == "macos-arm64":
+        if not any("libSystem" in name for name in dynamic_imports):
+            raise SystemExit(f"expected macOS libSystem: {dynamic_imports}")
+        if rpaths:
+            raise SystemExit(
+                f"refusing release binary with Mach-O LC_RPATH entries: {rpaths}"
+            )
+        if unexpected_dynamic_imports:
+            raise SystemExit(
+                f"unexpected non-system macOS dynamic libraries: {unexpected_dynamic_imports}"
+            )
+
+    link_inputs = {
+        "crt_mode": crt_mode,
+        "dynamic_linker_check": dynamic_linker_check,
+        "dynamic_imports": dynamic_imports,
+        "rpaths": rpaths,
+        "unresolved_dynamic_imports": unresolved_dynamic_imports,
+        "unexpected_dynamic_imports": unexpected_dynamic_imports,
+        "tinycc_dynamic_dependency": False,
+        "msvc_defaultlibs": (
+            crt_by_object if plat == "windows-x86_64" else {}
+        ),
+    }
+    return c_compiler, link_inputs
+
+
 def _collect_build_manifest(
     root: Path,
     binary_path: Path,
@@ -789,89 +1142,14 @@ def _collect_build_manifest(
             core_notice_path.read_bytes().replace(b"\r\n", b"\n")
         ).hexdigest()
 
-    dynamic_imports: list[str] = []
-    crt_by_object: dict[str, list[str]] = {}
-    crt_mode = "unknown"
-    c_compiler = "unknown"
-    tinycc_linked = False
-    if plat == "windows-x86_64":
-        dynamic_imports = _parse_pe_imports(raw)
-        obj_dir = root / "_build" / "native" / mode / "build" / "cmd" / "cuesmith"
-        objects = (
-            obj_dir / "io_native.obj",
-            obj_dir / "__moonbit_link_core__" / "cuesmith.obj",
-        )
-
-        for obj in objects:
-            if not obj.is_file() or obj.is_symlink():
-                raise SystemExit(f"missing expected native build object: {obj}")
-
-            directives = {
-                value.decode("ascii").upper().removesuffix(".LIB")
-                for value in re.findall(
-                    rb'(?i)[/-]DEFAULTLIB:"?([A-Z0-9_.+-]+)"?',
-                    obj.read_bytes(),
-                )
-            }
-            crt = sorted(
-                directives & {"LIBCMT", "LIBCMTD", "MSVCRT", "MSVCRTD"}
-            )
-            crt_by_object[obj.relative_to(obj_dir).as_posix()] = crt
-
-        if mode == "release" and any(
-            libs != ["LIBCMT"] for libs in crt_by_object.values()
-        ):
-            raise SystemExit(f"unverified MSVC release CRT: {crt_by_object}")
-
-        crt_mode = (
-            "msvc-static-libcmt (/MT)"
-            if all(libs == ["LIBCMT"] for libs in crt_by_object.values())
-            else "msvc-development"
-        )
-
-        compiler_banner = _run_text(["cl"])
-        c_compiler = (
-            compiler_banner.splitlines()[0]
-            if compiler_banner
-            else "MSVC (object directives; compiler version unavailable)"
-        )
-        tinycc_linked = any("tcc" in dll.lower() for dll in dynamic_imports)
-    elif plat.startswith("linux-"):
-        crt_mode = "system-dynamic-libc"
-        c_compiler = (_run_text(["cc", "--version"]).splitlines() or ["unknown"])[0]
-        relf = _run_text(["readelf", "-d", str(binary_path)])
-        dynamic_imports = sorted(set(re.findall(r"Shared library:\s*\[([^\]]+)\]", relf)))
-        tinycc_linked = any("libtcc" in lib.lower() for lib in dynamic_imports)
-    elif plat == "macos-arm64":
-        crt_mode = "system-dynamic-libSystem"
-        c_compiler = (_run_text(["cc", "--version"]).splitlines() or ["unknown"])[0]
-        otool = _run_text(["otool", "-L", str(binary_path)])
-        dynamic_imports = sorted(
-            set(
-                ln.strip().split(" ", 1)[0]
-                for ln in otool.splitlines()[1:]
-                if ln.strip()
-            )
-        )
-        tinycc_linked = any("libtcc" in lib.lower() for lib in dynamic_imports)
-
-    if tinycc_linked:
-        raise SystemExit(
-            f"refusing to emit release manifest: TinyCC runtime detected in dynamic imports: {dynamic_imports}"
-        )
-
-    if mode == "release" and not dynamic_imports:
-        raise SystemExit(
-            f"missing dynamic dependency evidence for {plat}: {binary_path}"
-        )
-
-    if mode == "release" and plat.startswith("linux-"):
-        if not any(name.startswith("libc.so") for name in dynamic_imports):
-            raise SystemExit(f"expected dynamic Linux libc: {dynamic_imports}")
-
-    if mode == "release" and plat == "macos-arm64":
-        if not any("libSystem" in name for name in dynamic_imports):
-            raise SystemExit(f"expected macOS libSystem: {dynamic_imports}")
+    c_compiler, link_inputs = _inspect_platform_dynamic_links(
+        plat=plat,
+        binary_path=binary_path,
+        raw=raw,
+        mode=mode,
+        root=root,
+        run_text=_run_text,
+    )
 
     return {
         "schema_version": 1,
@@ -889,14 +1167,7 @@ def _collect_build_manifest(
         "moon_version_all": moon_ver_all,
         "moon_core_notice_sha256": core_notice_sha,
         "c_compiler": c_compiler,
-        "link_inputs": {
-            "crt_mode": crt_mode,
-            "dynamic_imports": dynamic_imports,
-            "tinycc_dynamic_dependency": False,
-            "msvc_defaultlibs": (
-                crt_by_object if plat == "windows-x86_64" else {}
-            ),
-        },
+        "link_inputs": link_inputs,
         "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
@@ -1271,6 +1542,304 @@ def run_self_tests() -> None:
         safe_copy_executable(src, clean_dst)
         assert clean_dst.read_bytes() == src_bytes
         assert list(clean_dir.glob(".cuesmith_cli_stage_*")) == []
+
+        # 7. Offline Linux & macOS dynamic link hardening checks (RPATH/RUNPATH, ldd, LC_RPATH, non-system libs)
+        fake_bin = tmp / "fake_release_bin"
+        fake_bin.write_bytes(b"ELF-OR-MACHO-PLACEHOLDER")
+
+        def _mock_runner(responses: dict[tuple[str, ...], str]):
+            def _run(argv: list[str]) -> str:
+                key = tuple(argv[:2])
+                return responses.get(key, "")
+            return _run
+
+        valid_linux_readelf = (
+            " 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]\n"
+            " 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]\n"
+        )
+        valid_linux_ldd = (
+            "\tlinux-vdso.so.1 (0x00007ffc12345000)\n"
+            "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000100000)\n"
+            "\tlibm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f0000300000)\n"
+            "\t/lib64/ld-linux-x86-64.so.2 (0x00007f0000500000)\n"
+        )
+        cc_str, lin_links = _inspect_platform_dynamic_links(
+            plat="linux-x86_64",
+            binary_path=fake_bin,
+            raw=b"",
+            mode="release",
+            root=root,
+            run_text=_mock_runner(
+                {
+                    ("cc", "--version"): "cc (Ubuntu 13.2.0) 13.2.0\n",
+                    ("readelf", "-d"): valid_linux_readelf,
+                    ("ldd", str(fake_bin)): valid_linux_ldd,
+                }
+            ),
+        )
+        assert "13.2.0" in cc_str
+        assert lin_links["dynamic_linker_check"] == "readelf+ldd"
+        assert lin_links["dynamic_imports"] == ["libc.so.6", "libm.so.6"]
+        assert lin_links["rpaths"] == []
+        assert lin_links["unresolved_dynamic_imports"] == []
+        assert lin_links["unexpected_dynamic_imports"] == []
+
+        valid_arm64_readelf = (
+            " 0x0000000000000001 (NEEDED)             Shared library: [ld-linux-aarch64.so.1]\n"
+            " 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]\n"
+            " 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]\n"
+        )
+        valid_arm64_ldd = (
+            "\tlinux-vdso.so.1 (0x0000ffff80000000)\n"
+            "\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffff70000000)\n"
+            "\tlibm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000ffff60000000)\n"
+            "\t/lib/ld-linux-aarch64.so.1 (0x0000ffff90000000)\n"
+        )
+        _, arm_links = _inspect_platform_dynamic_links(
+            plat="linux-arm64",
+            binary_path=fake_bin,
+            raw=b"",
+            mode="release",
+            root=root,
+            run_text=_mock_runner(
+                {
+                    ("cc", "--version"): "cc (Ubuntu 13.2.0) 13.2.0\n",
+                    ("readelf", "-d"): valid_arm64_readelf,
+                    ("ldd", str(fake_bin)): valid_arm64_ldd,
+                }
+            ),
+        )
+        assert arm_links["dynamic_imports"] == ["ld-linux-aarch64.so.1", "libc.so.6", "libm.so.6"]
+
+        valid_linux_ldd_vdso_arrow = (
+            "\tlinux-vdso.so.1 =>  (0x00007ffc12345000)\n"
+            "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000100000)\n"
+            "\tlibm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f0000300000)\n"
+            "\t/lib64/ld-linux-x86-64.so.2 (0x00007f0000500000)\n"
+        )
+        _, lin_vdso_links = _inspect_platform_dynamic_links(
+            plat="linux-x86_64",
+            binary_path=fake_bin,
+            raw=b"",
+            mode="release",
+            root=root,
+            run_text=_mock_runner(
+                {
+                    ("cc", "--version"): "cc (Ubuntu 13.2.0) 13.2.0\n",
+                    ("readelf", "-d"): valid_linux_readelf,
+                    ("ldd", str(fake_bin)): valid_linux_ldd_vdso_arrow,
+                }
+            ),
+        )
+        assert lin_vdso_links["unexpected_dynamic_imports"] == []
+        assert lin_vdso_links["unresolved_dynamic_imports"] == []
+
+        for label, bad_relf, bad_ldd, expected_err in (
+            (
+                "linux_rpath",
+                valid_linux_readelf + " 0x000000000000000f (RPATH) Library rpath: [/home/runner/lib]\n",
+                valid_linux_ldd,
+                "RPATH/RUNPATH",
+            ),
+            (
+                "linux_runpath",
+                valid_linux_readelf + " 0x000000000000001d (RUNPATH) Library runpath: [$ORIGIN/../lib]\n",
+                valid_linux_ldd,
+                "RPATH/RUNPATH",
+            ),
+            (
+                "linux_empty_runpath",
+                valid_linux_readelf + " 0x000000000000001d (RUNPATH) Library runpath: []\n",
+                valid_linux_ldd,
+                "RPATH/RUNPATH",
+            ),
+            (
+                "linux_ldd_not_found",
+                valid_linux_readelf,
+                valid_linux_ldd + "\tlibmissing.so.1 => not found\n",
+                "unresolved Linux dynamic libraries",
+            ),
+            (
+                "linux_ldd_pathless_arrow_libc",
+                valid_linux_readelf,
+                valid_linux_ldd.replace(
+                    "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000100000)",
+                    "libc.so.6 =>  (0x00007fff12345000)",
+                ),
+                "unresolved Linux dynamic libraries",
+            ),
+            (
+                "linux_ldd_pathless_bare_libm",
+                valid_linux_readelf,
+                valid_linux_ldd.replace(
+                    "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f0000300000)",
+                    "libm.so.6 (0x00007fff12346000)",
+                ),
+                "unresolved Linux dynamic libraries",
+            ),
+            (
+                "linux_ldd_pathless_bare_ld_aarch64",
+                valid_arm64_readelf,
+                valid_arm64_ldd.replace(
+                    "/lib/ld-linux-aarch64.so.1 (0x0000ffff90000000)",
+                    "ld-linux-aarch64.so.1 (0x0000ffff90000000)",
+                ),
+                "unresolved Linux dynamic libraries",
+            ),
+            (
+                "linux_ldd_empty",
+                valid_linux_readelf,
+                "",
+                "ldd dynamic dependency verification failed",
+            ),
+            (
+                "linux_non_system_path",
+                valid_linux_readelf,
+                valid_linux_ldd.replace(
+                    "/lib/x86_64-linux-gnu/libm.so.6", "/opt/custom/libm.so.6"
+                ),
+                "unexpected non-system Linux dynamic libraries",
+            ),
+            (
+                "linux_non_system_needed",
+                valid_linux_readelf + " 0x0000000000000001 (NEEDED) Shared library: [libfoo.so.1]\n",
+                valid_linux_ldd + "\tlibfoo.so.1 => /usr/lib/x86_64-linux-gnu/libfoo.so.1 (0x00007f0000900000)\n",
+                "unexpected non-system Linux dynamic libraries",
+            ),
+            (
+                "linux_tinycc",
+                valid_linux_readelf + " 0x0000000000000001 (NEEDED) Shared library: [libtcc.so.1]\n",
+                valid_linux_ldd,
+                "TinyCC",
+            ),
+        ):
+            err = _expect_system_exit(
+                _inspect_platform_dynamic_links,
+                plat="linux-x86_64",
+                binary_path=fake_bin,
+                raw=b"",
+                mode="release",
+                root=root,
+                run_text=_mock_runner(
+                    {
+                        ("cc", "--version"): "cc 13.2.0",
+                        ("readelf", "-d"): bad_relf,
+                        ("ldd", str(fake_bin)): bad_ldd,
+                    }
+                ),
+            )
+            assert expected_err in err, f"{label}: expected {expected_err!r} in {err!r}"
+
+        valid_mac_otool_L = (
+            f"{fake_bin}:\n"
+            "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n"
+        )
+        valid_mac_otool_l = (
+            "Load command 0\n"
+            "      cmd LC_SEGMENT_64\n"
+            "  cmdsize 72\n"
+            "Load command 1\n"
+            "      cmd LC_LOAD_DYLIB\n"
+            "  cmdsize 56\n"
+            "     name /usr/lib/libSystem.B.dylib (offset 24)\n"
+        )
+        _, mac_links = _inspect_platform_dynamic_links(
+            plat="macos-arm64",
+            binary_path=fake_bin,
+            raw=b"",
+            mode="release",
+            root=root,
+            run_text=_mock_runner(
+                {
+                    ("cc", "--version"): "Apple clang version 16.0.0",
+                    ("otool", "-L"): valid_mac_otool_L,
+                    ("otool", "-l"): valid_mac_otool_l,
+                }
+            ),
+        )
+        assert mac_links["dynamic_linker_check"] == "otool-L+otool-l"
+        assert mac_links["dynamic_imports"] == ["/usr/lib/libSystem.B.dylib"]
+        assert mac_links["rpaths"] == []
+        assert mac_links["unexpected_dynamic_imports"] == []
+
+        for label, bad_L, bad_l, expected_err in (
+            (
+                "macos_lc_rpath",
+                valid_mac_otool_L,
+                valid_mac_otool_l
+                + "Load command 2\n          cmd LC_RPATH\n      cmdsize 32\n"
+                + "         path /opt/homebrew/lib (offset 12)\n",
+                "LC_RPATH",
+            ),
+            (
+                "macos_homebrew_dylib",
+                valid_mac_otool_L
+                + "\t/opt/homebrew/opt/foo/lib/libfoo.1.dylib (compatibility version 1.0.0, current version 1.0.0)\n",
+                valid_mac_otool_l,
+                "unexpected non-system macOS dynamic libraries",
+            ),
+            (
+                "macos_at_rpath_dylib",
+                valid_mac_otool_L
+                + "\t@rpath/libbar.dylib (compatibility version 1.0.0, current version 1.0.0)\n",
+                valid_mac_otool_l,
+                "unexpected non-system macOS dynamic libraries",
+            ),
+            (
+                "macos_usr_local_dylib",
+                valid_mac_otool_L
+                + "\t/usr/local/lib/libbaz.dylib (compatibility version 1.0.0, current version 1.0.0)\n",
+                valid_mac_otool_l,
+                "unexpected non-system macOS dynamic libraries",
+            ),
+            (
+                "macos_otool_l_empty",
+                valid_mac_otool_L,
+                "",
+                "otool -l load-command inspection failed",
+            ),
+            (
+                "macos_tinycc",
+                valid_mac_otool_L
+                + "\t/usr/local/lib/libtcc.dylib (compatibility version 1.0.0, current version 1.0.0)\n",
+                valid_mac_otool_l,
+                "TinyCC",
+            ),
+        ):
+            err = _expect_system_exit(
+                _inspect_platform_dynamic_links,
+                plat="macos-arm64",
+                binary_path=fake_bin,
+                raw=b"",
+                mode="release",
+                root=root,
+                run_text=_mock_runner(
+                    {
+                        ("cc", "--version"): "Apple clang version 16.0.0",
+                        ("otool", "-L"): bad_L,
+                        ("otool", "-l"): bad_l,
+                    }
+                ),
+            )
+            assert expected_err in err, f"{label}: expected {expected_err!r} in {err!r}"
+
+        # Windows dynamic CRT API Set classifier (N1)
+        for bad_crt_dll in (
+            "ucrtbase.dll",
+            "VCRUNTIME140.dll",
+            "msvcr120.dll",
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            "API-MS-WIN-CRT-STDIO-L1-1-0.DLL",
+        ):
+            assert is_windows_dynamic_crt_import(bad_crt_dll), bad_crt_dll
+        for ok_sys_dll in (
+            "KERNEL32.dll",
+            "ADVAPI32.dll",
+            "bcrypt.dll",
+            "api-ms-win-core-synch-l1-2-0.dll",
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+        ):
+            assert not is_windows_dynamic_crt_import(ok_sys_dll), ok_sys_dll
 
 
 def main(argv: list[str] | None = None) -> int:

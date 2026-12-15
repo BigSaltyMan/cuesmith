@@ -56,6 +56,9 @@ from build_cli import (  # noqa: E402
     _parse_pe_imports,
     git_build_identity,
     inspect_native_binary_header,
+    is_allowed_linux_dynamic_import,
+    is_allowed_macos_dynamic_import,
+    is_windows_dynamic_crt_import,
 )
 from legal_manifest import (  # noqa: E402
     APACHE_LICENSE_SHA256,
@@ -67,6 +70,10 @@ from legal_manifest import (  # noqa: E402
     load_validated_license_bytes,
     validate_release_provenance,
     verify_notice_bytes,
+)
+from release_audit import (  # noqa: E402
+    safe_extract_tar,
+    safe_extract_zip,
 )
 
 EDITOR_LSP_FILES: tuple[str, ...] = (
@@ -908,34 +915,54 @@ def _validate_link_inputs(data: dict[str, Any], label: str) -> None:
     ):
         raise SystemExit(f"{label}: TinyCC dependency is present or unverified")
 
+    for empty_list_key in (
+        "rpaths",
+        "unresolved_dynamic_imports",
+        "unexpected_dynamic_imports",
+    ):
+        val = link.get(empty_list_key)
+        if not isinstance(val, list) or len(val) != 0:
+            raise SystemExit(
+                f"{label}: {empty_list_key!r} must be an empty list (got {val!r})"
+            )
+
     if platform_name == "windows-x86_64":
         expected = {
             "io_native.obj": ["LIBCMT"],
             "__moonbit_link_core__/cuesmith.obj": ["LIBCMT"],
         }
+        if link.get("dynamic_linker_check") != "pe-imports+msvc-defaultlib":
+            raise SystemExit(f"{label}: missing Windows dynamic_linker_check")
         if link.get("crt_mode") != "msvc-static-libcmt (/MT)":
             raise SystemExit(f"{label}: expected MSVC /MT")
         if link.get("msvc_defaultlibs") != expected:
             raise SystemExit(f"{label}: invalid MSVC object evidence")
         if "kernel32.dll" not in {name.lower() for name in imports}:
             raise SystemExit(f"{label}: missing Windows system imports")
-        if any(
-            re.match(r"(?i)^(?:ucrtbase|vcruntime\d+.*|msvcr\d+.*)\.dll$", name)
-            for name in imports
-        ):
+        if any(is_windows_dynamic_crt_import(name) for name in imports):
             raise SystemExit(f"{label}: dynamic CRT conflicts with /MT evidence")
 
     elif platform_name in ("linux-x86_64", "linux-arm64"):
+        if link.get("dynamic_linker_check") != "readelf+ldd":
+            raise SystemExit(f"{label}: missing Linux readelf+ldd dynamic_linker_check")
         if link.get("crt_mode") != "system-dynamic-libc":
             raise SystemExit(f"{label}: unexpected Linux CRT mode")
         if not any(name.startswith("libc.so") for name in imports):
             raise SystemExit(f"{label}: missing Linux libc dependency")
+        non_sys = [name for name in imports if not is_allowed_linux_dynamic_import(name)]
+        if non_sys:
+            raise SystemExit(f"{label}: unexpected non-system Linux imports: {non_sys}")
 
     elif platform_name == "macos-arm64":
+        if link.get("dynamic_linker_check") != "otool-L+otool-l":
+            raise SystemExit(f"{label}: missing macOS otool-L+otool-l dynamic_linker_check")
         if link.get("crt_mode") != "system-dynamic-libSystem":
             raise SystemExit(f"{label}: unexpected macOS CRT mode")
         if not any("libSystem" in name for name in imports):
             raise SystemExit(f"{label}: missing macOS libSystem dependency")
+        non_sys = [name for name in imports if not is_allowed_macos_dynamic_import(name)]
+        if non_sys:
+            raise SystemExit(f"{label}: unexpected non-system macOS imports: {non_sys}")
 
     else:
         raise SystemExit(f"{label}: unsupported link platform")
@@ -1499,7 +1526,406 @@ def verify_release_dir(
         "verified_archives": sorted(sum_map),
         "version": expected_version,
         "commit": next(iter(commits)),
+        "sha256_map": sum_map,
     }
+
+
+def _build_isolated_smoke_env(work_dir: Path) -> dict[str, str]:
+    """Build a minimal isolated environment stripped of MoonBit/build/linker paths."""
+    home_dir = work_dir / "home"
+    tmp_dir = work_dir / "tmp"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    if os.name == "nt":
+        env: dict[str, str] = {}
+        for key in (
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "SYSTEMDRIVE",
+            "PATHEXT",
+            "OS",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+        ):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+        sys_root = env.get("SYSTEMROOT") or env.get("WINDIR") or r"C:\Windows"
+        env["SYSTEMROOT"] = sys_root
+        env["PATH"] = f"{sys_root}\\System32;{sys_root}"
+        env["TEMP"] = str(tmp_dir)
+        env["TMP"] = str(tmp_dir)
+        env["USERPROFILE"] = str(home_dir)
+        return env
+
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(home_dir),
+        "TMPDIR": str(tmp_dir),
+        "LC_ALL": "C",
+    }
+
+
+def _encode_lsp_frame(payload: dict[str, Any]) -> bytes:
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+
+
+def _decode_lsp_frames(raw: bytes) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    pos = 0
+    total = len(raw)
+    while pos < total:
+        sep = raw.find(b"\r\n\r\n", pos)
+        if sep == -1:
+            raise SystemExit(f"truncated LSP header in smoke output: {raw[pos:pos+120]!r}")
+        header_block = raw[pos:sep].decode("ascii", errors="replace")
+        content_len: int | None = None
+        for line in header_block.split("\r\n"):
+            if line.lower().startswith("content-length:"):
+                content_len = int(line.split(":", 1)[1].strip())
+        if content_len is None or content_len < 0:
+            raise SystemExit(f"missing Content-Length in LSP smoke output: {header_block!r}")
+        body_start = sep + 4
+        body_end = body_start + content_len
+        if body_end > total:
+            raise SystemExit(
+                f"truncated LSP body in smoke output: need {content_len} bytes, have {total - body_start}"
+            )
+        messages.append(json.loads(raw[body_start:body_end].decode("utf-8")))
+        pos = body_end
+    return messages
+
+
+def smoke_extracted_cli_archive(
+    archive_path: Path,
+    *,
+    expected_version: str,
+    expected_notice_bytes: bytes | None = None,
+    expected_sha256: str | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Verify, safely extract, and smoke-test a packaged CLI release archive in isolation."""
+    validate_regular_file(archive_path, label=archive_path.name)
+    if expected_sha256 is not None:
+        actual_sha, _ = sha256_file(archive_path)
+        if actual_sha != expected_sha256:
+            raise SystemExit(
+                f"archive {archive_path.name} SHA-256 mismatch before smoke: "
+                f"expected {expected_sha256}, got {actual_sha}"
+            )
+
+    insp = verify_archive_safety_and_layout(
+        archive_path,
+        expected_version=expected_version,
+        expected_notice_bytes=expected_notice_bytes,
+    )
+    if insp.get("kind") != "cli":
+        raise SystemExit(
+            f"smoke_extracted_cli_archive requires a CLI archive, got {archive_path.name!r}"
+        )
+
+    arc_plat = str(insp["platform"])
+    host_plat = detect_host_platform()
+    if arc_plat != host_plat:
+        raise SystemExit(
+            f"refusing to execute non-host CLI archive {archive_path.name!r} "
+            f"(archive platform {arc_plat!r} != host {host_plat!r})"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="cuesmith_smoke_cli_") as td:
+        tmp_path = Path(td)
+        extract_dir = tmp_path / "extract"
+        work_dir = tmp_path / "work"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            if archive_path.name.endswith(".zip"):
+                safe_extract_zip(archive_path, extract_dir, preserve_mode=True)
+            else:
+                safe_extract_tar(
+                    archive_path.read_bytes(),
+                    extract_dir,
+                    label=archive_path.name,
+                    preserve_mode=True,
+                    tar_mode="r:gz",
+                )
+        except Exception as exc:
+            raise SystemExit(
+                f"safe extraction failed for {archive_path.name}: {exc}"
+            ) from exc
+
+        top_dir = f"cuesmith-v{expected_version}-{arc_plat}"
+        bin_path = (extract_dir / top_dir / binary_name_for_platform(arc_plat)).resolve()
+        validate_regular_file(bin_path, label="extracted CLI binary")
+
+        actual_bin_sha, _ = sha256_file(bin_path)
+        if actual_bin_sha != insp["binary_sha256"]:
+            raise SystemExit(
+                f"extracted binary SHA-256 mismatch for {archive_path.name}"
+            )
+
+        if os.name == "posix":
+            mode_bits = stat.S_IMODE(bin_path.stat().st_mode)
+            if (mode_bits & 0o111) != 0o111:
+                raise SystemExit(
+                    f"extracted Unix binary {bin_path.name} lacks executable permission bits "
+                    f"(mode={oct(mode_bits)}; refusing to mask with chmod)"
+                )
+
+        smoke_env = _build_isolated_smoke_env(work_dir)
+
+        def _run_smoke(args: list[str], *, stdin_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+            try:
+                return subprocess.run(
+                    [str(bin_path), *args],
+                    input=stdin_bytes,
+                    cwd=str(work_dir),
+                    env=smoke_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise SystemExit(
+                    f"extracted CLI smoke command {args!r} timed out after {timeout}s"
+                ) from exc
+
+        passed_checks: list[str] = []
+
+        # 1. version
+        p_ver = _run_smoke(["version"])
+        expected_ver_bytes = f"cuesmith {expected_version}\n".encode("utf-8")
+        if p_ver.returncode != 0 or p_ver.stdout != expected_ver_bytes or p_ver.stderr != b"":
+            raise SystemExit(
+                f"extracted CLI `version` smoke failed: rc={p_ver.returncode}, "
+                f"stdout={p_ver.stdout!r}, stderr={p_ver.stderr!r}"
+            )
+        passed_checks.append("version")
+
+        # 2. eval -
+        p_eval = _run_smoke(["eval", "-"], stdin_bytes=b"a: 1\nb: a + 2\n")
+        if p_eval.returncode != 0 or p_eval.stderr != b"" or b"b: 3" not in p_eval.stdout:
+            raise SystemExit(
+                f"extracted CLI `eval -` smoke failed: rc={p_eval.returncode}, "
+                f"stdout={p_eval.stdout!r}, stderr={p_eval.stderr!r}"
+            )
+        passed_checks.append("eval")
+
+        # 3. export -
+        p_exp = _run_smoke(["export", "-"], stdin_bytes=b"a: 1\nb: a + 2\n")
+        if p_exp.returncode != 0 or p_exp.stderr != b"":
+            raise SystemExit(
+                f"extracted CLI `export -` smoke failed: rc={p_exp.returncode}, stderr={p_exp.stderr!r}"
+            )
+        try:
+            exp_obj = json.loads(p_exp.stdout.decode("utf-8"))
+        except Exception as exc:
+            raise SystemExit(f"extracted CLI `export -` produced invalid JSON: {exc}") from exc
+        if exp_obj != {"a": 1, "b": 3}:
+            raise SystemExit(f"extracted CLI `export -` mismatch: {exp_obj!r}")
+        passed_checks.append("export")
+
+        # 4. vet positive & negative
+        (work_dir / "schema.cue").write_text("port: int & >=1 & <=65535\n", encoding="utf-8", newline="\n")
+        (work_dir / "valid.json").write_text('{"port": 8080}\n', encoding="utf-8", newline="\n")
+        (work_dir / "invalid.json").write_text('{"port": 99999}\n', encoding="utf-8", newline="\n")
+
+        p_vet_ok = _run_smoke(["vet", "schema.cue", "valid.json"])
+        if p_vet_ok.returncode != 0 or p_vet_ok.stderr != b"":
+            raise SystemExit(
+                f"extracted CLI `vet` positive smoke failed: rc={p_vet_ok.returncode}, stderr={p_vet_ok.stderr!r}"
+            )
+        p_vet_bad = _run_smoke(["vet", "schema.cue", "invalid.json"])
+        if p_vet_bad.returncode != 1 or not (p_vet_bad.stderr or p_vet_bad.stdout):
+            raise SystemExit(
+                f"extracted CLI `vet` negative smoke failed: rc={p_vet_bad.returncode}, "
+                f"stdout={p_vet_bad.stdout!r}, stderr={p_vet_bad.stderr!r}"
+            )
+        passed_checks.extend(["vet_valid", "vet_invalid"])
+
+        # 5. fmt -
+        p_fmt = _run_smoke(["fmt", "-"], stdin_bytes=b"x:1+2\n")
+        if p_fmt.returncode != 0 or p_fmt.stderr != b"" or p_fmt.stdout != b"x: 1 + 2\n":
+            raise SystemExit(
+                f"extracted CLI `fmt -` smoke failed: rc={p_fmt.returncode}, "
+                f"stdout={p_fmt.stdout!r}, stderr={p_fmt.stderr!r}"
+            )
+        passed_checks.append("fmt")
+
+        # 6. lsp initialize / shutdown / exit + serverInfo.version
+        lsp_input = b"".join(
+            (
+                _encode_lsp_frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                _encode_lsp_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+                _encode_lsp_frame({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None}),
+                _encode_lsp_frame({"jsonrpc": "2.0", "method": "exit", "params": None}),
+            )
+        )
+        p_lsp = _run_smoke(["lsp"], stdin_bytes=lsp_input)
+        if p_lsp.returncode != 0:
+            raise SystemExit(
+                f"extracted CLI `lsp` smoke failed: rc={p_lsp.returncode}, stderr={p_lsp.stderr!r}"
+            )
+        lsp_msgs = _decode_lsp_frames(p_lsp.stdout)
+        by_id = {m.get("id"): m for m in lsp_msgs if "id" in m}
+        init_msg = by_id.get(1)
+        shut_msg = by_id.get(2)
+        if (
+            not isinstance(init_msg, dict)
+            or "error" in init_msg
+            or not isinstance(init_msg.get("result"), dict)
+        ):
+            raise SystemExit(f"extracted CLI `lsp` missing valid initialize result: {lsp_msgs!r}")
+        init_res = init_msg["result"]
+        caps = init_res.get("capabilities")
+        if not isinstance(caps, dict) or caps.get("hoverProvider") is not True:
+            raise SystemExit(
+                f"extracted CLI `lsp` capabilities missing hoverProvider: {caps!r}"
+            )
+        srv_info = init_res.get("serverInfo")
+        if (
+            not isinstance(srv_info, dict)
+            or srv_info.get("name") != "cuesmith-lsp"
+            or srv_info.get("version") != expected_version
+        ):
+            raise SystemExit(
+                f"extracted CLI `lsp` serverInfo mismatch: expected version {expected_version!r}, got {srv_info!r}"
+            )
+        if (
+            not isinstance(shut_msg, dict)
+            or shut_msg.get("id") != 2
+            or "error" in shut_msg
+            or "result" not in shut_msg
+            or shut_msg["result"] is not None
+        ):
+            raise SystemExit(f"extracted CLI `lsp` shutdown failed: {shut_msg!r}")
+        passed_checks.append("lsp")
+
+        # 7. invalid input (clean exit code 1, no crash)
+        p_inv = _run_smoke(["eval", "-"], stdin_bytes=b"a: { invalid\n")
+        if p_inv.returncode != 1 or not p_inv.stderr:
+            raise SystemExit(
+                f"extracted CLI invalid-input smoke failed: rc={p_inv.returncode}, "
+                f"stdout={p_inv.stdout!r}, stderr={p_inv.stderr!r}"
+            )
+        passed_checks.append("invalid_input")
+
+        # 8. diff-schema SARIF driver.version parity
+        (work_dir / "old.cue").write_text("a: int\n", encoding="utf-8", newline="\n")
+        (work_dir / "new.cue").write_text("a: int\n", encoding="utf-8", newline="\n")
+        p_sarif = _run_smoke(["diff-schema", "--format", "sarif", "old.cue", "new.cue"])
+        if p_sarif.returncode != 0 or p_sarif.stderr != b"":
+            raise SystemExit(
+                f"extracted CLI `diff-schema --format sarif` smoke failed: rc={p_sarif.returncode}, stderr={p_sarif.stderr!r}"
+            )
+        try:
+            sarif_doc = json.loads(p_sarif.stdout.decode("utf-8"))
+            driver = sarif_doc["runs"][0]["tool"]["driver"]
+        except Exception as exc:
+            raise SystemExit(f"extracted CLI SARIF output invalid: {exc}") from exc
+        if driver.get("name") != "CueSmith" or driver.get("version") != expected_version:
+            raise SystemExit(
+                f"extracted CLI SARIF driver version mismatch: expected {expected_version!r}, got {driver!r}"
+            )
+        passed_checks.append("diff_schema_sarif")
+
+        return {
+            "archive": archive_path.name,
+            "platform": arc_plat,
+            "version": expected_version,
+            "binary_sha256": actual_bin_sha,
+            "checks": passed_checks,
+        }
+
+
+def smoke_extracted_web_ide_archive(
+    archive_path: Path,
+    *,
+    root: Path,
+    expected_version: str,
+    expected_notice_bytes: bytes | None = None,
+    expected_sha256: str | None = None,
+    expected_commit: str | None = None,
+    timeout: float = 180.0,
+) -> dict[str, Any]:
+    """Verify, safely extract, and run test_studio.py against the extracted Web IDE archive."""
+    validate_regular_file(archive_path, label=archive_path.name)
+    if expected_sha256 is not None:
+        actual_sha, _ = sha256_file(archive_path)
+        if actual_sha != expected_sha256:
+            raise SystemExit(
+                f"web-ide archive {archive_path.name} SHA-256 mismatch before smoke: "
+                f"expected {expected_sha256}, got {actual_sha}"
+            )
+
+    insp = verify_archive_safety_and_layout(
+        archive_path,
+        expected_version=expected_version,
+        expected_notice_bytes=expected_notice_bytes,
+    )
+    if insp.get("kind") != "web-ide":
+        raise SystemExit(
+            f"smoke_extracted_web_ide_archive requires a web-ide archive, got {archive_path.name!r}"
+        )
+    if expected_commit is not None and insp.get("commit") != expected_commit:
+        raise SystemExit(
+            f"web-ide archive {archive_path.name} commit {insp.get('commit')!r} != expected {expected_commit!r}"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="cuesmith_smoke_web_ide_") as td:
+        extract_dir = Path(td) / "extract"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            safe_extract_tar(
+                archive_path.read_bytes(),
+                extract_dir,
+                label=archive_path.name,
+                preserve_mode=True,
+                tar_mode="r:gz",
+            )
+        except Exception as exc:
+            raise SystemExit(
+                f"safe extraction failed for {archive_path.name}: {exc}"
+            ) from exc
+
+        bundle_dir = (extract_dir / f"cuesmith-v{expected_version}-web-ide").resolve()
+        if not bundle_dir.is_dir():
+            raise SystemExit(
+                f"extracted web-ide bundle directory missing: {bundle_dir}"
+            )
+
+        test_script = root / "scripts" / "test_studio.py"
+        validate_regular_file(test_script, label="scripts/test_studio.py")
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(test_script), "--bundle-dir", str(bundle_dir)],
+                cwd=str(root),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit(
+                f"extracted web-ide test_studio.py timed out after {timeout}s"
+            ) from exc
+
+        if proc.returncode != 0:
+            raise SystemExit(
+                f"extracted web-ide test_studio.py failed ({proc.returncode}):\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+
+        return {
+            "archive": archive_path.name,
+            "version": expected_version,
+            "commit": insp["commit"],
+            "test_studio_passed": True,
+        }
 
 
 def _expect_exit(fn, *args, **kwargs) -> str:
@@ -1613,7 +2039,11 @@ def run_self_tests() -> None:
             if platform_name == "windows-x86_64":
                 return {
                     "crt_mode": "msvc-static-libcmt (/MT)",
+                    "dynamic_linker_check": "pe-imports+msvc-defaultlib",
                     "dynamic_imports": ["KERNEL32.dll"],
+                    "rpaths": [],
+                    "unresolved_dynamic_imports": [],
+                    "unexpected_dynamic_imports": [],
                     "tinycc_dynamic_dependency": False,
                     "msvc_defaultlibs": {
                         "io_native.obj": ["LIBCMT"],
@@ -1622,14 +2052,20 @@ def run_self_tests() -> None:
                 }
             if platform_name == "macos-arm64":
                 crt = "system-dynamic-libSystem"
+                linker_check = "otool-L+otool-l"
                 imports = ["/usr/lib/libSystem.B.dylib"]
             else:
                 crt = "system-dynamic-libc"
+                linker_check = "readelf+ldd"
                 imports = ["libc.so.6"]
 
             return {
                 "crt_mode": crt,
+                "dynamic_linker_check": linker_check,
                 "dynamic_imports": imports,
+                "rpaths": [],
+                "unresolved_dynamic_imports": [],
+                "unexpected_dynamic_imports": [],
                 "tinycc_dynamic_dependency": False,
                 "msvc_defaultlibs": {},
             }
@@ -2313,6 +2749,307 @@ def run_self_tests() -> None:
         if sym_out is not None:
             _expect_exit(validate_dir_path, sym_out)
 
+        # 9. Hardened _validate_link_inputs negative tests (Linux & macOS rpaths/non-system/unresolved)
+        for plat_name, mutate_link, expected_substr in (
+            (
+                "linux-x86_64",
+                lambda li: li.__setitem__("rpaths", ["/home/runner/lib"]),
+                "rpaths",
+            ),
+            (
+                "linux-x86_64",
+                lambda li: li.__setitem__("unresolved_dynamic_imports", ["libfoo.so.1"]),
+                "unresolved_dynamic_imports",
+            ),
+            (
+                "linux-x86_64",
+                lambda li: li.__setitem__("unexpected_dynamic_imports", ["libfoo.so.1"]),
+                "unexpected_dynamic_imports",
+            ),
+            (
+                "linux-x86_64",
+                lambda li: li.__setitem__("dynamic_imports", ["libc.so.6", "libfoo.so.1"]),
+                "unexpected non-system Linux imports",
+            ),
+            (
+                "linux-x86_64",
+                lambda li: li.__setitem__("dynamic_linker_check", "readelf-only"),
+                "readelf+ldd",
+            ),
+            (
+                "macos-arm64",
+                lambda li: li.__setitem__("rpaths", ["/opt/homebrew/lib"]),
+                "rpaths",
+            ),
+            (
+                "macos-arm64",
+                lambda li: li.__setitem__(
+                    "dynamic_imports",
+                    ["/opt/homebrew/lib/libfoo.dylib", "/usr/lib/libSystem.B.dylib"],
+                ),
+                "unexpected non-system macOS imports",
+            ),
+            (
+                "macos-arm64",
+                lambda li: li.__setitem__(
+                    "dynamic_imports",
+                    ["/usr/lib/libSystem.B.dylib", "@rpath/libbar.dylib"],
+                ),
+                "unexpected non-system macOS imports",
+            ),
+            (
+                "macos-arm64",
+                lambda li: li.__setitem__("dynamic_linker_check", "otool-L-only"),
+                "otool-L+otool-l",
+            ),
+            (
+                "windows-x86_64",
+                lambda li: li.__setitem__(
+                    "dynamic_imports",
+                    ["KERNEL32.dll", "api-ms-win-crt-runtime-l1-1-0.dll"],
+                ),
+                "dynamic CRT conflicts with /MT",
+            ),
+            (
+                "windows-x86_64",
+                lambda li: li.__setitem__(
+                    "dynamic_imports",
+                    ["KERNEL32.dll", "api-ms-win-crt-stdio-l1-1-0.dll"],
+                ),
+                "dynamic CRT conflicts with /MT",
+            ),
+        ):
+            bad_rec = {
+                "platform": plat_name,
+                "c_compiler": "test-cc",
+                "link_inputs": _fake_links(plat_name),
+            }
+            mutate_link(bad_rec["link_inputs"])
+            err = _expect_exit(_validate_link_inputs, bad_rec, f"test_{plat_name}")
+            assert expected_substr in err, f"expected {expected_substr!r} in {err!r}"
+
+        # Non-CRT Windows API Set system DLL remains permitted
+        ok_win_apiset = {
+            "platform": "windows-x86_64",
+            "c_compiler": "test-cc",
+            "link_inputs": _fake_links("windows-x86_64"),
+        }
+        ok_win_apiset["link_inputs"]["dynamic_imports"] = [
+            "KERNEL32.dll",
+            "api-ms-win-core-synch-l1-2-0.dll",
+        ]
+        _validate_link_inputs(ok_win_apiset, "test_windows_apiset_ok")
+
+        # 10. Isolated smoke environment strips MoonBit/build/linker variables
+        smoke_env_dir = tmp / "smoke_env_check"
+        smoke_env_dir.mkdir()
+        import unittest.mock
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {
+                "MOON_HOME": "/fake/.moon",
+                "LD_LIBRARY_PATH": "/fake/lib",
+                "DYLD_LIBRARY_PATH": "/fake/dylib",
+                "CUESMITH_BIN": "/fake/cuesmith",
+                "PATH": "/fake/.moon/bin:/fake/_build/bin:/usr/bin",
+            },
+            clear=False,
+        ):
+            clean_env = _build_isolated_smoke_env(smoke_env_dir)
+        for forbidden_key in ("MOON_HOME", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "CUESMITH_BIN"):
+            assert forbidden_key not in clean_env, f"{forbidden_key} leaked into smoke env"
+        assert ".moon" not in clean_env.get("PATH", ""), clean_env
+        assert "_build" not in clean_env.get("PATH", ""), clean_env
+
+        # 11. Extracted CLI archive smoke tests (cross-platform block, SHA mismatch, bad mode, mocked pass/fail)
+        host_plat = detect_host_platform()
+        other_plat = "macos-arm64" if host_plat != "macos-arm64" else "linux-x86_64"
+        other_arc = merged_dir / archive_name_for("0.1.0", other_plat)
+        cross_err = _expect_exit(
+            smoke_extracted_cli_archive,
+            other_arc,
+            expected_version="0.1.0",
+            expected_notice_bytes=notice_bytes,
+        )
+        assert "non-host CLI archive" in cross_err, cross_err
+
+        host_arc = merged_dir / archive_name_for("0.1.0", host_plat)
+        sha_err = _expect_exit(
+            smoke_extracted_cli_archive,
+            host_arc,
+            expected_version="0.1.0",
+            expected_notice_bytes=notice_bytes,
+            expected_sha256="0" * 64,
+        )
+        assert "SHA-256 mismatch" in sha_err, sha_err
+
+        # Non-executable Unix binary mode in tar.gz rejected (never masked with chmod)
+        bad_mode_lin = tmp / "cuesmith-v0.1.0-linux-x86_64.tar.gz"
+        with tarfile.open(merged_dir / "cuesmith-v0.1.0-linux-x86_64.tar.gz", "r:gz") as tf_in:
+            bad_mode_entries: list[tuple[str, bytes | None, int]] = []
+            for m in tf_in.getmembers():
+                if m.isdir():
+                    bad_mode_entries.append((m.name + "/", None, 0o755))
+                else:
+                    fp = tf_in.extractfile(m)
+                    assert fp is not None
+                    mode_val = 0o644
+                    bad_mode_entries.append((m.name, fp.read(), mode_val))
+        bad_mode_lin.write_bytes(build_deterministic_targz_bytes(bad_mode_entries))
+        bad_mode_err = _expect_exit(
+            verify_archive_safety_and_layout,
+            bad_mode_lin,
+            expected_version="0.1.0",
+            expected_notice_bytes=notice_bytes,
+        )
+        assert "expected 0o755" in bad_mode_err, bad_mode_err
+
+        def _make_mock_cli_subprocess(fault: str | None = None):
+            def _fake_run(argv, **kwargs):
+                sub = argv[1]
+                stdin_b = kwargs.get("input") or b""
+                if sub == "version":
+                    out = b"cuesmith 9.9.9\n" if fault == "bad_version" else b"cuesmith 0.1.0\n"
+                    return subprocess.CompletedProcess(argv, 0, out, b"")
+                if sub == "eval":
+                    if b"invalid" in stdin_b:
+                        rc = 0 if fault == "invalid_passes" else 1
+                        return subprocess.CompletedProcess(argv, rc, b"", b"parse error\n")
+                    rc = 1 if fault == "eval_fails" else 0
+                    return subprocess.CompletedProcess(argv, rc, b"a: 1\nb: 3\n", b"")
+                if sub == "export":
+                    return subprocess.CompletedProcess(argv, 0, b'{"a":1,"b":3}\n', b"")
+                if sub == "vet":
+                    if "invalid.json" in argv:
+                        rc = 0 if fault == "vet_invalid_passes" else 1
+                        return subprocess.CompletedProcess(argv, rc, b"", b"port: invalid\n")
+                    return subprocess.CompletedProcess(argv, 0, b"", b"")
+                if sub == "fmt":
+                    return subprocess.CompletedProcess(argv, 0, b"x: 1 + 2\n", b"")
+                if sub == "lsp":
+                    lsp_ver = "9.9.9" if fault == "bad_lsp_version" else "0.1.0"
+                    init_obj: dict[str, Any] = {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "capabilities": {"hoverProvider": True},
+                            "serverInfo": {"name": "cuesmith-lsp", "version": lsp_ver},
+                        },
+                    }
+                    if fault == "init_has_error":
+                        init_obj["error"] = {"code": -32603, "message": "boom"}
+                    if fault == "shutdown_missing_result":
+                        shut_obj: dict[str, Any] = {"jsonrpc": "2.0", "id": 2}
+                    elif fault == "shutdown_bad_result_type":
+                        shut_obj = {"jsonrpc": "2.0", "id": 2, "result": {}}
+                    else:
+                        shut_obj = {"jsonrpc": "2.0", "id": 2, "result": None}
+                    frames = _encode_lsp_frame(init_obj) + _encode_lsp_frame(shut_obj)
+                    return subprocess.CompletedProcess(argv, 0, frames, b"")
+                if sub == "diff-schema":
+                    sarif_ver = "9.9.9" if fault == "bad_sarif_version" else "0.1.0"
+                    sarif_payload = json.dumps(
+                        {"runs": [{"tool": {"driver": {"name": "CueSmith", "version": sarif_ver}}}]}
+                    ).encode("utf-8")
+                    return subprocess.CompletedProcess(argv, 0, sarif_payload, b"")
+                raise AssertionError(f"unexpected smoke subcommand: {argv}")
+            return _fake_run
+
+        with unittest.mock.patch.object(subprocess, "run", side_effect=_make_mock_cli_subprocess()):
+            smoke_res = smoke_extracted_cli_archive(
+                host_arc,
+                expected_version="0.1.0",
+                expected_notice_bytes=notice_bytes,
+                expected_sha256=sha256_file(host_arc)[0],
+            )
+            assert smoke_res["platform"] == host_plat
+            assert "lsp" in smoke_res["checks"] and "diff_schema_sarif" in smoke_res["checks"]
+
+        for fault_name, expected_err in (
+            ("bad_version", "`version` smoke failed"),
+            ("eval_fails", "`eval -` smoke failed"),
+            ("vet_invalid_passes", "`vet` negative smoke failed"),
+            ("bad_lsp_version", "serverInfo mismatch"),
+            ("init_has_error", "missing valid initialize result"),
+            ("shutdown_missing_result", "shutdown failed"),
+            ("shutdown_bad_result_type", "shutdown failed"),
+            ("invalid_passes", "invalid-input smoke failed"),
+            ("bad_sarif_version", "SARIF driver version mismatch"),
+        ):
+            with unittest.mock.patch.object(
+                subprocess, "run", side_effect=_make_mock_cli_subprocess(fault_name)
+            ):
+                ferr = _expect_exit(
+                    smoke_extracted_cli_archive,
+                    host_arc,
+                    expected_version="0.1.0",
+                    expected_notice_bytes=notice_bytes,
+                )
+                assert expected_err in ferr, f"{fault_name}: expected {expected_err!r} in {ferr!r}"
+
+        # 12. Extracted Web IDE archive smoke tests (pass, tampered asset, test_studio failure)
+        web_arc_path = merged_dir / web_arc_name
+        observed_bundle_dirs: list[str] = []
+
+        def _fake_studio_run(argv, **kwargs):
+            idx = argv.index("--bundle-dir")
+            bdir = Path(argv[idx + 1])
+            assert bdir.is_dir() and (bdir / "index.html").is_file()
+            observed_bundle_dirs.append(str(bdir))
+            return subprocess.CompletedProcess(argv, 0, "ALL STUDIO CHECKS PASSED\n", "")
+
+        with unittest.mock.patch.object(subprocess, "run", side_effect=_fake_studio_run):
+            web_smoke_res = smoke_extracted_web_ide_archive(
+                web_arc_path,
+                root=repo_root(),
+                expected_version="0.1.0",
+                expected_notice_bytes=notice_bytes,
+                expected_sha256=sha256_file(web_arc_path)[0],
+                expected_commit=commit,
+            )
+            assert web_smoke_res["test_studio_passed"] is True
+            assert len(observed_bundle_dirs) == 1
+
+        def _failing_studio_run(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 1, "", "Node ESM failed\n")
+
+        with unittest.mock.patch.object(subprocess, "run", side_effect=_failing_studio_run):
+            wfail_err = _expect_exit(
+                smoke_extracted_web_ide_archive,
+                web_arc_path,
+                root=repo_root(),
+                expected_version="0.1.0",
+                expected_notice_bytes=notice_bytes,
+            )
+            assert "test_studio.py failed" in wfail_err, wfail_err
+
+        tampered_web_arc = tmp / web_arc_name
+        tampered_web_entries = [
+            (e[0], b"// tampered\n", e[2])
+            if e[0] == "cuesmith-v0.1.0-web-ide/cuesmith-studio.js"
+            else e
+            for e in web_entries
+        ]
+        tampered_web_arc.write_bytes(build_deterministic_targz_bytes(tampered_web_entries))
+        wtamp_err = _expect_exit(
+            smoke_extracted_web_ide_archive,
+            tampered_web_arc,
+            root=repo_root(),
+            expected_version="0.1.0",
+            expected_notice_bytes=notice_bytes,
+        )
+        assert "cuesmith-studio.js" in wtamp_err, wtamp_err
+
+        # 13. Invalid CLI smoke flag combinations fail closed
+        assert "--smoke-cli requires --verify-dir" in _expect_exit(main, ["--smoke-cli"])
+        assert "--smoke-cli cannot be combined" in _expect_exit(
+            main, ["--merge-dir", str(merged_dir), "--verify-dir", str(merged_dir), "--smoke-cli"]
+        )
+        assert "--sha256sums requires" in _expect_exit(
+            main, ["--sha256sums", str(merged_dir / "SHA256SUMS")]
+        )
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -2356,6 +3093,29 @@ def main(argv: list[str] | None = None) -> int:
         help="Verify SHA256SUMS, build-info*.json, and archive safety/contents in directory.",
     )
     parser.add_argument(
+        "--smoke-cli",
+        action="store_true",
+        help="When paired with --verify-dir, safely extract and smoke-test the host platform CLI archive.",
+    )
+    parser.add_argument(
+        "--smoke-cli-archive",
+        type=str,
+        default=None,
+        help="Safely extract and smoke-test a single host-platform CLI release archive in isolation.",
+    )
+    parser.add_argument(
+        "--smoke-web-ide-archive",
+        type=str,
+        default=None,
+        help="Safely extract and run scripts/test_studio.py against a Web IDE release archive.",
+    )
+    parser.add_argument(
+        "--sha256sums",
+        type=str,
+        default=None,
+        help="Optional SHA256SUMS file to verify before standalone --smoke-*-archive execution.",
+    )
+    parser.add_argument(
         "--version",
         type=str,
         default=None,
@@ -2393,14 +3153,48 @@ def main(argv: list[str] | None = None) -> int:
     if args.version is not None and args.version != read_moon_mod_version(root):
         raise SystemExit("--version must match moon.mod")
 
-    if args.merge_dir is not None or args.verify_dir is not None:
+    if args.smoke_cli and args.verify_dir is None:
+        raise SystemExit("--smoke-cli requires --verify-dir")
+    if args.smoke_cli and args.merge_dir is not None:
+        raise SystemExit(
+            "--smoke-cli cannot be combined with --merge-dir "
+            "(merged releases span multiple architectures)"
+        )
+    if (
+        args.sha256sums is not None
+        and args.smoke_cli_archive is None
+        and args.smoke_web_ide_archive is None
+    ):
+        raise SystemExit(
+            "--sha256sums requires --smoke-cli-archive or --smoke-web-ide-archive"
+        )
+
+    if (
+        args.merge_dir is not None
+        or args.verify_dir is not None
+        or args.smoke_cli_archive is not None
+        or args.smoke_web_ide_archive is not None
+    ):
+        expected_ver = args.version or read_moon_mod_version(root)
+        expected_commit = args.commit or detect_git_commit(root)
+        expected_notice = _load_expected_notice_bytes(root)
+
+        def _lookup_expected_sha(archive_path: Path) -> str | None:
+            if args.sha256sums is None:
+                return None
+            entries = dict((fname, digest) for digest, fname in parse_sha256sums(Path(args.sha256sums)))
+            if archive_path.name not in entries:
+                raise SystemExit(
+                    f"{args.sha256sums}: missing checksum entry for {archive_path.name!r}"
+                )
+            return entries[archive_path.name]
+
         if args.merge_dir is not None:
             results["merge"] = merge_release_dir(
                 Path(args.merge_dir),
                 root=root,
                 version_override=args.version,
             )
-            expected_ver = args.version or read_moon_mod_version(root)
             expected_archives = {
                 archive_name_for(expected_ver, platform_name)
                 for platform_name in SUPPORTED_PLATFORMS
@@ -2413,11 +3207,49 @@ def main(argv: list[str] | None = None) -> int:
             if set(results["merge"]["platforms"]) != set(SUPPORTED_PLATFORMS):
                 raise SystemExit("release merge requires all four CLI platforms")
         if args.verify_dir is not None:
-            results["verify"] = verify_release_dir(
-                Path(args.verify_dir),
+            vdir = Path(args.verify_dir)
+            v_res = verify_release_dir(
+                vdir,
                 root=root,
                 version_override=args.version,
-                commit_override=args.commit or detect_git_commit(root),
+                commit_override=expected_commit,
+            )
+            sum_map = v_res.pop("sha256_map", {})
+            results["verify"] = v_res
+            if args.smoke_cli:
+                cli_arcs = [
+                    arc
+                    for arc in _list_release_archives(vdir)
+                    if CLI_ARCHIVE_RE.match(arc.name)
+                ]
+                if len(cli_arcs) != 1:
+                    raise SystemExit(
+                        f"--smoke-cli with --verify-dir requires a single native CLI archive, "
+                        f"found {[a.name for a in cli_arcs]}"
+                    )
+                results["smoke_cli"] = smoke_extracted_cli_archive(
+                    cli_arcs[0],
+                    expected_version=expected_ver,
+                    expected_notice_bytes=expected_notice,
+                    expected_sha256=sum_map.get(cli_arcs[0].name),
+                )
+        if args.smoke_cli_archive is not None:
+            arc_p = Path(args.smoke_cli_archive)
+            results["smoke_cli"] = smoke_extracted_cli_archive(
+                arc_p,
+                expected_version=expected_ver,
+                expected_notice_bytes=expected_notice,
+                expected_sha256=_lookup_expected_sha(arc_p),
+            )
+        if args.smoke_web_ide_archive is not None:
+            arc_p = Path(args.smoke_web_ide_archive)
+            results["smoke_web_ide"] = smoke_extracted_web_ide_archive(
+                arc_p,
+                root=root,
+                expected_version=expected_ver,
+                expected_notice_bytes=expected_notice,
+                expected_sha256=_lookup_expected_sha(arc_p),
+                expected_commit=expected_commit,
             )
         if args.as_json:
             print(json.dumps(results, indent=2, sort_keys=True))
@@ -2434,6 +3266,15 @@ def main(argv: list[str] | None = None) -> int:
                     f"VERIFIED {len(v['verified_archives'])} archives "
                     f"(version={v['version']}, commit={v['commit']})"
                 )
+            if "smoke_cli" in results:
+                s = results["smoke_cli"]
+                print(
+                    f"SMOKED CLI {s['archive']} ({s['platform']}, "
+                    f"{len(s['checks'])} checks passed)"
+                )
+            if "smoke_web_ide" in results:
+                w = results["smoke_web_ide"]
+                print(f"SMOKED WEB IDE {w['archive']} (commit={w['commit']})")
         return 0
 
     packaging_commit = args.commit or detect_git_commit(root)

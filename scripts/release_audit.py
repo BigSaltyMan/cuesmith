@@ -23,6 +23,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import unittest.mock
 import urllib.request
 import warnings
 import zipfile
@@ -549,13 +550,15 @@ def safe_extract_tar(
     *,
     res: AuditSectionResult | None = None,
     label: str = "git archive HEAD",
+    preserve_mode: bool = False,
+    tar_mode: str = "r:",
 ) -> list[str]:
     """Extract only regular files from a TAR archive, rejecting unsafe paths, collisions, and non-regulars."""
     dest_resolved = dest.resolve()
     extracted_files: list[str] = []
     rejected_paths: set[str] = set()
     tracker = _ArchivePathTracker()
-    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode=tar_mode) as tf:
         for member in tf.getmembers():
             raw_name = member.name
             is_dir = member.isdir()
@@ -620,6 +623,8 @@ def safe_extract_tar(
                     raise ValueError(msg)
                 with src, open(target, "wb") as out:
                     out.write(src.read())
+                    if preserve_mode and os.name == "posix":
+                        os.fchmod(out.fileno(), stat.S_IMODE(member.mode) & 0o777)
                 extracted_files.append(rel)
             else:
                 msg = (
@@ -825,7 +830,12 @@ def inspect_zip_regular_files(
     return sorted(p for p in regular_files if p not in rejected_paths)
 
 
-def safe_extract_zip(zip_path: Path, dest: Path) -> list[str]:
+def safe_extract_zip(
+    zip_path: Path,
+    dest: Path,
+    *,
+    preserve_mode: bool = False,
+) -> list[str]:
     """Extract only regular files from a ZIP archive, rejecting unsafe paths, collisions & non-regulars."""
     dest_resolved = dest.resolve()
     extracted_files: list[str] = []
@@ -887,6 +897,10 @@ def safe_extract_zip(zip_path: Path, dest: Path) -> list[str]:
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src, open(target, "wb") as out:
                 out.write(src.read())
+                if preserve_mode and os.name == "posix":
+                    file_perm = stat.S_IMODE(unix_mode) & 0o777
+                    if file_perm != 0:
+                        os.fchmod(out.fileno(), file_perm)
             extracted_files.append(rel)
     return sorted(extracted_files)
 
@@ -1047,8 +1061,15 @@ def _verify_legal_payloads(
                 res.fail(meta_err)
 
 
-def _synthetic_legal_file_bytes(rel: str) -> bytes:
+def _synthetic_legal_file_bytes(rel: str, *, version: str | None = None) -> bytes:
     real_root = repo_root()
+    eff_ver = version or read_release_version(real_root)
+    if rel == "moon.mod":
+        return (
+            f'name = "{EXPECTED_MODULE_NAME}"\n'
+            f'version = "{eff_ver}"\n'
+            f'license = "{EXPECTED_LICENSE}"\n'
+        ).encode("utf-8")
     if rel == "LICENSE":
         return load_validated_license_bytes("LICENSE", root=real_root)
     if rel in REQUIRED_LICENSE_PATHS:
@@ -1058,7 +1079,7 @@ def _synthetic_legal_file_bytes(rel: str) -> bytes:
     if rel == "codec/json_schema_metaschema.mbt":
         return (real_root / "codec" / "json_schema_metaschema.mbt").read_bytes()
     if rel in ("README.md", "README.zh-CN.md"):
-        return ("# CueSmith\n" + _synthetic_readme_legal_footer()).encode("utf-8")
+        return ("# CueSmith\n" + _synthetic_readme_legal_footer(version=eff_ver)).encode("utf-8")
     for (
         src_rel,
         header_only,
@@ -1079,9 +1100,13 @@ def _synthetic_legal_file_bytes(rel: str) -> bytes:
     return b"ok\n"
 
 
-def _synthetic_readme_legal_footer() -> str:
-    links = "\n".join(f"- [{url.rsplit('/', 1)[-1]}]({url})" for url in REQUIRED_README_LICENSE_URLS)
+def _synthetic_readme_legal_footer(*, version: str | None = None) -> str:
+    urls = required_readme_license_urls(version)
+    links = "\n".join(f"- [{url.rsplit('/', 1)[-1]}]({url})" for url in urls)
     return f"\n\n## License\n\n{links}\n"
+
+
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 
 
 def _audit_readme_content(
@@ -1090,9 +1115,18 @@ def _audit_readme_content(
     repo_root_for_links: Path | None,
     res: AuditSectionResult,
     *,
+    expected_version: str | None,
     label: str = "",
 ) -> int:
     prefix = f"{label}: " if label else ""
+    if not expected_version or not SEMVER_RE.match(expected_version):
+        res.fail(
+            f"{prefix}{readme_name}: missing or invalid expected version {expected_version!r} "
+            "for tag-pinned legal link verification"
+        )
+        return 0
+    eff_version = expected_version
+    req_license_urls = required_readme_license_urls(eff_version)
     if not text.strip():
         res.fail(f"{prefix}{readme_name} is empty")
         return 0
@@ -1100,7 +1134,7 @@ def _audit_readme_content(
     if not links:
         res.fail(f"{prefix}{readme_name} contains no Markdown links")
     link_targets = {target for _, target in links}
-    for req_url in REQUIRED_README_LICENSE_URLS:
+    for req_url in req_license_urls:
         if req_url not in link_targets:
             res.fail(
                 f"{prefix}{readme_name} missing required tag-pinned license/notice link: {req_url}"
@@ -1117,7 +1151,7 @@ def _audit_readme_content(
             target,
         )
         if repo_match:
-            required_tag = f"v{read_release_version(repo_root())}"
+            required_tag = f"v{eff_version}"
             if repo_match.group(1) != required_tag:
                 res.fail(
                     f"{prefix}{readme_name}:{line_no} has non-release legal link: {target}"
@@ -1163,6 +1197,7 @@ def audit_git_archive_tar(
     head_committed_set: set[str] | None = None,
     worktree_root: Path | None = None,
     expected_notice_bytes: bytes | None = None,
+    expected_version: str | None = None,
 ) -> list[str]:
     """Audit raw `git archive --format=tar` bytes for symlinks, required files, and hygiene."""
     with tempfile.TemporaryDirectory(prefix="cuesmith_git_archive_") as tmp:
@@ -1239,6 +1274,41 @@ def audit_git_archive_tar(
                 else:
                     res.fail(err)
 
+        head_archive_ver: str | None = None
+        if "moon.mod" in head_set:
+            parsed_head_mod = parse_moon_mod(archive_dir / "moon.mod")
+            v_cand = parsed_head_mod.get("version", "")
+            if SEMVER_RE.match(v_cand):
+                head_archive_ver = v_cand
+            else:
+                res.fail(
+                    f"git archive HEAD: moon.mod missing or invalid SemVer version: {v_cand!r}"
+                )
+        else:
+            res.fail("git archive HEAD: missing moon.mod for archive version verification")
+
+        if (
+            head_archive_ver is not None
+            and expected_version is not None
+            and head_archive_ver != expected_version
+        ):
+            if allow_dirty:
+                res.warn(
+                    f"git archive HEAD moon.mod version {head_archive_ver!r} differs from "
+                    f"working tree {expected_version!r} (--allow-dirty)"
+                )
+            else:
+                res.fail(
+                    f"git archive HEAD: moon.mod version {head_archive_ver!r} "
+                    f"!= expected {expected_version!r}"
+                )
+
+        wt_archive_ver: str | None = expected_version
+        if allow_dirty and worktree_root is not None and (worktree_root / "moon.mod").is_file():
+            wt_v_cand = parse_moon_mod(worktree_root / "moon.mod").get("version", "")
+            if SEMVER_RE.match(wt_v_cand):
+                wt_archive_ver = wt_v_cand
+
         for readme_name in ("README.md", "README.zh-CN.md"):
             if readme_name not in head_set:
                 continue
@@ -1252,6 +1322,7 @@ def audit_git_archive_tar(
                 archive_dir,
                 head_rm_res,
                 label="git archive HEAD",
+                expected_version=head_archive_ver,
             )
             if not head_rm_res.errors:
                 continue
@@ -1265,6 +1336,7 @@ def audit_git_archive_tar(
                         wt_rm.read_text(encoding="utf-8", errors="replace"),
                         worktree_root,
                         wt_rm_res,
+                        expected_version=wt_archive_ver,
                     )
                     wt_rm_ok = len(wt_rm_res.errors) == 0
             for err in head_rm_res.errors:
@@ -1389,6 +1461,12 @@ def audit_git_archive(root: Path, *, allow_dirty: bool) -> AuditSectionResult:
         worktree_set = set(worktree_files)
         res.details["worktree_unignored_file_count"] = len(worktree_files)
 
+    expected_version_from_root: str | None = None
+    if (root / "moon.mod").is_file():
+        root_ver_cand = parse_moon_mod(root / "moon.mod").get("version", "")
+        if SEMVER_RE.match(root_ver_cand):
+            expected_version_from_root = root_ver_cand
+
     audit_git_archive_tar(
         arch_proc.stdout,
         res,
@@ -1397,6 +1475,7 @@ def audit_git_archive(root: Path, *, allow_dirty: bool) -> AuditSectionResult:
         head_committed_set=head_committed_set,
         worktree_root=root if allow_dirty else None,
         expected_notice_bytes=expected_notice_bytes,
+        expected_version=expected_version_from_root,
     )
     if allow_dirty and worktree_files:
         scan_files_for_hygiene(root, worktree_files, "working tree", res)
@@ -1594,6 +1673,19 @@ fn main {{
   )
   assert_true(err_ver.to_string().is_empty(), "cli version stderr non-empty")
 
+  let out_ver_flag = StringBuilder()
+  let err_ver_flag = StringBuilder()
+  let rc_ver_flag = @cli.run_cli(
+    ["--version"],
+    make_mem_io(files, out_ver_flag, err_ver_flag),
+  )
+  assert_true(rc_ver_flag == 0, "cli --version exit code != 0")
+  assert_true(
+    out_ver_flag.to_string() == "cuesmith {expected_version}\\n",
+    "cli --version mismatch: " + out_ver_flag.to_string(),
+  )
+  assert_true(err_ver_flag.to_string().is_empty(), "cli --version stderr non-empty")
+
   let out_ok = StringBuilder()
   let err_ok = StringBuilder()
   let rc_ok = @cli.run_cli(
@@ -1615,16 +1707,78 @@ fn main {{
     "cli vet --json output mismatch: " + out_bad.to_string(),
   )
 
-  // 7. @lsp.LspServer initialize round-trip
+  // 7. @lsp.LspServer initialize round-trip + serverInfo.version parity
   let lsp = @lsp.LspServer::new()
   let lsp_resps = lsp.handle_json(
     "{{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"initialize\\",\\"params\\":{{}}}}",
   )
   assert_true(lsp_resps.length() == 1, "lsp initialize response count != 1")
-  assert_true(
-    lsp_resps[0].contains("hoverProvider"),
-    "lsp initialize missing hoverProvider: " + lsp_resps[0],
+  match @lsp.JsonValue::parse(lsp_resps[0]) {{
+    Ok(resp_json) => {{
+      let result = match resp_json.get("result") {{
+        Some(v) => v
+        None => abort("lsp initialize missing result: " + lsp_resps[0])
+      }}
+      let caps = match result.get("capabilities") {{
+        Some(v) => v
+        None => abort("lsp initialize missing capabilities: " + lsp_resps[0])
+      }}
+      assert_true(
+        caps.get("hoverProvider") == Some(@lsp.JBool(true)),
+        "lsp initialize missing hoverProvider: " + lsp_resps[0],
+      )
+      let info = match result.get("serverInfo") {{
+        Some(v) => v
+        None => abort("lsp initialize missing serverInfo: " + lsp_resps[0])
+      }}
+      assert_true(
+        info.get("name") == Some(@lsp.JString("cuesmith-lsp")),
+        "lsp serverInfo.name mismatch: " + lsp_resps[0],
+      )
+      assert_true(
+        info.get("version") == Some(@lsp.JString("{expected_version}")),
+        "lsp serverInfo.version mismatch: " + lsp_resps[0],
+      )
+    }}
+    Err(e) => abort("lsp initialize invalid JSON: " + e)
+  }}
+
+  // 8. SARIF runs[].tool.driver.version parity via diff-schema --format sarif
+  files["old.cue"] = "a: int\\n"
+  files["new.cue"] = "a: int\\n"
+  let out_sarif = StringBuilder()
+  let err_sarif = StringBuilder()
+  let rc_sarif = @cli.run_cli(
+    ["diff-schema", "--format", "sarif", "old.cue", "new.cue"],
+    make_mem_io(files, out_sarif, err_sarif),
   )
+  assert_true(rc_sarif == 0, "cli diff-schema sarif exit code != 0")
+  assert_true(err_sarif.to_string().is_empty(), "cli diff-schema sarif stderr non-empty")
+  match @lsp.JsonValue::parse(out_sarif.to_string()) {{
+    Ok(sarif_json) => {{
+      let runs = match sarif_json.get("runs") {{
+        Some(@lsp.JArray(arr)) if !arr.is_empty() => arr
+        _ => abort("sarif missing runs[0]: " + out_sarif.to_string())
+      }}
+      let driver = match runs[0].get("tool") {{
+        Some(tool) =>
+          match tool.get("driver") {{
+            Some(d) => d
+            None => abort("sarif missing tool.driver")
+          }}
+        None => abort("sarif missing tool")
+      }}
+      assert_true(
+        driver.get("name") == Some(@lsp.JString("CueSmith")),
+        "sarif driver.name mismatch: " + out_sarif.to_string(),
+      )
+      assert_true(
+        driver.get("version") == Some(@lsp.JString("{expected_version}")),
+        "sarif driver.version mismatch: " + out_sarif.to_string(),
+      )
+    }}
+    Err(e) => abort("sarif invalid JSON: " + e)
+  }}
 
   println("AUDIT_CONSUMER_OK")
 }}
@@ -1637,6 +1791,7 @@ def audit_mooncakes_zip(
     listed_files: list[str] | None,
     res: AuditSectionResult,
     expected_notice_bytes: bytes | None = None,
+    expected_version: str | None = None,
 ) -> list[str]:
     """Audit a Mooncakes package zip for symlinks, required regular files, hygiene, and UCD notice."""
     zip_entries = inspect_zip_regular_files(zip_path, res)
@@ -1685,6 +1840,30 @@ def audit_mooncakes_zip(
             expected_notice_bytes=expected_notice_bytes,
             res=res,
         )
+        zip_archive_ver: str | None = None
+        if "moon.mod" in zip_set:
+            zip_mod_text = zf.read("moon.mod").decode("utf-8", errors="replace")
+            m_zv = re.search(r'^\s*version\s*=\s*"([^"]+)"', zip_mod_text, re.MULTILINE)
+            if m_zv and SEMVER_RE.match(m_zv.group(1)):
+                zip_archive_ver = m_zv.group(1)
+            else:
+                res.fail(
+                    f"Mooncakes zip: moon.mod missing or invalid SemVer version: "
+                    f"{(m_zv.group(1) if m_zv else '')!r}"
+                )
+        else:
+            res.fail("Mooncakes zip: missing moon.mod for archive version verification")
+
+        if (
+            zip_archive_ver is not None
+            and expected_version is not None
+            and zip_archive_ver != expected_version
+        ):
+            res.fail(
+                f"Mooncakes zip: moon.mod version {zip_archive_ver!r} "
+                f"!= expected {expected_version!r}"
+            )
+
         for readme_name in ("README.md", "README.zh-CN.md"):
             if readme_name in zip_set:
                 _audit_readme_content(
@@ -1693,6 +1872,7 @@ def audit_mooncakes_zip(
                     None,
                     res,
                     label="Mooncakes zip",
+                    expected_version=zip_archive_ver,
                 )
 
     return zip_entries
@@ -1703,22 +1883,75 @@ def audit_mooncakes_package(
     *,
     version: str,
     skip_consumer_tests: bool,
+    allow_dirty: bool = False,
 ) -> AuditSectionResult:
     res = AuditSectionResult(name="audit_2_mooncakes_package")
 
     # Never touch or delete anything under <repo>/_build/publish; isolate all
     # `moon package` outputs inside a dedicated TemporaryDirectory via --target-dir.
+    # In strict mode (`allow_dirty=False`), package from a fresh `git archive HEAD`
+    # extraction so uncommitted or untracked working-tree files can never leak
+    # into the audited Mooncakes ZIP.
     with tempfile.TemporaryDirectory(prefix="cuesmith_pkg_audit_") as tmp:
         tmp_path = Path(tmp)
         target_dir = tmp_path / "pkg_target"
         target_dir.mkdir(parents=True, exist_ok=True)
         expected_zip = target_dir / "publish" / f"BigSaltyMan-cuesmith-{version}.zip"
 
+        if allow_dirty:
+            pkg_root = root
+            res.details["package_source"] = "working_tree_dirty_preview"
+            expected_notice_bytes = (
+                (root / "NOTICE").read_bytes() if (root / "NOTICE").is_file() else None
+            )
+        else:
+            arch_proc = run_cmd(
+                ["git", "archive", "--format=tar", "HEAD"],
+                cwd=root,
+                binary=True,
+            )
+            if arch_proc.returncode != 0:
+                err_msg = arch_proc.stderr.decode("utf-8", errors="replace").strip()
+                res.fail(f"git archive HEAD failed for Mooncakes packaging: {err_msg}")
+                return res
+            clean_src = tmp_path / "head_src"
+            clean_src.mkdir(parents=True, exist_ok=True)
+            try:
+                head_files = safe_extract_tar(
+                    arch_proc.stdout,
+                    clean_src,
+                    res=res,
+                    label="git archive HEAD (moon package)",
+                )
+            except Exception as exc:
+                res.fail(f"failed to extract git archive HEAD for Mooncakes packaging: {exc}")
+                return res
+            if not res.passed:
+                return res
+            if not (clean_src / "moon.mod").is_file():
+                res.fail("git archive HEAD missing moon.mod for Mooncakes packaging")
+                return res
+            head_meta = parse_moon_mod(clean_src / "moon.mod")
+            head_ver = head_meta.get("version", "")
+            if head_ver != version:
+                res.fail(
+                    f"git archive HEAD moon.mod version {head_ver!r} != expected {version!r}"
+                )
+                return res
+            pkg_root = clean_src
+            res.details["package_source"] = "git_archive_head"
+            res.details["head_extracted_file_count"] = len(head_files)
+            expected_notice_bytes = (
+                (clean_src / "NOTICE").read_bytes()
+                if (clean_src / "NOTICE").is_file()
+                else None
+            )
+
         build_start = time.time()
 
         list_proc = run_cmd(
             ["moon", "package", "--list", "--target-dir", str(target_dir)],
-            cwd=root,
+            cwd=pkg_root,
         )
         if list_proc.returncode != 0:
             res.fail(
@@ -1742,7 +1975,7 @@ def audit_mooncakes_package(
 
         pkg_proc = run_cmd(
             ["moon", "package", "--target-dir", str(target_dir)],
-            cwd=root,
+            cwd=pkg_root,
         )
         if pkg_proc.returncode != 0:
             res.fail(
@@ -1769,14 +2002,12 @@ def audit_mooncakes_package(
         res.details["zip_bytes"] = st.st_size
         res.details["isolated_target_dir"] = True
 
-        expected_notice_bytes = (
-            (root / "NOTICE").read_bytes() if (root / "NOTICE").is_file() else None
-        )
         audit_mooncakes_zip(
             expected_zip,
             listed_files=listed_files,
             res=res,
             expected_notice_bytes=expected_notice_bytes,
+            expected_version=version,
         )
 
         if skip_consumer_tests:
@@ -2332,27 +2563,129 @@ def audit_metadata_and_links(root: Path) -> tuple[AuditSectionResult, str]:
     if not re.match(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$", version):
         res.fail(f"moon.mod version is not valid SemVer: {version!r}")
 
+    version_sites_verified: list[str] = []
+
     cli_path = root / "cli" / "cli.mbt"
     if not cli_path.is_file():
         res.fail("missing cli/cli.mbt")
     else:
         cli_text = cli_path.read_text(encoding="utf-8")
-        expected_cli_ver = f'"cuesmith {version}\\n"'
-        if expected_cli_ver not in cli_text:
+        cli_matches = re.findall(r'"cuesmith ([^\\"\n]+)\\n"', cli_text)
+        if not cli_matches or any(m != version for m in cli_matches):
             res.fail(
                 f"cli/cli.mbt version string does not match moon.mod version {version!r} "
-                f"(expected literal {expected_cli_ver})"
+                f"(found {cli_matches!r})"
             )
+        else:
+            version_sites_verified.append("cli/cli.mbt")
+
+    cli_test_path = root / "cli" / "cli_test.mbt"
+    if not cli_test_path.is_file():
+        res.fail("missing cli/cli_test.mbt")
+    else:
+        cli_test_text = cli_test_path.read_text(encoding="utf-8")
+        cli_test_matches = re.findall(
+            r'assert_eq\([^\n]*,\s*"cuesmith ([^\\"\n]+)\\n"\)',
+            cli_test_text,
+        )
+        if len(cli_test_matches) < 2 or any(m != version for m in cli_test_matches):
+            res.fail(
+                f"cli/cli_test.mbt version assertions do not match moon.mod version {version!r} "
+                f"(found {cli_test_matches!r})"
+            )
+        else:
+            version_sites_verified.append("cli/cli_test.mbt")
+
+    compat_path = root / "compat" / "compat.mbt"
+    if not compat_path.is_file():
+        res.fail("missing compat/compat.mbt")
+    else:
+        compat_text = compat_path.read_text(encoding="utf-8")
+        sarif_m = re.search(
+            r'write_json_string\(w,\s*"name"\).*?write_json_string\(w,\s*"CueSmith"\).*?'
+            r'write_json_string\(w,\s*"version"\).*?write_json_string\(w,\s*"([^"]+)"\)',
+            compat_text,
+            re.DOTALL,
+        )
+        if not sarif_m or sarif_m.group(1) != version:
+            found_sarif = sarif_m.group(1) if sarif_m else None
+            res.fail(
+                f"compat/compat.mbt SARIF driver version does not match moon.mod version {version!r} "
+                f"(found {found_sarif!r})"
+            )
+        else:
+            version_sites_verified.append("compat/compat.mbt")
+
+    lsp_server_path = root / "lsp" / "server.mbt"
+    if not lsp_server_path.is_file():
+        res.fail("missing lsp/server.mbt")
+    else:
+        lsp_text = lsp_server_path.read_text(encoding="utf-8")
+        lsp_m = re.search(
+            r'"serverInfo"\s*,\s*JsonValue::obj\(\[\s*'
+            r'\(\s*"name"\s*,\s*JString\("cuesmith-lsp"\)\s*\)\s*,\s*'
+            r'\(\s*"version"\s*,\s*JString\("([^"]+)"\)\s*\)',
+            lsp_text,
+            re.DOTALL,
+        )
+        if not lsp_m or lsp_m.group(1) != version:
+            found_lsp = lsp_m.group(1) if lsp_m else None
+            res.fail(
+                f"lsp/server.mbt serverInfo.version does not match moon.mod version {version!r} "
+                f"(found {found_lsp!r})"
+            )
+        else:
+            version_sites_verified.append("lsp/server.mbt")
+
+    basic_vet_mod_path = root / "examples" / "basic-vet" / "moon.mod"
+    if not basic_vet_mod_path.is_file():
+        res.fail("missing examples/basic-vet/moon.mod")
+    else:
+        bv_text = basic_vet_mod_path.read_text(encoding="utf-8")
+        bv_m = re.search(r'"BigSaltyMan/cuesmith@([^"]+)"', bv_text)
+        if not bv_m or bv_m.group(1) != version:
+            found_bv = bv_m.group(1) if bv_m else None
+            res.fail(
+                f"examples/basic-vet/moon.mod dependency version does not match moon.mod version {version!r} "
+                f"(found {found_bv!r})"
+            )
+        else:
+            version_sites_verified.append("examples/basic-vet/moon.mod")
+
+    cli_e2e_path = root / "scripts" / "test_cli_native.py"
+    if not cli_e2e_path.is_file():
+        res.fail("missing scripts/test_cli_native.py")
+    else:
+        cli_e2e_text = cli_e2e_path.read_text(encoding="utf-8")
+        e2e_m = re.search(
+            r'assert\s+p\.stdout\s*==\s*b"cuesmith ([^\\"\n]+)\\n"',
+            cli_e2e_text,
+        )
+        if not e2e_m or e2e_m.group(1) != version:
+            found_e2e = e2e_m.group(1) if e2e_m else None
+            res.fail(
+                f"scripts/test_cli_native.py version check does not match moon.mod version {version!r} "
+                f"(found {found_e2e!r})"
+            )
+        else:
+            version_sites_verified.append("scripts/test_cli_native.py")
 
     changelog_path = root / "CHANGELOG.md"
     if not changelog_path.is_file():
         res.fail("missing CHANGELOG.md")
     else:
         changelog_text = changelog_path.read_text(encoding="utf-8")
-        if not re.search(rf"^##\s+\[{re.escape(version)}\]", changelog_text, re.MULTILINE):
+        headings = re.findall(r"^##\s+\[([^\]]+)\]", changelog_text, re.MULTILINE)
+        if not headings or headings[0] != version:
             res.fail(
+                f"CHANGELOG.md latest version section heading must be '## [{version}]' "
+                f"(found {headings[0]!r})" if headings else
                 f"CHANGELOG.md missing version section heading '## [{version}]'"
             )
+        else:
+            version_sites_verified.append("CHANGELOG.md")
+
+    res.details["version_sites_verified"] = version_sites_verified
 
     license_path = root / "LICENSE"
     licenses_dir = root / "LICENSES"
@@ -2398,7 +2731,11 @@ def audit_metadata_and_links(root: Path) -> tuple[AuditSectionResult, str]:
             continue
         text = readme_path.read_text(encoding="utf-8")
         readme_link_counts[readme_name] = _audit_readme_content(
-            readme_name, text, root, res
+            readme_name,
+            text,
+            root,
+            res,
+            expected_version=version,
         )
 
     res.details["readme_link_counts"] = readme_link_counts
@@ -2587,8 +2924,14 @@ def audit_remote_release_urls(root: Path, version: str) -> AuditSectionResult:
     return res
 
 
-def _create_minimal_audit3_repo(root: Path, readme_en: str, readme_zh: str) -> None:
-    rel_ver = read_release_version(repo_root())
+def _create_minimal_audit3_repo(
+    root: Path,
+    readme_en: str,
+    readme_zh: str,
+    *,
+    version: str | None = None,
+) -> None:
+    rel_ver = version or read_release_version(repo_root())
     (root / "moon.mod").write_text(
         f'name = "{EXPECTED_MODULE_NAME}"\nversion = "{rel_ver}"\nlicense = "{EXPECTED_LICENSE}"\n',
         encoding="utf-8",
@@ -2597,6 +2940,40 @@ def _create_minimal_audit3_repo(root: Path, readme_en: str, readme_zh: str) -> N
     (root / "cli").mkdir(parents=True, exist_ok=True)
     (root / "cli" / "cli.mbt").write_text(
         f'const VERSION = "cuesmith {rel_ver}\\n"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (root / "compat").mkdir(parents=True, exist_ok=True)
+    (root / "compat" / "compat.mbt").write_text(
+        'fn sarif(w : StringBuilder) -> Unit {\n'
+        '  write_json_string(w, "name")\n'
+        '  write_json_string(w, "CueSmith")\n'
+        '  write_json_string(w, "version")\n'
+        f'  write_json_string(w, "{rel_ver}")\n'
+        '}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (root / "lsp").mkdir(parents=True, exist_ok=True)
+    (root / "lsp" / "server.mbt").write_text(
+        'fn init_info() -> JsonValue {\n'
+        '  JsonValue::obj([\n'
+        '    (\n'
+        '      "serverInfo",\n'
+        '      JsonValue::obj([\n'
+        '        ("name", JString("cuesmith-lsp")),\n'
+        f'        ("version", JString("{rel_ver}")),\n'
+        '      ]),\n'
+        '    ),\n'
+        '  ])\n'
+        '}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (root / "examples" / "basic-vet").mkdir(parents=True, exist_ok=True)
+    (root / "examples" / "basic-vet" / "moon.mod").write_text(
+        'name = "example/basic_vet"\nversion = "0.1.0"\n'
+        f'import {{\n  "BigSaltyMan/cuesmith@{rel_ver}",\n}}\n',
         encoding="utf-8",
         newline="\n",
     )
@@ -2611,7 +2988,17 @@ def _create_minimal_audit3_repo(root: Path, readme_en: str, readme_zh: str) -> N
     for src_rel, *_ in REQUIRED_SOURCE_ATTRIBUTIONS:
         dest = root / src_rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(_synthetic_legal_file_bytes(src_rel))
+        payload = _synthetic_legal_file_bytes(src_rel)
+        if src_rel == "cli/cli_test.mbt":
+            payload += (
+                f'assert_eq(env1.stdout.to_string(), "cuesmith {rel_ver}\\n")\n'
+                f'assert_eq(env2.stdout.to_string(), "cuesmith {rel_ver}\\n")\n'
+            ).encode("utf-8")
+        elif src_rel == "scripts/test_cli_native.py":
+            payload += (
+                f'assert p.stdout == b"cuesmith {rel_ver}\\n", p.stdout\n'
+            ).encode("utf-8")
+        dest.write_bytes(payload)
     (root / "docs").mkdir(parents=True, exist_ok=True)
     (root / "docs" / "cli.md").write_text("# CLI\n", encoding="utf-8", newline="\n")
     (root / "README.md").write_text(readme_en, encoding="utf-8", newline="\n")
@@ -2639,6 +3026,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
                 fake_repo,
                 version="0.1.0",
                 skip_consumer_tests=True,
+                allow_dirty=True,
             )
             if r_fail.passed:
                 st1.fail("expected audit_mooncakes_package to fail on invalid moon.mod")
@@ -2665,6 +3053,7 @@ def run_self_tests(*, json_output: bool = False) -> int:
                 tiny_repo,
                 version="0.1.0",
                 skip_consumer_tests=True,
+                allow_dirty=True,
             )
             if not old_zip.is_file() or old_zip.read_bytes() != sentinel_bytes:
                 st1.fail("pre-existing _build/publish ZIP was modified or deleted during isolated moon package run")
@@ -2673,6 +3062,75 @@ def run_self_tests(*, json_output: bool = False) -> int:
                 st1.fail(f"isolated moon package did not produce a zip archive: {r_ok.errors}")
             if str((tiny_repo / "_build").resolve()) in zip_path_str:
                 st1.fail(f"moon package zip leaked into repo _build/: {zip_path_str}")
+            if r_ok.details.get("package_source") != "working_tree_dirty_preview":
+                st1.fail(f"expected working_tree_dirty_preview source, got {r_ok.details!r}")
+
+        # 1c: Strict mode (`allow_dirty=False`) packages from `git archive HEAD`,
+        # isolating uncommitted edits and untracked files from the Mooncakes ZIP.
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_pkg_head_") as tmp:
+            git_repo = Path(tmp)
+            run_cmd(["git", "init", "-q"], cwd=git_repo)
+            run_cmd(["git", "config", "core.autocrlf", "false"], cwd=git_repo)
+            run_cmd(["git", "config", "user.name", "CueSmith Test"], cwd=git_repo)
+            run_cmd(["git", "config", "user.email", "test@example.invalid"], cwd=git_repo)
+            (git_repo / "moon.mod").write_text(
+                f'name = "{EXPECTED_MODULE_NAME}"\n'
+                'version = "0.1.0"\n'
+                f'license = "{EXPECTED_LICENSE}"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (git_repo / "moon.pkg").write_text("", encoding="utf-8", newline="\n")
+            committed_lib_bytes = b"///|\npub fn ping() -> Int {\n  1\n}\n"
+            (git_repo / "lib.mbt").write_bytes(committed_lib_bytes)
+            run_cmd(["git", "add", "moon.mod", "moon.pkg", "lib.mbt"], cwd=git_repo)
+            commit_p = run_cmd(["git", "commit", "-q", "-m", "init"], cwd=git_repo)
+            if commit_p.returncode != 0:
+                st1.fail(f"git commit failed in self-test 1c: {commit_p.stderr}")
+            else:
+                # Break working tree & plant an untracked file; strict HEAD packaging must ignore both!
+                (git_repo / "lib.mbt").write_text("SYNTAX ERROR {{{{", encoding="utf-8")
+                (git_repo / "uncommitted_leak.mbt").write_text(
+                    "///|\npub fn leaked() -> Int { 99 }\n",
+                    encoding="utf-8",
+                )
+                captured_zip_evidence: dict[str, Any] = {}
+                real_audit_zip = audit_mooncakes_zip
+
+                def _capturing_audit_zip(zip_path: Path, **kwargs: Any) -> list[str]:
+                    captured_zip_evidence["listed_files"] = list(kwargs.get("listed_files") or [])
+                    with zipfile.ZipFile(zip_path, "r") as zf_cap:
+                        captured_zip_evidence["zip_names"] = sorted(zf_cap.namelist())
+                        if "lib.mbt" in zf_cap.namelist():
+                            captured_zip_evidence["lib_bytes"] = zf_cap.read("lib.mbt")
+                    return real_audit_zip(zip_path, **kwargs)
+
+                with unittest.mock.patch(
+                    f"{__name__}.audit_mooncakes_zip", side_effect=_capturing_audit_zip
+                ):
+                    r_head = audit_mooncakes_package(
+                        git_repo,
+                        version="0.1.0",
+                        skip_consumer_tests=True,
+                        allow_dirty=False,
+                    )
+                if r_head.details.get("package_source") != "git_archive_head":
+                    st1.fail(f"expected package_source='git_archive_head', got {r_head.details!r}")
+                if r_head.details.get("zip_bytes", 0) <= 0:
+                    st1.fail(f"strict git archive HEAD packaging failed to produce zip: {r_head.errors}")
+                zip_names = captured_zip_evidence.get("zip_names", [])
+                pkg_listed = captured_zip_evidence.get("listed_files", [])
+                if captured_zip_evidence.get("lib_bytes") != committed_lib_bytes:
+                    st1.fail(
+                        f"packaged lib.mbt bytes did not match committed HEAD bytes: "
+                        f"got {captured_zip_evidence.get('lib_bytes')!r}"
+                    )
+                if "uncommitted_leak.mbt" in zip_names:
+                    st1.fail(f"untracked file leaked into HEAD ZIP members: {zip_names!r}")
+                if "uncommitted_leak.mbt" in pkg_listed:
+                    st1.fail(f"untracked file leaked into HEAD moon package --list: {pkg_listed!r}")
+                if any("moon package" in e for e in r_head.errors):
+                    st1.fail(f"broken working-tree edit affected strict HEAD moon package: {r_head.errors}")
     except Exception as exc:
         st1.fail(f"unexpected exception: {exc}")
     cases.append(st1)
@@ -3421,7 +3879,8 @@ def run_self_tests(*, json_output: bool = False) -> int:
             "codec/json_schema_metaschema.mbt"
         ).replace(b'"Format vocabulary meta-schema for assertion results"', b'"Drifted title"', 1)
         ok_readme = "# CueSmith\n" + _synthetic_readme_legal_footer()
-        tag_ver = f"v{read_release_version(repo_root())}"
+        rel_ver = read_release_version(repo_root())
+        tag_ver = f"v{rel_ver}"
         missing_notice_url = ok_readme.replace(
             f"https://github.com/BigSaltyMan/cuesmith/blob/{tag_ver}/NOTICE",
             "https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE",
@@ -3436,10 +3895,26 @@ def run_self_tests(*, json_output: bool = False) -> int:
             + "\n"
         ).encode("utf-8")
 
+        baseline_readme_result = AuditSectionResult(name="baseline_legal_links")
+        _audit_readme_content(
+            "README.md",
+            ok_readme,
+            None,
+            baseline_readme_result,
+            expected_version=rel_ver,
+        )
+        if not baseline_readme_result.passed:
+            st13.fail(
+                f"baseline ok_readme unexpectedly failed _audit_readme_content: "
+                f"{baseline_readme_result.errors}"
+            )
+
+        mutable_master_notice_url = (
+            "https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE"
+        )
         mutable_extra_readme = (
             ok_readme
-            + "\n[Mutable notice]"
-            + "(https://github.com/BigSaltyMan/cuesmith/blob/master/NOTICE)\n"
+            + f"\n[Mutable notice]({mutable_master_notice_url})\n"
         )
 
         mixed_result = AuditSectionResult(name="mixed_legal_links")
@@ -3448,9 +3923,18 @@ def run_self_tests(*, json_output: bool = False) -> int:
             mutable_extra_readme,
             None,
             mixed_result,
+            expected_version=rel_ver,
         )
         if mixed_result.passed:
             st13.fail("README containing both pinned and mutable NOTICE links passed")
+        if not any(
+            "non-release legal link" in err and mutable_master_notice_url in err
+            for err in mixed_result.errors
+        ):
+            st13.fail(
+                f"mixed pinned+mutable NOTICE link was not rejected for the expected reason: "
+                f"{mixed_result.errors}"
+            )
 
         for mutable_url in (
             "https://github.com/BigSaltyMan/cuesmith/blob/refs/heads/master/NOTICE",
@@ -3463,10 +3947,19 @@ def run_self_tests(*, json_output: bool = False) -> int:
                 ok_readme + f"\n[Mutable]({mutable_url})\n",
                 None,
                 extra_result,
+                expected_version=rel_ver,
             )
             if extra_result.passed:
                 st13.fail(
                     f"README accepted mutable legal reference: {mutable_url}"
+                )
+            if not any(
+                "non-release legal link" in err and mutable_url in err
+                for err in extra_result.errors
+            ):
+                st13.fail(
+                    f"mutable legal link {mutable_url!r} was not rejected for the expected reason: "
+                    f"{extra_result.errors}"
                 )
 
         # Baseline git archive TAR passes; single-fault truncations/deletions/README failures name file
@@ -3628,6 +4121,235 @@ def run_self_tests(*, json_output: bool = False) -> int:
         st13.fail(f"unexpected exception: {exc}")
     cases.append(st13)
 
+    # Self-test 14: Independent single-fault version parity across all 7+ version sites
+    st14 = AuditSectionResult(name="self_test_14_version_parity_single_fault_injection")
+    try:
+        rel_ver = read_release_version(repo_root())
+        wrong_ver = "9.9.9" if rel_ver != "9.9.9" else "8.8.8"
+        ok_readme = "# CueSmith\n" + _synthetic_readme_legal_footer()
+
+        # Baseline passes all version sites
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_ver_ok_") as tmp:
+            troot = Path(tmp)
+            _create_minimal_audit3_repo(troot, ok_readme, ok_readme, version=rel_ver)
+            r_ok, got_v = audit_metadata_and_links(troot)
+            if not r_ok.passed or got_v != rel_ver:
+                st14.fail(f"baseline Audit 3 version parity failed: {r_ok.errors}")
+            expected_sites = {
+                "cli/cli.mbt",
+                "cli/cli_test.mbt",
+                "compat/compat.mbt",
+                "lsp/server.mbt",
+                "examples/basic-vet/moon.mod",
+                "scripts/test_cli_native.py",
+                "CHANGELOG.md",
+            }
+            got_sites = set(r_ok.details.get("version_sites_verified", []))
+            if got_sites != expected_sites:
+                st14.fail(f"unexpected version_sites_verified: got {got_sites!r}, expected {expected_sites!r}")
+
+        def _inject_and_assert(rel_path: str, mutate_fn, expected_substr: str) -> None:
+            with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_ver_fault_") as tmp:
+                troot = Path(tmp)
+                _create_minimal_audit3_repo(troot, ok_readme, ok_readme, version=rel_ver)
+                mutate_fn(troot / rel_path)
+                r_bad, _ = audit_metadata_and_links(troot)
+                if r_bad.passed:
+                    st14.fail(f"version fault in {rel_path} unexpectedly passed Audit 3")
+                if not any(expected_substr in e for e in r_bad.errors):
+                    st14.fail(
+                        f"version fault in {rel_path} missing expected error {expected_substr!r}: {r_bad.errors}"
+                    )
+
+        _inject_and_assert(
+            "cli/cli.mbt",
+            lambda p: p.write_text(f'const VERSION = "cuesmith {wrong_ver}\\n"\n', encoding="utf-8"),
+            "cli/cli.mbt",
+        )
+        _inject_and_assert(
+            "cli/cli_test.mbt",
+            lambda p: p.write_text(
+                p.read_text(encoding="utf-8").replace(
+                    f'assert_eq(env2.stdout.to_string(), "cuesmith {rel_ver}\\n")',
+                    f'assert_eq(env2.stdout.to_string(), "cuesmith {wrong_ver}\\n")',
+                ),
+                encoding="utf-8",
+            ),
+            "cli/cli_test.mbt",
+        )
+        _inject_and_assert(
+            "compat/compat.mbt",
+            lambda p: p.write_text(
+                p.read_text(encoding="utf-8").replace(f'"{rel_ver}"', f'"{wrong_ver}"'),
+                encoding="utf-8",
+            ),
+            "compat/compat.mbt",
+        )
+        _inject_and_assert(
+            "lsp/server.mbt",
+            lambda p: p.write_text(
+                p.read_text(encoding="utf-8").replace(f'"{rel_ver}"', f'"{wrong_ver}"'),
+                encoding="utf-8",
+            ),
+            "lsp/server.mbt",
+        )
+        _inject_and_assert(
+            "examples/basic-vet/moon.mod",
+            lambda p: p.write_text(
+                p.read_text(encoding="utf-8").replace(f"@{rel_ver}", f"@{wrong_ver}"),
+                encoding="utf-8",
+            ),
+            "examples/basic-vet/moon.mod",
+        )
+        _inject_and_assert(
+            "scripts/test_cli_native.py",
+            lambda p: p.write_text(
+                p.read_text(encoding="utf-8").replace(
+                    f'b"cuesmith {rel_ver}\\n"', f'b"cuesmith {wrong_ver}\\n"'
+                ),
+                encoding="utf-8",
+            ),
+            "scripts/test_cli_native.py",
+        )
+        _inject_and_assert(
+            "CHANGELOG.md",
+            lambda p: p.write_text(
+                f"## [{wrong_ver}] - 2026-12-31\n\n## [{rel_ver}] - 2026-12-15\n",
+                encoding="utf-8",
+            ),
+            "CHANGELOG.md",
+        )
+        # README tag-pinned links must track moon.mod version (not hardcoded repo version)
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_ver_readme_") as tmp:
+            troot = Path(tmp)
+            _create_minimal_audit3_repo(troot, ok_readme, ok_readme, version=wrong_ver)
+            r_rm, _ = audit_metadata_and_links(troot)
+            if r_rm.passed:
+                st14.fail("README links pinned to stale version unexpectedly passed when moon.mod bumped")
+            if not any("README.md" in e and f"v{wrong_ver}" in e for e in r_rm.errors):
+                st14.fail(f"expected README.md tag mismatch for v{wrong_ver}: {r_rm.errors}")
+
+        # Archive-level version checks (N4): missing version, invalid SemVer, and version mismatch
+        # must fail closed in BOTH TAR and ZIP audits (no silent fallback to working-tree version).
+        for case_label, mod_bytes, exp_ver_arg, expect_sub in (
+            (
+                "missing_version",
+                f'name = "{EXPECTED_MODULE_NAME}"\nlicense = "{EXPECTED_LICENSE}"\n'.encode("utf-8"),
+                rel_ver,
+                "missing or invalid SemVer version",
+            ),
+            (
+                "invalid_semver",
+                f'name = "{EXPECTED_MODULE_NAME}"\nversion = "not-a-semver"\nlicense = "{EXPECTED_LICENSE}"\n'.encode("utf-8"),
+                rel_ver,
+                "missing or invalid SemVer version",
+            ),
+            (
+                "version_mismatch",
+                f'name = "{EXPECTED_MODULE_NAME}"\nversion = "{wrong_ver}"\nlicense = "{EXPECTED_LICENSE}"\n'.encode("utf-8"),
+                rel_ver,
+                f"!= expected {rel_ver!r}",
+            ),
+        ):
+            bad_ver_tar = _build_synthetic_tar(
+                [
+                    (
+                        req,
+                        mod_bytes
+                        if req == "moon.mod"
+                        else _synthetic_legal_file_bytes(
+                            req,
+                            version=(wrong_ver if case_label == "version_mismatch" else rel_ver),
+                        ),
+                        tarfile.REGTYPE,
+                        "",
+                    )
+                    for req in REQUIRED_GIT_ARCHIVE_FILES
+                ]
+            )
+            res_t = AuditSectionResult(name=f"tar_ver_{case_label}")
+            audit_git_archive_tar(bad_ver_tar, res_t, expected_version=exp_ver_arg)
+            if res_t.passed or not any(expect_sub in e for e in res_t.errors):
+                st14.fail(
+                    f"TAR archive {case_label} did not fail with {expect_sub!r}: {res_t.errors}"
+                )
+
+            with tempfile.TemporaryDirectory(prefix=f"cuesmith_selftest_zip_ver_{case_label}_") as tmp:
+                bad_ver_zip = Path(tmp) / "bad_ver.zip"
+                with zipfile.ZipFile(bad_ver_zip, "w") as zf:
+                    for req in REQUIRED_PKG_FILES:
+                        zi = zipfile.ZipInfo(req)
+                        zi.external_attr = (stat.S_IFREG | 0o644) << 16
+                        zf.writestr(
+                            zi,
+                            mod_bytes
+                            if req == "moon.mod"
+                            else _synthetic_legal_file_bytes(
+                                req,
+                                version=(wrong_ver if case_label == "version_mismatch" else rel_ver),
+                            ),
+                        )
+                res_z = AuditSectionResult(name=f"zip_ver_{case_label}")
+                audit_mooncakes_zip(
+                    bad_ver_zip,
+                    listed_files=None,
+                    res=res_z,
+                    expected_version=exp_ver_arg,
+                )
+                if res_z.passed or not any(expect_sub in e for e in res_z.errors):
+                    st14.fail(
+                        f"ZIP archive {case_label} did not fail with {expect_sub!r}: {res_z.errors}"
+                    )
+    except Exception as exc:
+        st14.fail(f"unexpected exception: {exc}")
+    cases.append(st14)
+
+    # Self-test 15: Synthetic archive & isolated .mbti fault regressions
+    st15 = AuditSectionResult(name="self_test_15_synthetic_archive_and_mbti_fault_regressions")
+    try:
+        # 15a: Leaked forbidden file in Mooncakes ZIP rejected
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_leak_") as tmp:
+            leak_zip = Path(tmp) / "leak.zip"
+            with zipfile.ZipFile(leak_zip, "w") as zf:
+                for req in REQUIRED_PKG_FILES:
+                    zi = zipfile.ZipInfo(req)
+                    zi.external_attr = (stat.S_IFREG | 0o644) << 16
+                    zf.writestr(zi, _synthetic_legal_file_bytes(req))
+                zi_leak = zipfile.ZipInfo("PLAN_DEC2026.md")
+                zi_leak.external_attr = (stat.S_IFREG | 0o644) << 16
+                zf.writestr(zi_leak, b"# secret plan\n")
+            res_leak = AuditSectionResult(name="zip_leak")
+            audit_mooncakes_zip(leak_zip, listed_files=None, res=res_leak)
+            if res_leak.passed or not any("PLAN_DEC2026.md" in e for e in res_leak.errors):
+                st15.fail(f"leaked PLAN_DEC2026.md in ZIP was not rejected: {res_leak.errors}")
+
+        # 15b: Missing required example in Git archive rejected
+        missing_ex_tar = _build_synthetic_tar(
+            [
+                (req, _synthetic_legal_file_bytes(req), tarfile.REGTYPE, "")
+                for req in REQUIRED_GIT_ARCHIVE_FILES
+                if req != "examples/basic-vet/main.mbt"
+            ]
+        )
+        res_ex = AuditSectionResult(name="tar_missing_example")
+        audit_git_archive_tar(missing_ex_tar, res_ex)
+        if res_ex.passed or not any("examples/basic-vet/main.mbt" in e for e in res_ex.errors):
+            st15.fail(f"missing required example in TAR was not rejected: {res_ex.errors}")
+
+        # 15c: Tampered .mbti detected by snapshot_mbti_files in isolated temp copy
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_mbti_") as tmp:
+            mroot = Path(tmp)
+            mbti_file = mroot / "pkg.generated.mbti"
+            mbti_file.write_text("package \"BigSaltyMan/cuesmith\"\n", encoding="utf-8")
+            snap_before = snapshot_mbti_files(mroot)
+            mbti_file.write_text("package \"BigSaltyMan/cuesmith\"\npub fn leaked() -> Unit\n", encoding="utf-8")
+            snap_after = snapshot_mbti_files(mroot)
+            if snap_before == snap_after:
+                st15.fail("snapshot_mbti_files failed to detect tampered .mbti file")
+    except Exception as exc:
+        st15.fail(f"unexpected exception: {exc}")
+    cases.append(st15)
+
     elapsed = time.monotonic() - t0
     overall_ok = all(c.passed for c in cases)
     if json_output:
@@ -3715,6 +4437,7 @@ def main(argv: list[str] | None = None) -> int:
         root,
         version=version or "0.1.0",
         skip_consumer_tests=args.skip_consumer_tests,
+        allow_dirty=args.allow_dirty,
     )
     audit_4 = audit_fmt_and_mbti_drift(root, allow_dirty=args.allow_dirty)
 
