@@ -1,0 +1,1368 @@
+{
+  "schema_version": 1,
+  "release_version": "0.3.4",
+  "toolchain": {
+    "moon": "moon 0.1.20261126 (ccd306a 2026-11-26)",
+    "moonc": "v1.0.0-rc1+3c0520448 (2026-11-26)"
+  },
+  "provenance": {
+    "source_commit": "a79677658752e706f73b384d9ca15f44965dbc15",
+    "source_commit_short": "a796776",
+    "tracked_worktree_dirty": false,
+    "baseline_lsp_tag": "v0.3.3",
+    "baseline_lsp_commit": "db1378fa1f8f9a1f45d44dec219d7357eac700cc",
+    "historical_lsp_baseline_tag": "v0.3.2",
+    "historical_lsp_baseline_commit": "2dd2c2ebf4eddddcd4c707c649b72659f4eaa39b"
+  },
+  "cli": {
+    "methodology": "End-to-end native CLI wall-clock latency (includes OS process startup; build time excluded; all measured runs verified for stability and semantic equivalence outside timing)",
+    "commit": "a796776",
+    "commit_full": "a79677658752e706f73b384d9ca15f44965dbc15",
+    "tracked_worktree_dirty": false,
+    "os": "Windows-11-10.0.26300-SP0",
+    "arch": "AMD64",
+    "python": "3.14.6",
+    "runs": 20,
+    "warmup": 3,
+    "cuesmith_bin": "<clean-worktree-v0.3.4>/cuesmith.exe",
+    "binary_source": "explicit",
+    "bin_sha256": "f20c4ee735b71bfe98422b57591ca49aecc131dc807033f58a5e917d0a1a4b8d",
+    "bin_sha256_short": "f20c4ee735b7",
+    "cuesmith_version": "cuesmith 0.3.4",
+    "compare_cue_requested": true,
+    "cue_bin": "<reference-cue-v0.12.1>/cue.exe",
+    "cue_bin_sha256": "acd40d874732f51b6df63c4ff75fae7a2d9b2b508aafe005831fbce1f5b1a936",
+    "cue_version": "cue version v0.12.1",
+    "cue_skip_reason": null,
+    "workloads": [
+      {
+        "name": "eval",
+        "description": "Evaluate multi-pkg module ./app to concrete JSON",
+        "cuesmith": {
+          "min_ms": 29.73,
+          "median_ms": 32.68,
+          "p95_ms": 33.64,
+          "mean_ms": 32.85,
+          "max_ms": 42.84
+        },
+        "cue": {
+          "min_ms": 45.9,
+          "median_ms": 50.87,
+          "p95_ms": 54.78,
+          "mean_ms": 51.39,
+          "max_ms": 57.3
+        },
+        "cue_comparison": {
+          "status": "verified",
+          "equivalence": "json_decimal_exact"
+        },
+        "median_ratio_vs_cue": 0.64
+      },
+      {
+        "name": "vet",
+        "description": "Validate multi-pkg module ./app constraints",
+        "cuesmith": {
+          "min_ms": 31.4,
+          "median_ms": 32.33,
+          "p95_ms": 35.45,
+          "mean_ms": 32.84,
+          "max_ms": 35.96
+        },
+        "cue": {
+          "min_ms": 48.45,
+          "median_ms": 51.13,
+          "p95_ms": 54.26,
+          "mean_ms": 51.52,
+          "max_ms": 56.14
+        },
+        "cue_comparison": {
+          "status": "verified",
+          "equivalence": "exit_pass_fail_match",
+          "expected_exit": 0
+        },
+        "median_ratio_vs_cue": 0.63
+      },
+      {
+        "name": "diff-schema",
+        "description": "OpenAPI v1 vs v2 breaking schema diff (--format json)",
+        "cuesmith": {
+          "min_ms": 31.72,
+          "median_ms": 32.42,
+          "p95_ms": 33.94,
+          "mean_ms": 32.6,
+          "max_ms": 34.06
+        },
+        "cue_comparison": {
+          "status": "skipped",
+          "reason": "no equivalent cross-format diff-schema CI gate in official cue"
+        }
+      },
+      {
+        "name": "trim",
+        "description": "Equivalence-proven trim check on multi-pkg ./app",
+        "cuesmith": {
+          "min_ms": 33.91,
+          "median_ms": 36.0,
+          "p95_ms": 37.34,
+          "mean_ms": 35.91,
+          "max_ms": 37.99
+        },
+        "cue_comparison": {
+          "status": "skipped",
+          "reason": "official cue trim has no read-only --check mode with equivalence self-proof"
+        }
+      },
+      {
+        "name": "graph",
+        "description": "Resolve package dependency graph JSON (w/ stdlib)",
+        "cuesmith": {
+          "min_ms": 30.21,
+          "median_ms": 32.25,
+          "p95_ms": 33.4,
+          "mean_ms": 32.0,
+          "max_ms": 34.52
+        },
+        "cue_comparison": {
+          "status": "skipped",
+          "reason": "no equivalent graph --format json --include-stdlib subcommand in official cue"
+        }
+      },
+      {
+        "name": "fmt",
+        "description": "Format CUE source via immutable stdin stream",
+        "cuesmith": {
+          "min_ms": 26.65,
+          "median_ms": 27.75,
+          "p95_ms": 43.76,
+          "mean_ms": 29.62,
+          "max_ms": 43.87
+        },
+        "cue": {
+          "min_ms": 43.56,
+          "median_ms": 46.1,
+          "p95_ms": 53.09,
+          "mean_ms": 47.09,
+          "max_ms": 56.15
+        },
+        "cue_comparison": {
+          "status": "verified",
+          "equivalence": "valid_idempotent_cross_parsed_and_3x2_semantically_equal",
+          "byte_identical": false,
+          "cuesmith_reformatted_identical": true,
+          "cue_reformatted_identical": true,
+          "matrix_checks_passed": 6
+        },
+        "median_ratio_vs_cue": 0.6
+      }
+    ]
+  },
+  "lsp": {
+    "methodology": "Dedicated native `cuesmith lsp` stdio subprocess per (workload, scale) on synthetic `cue.mod` workspaces; `cold_open_ms` includes process spawn + initialize + didOpen + first publishDiagnostics barrier; operation latencies measure warmed JSON-RPC round-trips in-process; `semantic_tokens_single_file` measures single-file `schema/types.cue` only.",
+    "git": {
+      "commit": "a796776",
+      "commit_full": "a79677658752e706f73b384d9ca15f44965dbc15",
+      "tracked_worktree_dirty": false
+    },
+    "os": "Windows-11-10.0.26300-SP0",
+    "arch": "AMD64",
+    "python": "3.14.6",
+    "warmup": 3,
+    "runs": 20,
+    "scales": [
+      50,
+      200,
+      500
+    ],
+    "workloads": [
+      "standard",
+      "risk-dense",
+      "large-source"
+    ],
+    "primary": {
+      "binary": "<clean-worktree-v0.3.4>/cuesmith.exe",
+      "source": "explicit",
+      "version": "cuesmith 0.3.4",
+      "sha256": "f20c4ee735b71bfe98422b57591ca49aecc131dc807033f58a5e917d0a1a4b8d",
+      "sha256_short": "f20c4ee735b7"
+    },
+    "baseline": {
+      "binary": "<clean-worktree-v0.3.3>/cuesmith.exe",
+      "source": "baseline_explicit",
+      "version": "cuesmith 0.3.3",
+      "sha256": "3ceacce6d2b0ca41871ee5e6aaa2e1a9fa4355f4b26a72d09f99dad798df5094",
+      "sha256_short": "3ceacce6d2b0"
+    },
+    "results": [
+      {
+        "workload": "standard",
+        "scale": 50,
+        "workspace": {
+          "business_cue_files": 50,
+          "cue_mod_files": 1,
+          "packages": 11,
+          "directories": 14,
+          "total_utf8_bytes": 10663,
+          "total_mib": 0.01,
+          "rename_affected_uris": 50,
+          "rename_total_edits": 51,
+          "workspace_symbol_returned": 200,
+          "workspace_symbol_cap": 200,
+          "semantic_tokens_file_bytes": 520,
+          "semantic_tokens_count": 69,
+          "risk_rejection_verified": false
+        },
+        "cold_open_ms": 29.47,
+        "workspace_symbol": {
+          "min_ms": 18.53,
+          "median_ms": 19.58,
+          "p95_ms": 21.1,
+          "mean_ms": 19.79,
+          "max_ms": 21.24
+        },
+        "prepare_rename": {
+          "min_ms": 26.45,
+          "median_ms": 28.52,
+          "p95_ms": 30.48,
+          "mean_ms": 28.51,
+          "max_ms": 31.31
+        },
+        "rename": {
+          "min_ms": 42.0,
+          "median_ms": 44.61,
+          "p95_ms": 49.88,
+          "mean_ms": 45.8,
+          "max_ms": 50.6
+        },
+        "prepare_and_rename": {
+          "min_ms": 70.28,
+          "median_ms": 73.89,
+          "p95_ms": 79.71,
+          "mean_ms": 74.31,
+          "max_ms": 81.91
+        },
+        "semantic_tokens_single_file": {
+          "min_ms": 1.36,
+          "median_ms": 1.47,
+          "p95_ms": 1.99,
+          "mean_ms": 1.55,
+          "max_ms": 2.01
+        },
+        "memory": {
+          "metric": "peak_working_set_mib",
+          "value_mib": 17.19,
+          "os_tracked_peak": true,
+          "note": "ok"
+        },
+        "baseline": {
+          "workload": "standard",
+          "scale": 50,
+          "workspace": {
+            "business_cue_files": 50,
+            "cue_mod_files": 1,
+            "packages": 11,
+            "directories": 14,
+            "total_utf8_bytes": 10663,
+            "total_mib": 0.01,
+            "rename_affected_uris": 50,
+            "rename_total_edits": 51,
+            "workspace_symbol_returned": 200,
+            "workspace_symbol_cap": 200,
+            "semantic_tokens_file_bytes": 520,
+            "semantic_tokens_count": 69,
+            "risk_rejection_verified": false
+          },
+          "cold_open_ms": 34.69,
+          "workspace_symbol": {
+            "min_ms": 19.89,
+            "median_ms": 21.0,
+            "p95_ms": 23.28,
+            "mean_ms": 21.16,
+            "max_ms": 23.41
+          },
+          "prepare_rename": {
+            "min_ms": 28.59,
+            "median_ms": 30.62,
+            "p95_ms": 34.59,
+            "mean_ms": 31.19,
+            "max_ms": 34.81
+          },
+          "rename": {
+            "min_ms": 46.3,
+            "median_ms": 51.17,
+            "p95_ms": 56.38,
+            "mean_ms": 51.08,
+            "max_ms": 56.42
+          },
+          "prepare_and_rename": {
+            "min_ms": 77.23,
+            "median_ms": 81.29,
+            "p95_ms": 88.21,
+            "mean_ms": 82.27,
+            "max_ms": 91.19
+          },
+          "semantic_tokens_single_file": {
+            "min_ms": 1.4,
+            "median_ms": 1.7,
+            "p95_ms": 1.99,
+            "mean_ms": 1.73,
+            "max_ms": 2.07
+          },
+          "memory": {
+            "metric": "peak_working_set_mib",
+            "value_mib": 19.16,
+            "os_tracked_peak": true,
+            "note": "ok"
+          }
+        },
+        "speedup_vs_baseline_median": {
+          "workspace_symbol": 1.07,
+          "prepare_rename": 1.07,
+          "rename": 1.15,
+          "prepare_and_rename": 1.1,
+          "semantic_tokens_single_file": 1.16
+        }
+      },
+      {
+        "workload": "standard",
+        "scale": 200,
+        "workspace": {
+          "business_cue_files": 200,
+          "cue_mod_files": 1,
+          "packages": 41,
+          "directories": 44,
+          "total_utf8_bytes": 41862,
+          "total_mib": 0.04,
+          "rename_affected_uris": 200,
+          "rename_total_edits": 201,
+          "workspace_symbol_returned": 200,
+          "workspace_symbol_cap": 200,
+          "semantic_tokens_file_bytes": 520,
+          "semantic_tokens_count": 69,
+          "risk_rejection_verified": false
+        },
+        "cold_open_ms": 30.87,
+        "workspace_symbol": {
+          "min_ms": 66.93,
+          "median_ms": 72.73,
+          "p95_ms": 80.18,
+          "mean_ms": 73.6,
+          "max_ms": 90.68
+        },
+        "prepare_rename": {
+          "min_ms": 105.3,
+          "median_ms": 114.13,
+          "p95_ms": 122.21,
+          "mean_ms": 114.75,
+          "max_ms": 130.91
+        },
+        "rename": {
+          "min_ms": 174.34,
+          "median_ms": 191.08,
+          "p95_ms": 203.14,
+          "mean_ms": 189.54,
+          "max_ms": 208.16
+        },
+        "prepare_and_rename": {
+          "min_ms": 285.04,
+          "median_ms": 300.64,
+          "p95_ms": 323.92,
+          "mean_ms": 304.28,
+          "max_ms": 331.3
+        },
+        "semantic_tokens_single_file": {
+          "min_ms": 1.36,
+          "median_ms": 1.46,
+          "p95_ms": 1.77,
+          "mean_ms": 1.48,
+          "max_ms": 1.78
+        },
+        "memory": {
+          "metric": "peak_working_set_mib",
+          "value_mib": 33.32,
+          "os_tracked_peak": true,
+          "note": "ok"
+        },
+        "baseline": {
+          "workload": "standard",
+          "scale": 200,
+          "workspace": {
+            "business_cue_files": 200,
+            "cue_mod_files": 1,
+            "packages": 41,
+            "directories": 44,
+            "total_utf8_bytes": 41862,
+            "total_mib": 0.04,
+            "rename_affected_uris": 200,
+            "rename_total_edits": 201,
+            "workspace_symbol_returned": 200,
+            "workspace_symbol_cap": 200,
+            "semantic_tokens_file_bytes": 520,
+            "semantic_tokens_count": 69,
+            "risk_rejection_verified": false
+          },
+          "cold_open_ms": 30.99,
+          "workspace_symbol": {
+            "min_ms": 73.35,
+            "median_ms": 74.52,
+            "p95_ms": 82.05,
+            "mean_ms": 76.67,
+            "max_ms": 83.28
+          },
+          "prepare_rename": {
+            "min_ms": 116.66,
+            "median_ms": 128.27,
+            "p95_ms": 136.43,
+            "mean_ms": 126.43,
+            "max_ms": 139.58
+          },
+          "rename": {
+            "min_ms": 195.97,
+            "median_ms": 205.19,
+            "p95_ms": 226.1,
+            "mean_ms": 207.23,
+            "max_ms": 226.93
+          },
+          "prepare_and_rename": {
+            "min_ms": 313.44,
+            "median_ms": 334.55,
+            "p95_ms": 347.73,
+            "mean_ms": 333.66,
+            "max_ms": 348.56
+          },
+          "semantic_tokens_single_file": {
+            "min_ms": 1.32,
+            "median_ms": 1.56,
+            "p95_ms": 1.91,
+            "mean_ms": 1.58,
+            "max_ms": 1.99
+          },
+          "memory": {
+            "metric": "peak_working_set_mib",
+            "value_mib": 40.62,
+            "os_tracked_peak": true,
+            "note": "ok"
+          }
+        },
+        "speedup_vs_baseline_median": {
+          "workspace_symbol": 1.02,
+          "prepare_rename": 1.12,
+          "rename": 1.07,
+          "prepare_and_rename": 1.11,
+          "semantic_tokens_single_file": 1.07
+        }
+      },
+      {
+        "workload": "standard",
+        "scale": 500,
+        "workspace": {
+          "business_cue_files": 500,
+          "cue_mod_files": 1,
+          "packages": 101,
+          "directories": 104,
+          "total_utf8_bytes": 104262,
+          "total_mib": 0.1,
+          "rename_affected_uris": 500,
+          "rename_total_edits": 501,
+          "workspace_symbol_returned": 200,
+          "workspace_symbol_cap": 200,
+          "semantic_tokens_file_bytes": 520,
+          "semantic_tokens_count": 69,
+          "risk_rejection_verified": false
+        },
+        "cold_open_ms": 29.41,
+        "workspace_symbol": {
+          "min_ms": 170.36,
+          "median_ms": 183.82,
+          "p95_ms": 196.12,
+          "mean_ms": 183.32,
+          "max_ms": 198.29
+        },
+        "prepare_rename": {
+          "min_ms": 265.48,
+          "median_ms": 286.37,
+          "p95_ms": 308.65,
+          "mean_ms": 288.59,
+          "max_ms": 317.75
+        },
+        "rename": {
+          "min_ms": 450.73,
+          "median_ms": 484.5,
+          "p95_ms": 509.42,
+          "mean_ms": 481.34,
+          "max_ms": 513.07
+        },
+        "prepare_and_rename": {
+          "min_ms": 726.57,
+          "median_ms": 769.47,
+          "p95_ms": 805.09,
+          "mean_ms": 769.93,
+          "max_ms": 817.89
+        },
+        "semantic_tokens_single_file": {
+          "min_ms": 1.29,
+          "median_ms": 1.44,
+          "p95_ms": 1.86,
+          "mean_ms": 1.49,
+          "max_ms": 1.94
+        },
+        "memory": {
+          "metric": "peak_working_set_mib",
+          "value_mib": 64.73,
+          "os_tracked_peak": true,
+          "note": "ok"
+        },
+        "baseline": {
+          "workload": "standard",
+          "scale": 500,
+          "workspace": {
+            "business_cue_files": 500,
+            "cue_mod_files": 1,
+            "packages": 101,
+            "directories": 104,
+            "total_utf8_bytes": 104262,
+            "total_mib": 0.1,
+            "rename_affected_uris": 500,
+            "rename_total_edits": 501,
+            "workspace_symbol_returned": 200,
+            "workspace_symbol_cap": 200,
+            "semantic_tokens_file_bytes": 520,
+            "semantic_tokens_count": 69,
+            "risk_rejection_verified": false
+          },
+          "cold_open_ms": 29.45,
+          "workspace_symbol": {
+            "min_ms": 180.72,
+            "median_ms": 199.39,
+            "p95_ms": 223.06,
+            "mean_ms": 200.75,
+            "max_ms": 230.41
+          },
+          "prepare_rename": {
+            "min_ms": 303.39,
+            "median_ms": 316.87,
+            "p95_ms": 348.76,
+            "mean_ms": 322.47,
+            "max_ms": 349.34
+          },
+          "rename": {
+            "min_ms": 509.41,
+            "median_ms": 522.64,
+            "p95_ms": 564.06,
+            "mean_ms": 531.82,
+            "max_ms": 577.72
+          },
+          "prepare_and_rename": {
+            "min_ms": 820.47,
+            "median_ms": 854.49,
+            "p95_ms": 890.11,
+            "mean_ms": 854.29,
+            "max_ms": 891.51
+          },
+          "semantic_tokens_single_file": {
+            "min_ms": 1.41,
+            "median_ms": 1.48,
+            "p95_ms": 1.93,
+            "mean_ms": 1.56,
+            "max_ms": 1.98
+          },
+          "memory": {
+            "metric": "peak_working_set_mib",
+            "value_mib": 84.36,
+            "os_tracked_peak": true,
+            "note": "ok"
+          }
+        },
+        "speedup_vs_baseline_median": {
+          "workspace_symbol": 1.08,
+          "prepare_rename": 1.11,
+          "rename": 1.08,
+          "prepare_and_rename": 1.11,
+          "semantic_tokens_single_file": 1.03
+        }
+      },
+      {
+        "workload": "risk-dense",
+        "scale": 50,
+        "workspace": {
+          "business_cue_files": 50,
+          "cue_mod_files": 1,
+          "packages": 11,
+          "directories": 14,
+          "total_utf8_bytes": 23991,
+          "total_mib": 0.02,
+          "rename_affected_uris": 50,
+          "rename_total_edits": 51,
+          "workspace_symbol_returned": 200,
+          "workspace_symbol_cap": 200,
+          "semantic_tokens_file_bytes": 520,
+          "semantic_tokens_count": 69,
+          "risk_rejection_verified": true
+        },
+        "cold_open_ms": 31.94,
+        "workspace_symbol": {
+          "min_ms": 22.57,
+          "median_ms": 23.85,
+          "p95_ms": 26.0,
+          "mean_ms": 24.11,
+          "max_ms": 26.24
+        },
+        "prepare_rename": {
+          "min_ms": 34.11,
+          "median_ms": 39.33,
+          "p95_ms": 43.52,
+          "mean_ms": 39.18,
+          "max_ms": 45.13
+        },
+        "rename": {
+          "min_ms": 59.24,
+          "median_ms": 64.18,
+          "p95_ms": 70.69,
+          "mean_ms": 65.04,
+          "max_ms": 70.76
+        },
+        "prepare_and_rename": {
+          "min_ms": 94.83,
+          "median_ms": 105.58,
+          "p95_ms": 110.13,
+          "mean_ms": 104.22,
+          "max_ms": 113.04
+        },
+        "semantic_tokens_single_file": {
+          "min_ms": 1.34,
+          "median_ms": 1.48,
+          "p95_ms": 2.05,
+          "mean_ms": 1.55,
+          "max_ms": 2.09
+        },
+        "memory": {
+          "metric": "peak_working_set_mib",
+          "value_mib": 22.6,
+          "os_tracked_peak": true,
+          "note": "ok"
+        },
+        "baseline": {
+          "workload": "risk-dense",
+          "scale": 50,
+          "workspace": {
+            "business_cue_files": 50,
+            "cue_mod_files": 1,
+            "packages": 11,
+            "directories": 14,
+            "total_utf8_bytes": 23991,
+            "total_mib": 0.02,
+            "rename_affected_uris": 50,
+            "rename_total_edits": 51,
+            "workspace_symbol_returned": 200,
+            "workspace_symbol_cap": 200,
+            "semantic_tokens_file_bytes": 520,
+            "semantic_tokens_count": 69,
+            "risk_rejection_verified": true
+          },
+          "cold_open_ms": 28.96,
+          "workspace_symbol": {
+            "min_ms": 24.07,
+            "median_ms": 26.43,
+            "p95_ms": 31.1,
+            "mean_ms": 26.57,
+            "max_ms": 31.38
+          },
+          "prepare_rename": {
+            "min_ms": 38.01,
+            "median_ms": 41.65,
+            "p95_ms": 46.36,
+            "mean_ms": 42.21,
+            "max_ms": 48.78
+          },
+          "rename": {
+            "min_ms": 66.1,
+            "median_ms": 75.05,
+            "p95_ms": 81.48,
+            "mean_ms": 73.44,
+            "max_ms": 81.61
+          },
+          "prepare_and_rename": {
+            "min_ms": 107.12,
+            "median_ms": 114.33,
+            "p95_ms": 126.12,
+            "mean_ms": 115.65,
+            "max_ms": 126.59
+          },
+          "semantic_tokens_single_file": {
+            "min_ms": 1.4,
+            "median_ms": 1.57,
+            "p95_ms": 1.85,
+            "mean_ms": 1.63,
+            "max_ms": 2.5
+          },
+          "memory": {
+            "metric": "peak_working_set_mib",
+            "value_mib": 24.58,
+            "os_tracked_peak": true,
+            "note": "ok"
+          }
+        },
+        "speedup_vs_baseline_median": {
+          "workspace_symbol": 1.11,
+          "prepare_rename": 1.06,
+          "rename": 1.17,
+          "prepare_and_rename": 1.08,
+          "semantic_tokens_single_file": 1.06
+        }
+      },
+      {
+        "workload": "risk-dense",
+        "scale": 200,
+        "workspace": {
+          "business_cue_files": 200,
+          "cue_mod_files": 1,
+          "packages": 41,
+          "directories": 44,
+          "total_utf8_bytes": 95990,
+          "total_mib": 0.09,
+          "rename_affected_uris": 200,
+          "rename_total_edits": 201,
+          "workspace_symbol_returned": 200,
+          "workspace_symbol_cap": 200,
+          "semantic_tokens_file_bytes": 520,
+          "semantic_tokens_count": 69,
+          "risk_rejection_verified": true
+        },
+        "cold_open_ms": 29.47,
+        "workspace_symbol": {
+          "min_ms": 85.26,
+          "median_ms": 91.13,
+          "p95_ms": 98.54,
+          "mean_ms": 91.47,
+          "max_ms": 99.31
+        },
+        "prepare_rename": {
+          "min_ms": 151.86,
+          "median_ms": 158.11,
+          "p95_ms": 166.51,
+          "mean_ms": 159.19,
+          "max_ms": 167.25
+        },
+        "rename": {
+          "min_ms": 269.45,
+          "median_ms": 283.69,
+          "p95_ms": 300.77,
+          "mean_ms": 284.8,
+          "max_ms": 304.02
+        },
+        "prepare_and_rename": {
+          "min_ms": 422.91,
+          "median_ms": 443.64,
+          "p95_ms": 463.36,
+          "mean_ms": 444.0,
+          "max_ms": 471.27
+        },
+        "semantic_tokens_single_file": {
+          "min_ms": 1.28,
+          "median_ms": 1.57,
+          "p95_ms": 2.0,
+          "mean_ms": 1.6,
+          "max_ms": 2.04
+        },
+        "memory": {
+          "metric": "peak_working_set_mib",
+          "value_mib": 54.6,
+          "os_tracked_peak": true,
+          "note": "ok"
+        },
+        "baseline": {
+          "workload": "risk-dense",
+          "scale": 200,
+          "workspace": {
+            "business_cue_files": 200,
+            "cue_mod_files": 1,
+            "packages": 41,
+            "directories": 44,
+            "total_utf8_bytes": 95990,
+            "total_mib": 0.09,
+            "rename_affected_uris": 200,
+            "rename_total_edits": 201,
+            "workspace_symbol_returned": 200,
+            "workspace_symbol_cap": 200,
+            "semantic_tokens_file_bytes": 520,
+            "semantic_tokens_count": 69,
+            "risk_rejection_verified": true
+          },
+          "cold_open_ms": 28.96,
+          "workspace_symbol": {
+            "min_ms": 90.02,
+            "median_ms": 96.72,
+            "p95_ms": 104.74,
+            "mean_ms": 97.5,
+            "max_ms": 104.78
+          },
+          "prepare_rename": {
+            "min_ms": 164.25,
+            "median_ms": 172.78,
+            "p95_ms": 181.31,
+            "mean_ms": 172.91,
+            "max_ms": 181.92
+          },
+          "rename": {
+            "min_ms": 290.37,
+            "median_ms": 312.94,
+            "p95_ms": 337.32,
+            "mean_ms": 314.84,
+            "max_ms": 339.52
+          },
+          "prepare_and_rename": {
+            "min_ms": 463.15,
+            "median_ms": 487.5,
+            "p95_ms": 507.88,
+            "mean_ms": 487.75,
+            "max_ms": 513.92
+          },
+          "semantic_tokens_single_file": {
+            "min_ms": 1.32,
+            "median_ms": 1.51,
+            "p95_ms": 1.98,
+            "mean_ms": 1.58,
+            "max_ms": 2.0
+          },
+          "memory": {
+            "metric": "peak_working_set_mib",
+            "value_mib": 62.98,
+            "os_tracked_peak": true,
+            "note": "ok"
+          }
+        },
+        "speedup_vs_baseline_median": {
+          "workspace_symbol": 1.06,
+          "prepare_rename": 1.09,
+          "rename": 1.1,
+          "prepare_and_rename": 1.1,
+          "semantic_tokens_single_file": 0.96
+        }
+      },
+      {
+        "workload": "risk-dense",
+        "scale": 500,
+        "workspace": {
+          "business_cue_files": 500,
+          "cue_mod_files": 1,
+          "packages": 101,
+          "directories": 104,
+          "total_utf8_bytes": 239990,
+          "total_mib": 0.23,
+          "rename_affected_uris": 500,
+          "rename_total_edits": 501,
+          "workspace_symbol_returned": 200,
+          "workspace_symbol_cap": 200,
+          "semantic_tokens_file_bytes": 520,
+          "semantic_tokens_count": 69,
+          "risk_rejection_verified": true
+        },
+        "cold_open_ms": 29.36,
+        "workspace_symbol": {
+          "min_ms": 221.35,
+          "median_ms": 231.88,
+          "p95_ms": 240.82,
+          "mean_ms": 232.04,
+          "max_ms": 246.85
+        },
+        "prepare_rename": {
+          "min_ms": 375.68,
+          "median_ms": 399.52,
+          "p95_ms": 447.41,
+          "mean_ms": 402.26,
+          "max_ms": 448.94
+        },
+        "rename": {
+          "min_ms": 704.56,
+          "median_ms": 742.72,
+          "p95_ms": 774.57,
+          "mean_ms": 739.46,
+          "max_ms": 780.09
+        },
+        "prepare_and_rename": {
+          "min_ms": 1094.33,
+          "median_ms": 1139.71,
+          "p95_ms": 1207.81,
+          "mean_ms": 1141.73,
+          "max_ms": 1214.19
+        },
+        "semantic_tokens_single_file": {
+          "min_ms": 1.38,
+          "median_ms": 1.55,
+          "p95_ms": 1.95,
+          "mean_ms": 1.62,
+          "max_ms": 2.23
+        },
+        "memory": {
+          "metric": "peak_working_set_mib",
+          "value_mib": 118.08,
+          "os_tracked_peak": true,
+          "note": "ok"
+        },
+        "baseline": {
+          "workload": "risk-dense",
+          "scale": 500,
+          "workspace": {
+            "business_cue_files": 500,
+            "cue_mod_files": 1,
+            "packages": 101,
+            "directories": 104,
+            "total_utf8_bytes": 239990,
+            "total_mib": 0.23,
+            "rename_affected_uris": 500,
+            "rename_total_edits": 501,
+            "workspace_symbol_returned": 200,
+            "workspace_symbol_cap": 200,
+            "semantic_tokens_file_bytes": 520,
+            "semantic_tokens_count": 69,
+            "risk_rejection_verified": true
+          },
+          "cold_open_ms": 29.31,
+          "workspace_symbol": {
+            "min_ms": 231.27,
+            "median_ms": 238.66,
+            "p95_ms": 259.66,
+            "mean_ms": 241.17,
+            "max_ms": 271.89
+          },
+          "prepare_rename": {
+            "min_ms": 426.53,
+            "median_ms": 460.5,
+            "p95_ms": 474.24,
+            "mean_ms": 454.88,
+            "max_ms": 487.07
+          },
+          "rename": {
+            "min_ms": 753.46,
+            "median_ms": 783.79,
+            "p95_ms": 831.27,
+            "mean_ms": 790.41,
+            "max_ms": 836.53
+          },
+          "prepare_and_rename": {
+            "min_ms": 1189.41,
+            "median_ms": 1242.83,
+            "p95_ms": 1296.09,
+            "mean_ms": 1245.29,
+            "max_ms": 1311.23
+          },
+          "semantic_tokens_single_file": {
+            "min_ms": 1.39,
+            "median_ms": 1.55,
+            "p95_ms": 1.97,
+            "mean_ms": 1.62,
+            "max_ms": 2.04
+          },
+          "memory": {
+            "metric": "peak_working_set_mib",
+            "value_mib": 141.5,
+            "os_tracked_peak": true,
+            "note": "ok"
+          }
+        },
+        "speedup_vs_baseline_median": {
+          "workspace_symbol": 1.03,
+          "prepare_rename": 1.15,
+          "rename": 1.06,
+          "prepare_and_rename": 1.09,
+          "semantic_tokens_single_file": 1.0
+        }
+      },
+      {
+        "workload": "large-source",
+        "scale": 50,
+        "workspace": {
+          "business_cue_files": 50,
+          "cue_mod_files": 1,
+          "packages": 11,
+          "directories": 14,
+          "total_utf8_bytes": 297607,
+          "total_mib": 0.28,
+          "rename_affected_uris": 50,
+          "rename_total_edits": 51,
+          "workspace_symbol_returned": 200,
+          "workspace_symbol_cap": 200,
+          "semantic_tokens_file_bytes": 520,
+          "semantic_tokens_count": 69,
+          "risk_rejection_verified": false
+        },
+        "cold_open_ms": 29.98,
+        "workspace_symbol": {
+          "min_ms": 133.99,
+          "median_ms": 179.61,
+          "p95_ms": 226.24,
+          "mean_ms": 181.32,
+          "max_ms": 236.56
+        },
+        "prepare_rename": {
+          "min_ms": 267.74,
+          "median_ms": 282.83,
+          "p95_ms": 293.97,
+          "mean_ms": 283.01,
+          "max_ms": 306.75
+        },
+        "rename": {
+          "min_ms": 570.32,
+          "median_ms": 593.01,
+          "p95_ms": 665.21,
+          "mean_ms": 605.83,
+          "max_ms": 673.66
+        },
+        "prepare_and_rename": {
+          "min_ms": 844.91,
+          "median_ms": 873.44,
+          "p95_ms": 955.09,
+          "mean_ms": 888.84,
+          "max_ms": 963.25
+        },
+        "semantic_tokens_single_file": {
+          "min_ms": 1.39,
+          "median_ms": 1.68,
+          "p95_ms": 2.17,
+          "mean_ms": 1.72,
+          "max_ms": 2.42
+        },
+        "memory": {
+          "metric": "peak_working_set_mib",
+          "value_mib": 144.2,
+          "os_tracked_peak": true,
+          "note": "ok"
+        },
+        "baseline": {
+          "workload": "large-source",
+          "scale": 50,
+          "workspace": {
+            "business_cue_files": 50,
+            "cue_mod_files": 1,
+            "packages": 11,
+            "directories": 14,
+            "total_utf8_bytes": 297607,
+            "total_mib": 0.28,
+            "rename_affected_uris": 50,
+            "rename_total_edits": 51,
+            "workspace_symbol_returned": 200,
+            "workspace_symbol_cap": 200,
+            "semantic_tokens_file_bytes": 520,
+            "semantic_tokens_count": 69,
+            "risk_rejection_verified": false
+          },
+          "cold_open_ms": 29.35,
+          "workspace_symbol": {
+            "min_ms": 128.39,
+            "median_ms": 135.6,
+            "p95_ms": 146.22,
+            "mean_ms": 137.28,
+            "max_ms": 155.7
+          },
+          "prepare_rename": {
+            "min_ms": 366.06,
+            "median_ms": 384.85,
+            "p95_ms": 421.37,
+            "mean_ms": 394.88,
+            "max_ms": 513.43
+          },
+          "rename": {
+            "min_ms": 746.6,
+            "median_ms": 812.41,
+            "p95_ms": 861.23,
+            "mean_ms": 817.64,
+            "max_ms": 967.93
+          },
+          "prepare_and_rename": {
+            "min_ms": 1126.7,
+            "median_ms": 1199.61,
+            "p95_ms": 1282.61,
+            "mean_ms": 1212.52,
+            "max_ms": 1481.36
+          },
+          "semantic_tokens_single_file": {
+            "min_ms": 1.36,
+            "median_ms": 1.49,
+            "p95_ms": 1.81,
+            "mean_ms": 1.56,
+            "max_ms": 2.16
+          },
+          "memory": {
+            "metric": "peak_working_set_mib",
+            "value_mib": 147.29,
+            "os_tracked_peak": true,
+            "note": "ok"
+          }
+        },
+        "speedup_vs_baseline_median": {
+          "workspace_symbol": 0.75,
+          "prepare_rename": 1.36,
+          "rename": 1.37,
+          "prepare_and_rename": 1.37,
+          "semantic_tokens_single_file": 0.89
+        }
+      },
+      {
+        "workload": "large-source",
+        "scale": 200,
+        "workspace": {
+          "business_cue_files": 200,
+          "cue_mod_files": 1,
+          "packages": 41,
+          "directories": 44,
+          "total_utf8_bytes": 1207206,
+          "total_mib": 1.15,
+          "rename_affected_uris": 200,
+          "rename_total_edits": 201,
+          "workspace_symbol_returned": 200,
+          "workspace_symbol_cap": 200,
+          "semantic_tokens_file_bytes": 520,
+          "semantic_tokens_count": 69,
+          "risk_rejection_verified": false
+        },
+        "cold_open_ms": 30.36,
+        "workspace_symbol": {
+          "min_ms": 567.45,
+          "median_ms": 606.06,
+          "p95_ms": 633.2,
+          "mean_ms": 607.4,
+          "max_ms": 640.35
+        },
+        "prepare_rename": {
+          "min_ms": 1272.86,
+          "median_ms": 1333.1,
+          "p95_ms": 1380.28,
+          "mean_ms": 1329.82,
+          "max_ms": 1392.61
+        },
+        "rename": {
+          "min_ms": 2713.88,
+          "median_ms": 2788.63,
+          "p95_ms": 2932.15,
+          "mean_ms": 2808.45,
+          "max_ms": 3004.92
+        },
+        "prepare_and_rename": {
+          "min_ms": 3986.74,
+          "median_ms": 4113.87,
+          "p95_ms": 4302.21,
+          "mean_ms": 4138.28,
+          "max_ms": 4326.64
+        },
+        "semantic_tokens_single_file": {
+          "min_ms": 1.36,
+          "median_ms": 1.52,
+          "p95_ms": 1.88,
+          "mean_ms": 1.55,
+          "max_ms": 2.2
+        },
+        "memory": {
+          "metric": "peak_working_set_mib",
+          "value_mib": 552.24,
+          "os_tracked_peak": true,
+          "note": "ok"
+        },
+        "baseline": {
+          "workload": "large-source",
+          "scale": 200,
+          "workspace": {
+            "business_cue_files": 200,
+            "cue_mod_files": 1,
+            "packages": 41,
+            "directories": 44,
+            "total_utf8_bytes": 1207206,
+            "total_mib": 1.15,
+            "rename_affected_uris": 200,
+            "rename_total_edits": 201,
+            "workspace_symbol_returned": 200,
+            "workspace_symbol_cap": 200,
+            "semantic_tokens_file_bytes": 520,
+            "semantic_tokens_count": 69,
+            "risk_rejection_verified": false
+          },
+          "cold_open_ms": 31.68,
+          "workspace_symbol": {
+            "min_ms": 531.02,
+            "median_ms": 599.07,
+            "p95_ms": 617.64,
+            "mean_ms": 590.06,
+            "max_ms": 632.71
+          },
+          "prepare_rename": {
+            "min_ms": 1644.13,
+            "median_ms": 1740.81,
+            "p95_ms": 1999.72,
+            "mean_ms": 1763.08,
+            "max_ms": 2097.0
+          },
+          "rename": {
+            "min_ms": 3444.24,
+            "median_ms": 3668.11,
+            "p95_ms": 4126.72,
+            "mean_ms": 3694.59,
+            "max_ms": 4160.95
+          },
+          "prepare_and_rename": {
+            "min_ms": 5142.72,
+            "median_ms": 5396.8,
+            "p95_ms": 5805.08,
+            "mean_ms": 5457.67,
+            "max_ms": 6223.72
+          },
+          "semantic_tokens_single_file": {
+            "min_ms": 1.43,
+            "median_ms": 1.76,
+            "p95_ms": 2.38,
+            "mean_ms": 1.82,
+            "max_ms": 3.01
+          },
+          "memory": {
+            "metric": "peak_working_set_mib",
+            "value_mib": 564.18,
+            "os_tracked_peak": true,
+            "note": "ok"
+          }
+        },
+        "speedup_vs_baseline_median": {
+          "workspace_symbol": 0.99,
+          "prepare_rename": 1.31,
+          "rename": 1.32,
+          "prepare_and_rename": 1.31,
+          "semantic_tokens_single_file": 1.16
+        }
+      },
+      {
+        "workload": "large-source",
+        "scale": 500,
+        "workspace": {
+          "business_cue_files": 500,
+          "cue_mod_files": 1,
+          "packages": 101,
+          "directories": 104,
+          "total_utf8_bytes": 3026406,
+          "total_mib": 2.89,
+          "rename_affected_uris": 500,
+          "rename_total_edits": 501,
+          "workspace_symbol_returned": 200,
+          "workspace_symbol_cap": 200,
+          "semantic_tokens_file_bytes": 520,
+          "semantic_tokens_count": 69,
+          "risk_rejection_verified": false
+        },
+        "cold_open_ms": 33.58,
+        "workspace_symbol": {
+          "min_ms": 1476.74,
+          "median_ms": 1559.33,
+          "p95_ms": 1604.64,
+          "mean_ms": 1552.13,
+          "max_ms": 1659.88
+        },
+        "prepare_rename": {
+          "min_ms": 3306.75,
+          "median_ms": 3499.04,
+          "p95_ms": 3865.57,
+          "mean_ms": 3516.88,
+          "max_ms": 4074.9
+        },
+        "rename": {
+          "min_ms": 7087.04,
+          "median_ms": 7363.14,
+          "p95_ms": 8324.82,
+          "mean_ms": 7483.06,
+          "max_ms": 8469.38
+        },
+        "prepare_and_rename": {
+          "min_ms": 10551.12,
+          "median_ms": 10808.67,
+          "p95_ms": 11776.12,
+          "mean_ms": 10999.94,
+          "max_ms": 11919.56
+        },
+        "semantic_tokens_single_file": {
+          "min_ms": 1.39,
+          "median_ms": 1.48,
+          "p95_ms": 2.04,
+          "mean_ms": 1.56,
+          "max_ms": 2.11
+        },
+        "memory": {
+          "metric": "peak_working_set_mib",
+          "value_mib": 1377.34,
+          "os_tracked_peak": true,
+          "note": "ok"
+        },
+        "baseline": {
+          "workload": "large-source",
+          "scale": 500,
+          "workspace": {
+            "business_cue_files": 500,
+            "cue_mod_files": 1,
+            "packages": 101,
+            "directories": 104,
+            "total_utf8_bytes": 3026406,
+            "total_mib": 2.89,
+            "rename_affected_uris": 500,
+            "rename_total_edits": 501,
+            "workspace_symbol_returned": 200,
+            "workspace_symbol_cap": 200,
+            "semantic_tokens_file_bytes": 520,
+            "semantic_tokens_count": 69,
+            "risk_rejection_verified": false
+          },
+          "cold_open_ms": 31.66,
+          "workspace_symbol": {
+            "min_ms": 1287.55,
+            "median_ms": 1392.31,
+            "p95_ms": 1485.01,
+            "mean_ms": 1384.74,
+            "max_ms": 1590.89
+          },
+          "prepare_rename": {
+            "min_ms": 4211.58,
+            "median_ms": 4362.3,
+            "p95_ms": 4510.18,
+            "mean_ms": 4363.27,
+            "max_ms": 4581.97
+          },
+          "rename": {
+            "min_ms": 8824.16,
+            "median_ms": 9013.95,
+            "p95_ms": 9528.69,
+            "mean_ms": 9075.52,
+            "max_ms": 9742.53
+          },
+          "prepare_and_rename": {
+            "min_ms": 13045.31,
+            "median_ms": 13335.49,
+            "p95_ms": 14110.66,
+            "mean_ms": 13438.79,
+            "max_ms": 14195.32
+          },
+          "semantic_tokens_single_file": {
+            "min_ms": 1.36,
+            "median_ms": 1.45,
+            "p95_ms": 1.6,
+            "mean_ms": 1.47,
+            "max_ms": 1.75
+          },
+          "memory": {
+            "metric": "peak_working_set_mib",
+            "value_mib": 1404.55,
+            "os_tracked_peak": true,
+            "note": "ok"
+          }
+        },
+        "speedup_vs_baseline_median": {
+          "workspace_symbol": 0.89,
+          "prepare_rename": 1.25,
+          "rename": 1.22,
+          "prepare_and_rename": 1.23,
+          "semantic_tokens_single_file": 0.98
+        }
+      }
+    ],
+    "over_budget_verification": {
+      "over_budget_total_utf8_bytes": 17640724,
+      "over_budget_total_mib": 16.82,
+      "limit_bytes": 16777216,
+      "limit_mib": 16.0,
+      "rejected_fail_closed": true,
+      "error_code": -32803,
+      "error_message": "cannot rename safely with incomplete workspace: workspace scan truncated at resource limit"
+    }
+  }
+}

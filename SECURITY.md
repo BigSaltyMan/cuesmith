@@ -4,7 +4,7 @@
 
 | Version | Status | Notes |
 | --- | --- | --- |
-| `0.3.x` | Supported | Active release line (`v0.3.3`) |
+| `0.3.x` | Supported | Active release line (`v0.3.4`) |
 | `< 0.3.0` | Unsupported | Please upgrade to the latest `0.3.x` release |
 
 ## Reporting a Vulnerability
@@ -42,7 +42,7 @@ CueSmith is designed as an **offline-by-default, fail-closed** configuration eva
 - Core library packages have zero ambient OS filesystem access; module resolution runs over an explicit `@modsys.ModuleFs` (or in-memory `@modsys.MemoryFs`).
 - Every path segment traversed during `cue.mod/module.cue` discovery, ancestor package inheritance, import resolution, and `@extern(embed)` + `@embed(...)` loading is checked via `path_kind` without following symlinks (`SymlinkRejected`).
 - `modsys` rejects NUL bytes, `..` traversal (`PathEscape`), backslashes, relative imports, `**` recursive globs, nested submodules, and imports escaping into `cue.mod`, bounded by `ModLimits::default()` (`max_files = 256`, `max_packages = 64`, `max_import_depth = 32`, `max_dir_entries = 4,096`). `@embed(glob=...)` pre-compiles glob segments before directory traversal, matches via a linear-memory 2-row rolling DP (`O(|tokens| * |name|)`, zero exponential backtracking, with pre-allocation lower-bound work checks), and enforces a `32`-segment depth cap plus shared cumulative directory (`min(1024, max_files * 2)`), entry (`min(262,144, dirs * max_dir_entries)`), and match-work (`min(1,000,000, entries * 64)`) budgets across all `@embed` attributes in a module load.
-- CLI exit codes are unified across direct file I/O, external schema resources, and `modsys` package traversal (including `trim`, `diff-schema`, `graph`, `export`, and `vet`): filesystem/host boundary errors (`IoError`, `SymlinkRejected`, `PathEscape`, `NotFound`) exit `2`, while invalid UTF-8 (`InvalidUtf8`) and language/validation/limit errors exit `1`.
+- CLI exit codes are unified across direct file I/O, external schema resources, and `modsys` package traversal (including `trim`, `diff-schema`, `graph`, `export`, and `vet`): filesystem/host boundary errors (`IoError`, `SymlinkRejected`, host/CLI argument or `ModuleFs` `PathEscape`, `NotFound`) exit `2`, while invalid UTF-8 (`InvalidUtf8`) and in-source language/validation/module-diagnostic/limit errors (including in-source `@embed(file="../...")` and `import "../..."` path-escape diagnostics) exit `1`.
 
 ### 4. Evaluator, Regex & CLI Input Budgets
 
@@ -79,7 +79,7 @@ CueSmith is designed as an **offline-by-default, fail-closed** configuration eva
 
 > **Important distinction**: CueSmith's logical byte, AST-node, evaluation-step, and work-unit limits bound input sizes and algorithmic complexity inside the pure MoonBit engine, but **do not constitute an operating-system guarantee on resident memory (RSS / Working Set), wall-clock CPU time, or OOM prevention**.
 
-For example, in measured 20-run native LSP benchmarks (`docs/benchmarks.md`), a 500-file `large-source` workspace totaling `2.89 MiB` of logical UTF-8 CUE source observed a Windows Peak Working Set of `1,402.83 MiB` across repeated in-request AST/token/index passes.
+For example, in measured 20-run native LSP benchmarks (`docs/benchmarks.md`, `testdata/benchmarks/v0.3.4.json`), a 500-file `large-source` workspace totaling `2.89 MiB` of logical UTF-8 CUE source observed a Windows Peak Working Set of `1,377.34 MiB` across repeated in-request AST/token/index passes.
 
 When running CueSmith CLI or LSP against untrusted or adversarially large inputs in multi-tenant or CI environments, combine CueSmith's built-in limits with OS-level process isolation (for example Linux cgroups / `ulimit` / container memory & CPU quotas, Windows Job Objects, and wall-clock command timeouts).
 
