@@ -1559,7 +1559,7 @@ test "cli modsys errors: exit 1 for semantic/module errors, exit 2 for usage/mis
     2,
   )
 
-  // 7. Symlink target dir -> exit 2; symlink file inside module traversal -> exit 1
+  // 7. Symlink target dir -> exit 2; symlink file inside module traversal -> exit 2 (unified)
   let mfs_sym_target = @modsys.MemoryFs::from_files([
     ("app/a.cue", "package a\nx: 1\n"),
   ])
@@ -1598,7 +1598,7 @@ test "cli modsys errors: exit 1 for semantic/module errors, exit 2 for usage/mis
       env_sym_file.io(),
       fs=mfs_sym_file.to_module_fs(),
     ),
-    1,
+    2,
   )
 
   // 8. Direct OS IoError inside module traversal -> exit 2 (and vet --json IoError -> exit 2)
@@ -4248,7 +4248,7 @@ test "cli vet & import-schema: resource map JSON errors, IO errors, deduplicated
     assert_true(e_i.stderr.to_string().length() > 0)
   }
 
-  // 2. IO failures on manifest and mapped resource files (NotFound / IoFailure / InvalidUtf8 -> exit 2, --json emits JSON)
+  // 2. IO failures on manifest and mapped resource files (NotFound / IoFailure -> exit 2; InvalidUtf8 -> exit 1; --json emits JSON)
   let e_miss_map = MockEnv::new(files=[
     ("schema.json", simple_schema),
     ("ok.json", "1\n"),
@@ -4299,7 +4299,10 @@ test "cli vet & import-schema: resource map JSON errors, IO errors, deduplicated
       ],
       e_utf8_res.io(),
     ),
-    2,
+    1,
+  )
+  assert_true(
+    e_utf8_res.stdout.to_string().contains("\"kind\":\"SyntaxError\""),
   )
   assert_true(
     e_utf8_res.stdout.to_string().contains("\"file\":\"bad_utf8.json\""),
@@ -5974,4 +5977,298 @@ test "cli wave 14: @extern(embed) and @embed across package dir, explicit file, 
     .to_string()
     .contains("cannot embed files when not in a module"),
   )
+}
+
+///|
+test "cli v0.3.4 Batch 1C: unified exit codes (SymlinkRejected/PathEscape/IoError -> 2, InvalidUtf8 -> 1)" {
+  // 1. Symlink file inside package directory -> exit 2 across export, vet, trim, graph, export-schema, diff-schema
+  let mfs_sym = @modsys.MemoryFs::from_files([
+    ("cue.mod/module.cue", "module: \"example.com/app@v0\"\n"),
+    ("app/a.cue", "package app\n#S: { x: int }\n"),
+    ("v2/a.cue", "package v2\n#S: { x: int }\n"),
+  ])
+  mfs_sym.add_symlink("app/sym.cue")
+  let sym_fs = mfs_sym.to_module_fs()
+  for
+    argv in [
+      ["export", "./app"],
+      ["vet", "--json", "./app"],
+      ["trim", "./app"],
+      ["graph", "./app"],
+      ["export-schema", "./app"],
+      ["diff-schema", "./app", "./v2"],
+      ["diff-schema", "./v2", "./app"],
+    ] {
+    let env = MockEnv::new()
+    assert_eq(@cli.run_cli(argv, env.io(), fs=sym_fs), 2)
+  }
+
+  // 2. PathEscape via relative import inside module -> exit 2 across export, trim, diff-schema, graph
+  let mfs_esc = @modsys.MemoryFs::from_files([
+    ("cue.mod/module.cue", "module: \"example.com/app@v0\"\n"),
+    ("app/a.cue", "package app\nimport \"../secret\"\nx: secret.v\n"),
+    ("v2/a.cue", "package v2\nx: int\n"),
+  ])
+  let esc_fs = mfs_esc.to_module_fs()
+  for
+    argv in [
+      ["export", "./app"],
+      ["trim", "./app"],
+      ["graph", "./app"],
+      ["diff-schema", "./app", "./v2"],
+    ] {
+    let env = MockEnv::new()
+    assert_eq(@cli.run_cli(argv, env.io(), fs=esc_fs), 2)
+  }
+
+  // 3. IoError inside module traversal -> exit 2 for trim and diff-schema dir-vs-dir
+  let base_fs = @modsys.MemoryFs::from_files([
+    ("cue.mod/module.cue", "module: \"example.com/app@v0\"\n"),
+    ("app/a.cue", "package app\nx: 1\n"),
+    ("v2/a.cue", "package v2\nx: 1\n"),
+  ]).to_module_fs()
+  let io_fs : @modsys.ModuleFs = {
+    ..base_fs,
+    list_dir: fn(dir, lim) {
+      if dir == "app" {
+        Err(IoFailure("permission denied"))
+      } else {
+        (base_fs.list_dir)(dir, lim)
+      }
+    },
+  }
+  let env_trim_io = MockEnv::new()
+  assert_eq(@cli.run_cli(["trim", "./app"], env_trim_io.io(), fs=io_fs), 2)
+  let env_diff_io = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(["diff-schema", "./app", "./v2"], env_diff_io.io(), fs=io_fs),
+    2,
+  )
+
+  // 4. InvalidUtf8 inside module traversal -> exit 1 (content error) for export, vet, trim, diff-schema
+  let utf8_fs : @modsys.ModuleFs = {
+    ..base_fs,
+    read_file: fn(path, lim) {
+      if path == "app/a.cue" {
+        Err(InvalidUtf8("invalid UTF-8 byte 0xFF"))
+      } else {
+        (base_fs.read_file)(path, lim)
+      }
+    },
+  }
+  for
+    argv in [
+      ["export", "./app"],
+      ["vet", "--json", "./app"],
+      ["trim", "./app"],
+      ["diff-schema", "./app", "./v2"],
+    ] {
+    let env = MockEnv::new()
+    assert_eq(@cli.run_cli(argv, env.io(), fs=utf8_fs), 1)
+  }
+
+  // 5. Multi-def dir-vs-dir diff-schema without -d preserves @compat.diff_packages parity
+  //    (shared max_eval_steps budget, long summary parity, single-read cache, SchemaMap output)
+  let long_desc = "a".repeat(95)
+  let mfs_multi = @modsys.MemoryFs::from_files([
+    ("cue.mod/module.cue", "module: \"example.com/api@v0\"\n"),
+    (
+      "v1/a.cue",
+      "package api\n#A: { x: int }\n#B: { long_field: \"\{long_desc}\" }\n",
+    ),
+    (
+      "v2/a.cue",
+      "package api\n#A: { x: string }\n#C: { added_field: \"\{long_desc}\" }\n",
+    ),
+  ])
+  let multi_base_fs = mfs_multi.to_module_fs()
+  let read_counts : Map[String, Int32] = Map([])
+  let counted_multi_fs : @modsys.ModuleFs = {
+    ..multi_base_fs,
+    read_file: fn(path, lim) {
+      read_counts[path] = read_counts.get(path).unwrap_or(0) + 1
+      (multi_base_fs.read_file)(path, lim)
+    },
+  }
+  let env_multi = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "--fail-on-breaking", "--format", "json", "./v1", "./v2"],
+      env_multi.io(),
+      fs=counted_multi_fs,
+    ),
+    1,
+  )
+  let direct_report = @compat.diff_packages(multi_base_fs, "./v1", "./v2").unwrap()
+  let direct_json = @compat.format_json(direct_report)
+  assert_eq(env_multi.stdout.to_string(), direct_json + "\n")
+  // Each source file was read once via CachedModuleFs (no double disk read)
+  assert_eq(read_counts.get("v1/a.cue"), Some(1))
+  assert_eq(read_counts.get("v2/a.cue"), Some(1))
+
+  // 6. B1: Shared max_eval_steps budget across SchemaMap defs in dir-vs-dir diff-schema
+  let v1_buf = StringBuilder()
+  let v2_buf = StringBuilder()
+  v1_buf.write_string("package big\n")
+  v2_buf.write_string("package big\n")
+  for i in 0..<8 {
+    v1_buf.write_string(
+      "#D\{i}: { a: \"v0\" | \"v1\" | \"v2\" | \"v3\" | \"v4\" | \"v5\" | \"v6\" | \"v7\" }\n",
+    )
+    v2_buf.write_string(
+      "#D\{i}: { a: \"v0\" | \"v1\" | \"v2\" | \"v3\" | \"v4\" | \"v5\" | \"v6\" | \"v8\" }\n",
+    )
+  }
+  let mfs_budget = @modsys.MemoryFs::from_files([
+    ("cue.mod/module.cue", "module: \"example.com/big@v0\"\n"),
+    ("v1/big.cue", v1_buf.to_string()),
+    ("v2/big.cue", v2_buf.to_string()),
+  ])
+  let budget_fs = mfs_budget.to_module_fs()
+  // Calibrated max_eval_steps where comparing any single def succeeds, but cumulative SchemaMap hits ResourceLimit
+  let shared_limits : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_eval_steps: 400,
+  }
+  for i in 0..<8 {
+    let env_single_def = MockEnv::new()
+    assert_eq(
+      @cli.run_cli(
+        ["diff-schema", "-d", "#D\{i}", "./v1", "./v2"],
+        env_single_def.io(),
+        fs=budget_fs,
+        limits=shared_limits,
+      ),
+      0,
+    )
+  }
+  let env_all_defs = MockEnv::new()
+  assert_eq(
+    @cli.run_cli(
+      ["diff-schema", "./v1", "./v2"],
+      env_all_defs.io(),
+      fs=budget_fs,
+      limits=shared_limits,
+    ),
+    1,
+  )
+  assert_true(env_all_defs.stderr.to_string().contains("evaluation steps"))
+  let direct_budget_res = @compat.diff_packages(budget_fs, "./v1", "./v2", limits={
+    ..@modsys.ModLimits::default(),
+    eval_limits: shared_limits,
+  })
+  assert_true(direct_budget_res is Err(_))
+
+  // 7. B2: vet --json --schema-format json-schema/openapi with InvalidUtf8 and first-file failures
+  let js_schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},\"required\":[\"x\"]}"
+  let oapi_schema =
+    #|openapi: "3.0.3"
+    #|info:
+    #|  title: Demo
+    #|  version: "1.0"
+    #|components:
+    #|  schemas:
+    #|    Item:
+    #|      type: object
+    #|      properties:
+    #|        x:
+    #|          type: integer
+    #|      required: [x]
+  // 7a. json-schema: valid schema + InvalidUtf8 data -> exit 1 with JSON SyntaxError (NOT usage exit 2)
+  let e_js_bad_data = MockEnv::new(files=[("schema.json", js_schema)])
+  e_js_bad_data.bad_utf8["bad.json"] = "invalid byte 0xFF"
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--json", "--schema-format", "json-schema", "schema.json", "bad.json",
+      ],
+      e_js_bad_data.io(),
+    ),
+    1,
+  )
+  assert_true(
+    e_js_bad_data.stdout.to_string().contains("\"kind\":\"SyntaxError\""),
+  )
+  assert_true(
+    e_js_bad_data.stdout.to_string().contains("\"file\":\"bad.json\""),
+  )
+
+  // 7b. json-schema: InvalidUtf8 schema + 2 valid data files -> exit 1, MUST NOT promote ok1.json to schema
+  let e_js_bad_schema = MockEnv::new(files=[
+    ("ok1.json", "{\"x\":1}"),
+    ("ok2.json", "{\"x\":\"not_int\"}"),
+  ])
+  e_js_bad_schema.bad_utf8["bad_schema.json"] = "invalid byte 0xFF"
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--json", "--schema-format", "json-schema", "bad_schema.json", "ok1.json",
+        "ok2.json",
+      ],
+      e_js_bad_schema.io(),
+    ),
+    1,
+  )
+  let bad_schema_out = e_js_bad_schema.stdout.to_string()
+  assert_true(bad_schema_out.contains("\"file\":\"bad_schema.json\""))
+  assert_true(bad_schema_out.contains("\"kind\":\"SyntaxError\""))
+  assert_true(!bad_schema_out.contains("ok1.json"))
+
+  // 7c. openapi: valid schema + InvalidUtf8 data -> exit 1 with JSON SyntaxError
+  let e_oa_bad_data = MockEnv::new(files=[("api.yaml", oapi_schema)])
+  e_oa_bad_data.bad_utf8["bad.json"] = "invalid byte 0xFF"
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--json", "--schema-format", "openapi", "-d", "#Item", "api.yaml",
+        "bad.json",
+      ],
+      e_oa_bad_data.io(),
+    ),
+    1,
+  )
+  assert_true(
+    e_oa_bad_data.stdout.to_string().contains("\"kind\":\"SyntaxError\""),
+  )
+
+  // 7d. openapi: InvalidUtf8 schema + 2 valid data files -> exit 1, no schema promotion
+  let e_oa_bad_schema = MockEnv::new(files=[
+    ("ok1.json", "{\"x\":1}"),
+    ("ok2.json", "{\"x\":2}"),
+  ])
+  e_oa_bad_schema.bad_utf8["bad_api.yaml"] = "invalid byte 0xFF"
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--json", "--schema-format", "openapi", "-d", "#Item", "bad_api.yaml",
+        "ok1.json", "ok2.json",
+      ],
+      e_oa_bad_schema.io(),
+    ),
+    1,
+  )
+  assert_true(
+    e_oa_bad_schema.stdout.to_string().contains("\"file\":\"bad_api.yaml\""),
+  )
+
+  // 7e. Real missing-arg usage error and host NotFound IO error STILL return exit 2
+  let e_missing_arg = MockEnv::new(files=[("schema.json", js_schema)])
+  assert_eq(
+    @cli.run_cli(
+      ["vet", "--json", "--schema-format", "json-schema", "schema.json"],
+      e_missing_arg.io(),
+    ),
+    2,
+  )
+  let e_host_io = MockEnv::new(files=[("schema.json", js_schema)])
+  assert_eq(
+    @cli.run_cli(
+      [
+        "vet", "--json", "--schema-format", "json-schema", "schema.json", "missing.json",
+      ],
+      e_host_io.io(),
+    ),
+    2,
+  )
+  assert_true(e_host_io.stdout.to_string().contains("\"kind\":\"IoError\""))
 }

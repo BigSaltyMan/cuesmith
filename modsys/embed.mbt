@@ -761,11 +761,144 @@ fn load_and_decode_embedded_file(
 }
 
 ///|
-fn match_char_class(
+const DEFAULT_MAX_EMBED_GLOB_DEPTH : Int32 = 32
+
+///|
+const MAX_EMBED_GLOB_DIRS_CAP : Int64 = 1024L
+
+///|
+const MAX_EMBED_GLOB_ENTRIES_CAP : Int64 = 262144L
+
+///|
+const MAX_EMBED_GLOB_WORK_CAP : Int64 = 1000000L
+
+///|
+fn LoadBudgetState::max_embed_glob_dirs(self : LoadBudgetState) -> Int64 {
+  if self.limits.max_files <= 0 {
+    return 0L
+  }
+  let scaled = self.limits.max_files.to_int64() * 2L
+  if scaled > MAX_EMBED_GLOB_DIRS_CAP {
+    MAX_EMBED_GLOB_DIRS_CAP
+  } else {
+    scaled
+  }
+}
+
+///|
+fn LoadBudgetState::max_embed_glob_entries(self : LoadBudgetState) -> Int64 {
+  if self.limits.max_dir_entries <= 0 {
+    return 0L
+  }
+  let dirs = self.max_embed_glob_dirs()
+  if dirs <= 0L {
+    return 0L
+  }
+  let de = self.limits.max_dir_entries.to_int64()
+  if dirs > MAX_EMBED_GLOB_ENTRIES_CAP / de {
+    MAX_EMBED_GLOB_ENTRIES_CAP
+  } else {
+    dirs * de
+  }
+}
+
+///|
+fn LoadBudgetState::max_embed_glob_work(self : LoadBudgetState) -> Int64 {
+  let entries = self.max_embed_glob_entries()
+  if entries <= 0L {
+    return 0L
+  }
+  if entries > MAX_EMBED_GLOB_WORK_CAP / 64L {
+    MAX_EMBED_GLOB_WORK_CAP
+  } else {
+    entries * 64L
+  }
+}
+
+///|
+fn LoadBudgetState::charge_glob_dir(
+  self : LoadBudgetState,
+  path : String,
+  span : @syntax.Span,
+) -> Result[Unit, ModError] {
+  let limit = self.max_embed_glob_dirs()
+  self.glob_dirs_visited += 1L
+  if self.glob_dirs_visited > limit {
+    return Err(
+      mod_err(
+        ResourceLimit,
+        path,
+        "@embed: glob directory traversal (\{self.glob_dirs_visited}) exceeds limit (\{limit})",
+        span~,
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
+fn LoadBudgetState::charge_glob_entry(
+  self : LoadBudgetState,
+  path : String,
+  span : @syntax.Span,
+) -> Result[Unit, ModError] {
+  let limit = self.max_embed_glob_entries()
+  self.glob_entries_scanned += 1L
+  if self.glob_entries_scanned > limit {
+    return Err(
+      mod_err(
+        ResourceLimit,
+        path,
+        "@embed: glob scanned entries (\{self.glob_entries_scanned}) exceeds limit (\{limit})",
+        span~,
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
+fn LoadBudgetState::charge_glob_work(
+  self : LoadBudgetState,
+  work : Int64,
+  path : String,
+  span : @syntax.Span,
+) -> Result[Unit, ModError] {
+  let limit = self.max_embed_glob_work()
+  let delta = if work < 1L { 1L } else { work }
+  self.glob_match_work += delta
+  if self.glob_match_work > limit {
+    return Err(
+      mod_err(
+        ResourceLimit,
+        path,
+        "@embed: glob match work (\{self.glob_match_work}) exceeds limit (\{limit})",
+        span~,
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
+priv struct GlobCharRange {
+  lo : Char
+  hi : Char
+}
+
+///|
+priv enum GlobToken {
+  Star
+  AnyChar
+  Literal(Char)
+  CharClass(Bool, Array[GlobCharRange])
+}
+
+///|
+fn parse_glob_char_class(
   pat : Array[Char],
   start_idx : Int32,
-  ch : Char,
-) -> Result[(Bool, Int32), String] {
+) -> Result[(GlobToken, Int32), String] {
   let len = pat.length()
   let mut idx = start_idx + 1
   if idx >= len {
@@ -776,12 +909,11 @@ fn match_char_class(
     negated = true
     idx += 1
   }
-  let mut matched = false
-  let mut nrange = 0
+  let ranges : Array[GlobCharRange] = []
   while idx < len {
     let c = pat[idx]
-    if c == ']' && nrange > 0 {
-      return Ok((if negated { !matched } else { matched }, idx + 1))
+    if c == ']' && !ranges.is_empty() {
+      return Ok((CharClass(negated, ranges), idx + 1))
     }
     let lo = if c == '\\' {
       idx += 1
@@ -795,7 +927,6 @@ fn match_char_class(
       idx += 1
       c
     }
-    nrange += 1
     if idx + 1 < len && pat[idx] == '-' && pat[idx + 1] != ']' {
       idx += 1
       let hi = if pat[idx] == '\\' {
@@ -811,92 +942,182 @@ fn match_char_class(
         idx += 1
         h
       }
-      if ch >= lo && ch <= hi {
-        matched = true
-      }
-    } else if ch == lo {
-      matched = true
+      ranges.push({ lo, hi, })
+    } else {
+      ranges.push({ lo, hi: lo, })
     }
   }
   Err("syntax error in pattern")
 }
 
 ///|
-fn glob_segment_match(pat : String, name : String) -> Result[Bool, String] {
-  let p = pat.to_array()
-  let s = name.to_array()
-  glob_segment_match_at(p, 0, s, 0)
-}
-
-///|
-fn glob_segment_match_at(
-  pat : Array[Char],
-  pi_in : Int32,
-  name : Array[Char],
-  si_in : Int32,
-) -> Result[Bool, String] {
-  let mut pi = pi_in
-  let mut si = si_in
-  while pi < pat.length() {
-    let pc = pat[pi]
-    match pc {
+fn parse_glob_segment(pat : String) -> Result[Array[GlobToken], String] {
+  let chars = pat.to_array()
+  let len = chars.length()
+  let tokens : Array[GlobToken] = []
+  let mut idx = 0
+  while idx < len {
+    let ch = chars[idx]
+    match ch {
       '*' => {
-        while pi < pat.length() && pat[pi] == '*' {
-          pi += 1
-        }
-        if pi == pat.length() {
-          return Ok(true)
-        }
-        for k in si..<=name.length() {
-          match glob_segment_match_at(pat, pi, name, k) {
-            Err(e) => return Err(e)
-            Ok(true) => return Ok(true)
-            Ok(false) => ()
+        let dup_star = if tokens.is_empty() {
+          false
+        } else {
+          match tokens[tokens.length() - 1] {
+            Star => true
+            _ => false
           }
         }
-        return Ok(false)
+        if !dup_star {
+          tokens.push(Star)
+        }
+        idx += 1
       }
       '?' => {
-        if si >= name.length() {
-          return Ok(false)
-        }
-        pi += 1
-        si += 1
+        tokens.push(AnyChar)
+        idx += 1
       }
-      '[' => {
-        if si >= name.length() {
-          return Ok(false)
-        }
-        match match_char_class(pat, pi, name[si]) {
+      '[' =>
+        match parse_glob_char_class(chars, idx) {
           Err(e) => return Err(e)
-          Ok((false, _)) => return Ok(false)
-          Ok((true, next_pi)) => {
-            pi = next_pi
-            si += 1
+          Ok((tok, next_idx)) => {
+            tokens.push(tok)
+            idx = next_idx
           }
         }
-      }
       '\\' => {
-        pi += 1
-        if pi >= pat.length() {
+        idx += 1
+        if idx >= len {
           return Err("syntax error in pattern")
         }
-        if si >= name.length() || name[si] != pat[pi] {
-          return Ok(false)
-        }
-        pi += 1
-        si += 1
+        tokens.push(Literal(chars[idx]))
+        idx += 1
       }
       _ => {
-        if si >= name.length() || name[si] != pc {
-          return Ok(false)
-        }
-        pi += 1
-        si += 1
+        tokens.push(Literal(ch))
+        idx += 1
       }
     }
   }
-  Ok(si == name.length())
+  Ok(tokens)
+}
+
+///|
+fn glob_char_class_matches(
+  negated : Bool,
+  ranges : Array[GlobCharRange],
+  ch : Char,
+) -> Bool {
+  let mut matched = false
+  for r in ranges {
+    if ch >= r.lo && ch <= r.hi {
+      matched = true
+      break
+    }
+  }
+  if negated {
+    !matched
+  } else {
+    matched
+  }
+}
+
+///|
+fn glob_tokens_match_budgeted(
+  tokens : Array[GlobToken],
+  name : String,
+  budget : LoadBudgetState,
+  source_path : String,
+  span : @syntax.Span,
+) -> Result[Bool, ModError] {
+  if tokens.is_empty() {
+    match budget.charge_glob_work(1L, source_path, span) {
+      Err(e) => return Err(e)
+      Ok(_) => return Ok(name.is_empty())
+    }
+  }
+  let min_n = (name.length().to_int64() + 1L) / 2L
+  let first_factor : Int64 = match tokens[0] {
+    CharClass(_, ranges) => 1L + ranges.length().to_int64()
+    _ => 1L
+  }
+  let min_first_work = (min_n + 1L) * first_factor
+  if budget.glob_match_work + min_first_work > budget.max_embed_glob_work() {
+    match budget.charge_glob_work(min_first_work, source_path, span) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+  }
+  let s = name.to_array()
+  let n = s.length()
+  let mut prev = Array::make(n + 1, false)
+  let mut curr = Array::make(n + 1, false)
+  prev[0] = true
+  for tok in tokens {
+    let range_factor : Int64 = match tok {
+      CharClass(_, ranges) => 1L + ranges.length().to_int64()
+      _ => 1L
+    }
+    let step_work = (n.to_int64() + 1L) * range_factor
+    match budget.charge_glob_work(step_work, source_path, span) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+    let mut any_true = false
+    match tok {
+      Star => {
+        curr[0] = prev[0]
+        if curr[0] {
+          any_true = true
+        }
+        for j in 1..<=n {
+          let v = prev[j] || curr[j - 1]
+          curr[j] = v
+          if v {
+            any_true = true
+          }
+        }
+      }
+      AnyChar => {
+        curr[0] = false
+        for j in 1..<=n {
+          let v = prev[j - 1]
+          curr[j] = v
+          if v {
+            any_true = true
+          }
+        }
+      }
+      Literal(lc) => {
+        curr[0] = false
+        for j in 1..<=n {
+          let v = prev[j - 1] && s[j - 1] == lc
+          curr[j] = v
+          if v {
+            any_true = true
+          }
+        }
+      }
+      CharClass(negated, ranges) => {
+        curr[0] = false
+        for j in 1..<=n {
+          let v = prev[j - 1] &&
+            glob_char_class_matches(negated, ranges, s[j - 1])
+          curr[j] = v
+          if v {
+            any_true = true
+          }
+        }
+      }
+    }
+    if !any_true {
+      return Ok(false)
+    }
+    let tmp = prev
+    prev = curr
+    curr = tmp
+  }
+  Ok(prev[n])
 }
 
 ///|
@@ -904,11 +1125,10 @@ fn collect_glob_matches(
   fs : ModuleFs,
   cur_dir : String,
   rel_prefix : String,
-  segs : Array[String],
+  compiled_segs : Array[Array[GlobToken]],
   seg_idx : Int32,
   in_nested_module : Bool,
   budget : LoadBudgetState,
-  raw_pat : String,
   source_path : String,
   span : @syntax.Span,
   out : Array[(String, Array[String])],
@@ -927,27 +1147,28 @@ fn collect_glob_matches(
     Ok(Missing) | Ok(File) => return Ok(())
     Ok(Dir) => ()
   }
+  match budget.charge_glob_dir(cur_dir, span) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
   let entries = match (fs.list_dir)(cur_dir, budget.limits.max_dir_entries) {
     Err(e) => return Err(fs_err_to_mod_err(cur_dir, e))
     Ok(list) => list
   }
   entries.sort()
-  let pat_seg = segs[seg_idx]
-  let is_last = seg_idx == segs.length() - 1
+  let pat_tokens = compiled_segs[seg_idx]
+  let is_last = seg_idx == compiled_segs.length() - 1
   for entry in entries {
+    match budget.charge_glob_entry(cur_dir, span) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
     if entry.has_prefix(".") {
       continue
     }
-    let matched = match glob_segment_match(pat_seg, entry) {
-      Err(msg) =>
-        return Err(
-          mod_err(
-            EvalError,
-            source_path,
-            "@embed: invalid glob pattern \"\{raw_pat}\": \{msg}",
-            span~,
-          ),
-        )
+    let matched = match
+      glob_tokens_match_budgeted(pat_tokens, entry, budget, source_path, span) {
+      Err(e) => return Err(e)
       Ok(b) => b
     }
     if !matched {
@@ -983,6 +1204,20 @@ fn collect_glob_matches(
               ),
             )
           }
+          let projected = budget.files_read.to_int64() +
+            out.length().to_int64() +
+            1L
+          if budget.limits.max_files < 0 ||
+            projected > budget.limits.max_files.to_int64() {
+            return Err(
+              mod_err(
+                ResourceLimit,
+                full_entry,
+                "loaded file count (\{projected}) exceeds limit (\{budget.limits.max_files})",
+                span~,
+              ),
+            )
+          }
           out.push((rel_entry, split_slash_segments(rel_entry)))
         }
       Ok(Dir) =>
@@ -1004,11 +1239,10 @@ fn collect_glob_matches(
               fs,
               full_entry,
               rel_entry,
-              segs,
+              compiled_segs,
               seg_idx + 1,
               next_nested,
               budget,
-              raw_pat,
               source_path,
               span,
               out,
@@ -1060,17 +1294,41 @@ fn eval_embed_attribute(
         Err(e) => return Err(e)
         Ok(s) => s
       }
+      if segs.length() > DEFAULT_MAX_EMBED_GLOB_DEPTH {
+        return Err(
+          mod_err(
+            ResourceLimit,
+            source_path,
+            "@embed: glob depth (\{segs.length()}) exceeds limit (\{DEFAULT_MAX_EMBED_GLOB_DEPTH})",
+            span=attr.span,
+          ),
+        )
+      }
+      let compiled_segs : Array[Array[GlobToken]] = []
+      for seg in segs {
+        match parse_glob_segment(seg) {
+          Err(msg) =>
+            return Err(
+              mod_err(
+                EvalError,
+                source_path,
+                "@embed: invalid glob pattern \"\{pat}\": \{msg}",
+                span=attr.span,
+              ),
+            )
+          Ok(tokens) => compiled_segs.push(tokens)
+        }
+      }
       let matches : Array[(String, Array[String])] = []
       match
         collect_glob_matches(
           fs,
           file_dir,
           "",
-          segs,
+          compiled_segs,
           0,
           false,
           budget,
-          pat,
           source_path,
           attr.span,
           matches,

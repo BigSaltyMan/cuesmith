@@ -3384,7 +3384,7 @@ test "lsp redteam B3.2: open-doc count, single-doc, cumulative bytes, didChange,
     )
     rt_assert_session_terminated(srv, raw, "max_source_bytes")
   }
-  // didSave with text on a 65th unopened doc when 64 docs are already open
+  // didSave with text on a 65th unopened doc when 64 docs are already open is ignored (non-open URI)
   {
     let srv = @lsp.LspServer::new()
     init_server(srv, root_uri="file:///ws")
@@ -3403,7 +3403,9 @@ test "lsp redteam B3.2: open-doc count, single-doc, cumulative bytes, didChange,
         ]),
       ),
     )
-    rt_assert_session_terminated(srv, raw, "open document count")
+    assert_true(raw.is_empty())
+    assert_false(srv.should_exit())
+    assert_eq(srv.open_document_uris().length(), 64)
   }
 
   // Case 3: didChange > 1024 contentChanges fails closed
@@ -5289,4 +5291,129 @@ test "lsp redteam: Batch 1B workspace scan stop-on-overflow, dense-AST rejection
     rt_rename(srv, a_uri, 1, 0, "#Service"),
     "incomplete workspace",
   )
+}
+
+///|
+test "lsp redteam v0.3.4 Batch 1C: didSave non-open ignore and bounded formatting/codeAction" {
+  // 1. didSave on non-open URI with valid text, oversized text, or non-string text is ignored
+  {
+    let small_limits : @eval.EvalLimits = {
+      ..@eval.EvalLimits::default(),
+      max_source_bytes: 64,
+    }
+    let srv = @lsp.LspServer::new(limits=small_limits)
+    init_server(srv, root_uri="file:///ws")
+    let open_uri = "file:///ws/open.cue"
+    let ghost_uri = "file:///ws/ghost.cue"
+    let _ = did_open(srv, open_uri, 1, "a: 1\n")
+    for
+      tv in [
+        @lsp.JsonValue::JString("x: 1\n"),
+        @lsp.JsonValue::JString(rt_repeat_str("x", 128)),
+        @lsp.JsonValue::int(123),
+      ] {
+      let raw = srv.handle_json(
+        make_notif(
+          "textDocument/didSave",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(ghost_uri))])),
+            ("text", tv),
+          ]),
+        ),
+      )
+      assert_true(raw.is_empty())
+      assert_false(srv.should_exit())
+      assert_eq(srv.open_document_uris(), [open_uri])
+    }
+  }
+
+  // 2. didSave on open URI: valid text updates content, null/omitted text preserves doc, invalid text terminates
+  {
+    let srv = @lsp.LspServer::new()
+    init_server(srv, root_uri="file:///ws")
+    let uri = "file:///ws/a.cue"
+    let _ = did_open(srv, uri, 3, "a: 1\n")
+    let upd = srv.handle_json(
+      make_notif(
+        "textDocument/didSave",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("text", JString("a: 1 & \"bad\"\n")),
+        ]),
+      ),
+    )
+    assert_false(srv.should_exit())
+    assert_true(!upd.is_empty() && upd[0].contains("publishDiagnostics"))
+    let nul_res = srv.handle_json(
+      make_notif(
+        "textDocument/didSave",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("text", JNull),
+        ]),
+      ),
+    )
+    assert_false(srv.should_exit())
+    assert_true(!nul_res.is_empty())
+    let omit_res = srv.handle_json(
+      make_notif(
+        "textDocument/didSave",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+        ]),
+      ),
+    )
+    assert_false(srv.should_exit())
+    assert_true(!omit_res.is_empty())
+    let bad_type = srv.handle_json(
+      make_notif(
+        "textDocument/didSave",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+          ("text", @lsp.JsonValue::int(42)),
+        ]),
+      ),
+    )
+    rt_assert_session_terminated(srv, bad_type, "'text' must be a string")
+  }
+
+  // 3. Bounded formatting & codeAction enforce limits.max_output_bytes
+  let tight_out : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_source_bytes: 4096,
+    max_output_bytes: 20,
+  }
+  let srv = @lsp.LspServer::new(limits=tight_out)
+  init_server(srv, root_uri="file:///ws")
+  let uri = "file:///ws/fmt.cue"
+  // Compact 22-byte source that expands to > 20 bytes when formatted
+  let _ = did_open(srv, uri, 1, "a:1,b:2,c:3,d:4,e:5\n")
+  let fmt_raw = srv.handle_json(
+    make_req(
+      70,
+      "textDocument/formatting",
+      @lsp.JsonValue::obj([
+        ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+      ]),
+    ),
+  )
+  let fmt_msg = parse_json_ok(fmt_raw[0])
+  assert_eq(
+    fmt_msg.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32803)),
+  )
+  assert_false(srv.should_exit())
+  let ca_raw = srv.handle_json(
+    make_req(
+      71,
+      "textDocument/codeAction",
+      @lsp.JsonValue::obj([
+        ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+        ("range", lsp_range(0, 0, 0, 1)),
+        ("context", @lsp.JsonValue::obj([("diagnostics", JArray([]))])),
+      ]),
+    ),
+  )
+  assert_true(!ca_raw[0].contains("Format CUE document"))
+  assert_false(srv.should_exit())
 }

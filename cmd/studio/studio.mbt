@@ -267,6 +267,21 @@ fn BoundedJsonWriter::write_json_string_array(
 }
 
 ///|
+fn BoundedJsonWriter::remaining_bytes_i32(self : BoundedJsonWriter) -> Int32 {
+  if self.exceeded {
+    return 0
+  }
+  let rem = self.max_bytes - self.used_bytes
+  if rem <= 0L {
+    0
+  } else if rem > 2147483647L {
+    2147483647
+  } else {
+    rem.to_int()
+  }
+}
+
+///|
 fn BoundedJsonWriter::finish(self : BoundedJsonWriter) -> String {
   if self.exceeded {
     OUTPUT_LIMIT_FALLBACK_JSON
@@ -2764,19 +2779,14 @@ fn compat_kind_name(kind : @compat.ChangeKind) -> String {
 }
 
 ///|
-/// Compares `old_source` and `new_source` across CUE, JSON Schema, or OpenAPI
-/// 3.x formats and returns semantic breaking/compatible change diagnostics,
-/// human-readable summary text, GitHub-Flavored Markdown PR summary, and a
-/// SARIF 2.1.0 report.
-#export_name("diff_schemas_api")
-pub fn diff_schemas_api(
+fn diff_schemas_api_with_limits(
   old_source : String,
   new_source : String,
   old_format : String,
   new_format : String,
   def_name : String,
+  limits : @eval.EvalLimits,
 ) -> String {
-  let limits = @eval.EvalLimits::default()
   match
     check_sources_bytes(
       [old_source, new_source, old_format, new_format, def_name],
@@ -2810,9 +2820,6 @@ pub fn diff_schemas_api(
     Ok(r) => r
     Err(errs) => return json_error_envelope(errs, limits)
   }
-  let text = @compat.format_text(report)
-  let markdown = @compat.format_markdown(report)
-  let sarif = @compat.format_sarif(report, indent=2)
   let w = BoundedJsonWriter::new(limits)
   w.write_raw_string("{\"ok\":true,\"compatible\":")
   w.write_raw_string(if report.compatible { "true" } else { "false" })
@@ -2825,7 +2832,7 @@ pub fn diff_schemas_api(
   w.write_raw_string(",\"changes\":[")
   for i, ch in report.changes {
     if w.exceeded {
-      break
+      return w.finish()
     }
     if i > 0 {
       w.write_raw_char(',')
@@ -2845,13 +2852,60 @@ pub fn diff_schemas_api(
     w.write_raw_char('}')
   }
   w.write_raw_string("],\"text\":")
+  if w.exceeded {
+    return w.finish()
+  }
+  let text = match
+    @compat.format_text_bounded(report, w.remaining_bytes_i32()) {
+    Ok(s) => s
+    Err(err) => return json_single_error(ResourceLimit, err.message(), limits)
+  }
   w.write_json_string(text)
   w.write_raw_string(",\"markdown\":")
+  if w.exceeded {
+    return w.finish()
+  }
+  let markdown = match
+    @compat.format_markdown_bounded(report, w.remaining_bytes_i32()) {
+    Ok(s) => s
+    Err(err) => return json_single_error(ResourceLimit, err.message(), limits)
+  }
   w.write_json_string(markdown)
   w.write_raw_string(",\"sarif\":")
+  if w.exceeded {
+    return w.finish()
+  }
+  let sarif = match
+    @compat.format_sarif_bounded(report, w.remaining_bytes_i32(), indent=2) {
+    Ok(s) => s
+    Err(err) => return json_single_error(ResourceLimit, err.message(), limits)
+  }
   w.write_json_string(sarif)
   w.write_raw_char('}')
   w.finish()
+}
+
+///|
+/// Compares `old_source` and `new_source` across CUE, JSON Schema, or OpenAPI
+/// 3.x formats and returns semantic breaking/compatible change diagnostics,
+/// human-readable summary text, GitHub-Flavored Markdown PR summary, and a
+/// SARIF 2.1.0 report.
+#export_name("diff_schemas_api")
+pub fn diff_schemas_api(
+  old_source : String,
+  new_source : String,
+  old_format : String,
+  new_format : String,
+  def_name : String,
+) -> String {
+  diff_schemas_api_with_limits(
+    old_source,
+    new_source,
+    old_format,
+    new_format,
+    def_name,
+    @eval.EvalLimits::default(),
+  )
 }
 
 ///|

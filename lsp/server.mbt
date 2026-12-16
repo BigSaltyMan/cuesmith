@@ -621,8 +621,10 @@ fn LspServer::apply_initialize_params(
   }
   if !explicit_roots.is_empty() {
     self.workspace_roots.clear()
+    let seen_roots : Map[String, Bool] = Map([])
     for r in explicit_roots {
-      if !self.workspace_roots.contains(r) {
+      if !seen_roots.contains(r) {
+        seen_roots[r] = true
         self.workspace_roots.push(r)
       }
     }
@@ -953,10 +955,13 @@ fn LspServer::handle_notification(
         Some(u) => u
         None => return []
       }
-      let doc = match (params.get("text"), self.find_doc(uri)) {
-        (Some(JNull), Some(d)) => d
-        (Some(JNull), None) => return []
-        (Some(tv), existing) =>
+      let existing = match self.find_doc(uri) {
+        Some(d) => d
+        None => return []
+      }
+      let doc = match params.get("text") {
+        None | Some(JNull) => existing
+        Some(tv) =>
           match tv.as_string() {
             Some(new_text) => {
               match self.check_doc_budget(uri, new_text) {
@@ -966,23 +971,13 @@ fn LspServer::handle_notification(
                     "resource limit: \{reason}",
                   )
               }
-              let ver = match existing {
-                Some(d) => d.version
-                None => 0
-              }
-              self.upsert_doc(uri, ver, new_text)
+              self.upsert_doc(uri, existing.version, new_text)
             }
             None =>
-              match existing {
-                Some(_) =>
-                  return self.terminate_invalid_session(
-                    "invalid didSave for '\{uri}': 'text' must be a string",
-                  )
-                None => return []
-              }
+              return self.terminate_invalid_session(
+                "invalid didSave for '\{uri}': 'text' must be a string",
+              )
           }
-        (None, Some(d)) => d
-        (None, None) => return []
       }
       self.collect_diagnostics_notifications(Some(doc), None)
     }
@@ -1246,8 +1241,9 @@ fn LspServer::handle_request(
         Some(d) => d
         None => return [json_rpc_result(id, JArray([]))]
       }
-      match compute_format_replacement(doc) {
-        Some(formatted) => {
+      match
+        compute_format_replacement_bounded(doc, self.limits.max_output_bytes) {
+        Ok(Some(formatted)) => {
           let full_range = full_document_range(doc)
           [
             json_rpc_result(
@@ -1261,7 +1257,8 @@ fn LspServer::handle_request(
             ),
           ]
         }
-        None => [json_rpc_result(id, JArray([]))]
+        Ok(None) => [json_rpc_result(id, JArray([]))]
+        Err(msg) => [json_rpc_error(id, -32803, msg)]
       }
     }
     "textDocument/codeAction" => {
@@ -1295,8 +1292,9 @@ fn LspServer::handle_request(
             )
           None => ()
         }
-        match compute_format_replacement(doc) {
-          Some(formatted) =>
+        match
+          compute_format_replacement_bounded(doc, self.limits.max_output_bytes) {
+          Ok(Some(formatted)) =>
             actions.push(
               make_document_code_action(
                 "Format CUE document",
@@ -1306,7 +1304,7 @@ fn LspServer::handle_request(
                 formatted,
               ),
             )
-          None => ()
+          Ok(None) | Err(_) => ()
         }
       }
       [json_rpc_result(id, JArray(actions))]

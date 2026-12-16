@@ -416,8 +416,9 @@ fn write_mod_errors_stderr(io : CliIo, errs : Array[@modsys.ModError]) -> Bool {
 ///|
 fn mod_errors_exit_code(errs : Array[@modsys.ModError]) -> Int32 {
   for err in errs {
-    if err.kind == IoError {
-      return 2
+    match err.kind {
+      IoError | SymlinkRejected | PathEscape => return 2
+      _ => ()
     }
   }
   1
@@ -2390,7 +2391,7 @@ fn read_resource_file_with_budget(
           } else {
             budget.remaining -= consumed
           }
-          2
+          1
         }
         NotFound(_) | IoFailure(_) => 2
       }
@@ -3153,12 +3154,19 @@ fn run_vet(
   }
   let cue_loaded : Array[LoadedInput] = []
   let data_loaded : Array[LoadedInput] = []
+  let mut has_cue_spec = false
   let mut has_data_spec = false
+  let mut data_spec_count = 0
+  let mut first_data_load_failed = false
   let mut cue_load_failed = false
   for spec in classified.file_specs {
-    if spec.kind != Cue {
+    if spec.kind == Cue {
+      has_cue_spec = true
+    } else {
       has_data_spec = true
+      data_spec_count += 1
     }
+    let is_first_data = spec.kind != Cue && data_spec_count == 1
     match read_input_with_budget(spec, io, byte_budget) {
       Ok(item) =>
         match item.spec.kind {
@@ -3171,6 +3179,9 @@ fn run_vet(
         }
         if spec.kind == Cue {
           cue_load_failed = true
+        }
+        if is_first_data {
+          first_data_load_failed = true
         }
         all_errs.push(vet_error_from_io(spec.display, io_err))
       }
@@ -3259,6 +3270,13 @@ fn run_vet(
       }
     _ => ()
   }
+  if (schema_fmt == JsonSchema || schema_fmt == OpenApi) &&
+    (classified.pkg_target is Some(_) || has_cue_spec) {
+    let _ = write_stderr_line(
+      io, "--schema-format cannot be combined with CUE schema files or packages",
+    )
+    return 2
+  }
   if cue_load_failed || cue_parse_failed {
     collect_data_parse_errors(data_loaded, eval_budget, all_errs)
     return finish_vet(io, json_out, all_errs, has_io_err, limits)
@@ -3266,36 +3284,41 @@ fn run_vet(
   let resolved_noncue_fmt : @compat.SchemaFormat? = match schema_fmt {
     Cue => None
     JsonSchema | OpenApi => {
-      if classified.pkg_target is Some(_) || !cue_loaded.is_empty() {
+      if data_spec_count < 2 {
         let _ = write_stderr_line(
-          io, "--schema-format cannot be combined with CUE schema files or packages",
+          io, "vet with --schema-format requires a schema file followed by at least one data file",
         )
         return 2
       }
       if has_io_err {
         return finish_vet(io, json_out, all_errs, true, limits)
       }
+      if first_data_load_failed {
+        collect_data_parse_errors(data_loaded, eval_budget, all_errs)
+        return finish_vet(io, json_out, all_errs, has_io_err, limits)
+      }
       if data_loaded.length() < 2 {
-        let _ = write_stderr_line(
-          io, "vet with --schema-format requires a schema file followed by at least one data file",
-        )
-        return 2
+        return finish_vet(io, json_out, all_errs, has_io_err, limits)
       }
       Some(schema_fmt)
     }
     Auto =>
       if !resource_sources.is_empty() {
-        if has_io_err {
-          return finish_vet(io, json_out, all_errs, true, limits)
-        }
-        if data_loaded.length() < 2 {
-          if !all_errs.is_empty() {
-            return finish_vet(io, json_out, all_errs, has_io_err, limits)
-          }
+        if data_spec_count < 2 {
           return exit_with_stderr(
             io, "vet with --schema-resource or --schema-resource-map requires a schema file followed by at least one data file",
             2,
           )
+        }
+        if has_io_err {
+          return finish_vet(io, json_out, all_errs, true, limits)
+        }
+        if first_data_load_failed {
+          collect_data_parse_errors(data_loaded, eval_budget, all_errs)
+          return finish_vet(io, json_out, all_errs, has_io_err, limits)
+        }
+        if data_loaded.length() < 2 {
+          return finish_vet(io, json_out, all_errs, has_io_err, limits)
         }
         match detect_vet_noncue_schema(data_loaded[0], limits, eval_budget) {
           Some(OpenApi) =>
@@ -3306,19 +3329,23 @@ fn run_vet(
           _ => Some(JsonSchema)
         }
       } else if assert_content || assert_format {
-        if has_io_err {
-          return finish_vet(io, json_out, all_errs, true, limits)
-        }
-        if data_loaded.length() < 2 {
-          if !all_errs.is_empty() {
-            return finish_vet(io, json_out, all_errs, has_io_err, limits)
-          }
+        if data_spec_count < 2 {
           let msg = if assert_content {
             "vet with --content-assertion requires a schema file followed by at least one data file"
           } else {
             "vet with --format-assertion requires a schema file followed by at least one data file"
           }
           return exit_with_stderr(io, msg, 2)
+        }
+        if has_io_err {
+          return finish_vet(io, json_out, all_errs, true, limits)
+        }
+        if first_data_load_failed {
+          collect_data_parse_errors(data_loaded, eval_budget, all_errs)
+          return finish_vet(io, json_out, all_errs, has_io_err, limits)
+        }
+        if data_loaded.length() < 2 {
+          return finish_vet(io, json_out, all_errs, has_io_err, limits)
         }
         match detect_vet_noncue_schema(data_loaded[0], limits, eval_budget) {
           Some(OpenApi) => {
@@ -3334,6 +3361,7 @@ fn run_vet(
       } else if classified.pkg_target is None &&
         cue_loaded.is_empty() &&
         !has_io_err &&
+        !first_data_load_failed &&
         data_loaded.length() >= 2 {
         detect_vet_noncue_schema(data_loaded[0], limits, eval_budget)
       } else {
@@ -3990,6 +4018,34 @@ fn write_trim_diffs_stdout(
 }
 
 ///|
+fn cli_dir_of_normalized_path(path : String) -> String {
+  let chars = path.to_array()
+  let mut last_sep = -1
+  for i, ch in chars {
+    if ch == '/' || ch == '\\' {
+      last_sep = i
+    }
+  }
+  if last_sep < 0 {
+    return "."
+  }
+  if last_sep == 0 {
+    return "/"
+  }
+  if last_sep == 2 && chars.length() >= 3 && chars[1] == ':' {
+    let buf = StringBuilder()
+    buf.write_char(chars[0])
+    buf.write_string(":/")
+    return buf.to_string()
+  }
+  let buf = StringBuilder()
+  for i in 0..<last_sep {
+    buf.write_char(chars[i])
+  }
+  buf.to_string()
+}
+
+///|
 fn run_trim(
   args : Array[String],
   io : CliIo,
@@ -4087,13 +4143,36 @@ fn run_trim(
         Err(msg) => return exit_with_stderr(io, msg, 2)
         Ok(_) => ()
       }
-      @trim.trim_package(
-        mfs,
-        pkg.dir_part,
-        pkg_name?=pkg.pkg_qual,
-        cwd~,
+      let graph = match
+        @modsys.resolve_package(
+          mfs,
+          pkg.dir_part,
+          pkg_name?=pkg.pkg_qual,
+          cwd~,
+          limits=remaining_mod_limits(limits, byte_budget),
+        ) {
+        Ok(g) => g
+        Err(errs) =>
+          return if write_mod_errors_stderr(io, errs) {
+            mod_errors_exit_code(errs)
+          } else {
+            2
+          }
+      }
+      let writable_sources : Array[(String, String)] = []
+      let readonly_sources : Array[(String, String)] = []
+      for lf in graph.root.files {
+        if cli_dir_of_normalized_path(lf.path) == graph.root.dir {
+          writable_sources.push((lf.path, lf.source))
+        } else {
+          readonly_sources.push((lf.path, lf.source))
+        }
+      }
+      @trim.trim_sources(
+        writable_sources,
+        readonly_sources~,
+        package_deps=graph.deps,
         options=trim_opts,
-        mod_limits=remaining_mod_limits(limits, byte_budget),
       )
     }
     _ => {
@@ -4972,6 +5051,55 @@ fn classify_diff_input(
 }
 
 ///|
+fn make_cached_module_fs(mfs : @modsys.ModuleFs) -> @modsys.ModuleFs {
+  let kind_cache : Map[String, Result[@modsys.FsPathKind, @modsys.FsError]] = Map([],
+  )
+  let dir_cache : Map[String, Result[Array[String], @modsys.FsError]] = Map([])
+  let file_cache : Map[String, Result[String, @modsys.FsError]] = Map([])
+  {
+    path_kind: fn(path) {
+      match kind_cache.get(path) {
+        Some(res) => res
+        None => {
+          let res = (mfs.path_kind)(path)
+          kind_cache[path] = res
+          res
+        }
+      }
+    },
+    list_dir: fn(path, max_entries) {
+      let key = "\{path}\u{0000}\{max_entries}"
+      match dir_cache.get(key) {
+        Some(res) =>
+          match res {
+            Ok(arr) => Ok(arr.copy())
+            Err(e) => Err(e)
+          }
+        None => {
+          let res = (mfs.list_dir)(path, max_entries)
+          dir_cache[key] = match res {
+            Ok(arr) => Ok(arr.copy())
+            Err(e) => Err(e)
+          }
+          res
+        }
+      }
+    },
+    read_file: fn(path, max_bytes) {
+      let key = "\{path}\u{0000}\{max_bytes}"
+      match file_cache.get(key) {
+        Some(res) => res
+        None => {
+          let res = (mfs.read_file)(path, max_bytes)
+          file_cache[key] = res
+          res
+        }
+      }
+    },
+  }
+}
+
+///|
 fn eval_diff_pkg_to_value(
   mfs : @modsys.ModuleFs,
   read_bytes : ((String, Int32) -> Result[Bytes, @modsys.FsError])?,
@@ -5587,15 +5715,47 @@ fn run_diff_schema(
         Err(msg) => return exit_with_stderr(io, msg, 2)
         Ok(_) => ()
       }
+      let mod_limits = remaining_mod_limits(limits, byte_budget)
+      let cached_fs = make_cached_module_fs(mfs)
+      match
+        @modsys.resolve_package(
+          cached_fs,
+          old_pkg.dir_part,
+          pkg_name?=old_pkg.pkg_qual,
+          cwd~,
+          limits=mod_limits,
+        ) {
+        Err(errs) =>
+          return exit_mod_fail(
+            io,
+            ModuleErrors(errs, mod_errors_exit_code(errs)),
+          )
+        Ok(_) => ()
+      }
+      match
+        @modsys.resolve_package(
+          cached_fs,
+          new_pkg.dir_part,
+          pkg_name?=new_pkg.pkg_qual,
+          cwd~,
+          limits=mod_limits,
+        ) {
+        Err(errs) =>
+          return exit_mod_fail(
+            io,
+            ModuleErrors(errs, mod_errors_exit_code(errs)),
+          )
+        Ok(_) => ()
+      }
       @compat.diff_packages(
-        mfs,
+        cached_fs,
         old_pkg.dir_part,
         new_pkg.dir_part,
         def_name?=def_name_opt,
         old_pkg?=old_pkg.pkg_qual,
         new_pkg?=new_pkg.pkg_qual,
         cwd~,
-        limits=remaining_mod_limits(limits, byte_budget),
+        limits=mod_limits,
       )
     }
     (None, None, _) => {

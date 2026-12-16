@@ -180,7 +180,7 @@ fn fs_err_to_mod_err(path : String, err : FsError) -> ModError {
         path,
         "size or count (\{actual}) exceeds limit (\{limit})",
       )
-    InvalidUtf8(msg) => mod_err(IoError, path, msg)
+    InvalidUtf8(msg) => mod_err(ParseError, path, msg)
     SymlinkRejected(msg) => mod_err(SymlinkRejected, path, msg)
     PathEscape(msg) => mod_err(PathEscape, path, msg)
     IoFailure(msg) => mod_err(IoError, path, msg)
@@ -1247,11 +1247,22 @@ priv struct LoadBudgetState {
   mut files_read : Int32
   mut packages_loaded : Int32
   mut total_source_bytes : Int64
+  mut glob_dirs_visited : Int64
+  mut glob_entries_scanned : Int64
+  mut glob_match_work : Int64
 }
 
 ///|
 fn LoadBudgetState::new(limits : ModLimits) -> LoadBudgetState {
-  { limits, files_read: 0, packages_loaded: 0, total_source_bytes: 0L, }
+  {
+    limits,
+    files_read: 0,
+    packages_loaded: 0,
+    total_source_bytes: 0L,
+    glob_dirs_visited: 0L,
+    glob_entries_scanned: 0L,
+    glob_match_work: 0L,
+  }
 }
 
 ///|

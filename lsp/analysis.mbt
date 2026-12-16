@@ -4901,9 +4901,11 @@ fn module_package_identity_of(
 ///|
 fn normalize_workspace_roots(workspace_roots : Array[String]) -> Array[String] {
   let eff : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
   for r in workspace_roots {
     let nr = mod_normalize_path(r)
-    if !nr.is_empty() && !eff.contains(nr) {
+    if !nr.is_empty() && !seen.contains(nr) {
+      seen[nr] = true
       eff.push(nr)
     }
   }
@@ -6452,11 +6454,36 @@ pub fn compute_trim_replacement(
 }
 
 ///|
-/// Computes full-document formatting result when `@syntax.format` succeeds and
-/// changes `doc.text`.
+fn compute_format_replacement_bounded(
+  doc : OpenDoc,
+  max_output_bytes : Int32,
+) -> Result[String?, String] {
+  let (_, comments) = match @syntax.tokenize_with_comments(doc.text) {
+    Ok(res) => res
+    Err(_) => return Ok(None)
+  }
+  let file = match @syntax.parse_file(doc.text) {
+    Ok(f) => f
+    Err(_) => return Ok(None)
+  }
+  match
+    @syntax.format_file_with_comments_bounded(file, comments, max_output_bytes) {
+    Ok(formatted) =>
+      Ok(if formatted != doc.text { Some(formatted) } else { None })
+    Err(msg) => Err(msg)
+  }
+}
+
+///|
+/// Computes full-document formatting result when bounded formatting succeeds
+/// and changes `doc.text`.
 pub fn compute_format_replacement(doc : OpenDoc) -> String? {
-  match @syntax.format(doc.text) {
-    Ok(formatted) => if formatted != doc.text { Some(formatted) } else { None }
+  match
+    compute_format_replacement_bounded(
+      doc,
+      @eval.EvalLimits::default().max_output_bytes,
+    ) {
+    Ok(opt) => opt
     Err(_) => None
   }
 }

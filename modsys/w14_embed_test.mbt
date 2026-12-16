@@ -499,3 +499,202 @@ test "wave 14 modsys @embed: fail-closed validation, sandbox escapes, and limits
     "exceeds limit",
   )
 }
+
+///|
+test "modsys v0.3.4 Batch 1C: @embed glob DP, shared budgets, depth cap, and InvalidUtf8 ParseError" {
+  // 1. Pathological backtracking glob `a*a*...*b` finishes immediately via 2-row DP
+  let long_a = "a".repeat(36)
+  let evil_glob = "*a".repeat(18) + "*b"
+  let dp_val = w14_eval_embed(
+    [
+      ("/mod/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+      ("/mod/\{long_a}.json", "1"),
+      (
+        "/mod/main.cue",
+        "@extern(embed)\npackage app\nm: _ @embed(glob=\"\{evil_glob}.json\")\n",
+      ),
+    ],
+    target_dir="/mod",
+  ).unwrap()
+  let dp_json = @codec.export_json_value(dp_val).unwrap()
+  assert_eq(dp_json, "{\"m\":{}}")
+
+  // 2. Unicode scalar `?` matching and character class negation/ranges work accurately
+  let uni_val = w14_eval_embed(
+    [
+      ("/mod/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+      ("/mod/a中1.json", "10"),
+      ("/mod/aX2.json", "20"),
+      ("/mod/aXY1.json", "30"),
+      (
+        "/mod/main.cue", "@extern(embed)\npackage app\nm: _ @embed(glob=\"a?[1-9].json\")\n",
+      ),
+    ],
+    target_dir="/mod",
+  ).unwrap()
+  let uni_json = @codec.export_json_value(uni_val).unwrap()
+  assert_true(uni_json.contains("\"a中1.json\":10"))
+  assert_true(uni_json.contains("\"aX2.json\":20"))
+  assert_true(!uni_json.contains("aXY1.json"))
+
+  // 3. Invalid glob syntax (`[unclosed`, `[^`) fails even in empty/missing subdir (pre-parsed)
+  w14_assert_err_contains(
+    w14_eval_embed(
+      [
+        ("/mod/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+        (
+          "/mod/main.cue", "@extern(embed)\npackage app\nm: _ @embed(glob=\"empty/[unclosed\")\n",
+        ),
+      ],
+      target_dir="/mod",
+    ),
+    "syntax error in pattern",
+  )
+  w14_assert_err_contains(
+    w14_eval_embed(
+      [
+        ("/mod/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+        (
+          "/mod/main.cue", "@extern(embed)\npackage app\nm: _ @embed(glob=\"empty/[^\")\n",
+        ),
+      ],
+      target_dir="/mod",
+    ),
+    "syntax error in pattern",
+  )
+
+  // 4. Glob depth > 32 segments is rejected with ResourceLimit before traversal
+  let deep_pat = "a/".repeat(33) + "*.json"
+  let deep_mem = @modsys.MemoryFs::from_files([
+    ("/mod/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+    (
+      "/mod/main.cue",
+      "@extern(embed)\npackage app\nm: _ @embed(glob=\"\{deep_pat}\")\n",
+    ),
+  ])
+  match
+    @modsys.resolve_package_with_embed(
+      deep_mem.to_module_fs(),
+      "/mod",
+      read_bytes=deep_mem.read_bytes_fn(),
+    ) {
+    Err(errs) => {
+      assert_eq(errs[0].kind, ResourceLimit)
+      assert_true(errs[0].message.contains("glob depth"))
+    }
+    Ok(_) => fail("expected ResourceLimit for glob depth > 32")
+  }
+
+  // 5. Caller-lowered max_files is respected for cumulative glob directory traversal across multiple @embed attributes
+  let multi_files : Array[(String, String)] = [
+    ("/mod/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+    (
+      "/mod/main.cue", "@extern(embed)\npackage app\na: _ @embed(glob=\"*/*.json\")\nb: _ @embed(glob=\"*/*.json\")\nc: _ @embed(glob=\"*/*.json\")\n",
+    ),
+  ]
+  for i in 0..<5 {
+    multi_files.push(("/mod/d\{i}/keep.txt", "ok"))
+  }
+  let multi_mem = @modsys.MemoryFs::from_files(multi_files)
+  let low_limits : @modsys.ModLimits = {
+    ..@modsys.ModLimits::default(),
+    max_files: 6, // max_glob_dirs = 12; 3 globs * (1 root + 5 subdirs) = 18 > 12
+  }
+  match
+    @modsys.resolve_package_with_embed(
+      multi_mem.to_module_fs(),
+      "/mod",
+      limits=low_limits,
+      read_bytes=multi_mem.read_bytes_fn(),
+    ) {
+    Err(errs) => {
+      assert_eq(errs[0].kind, ResourceLimit)
+      assert_true(errs[0].message.contains("glob directory traversal"))
+    }
+    Ok(_) => fail("expected shared cumulative glob directory budget exhaustion")
+  }
+
+  // 6. Glob match work budget fails closed on repeated heavy pattern matching across entries
+  let work_files : Array[(String, String)] = [
+    ("/mod/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+    (
+      "/mod/main.cue", "@extern(embed)\npackage app\na: _ @embed(glob=\"*[a-z]*[a-z]*[a-z]*[a-z]*[a-z]*[a-z]*[a-z]*[a-z]*z\")\n",
+    ),
+  ]
+  for i in 0..<12 {
+    work_files.push(("/mod/f\{i}_" + "a".repeat(40) + ".txt", "x"))
+  }
+  let work_mem = @modsys.MemoryFs::from_files(work_files)
+  let tight_work_limits : @modsys.ModLimits = {
+    ..@modsys.ModLimits::default(),
+    max_files: 2,
+    max_dir_entries: 16, // max_glob_dirs=4, max_glob_entries=64, max_glob_work=4096
+  }
+  match
+    @modsys.resolve_package_with_embed(
+      work_mem.to_module_fs(),
+      "/mod",
+      limits=tight_work_limits,
+      read_bytes=work_mem.read_bytes_fn(),
+    ) {
+    Err(errs) => {
+      assert_eq(errs[0].kind, ResourceLimit)
+      assert_true(errs[0].message.contains("glob match work"))
+    }
+    Ok(_) => fail("expected glob match work budget exhaustion")
+  }
+
+  // 7. InvalidUtf8 during module/embed file load maps to ParseError (not IoError)
+  let utf8_mem = @modsys.MemoryFs::from_files([
+    ("/mod/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+    ("/mod/main.cue", "package app\nx: 1\n"),
+  ])
+  let base_fs = utf8_mem.to_module_fs()
+  let bad_utf8_fs : @modsys.ModuleFs = {
+    ..base_fs,
+    read_file: fn(path, max_bytes) {
+      if path == "/mod/main.cue" {
+        Err(InvalidUtf8("invalid byte 0xFF at offset 0"))
+      } else {
+        (base_fs.read_file)(path, max_bytes)
+      }
+    },
+  }
+  match @modsys.resolve_package(bad_utf8_fs, "/mod") {
+    Err(errs) => assert_eq(errs[0].kind, ParseError)
+    Ok(_) => fail("expected ParseError for InvalidUtf8 in modsys")
+  }
+
+  // 8. N2: Oversized filename from custom ModuleFs is rejected BEFORE DP row allocation
+  let base_long = @modsys.MemoryFs::from_files([
+    ("/mod/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+    (
+      "/mod/main.cue", "@extern(embed)\npackage app\na: _ @embed(glob=\"*.json\")\n",
+    ),
+  ]).to_module_fs()
+  let huge_name = "x".repeat(8192) + ".json"
+  let long_entry_fs : @modsys.ModuleFs = {
+    ..base_long,
+    list_dir: fn(dir, lim) {
+      if dir == "/mod" {
+        Ok(["main.cue", huge_name])
+      } else {
+        (base_long.list_dir)(dir, lim)
+      }
+    },
+  }
+  let tiny_work : @modsys.ModLimits = {
+    ..@modsys.ModLimits::default(),
+    max_files: 2,
+    max_dir_entries: 4, // max_glob_dirs=4, max_glob_entries=16, max_glob_work=1024
+  }
+  match
+    @modsys.resolve_package_with_embed(long_entry_fs, "/mod", limits=tiny_work) {
+    Err(errs) => {
+      assert_eq(errs[0].kind, ResourceLimit)
+      assert_true(errs[0].message.contains("glob match work"))
+    }
+    Ok(_) =>
+      fail("expected early glob match work rejection on oversized entry name")
+  }
+}
