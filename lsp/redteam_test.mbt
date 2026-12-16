@@ -5136,3 +5136,157 @@ test "lsp redteam: Batch 1A doc-comment indexing equivalence and dense file line
     .unwrap()
   assert_true(last_md.contains("doc_1499"))
 }
+
+///|
+test "lsp redteam: Batch 1B workspace scan stop-on-overflow, dense-AST rejection, long And-chain rename, and nested And preservation" {
+  // 1. 30-file >16 MiB workspace: rename rejects -32803 AND backing FS spy proves <= 17 reads!
+  {
+    let chunk = "// " + rt_repeat_str("a", 1048560) + "\npackage app\n"
+    let files : Array[(String, String)] = [
+      ("/ws/cue.mod/module.cue", "module: \"example.com/rt1b\"\n"),
+      ("/ws/app/a.cue", "package app\n#Svc: { port: int }\n"),
+    ]
+    for i in 0..<30 {
+      let tag = if i < 10 { "0\{i}" } else { "\{i}" }
+      files.push(("/ws/app/f_\{tag}.cue", chunk))
+    }
+    let mem = @modsys.MemoryFs::from_files(files)
+    let base_fs = mem.to_module_fs()
+    let app_reads : Ref[Int32] = { val: 0, }
+    let spy_fs : @modsys.ModuleFs = {
+      read_file: fn(p, lim) {
+        if p.has_prefix("/ws/app/") {
+          app_reads.val += 1
+        }
+        (base_fs.read_file)(p, lim)
+      },
+      list_dir: base_fs.list_dir,
+      path_kind: base_fs.path_kind,
+    }
+    let srv = @lsp.LspServer::new(fs=spy_fs, root_uri="file:///ws")
+    init_server(srv, root_uri="file:///ws")
+    let _ = did_open(
+      srv, "file:///ws/app/a.cue", 1, "package app\n#Svc: { port: int }\n",
+    )
+    rt_assert_rename_rejected(
+      rt_rename(srv, "file:///ws/app/a.cue", 1, 0, "#Service"),
+      "workspace scan truncated",
+    )
+    assert_true(app_reads.val <= 17)
+  }
+
+  // 2. Long 120-term `&` chain: unrelated `port` renames cleanly, while unified `shared`
+  //    across s0 and s119 is STILL rejected fail-closed!
+  {
+    let buf = StringBuilder()
+    buf.write_string("package app\nport: 8080\ns0: { shared: 1, u0: 0 }\n")
+    for i in 1..<119 {
+      buf.write_string("s\{i}: { u\{i}: \{i} }\n")
+    }
+    buf.write_string("s119: { shared: 1, u119: 119 }\nmerged: s0")
+    for i in 1..<120 {
+      buf.write_string(" & s\{i}")
+    }
+    buf.write_char('\n')
+    let src = buf.to_string()
+    let srv = @lsp.LspServer::new(root_uri="file:///ws")
+    init_server(srv, root_uri="file:///ws")
+    let uri = "file:///ws/chain.cue"
+    let _ = did_open(srv, uri, 1, src)
+    // Unrelated `port` (line 1, col 0) renames cleanly
+    let ok_res = rt_rename(srv, uri, 1, 0, "listen_port")
+    assert_true(ok_res.get("result") is Some(_))
+    // Unified `shared` inside s0 (line 2, col 6) is STILL rejected!
+    rt_assert_rename_rejected(
+      rt_rename(srv, uri, 2, 6, "common"),
+      "unified across multiple declarations",
+    )
+  }
+
+  // 3. Nested `&` inside Struct RHS, List element, and Alias scope still rejects unsafe field rename
+  {
+    let nested_src =
+      #|package app
+      #|a: { p1: int }
+      #|b: { p1: int }
+      #|c: { p2: int }
+      #|d: { p2: int }
+      #|e: { p3: int }
+      #|f: { p3: int }
+      #|outer_struct: c & { inner: a & b }
+      #|outer_list: [c & d] & [{ p2: int }]
+      #|outer_alias: a & (X=(e & f))
+      #|
+    let srv = @lsp.LspServer::new(root_uri="file:///ws")
+    init_server(srv, root_uri="file:///ws")
+    let uri = "file:///ws/nested.cue"
+    let _ = did_open(srv, uri, 1, nested_src)
+    rt_assert_rename_rejected(
+      rt_rename(srv, uri, 1, 5, "q1"),
+      "unified across multiple declarations",
+    )
+    rt_assert_rename_rejected(
+      rt_rename(srv, uri, 3, 5, "q2"),
+      "unified across multiple declarations",
+    )
+    rt_assert_rename_rejected(
+      rt_rename(srv, uri, 5, 5, "q3"),
+      "unified across multiple declarations",
+    )
+  }
+
+  // 4. Dense AST workspace exceeding custom max_ast_nodes rejects rename fail-closed (-32803)
+  let tiny_ast : @eval.EvalLimits = {
+    ..@eval.EvalLimits::default(),
+    max_ast_nodes: 80,
+  }
+  let dense = StringBuilder()
+  dense.write_string("package app\nport: 80\n")
+  for i in 0..<40 {
+    dense.write_string("d\{i}: \{i}\n")
+  }
+  let mem = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: \"example.com/denseast\"\n"),
+    ("/ws/app/a.cue", "package app\nport: 80\n"),
+    ("/ws/app/b.cue", dense.to_string()),
+  ])
+  let srv = @lsp.LspServer::new(
+    fs=mem.to_module_fs(),
+    root_uri="file:///ws",
+    limits=tiny_ast,
+  )
+  init_server(srv, root_uri="file:///ws")
+  let _ = did_open(srv, "file:///ws/app/a.cue", 1, "package app\nport: 80\n")
+  rt_assert_rename_rejected(
+    rt_rename(srv, "file:///ws/app/a.cue", 1, 0, "listen"),
+    "incomplete workspace",
+  )
+
+  // 5. B3: Malformed module.cue syntax error (`module: {`) fails closed via LspServer
+  //    (prepareRename -> null, rename -> -32803).
+  let mem = @modsys.MemoryFs::from_files([
+    ("/ws/cue.mod/module.cue", "module: {\n"),
+    ("/ws/app/a.cue", "package app\n#Svc: { port: int }\n"),
+  ])
+  let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
+  init_server(srv, root_uri="file:///ws")
+  let a_uri = "file:///ws/app/a.cue"
+  let _ = did_open(srv, a_uri, 1, "package app\n#Svc: { port: int }\n")
+  let prep = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        101,
+        "textDocument/prepareRename",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(a_uri))])),
+          ("position", lsp_pos(1, 0)),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(prep.get("result"), Some(JNull))
+  rt_assert_rename_rejected(
+    rt_rename(srv, a_uri, 1, 0, "#Service"),
+    "incomplete workspace",
+  )
+}

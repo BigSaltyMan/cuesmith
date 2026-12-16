@@ -69,7 +69,19 @@ const ADV_MAX_SCAN_FILES : Int32 = 512
 const ADV_MAX_DIR_ENTRIES : Int32 = 4096
 
 ///|
+const ADV_MAX_EXTRA_IMPORT_DIRS : Int32 = 512
+
+///|
 const ADV_MAX_TOTAL_SOURCE_BYTES : Int64 = 16L * 1024L * 1024L
+
+///|
+const ADV_MAX_SCAN_READ_WORK_BYTES : Int64 = 32L * 1024L * 1024L
+
+///|
+const ADV_MAX_WORKSPACE_TOKENS : Int64 = 3_200_000L
+
+///|
+const ADV_MAX_WORKSPACE_AST_NODES : Int64 = 1_600_000L
 
 ///|
 const MAX_WORKSPACE_SYMBOLS : Int32 = 200
@@ -187,24 +199,176 @@ fn TokenIndex::from_tokens(raw : Array[@syntax.Token]) -> TokenIndex {
 }
 
 ///|
-fn build_indexed_doc_unit(
+priv struct WorkspaceScanBudget {
+  max_accepted_bytes : Int64
+  max_read_work_bytes : Int64
+  max_per_file_tokens : Int64
+  max_workspace_tokens : Int64
+  max_per_file_ast_nodes : Int32
+  max_workspace_ast_nodes : Int64
+  mut accepted_bytes : Int64
+  mut read_work_bytes : Int64
+  mut token_count : Int64
+  mut ast_nodes : Int64
+  mut dirs_scanned : Int32
+  mut files_attempted : Int32
+  mut truncated : Bool
+}
+
+///|
+fn WorkspaceScanBudget::new(limits : @eval.EvalLimits) -> WorkspaceScanBudget {
+  let max_accepted_bytes = adv_effective_total_budget(limits)
+  let max_read_work_bytes : Int64 = if limits.max_source_bytes <= 0 {
+    0L
+  } else {
+    let raw = max_accepted_bytes + limits.max_source_bytes.to_int64()
+    if raw > ADV_MAX_SCAN_READ_WORK_BYTES {
+      ADV_MAX_SCAN_READ_WORK_BYTES
+    } else {
+      raw
+    }
+  }
+  let max_per_file_ast_nodes : Int32 = if limits.max_ast_nodes <= 0 {
+    0
+  } else {
+    limits.max_ast_nodes
+  }
+  let max_workspace_ast_nodes : Int64 = if max_per_file_ast_nodes <= 0 {
+    0L
+  } else {
+    let scaled = max_per_file_ast_nodes.to_int64() * 16L
+    if scaled > ADV_MAX_WORKSPACE_AST_NODES {
+      ADV_MAX_WORKSPACE_AST_NODES
+    } else {
+      scaled
+    }
+  }
+  let max_per_file_tokens : Int64 = if max_per_file_ast_nodes <= 0 {
+    0L
+  } else {
+    let scaled = max_per_file_ast_nodes.to_int64() * 4L
+    if scaled > ADV_MAX_WORKSPACE_TOKENS {
+      ADV_MAX_WORKSPACE_TOKENS
+    } else {
+      scaled
+    }
+  }
+  let max_workspace_tokens : Int64 = if max_per_file_ast_nodes <= 0 {
+    0L
+  } else {
+    let scaled = max_per_file_ast_nodes.to_int64() * 32L
+    if scaled > ADV_MAX_WORKSPACE_TOKENS {
+      ADV_MAX_WORKSPACE_TOKENS
+    } else {
+      scaled
+    }
+  }
+  {
+    max_accepted_bytes,
+    max_read_work_bytes,
+    max_per_file_tokens,
+    max_workspace_tokens,
+    max_per_file_ast_nodes,
+    max_workspace_ast_nodes,
+    accepted_bytes: 0L,
+    read_work_bytes: 0L,
+    token_count: 0L,
+    ast_nodes: 0L,
+    dirs_scanned: 0,
+    files_attempted: 0,
+    truncated: false,
+  }
+}
+
+///|
+priv enum IndexedDocUnitError {
+  Syntax(String)
+  SingleFileBudget(String)
+  WorkspaceBudget(String)
+}
+
+///|
+/// Two-layer bounded lex + parse for workspace snapshots:
+/// 1. Pre-parse token ceiling (per-file & cumulative workspace) stops pathological
+///    token-dense files BEFORE `@syntax.parse_file` allocates an AST.
+/// 2. Post-parse AST node count via `@eval.count_file_ast_nodes` enforces exact
+///    per-file (`limits.max_ast_nodes`) and cumulative workspace AST ceilings.
+fn build_indexed_doc_unit_bounded(
   uri : String,
   norm_path : String,
   source : String,
-) -> Result[(TokenIndex, ParsedDocUnit), @syntax.SyntaxError] {
+  budget : WorkspaceScanBudget,
+) -> Result[(TokenIndex, ParsedDocUnit, Int32, Int32), IndexedDocUnitError] {
   let (raw_tokens, comments) = match @syntax.tokenize_with_comments(source) {
     Ok(pair) => pair
-    Err(le) => return Err(Lex(le))
+    Err(le) => return Err(Syntax(@syntax.SyntaxError::Lex(le).message()))
   }
+  let raw_tok_count : Int32 = raw_tokens.length()
+  let tok_i64 = raw_tok_count.to_int64()
+  if budget.max_workspace_tokens <= 0L ||
+    budget.token_count + tok_i64 > budget.max_workspace_tokens {
+    budget.truncated = true
+    return Err(WorkspaceBudget("cumulative workspace token limit exceeded"))
+  }
+  if tok_i64 > budget.max_per_file_tokens {
+    budget.token_count += tok_i64
+    budget.truncated = true
+    if budget.token_count >= budget.max_workspace_tokens {
+      return Err(WorkspaceBudget("cumulative workspace token limit exceeded"))
+    }
+    return Err(SingleFileBudget("source file token count exceeds limit"))
+  }
+  budget.token_count += tok_i64
+
   let tokens = TokenIndex::from_tokens(raw_tokens)
   let unit = match
     build_parsed_doc_unit_from_lexed(
       uri, norm_path, source, raw_tokens, comments,
     ) {
     Ok(u) => u
-    Err(se) => return Err(se)
+    Err(se) => return Err(Syntax(se.message()))
   }
-  Ok((tokens, unit))
+
+  let rem_ast_i64 = budget.max_workspace_ast_nodes - budget.ast_nodes
+  let per_file_ast_i64 = budget.max_per_file_ast_nodes.to_int64()
+  if budget.max_workspace_ast_nodes <= 0L || rem_ast_i64 <= 0L {
+    budget.truncated = true
+    return Err(WorkspaceBudget("cumulative workspace AST node limit exceeded"))
+  }
+  let capped_by_ws_ast = rem_ast_i64 < per_file_ast_i64
+  let eff_ast_cap : Int32 = if capped_by_ws_ast {
+    clamp_i64_to_i32(rem_ast_i64)
+  } else {
+    budget.max_per_file_ast_nodes
+  }
+  let ast_count = match @eval.count_file_ast_nodes(unit.ast, eff_ast_cap) {
+    Ok(n) => {
+      budget.ast_nodes += n.to_int64()
+      n
+    }
+    Err(_) => {
+      budget.truncated = true
+      if capped_by_ws_ast {
+        budget.ast_nodes = budget.max_workspace_ast_nodes
+        return Err(
+          WorkspaceBudget("cumulative workspace AST node limit exceeded"),
+        )
+      } else {
+        budget.ast_nodes += per_file_ast_i64 + 1L
+        if budget.ast_nodes >= budget.max_workspace_ast_nodes {
+          return Err(
+            WorkspaceBudget("cumulative workspace AST node limit exceeded"),
+          )
+        }
+        return Err(
+          SingleFileBudget(
+            "source file AST node count exceeds max_ast_nodes limit",
+          ),
+        )
+      }
+    }
+  }
+  Ok((tokens, unit, raw_tok_count, ast_count))
 }
 
 ///|
@@ -561,6 +725,8 @@ priv struct SnapshotFile {
   source : String
   unit : ParsedDocUnit
   tokens : TokenIndex
+  raw_token_count : Int32
+  ast_node_count : Int32
   manifest_root : String?
   import_prefix : String?
   pkg_name : String?
@@ -602,7 +768,7 @@ fn is_benign_missing_dir(err : @modsys.FsError) -> Bool {
 
 ///|
 fn find_enclosing_manifest(
-  manifests : Map[String, @modsys.ModuleManifest],
+  manifests : Map[String, @modsys.ModuleManifest?],
   dir : String,
 ) -> @modsys.ModuleManifest? {
   let mut cur : String? = Some(mod_normalize_path(dir))
@@ -610,7 +776,8 @@ fn find_enclosing_manifest(
     match cur {
       Some(d) => {
         match manifests.get(d) {
-          Some(m) => return Some(m)
+          Some(Some(m)) => return Some(m)
+          Some(None) => return None // Discovered-but-failed module root boundary: never fall through to parent module
           None => ()
         }
         cur = mod_parent_dir(d)
@@ -626,29 +793,121 @@ fn load_manifest_for_dir(
   overlay_fs : @modsys.ModuleFs,
   dir : String,
   mod_limits : @modsys.ModLimits,
-  manifests : Map[String, @modsys.ModuleManifest],
+  manifests : Map[String, @modsys.ModuleManifest?],
   manifest_checked : Map[String, Bool],
+  manifest_roots_loaded : Map[String, Bool],
+  open_paths : Map[String, Bool],
   dir_errors : Array[(String, String)],
+  budget : WorkspaceScanBudget,
 ) -> @modsys.ModuleManifest? {
   let norm_dir = mod_normalize_path(dir)
-  if !manifest_checked.contains(norm_dir) {
-    manifest_checked.set(norm_dir, true)
-    match
-      @modsys.load_module_manifest(overlay_fs, norm_dir, limits=mod_limits) {
-      Ok(Some(m)) => {
-        let r = mod_normalize_path(m.root_dir)
-        manifests.set(r, { ..m, root_dir: r, })
-      }
-      Ok(None) => ()
-      Err(e) =>
-        if e.kind == InvalidManifest ||
-          e.kind == SymlinkRejected ||
-          e.kind == PathEscape ||
-          e.kind == ResourceLimit ||
-          e.kind == IoError {
-          dir_errors.push((e.path, e.format()))
-        }
+  if manifest_checked.contains(norm_dir) {
+    return find_enclosing_manifest(manifests, norm_dir)
+  }
+  manifest_checked.set(norm_dir, true)
+  let raw_root = match @modsys.find_module_root(overlay_fs, norm_dir) {
+    Ok(Some(r)) => r
+    Ok(None) => return find_enclosing_manifest(manifests, norm_dir)
+    Err(e) => {
+      dir_errors.push((e.path, e.format()))
+      manifests.set(norm_dir, None)
+      return None
     }
+  }
+  let norm_root = mod_normalize_path(raw_root)
+  if manifest_roots_loaded.contains(norm_root) {
+    return match manifests.get(norm_root) {
+      Some(Some(m)) => Some(m)
+      _ => None
+    }
+  }
+  manifest_roots_loaded.set(norm_root, true)
+  // Record a failed-boundary sentinel first so any read/parse failure blocks
+  // falling through to an enclosing parent module.
+  manifests.set(norm_root, None)
+  let mod_file = adv_join_path(
+    adv_join_path(norm_root, "cue.mod"),
+    "module.cue",
+  )
+  let per_file_max = mod_limits.eval_limits.max_source_bytes
+  let is_open = open_paths.contains(mod_file)
+  let source_opt : String? = if is_open {
+    match (overlay_fs.read_file)(mod_file, per_file_max) {
+      Ok(s) => Some(s)
+      Err(e) => {
+        dir_errors.push((mod_file, fs_error_message(e)))
+        None
+      }
+    }
+  } else {
+    let rem_work = budget.max_read_work_bytes - budget.read_work_bytes
+    if per_file_max < 0 ||
+      rem_work < 0L ||
+      (rem_work == 0L && budget.max_read_work_bytes > 0L) {
+      budget.truncated = true
+      dir_errors.push(
+        (
+          mod_file, "cumulative workspace read work budget exceeded while loading module manifest",
+        ),
+      )
+      None
+    } else {
+      let capped_by_work = rem_work < per_file_max.to_int64()
+      let read_limit_i64 = if capped_by_work {
+        rem_work
+      } else {
+        per_file_max.to_int64()
+      }
+      let read_limit = clamp_i64_to_i32(read_limit_i64)
+      match (overlay_fs.read_file)(mod_file, read_limit) {
+        Ok(s) => {
+          let u8_len = adv_utf8_byte_len(s).to_int64()
+          budget.read_work_bytes += u8_len
+          Some(s)
+        }
+        Err(TooLarge(actual, lim)) => {
+          budget.read_work_bytes += read_limit_i64 + 1L
+          if capped_by_work ||
+            budget.read_work_bytes >= budget.max_read_work_bytes {
+            budget.truncated = true
+            dir_errors.push(
+              (
+                mod_file, "cumulative workspace read work budget exceeded while loading module manifest",
+              ),
+            )
+          } else {
+            dir_errors.push((mod_file, fs_error_message(TooLarge(actual, lim))))
+          }
+          None
+        }
+        Err(NotFound(msg)) | Err(SymlinkRejected(msg)) | Err(PathEscape(msg)) => {
+          dir_errors.push((mod_file, msg))
+          None
+        }
+        Err(InvalidUtf8(msg)) | Err(IoFailure(msg)) => {
+          let charge = if read_limit_i64 > 0L { read_limit_i64 } else { 1L }
+          budget.read_work_bytes += charge
+          if budget.read_work_bytes >= budget.max_read_work_bytes {
+            budget.truncated = true
+          }
+          dir_errors.push((mod_file, msg))
+          None
+        }
+      }
+    }
+  }
+  match source_opt {
+    Some(source) =>
+      match
+        @modsys.parse_module_manifest(
+          source,
+          root_dir=norm_root,
+          limits=mod_limits.eval_limits,
+        ) {
+        Ok(m) => manifests.set(norm_root, Some({ ..m, root_dir: norm_root, }))
+        Err(e) => dir_errors.push((e.path, e.format()))
+      }
+    None => ()
   }
   find_enclosing_manifest(manifests, norm_dir)
 }
@@ -659,8 +918,14 @@ fn scan_single_readonly_dir(
   dir : String,
   file_set : Map[String, Bool],
   dir_errors : Array[(String, String)],
-  truncated_ref : Ref[Bool],
+  budget : WorkspaceScanBudget,
+  existing_file_count~ : Int32 = 0,
 ) -> Unit {
+  if budget.dirs_scanned >= ADV_MAX_SCAN_DIRS {
+    budget.truncated = true
+    return
+  }
+  budget.dirs_scanned += 1
   let nd = mod_normalize_path(dir)
   match (overlay_fs.path_kind)(nd) {
     Ok(Dir) => ()
@@ -686,10 +951,12 @@ fn scan_single_readonly_dir(
         match (overlay_fs.path_kind)(child) {
           Ok(File) =>
             if adv_is_cue_file_entry(entry) {
-              if file_set.length() >= ADV_MAX_SCAN_FILES {
-                truncated_ref.val = true
-              } else {
-                file_set.set(child, true)
+              if !file_set.contains(child) {
+                if existing_file_count + file_set.length() >= ADV_MAX_SCAN_FILES {
+                  budget.truncated = true
+                } else {
+                  file_set.set(child, true)
+                }
               }
             }
           Ok(SymlinkOrSpecial) =>
@@ -700,6 +967,12 @@ fn scan_single_readonly_dir(
           Err(e) => dir_errors.push((child, fs_error_message(e)))
         }
       }
+    Err(TooLarge(_, _)) => {
+      budget.truncated = true
+      dir_errors.push(
+        (nd, "directory entry count exceeds ADV_MAX_DIR_ENTRIES limit"),
+      )
+    }
     Err(e) =>
       if !is_benign_missing_dir(e) {
         dir_errors.push((nd, fs_error_message(e)))
@@ -1054,22 +1327,26 @@ fn collect_candidate_cue_paths(
   workspace_roots : Array[String],
   docs : Array[OpenDoc],
   mod_limits : @modsys.ModLimits,
+  budget : WorkspaceScanBudget,
 ) -> (
   Array[String],
-  Map[String, @modsys.ModuleManifest],
+  Map[String, @modsys.ModuleManifest?],
   Array[String],
   Array[(String, String)],
   Array[(String, String, String)],
-  Bool,
+  Map[String, Bool],
 ) {
-  let manifests : Map[String, @modsys.ModuleManifest] = Map([])
+  let manifests : Map[String, @modsys.ModuleManifest?] = Map([])
   let manifest_checked : Map[String, Bool] = Map([])
+  let manifest_roots_loaded : Map[String, Bool] = Map([])
   let dir_errors : Array[(String, String)] = []
   let identity_conflicts : Array[(String, String, String)] = []
 
   // Detect multiple open URIs normalizing to the exact same filesystem path
   let seen_open_paths : Map[String, OpenDoc] = Map([])
+  let open_paths : Map[String, Bool] = Map([])
   for doc in docs {
+    open_paths.set(doc.norm_path, true)
     match seen_open_paths.get(doc.norm_path) {
       Some(prev) =>
         if prev.uri != doc.uri {
@@ -1080,9 +1357,11 @@ fn collect_candidate_cue_paths(
   }
 
   let eff_roots : Array[String] = []
+  let eff_roots_seen : Map[String, Bool] = Map([])
   for r in workspace_roots {
     let nr = mod_normalize_path(r)
-    if !nr.is_empty() && !eff_roots.contains(nr) {
+    if !nr.is_empty() && !eff_roots_seen.contains(nr) {
+      eff_roots_seen.set(nr, true)
       eff_roots.push(nr)
     }
   }
@@ -1090,16 +1369,17 @@ fn collect_candidate_cue_paths(
   if eff_roots.is_empty() {
     for doc in docs {
       let pd = mod_parent_dir(doc.norm_path).unwrap_or(".")
-      if !eff_roots.contains(pd) {
+      if !eff_roots_seen.contains(pd) {
+        eff_roots_seen.set(pd, true)
         eff_roots.push(pd)
       }
     }
   }
 
   let file_set : Map[String, Bool] = Map([])
-  let truncated_ref : Ref[Bool] = { val: false, }
   let queue : Array[String] = []
   let queued_dirs : Map[String, Bool] = Map([])
+  let scanned_dirs_seen : Map[String, Bool] = Map([])
   let push_ws_dir = fn(raw_d : String) {
     let d = mod_normalize_path(raw_d)
     if !queued_dirs.contains(d) {
@@ -1109,46 +1389,69 @@ fn collect_candidate_cue_paths(
   }
 
   for r in eff_roots {
-    push_ws_dir(r)
+    let nr = mod_normalize_path(r)
+    if !queued_dirs.contains(nr) {
+      if queued_dirs.length() >= ADV_MAX_SCAN_DIRS {
+        budget.truncated = true
+        break
+      }
+      push_ws_dir(nr)
+    }
     let _ = load_manifest_for_dir(
-      overlay_fs, r, mod_limits, manifests, manifest_checked, dir_errors,
+      overlay_fs, nr, mod_limits, manifests, manifest_checked, manifest_roots_loaded,
+      open_paths, dir_errors, budget,
     )
+    if budget.max_read_work_bytes > 0L &&
+      budget.read_work_bytes >= budget.max_read_work_bytes {
+      budget.truncated = true
+      break
+    }
   }
 
   for doc in docs {
     if adv_is_scannable_cue_path(doc.norm_path) {
       if file_set.length() >= ADV_MAX_SCAN_FILES &&
         !file_set.contains(doc.norm_path) {
-        truncated_ref.val = true
+        budget.truncated = true
       } else {
         file_set.set(doc.norm_path, true)
       }
     }
     let pd = mod_parent_dir(doc.norm_path).unwrap_or(".")
     let _ = load_manifest_for_dir(
-      overlay_fs, pd, mod_limits, manifests, manifest_checked, dir_errors,
+      overlay_fs, pd, mod_limits, manifests, manifest_checked, manifest_roots_loaded,
+      open_paths, dir_errors, budget,
     )
     // Open doc outside explicit workspace adds only its own package dir (non-recursive)
     if is_in_explicit_workspace(pd, eff_roots) {
-      push_ws_dir(pd)
-    } else {
-      scan_single_readonly_dir(
-        overlay_fs, pd, file_set, dir_errors, truncated_ref,
-      )
+      let npd = mod_normalize_path(pd)
+      if !queued_dirs.contains(npd) {
+        if queued_dirs.length() >= ADV_MAX_SCAN_DIRS {
+          budget.truncated = true
+        } else {
+          push_ws_dir(npd)
+        }
+      }
+    } else if !scanned_dirs_seen.contains(pd) {
+      scanned_dirs_seen.set(pd, true)
+      scan_single_readonly_dir(overlay_fs, pd, file_set, dir_errors, budget)
     }
   }
 
   // Recursive BFS strictly bounded to authorized workspace roots
   let mut head : Int32 = 0
-  let mut scanned_dirs : Int32 = 0
   while head < queue.length() {
-    if scanned_dirs >= ADV_MAX_SCAN_DIRS {
-      truncated_ref.val = true
+    if budget.dirs_scanned >= ADV_MAX_SCAN_DIRS {
+      budget.truncated = true
       break
     }
     let dir = queue[head]
     head += 1
-    scanned_dirs += 1
+    if scanned_dirs_seen.contains(dir) {
+      continue
+    }
+    scanned_dirs_seen.set(dir, true)
+    budget.dirs_scanned += 1
 
     match (overlay_fs.path_kind)(dir) {
       Ok(Dir) => ()
@@ -1166,8 +1469,14 @@ fn collect_candidate_cue_paths(
     }
 
     let _ = load_manifest_for_dir(
-      overlay_fs, dir, mod_limits, manifests, manifest_checked, dir_errors,
+      overlay_fs, dir, mod_limits, manifests, manifest_checked, manifest_roots_loaded,
+      open_paths, dir_errors, budget,
     )
+    if budget.max_read_work_bytes > 0L &&
+      budget.read_work_bytes >= budget.max_read_work_bytes {
+      budget.truncated = true
+      break
+    }
 
     match (overlay_fs.list_dir)(dir, ADV_MAX_DIR_ENTRIES) {
       Ok(entries) =>
@@ -1179,18 +1488,23 @@ fn collect_candidate_cue_paths(
           match (overlay_fs.path_kind)(child) {
             Ok(Dir) =>
               if !adv_should_skip_scan_dir(entry) {
-                if queued_dirs.length() >= ADV_MAX_SCAN_DIRS {
-                  truncated_ref.val = true
-                } else {
-                  push_ws_dir(child)
+                let norm_child = mod_normalize_path(child)
+                if !queued_dirs.contains(norm_child) {
+                  if queued_dirs.length() >= ADV_MAX_SCAN_DIRS {
+                    budget.truncated = true
+                  } else {
+                    push_ws_dir(norm_child)
+                  }
                 }
               }
             Ok(File) =>
               if adv_is_cue_file_entry(entry) {
-                if file_set.length() >= ADV_MAX_SCAN_FILES {
-                  truncated_ref.val = true
-                } else {
-                  file_set.set(child, true)
+                if !file_set.contains(child) {
+                  if file_set.length() >= ADV_MAX_SCAN_FILES {
+                    budget.truncated = true
+                  } else {
+                    file_set.set(child, true)
+                  }
                 }
               }
             Ok(SymlinkOrSpecial) =>
@@ -1203,6 +1517,12 @@ fn collect_candidate_cue_paths(
             Err(e) => dir_errors.push((child, fs_error_message(e)))
           }
         }
+      Err(TooLarge(_, _)) => {
+        budget.truncated = true
+        dir_errors.push(
+          (dir, "directory entry count exceeds ADV_MAX_DIR_ENTRIES limit"),
+        )
+      }
       Err(e) =>
         if !is_benign_missing_dir(e) {
           dir_errors.push((dir, fs_error_message(e)))
@@ -1213,15 +1533,20 @@ fn collect_candidate_cue_paths(
   // Read-only context expansion: for every discovered directory inside a module,
   // inspect ancestor directories up to `m.root_dir` NON-RECURSIVELY (never scanning
   // unrelated sibling directories!) so same-package ancestor unification is preserved.
-  let scanned_anc_dirs : Map[String, Bool] = Map([])
   let dir_seeds : Array[String] = []
+  let dir_seeds_seen : Map[String, Bool] = Map([])
   for p, _ in file_set {
     let pd = mod_parent_dir(p).unwrap_or(".")
-    if !dir_seeds.contains(pd) {
+    if !dir_seeds_seen.contains(pd) {
+      dir_seeds_seen.set(pd, true)
       dir_seeds.push(pd)
     }
   }
+  let mut anc_dir_cap_hit = false
   for d in dir_seeds {
+    if anc_dir_cap_hit {
+      break
+    }
     match find_enclosing_manifest(manifests, d) {
       Some(m) => {
         let nm = mod_normalize_path(m.root_dir)
@@ -1229,10 +1554,15 @@ fn collect_candidate_cue_paths(
           Some(segs) if !is_cue_mod_segs(segs) && !segs.is_empty() => {
             let mut cur = nm
             for s in segs {
-              if !scanned_anc_dirs.contains(cur) {
-                scanned_anc_dirs.set(cur, true)
+              if !scanned_dirs_seen.contains(cur) {
+                if budget.dirs_scanned >= ADV_MAX_SCAN_DIRS {
+                  budget.truncated = true
+                  anc_dir_cap_hit = true
+                  break
+                }
+                scanned_dirs_seen.set(cur, true)
                 scan_single_readonly_dir(
-                  overlay_fs, cur, file_set, dir_errors, truncated_ref,
+                  overlay_fs, cur, file_set, dir_errors, budget,
                 )
               }
               cur = adv_join_path(cur, s)
@@ -1251,12 +1581,7 @@ fn collect_candidate_cue_paths(
   }
   paths.sort()
   (
-    paths,
-    manifests,
-    eff_roots,
-    dir_errors,
-    identity_conflicts,
-    truncated_ref.val,
+    paths, manifests, eff_roots, dir_errors, identity_conflicts, scanned_dirs_seen,
   )
 }
 
@@ -1272,14 +1597,17 @@ fn build_workspace_snapshot(
     ..@modsys.ModLimits::default(),
     eval_limits: limits,
   }
+  let budget = WorkspaceScanBudget::new(limits)
   let (
     initial_paths,
     manifests,
     eff_roots,
     dir_errors,
     identity_conflicts,
-    scan_truncated,
-  ) = collect_candidate_cue_paths(overlay_fs, workspace_roots, docs, mod_limits)
+    scanned_dirs_seen,
+  ) = collect_candidate_cue_paths(
+    overlay_fs, workspace_roots, docs, mod_limits, budget,
+  )
 
   let open_by_path : Map[String, OpenDoc] = Map([])
   let conflicted_paths : Map[String, Bool] = Map([])
@@ -1295,10 +1623,7 @@ fn build_workspace_snapshot(
   let files : Array[SnapshotFile] = []
   let file_errors : Array[(String, String)] = []
   let loaded_paths : Map[String, Bool] = Map([])
-  let mut total_bytes : Int64 = 0L
-  let mut truncated = scan_truncated
   let per_file_max = limits.max_source_bytes
-  let total_budget = adv_effective_total_budget(limits)
   let extra_imp_dirs_seen : Map[String, Bool] = Map([])
 
   // Queue allows loading read-only imported local packages / cue.mod/pkg deps on demand
@@ -1315,50 +1640,128 @@ fn build_workspace_snapshot(
     if loaded_paths.contains(p) || conflicted_paths.contains(p) {
       continue
     }
+    if budget.files_attempted >= ADV_MAX_SCAN_FILES {
+      budget.truncated = true
+      break
+    }
+    budget.files_attempted += 1
     loaded_paths.set(p, true)
 
     let open_doc = open_by_path.get(p)
-    let (uri, open_version, source_res) : (
-      String,
-      Int32?,
-      Result[String, String],
-    ) = match open_doc {
-      Some(d) => (d.uri, Some(d.version), Ok(d.text))
+    let (uri, open_version, source) : (String, Int32?, String) = match
+      open_doc {
+      Some(d) => {
+        // Open documents are already in memory: debit accepted_bytes only, NOT read_work_bytes.
+        let u8_len = adv_utf8_byte_len(d.text).to_int64()
+        if per_file_max < 0 || u8_len > per_file_max.to_int64() {
+          file_errors.push((p, "source file exceeds max_source_bytes limit"))
+          budget.truncated = true
+          if per_file_max <= 0 {
+            break
+          }
+          continue
+        }
+        if budget.accepted_bytes + u8_len > budget.max_accepted_bytes {
+          file_errors.push((p, "cumulative workspace bytes limit exceeded"))
+          budget.truncated = true
+          break
+        }
+        budget.accepted_bytes += u8_len
+        (d.uri, Some(d.version), d.text)
+      }
       None => {
         let u = resolve_uri_for_path(docs, p)
-        match (overlay_fs.read_file)(p, per_file_max) {
-          Ok(s) => (u, None, Ok(s))
-          Err(e) => (u, None, Err(fs_error_message(e)))
+        let rem = budget.max_accepted_bytes - budget.accepted_bytes
+        let rem_work = budget.max_read_work_bytes - budget.read_work_bytes
+        if per_file_max < 0 ||
+          rem < 0L ||
+          rem_work < 0L ||
+          (rem_work == 0L && budget.max_read_work_bytes > 0L) {
+          file_errors.push((p, "cumulative workspace bytes limit exceeded"))
+          budget.truncated = true
+          break
+        }
+        let capped_by_rem = rem < per_file_max.to_int64()
+        let mut read_limit_i64 = if capped_by_rem {
+          rem
+        } else {
+          per_file_max.to_int64()
+        }
+        let capped_by_work = rem_work < read_limit_i64
+        if capped_by_work {
+          read_limit_i64 = rem_work
+        }
+        let read_limit = clamp_i64_to_i32(read_limit_i64)
+        match (overlay_fs.read_file)(p, read_limit) {
+          Ok(s) => {
+            let u8_len = adv_utf8_byte_len(s).to_int64()
+            budget.read_work_bytes += u8_len
+            if u8_len > per_file_max.to_int64() {
+              file_errors.push(
+                (p, "source file exceeds max_source_bytes limit"),
+              )
+              budget.truncated = true
+              if budget.read_work_bytes >= budget.max_read_work_bytes {
+                break
+              }
+              continue
+            }
+            if budget.accepted_bytes + u8_len > budget.max_accepted_bytes {
+              file_errors.push((p, "cumulative workspace bytes limit exceeded"))
+              budget.truncated = true
+              break
+            }
+            budget.accepted_bytes += u8_len
+            (u, None, s)
+          }
+          Err(TooLarge(actual, lim)) => {
+            budget.read_work_bytes += read_limit_i64 + 1L
+            if capped_by_rem || capped_by_work {
+              file_errors.push((p, "cumulative workspace bytes limit exceeded"))
+              budget.truncated = true
+              break
+            }
+            file_errors.push((p, fs_error_message(TooLarge(actual, lim))))
+            if budget.read_work_bytes >= budget.max_read_work_bytes {
+              budget.truncated = true
+              break
+            }
+            continue
+          }
+          Err(NotFound(msg))
+          | Err(SymlinkRejected(msg))
+          | Err(PathEscape(msg)) => {
+            file_errors.push((p, msg))
+            continue
+          }
+          Err(InvalidUtf8(msg)) | Err(IoFailure(msg)) => {
+            let charge = if read_limit_i64 > 0L { read_limit_i64 } else { 1L }
+            budget.read_work_bytes += charge
+            file_errors.push((p, msg))
+            if budget.read_work_bytes >= budget.max_read_work_bytes {
+              budget.truncated = true
+              break
+            }
+            continue
+          }
         }
       }
     }
 
-    let source = match source_res {
-      Ok(s) => s
-      Err(msg) => {
+    let (tokens, unit, raw_token_count, ast_node_count) = match
+      build_indexed_doc_unit_bounded(uri, p, source, budget) {
+      Ok(quad) => quad
+      Err(Syntax(msg)) => {
         file_errors.push((p, msg))
         continue
       }
-    }
-
-    let u8_len = adv_utf8_byte_len(source).to_int64()
-    if u8_len > per_file_max.to_int64() {
-      file_errors.push((p, "source file exceeds max_source_bytes limit"))
-      truncated = true
-      continue
-    }
-    if total_bytes + u8_len > total_budget {
-      file_errors.push((p, "cumulative workspace bytes limit exceeded"))
-      truncated = true
-      continue
-    }
-    total_bytes += u8_len
-
-    let (tokens, unit) = match build_indexed_doc_unit(uri, p, source) {
-      Ok(pair) => pair
-      Err(se) => {
-        file_errors.push((p, se.message()))
+      Err(SingleFileBudget(msg)) => {
+        file_errors.push((p, msg))
         continue
+      }
+      Err(WorkspaceBudget(msg)) => {
+        file_errors.push((p, msg))
+        break
       }
     }
 
@@ -1381,28 +1784,39 @@ fn build_workspace_snapshot(
                       spec.path,
                       "pkg:\{imp_dir}::\{target_pkg_name}",
                     )
-                    if !extra_imp_dirs_seen.contains(imp_dir) {
-                      extra_imp_dirs_seen.set(imp_dir, true)
-                      let tmp_set : Map[String, Bool] = Map([])
-                      let tmp_trunc : Ref[Bool] = { val: truncated, }
-                      scan_single_readonly_dir(
-                        overlay_fs, imp_dir, tmp_set, dir_errors, tmp_trunc,
-                      )
-                      truncated = tmp_trunc.val
-                      let new_paths : Array[String] = []
-                      for np, _ in tmp_set {
-                        if !queued_paths.contains(np) {
-                          new_paths.push(np)
+                    if !extra_imp_dirs_seen.contains(imp_dir) &&
+                      !scanned_dirs_seen.contains(imp_dir) {
+                      if extra_imp_dirs_seen.length() >=
+                        ADV_MAX_EXTRA_IMPORT_DIRS ||
+                        budget.dirs_scanned >= ADV_MAX_SCAN_DIRS {
+                        budget.truncated = true
+                      } else {
+                        extra_imp_dirs_seen.set(imp_dir, true)
+                        scanned_dirs_seen.set(imp_dir, true)
+                        let tmp_set : Map[String, Bool] = Map([])
+                        scan_single_readonly_dir(
+                          overlay_fs,
+                          imp_dir,
+                          tmp_set,
+                          dir_errors,
+                          budget,
+                          existing_file_count=path_queue.length(),
+                        )
+                        let new_paths : Array[String] = []
+                        for np, _ in tmp_set {
+                          if !queued_paths.contains(np) {
+                            new_paths.push(np)
+                          }
                         }
-                      }
-                      new_paths.sort()
-                      for np in new_paths {
-                        if path_queue.length() >= ADV_MAX_SCAN_FILES {
-                          truncated = true
-                          break
+                        new_paths.sort()
+                        for np in new_paths {
+                          if path_queue.length() >= ADV_MAX_SCAN_FILES {
+                            budget.truncated = true
+                            break
+                          }
+                          queued_paths.set(np, true)
+                          path_queue.push(np)
                         }
-                        queued_paths.set(np, true)
-                        path_queue.push(np)
                       }
                     }
                   }
@@ -1445,6 +1859,8 @@ fn build_workspace_snapshot(
       source,
       unit,
       tokens,
+      raw_token_count,
+      ast_node_count,
       manifest_root,
       import_prefix,
       pkg_name,
@@ -1466,7 +1882,7 @@ fn build_workspace_snapshot(
   for i, f in files {
     file_by_uri.set(f.uri, i)
   }
-  let complete = !truncated &&
+  let complete = !budget.truncated &&
     dir_errors.is_empty() &&
     file_errors.is_empty() &&
     identity_conflicts.is_empty()
@@ -1476,15 +1892,16 @@ fn build_workspace_snapshot(
     file_errors,
     dir_errors,
     identity_conflicts,
-    total_bytes,
-    scan_truncated: truncated,
+    total_bytes: budget.accepted_bytes,
+    scan_truncated: budget.truncated,
     complete,
   }
 }
 
 ///|
 /// Builds the post-edit virtual snapshot strictly from frozen `before_snap`
-/// without re-scanning or re-reading live disk (B7).
+/// without re-scanning or re-reading live disk (B7), enforcing the same
+/// `WorkspaceScanBudget` byte, token, and AST node ceilings.
 fn rebuild_snapshot_from_frozen(
   before_snap : WorkspaceSnapshot,
   modified_by_norm_path : Map[String, String],
@@ -1492,29 +1909,35 @@ fn rebuild_snapshot_from_frozen(
 ) -> (WorkspaceSnapshot, Array[(String, String)]) {
   let files : Array[SnapshotFile] = []
   let file_errors : Array[(String, String)] = before_snap.file_errors.copy()
-  let mut total_bytes : Int64 = 0L
-  let mut truncated = before_snap.scan_truncated
+  let budget = WorkspaceScanBudget::new(limits)
+  budget.truncated = before_snap.scan_truncated
   let per_file_max = limits.max_source_bytes.to_int64()
-  let total_budget = adv_effective_total_budget(limits)
 
   for bf in before_snap.files {
     match modified_by_norm_path.get(bf.norm_path) {
       Some(new_src) => {
         let u8_len = adv_utf8_byte_len(new_src).to_int64()
-        if u8_len > per_file_max || total_bytes + u8_len > total_budget {
+        if per_file_max < 0L ||
+          u8_len > per_file_max ||
+          budget.accepted_bytes + u8_len > budget.max_accepted_bytes {
           file_errors.push(
             (bf.norm_path, "post-edit source exceeds resource limit"),
           )
-          truncated = true
-          continue
+          budget.truncated = true
+          break
         }
-        total_bytes += u8_len
-        let (tokens, unit) = match
-          build_indexed_doc_unit(bf.uri, bf.norm_path, new_src) {
-          Ok(pair) => pair
-          Err(se) => {
-            file_errors.push((bf.norm_path, se.message()))
+        budget.accepted_bytes += u8_len
+        let (tokens, unit, raw_token_count, ast_node_count) = match
+          build_indexed_doc_unit_bounded(bf.uri, bf.norm_path, new_src, budget) {
+          Ok(quad) => quad
+          Err(Syntax(msg)) => {
+            file_errors.push((bf.norm_path, msg))
             continue
+          }
+          Err(SingleFileBudget(msg)) | Err(WorkspaceBudget(msg)) => {
+            file_errors.push((bf.norm_path, msg))
+            budget.truncated = true
+            break
           }
         }
         let pkg_name = match unit.ast.package_clause {
@@ -1525,18 +1948,41 @@ fn rebuild_snapshot_from_frozen(
           Some(pn) => "pkg:\{bf.dir}::\{pn}"
           None => "anon:\{bf.norm_path}"
         }
-        files.push({ ..bf, source: new_src, unit, tokens, pkg_name, pkg_key, })
+        files.push({
+          ..bf,
+          source: new_src,
+          unit,
+          tokens,
+          raw_token_count,
+          ast_node_count,
+          pkg_name,
+          pkg_key,
+        })
       }
       None => {
         let u8_len = adv_utf8_byte_len(bf.source).to_int64()
-        if u8_len > per_file_max || total_bytes + u8_len > total_budget {
+        if per_file_max < 0L ||
+          u8_len > per_file_max ||
+          budget.accepted_bytes + u8_len > budget.max_accepted_bytes {
           file_errors.push(
             (bf.norm_path, "post-edit source exceeds resource limit"),
           )
-          truncated = true
-          continue
+          budget.truncated = true
+          break
         }
-        total_bytes += u8_len
+        let tok_i64 = bf.raw_token_count.to_int64()
+        let ast_i64 = bf.ast_node_count.to_int64()
+        if budget.token_count + tok_i64 > budget.max_workspace_tokens ||
+          budget.ast_nodes + ast_i64 > budget.max_workspace_ast_nodes {
+          file_errors.push(
+            (bf.norm_path, "post-edit workspace AST/token limit exceeded"),
+          )
+          budget.truncated = true
+          break
+        }
+        budget.accepted_bytes += u8_len
+        budget.token_count += tok_i64
+        budget.ast_nodes += ast_i64
         files.push(bf)
       }
     }
@@ -1546,7 +1992,7 @@ fn rebuild_snapshot_from_frozen(
   for i, f in files {
     file_by_uri.set(f.uri, i)
   }
-  let complete = !truncated &&
+  let complete = !budget.truncated &&
     before_snap.dir_errors.is_empty() &&
     file_errors.is_empty() &&
     before_snap.identity_conflicts.is_empty()
@@ -1557,8 +2003,8 @@ fn rebuild_snapshot_from_frozen(
       file_errors,
       dir_errors: before_snap.dir_errors,
       identity_conflicts: before_snap.identity_conflicts,
-      total_bytes,
-      scan_truncated: truncated,
+      total_bytes: budget.accepted_bytes,
+      scan_truncated: budget.truncated,
       complete,
     },
     file_errors,
@@ -1692,6 +2138,8 @@ priv struct BindingIndex {
   conjunctions : Array[(String, Int32, @syntax.Expr)]
   risks : Array[RiskInfo]
   index_errors : Array[String]
+  embed_scopes_cache : Map[Int64, (Array[Int32], Bool)]
+  embed_fields_cache : Map[Int64, Map[String, Array[Int32]]]
   work_budget : BindingWorkBudget
   mut unification_truncated : Bool
 }
@@ -1726,6 +2174,8 @@ fn BindingIndex::new(work_budget? : BindingWorkBudget) -> BindingIndex {
     conjunctions: [],
     risks: [],
     index_errors: [],
+    embed_scopes_cache: Map([]),
+    embed_fields_cache: Map([]),
     work_budget: eff_budget,
     unification_truncated: eff_budget.exhausted,
   }
@@ -1811,19 +2261,58 @@ fn BindingIndex::add_binding(
 
 ///|
 fn BindingIndex::canonical_bid(self : BindingIndex, bid : Int32) -> Int32 {
+  let n = self.binding_redirect.length()
+  if bid < 0 || bid >= n {
+    self.unification_truncated = true
+    return bid
+  }
+  let first_next = self.binding_redirect[bid]
+  if first_next == bid {
+    return bid
+  }
+  if first_next >= 0 &&
+    first_next < n &&
+    self.binding_redirect[first_next] == first_next {
+    return first_next
+  }
+  // General multi-hop walk: validate bounds & acyclicity BEFORE compressing paths.
+  let path : Array[Int32] = []
+  let seen : Map[Int32, Bool] = Map([])
   let mut cur = bid
-  let limit = self.binding_redirect.length()
-  for _ in 0..<limit {
-    if cur < 0 || cur >= self.binding_redirect.length() {
-      break
+  let mut found_root : Int32? = None
+  for _ in 0..<=n {
+    if cur < 0 || cur >= n {
+      self.unification_truncated = true
+      return cur
     }
     let next = self.binding_redirect[cur]
     if next == cur {
+      found_root = Some(cur)
+      break
+    }
+    if seen.contains(cur) {
+      self.unification_truncated = true
       return cur
     }
+    if !self.consume_work(1) {
+      return cur
+    }
+    seen.set(cur, true)
+    path.push(cur)
     cur = next
   }
-  cur
+  match found_root {
+    Some(root) => {
+      for node in path {
+        self.binding_redirect[node] = root
+      }
+      root
+    }
+    None => {
+      self.unification_truncated = true
+      cur
+    }
+  }
 }
 
 ///|
@@ -1958,9 +2447,13 @@ fn BindingIndex::specialize_member_scope(
     Some(spec) => return spec
     None => ()
   }
+  let anc_list = self.scopes[ctx_pkg_sc].anc_scopes
+  if anc_list.is_empty() {
+    return ms
+  }
   let visited : Map[Int32, Bool] = Map([(ctx_pkg_sc, true)])
   let queue : Array[Int32] = []
-  for a in self.scopes[ctx_pkg_sc].anc_scopes {
+  for a in anc_list {
     if !visited.contains(a) {
       visited.set(a, true)
       queue.push(a)
@@ -1968,6 +2461,9 @@ fn BindingIndex::specialize_member_scope(
   }
   let mut head : Int32 = 0
   while head < queue.length() {
+    if !self.consume_work(1) {
+      return ms
+    }
     let anc = queue[head]
     head += 1
     match self.pkg_member_specializations.get("\{anc}::\{ms}") {
@@ -1986,11 +2482,18 @@ fn BindingIndex::specialize_member_scope(
 
 ///|
 fn collect_scope_ancestors(idx : BindingIndex, root_sc : Int32) -> Array[Int32] {
+  let root_ancs = idx.scopes[root_sc].anc_scopes
+  if root_ancs.is_empty() {
+    return []
+  }
   let out : Array[Int32] = []
   let visited : Map[Int32, Bool] = Map([(root_sc, true)])
   let queue : Array[Int32] = [root_sc]
   let mut head : Int32 = 0
   while head < queue.length() {
+    if !idx.consume_work(1) {
+      return out
+    }
     let cur = queue[head]
     head += 1
     for a in idx.scopes[cur].anc_scopes {
@@ -2061,11 +2564,27 @@ fn BindingIndex::lookup_field_in_pkg_chain(
   member_sc : Int32,
   name : String,
 ) -> Int32? {
-  let visited : Map[Int32, Bool] = Map([])
-  let queue : Array[Int32] = [member_sc]
-  visited.set(member_sc, true)
+  let root_sc = self.scopes[member_sc]
+  match root_sc.fields.get(name) {
+    Some(bid) => return Some(self.canonical_bid(bid))
+    None => ()
+  }
+  if root_sc.anc_scopes.is_empty() {
+    return None
+  }
+  let visited : Map[Int32, Bool] = Map([(member_sc, true)])
+  let queue : Array[Int32] = []
+  for anc_sc_id in root_sc.anc_scopes {
+    if !visited.contains(anc_sc_id) {
+      visited.set(anc_sc_id, true)
+      queue.push(anc_sc_id)
+    }
+  }
   let mut head : Int32 = 0
   while head < queue.length() {
+    if !self.consume_work(1) {
+      return None
+    }
     let cur = queue[head]
     head += 1
     let sc = self.scopes[cur]
@@ -2097,9 +2616,14 @@ fn BindingIndex::lookup_lexical(
   let lkey = local_key(file_uri, name)
   let ctx_pkg_sc = self.file_pkg_scopes.get(file_uri).unwrap_or(-1)
   let mut cur : Int32? = Some(start_lex_sc)
+  let mut hops : Int32 = 0
   while true {
     match cur {
       Some(sc_id) => {
+        hops += 1
+        if hops > 1 && !self.consume_work(1) {
+          return None
+        }
         let sc = self.scopes[sc_id]
         match sc.locals.get(lkey) {
           Some(bid) => return Some(self.canonical_bid(bid))
@@ -2138,12 +2662,22 @@ fn BindingIndex::is_implicit_import_ref(
   file_uri : String,
   name : String,
 ) -> (Bool, AdvImplicitImport?) {
+  if file_sc < 0 ||
+    file_sc >= self.scopes.length() ||
+    !self.scopes[file_sc].implicit_imports.contains(name) {
+    return (false, None)
+  }
   let lkey = local_key(file_uri, name)
   let ctx_pkg_sc = self.file_pkg_scopes.get(file_uri).unwrap_or(-1)
   let mut cur : Int32? = Some(start_lex_sc)
+  let mut hops : Int32 = 0
   while true {
     match cur {
       Some(sc_id) => {
+        hops += 1
+        if hops > 1 && !self.consume_work(1) {
+          return (false, None)
+        }
         let sc = self.scopes[sc_id]
         if sc.locals.contains(lkey) || sc.fields.contains(name) {
           return (false, None)
@@ -2178,6 +2712,59 @@ priv struct Pass1Result {
 }
 
 ///|
+fn flatten_and_chain_same_scope(expr : @syntax.Expr) -> Array[@syntax.Expr] {
+  let terms : Array[@syntax.Expr] = []
+  let stack : Array[@syntax.Expr] = [expr]
+  while !stack.is_empty() {
+    let cur = stack.pop().unwrap()
+    match cur {
+      Binary(And, l, r, _) => {
+        stack.push(r)
+        stack.push(l)
+      }
+      Paren(inner, _) => stack.push(inner)
+      _ => terms.push(cur)
+    }
+  }
+  terms
+}
+
+///|
+fn flatten_and_chain_unwrap_alias(expr : @syntax.Expr) -> Array[@syntax.Expr] {
+  let terms : Array[@syntax.Expr] = []
+  let stack : Array[@syntax.Expr] = [expr]
+  while !stack.is_empty() {
+    let cur = stack.pop().unwrap()
+    match cur {
+      Binary(And, l, r, _) => {
+        stack.push(r)
+        stack.push(l)
+      }
+      Paren(inner, _) | Alias(_, inner, _) => stack.push(inner)
+      _ => terms.push(cur)
+    }
+  }
+  terms
+}
+
+///|
+fn flatten_non_and_binary_chain(expr : @syntax.Expr) -> Array[@syntax.Expr] {
+  let terms : Array[@syntax.Expr] = []
+  let stack : Array[@syntax.Expr] = [expr]
+  while !stack.is_empty() {
+    let cur = stack.pop().unwrap()
+    match cur {
+      Binary(op, l, r, _) if op != And => {
+        stack.push(r)
+        stack.push(l)
+      }
+      _ => terms.push(cur)
+    }
+  }
+  terms
+}
+
+///|
 fn pass1_collect_decls(
   idx : BindingIndex,
   scope_map : Map[String, Int32],
@@ -2187,8 +2774,12 @@ fn pass1_collect_decls(
   is_pkg_level : Bool,
   is_comp_body : Bool,
   decls : Array[@syntax.Decl],
+  dedup_and_chains~ : Bool = true,
 ) -> Unit {
-  for decl in decls {
+  for di, decl in decls {
+    if idx.unification_truncated || (di % 4 == 0 && !idx.consume_work(1)) {
+      return
+    }
     match decl {
       Field(labels, rhs, _, dspan) => {
         scope_map.set(ast_key("decl", f.uri, dspan), lex_sc)
@@ -2199,6 +2790,9 @@ fn pass1_collect_decls(
         let mut last_field_alias_bid : Int32? = None
         let n = labels.length()
         for li in 0..<n {
+          if li > 0 && !idx.consume_work(1) {
+            return
+          }
           let fl = labels[li]
           scope_map.set(ast_key("fl", f.uri, fl.span), cur_lex_sc)
 
@@ -2285,8 +2879,18 @@ fn pass1_collect_decls(
             }
             Pattern(pat_alias, pat_expr, pspan) => {
               pass1_collect_expr(
-                idx, scope_map, f, cur_lex_sc, cur_member_sc, pat_expr, false,
+                idx,
+                scope_map,
+                f,
+                cur_lex_sc,
+                cur_member_sc,
+                pat_expr,
+                false,
+                dedup_and_chains~,
               )
+              if idx.unification_truncated {
+                return
+              }
               let next_ms = idx.add_scope(None, None)
               let pat_lex = idx.add_scope(Some(cur_lex_sc), Some(next_ms))
               match pat_alias {
@@ -2332,8 +2936,18 @@ fn pass1_collect_decls(
             DynamicExpr(dyn_expr, _) => {
               idx.scopes[cur_member_sc].has_dynamic_label = true
               pass1_collect_expr(
-                idx, scope_map, f, cur_lex_sc, cur_member_sc, dyn_expr, false,
+                idx,
+                scope_map,
+                f,
+                cur_lex_sc,
+                cur_member_sc,
+                dyn_expr,
+                false,
+                dedup_and_chains~,
               )
+              if idx.unification_truncated {
+                return
+              }
               let next_ms = idx.add_scope(None, None)
               cur_member_sc = next_ms
               cur_lex_sc = idx.add_scope(Some(cur_lex_sc), Some(next_ms))
@@ -2343,9 +2957,19 @@ fn pass1_collect_decls(
             DynamicInterp(parts, _) => {
               idx.scopes[cur_member_sc].has_dynamic_label = true
               for p in parts {
+                if idx.unification_truncated {
+                  return
+                }
                 if p is Expr(e) {
                   pass1_collect_expr(
-                    idx, scope_map, f, cur_lex_sc, cur_member_sc, e, false,
+                    idx,
+                    scope_map,
+                    f,
+                    cur_lex_sc,
+                    cur_member_sc,
+                    e,
+                    false,
+                    dedup_and_chains~,
                   )
                 }
               }
@@ -2394,7 +3018,14 @@ fn pass1_collect_decls(
           None => ()
         }
         pass1_collect_expr(
-          idx, scope_map, f, cur_lex_sc, cur_member_sc, rhs, true,
+          idx,
+          scope_map,
+          f,
+          cur_lex_sc,
+          cur_member_sc,
+          rhs,
+          true,
+          dedup_and_chains~,
         )
       }
       Let(name, rhs, lspan) => {
@@ -2423,24 +3054,58 @@ fn pass1_collect_decls(
             ignore(idx.add_occ(-1, f.uri, tspan, Some(bid), name, Decl, false))
           None => ()
         }
-        pass1_collect_expr(idx, scope_map, f, lex_sc, let_ms, rhs, true)
+        pass1_collect_expr(
+          idx,
+          scope_map,
+          f,
+          lex_sc,
+          let_ms,
+          rhs,
+          true,
+          dedup_and_chains~,
+        )
       }
       Embed(expr, _, dspan) => {
         scope_map.set(ast_key("decl", f.uri, dspan), lex_sc)
         idx.scopes[member_sc].inherited_exprs.push((f.uri, lex_sc, expr))
         idx.scopes[member_sc].embed_exprs.push((f.uri, lex_sc, expr))
-        pass1_collect_expr(idx, scope_map, f, lex_sc, member_sc, expr, true)
+        pass1_collect_expr(
+          idx,
+          scope_map,
+          f,
+          lex_sc,
+          member_sc,
+          expr,
+          true,
+          dedup_and_chains~,
+        )
       }
       Comprehension(clauses, body, cspan) => {
         scope_map.set(ast_key("decl", f.uri, cspan), lex_sc)
         let body_parent = pass1_collect_clauses(
-          idx, scope_map, f, lex_sc, clauses,
+          idx,
+          scope_map,
+          f,
+          lex_sc,
+          clauses,
+          dedup_and_chains~,
         )
+        if idx.unification_truncated {
+          return
+        }
         // `comp_body_lex` keeps `clause_sc` ABOVE outer `member_sc` in lexical lookup (B2 Scene B)
         let body_lex_sc = idx.add_scope(Some(body_parent), None)
         scope_map.set(ast_key("comp_body", f.uri, cspan), body_lex_sc)
         pass1_collect_decls(
-          idx, scope_map, f, body_lex_sc, member_sc, is_pkg_level, true, body,
+          idx,
+          scope_map,
+          f,
+          body_lex_sc,
+          member_sc,
+          is_pkg_level,
+          true,
+          body,
+          dedup_and_chains~,
         )
       }
       Ellipsis(_) | Attribute(_) => ()
@@ -2480,14 +3145,30 @@ fn pass1_collect_clauses(
   f : SnapshotFile,
   parent_lex_sc : Int32,
   clauses : Array[@syntax.Clause],
+  dedup_and_chains~ : Bool = true,
 ) -> Int32 {
   let mut cur = parent_lex_sc
   for clause in clauses {
+    if !idx.consume_work(1) {
+      return cur
+    }
     match clause {
       For(k_opt, v_name, src, cspan) => {
         scope_map.set(ast_key("clause_in", f.uri, cspan), cur)
         let dummy_ms = idx.add_scope(None, None)
-        pass1_collect_expr(idx, scope_map, f, cur, dummy_ms, src, false)
+        pass1_collect_expr(
+          idx,
+          scope_map,
+          f,
+          cur,
+          dummy_ms,
+          src,
+          false,
+          dedup_and_chains~,
+        )
+        if idx.unification_truncated {
+          return cur
+        }
         let next_sc = idx.add_scope(Some(cur), None)
         scope_map.set(ast_key("clause_out", f.uri, cspan), next_sc)
         match k_opt {
@@ -2581,12 +3262,36 @@ fn pass1_collect_clauses(
       If(cond, cspan) => {
         scope_map.set(ast_key("clause_in", f.uri, cspan), cur)
         let dummy_ms = idx.add_scope(None, None)
-        pass1_collect_expr(idx, scope_map, f, cur, dummy_ms, cond, false)
+        pass1_collect_expr(
+          idx,
+          scope_map,
+          f,
+          cur,
+          dummy_ms,
+          cond,
+          false,
+          dedup_and_chains~,
+        )
+        if idx.unification_truncated {
+          return cur
+        }
       }
       Let(name, rhs, cspan) => {
         scope_map.set(ast_key("clause_in", f.uri, cspan), cur)
         let dummy_ms = idx.add_scope(None, None)
-        pass1_collect_expr(idx, scope_map, f, cur, dummy_ms, rhs, false)
+        pass1_collect_expr(
+          idx,
+          scope_map,
+          f,
+          cur,
+          dummy_ms,
+          rhs,
+          false,
+          dedup_and_chains~,
+        )
+        if idx.unification_truncated {
+          return cur
+        }
         let next_sc = idx.add_scope(Some(cur), None)
         scope_map.set(ast_key("clause_out", f.uri, cspan), next_sc)
         if name != "_" {
@@ -2630,7 +3335,11 @@ fn pass1_collect_expr(
   target_member_sc : Int32,
   expr : @syntax.Expr,
   attach_struct_to_member : Bool,
+  dedup_and_chains~ : Bool = true,
 ) -> Unit {
+  if idx.unification_truncated {
+    return
+  }
   match expr {
     Struct(decls, sspan) => {
       // Every struct literal gets its OWN fresh lexical scope (for `let` & aliases),
@@ -2644,10 +3353,21 @@ fn pass1_collect_expr(
       scope_map.set(ast_key("struct_lex", f.uri, sspan), struct_lex_sc)
       scope_map.set(ast_key("struct_ms", f.uri, sspan), eff_ms)
       pass1_collect_decls(
-        idx, scope_map, f, struct_lex_sc, eff_ms, false, false, decls,
+        idx,
+        scope_map,
+        f,
+        struct_lex_sc,
+        eff_ms,
+        false,
+        false,
+        decls,
+        dedup_and_chains~,
       )
     }
     Alias(name, inner, aspan) => {
+      if !idx.consume_work(1) {
+        return
+      }
       let sc = idx.add_scope(Some(lex_sc), None)
       scope_map.set(ast_key("alias", f.uri, aspan), sc)
       if name != "_" {
@@ -2678,105 +3398,302 @@ fn pass1_collect_expr(
           None => ()
         }
       }
+      // Alias introduces a new lexical scope `sc`: nested conjunctions must register independently.
       pass1_collect_expr(
-        idx, scope_map, f, sc, target_member_sc, inner, attach_struct_to_member,
+        idx,
+        scope_map,
+        f,
+        sc,
+        target_member_sc,
+        inner,
+        attach_struct_to_member,
+        dedup_and_chains~,
       )
     }
     Paren(inner, _) =>
       pass1_collect_expr(
-        idx, scope_map, f, lex_sc, target_member_sc, inner, attach_struct_to_member,
+        idx,
+        scope_map,
+        f,
+        lex_sc,
+        target_member_sc,
+        inner,
+        attach_struct_to_member,
+        dedup_and_chains~,
       )
-    Binary(And, l, r, _) => {
-      idx.conjunctions.push((f.uri, lex_sc, expr))
-      pass1_collect_expr(
-        idx, scope_map, f, lex_sc, target_member_sc, l, attach_struct_to_member,
-      )
-      pass1_collect_expr(
-        idx, scope_map, f, lex_sc, target_member_sc, r, attach_struct_to_member,
-      )
-    }
+    Binary(And, l, r, _) =>
+      if dedup_and_chains {
+        // Register ONLY the maximal contiguous same-scope `&` chain root once,
+        // flattening direct `And`/`Paren` children iteratively to avoid O(N^2)
+        // conjunction re-checking and deep recursion while resetting on every
+        // structural/scope boundary (`Struct`, `List`, `Alias`, `Selector`, `Index`, etc.).
+        idx.conjunctions.push((f.uri, lex_sc, expr))
+        let terms = flatten_and_chain_same_scope(expr)
+        if terms.length() >= 8 && !idx.consume_work(terms.length() / 8) {
+          return
+        }
+        for term in terms {
+          if idx.unification_truncated {
+            return
+          }
+          pass1_collect_expr(
+            idx,
+            scope_map,
+            f,
+            lex_sc,
+            target_member_sc,
+            term,
+            attach_struct_to_member,
+            dedup_and_chains~,
+          )
+        }
+      } else {
+        idx.conjunctions.push((f.uri, lex_sc, expr))
+        pass1_collect_expr(
+          idx,
+          scope_map,
+          f,
+          lex_sc,
+          target_member_sc,
+          l,
+          attach_struct_to_member,
+          dedup_and_chains~,
+        )
+        pass1_collect_expr(
+          idx,
+          scope_map,
+          f,
+          lex_sc,
+          target_member_sc,
+          r,
+          attach_struct_to_member,
+          dedup_and_chains~,
+        )
+      }
     Unary(_, inner, _) | Selector(inner, _, _) =>
       pass1_collect_expr(
-        idx, scope_map, f, lex_sc, target_member_sc, inner, false,
+        idx,
+        scope_map,
+        f,
+        lex_sc,
+        target_member_sc,
+        inner,
+        false,
+        dedup_and_chains~,
       )
-    Binary(_, l, r, _) => {
-      pass1_collect_expr(idx, scope_map, f, lex_sc, target_member_sc, l, false)
-      pass1_collect_expr(idx, scope_map, f, lex_sc, target_member_sc, r, false)
+    Binary(_, _, _, _) => {
+      let terms = flatten_non_and_binary_chain(expr)
+      if terms.length() >= 8 && !idx.consume_work(terms.length() / 8) {
+        return
+      }
+      for term in terms {
+        if idx.unification_truncated {
+          return
+        }
+        pass1_collect_expr(
+          idx,
+          scope_map,
+          f,
+          lex_sc,
+          target_member_sc,
+          term,
+          false,
+          dedup_and_chains~,
+        )
+      }
     }
     Index(base, key, _) => {
       pass1_collect_expr(
-        idx, scope_map, f, lex_sc, target_member_sc, base, false,
+        idx,
+        scope_map,
+        f,
+        lex_sc,
+        target_member_sc,
+        base,
+        false,
+        dedup_and_chains~,
       )
       pass1_collect_expr(
-        idx, scope_map, f, lex_sc, target_member_sc, key, false,
+        idx,
+        scope_map,
+        f,
+        lex_sc,
+        target_member_sc,
+        key,
+        false,
+        dedup_and_chains~,
       )
     }
     Slice(base, lo, hi, _) => {
       pass1_collect_expr(
-        idx, scope_map, f, lex_sc, target_member_sc, base, false,
+        idx,
+        scope_map,
+        f,
+        lex_sc,
+        target_member_sc,
+        base,
+        false,
+        dedup_and_chains~,
       )
       if lo is Some(e) {
         pass1_collect_expr(
-          idx, scope_map, f, lex_sc, target_member_sc, e, false,
+          idx,
+          scope_map,
+          f,
+          lex_sc,
+          target_member_sc,
+          e,
+          false,
+          dedup_and_chains~,
         )
       }
       if hi is Some(e) {
         pass1_collect_expr(
-          idx, scope_map, f, lex_sc, target_member_sc, e, false,
+          idx,
+          scope_map,
+          f,
+          lex_sc,
+          target_member_sc,
+          e,
+          false,
+          dedup_and_chains~,
         )
       }
     }
     Call(callee, args, _) => {
+      if args.length() >= 8 && !idx.consume_work(args.length() / 8) {
+        return
+      }
       pass1_collect_expr(
-        idx, scope_map, f, lex_sc, target_member_sc, callee, false,
+        idx,
+        scope_map,
+        f,
+        lex_sc,
+        target_member_sc,
+        callee,
+        false,
+        dedup_and_chains~,
       )
       for a in args {
+        if idx.unification_truncated {
+          return
+        }
         pass1_collect_expr(
-          idx, scope_map, f, lex_sc, target_member_sc, a, false,
+          idx,
+          scope_map,
+          f,
+          lex_sc,
+          target_member_sc,
+          a,
+          false,
+          dedup_and_chains~,
         )
       }
     }
     List(elems, ellipsis, _, _) => {
+      if elems.length() >= 8 && !idx.consume_work(elems.length() / 8) {
+        return
+      }
       for elem in elems {
+        if idx.unification_truncated {
+          return
+        }
         match elem {
           Expr(e) =>
             pass1_collect_expr(
-              idx, scope_map, f, lex_sc, target_member_sc, e, false,
+              idx,
+              scope_map,
+              f,
+              lex_sc,
+              target_member_sc,
+              e,
+              false,
+              dedup_and_chains~,
             )
           Comprehension(clauses, body, cspan) => {
             scope_map.set(ast_key("list_comp", f.uri, cspan), lex_sc)
             let body_sc = pass1_collect_clauses(
-              idx, scope_map, f, lex_sc, clauses,
+              idx,
+              scope_map,
+              f,
+              lex_sc,
+              clauses,
+              dedup_and_chains~,
             )
+            if idx.unification_truncated {
+              return
+            }
             scope_map.set(ast_key("list_comp_body", f.uri, cspan), body_sc)
             pass1_collect_expr(
-              idx, scope_map, f, body_sc, target_member_sc, body, false,
+              idx,
+              scope_map,
+              f,
+              body_sc,
+              target_member_sc,
+              body,
+              false,
+              dedup_and_chains~,
             )
           }
         }
       }
       if ellipsis is Some(e) {
         pass1_collect_expr(
-          idx, scope_map, f, lex_sc, target_member_sc, e, false,
+          idx,
+          scope_map,
+          f,
+          lex_sc,
+          target_member_sc,
+          e,
+          false,
+          dedup_and_chains~,
         )
       }
     }
-    StringInterp(parts, _) =>
+    StringInterp(parts, _) => {
+      if parts.length() >= 8 && !idx.consume_work(parts.length() / 8) {
+        return
+      }
       for part in parts {
+        if idx.unification_truncated {
+          return
+        }
         if part is Expr(e) {
           pass1_collect_expr(
-            idx, scope_map, f, lex_sc, target_member_sc, e, false,
+            idx,
+            scope_map,
+            f,
+            lex_sc,
+            target_member_sc,
+            e,
+            false,
+            dedup_and_chains~,
           )
         }
       }
-    BytesInterp(parts, _) =>
+    }
+    BytesInterp(parts, _) => {
+      if parts.length() >= 8 && !idx.consume_work(parts.length() / 8) {
+        return
+      }
       for part in parts {
+        if idx.unification_truncated {
+          return
+        }
         if part is Expr(e) {
           pass1_collect_expr(
-            idx, scope_map, f, lex_sc, target_member_sc, e, false,
+            idx,
+            scope_map,
+            f,
+            lex_sc,
+            target_member_sc,
+            e,
+            false,
+            dedup_and_chains~,
           )
         }
       }
+    }
     _ => ()
   }
 }
@@ -3124,48 +4041,40 @@ fn collect_list_expr_targets(
         is_stdlib_base: false,
       }
     }
-    Binary(And, l, r, _) => {
-      let lr = collect_list_expr_targets(
-        idx,
-        p1,
-        file_uri,
-        lex_sc,
-        file_sc,
-        l,
-        list_idx,
-        visited.copy(),
-        expand_for_vals=true,
-        rdepth=rdepth + 1,
-        budget=Some(eff_budget),
-      )
-      let rr = collect_list_expr_targets(
-        idx,
-        p1,
-        file_uri,
-        lex_sc,
-        file_sc,
-        r,
-        list_idx,
-        visited.copy(),
-        expand_for_vals=true,
-        rdepth=rdepth + 1,
-        budget=Some(eff_budget),
-      )
-      for s in lr.scopes {
-        if !out.contains(s) {
-          out.push(s)
+    Binary(And, _, _, _) => {
+      let terms = flatten_and_chain_same_scope(unwrapped)
+      let out_seen : Map[Int32, Bool] = Map([])
+      let mut any_opaque = false
+      for term in terms {
+        if idx.unification_truncated {
+          return empty_targets(true)
         }
-      }
-      for s in rr.scopes {
-        if !out.contains(s) {
-          out.push(s)
+        let tr = collect_list_expr_targets(
+          idx,
+          p1,
+          file_uri,
+          lex_sc,
+          file_sc,
+          term,
+          list_idx,
+          visited.copy(),
+          expand_for_vals=true,
+          rdepth=rdepth + 1,
+          budget=Some(eff_budget),
+        )
+        for s in tr.scopes {
+          if !out_seen.contains(s) {
+            out_seen.set(s, true)
+            out.push(s)
+          }
+        }
+        if tr.has_opaque_base {
+          any_opaque = true
         }
       }
       return {
         scopes: out,
-        has_opaque_base: lr.has_opaque_base ||
-        rr.has_opaque_base ||
-        out.is_empty(),
+        has_opaque_base: any_opaque || out.is_empty(),
         is_stdlib_base: false,
       }
     }
@@ -3315,13 +4224,20 @@ fn collect_embed_member_scopes(
   let next_vis = visited.copy()
   next_vis.set(s_guard, true)
   let out : Array[Int32] = []
+  let out_seen : Map[Int32, Bool] = Map([])
   let mut has_opaque = false
   let chain : Array[Int32] = [root_ms]
   for anc in collect_scope_ancestors(idx, root_ms) {
     chain.push(anc)
   }
   for sc_id in chain {
+    if idx.unification_truncated {
+      return ([], true)
+    }
     for triple in idx.scopes[sc_id].embed_exprs {
+      if idx.unification_truncated {
+        return ([], true)
+      }
       let el_uri = triple.0
       let el_lex = triple.1
       let el_expr = triple.2
@@ -3349,7 +4265,8 @@ fn collect_embed_member_scopes(
         budget=Some(eff_budget),
       )
       for s in sub.scopes {
-        if s != root_ms && !out.contains(s) {
+        if s != root_ms && !out_seen.contains(s) {
+          out_seen.set(s, true)
           out.push(s)
         }
       }
@@ -3372,6 +4289,9 @@ fn expand_iter_list_source(
   rdepth~ : Int32 = 0,
   budget~ : TargetResolveBudget? = None,
 ) -> Unit {
+  if !idx.consume_work(1) {
+    return
+  }
   let eff_budget = match budget {
     Some(b) => b
     None => { remaining: TARGET_RESOLVE_BUDGET, }
@@ -3457,6 +4377,9 @@ fn expand_for_iter_source(
   rdepth~ : Int32 = 0,
   budget~ : TargetResolveBudget? = None,
 ) -> Unit {
+  if !idx.consume_work(1) {
+    return
+  }
   let eff_budget = match budget {
     Some(b) => b
     None => { remaining: TARGET_RESOLVE_BUDGET, }
@@ -3918,30 +4841,42 @@ fn resolve_expr_targets(
               match sc.linked_member_sc {
                 Some(raw_msc) => {
                   let msc = idx.specialize_member_scope(context_pkg_sc, raw_msc)
-                  let (inh_scopes, inh_opaque) = collect_embed_member_scopes(
-                    idx,
-                    p1,
-                    context_pkg_sc,
-                    msc,
-                    visited.copy(),
-                    expand_for_vals~,
-                    rdepth=rdepth + 1,
-                    budget=Some(eff_budget),
-                  )
-                  let cands : Array[Int32] = []
-                  for isc in inh_scopes {
-                    match idx.lookup_field_in_pkg_chain(isc, name) {
-                      Some(eb) => if !cands.contains(eb) { cands.push(eb) }
-                      None => ()
+                  let msc_node = idx.scopes[msc]
+                  if !msc_node.embed_exprs.is_empty() ||
+                    !msc_node.anc_scopes.is_empty() {
+                    let (inh_scopes, inh_opaque) = collect_embed_member_scopes(
+                      idx,
+                      p1,
+                      context_pkg_sc,
+                      msc,
+                      visited.copy(),
+                      expand_for_vals~,
+                      rdepth=rdepth + 1,
+                      budget=Some(eff_budget),
+                    )
+                    let cands : Array[Int32] = []
+                    let cands_seen : Map[Int32, Bool] = Map([])
+                    for isc in inh_scopes {
+                      if !idx.consume_work(1) {
+                        return empty_targets(true)
+                      }
+                      match idx.lookup_field_in_pkg_chain(isc, name) {
+                        Some(eb) =>
+                          if !cands_seen.contains(eb) {
+                            cands_seen.set(eb, true)
+                            cands.push(eb)
+                          }
+                        None => ()
+                      }
                     }
-                  }
-                  if inh_opaque || cands.length() > 1 {
-                    embed_opaque = true
-                    break
-                  }
-                  if cands.length() == 1 {
-                    found_embed_bid = Some(cands[0])
-                    break
+                    if inh_opaque || cands.length() > 1 {
+                      embed_opaque = true
+                      break
+                    }
+                    if cands.length() == 1 {
+                      found_embed_bid = Some(cands[0])
+                      break
+                    }
                   }
                 }
                 None => ()
@@ -4062,45 +4997,39 @@ fn resolve_expr_targets(
         rdepth=rdepth + 1,
         budget=Some(eff_budget),
       )
-    Binary(And, l, r, _) => {
-      let lr = resolve_expr_targets(
-        idx,
-        p1,
-        context_pkg_sc,
-        file_uri,
-        lex_sc,
-        file_sc,
-        l,
-        visited.copy(),
-        expand_for_vals~,
-        rdepth=rdepth + 1,
-        budget=Some(eff_budget),
-      )
-      let rr = resolve_expr_targets(
-        idx,
-        p1,
-        context_pkg_sc,
-        file_uri,
-        lex_sc,
-        file_sc,
-        r,
-        visited.copy(),
-        expand_for_vals~,
-        rdepth=rdepth + 1,
-        budget=Some(eff_budget),
-      )
-      for sc in lr.scopes {
-        if !out.contains(sc) {
-          out.push(sc)
+    Binary(And, _, _, _) => {
+      let terms = flatten_and_chain_same_scope(expr)
+      let out_seen : Map[Int32, Bool] = Map([])
+      for term in terms {
+        if idx.unification_truncated {
+          return empty_targets(true)
         }
-      }
-      for sc in rr.scopes {
-        if !out.contains(sc) {
-          out.push(sc)
+        if is_known_non_struct_expr(term) {
+          is_opaque = true
+          continue
         }
-      }
-      if lr.has_opaque_base || rr.has_opaque_base {
-        is_opaque = true
+        let tr = resolve_expr_targets(
+          idx,
+          p1,
+          context_pkg_sc,
+          file_uri,
+          lex_sc,
+          file_sc,
+          term,
+          visited.copy(),
+          expand_for_vals~,
+          rdepth=rdepth + 1,
+          budget=Some(eff_budget),
+        )
+        for sc in tr.scopes {
+          if !out_seen.contains(sc) {
+            out_seen.set(sc, true)
+            out.push(sc)
+          }
+        }
+        if tr.has_opaque_base {
+          is_opaque = true
+        }
       }
     }
     Binary(Or, l, r, _) => {
@@ -4169,7 +5098,11 @@ fn pass2_resolve_decls(
   file_sc : Int32,
   decls : Array[@syntax.Decl],
 ) -> Unit {
-  for decl in decls {
+  for di, decl in decls {
+    if p1.index.unification_truncated ||
+      (di % 4 == 0 && !p1.index.consume_work(1)) {
+      return
+    }
     match decl {
       Field(labels, rhs, _, dspan) => {
         let start_sc = match p1.scope_map.get(ast_key("decl", f.uri, dspan)) {
@@ -4182,7 +5115,10 @@ fn pass2_resolve_decls(
           }
         }
         let mut cur_sc = start_sc
-        for fl in labels {
+        for li, fl in labels {
+          if li > 0 && !p1.index.consume_work(1) {
+            return
+          }
           let label_sc = p1.scope_map
             .get(ast_key("fl", f.uri, fl.span))
             .unwrap_or(cur_sc)
@@ -4191,11 +5127,17 @@ fn pass2_resolve_decls(
               pass2_resolve_expr(p1, f_idx, f, label_sc, file_sc, pat_expr)
             DynamicInterp(parts, _) =>
               for p in parts {
+                if p1.index.unification_truncated {
+                  return
+                }
                 if p is Expr(e) {
                   pass2_resolve_expr(p1, f_idx, f, label_sc, file_sc, e)
                 }
               }
             Ident(_, _, _) | StringLit(_, _) => ()
+          }
+          if p1.index.unification_truncated {
+            return
           }
           cur_sc = p1.scope_map
             .get(ast_key("fl_next", f.uri, fl.span))
@@ -4224,6 +5166,9 @@ fn pass2_resolve_decls(
         }
       Comprehension(clauses, body, _) => {
         pass2_resolve_clauses(p1, f_idx, f, file_sc, clauses)
+        if p1.index.unification_truncated {
+          return
+        }
         pass2_resolve_decls(p1, f_idx, f, file_sc, body)
       }
       Ellipsis(_) | Attribute(_) => ()
@@ -4240,6 +5185,9 @@ fn pass2_resolve_clauses(
   clauses : Array[@syntax.Clause],
 ) -> Unit {
   for clause in clauses {
+    if !p1.index.consume_work(1) {
+      return
+    }
     match clause {
       For(_, _, src, cspan) =>
         match p1.scope_map.get(ast_key("clause_in", f.uri, cspan)) {
@@ -4281,9 +5229,14 @@ fn resolve_bare_ident_with_embeds(
   let lkey = local_key(file_uri, name)
   let mut cur : Int32? = Some(start_lex_sc)
   let mut saw_opaque_embed = false
+  let mut hops : Int32 = 0
   while true {
     match cur {
       Some(sc_id) => {
+        hops += 1
+        if hops > 1 && !p1.index.consume_work(1) {
+          return (None, false)
+        }
         let sc = p1.index.scopes[sc_id]
         match sc.locals.get(lkey) {
           Some(bid) => {
@@ -4331,42 +5284,135 @@ fn resolve_bare_ident_with_embeds(
               }
               None => ()
             }
-            let (inh_scopes, inh_opaque) = collect_embed_member_scopes(
-              p1.index,
-              p1,
-              ctx_pkg_sc,
-              msc,
-              Map([]),
-            )
-            if !inh_scopes.is_empty() || inh_opaque {
-              let cand_bids : Array[Int32] = []
-              for isc in inh_scopes {
-                match p1.index.lookup_field_in_pkg_chain(isc, name) {
-                  Some(bid) =>
-                    if !cand_bids.contains(bid) {
-                      cand_bids.push(bid)
-                    }
-                  None => ()
+            let msc_node = p1.index.scopes[msc]
+            if !msc_node.embed_exprs.is_empty() ||
+              !msc_node.anc_scopes.is_empty() {
+              let cache_key = pack_i32_pair(ctx_pkg_sc, msc)
+              let (inh_scopes, inh_opaque) = match
+                p1.index.embed_scopes_cache.get(cache_key) {
+                Some(cached) => cached
+                None => {
+                  let computed = collect_embed_member_scopes(
+                    p1.index,
+                    p1,
+                    ctx_pkg_sc,
+                    msc,
+                    Map([]),
+                  )
+                  if !p1.index.unification_truncated {
+                    p1.index.embed_scopes_cache.set(cache_key, computed)
+                  }
+                  computed
                 }
               }
-              if cand_bids.length() == 1 && !inh_opaque {
-                return (Some(cand_bids[0]), false)
-              } else if cand_bids.length() > 1 {
-                for cbid in cand_bids {
-                  p1.index.mark_unsafe(
-                    cbid,
-                    "bare identifier '\{name}' merges multiple embedded declarations",
-                  )
-                }
+              if p1.index.unification_truncated {
                 return (None, false)
-              } else if inh_opaque {
-                for cbid in cand_bids {
-                  p1.index.mark_unsafe(
-                    cbid,
-                    "bare identifier '\{name}' inside struct with opaque embedding",
-                  )
+              }
+              if !inh_scopes.is_empty() || inh_opaque {
+                let cand_bids : Array[Int32] = if inh_scopes.length() > 8 {
+                  let field_map = match
+                    p1.index.embed_fields_cache.get(cache_key) {
+                    Some(fm) => fm
+                    None => {
+                      let fm : Map[String, Array[Int32]] = Map([])
+                      let fm_seen : Map[String, Map[Int32, Bool]] = Map([])
+                      for isc in inh_scopes {
+                        if !p1.index.consume_work(1) {
+                          return (None, false)
+                        }
+                        let chain : Array[Int32] = [isc]
+                        for anc in collect_scope_ancestors(p1.index, isc) {
+                          chain.push(anc)
+                        }
+                        if p1.index.unification_truncated {
+                          return (None, false)
+                        }
+                        let seen_in_isc : Map[String, Bool] = Map([])
+                        for csc in chain {
+                          let csc_fields = p1.index.scopes[csc].fields
+                          if !p1.index.consume_work(1 + csc_fields.length()) {
+                            return (None, false)
+                          }
+                          for fname, raw_bid in csc_fields {
+                            if !seen_in_isc.contains(fname) {
+                              seen_in_isc.set(fname, true)
+                              let bid = p1.index.canonical_bid(raw_bid)
+                              if p1.index.unification_truncated {
+                                return (None, false)
+                              }
+                              match fm_seen.get(fname) {
+                                Some(seen_bids) =>
+                                  if !seen_bids.contains(bid) {
+                                    seen_bids.set(bid, true)
+                                    match fm.get(fname) {
+                                      Some(arr) => arr.push(bid)
+                                      None => fm.set(fname, [bid])
+                                    }
+                                  }
+                                None => {
+                                  fm_seen.set(fname, Map([(bid, true)]))
+                                  fm.set(fname, [bid])
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                      if p1.index.unification_truncated {
+                        return (None, false)
+                      }
+                      p1.index.embed_fields_cache.set(cache_key, fm)
+                      fm
+                    }
+                  }
+                  field_map.get(name).unwrap_or([])
+                } else {
+                  let out_cands : Array[Int32] = []
+                  let out_cands_seen : Map[Int32, Bool] = Map([])
+                  for isc in inh_scopes {
+                    if p1.index.unification_truncated {
+                      return (None, false)
+                    }
+                    match p1.index.lookup_field_in_pkg_chain(isc, name) {
+                      Some(bid) =>
+                        if !out_cands_seen.contains(bid) {
+                          out_cands_seen.set(bid, true)
+                          out_cands.push(bid)
+                        }
+                      None => ()
+                    }
+                  }
+                  if p1.index.unification_truncated {
+                    return (None, false)
+                  }
+                  out_cands
                 }
-                saw_opaque_embed = true
+                if cand_bids.length() == 1 && !inh_opaque {
+                  return (Some(cand_bids[0]), false)
+                } else if cand_bids.length() > 1 {
+                  if !p1.index.consume_work(cand_bids.length()) {
+                    return (None, false)
+                  }
+                  for cbid in cand_bids {
+                    p1.index.mark_unsafe(
+                      cbid,
+                      "bare identifier '\{name}' merges multiple embedded declarations",
+                    )
+                  }
+                  return (None, false)
+                } else if inh_opaque {
+                  if !cand_bids.is_empty() &&
+                    !p1.index.consume_work(cand_bids.length()) {
+                    return (None, false)
+                  }
+                  for cbid in cand_bids {
+                    p1.index.mark_unsafe(
+                      cbid,
+                      "bare identifier '\{name}' inside struct with opaque embedding",
+                    )
+                  }
+                  saw_opaque_embed = true
+                }
               }
             }
           }
@@ -4396,9 +5442,15 @@ fn pass2_resolve_expr(
   file_sc : Int32,
   expr : @syntax.Expr,
 ) -> Unit {
+  if p1.index.unification_truncated {
+    return
+  }
   let ctx_pkg_sc = p1.index.file_pkg_scopes.get(f.uri).unwrap_or(-1)
   match expr {
     Ident(name, ikind, span) => {
+      if !p1.index.consume_work(1) {
+        return
+      }
       let (resolved_opt, is_imp) = resolve_bare_ident_with_embeds(
         p1,
         ctx_pkg_sc,
@@ -4435,7 +5487,13 @@ fn pass2_resolve_expr(
       }
     }
     Selector(base, sel, sspan) => {
+      if !p1.index.consume_work(1) {
+        return
+      }
       pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, base)
+      if p1.index.unification_truncated {
+        return
+      }
       match sel {
         Ident(mem, ikind) => {
           let visited : Map[Int32, Bool] = Map([])
@@ -4544,13 +5602,36 @@ fn pass2_resolve_expr(
     }
     Unary(_, inner, _) | Paren(inner, _) =>
       pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, inner)
-    Binary(_, l, r, _) => {
-      pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, l)
-      pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, r)
+    Binary(And, _, _, _) => {
+      let terms = flatten_and_chain_same_scope(expr)
+      if terms.length() >= 8 && !p1.index.consume_work(terms.length() / 8) {
+        return
+      }
+      for term in terms {
+        if p1.index.unification_truncated {
+          return
+        }
+        pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, term)
+      }
+    }
+    Binary(_, _, _, _) => {
+      let terms = flatten_non_and_binary_chain(expr)
+      if terms.length() >= 8 && !p1.index.consume_work(terms.length() / 8) {
+        return
+      }
+      for term in terms {
+        if p1.index.unification_truncated {
+          return
+        }
+        pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, term)
+      }
     }
     Index(base, key, _) => {
       pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, base)
       pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, key)
+      if p1.index.unification_truncated {
+        return
+      }
       match key {
         Int(_, _) => ()
         String(sval, _) => {
@@ -4621,17 +5702,32 @@ fn pass2_resolve_expr(
       }
     }
     Call(callee, args, _) => {
+      if args.length() >= 8 && !p1.index.consume_work(args.length() / 8) {
+        return
+      }
       pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, callee)
       for a in args {
+        if p1.index.unification_truncated {
+          return
+        }
         pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, a)
       }
     }
     List(elems, ellipsis, _, _) => {
+      if elems.length() >= 8 && !p1.index.consume_work(elems.length() / 8) {
+        return
+      }
       for elem in elems {
+        if p1.index.unification_truncated {
+          return
+        }
         match elem {
           Expr(e) => pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, e)
           Comprehension(clauses, body, cspan) => {
             pass2_resolve_clauses(p1, f_idx, f, file_sc, clauses)
+            if p1.index.unification_truncated {
+              return
+            }
             let body_sc = p1.scope_map
               .get(ast_key("list_comp_body", f.uri, cspan))
               .unwrap_or(lex_sc)
@@ -4643,18 +5739,32 @@ fn pass2_resolve_expr(
         pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, e)
       }
     }
-    StringInterp(parts, _) =>
+    StringInterp(parts, _) => {
+      if parts.length() >= 8 && !p1.index.consume_work(parts.length() / 8) {
+        return
+      }
       for part in parts {
+        if p1.index.unification_truncated {
+          return
+        }
         if part is Expr(e) {
           pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, e)
         }
       }
-    BytesInterp(parts, _) =>
+    }
+    BytesInterp(parts, _) => {
+      if parts.length() >= 8 && !p1.index.consume_work(parts.length() / 8) {
+        return
+      }
       for part in parts {
+        if p1.index.unification_truncated {
+          return
+        }
         if part is Expr(e) {
           pass2_resolve_expr(p1, f_idx, f, lex_sc, file_sc, e)
         }
       }
+    }
     _ => ()
   }
 }
@@ -4670,7 +5780,15 @@ fn wire_ancestor_member_scopes(
   anc_sc_id : Int32,
   child_sc_id : Int32,
   visited_pairs : Map[String, Bool],
+  depth~ : Int32 = 0,
 ) -> Unit {
+  if !idx.consume_work(1) {
+    return
+  }
+  if depth > 64 {
+    idx.unification_truncated = true
+    return
+  }
   if anc_sc_id == child_sc_id {
     return
   }
@@ -4690,8 +5808,14 @@ fn wire_ancestor_member_scopes(
       all_anc_scopes.push(a)
     }
   }
+  if idx.unification_truncated {
+    return
+  }
   let child_sc = idx.scopes[child_sc_id]
   for a_sc in all_anc_scopes {
+    if !idx.consume_work(1) {
+      return
+    }
     if a_sc == child_sc_id {
       continue
     }
@@ -4710,6 +5834,9 @@ fn wire_ancestor_member_scopes(
     child_fields.push((sub_name, sub_bid))
   }
   for pair in child_fields {
+    if !idx.consume_work(1) {
+      return
+    }
     let fname = pair.0
     let raw_sub_bid = pair.1
     let eff_child_sub_ms : Int32? = match
@@ -4728,12 +5855,25 @@ fn wire_ancestor_member_scopes(
       None => None
     }
     for a_sc in all_anc_scopes {
+      if !idx.consume_work(1) {
+        return
+      }
       match idx.scopes[a_sc].fields.get(fname) {
         Some(raw_anc_bid) => {
           let anc_bid = idx.canonical_bid(raw_anc_bid)
           let child_bid = idx.canonical_bid(raw_sub_bid)
-          if anc_bid != child_bid {
+          if idx.unification_truncated {
+            return
+          }
+          if anc_bid != child_bid &&
+            anc_bid >= 0 &&
+            anc_bid < idx.binding_redirect.length() &&
+            child_bid >= 0 &&
+            child_bid < idx.binding_redirect.length() {
             let moved = idx.occ_by_binding[child_bid].copy()
+            if !idx.consume_work(moved.length()) {
+              return
+            }
             idx.occ_by_binding[child_bid].clear()
             for oi in moved {
               let occ = idx.occurrences[oi]
@@ -4750,12 +5890,24 @@ fn wire_ancestor_member_scopes(
               )
               if eff_sub_ams != cms {
                 wire_ancestor_member_scopes(
-                  idx, anc_pkg_sc, child_pkg_sc, eff_sub_ams, cms, visited_pairs,
+                  idx,
+                  anc_pkg_sc,
+                  child_pkg_sc,
+                  eff_sub_ams,
+                  cms,
+                  visited_pairs,
+                  depth=depth + 1,
                 )
               }
               if raw_sub_ams != eff_sub_ams && raw_sub_ams != cms {
                 wire_ancestor_member_scopes(
-                  idx, anc_pkg_sc, child_pkg_sc, raw_sub_ams, cms, visited_pairs,
+                  idx,
+                  anc_pkg_sc,
+                  child_pkg_sc,
+                  raw_sub_ams,
+                  cms,
+                  visited_pairs,
+                  depth=depth + 1,
                 )
               }
             }
@@ -4810,6 +5962,9 @@ fn collect_scope_list_sources(
   out_lists : Array[AdvListSource],
 ) -> Bool {
   let sc = idx.scopes[sc_id]
+  if !idx.consume_work(1 + sc.list_elems.length() + sc.inherited_exprs.length()) {
+    return true
+  }
   let mut has_opaque = false
   for le in sc.list_elems {
     out_lists.push({
@@ -5560,6 +6715,19 @@ fn check_unified_member_scopes_safety(
 }
 
 ///|
+fn expr_may_contain_list_conjunct(expr : @syntax.Expr) -> Bool {
+  for term in flatten_and_chain_unwrap_alias(expr) {
+    if !is_known_non_struct_expr(term) {
+      match term {
+        Ident(name, _, _) if is_scalar_builtin_type_name(name) => ()
+        _ => return true
+      }
+    }
+  }
+  false
+}
+
+///|
 fn collect_conjunction_list_sources(
   idx : BindingIndex,
   p1 : Pass1Result,
@@ -5571,58 +6739,79 @@ fn collect_conjunction_list_sources(
   out_lists : Array[AdvListSource],
   seen_fsc : Map[Int32, Bool],
 ) -> Bool {
-  match unwrap_paren_alias(expr) {
-    Binary(And, l, r, _) => {
-      let lo = collect_conjunction_list_sources(
-        idx, p1, c_pkg, c_uri, c_lex_sc, c_fsc, l, out_lists, seen_fsc,
-      )
-      let ro = collect_conjunction_list_sources(
-        idx, p1, c_pkg, c_uri, c_lex_sc, c_fsc, r, out_lists, seen_fsc,
-      )
-      lo || ro
+  let terms = flatten_and_chain_unwrap_alias(expr)
+  let mut op = false
+  let term_budget : TargetResolveBudget = { remaining: TARGET_RESOLVE_BUDGET, }
+  for term in terms {
+    if !idx.consume_work(1) {
+      return true
     }
-    _ =>
-      match try_extract_literal_list(p1, c_uri, c_lex_sc, expr, out_lists) {
-        Some(is_comp) => is_comp
-        None => {
-          let res = resolve_expr_targets(
-            idx,
-            p1,
-            c_pkg,
-            c_uri,
-            c_lex_sc,
-            c_fsc,
-            expr,
-            Map([]),
-            expand_for_vals=true,
-          )
-          let mut op = res.has_opaque_base
-          for s in res.scopes {
-            for fsc_id in collect_scope_inheritance_family(idx, s) {
-              if !seen_fsc.contains(fsc_id) {
-                seen_fsc.set(fsc_id, true)
-                if collect_scope_list_sources(idx, p1, fsc_id, out_lists) {
-                  op = true
-                }
+    if term_budget.remaining <= 0 {
+      idx.unification_truncated = true
+      return true
+    }
+    term_budget.remaining -= 1
+    if is_known_non_struct_expr(term) {
+      op = true
+      continue
+    }
+    match try_extract_literal_list(p1, c_uri, c_lex_sc, term, out_lists) {
+      Some(is_comp) => if is_comp { op = true }
+      None => {
+        let res = resolve_expr_targets(
+          idx,
+          p1,
+          c_pkg,
+          c_uri,
+          c_lex_sc,
+          c_fsc,
+          term,
+          Map([]),
+          expand_for_vals=true,
+          budget=Some(term_budget),
+        )
+        if idx.unification_truncated {
+          return true
+        }
+        if res.has_opaque_base {
+          op = true
+        }
+        for s in res.scopes {
+          if idx.unification_truncated {
+            return true
+          }
+          for fsc_id in collect_scope_inheritance_family(idx, s) {
+            if idx.unification_truncated {
+              return true
+            }
+            if !seen_fsc.contains(fsc_id) {
+              seen_fsc.set(fsc_id, true)
+              if collect_scope_list_sources(idx, p1, fsc_id, out_lists) {
+                op = true
               }
             }
           }
-          op
         }
       }
+    }
   }
+  op
 }
 
 ///|
 fn build_binding_index(
   snapshot : WorkspaceSnapshot,
   work_budget? : BindingWorkBudget,
+  dedup_and_chains~ : Bool = true,
 ) -> BindingIndex {
   let idx = BindingIndex::new(work_budget?)
   let p1 : Pass1Result = { index: idx, scope_map: Map([]), }
 
   // Create canonical package scopes
   for f in snapshot.files {
+    if !idx.consume_work(1) {
+      return idx
+    }
     if !idx.pkg_scopes.contains(f.pkg_key) {
       let sc = idx.add_scope(None, None)
       idx.pkg_scopes.set(f.pkg_key, sc)
@@ -5634,6 +6823,9 @@ fn build_binding_index(
   let pkg_depths : Array[(Int32, Int32)] = []
   let seen_pkg_depths : Map[Int32, Bool] = Map([])
   for f in snapshot.files {
+    if !idx.consume_work(1) {
+      return idx
+    }
     match (f.pkg_name, f.manifest_root) {
       (Some(pn), Some(mroot)) =>
         match idx.pkg_scopes.get(f.pkg_key) {
@@ -5653,6 +6845,9 @@ fn build_binding_index(
                   }
                   let mut ai : Int32 = anc_paths.length() - 1
                   while ai >= 0 {
+                    if !idx.consume_work(1) {
+                      return idx
+                    }
                     let anc_key = "pkg:\{anc_paths[ai]}::\{pn}"
                     match idx.pkg_scopes.get(anc_key) {
                       Some(asc) =>
@@ -5696,6 +6891,9 @@ fn build_binding_index(
   }
 
   for fi, f in snapshot.files {
+    if idx.unification_truncated || !idx.consume_work(1) {
+      return idx
+    }
     let pkg_sc = match idx.pkg_scopes.get(f.pkg_key) {
       Some(s) => s
       None => continue
@@ -5707,6 +6905,9 @@ fn build_binding_index(
 
     for imp in f.unit.ast.imports {
       for spec in imp.specs {
+        if !idx.consume_work(1) {
+          return idx
+        }
         let (is_stdlib, imp_pkg_sc) : (Bool, Int32?) = match
           parse_and_validate_adv_import(spec.path) {
           ParsedImpStdlib => (true, None)
@@ -5769,7 +6970,11 @@ fn build_binding_index(
       true,
       false,
       f.unit.ast.decls,
+      dedup_and_chains~,
     )
+    if idx.unification_truncated {
+      return idx
+    }
     for si in scope_start..<idx.scopes.length() {
       idx.scope_pkg.set(si, pkg_sc)
     }
@@ -5779,6 +6984,9 @@ fn build_binding_index(
   let uri_to_fidx : Map[String, Int32] = Map([])
   for fi, f in snapshot.files {
     uri_to_fidx.set(f.uri, fi)
+  }
+  if !idx.consume_work(1 + idx.occurrences.length() / 8) {
+    return idx
   }
   for oi, occ in idx.occurrences {
     if occ.file_idx < 0 {
@@ -5792,6 +7000,9 @@ fn build_binding_index(
   // Wire overlapping ancestor/child same-package declarations shallowest-to-deepest (C3 + N3)
   let visited_merges : Map[String, Bool] = Map([])
   for pair_d in pkg_depths {
+    if idx.unification_truncated || !idx.consume_work(1) {
+      return idx
+    }
     let sc_idx = pair_d.0
     let sc = idx.scopes[sc_idx]
     if sc.anc_scopes.is_empty() {
@@ -5804,16 +7015,35 @@ fn build_binding_index(
     // Nearest-to-furthest ancestor order; preserve original child member_scope
     // across all ancestor hops (fixing 3-level cross-layer merge, C3)
     for pair in own_pairs {
+      if idx.unification_truncated || !idx.consume_work(1) {
+        return idx
+      }
       let fname = pair.0
       let raw_child_bid = pair.1
       let raw_child_ms = idx.bindings[raw_child_bid].member_scope
       for anc_sc_id in sc.anc_scopes {
+        if idx.unification_truncated || !idx.consume_work(1) {
+          return idx
+        }
         let child_bid = idx.canonical_bid(raw_child_bid)
+        if idx.unification_truncated {
+          return idx
+        }
         match idx.scopes[anc_sc_id].fields.get(fname) {
           Some(raw_anc_bid) => {
             let anc_bid = idx.canonical_bid(raw_anc_bid)
-            if anc_bid != child_bid {
+            if idx.unification_truncated {
+              return idx
+            }
+            if anc_bid != child_bid &&
+              anc_bid >= 0 &&
+              anc_bid < idx.binding_redirect.length() &&
+              child_bid >= 0 &&
+              child_bid < idx.binding_redirect.length() {
               let moved = idx.occ_by_binding[child_bid].copy()
+              if !idx.consume_work(moved.length()) {
+                return idx
+              }
               idx.occ_by_binding[child_bid].clear()
               for oi in moved {
                 let occ = idx.occurrences[oi]
@@ -5848,6 +7078,9 @@ fn build_binding_index(
 
   // Pass 2: resolve identifier references & selector members across all files
   for fi, f in snapshot.files {
+    if idx.unification_truncated || !idx.consume_work(1) {
+      return idx
+    }
     match idx.file_scopes.get(f.uri) {
       Some(file_sc) => pass2_resolve_decls(p1, fi, f, file_sc, f.unit.ast.decls)
       None => ()
@@ -5858,6 +7091,9 @@ fn build_binding_index(
   let unified_visited : Map[String, Bool] = Map([])
   for sc_id in 0..<idx.scopes.length() {
     if idx.unification_truncated {
+      break
+    }
+    if sc_id % 8 == 0 && !idx.consume_work(1) {
       break
     }
     let sc = idx.scopes[sc_id]
@@ -5872,14 +7108,19 @@ fn build_binding_index(
       Map([]),
       expand_for_vals=true,
     )
+    if idx.unification_truncated {
+      break
+    }
     if !sc.fields.is_empty() ||
       !sc.string_fields.is_empty() ||
       sc.has_dynamic_label ||
       inh_scopes.length() > 1 ||
       has_opaque {
       let scopes_to_check : Array[Int32] = [sc_id]
+      let seen_to_check : Map[Int32, Bool] = Map([(sc_id, true)])
       for isc in inh_scopes {
-        if !scopes_to_check.contains(isc) {
+        if !seen_to_check.contains(isc) {
+          seen_to_check.set(isc, true)
           scopes_to_check.push(isc)
         }
       }
@@ -5896,15 +7137,24 @@ fn build_binding_index(
     if idx.unification_truncated {
       break
     }
+    if sc_id % 8 == 0 && !idx.consume_work(1) {
+      break
+    }
     let sc = idx.scopes[sc_id]
     let mut total_rhs : Int32 = sc.list_elems.length() +
       sc.inherited_exprs.length() +
       sc.shorthand_steps
     for anc_id in collect_scope_ancestors(idx, sc_id) {
+      if idx.unification_truncated {
+        break
+      }
       let asc = idx.scopes[anc_id]
       total_rhs += asc.list_elems.length() +
         asc.inherited_exprs.length() +
         asc.shorthand_steps
+    }
+    if idx.unification_truncated {
+      break
     }
     if !sc.string_field_scopes.is_empty() || total_rhs > 1 {
       let eff_scopes : Array[Int32] = []
@@ -5912,6 +7162,9 @@ fn build_binding_index(
       let is_op = collect_scope_upward_effective_scopes(
         idx, p1, sc_id, eff_scopes, eff_seen,
       )
+      if idx.unification_truncated {
+        break
+      }
       if !sc.string_field_scopes.is_empty() ||
         eff_scopes.length() > 1 ||
         is_op ||
@@ -5926,7 +7179,7 @@ fn build_binding_index(
   // C2 Scenario C: check general `Binary(And, ...)` conjunctions in arbitrary expression positions
   // (e.g. list elements `a: [obj & { port: int }]` and list conjunctions `[obj] & [{ port: int }]`)
   for conj in idx.conjunctions {
-    if idx.unification_truncated {
+    if idx.unification_truncated || !idx.consume_work(1) {
       break
     }
     let c_uri = conj.0
@@ -5945,6 +7198,9 @@ fn build_binding_index(
       Map([]),
       expand_for_vals=true,
     )
+    if idx.unification_truncated {
+      break
+    }
     if !res.scopes.is_empty() &&
       (res.scopes.length() > 1 || res.has_opaque_base) {
       check_unified_member_scopes_safety(
@@ -5956,18 +7212,31 @@ fn build_binding_index(
         unified_visited,
       )
     }
+    if idx.unification_truncated {
+      break
+    }
+    // Fast skip for scalar-only conjunctions (e.g. `int & >=50 & <=30000`) that
+    // resolved to zero scopes and contain no list literal or resolvable ref.
     let conj_lists : Array[AdvListSource] = []
-    let conj_list_opaque = collect_conjunction_list_sources(
-      idx,
-      p1,
-      c_pkg,
-      c_uri,
-      c_lex_sc,
-      c_fsc,
-      c_expr,
-      conj_lists,
-      Map([]),
-    )
+    let conj_list_opaque = if res.scopes.is_empty() &&
+      !expr_may_contain_list_conjunct(c_expr) {
+      false
+    } else {
+      collect_conjunction_list_sources(
+        idx,
+        p1,
+        c_pkg,
+        c_uri,
+        c_lex_sc,
+        c_fsc,
+        c_expr,
+        conj_lists,
+        Map([]),
+      )
+    }
+    if idx.unification_truncated {
+      break
+    }
     if !conj_lists.is_empty() && (conj_lists.length() > 1 || conj_list_opaque) {
       check_unified_list_sources_safety(
         idx, p1, conj_lists, conj_list_opaque, 0, unified_visited,
@@ -6020,6 +7289,9 @@ fn attach_binding_risks(idx : BindingIndex) -> Unit {
   let by_scope_and_name : Map[Int32, Map[String, Int32]] = Map([])
 
   for ri in 0..<idx.risks.length() {
+    if !idx.consume_work(1) {
+      return
+    }
     let risk = idx.risks[ri]
     match (risk.target_scope, risk.target_field_name) {
       (None, None) => if global_any is None { global_any = Some(ri) }
@@ -6042,46 +7314,94 @@ fn attach_binding_risks(idx : BindingIndex) -> Unit {
   let family_cache : Map[Int32, ScopeFamilySummary] = Map([])
 
   for bi in 0..<idx.bindings.length() {
+    if idx.unification_truncated || (bi % 4 == 0 && !idx.consume_work(1)) {
+      return
+    }
     let b = idx.bindings[bi]
     if idx.canonical_bid(bi) != bi || b.unsafe_reason is Some(_) {
       continue
+    }
+    if idx.unification_truncated {
+      return
     }
     if b.kind == BPackageField || b.kind == BStructField {
       let summary = match family_cache.get(b.scope_id) {
         Some(s) => s
         None => {
-          let fam = collect_scope_inheritance_family(idx, b.scope_id)
-          let mut first_dynamic_pos : Int32 = -1
-          let string_field_scopes : Array[Int32] = []
-          for pos in 0..<fam.length() {
-            let fam_sc_id = fam[pos]
-            let fsc = idx.scopes[fam_sc_id]
-            if !fsc.string_fields.is_empty() {
-              string_field_scopes.push(fam_sc_id)
+          let b_sc = idx.scopes[b.scope_id]
+          let built : ScopeFamilySummary = if b_sc.anc_scopes.is_empty() &&
+            b_sc.child_scopes.is_empty() {
+            let string_field_scopes : Array[Int32] = if !b_sc.string_fields.is_empty() {
+              [b.scope_id]
+            } else {
+              []
             }
-            if fsc.has_dynamic_label {
-              first_dynamic_pos = pos
-              break
+            let first_dynamic_pos : Int32 = if b_sc.has_dynamic_label {
+              0
+            } else {
+              -1
             }
-          }
-          let mut min_scope_any_risk : Int32? = None
-          let scope_named_risk_scopes : Array[Int32] = []
-          if first_dynamic_pos < 0 {
-            for fam_sc_id in fam {
-              min_scope_any_risk = min_opt_i32(
-                min_scope_any_risk,
-                by_scope_any_name.get(fam_sc_id),
-              )
-              if by_scope_and_name.contains(fam_sc_id) {
-                scope_named_risk_scopes.push(fam_sc_id)
+            let min_scope_any_risk : Int32? = if first_dynamic_pos < 0 {
+              by_scope_any_name.get(b.scope_id)
+            } else {
+              None
+            }
+            let scope_named_risk_scopes : Array[Int32] = if first_dynamic_pos <
+              0 &&
+              by_scope_and_name.contains(b.scope_id) {
+              [b.scope_id]
+            } else {
+              []
+            }
+            {
+              first_dynamic_pos,
+              string_field_scopes,
+              min_scope_any_risk,
+              scope_named_risk_scopes,
+            }
+          } else {
+            let fam = collect_scope_inheritance_family(idx, b.scope_id)
+            if idx.unification_truncated {
+              return
+            }
+            let mut first_dynamic_pos : Int32 = -1
+            let string_field_scopes : Array[Int32] = []
+            for pos in 0..<fam.length() {
+              if !idx.consume_work(1) {
+                return
+              }
+              let fam_sc_id = fam[pos]
+              let fsc = idx.scopes[fam_sc_id]
+              if !fsc.string_fields.is_empty() {
+                string_field_scopes.push(fam_sc_id)
+              }
+              if fsc.has_dynamic_label {
+                first_dynamic_pos = pos
+                break
               }
             }
-          }
-          let built : ScopeFamilySummary = {
-            first_dynamic_pos,
-            string_field_scopes,
-            min_scope_any_risk,
-            scope_named_risk_scopes,
+            let mut min_scope_any_risk : Int32? = None
+            let scope_named_risk_scopes : Array[Int32] = []
+            if first_dynamic_pos < 0 {
+              for fam_sc_id in fam {
+                if !idx.consume_work(1) {
+                  return
+                }
+                min_scope_any_risk = min_opt_i32(
+                  min_scope_any_risk,
+                  by_scope_any_name.get(fam_sc_id),
+                )
+                if by_scope_and_name.contains(fam_sc_id) {
+                  scope_named_risk_scopes.push(fam_sc_id)
+                }
+              }
+            }
+            {
+              first_dynamic_pos,
+              string_field_scopes,
+              min_scope_any_risk,
+              scope_named_risk_scopes,
+            }
           }
           family_cache.set(b.scope_id, built)
           built
@@ -6090,6 +7410,9 @@ fn attach_binding_risks(idx : BindingIndex) -> Unit {
 
       let mut tainted = false
       for fam_sc_id in summary.string_field_scopes {
+        if !idx.consume_work(1) {
+          return
+        }
         if idx.scopes[fam_sc_id].string_fields.contains(b.name) {
           idx.mark_unsafe(
             bi,
@@ -6113,6 +7436,9 @@ fn attach_binding_risks(idx : BindingIndex) -> Unit {
       let mut best_ri = min_opt_i32(global_any, by_name_any_scope.get(b.name))
       best_ri = min_opt_i32(best_ri, summary.min_scope_any_risk)
       for fam_sc_id in summary.scope_named_risk_scopes {
+        if !idx.consume_work(1) {
+          return
+        }
         match by_scope_and_name.get(fam_sc_id) {
           Some(inner) => best_ri = min_opt_i32(best_ri, inner.get(b.name))
           None => ()
@@ -7045,23 +8371,25 @@ fn insert_bounded_workspace_symbol(
 
 ///|
 fn infer_ws_expr_kind(expr : @syntax.Expr) -> Int32 {
-  match expr {
-    Struct(_, _) => 23 // Struct
-    List(_, _, _, _) => 18 // Array
-    String(_, _) | StringInterp(_, _) => 15 // String
-    Int(_, _) | Float(_, _) => 16 // Number
-    Bool(_, _) => 17 // Boolean
-    Binary(And, l, r, _) => {
-      let lk = infer_ws_expr_kind(l)
-      if lk == 23 {
-        23
-      } else {
-        infer_ws_expr_kind(r)
+  let stack : Array[@syntax.Expr] = [expr]
+  let mut fallback : Int32 = 8 // Field
+  while !stack.is_empty() {
+    let cur = stack.pop().unwrap()
+    match cur {
+      Struct(_, _) => return 23 // Struct
+      List(_, _, _, _) => fallback = 18 // Array
+      String(_, _) | StringInterp(_, _) => fallback = 15 // String
+      Int(_, _) | Float(_, _) => fallback = 16 // Number
+      Bool(_, _) => fallback = 17 // Boolean
+      Binary(And, l, r, _) => {
+        stack.push(r)
+        stack.push(l)
       }
+      Paren(inner, _) | Alias(_, inner, _) => stack.push(inner)
+      _ => fallback = 8
     }
-    Paren(inner, _) | Alias(_, inner, _) => infer_ws_expr_kind(inner)
-    _ => 8 // Field
   }
+  fallback
 }
 
 ///|
@@ -7073,24 +8401,22 @@ fn collect_workspace_symbols_in_expr(
   lower_q : String,
   top : Array[ScoredWorkspaceSymbol],
 ) -> Unit {
-  match expr {
-    Struct(decls, _) =>
-      collect_workspace_symbols_in_decls(
-        f, container_prefix, decls, query, lower_q, top,
-      )
-    Binary(_, l, r, _) => {
-      collect_workspace_symbols_in_expr(
-        f, container_prefix, l, query, lower_q, top,
-      )
-      collect_workspace_symbols_in_expr(
-        f, container_prefix, r, query, lower_q, top,
-      )
+  let stack : Array[@syntax.Expr] = [expr]
+  while !stack.is_empty() {
+    let cur = stack.pop().unwrap()
+    match cur {
+      Struct(decls, _) =>
+        collect_workspace_symbols_in_decls(
+          f, container_prefix, decls, query, lower_q, top,
+        )
+      Binary(_, l, r, _) => {
+        stack.push(r)
+        stack.push(l)
+      }
+      Paren(inner, _) | Unary(_, inner, _) | Alias(_, inner, _) =>
+        stack.push(inner)
+      _ => ()
     }
-    Paren(inner, _) | Unary(_, inner, _) | Alias(_, inner, _) =>
-      collect_workspace_symbols_in_expr(
-        f, container_prefix, inner, query, lower_q, top,
-      )
-    _ => ()
   }
 }
 
