@@ -417,7 +417,11 @@ fn write_mod_errors_stderr(io : CliIo, errs : Array[@modsys.ModError]) -> Bool {
 fn mod_errors_exit_code(errs : Array[@modsys.ModError]) -> Int32 {
   for err in errs {
     match err.kind {
-      IoError | SymlinkRejected | PathEscape => return 2
+      IoError | SymlinkRejected => return 2
+      // Host/CLI argument or ModuleFs path escapes (`span is None`) exit 2,
+      // while in-source CUE language errors such as `@embed(file="../...")` or
+      // `import "../..."` (`span is Some(_)`) exit 1 matching `cue v0.12.1`.
+      PathEscape => if err.span is None { return 2 }
       _ => ()
     }
   }

@@ -6003,13 +6003,36 @@ test "cli v0.3.4 Batch 1C: unified exit codes (SymlinkRejected/PathEscape/IoErro
     assert_eq(@cli.run_cli(argv, env.io(), fs=sym_fs), 2)
   }
 
-  // 2. PathEscape via relative import inside module -> exit 2 across export, trim, diff-schema, graph
-  let mfs_esc = @modsys.MemoryFs::from_files([
+  // 2a. Host/CLI PathEscape (target path escapes working dir, span == None) -> exit 2 across export, trim, graph, diff-schema
+  let mfs_host_esc = @modsys.MemoryFs::from_files([
     ("cue.mod/module.cue", "module: \"example.com/app@v0\"\n"),
-    ("app/a.cue", "package app\nimport \"../secret\"\nx: secret.v\n"),
-    ("v2/a.cue", "package v2\nx: int\n"),
+    ("app/a.cue", "package app\nx: 1\n"),
+    ("v2/a.cue", "package v2\nx: 1\n"),
   ])
-  let esc_fs = mfs_esc.to_module_fs()
+  let host_esc_fs = mfs_host_esc.to_module_fs()
+  for
+    argv in [
+      ["export", "../escape"],
+      ["trim", "../escape"],
+      ["graph", "../escape"],
+      ["diff-schema", "../escape", "./v2"],
+    ] {
+    let env = MockEnv::new()
+    assert_eq(@cli.run_cli(argv, env.io(), fs=host_esc_fs), 2)
+  }
+
+  // 2a-bis. Injected ModuleFs::read_file PathEscape (span == None) on a normal package dir
+  // directly exercises `mod_errors_exit_code` after CLI target pre-checks succeed.
+  let fs_esc_wrapped : @modsys.ModuleFs = {
+    ..host_esc_fs,
+    read_file: fn(path, lim) {
+      if path.has_suffix("app/a.cue") {
+        Err(PathEscape("injected fs escape"))
+      } else {
+        (host_esc_fs.read_file)(path, lim)
+      }
+    },
+  }
   for
     argv in [
       ["export", "./app"],
@@ -6018,7 +6041,32 @@ test "cli v0.3.4 Batch 1C: unified exit codes (SymlinkRejected/PathEscape/IoErro
       ["diff-schema", "./app", "./v2"],
     ] {
     let env = MockEnv::new()
-    assert_eq(@cli.run_cli(argv, env.io(), fs=esc_fs), 2)
+    assert_eq(@cli.run_cli(argv, env.io(), fs=fs_esc_wrapped), 2)
+    assert_true(env.stderr.to_string().contains("injected fs escape"))
+  }
+
+  // 2b. In-source CUE PathEscape (`import "../secret"` and `@embed(file="../secret.json")`, span == Some(_)) -> exit 1 (matches `cue v0.12.1`)
+  let mfs_src_esc = @modsys.MemoryFs::from_files([
+    ("cue.mod/module.cue", "module: \"example.com/app@v0\"\n"),
+    ("app/a.cue", "package app\nimport \"../secret\"\nx: secret.v\n"),
+    ("secret.json", "{\"s\": 1}\n"),
+    (
+      "emb/main.cue", "@extern(embed)\npackage emb\nval: _ @embed(file=\"../secret.json\")\n",
+    ),
+    ("v2/a.cue", "package v2\nx: int\n"),
+  ])
+  let src_esc_fs = mfs_src_esc.to_module_fs()
+  for
+    argv in [
+      ["export", "./app"],
+      ["trim", "./app"],
+      ["graph", "./app"],
+      ["diff-schema", "./app", "./v2"],
+      ["export", "./emb"],
+      ["vet", "./emb"],
+    ] {
+    let env = MockEnv::new()
+    assert_eq(@cli.run_cli(argv, env.io(), fs=src_esc_fs), 1)
   }
 
   // 3. IoError inside module traversal -> exit 2 for trim and diff-schema dir-vs-dir
