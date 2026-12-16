@@ -1,0 +1,384 @@
+{
+  "schema_version": 1,
+  "module": "BigSaltyMan/cuesmith",
+  "version": "0.3.4",
+  "tag": "v0.3.4",
+  "tag_object_sha": "33b6f575e39c46f1860994e1efd3f5bd70b14a62",
+  "release_commit_sha": "159c185ae36eb7c54c5badf15726b869983b6f3f",
+  "engine_freeze_commit_sha": "a79677658752e706f73b384d9ca15f44965dbc15",
+  "archive_generated_at_utc": "2026-12-16T10:40:28Z",
+  "toolchain": {
+    "moon": "moon 0.1.20261126 (ccd306a 2026-11-26)",
+    "moonc": "v1.0.0-rc1+3c0520448 (2026-11-26)"
+  },
+  "github": {
+    "repository": "https://github.com/BigSaltyMan/cuesmith",
+    "release_url": "https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.3.4",
+    "pages_url": "https://bigsaltyman.github.io/cuesmith/",
+    "build_info_generated_at_utc": "2026-12-16T09:07:24Z",
+    "ci_run": {
+      "id": 49757903052,
+      "url": "https://github.com/BigSaltyMan/cuesmith/actions/runs/49757903052",
+      "conclusion": "success",
+      "jobs_passed": 9,
+      "jobs_total": 9,
+      "includes_deploy_pages": true
+    },
+    "release_run": {
+      "id": 49759753603,
+      "url": "https://github.com/BigSaltyMan/cuesmith/actions/runs/49759753603",
+      "conclusion": "success",
+      "jobs_passed": 7,
+      "jobs_total": 7
+    },
+    "metadata_assets": {
+      "SHA256SUMS": {
+        "bytes": 502,
+        "sha256": "e348f87482a626974215636b3475838328ed96a4f8751b9784369fbe39068cbd"
+      },
+      "build-info.json": {
+        "bytes": 9843,
+        "sha256": "317dae22e6197dd179a65ea95a22879e1d1f507dc0f95206fe0996dfc425df37"
+      }
+    },
+    "archives": {
+      "cuesmith-v0.3.4-linux-arm64.tar.gz": {
+        "bytes": 2526992,
+        "sha256": "6b53b260ef8b274f6c563c2ec1df560cd727d6c0558d7f6e86df2a641bf71490"
+      },
+      "cuesmith-v0.3.4-linux-x86_64.tar.gz": {
+        "bytes": 2752766,
+        "sha256": "adb2c64cfb97ea14c5dc9718f79efb69e9de86b71edb94687ada69c6d90ec7a0"
+      },
+      "cuesmith-v0.3.4-macos-arm64.tar.gz": {
+        "bytes": 2359080,
+        "sha256": "d08f38945118eac079c4f2030495860d08ebd4438c976c6e0001165797436e3a"
+      },
+      "cuesmith-v0.3.4-web-ide.tar.gz": {
+        "bytes": 1086949,
+        "sha256": "f67dceda802c6f08172a7511d27634ceff5d13c125dd7b7b5b0da16fa80562c1"
+      },
+      "cuesmith-v0.3.4-windows-x86_64.zip": {
+        "bytes": 2105251,
+        "sha256": "97942c12911decfcb065c740dbff95f38297195696be41aef93747ef0c027749"
+      }
+    },
+    "platforms": {
+      "linux-arm64": {
+        "archive": "cuesmith-v0.3.4-linux-arm64.tar.gz",
+        "binary_format": "elf-arm64",
+        "binary_sha256": "bb539df6c618e9fe5acb8d8657d5099d7761d629f662f34aa35c13ac6299440d",
+        "binary_size": 7858176,
+        "build_command": [
+          "moon",
+          "build",
+          "--target",
+          "native",
+          "--release",
+          "cmd/cuesmith"
+        ],
+        "built_at_utc": "2026-12-16T09:07:09Z",
+        "bytes": 2526992,
+        "c_compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+        "commit": "159c185ae36eb7c54c5badf15726b869983b6f3f",
+        "git_commit": "159c185ae36eb7c54c5badf15726b869983b6f3f",
+        "git_dirty": false,
+        "link_inputs": {
+          "crt_mode": "system-dynamic-libc",
+          "dynamic_imports": [
+            "ld-linux-aarch64.so.1",
+            "libc.so.6",
+            "libm.so.6"
+          ],
+          "dynamic_linker_check": "readelf+ldd",
+          "msvc_defaultlibs": {},
+          "rpaths": [],
+          "tinycc_dynamic_dependency": false,
+          "unexpected_dynamic_imports": [],
+          "unresolved_dynamic_imports": []
+        },
+        "mode": "release",
+        "moon_core_notice_sha256": "a20a618afc132a32e340f567fc2fb4296cfbefda7284422b6085afcd394e478d",
+        "platform": "linux-arm64",
+        "schema_version": 1,
+        "sha256": "6b53b260ef8b274f6c563c2ec1df560cd727d6c0558d7f6e86df2a641bf71490",
+        "target": "native",
+        "version": "0.3.4"
+      },
+      "linux-x86_64": {
+        "archive": "cuesmith-v0.3.4-linux-x86_64.tar.gz",
+        "binary_format": "elf-x86_64",
+        "binary_sha256": "37a901fa3817bc766656b189c12613962f845203edee5b65de739c6d8add5dfc",
+        "binary_size": 8413120,
+        "build_command": [
+          "moon",
+          "build",
+          "--target",
+          "native",
+          "--release",
+          "cmd/cuesmith"
+        ],
+        "built_at_utc": "2026-12-16T09:06:34Z",
+        "bytes": 2752766,
+        "c_compiler": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+        "commit": "159c185ae36eb7c54c5badf15726b869983b6f3f",
+        "git_commit": "159c185ae36eb7c54c5badf15726b869983b6f3f",
+        "git_dirty": false,
+        "link_inputs": {
+          "crt_mode": "system-dynamic-libc",
+          "dynamic_imports": [
+            "libc.so.6",
+            "libm.so.6"
+          ],
+          "dynamic_linker_check": "readelf+ldd",
+          "msvc_defaultlibs": {},
+          "rpaths": [],
+          "tinycc_dynamic_dependency": false,
+          "unexpected_dynamic_imports": [],
+          "unresolved_dynamic_imports": []
+        },
+        "mode": "release",
+        "moon_core_notice_sha256": "a20a618afc132a32e340f567fc2fb4296cfbefda7284422b6085afcd394e478d",
+        "platform": "linux-x86_64",
+        "schema_version": 1,
+        "sha256": "adb2c64cfb97ea14c5dc9718f79efb69e9de86b71edb94687ada69c6d90ec7a0",
+        "target": "native",
+        "version": "0.3.4"
+      },
+      "macos-arm64": {
+        "archive": "cuesmith-v0.3.4-macos-arm64.tar.gz",
+        "binary_format": "macho-arm64",
+        "binary_sha256": "d055bf6c77b61d0cd85337b3287dbbcddd4af914a6d4185d4b9ed63fca5554e2",
+        "binary_size": 7921904,
+        "build_command": [
+          "moon",
+          "build",
+          "--target",
+          "native",
+          "--release",
+          "cmd/cuesmith"
+        ],
+        "built_at_utc": "2026-12-16T09:06:36Z",
+        "bytes": 2359080,
+        "c_compiler": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+        "commit": "159c185ae36eb7c54c5badf15726b869983b6f3f",
+        "git_commit": "159c185ae36eb7c54c5badf15726b869983b6f3f",
+        "git_dirty": false,
+        "link_inputs": {
+          "crt_mode": "system-dynamic-libSystem",
+          "dynamic_imports": [
+            "/usr/lib/libSystem.B.dylib"
+          ],
+          "dynamic_linker_check": "otool-L+otool-l",
+          "msvc_defaultlibs": {},
+          "rpaths": [],
+          "tinycc_dynamic_dependency": false,
+          "unexpected_dynamic_imports": [],
+          "unresolved_dynamic_imports": []
+        },
+        "mode": "release",
+        "moon_core_notice_sha256": "a20a618afc132a32e340f567fc2fb4296cfbefda7284422b6085afcd394e478d",
+        "platform": "macos-arm64",
+        "schema_version": 1,
+        "sha256": "d08f38945118eac079c4f2030495860d08ebd4438c976c6e0001165797436e3a",
+        "target": "native",
+        "version": "0.3.4"
+      },
+      "windows-x86_64": {
+        "archive": "cuesmith-v0.3.4-windows-x86_64.zip",
+        "binary_format": "pe-x86_64",
+        "binary_sha256": "541c3c011bba189fb586990ced471faf06862115dc35e51e459aaaa1376cd991",
+        "binary_size": 5769728,
+        "build_command": [
+          "moon",
+          "build",
+          "--target",
+          "native",
+          "--release",
+          "cmd/cuesmith"
+        ],
+        "built_at_utc": "2026-12-16T09:06:29Z",
+        "bytes": 2105251,
+        "c_compiler": "MSVC (object directives; compiler version unavailable)",
+        "commit": "159c185ae36eb7c54c5badf15726b869983b6f3f",
+        "git_commit": "159c185ae36eb7c54c5badf15726b869983b6f3f",
+        "git_dirty": false,
+        "link_inputs": {
+          "crt_mode": "msvc-static-libcmt (/MT)",
+          "dynamic_imports": [
+            "ADVAPI32.dll",
+            "KERNEL32.dll",
+            "SHELL32.dll",
+            "bcrypt.dll",
+            "dbghelp.dll"
+          ],
+          "dynamic_linker_check": "pe-imports+msvc-defaultlib",
+          "msvc_defaultlibs": {
+            "__moonbit_link_core__/cuesmith.obj": [
+              "LIBCMT"
+            ],
+            "io_native.obj": [
+              "LIBCMT"
+            ]
+          },
+          "rpaths": [],
+          "tinycc_dynamic_dependency": false,
+          "unexpected_dynamic_imports": [],
+          "unresolved_dynamic_imports": []
+        },
+        "mode": "release",
+        "moon_core_notice_sha256": "a20a618afc132a32e340f567fc2fb4296cfbefda7284422b6085afcd394e478d",
+        "platform": "windows-x86_64",
+        "schema_version": 1,
+        "sha256": "97942c12911decfcb065c740dbff95f38297195696be41aef93747ef0c027749",
+        "target": "native",
+        "version": "0.3.4"
+      }
+    }
+  },
+  "mooncakes": {
+    "package_url": "https://mooncakes.io/docs/BigSaltyMan/cuesmith",
+    "zero_cache_verification": {
+      "ok": true,
+      "mode": "registry",
+      "module": "BigSaltyMan/cuesmith",
+      "version": "0.3.4",
+      "zip_sha256": "196742c152e0f0855d0e8904821266001cfe491152d8a5dbab4ee6705a7b07d3",
+      "zip_bytes": 1209232,
+      "index": {
+        "version": "0.3.4",
+        "checksum": "196742c152e0f0855d0e8904821266001cfe491152d8a5dbab4ee6705a7b07d3",
+        "created_at": "2026-12-16T10:34:37.026870+00:00",
+        "license": "Apache-2.0",
+        "yanked": false
+      },
+      "verified_files": 139,
+      "targets": [
+        "wasm-gc",
+        "js",
+        "native"
+      ],
+      "isolated_moon_home_links": {
+        "bin": "junction",
+        "include": "junction",
+        "lib": "junction",
+        "share": "junction"
+      },
+      "elapsed_seconds": 79.464
+    }
+  },
+  "remote_legal_audit": {
+    "ok": true,
+    "version": "0.3.4",
+    "allow_dirty": false,
+    "skip_consumer_tests": false,
+    "elapsed_seconds": 78.834,
+    "audits": [
+      {
+        "name": "audit_1_git_clean_source_archive",
+        "passed": true,
+        "errors": [],
+        "warnings": [],
+        "details": {
+          "worktree_clean": true,
+          "head_archive_file_count": 248
+        }
+      },
+      {
+        "name": "audit_2_mooncakes_package",
+        "passed": true,
+        "errors": [],
+        "warnings": [],
+        "details": {
+          "package_source": "git_archive_head",
+          "head_extracted_file_count": 248,
+          "package_list_count": 139,
+          "zip_path": "<isolated-temp>/publish/BigSaltyMan-cuesmith-0.3.4.zip",
+          "zip_bytes": 1216693,
+          "isolated_target_dir": true,
+          "zip_entry_count": 139,
+          "consumer_targets_verified": [
+            "wasm-gc",
+            "js",
+            "native"
+          ]
+        }
+      },
+      {
+        "name": "audit_3_metadata_license_links",
+        "passed": true,
+        "errors": [],
+        "warnings": [],
+        "details": {
+          "moon_mod": {
+            "name": "BigSaltyMan/cuesmith",
+            "version": "0.3.4",
+            "license": "Apache-2.0"
+          },
+          "version_sites_verified": [
+            "cli/cli.mbt",
+            "cli/cli_test.mbt",
+            "compat/compat.mbt",
+            "lsp/server.mbt",
+            "examples/basic-vet/moon.mod",
+            "examples/lib-modsys-graph/moon.mod",
+            "examples/lib-schema-diff/moon.mod",
+            "scripts/test_cli_native.py",
+            "CHANGELOG.md"
+          ],
+          "readme_link_counts": {
+            "README.md": 62,
+            "README.zh-CN.md": 62
+          }
+        }
+      },
+      {
+        "name": "audit_4_fmt_and_mbti_drift",
+        "passed": true,
+        "errors": [],
+        "warnings": [],
+        "details": {
+          "mbti_files": [
+            "builtins/pkg.generated.mbti",
+            "cli/pkg.generated.mbti",
+            "codec/pkg.generated.mbti",
+            "compat/pkg.generated.mbti",
+            "eval/pkg.generated.mbti",
+            "lsp/pkg.generated.mbti",
+            "modsys/pkg.generated.mbti",
+            "pkg.generated.mbti",
+            "syntax/pkg.generated.mbti",
+            "trim/pkg.generated.mbti"
+          ]
+        }
+      },
+      {
+        "name": "audit_5_remote_tag_legal_urls",
+        "passed": true,
+        "errors": [],
+        "warnings": [],
+        "details": {
+          "remote_commit": "159c185ae36eb7c54c5badf15726b869983b6f3f",
+          "tag": "v0.3.4",
+          "verified_files": [
+            "LICENSE",
+            "NOTICE",
+            "LICENSES/Unicode-3.0.txt",
+            "LICENSES/WHATWG-BSD-3-Clause.txt",
+            "LICENSES/JSON-Schema-BSD-3-Clause.txt",
+            "LICENSES/JSON-Schema-Test-Suite-MIT.txt",
+            "LICENSES/Go-BSD-3-Clause.txt",
+            "LICENSES/fdlibm-Sun.txt",
+            "LICENSES/fdlibm-Sun-2004.txt",
+            "LICENSES/Cephes-Moshier.txt",
+            "LICENSES/MoonBit-Core-NOTICE.txt",
+            "LICENSES/simdutf-MIT.txt",
+            "LICENSES/libbacktrace-BSD-3-Clause.txt",
+            "LICENSES/mimalloc-MIT.txt",
+            "LICENSES/Google-UUID-BSD-3-Clause.txt"
+          ]
+        }
+      }
+    ]
+  }
+}

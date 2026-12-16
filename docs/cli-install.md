@@ -2,7 +2,7 @@
 
 This guide covers installing prebuilt native `cuesmith` binaries from GitHub Releases, verifying `SHA256SUMS` integrity, building from source, and installing the MoonBit library from `mooncakes.io`.
 
-> **Published Release Baseline**: Prebuilt release download examples below pin **`v0.3.3`** ([GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.3.3)), the latest publicly published release. Building from a local source checkout builds the version declared in [`moon.mod`](../moon.mod).
+> **Published Release Baseline**: Prebuilt release download examples below pin **`v0.3.4`** ([GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.3.4)), the latest publicly published release. Building from a local source checkout builds the version declared in [`moon.mod`](../moon.mod).
 
 ---
 
@@ -40,7 +40,7 @@ Replace `ARCH` with `linux-x86_64` or `linux-arm64` (requires `bash`, `curl`, `a
 (
   set -euo pipefail
 
-  VERSION="0.3.3"
+  VERSION="0.3.4"
   ARCH="linux-x86_64"   # or "linux-arm64"
   ARCHIVE="cuesmith-v${VERSION}-${ARCH}.tar.gz"
   BASE_URL="https://github.com/BigSaltyMan/cuesmith/releases/download/v${VERSION}"
@@ -83,7 +83,7 @@ Requires `bash`, `curl`, `awk`, `shasum`, `tar`, `install` (on Intel `x86_64` Ma
 (
   set -euo pipefail
 
-  VERSION="0.3.3"
+  VERSION="0.3.4"
   ARCH="macos-arm64"
   ARCHIVE="cuesmith-v${VERSION}-${ARCH}.tar.gz"
   BASE_URL="https://github.com/BigSaltyMan/cuesmith/releases/download/v${VERSION}"
@@ -124,7 +124,7 @@ To invoke `cuesmith` directly without the full path, add `export PATH="${HOME}/.
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$Version    = "0.3.3"
+$Version    = "0.3.4"
 $Archive    = "cuesmith-v$Version-windows-x86_64.zip"
 $BaseUrl    = "https://github.com/BigSaltyMan/cuesmith/releases/download/v$Version"
 $WorkDir    = Join-Path ([System.IO.Path]::GetTempPath()) ("cuesmith-install-" + [Guid]::NewGuid().ToString("N"))

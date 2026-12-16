@@ -79,7 +79,7 @@ python3 scripts/build_cli.py
 Copy this workflow snippet into `.github/workflows/schema-compat.yml` to download and SHA-256-verify a pinned `cuesmith` release binary onto `$GITHUB_PATH`, publish compatibility summary tables to `$GITHUB_STEP_SUMMARY`, and upload SARIF 2.1.0 findings to GitHub Code Scanning on pull requests:
 
 > **Notes**:
-> - `CUESMITH_VERSION` is pinned to the latest publicly published GitHub Release (`0.3.3`). Update it when adopting a newer published release.
+> - `CUESMITH_VERSION` is pinned to the latest publicly published GitHub Release (`0.3.4`). Update it when adopting a newer published release.
 > - Verifying the tarball against the same-origin `SHA256SUMS` file guards against corrupted or truncated downloads; it does not by itself provide independent third-party supply-chain attestation.
 > - `github/codeql-action/upload-sarif@v4` requires GitHub Code Scanning to be enabled for the repository along with `security-events: write` permission (public repositories or repositories with GitHub Advanced Security / Code Security enabled).
 
@@ -94,7 +94,7 @@ permissions:
   security-events: write
 
 env:
-  CUESMITH_VERSION: "0.3.3"
+  CUESMITH_VERSION: "0.3.4"
 
 jobs:
   schema-compat:

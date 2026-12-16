@@ -72,8 +72,8 @@ CueSmith's public distribution channels are **GitHub** (source repository, CI, R
 
 | Distribution Channel | Status | Reproducible Verification Command |
 | --- | --- | --- |
-| **GitHub Repository & Tagged Releases** | Public (`https://github.com/BigSaltyMan/cuesmith`, default branch `master`; live release tag **`v0.3.3`** at `db1378fa` with CI 9/9 green, Pages deployed, 7-asset Release 7/7 green) | Check out the target release tag first (`git checkout v0.3.3`), then run `python3 scripts/release_audit.py --verify-remote --json` to verify remote tag commit parity and all 15 legal files byte-for-byte. |
-| **mooncakes.io Public Registry** | Live (`BigSaltyMan/cuesmith` on [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)) | Run `python3 scripts/verify_registry_consumer.py --registry 0.3.3 --json` (zero-cache isolated `MOON_HOME`, no `moon.work`, index checksum + byte-for-byte unpacked-dir vs ZIP check + 3-target `--deny-warn` build/run). |
+| **GitHub Repository & Tagged Releases** | Public (`https://github.com/BigSaltyMan/cuesmith`, default branch `master`; live release tag **`v0.3.4`** at `159c185` with CI 9/9 green, Pages deployed, 7-asset Release 7/7 green — see [`docs/release-0.3.4.md`](./release-0.3.4.md) & [`testdata/release/0.3.4.json`](../testdata/release/0.3.4.json)) | Check out the target release tag first (`git checkout v0.3.4`), then run `python3 scripts/release_audit.py --verify-remote --json` to verify remote tag commit parity and all 15 legal files byte-for-byte. |
+| **mooncakes.io Public Registry** | Live (`BigSaltyMan/cuesmith@0.3.4` on [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)) | Run `python3 scripts/verify_registry_consumer.py --registry 0.3.4 --json` (zero-cache isolated `MOON_HOME`, no `moon.work`, index checksum + byte-for-byte unpacked-dir vs ZIP check + 3-target `--deny-warn` build/run). |
 | **GitHub Pages Offline Web IDE** | Live (`https://bigsaltyman.github.io/cuesmith/`, CI-gated deployment with zero CDN) | Run `python3 scripts/test_studio.py` on a clean checkout to rebuild and verify the static bundle + all 13 ESM exports in Node.js. |
 
 ---
