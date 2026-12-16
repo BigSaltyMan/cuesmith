@@ -469,13 +469,14 @@ def run_acceptance(
             "build_cli.py",
             "package_release.py",
             "release_audit.py",
+            "verify_registry_consumer.py",
             "differential_oracle.py",
             "test_docs_examples.py",
             "test_examples.py",
             "bench.py",
             "bench_lsp.py",
         ):
-            py_flags = ["-O"] if st_script == "test_docs_examples.py" else []
+            py_flags = ["-O"] if st_script in ("test_docs_examples.py", "verify_registry_consumer.py") else []
             steps.append(
                 _exec_step(
                     f"self_test_{st_script}",

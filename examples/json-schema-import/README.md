@@ -47,8 +47,20 @@ python3 scripts/build_cli.py
 4. **Using the MoonBit Library API**:
 
 ```moonbit
-let cue_schema = @cuesmith.import_json_schema(schema_json, def_name="#Service")
-// Then pass the generated CUE source to @cuesmith.vet_json(..., def_name="#Service")
+match @cuesmith.import_json_schema(schema_json, def_name="#Service") {
+  Ok(cue_schema) =>
+    match @cuesmith.vet_json(cue_schema, data_json, def_name="#Service") {
+      Ok(val) => println(@cuesmith.format_value(val))
+      Err(errs) =>
+        for err in errs {
+          println(err.format())
+        }
+    }
+  Err(errs) =>
+    for err in errs {
+      println(err.format())
+    }
+}
 ```
 
 See [`docs/language-support.md`](../../docs/language-support.md) for the complete matrix of supported Draft-07 / Draft 2020-12 JSON Schema keywords and fail-closed boundaries.

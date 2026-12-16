@@ -1,0 +1,6 @@
+import {
+  "BigSaltyMan/cuesmith",
+  "BigSaltyMan/cuesmith/compat",
+}
+
+pkgtype(kind: "executable")

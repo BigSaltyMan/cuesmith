@@ -41,7 +41,8 @@ CueSmith is designed as an **offline-by-default, fail-closed** configuration eva
 
 - Core library packages have zero ambient OS filesystem access; module resolution runs over an explicit `@modsys.ModuleFs` (or in-memory `@modsys.MemoryFs`).
 - Every path segment traversed during `cue.mod/module.cue` discovery, ancestor package inheritance, import resolution, and `@extern(embed)` + `@embed(...)` loading is checked via `path_kind` without following symlinks (`SymlinkRejected`).
-- `modsys` rejects NUL bytes, `..` traversal (`PathEscape`), backslashes, relative imports, `**` recursive globs, nested submodules, and imports escaping into `cue.mod`, bounded by `ModLimits::default()` (`max_files = 256`, `max_packages = 64`, `max_import_depth = 32`, `max_dir_entries = 4,096`).
+- `modsys` rejects NUL bytes, `..` traversal (`PathEscape`), backslashes, relative imports, `**` recursive globs, nested submodules, and imports escaping into `cue.mod`, bounded by `ModLimits::default()` (`max_files = 256`, `max_packages = 64`, `max_import_depth = 32`, `max_dir_entries = 4,096`). `@embed(glob=...)` pre-compiles glob segments before directory traversal, matches via a linear-memory 2-row rolling DP (`O(|tokens| * |name|)`, zero exponential backtracking, with pre-allocation lower-bound work checks), and enforces a `32`-segment depth cap plus shared cumulative directory (`min(1024, max_files * 2)`), entry (`min(262,144, dirs * max_dir_entries)`), and match-work (`min(1,000,000, entries * 64)`) budgets across all `@embed` attributes in a module load.
+- CLI exit codes are unified across direct file I/O, external schema resources, and `modsys` package traversal (including `trim`, `diff-schema`, `graph`, `export`, and `vet`): filesystem/host boundary errors (`IoError`, `SymlinkRejected`, `PathEscape`, `NotFound`) exit `2`, while invalid UTF-8 (`InvalidUtf8`) and language/validation/limit errors exit `1`.
 
 ### 4. Evaluator, Regex & CLI Input Budgets
 
@@ -59,17 +60,18 @@ CueSmith is designed as an **offline-by-default, fail-closed** configuration eva
 
 | Resource | Default Cap | Enforcement Behavior |
 | --- | ---: | --- |
-| JSON-RPC header bytes | `8,192` B (`8 KiB`) | Rejects frame with transport error (`exit 1`) |
+| JSON-RPC header bytes | `8,192` B (`8 KiB`) | Bounded incremental header scanning, one-time pending-frame header canonicalization (`canonicalize_pending_frame`), and a zero-allocation canonical `Content-Length:<decimal>\r\n\r\n` fast path prevent `O(body * header)` fragmented-frame rescanning; over-limit rejects frame (`exit 1`) |
 | JSON-RPC payload frame bytes | `4,194,304` B (`4 MiB`) | Rejects frame with transport error (`exit 1`) |
 | JSON-RPC object nesting depth | `64` | Rejects payload (`-32700` parse error) |
 | JSON-RPC parsed value nodes | `262,144` | Rejects payload; linear-expected object key map eliminates `O(N^2)` key DoS |
-| Simultaneously open LSP documents | `64` | Distinct from 512 on-disk workspace files; over-budget fails closed |
+| Simultaneously open LSP documents | `64` | Distinct from 512 on-disk workspace files; `didSave` on non-open URIs is ignored; over-budget fails closed |
 | Single open document / workspace file | `limits.max_source_bytes` (`1 MiB`) | Over-budget fails closed |
-| Cumulative open LSP document UTF-8 bytes | `16 MiB` (`16,777,216` B) | Shared across `didOpen`, `didChange`, and full-text `didSave`; fails closed |
+| Cumulative open LSP document UTF-8 bytes | `16 MiB` (`16,777,216` B) | Shared across `didOpen`, `didChange`, and open-doc `didSave`; fails closed |
 | Single `didChange` `contentChanges` entries | `1,024` | Atomic all-or-nothing validation; violation terminates session cleanly to prevent stale edits |
-| Workspace scan files / directories / entries per dir | `512` / `512` / `4,096` | Truncated snapshots refuse cross-file rename (`-32803`) |
-| Workspace scan cumulative UTF-8 source bytes | `16 MiB` (`16,777,216` B) | Decoupled from per-file `1 MiB` limit; exceeding refuses rename (`-32803`) |
+| Workspace scan files / directories / entries per dir | `512` / `512` / `4,096` | Shared `WorkspaceScanBudget` (bytes, read-work, two-layer token+AST cap, root-cached manifests); truncated snapshots refuse cross-file rename (`-32803`) |
+| Workspace scan & `references` cumulative UTF-8 bytes | `16 MiB` (`16,777,216` B) | Decoupled from per-file `1 MiB` limit; `references` is confined to `workspace_roots`/module boundaries under a full-request budget and fails closed (`-32803`) |
 | Request-level binding risk/inheritance work | `2,000,000` work units | Marks index incomplete and refuses unsafe rename (`-32803`) |
+| LSP formatting & Studio compat output bytes | `limits.max_output_bytes` (`4 MiB`) | Bounded `@syntax.format_file_with_comments_bounded` (`-32803` on overflow) and sequential remaining-budget `@compat.format_{text,markdown,sarif}_bounded` |
 | Semantic tokens per response | `50,000` tokens | Bounded emission |
 | Web IDE virtual workspace files (`cmd/studio`) | `64` files | Isolated browser Module Web Worker, zero CDN, zero `innerHTML`, `8,000 ms` watchdog |
 

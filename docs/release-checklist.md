@@ -1,6 +1,6 @@
 # CueSmith Release Checklist
 
-Concise pre-flight and publishing checklist for `BigSaltyMan/cuesmith` releases (using the target `VERSION` from `moon.mod`).
+Concise pre-flight, tagging, remote verification, and publishing checklist for `BigSaltyMan/cuesmith` releases (always deriving `VERSION` programmatically from `moon.mod`).
 
 ## 1. Clean Working Tree & Interface Baseline
 
@@ -11,83 +11,86 @@ git status --short
 git log -1 --oneline
 ```
 
-- [ ] Verify formatting and `.mbti` public interface snapshots match `moon.mod` (`version = "<X.Y.Z>"`):
+- [ ] Verify formatting and `.mbti` public interface snapshots match `HEAD` (using `git diff --exit-code HEAD -- '*.mbti'` so staged drift is also caught):
 
 ```sh
 moon fmt --check
 moon info --frozen
-git diff --exit-code -- '*.mbti'
+git diff --exit-code HEAD -- '*.mbti'
 ```
 
-## 2. Clean-Source & 3-Target Mooncakes Release Audit
+## 2. Clean-Source, Packager & Offline Candidate Consumer Audit
 
-- [ ] Run the `release_audit.py` self-tests and full dual-artifact audit (Clean-Source `git archive HEAD` + isolated `moon package` `.zip` build/run across `wasm-gc`, `js`, and `native`):
+- [ ] Run the offline self-tests, dual-artifact clean-source release audit, and offline candidate Mooncakes ZIP consumer verification across `wasm-gc`, `js`, and `native`:
 
 ```sh
 python3 scripts/release_audit.py --self-test
 python3 scripts/release_audit.py
+python3 scripts/verify_registry_consumer.py --self-test
+python3 scripts/verify_registry_consumer.py --candidate --json
+python3 scripts/package_release.py --self-test
 ```
 
 On Windows PowerShell, substitute `python` for `python3`.
 
-## 3. Release Packager Self-Test & Local Dry-Run
+- [ ] Optional local CLI packager dry-run into a fresh temporary directory (cleaned up automatically so no `dist/` directory remains in the working tree):
 
-- [ ] Run the offline release packager self-tests (covers `.zip`, `.tar.gz`, `--merge-dir`, `--verify-dir`, and tampered/bad-checksum rejection):
+```bash
+(
+  set -euo pipefail
+  DIST_CHECK="$(mktemp -d)"
+  trap 'rm -rf -- "${DIST_CHECK}"' EXIT
 
-```sh
-python3 scripts/package_release.py --self-test
+  python3 scripts/package_release.py --out-dir "${DIST_CHECK}"
+  python3 scripts/package_release.py --verify-dir "${DIST_CHECK}" --smoke-cli
+)
 ```
 
-- [ ] Optional local dry-run into a temporary directory (clean up afterwards so no `dist/` directory remains in the working tree):
+## 3. Verify `master` CI, Tag `v${VERSION}` & Trigger GitHub Release Workflow
+
+- [ ] Ensure `CI` (`.github/workflows/ci.yml`) is green on `master` (all 4 MoonBit test targets, 3-target README Quickstart, 4-platform native CLI/LSP E2E + all 9 examples, official `cue` differential oracle, `web-ide`, strict `release-audit` + `verify_registry_consumer.py --candidate`, and Pages deployment).
+- [ ] Derive `VERSION` from `moon.mod`, create an annotated `v${VERSION}` tag, and push the tag to trigger `.github/workflows/release.yml`:
 
 ```sh
-python3 scripts/package_release.py --out-dir /tmp/cuesmith-dist-check
-python3 scripts/package_release.py --verify-dir /tmp/cuesmith-dist-check
-rm -rf /tmp/cuesmith-dist-check
-```
-
-## 4. Publish to `mooncakes.io` & Verify Isolated Consumption
-
-- [ ] Run a dry-run publish first and inspect included package members:
-
-```sh
-moon publish --dry-run
-```
-
-- [ ] Publish `BigSaltyMan/cuesmith@<X.Y.Z>` to `mooncakes.io`:
-
-```sh
-moon publish
-```
-
-- [ ] Verify isolated downstream consumption via `moon add BigSaltyMan/cuesmith` in a fresh temporary directory across all three targets (`wasm-gc`, `js`, `native`):
-
-```sh
-cd /tmp && moon new cuesmith_smoke && cd cuesmith_smoke
-moon add BigSaltyMan/cuesmith
-```
-
-Update `cmd/main/main.mbt` / `cmd/main/moon.pkg` to import `BigSaltyMan/cuesmith`, then verify:
-
-```sh
-moon check --deny-warn --target wasm-gc
-moon check --deny-warn --target js
-moon check --deny-warn --target native
-moon run --target wasm-gc cmd/main
-```
-
-Remove `/tmp/cuesmith_smoke` after verification.
-
-## 5. Tag `v<X.Y.Z>` & Trigger GitHub Release Workflow
-
-- [ ] Ensure `CI` (`.github/workflows/ci.yml`) is green on `master` (all targets, `test_cli_native.py`, `test_lsp_e2e.py`, differential oracle, `web-ide`, and `release-audit`).
-- [ ] Create and push an annotated `v<X.Y.Z>` tag (matching `moon.mod`'s `version`) to trigger `.github/workflows/release.yml`:
-
-```sh
-VERSION="$(python3 -c 'import re; print(re.search(r"^\s*version\s*=\s*\"([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\"", open("moon.mod", encoding="utf-8").read(), re.M).group(1))')"
+VERSION="$(python3 -c 'import pathlib, sys; sys.path.insert(0, "scripts"); from package_release import read_moon_mod_version; print(read_moon_mod_version(pathlib.Path(".")))')"
 git check-ref-format "refs/tags/v${VERSION}"
 git tag -a "v${VERSION}" -m "Release CueSmith v${VERSION}"
 git push origin "v${VERSION}"
 ```
 
-- [ ] Verify the `Release` workflow completes (`package-cli` for `windows-x86_64`, `linux-x86_64`, `linux-arm64`, `macos-arm64`; `package-web-ide`; `release-audit`; and `publish-release` attaching `cuesmith-v<X.Y.Z>-*`, `SHA256SUMS`, and `build-info.json` to the `v<X.Y.Z>` GitHub Release).
+- [ ] Wait for `.github/workflows/release.yml` to finish green (`package-cli` for `windows-x86_64`, `linux-x86_64`, `linux-arm64`, `macos-arm64`; `package-web-ide`; `release-audit`; and `publish-release` publishing all 7 assets including `SHA256SUMS` and `build-info.json`).
+
+## 4. Remote Tag & Legal Parity Gate (Before `moon publish`)
+
+- [ ] Check out the exact published release tag and verify remote tag commit parity plus all 15 legal files (`LICENSE`, `NOTICE`, 13 `LICENSES/*.txt`) byte-for-byte **before** publishing to `mooncakes.io`:
+
+```sh
+VERSION="$(python3 -c 'import pathlib, sys; sys.path.insert(0, "scripts"); from package_release import read_moon_mod_version; print(read_moon_mod_version(pathlib.Path(".")))')"
+git checkout "v${VERSION}"
+python3 scripts/release_audit.py --verify-remote --json
+```
+
+## 5. Publish to `mooncakes.io` & Verify Zero-Cache Registry Consumption
+
+- [ ] From the clean `v${VERSION}` tag checkout, run a dry-run publish first and inspect the packaged file list:
+
+```sh
+moon publish --dry-run
+```
+
+- [ ] Publish `BigSaltyMan/cuesmith@${VERSION}` to `mooncakes.io`:
+
+```sh
+moon publish
+```
+
+- [ ] Verify isolated zero-cache downstream consumption from live `mooncakes.io` (isolated `MOON_HOME` with empty `registry/`, zero `credentials*.json`, no `moon.work`, verifying registry index checksum == downloaded ZIP SHA-256, byte-for-byte unpacked dir vs ZIP, and 3-target `--deny-warn` multi-package build/run):
+
+```sh
+VERSION="$(python3 -c 'import pathlib, sys; sys.path.insert(0, "scripts"); from package_release import read_moon_mod_version; print(read_moon_mod_version(pathlib.Path(".")))')"
+python3 scripts/verify_registry_consumer.py --registry "${VERSION}" --json
+```
+
+## 6. Post-Release Evidence Archive
+
+- [ ] Return to `master`, archive the published release verification record (`docs/release-${VERSION}.md` and `testdata/release/${VERSION}.json`), and update `PUBLISHED_RELEASE_VERSION` in `scripts/test_docs_examples.py` together with the published download version pins in `docs/cli-install.md` and `examples/schema-compat-gate/README.md`.

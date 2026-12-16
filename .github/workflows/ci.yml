@@ -168,7 +168,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $bin = (python scripts/build_cli.py).Trim()
+          $bin = python scripts/build_cli.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = ($bin | Out-String).Trim()
+          if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
+            throw "Missing native CLI executable"
+          }
           Add-Content -Path $env:GITHUB_ENV -Value "CUESMITH_BIN=$bin"
 
       - name: Run native CLI E2E tests (Linux / macOS)
@@ -334,10 +339,14 @@ jobs:
           python3 --version
 
       - name: Run release audit self-tests
-        run: python3 scripts/release_audit.py --self-test
+        run: |
+          python3 scripts/release_audit.py --self-test
+          python3 scripts/verify_registry_consumer.py --self-test
 
-      - name: Run full dual-artifact release audit
-        run: python3 scripts/release_audit.py
+      - name: Run full dual-artifact release audit & candidate consumer verification
+        run: |
+          python3 scripts/release_audit.py
+          python3 scripts/verify_registry_consumer.py --candidate
 
   deploy-pages:
     needs: [check-and-test, cli-matrix, differential-oracle, web-ide, release-audit]

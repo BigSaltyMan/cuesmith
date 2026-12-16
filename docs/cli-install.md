@@ -8,23 +8,27 @@ This guide covers installing prebuilt native `cuesmith` binaries from GitHub Rel
 
 ## 1. Release Asset Layout & Build Policies
 
-### Published Release Assets (`v0.3.2` and subsequent releases)
+### Published Release Assets
 
 Each tagged GitHub Release publishes 4 native CLI archives, the offline Web IDE archive, and two standalone release-level metadata assets (`SHA256SUMS` and `build-info.json`):
 
 | Asset | Archive / Filename (`v<VER>`) | Contents |
 | --- | --- | --- |
-| Linux `x86_64` CLI | `cuesmith-v<VER>-linux-x86_64.tar.gz` | `cuesmith`, `LICENSE`, `NOTICE`, all 13 `LICENSES/*.txt` |
-| Linux `arm64` CLI | `cuesmith-v<VER>-linux-arm64.tar.gz` | `cuesmith`, `LICENSE`, `NOTICE`, all 13 `LICENSES/*.txt` |
-| macOS `arm64` CLI | `cuesmith-v<VER>-macos-arm64.tar.gz` | `cuesmith`, `LICENSE`, `NOTICE`, all 13 `LICENSES/*.txt` |
-| Windows `x86_64` CLI | `cuesmith-v<VER>-windows-x86_64.zip` | `cuesmith.exe`, `LICENSE`, `NOTICE`, all 13 `LICENSES/*.txt` |
-| Offline Web IDE | `cuesmith-v<VER>-web-ide.tar.gz` | `index.html`, `styles.css`, `app.js`, `worker.js`, `cuesmith-studio.js`, `build-manifest.json`, `LICENSE`, `NOTICE`, all 13 `LICENSES/*.txt` |
+| Linux `x86_64` CLI | `cuesmith-v<VER>-linux-x86_64.tar.gz` | `cuesmith`, `LICENSE`, `NOTICE`, all 13 `LICENSES/*.txt`, `README.md`, `CHANGELOG.md`, `examples/editor-lsp/README.md`, `examples/editor-lsp/vscode/settings.json`, `examples/editor-lsp/neovim/cuesmith_lsp.lua` |
+| Linux `arm64` CLI | `cuesmith-v<VER>-linux-arm64.tar.gz` | `cuesmith`, `LICENSE`, `NOTICE`, all 13 `LICENSES/*.txt`, `README.md`, `CHANGELOG.md`, `examples/editor-lsp/README.md`, `examples/editor-lsp/vscode/settings.json`, `examples/editor-lsp/neovim/cuesmith_lsp.lua` |
+| macOS `arm64` CLI | `cuesmith-v<VER>-macos-arm64.tar.gz` | `cuesmith`, `LICENSE`, `NOTICE`, all 13 `LICENSES/*.txt`, `README.md`, `CHANGELOG.md`, `examples/editor-lsp/README.md`, `examples/editor-lsp/vscode/settings.json`, `examples/editor-lsp/neovim/cuesmith_lsp.lua` |
+| Windows `x86_64` CLI | `cuesmith-v<VER>-windows-x86_64.zip` | `cuesmith.exe`, `LICENSE`, `NOTICE`, all 13 `LICENSES/*.txt`, `README.md`, `CHANGELOG.md`, `examples/editor-lsp/README.md`, `examples/editor-lsp/vscode/settings.json`, `examples/editor-lsp/neovim/cuesmith_lsp.lua` |
+| Offline Web IDE | `cuesmith-v<VER>-web-ide.tar.gz` | `index.html`, `styles.css`, `app.js`, `worker.js`, `cuesmith-studio.js`, `build-manifest.json`, `LICENSE`, `NOTICE`, all 13 `LICENSES/*.txt` (POSIX modes normalized to `0644` files / `0755` dirs) |
 | Checksums & Build Metadata | `SHA256SUMS`, `build-info.json` | Release-level SHA-256 checksums and per-platform build/link provenance (local CLI builds also emit a build manifest beside the compiled binary) |
 
 ### Runtime Linkage Verification Policy
 
-- **Published `v0.3.2` baseline**: Verified standard host OS dynamic imports (`libc.so.6` / `libm.so.6` on Linux `x86_64`, `ld-linux-aarch64.so.1` / `libc.so.6` / `libm.so.6` on Linux `arm64`, `/usr/lib/libSystem.B.dylib` on macOS `arm64`, and static MSVC `/MT` `LIBCMT` + standard Windows system DLLs on Windows `x86_64`, rejecting TinyCC dynamic dependencies).
-- **`v0.3.3` release pipeline (`scripts/build_cli.py`, `scripts/package_release.py`)**: Additionally enforces strict automated dynamic-linker gates (zero `RPATH`/`RUNPATH` and `linux-vdso.so*`-only pathless allowlist on Linux via `readelf -d`/`ldd`, zero `LC_RPATH` on macOS via `otool -l`, `api-ms-win-crt-*` dynamic-CRT rejection on Windows) plus isolated extraction smoke testing on all 4 native runners and the Web IDE archive.
+The release pipeline (`scripts/build_cli.py`, `scripts/package_release.py`) enforces strict automated dynamic-linker and extraction smoke gates on every platform archive:
+
+- **Linux (`x86_64` & `arm64`)**: standard host OS dynamic imports (`libc.so.6` / `libm.so.6` / dynamic linker), zero `RPATH`/`RUNPATH`, and `linux-vdso.so*`-only pathless allowlist verified via `readelf -d` and `ldd`.
+- **macOS (`arm64`)**: `/usr/lib/libSystem.B.dylib` only, zero `LC_RPATH` verified via `otool -l`. (Intel macOS `x86_64` users can build natively from source via Section 5.)
+- **Windows (`x86_64`)**: static MSVC `/MT` `LIBCMT` + standard Windows system DLLs only; rejects `api-ms-win-crt-*` dynamic-CRT imports and TinyCC dynamic dependencies.
+- **Isolated extraction smoke tests**: every CLI archive and the offline Web IDE archive are unpacked into clean temporary directories and executed end-to-end before release publication.
 
 ---
 
@@ -73,7 +77,7 @@ To invoke `cuesmith` directly without the full path, add `${HOME}/.local/bin` to
 
 ## 3. macOS (`arm64` / Apple Silicon)
 
-Requires `bash`, `curl`, `awk`, `shasum`, `tar`, `install`:
+Requires `bash`, `curl`, `awk`, `shasum`, `tar`, `install` (on Intel `x86_64` Macs, build from source using Section 5):
 
 ```bash
 (
@@ -118,6 +122,7 @@ To invoke `cuesmith` directly without the full path, add `export PATH="${HOME}/.
 
 ```powershell
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Version    = "0.3.3"
 $Archive    = "cuesmith-v$Version-windows-x86_64.zip"
@@ -178,7 +183,10 @@ Add `$env:LOCALAPPDATA\cuesmith\bin` to your user `Path` environment variable if
 
 ## 5. Building from Source (Any Supported Host)
 
-Requires the MoonBit toolchain (`moonc >= 1.0.0-rc1`; CI pins `1.0.0-rc1+3c0520448` via `scripts/install_moonbit_pinned.py`) and Python 3 (standard library only):
+Requires:
+- The MoonBit toolchain (`moonc >= 1.0.0-rc1`; CI pins `1.0.0-rc1+3c0520448` via `scripts/install_moonbit_pinned.py`).
+- Python 3 (standard library only).
+- A host C11 toolchain for compiling `cmd/cuesmith/io_native.c`: `cc` (`gcc` or `clang`) on Linux/macOS (including Intel macOS `x86_64`), or Visual Studio / Build Tools for Visual Studio (`cl.exe` / MSVC C++ toolchain) on Windows.
 
 ```sh
 # Linux / macOS

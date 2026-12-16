@@ -760,6 +760,12 @@ def verify_archive_safety_and_layout(
             },
             archive_name=name,
         )
+        for rel, (is_dir, mode) in sorted(entries.items()):
+            expected_mode = 0o755 if is_dir else 0o644
+            if mode != expected_mode:
+                raise SystemExit(
+                    f"web-ide archive {name} entry {rel} has mode {oct(mode)}, expected {oct(expected_mode)}"
+                )
         read_targets = tuple(
             f"{expected_root}/{req}" for req in sorted(actual_web_files)
         )
@@ -3040,6 +3046,39 @@ def run_self_tests() -> None:
             expected_notice_bytes=notice_bytes,
         )
         assert "cuesmith-studio.js" in wtamp_err, wtamp_err
+
+        bad_mode_web_arc = tmp / f"badmode-{web_arc_name}"
+        bad_mode_web_entries = [
+            (e[0], e[1], 0o755)
+            if e[0] == "cuesmith-v0.1.0-web-ide/app.js"
+            else e
+            for e in web_entries
+        ]
+        bad_mode_web_arc.write_bytes(build_deterministic_targz_bytes(bad_mode_web_entries))
+        bad_mode_web_path = tmp / web_arc_name
+        shutil.copy2(bad_mode_web_arc, bad_mode_web_path)
+        wmode_err = _expect_exit(
+            verify_archive_safety_and_layout,
+            bad_mode_web_path,
+            expected_version="0.1.0",
+            expected_notice_bytes=notice_bytes,
+        )
+        assert "has mode 0o755, expected 0o644" in wmode_err, wmode_err
+
+        bad_dir_web_entries = [
+            (e[0], e[1], 0o777)
+            if e[0] == "cuesmith-v0.1.0-web-ide/"
+            else e
+            for e in web_entries
+        ]
+        bad_mode_web_path.write_bytes(build_deterministic_targz_bytes(bad_dir_web_entries))
+        wdir_mode_err = _expect_exit(
+            verify_archive_safety_and_layout,
+            bad_mode_web_path,
+            expected_version="0.1.0",
+            expected_notice_bytes=notice_bytes,
+        )
+        assert "has mode 0o777, expected 0o755" in wdir_mode_err, wdir_mode_err
 
         # 13. Invalid CLI smoke flag combinations fail closed
         assert "--smoke-cli requires --verify-dir" in _expect_exit(main, ["--smoke-cli"])

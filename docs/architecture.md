@@ -83,7 +83,7 @@ flowchart TD
                        └────┬──────────┬────┘            │          │
                             │          │                 │          │
                        ┌────▼────┐ ┌───▼─────────────────▼──────────▼───────┐
-                       │   lsp   │◄┤     BigSaltyMan/cuesmith (facade)      │
+                       │   lsp   │ │     BigSaltyMan/cuesmith (facade)      │
                        │(LSP3.17)│ │ compat + trim + modsys + codec + ...   │
                        └──┬─┬─┬──┘ └──┬──────┬──────┬──────────┬────────────┘
                           │ │ │       │      │      │          │
@@ -182,7 +182,7 @@ pub(all) struct StructValue {
   patterns : Array[PatternConstraint]
   closed_rules : Array[AllowedSet]  // AND across every AllowedSet; OR within each AllowedSet
   allow_ellipsis : Bool
-  deferred_ids : Array[Int]
+  deferred_ids : Array[Int32]
 }
 ```
 
@@ -253,7 +253,7 @@ Every lazy binding in a `Scope` (`FieldGroup`, `LetBinding`, `AliasBinding`, `Em
 priv enum EvalState {
   Unstarted
   Evaluating
-  Evaluated(Value)
+  Evaluated(Value, Array[CueError]?)
 }
 ```
 
@@ -274,9 +274,9 @@ Regular expressions (`=~`, `!~`, `regexp.Match`, `regexp.Find`, `regexp.FindSubm
 
 - **Thompson NFA Architecture**:
   - Patterns parse into a compact regex AST supporting literals, `.`, character classes `[...]` / `[^...]`, POSIX classes `[:alnum:]`..`[:xdigit:]`, Unicode properties `\p{...}` / `\P{...}` (including `\p{^...}` / `\P{^...}`), RE2 inline flags `(?i)`, `(?m)`, `(?s)`, `(?U)` (including negated `(?-...)` and scoped `(?flags:...)`; non-RE2 backreferences and lookarounds fail closed), anchors `^`, `$`, `\A`, `\z`, `\b`, `\B`, alternation `|`, non-capturing/capturing groups, and greedy/lazy quantifiers `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`.
-  - Compiled into a flat array of `NfaState` (`Match(Matcher, next)`, `Assert(AnchorKind, next)`, `Split(a, b)`, `Accept`).
+  - Compiled into a flat array of `NfaState` (`Match(Matcher, Int32)`, `Assert(AnchorKind, Int32)`, `Split(Int32, Int32)`, `Save(Int32, Int32)`, `Accept`).
   - Simulation advances the active state set one Unicode scalar value at a time in strict `O(states * chars)` time, completely eliminating exponential ReDoS backtracking on patterns like `(a+)+b`.
-  - Bounded at compile time by `MAX_PATTERN_CHARS = 4096`, `MAX_NFA_STATES = 4096`, `MAX_REPEAT_COUNT = 1000`, `MAX_GROUP_DEPTH = 64`, `MAX_COMPILE_OPS = 16384`, and charged against `EvalBudget` at runtime (`*_with_budget`).
+  - Bounded at compile time by `MAX_PATTERN_CHARS = 4096`, `MAX_NFA_STATES = 4096`, `MAX_REPEAT_COUNT = 1000`, `MAX_GROUP_DEPTH = 64`, `MAX_COMPILE_OPS = 16384`, `MAX_CAPTURE_GROUPS = 64`, and charged against `EvalBudget` at runtime (`*_with_budget`).
 - **Reproducible Unicode 16.0.0 Table Generation (`scripts/gen_regex_unicode.py`)**:
   - Fetches (or reads from a local UCD directory) and SHA-256-verifies three official Unicode 16.0.0 files: `CaseFolding.txt`, `UnicodeData.txt`, and `Scripts.txt` (under Unicode License v3).
   - Generates `eval/regex_unicode.mbt` containing:
@@ -412,8 +412,8 @@ The `compat` package (`compat/compat.mbt`, `compat/pkg.generated.mbti`) implemen
 - **Auto Format Detection, `#Def` Selection & Multi-Schema OpenAPI Comparison**:
   - `detect_format` classifies OpenAPI 3.0/3.1 (`@codec.is_openapi_document`), JSON/YAML JSON Schema (including plain `{}`), and CUE (preserving CUE `{ a: string }` literals).
   - Supports `-d`/`def_name` targeting (`#` automatically stripped when matching OpenAPI `components.schemas`), auto-selecting a single `#Def` (or `#Schema` when paired with JSON Schema), and diffing the sorted union of `components.schemas` across two OpenAPI documents (`OptionalFieldAdded` for new schemas, `FieldRemoved` for deleted schemas).
-- **Markdown PR Summary (`format_markdown`)**:
-  - Emits GitHub-Flavored Markdown (`## CueSmith Schema Compatibility Report`) suitable for `$GITHUB_STEP_SUMMARY` or PR comments, displaying `**Status:**` (`✅ COMPATIBLE` / `❌ BREAKING`), escaped `**Schemas:**`, `**Summary:**` counts, and either `_No schema changes detected._` or a GFM table (`🔴 BREAKING` / `🟢 COMPATIBLE` / `ℹ️ INFO`, `` `<rule_id>` ``, `` `<dot_joined_path>` `` / `` `(root)` ``, `Old`, `New`, `Details`) with strict escaping of `|`, `\`, `` ` ``, `<`, `>`, and `\r`/`\n`.
+- **Markdown PR Summary (`format_markdown` / `format_markdown_bounded`)**:
+  - Emits GitHub-Flavored Markdown (`## CueSmith Schema Compatibility Report`) suitable for `$GITHUB_STEP_SUMMARY` or PR comments, displaying `**Status:**` (`✅ COMPATIBLE` / `❌ BREAKING`), code-span-wrapped `**Schemas:**`, `**Summary:**` counts, and either `_No schema changes detected._` or a GFM table (`🔴 BREAKING` / `🟢 COMPATIBLE` / `ℹ️ INFO`, `` `<rule_id>` ``, `` `<dot_joined_path>` `` / `` `(root)` ``, `Old`, `New`, `Details`). Dynamic values are rendered inside adaptive-backtick GFM code spans (selecting a fence longer than the longest internal backtick run, padding with spaces when the content starts/ends with a backtick or leading+trailing space, escaping `|` as `\|` inside table cells, and normalizing `\r`/`\n` to spaces).
 - **SARIF 2.1.0 CI Output (`format_sarif`)**:
   - Emits schema-valid **SARIF 2.1.0** (`"$schema": "https://json.schemastore.org/sarif-2.1.0.json"`, `"version": "2.1.0"`) under driver `"CueSmith"` with deduplicated `rules` (`CS001`–`CS022`), `results` mapping `Breaking -> "error"` and `Compatible`/`Info -> "note"`, `physicalLocation.artifactLocation.uri` (`report.new_source`), `logicalLocations[].fullyQualifiedName`, and `properties` (`severity`, `old`, `new`).
 
@@ -429,19 +429,19 @@ The `lsp` package (`BigSaltyMan/cuesmith/lsp`, `lsp/pkg.generated.mbti`) impleme
    - `apply_text_change(source, range : LspRange?, new_text)` applies both full-document (positional `None`) and incremental UTF-16 range (`Some(r)`) edits.
    - `uri_to_path` and `path_to_uri` decode/encode `%XX`, normalize `file:///D:/...`, `file://localhost/...`, and Windows backslashes, while passing virtual non-`file://` URIs (such as `inmemory:///...`) through unchanged.
 2. **Bounded Transport Framing & Strict JSON (`lsp/jsonrpc.mbt`)**:
-   - `FrameReader` buffers arbitrary byte chunks (down to 1-byte reads and split multi-byte UTF-8 sequences), scans `\r\n\r\n` headers up to `DEFAULT_MAX_HEADER_BYTES = 8192`, validates case-insensitive `Content-Length` up to `DEFAULT_MAX_FRAME_BYTES = 4194304` (4 MiB), rejects negative/non-digit/overflow/conflicting headers, and decodes payload bytes with strict UTF-8 validation (`LspTransportError`). `encode_frame` emits `Content-Length: <utf8_bytes>\r\n\r\n` frames.
+   - `FrameReader` buffers arbitrary byte chunks (down to 1-byte reads and split multi-byte UTF-8 sequences) using bounded incremental header scanning, one-time pending-frame header canonicalization (`canonicalize_pending_frame`), and a zero-allocation canonical `Content-Length:<decimal>\r\n\r\n` fast path (avoiding repeated header rescanning/reparsing on fragmented frames), scans `\r\n\r\n` headers up to `DEFAULT_MAX_HEADER_BYTES = 8192`, validates case-insensitive `Content-Length` up to `DEFAULT_MAX_FRAME_BYTES = 4194304` (4 MiB), rejects negative/non-digit/overflow/conflicting headers, and decodes payload bytes with strict UTF-8 validation (`LspTransportError`). `encode_frame` emits `Content-Length: <utf8_bytes>\r\n\r\n` frames.
    - `JsonValue::parse` / `JsonValue::stringify` implement a dedicated strict RFC 8259 JSON parser/serializer with `MAX_JSON_DEPTH = 64`, `MAX_JSON_NODES = 262144` value-node budget, linear-expected `Map[String, Int32]` object key indexing (preserving first-appearance order while eliminating `O(N^2)` flat-object key DoS), and full `\uXXXX` + UTF-16 surrogate pair handling.
 3. **Overlay Module Analyzer & Core Navigation (`lsp/analysis.mbt`)**:
    - `build_overlay_fs(docs, backing_fs)` overlays unsaved in-memory `OpenDoc` buffers on top of an optional `@modsys.ModuleFs` while preserving underlying `SymlinkOrSpecial` rejection checks.
    - `analyze_document` parses the active buffer, recovers mid-edit header/import tokens on syntax errors, resolves multi-file and cross-package `cue.mod` dependencies via `@modsys`, evaluates with `@eval` + `@builtins`, and maps diagnostics back to exact file URIs and `LspRange`s.
-   - Implements `hover_at_position` (Markdown header, evaluated lattice value, resolved default for disjunctions, and leading `//` doc comments), `definition_at_position` & `references_at_position` (local, same-package, and cross-package `cue.mod`, using an `O(1)` `head`-cursor BFS with shared directory skip/limit guards), `document_symbols` (fast pure-parse hierarchical `LspDocumentSymbol` without full module evaluation), `completions_at_position` (exact 22-package / 337-symbol stdlib catalog, imported user packages, unfilled schema fields with `!`/`?`, local declarations, and built-in types), `compute_format_replacement` (`@syntax.format_file_with_comments_bounded`), `compute_trim_replacement` (equivalence-verified `@trim`), and `inlay_hints_in_range` (range-filtered evaluated/default inline hints).
+   - Implements `hover_at_position` (Markdown header, evaluated lattice value, resolved default for disjunctions, and `O(1)`-indexed leading `//` doc comments via `DocCommentIndex`), `definition_at_position` (local, same-package, and cross-package `cue.mod` jump-to-definition), `references_at_position` (public library API returning `Array[LspLocation]` and falling back to `[]` if an internal request budget is exhausted, while `LspServer`'s checked `textDocument/references` handler confines workspace scanning to `workspace_roots`/module boundaries under a shared `16 MiB` request budget and returns JSON-RPC `-32803` on exhaustion), `document_symbols` (fast pure-parse hierarchical `LspDocumentSymbol` without full module evaluation), `completions_at_position` (exact 22-package / 337-symbol stdlib catalog, imported user packages, unfilled schema fields with `!`/`?`, local declarations, and built-in types), bounded formatting (`compute_format_replacement_bounded` via `@syntax.format_file_with_comments_bounded`, returning `-32803` on output-limit overflow in `textDocument/formatting`), `compute_trim_replacement` (equivalence-verified `@trim`), and `inlay_hints_in_range` (range-filtered evaluated/default inline hints).
 4. **Workspace Symbols, Safe Rename & Semantic Tokens (`lsp/advanced.mbt`, `lsp/semantic_tokens.mbt`)**:
    - `workspace_symbols` queries `#Def`, `_hidden`, and top-level symbols across open buffers and workspace packages (`LspWorkspaceSymbol`).
-   - `prepare_rename_at_position` (`LspPrepareRenameResult`) validates safe renameable targets and `rename_at_position` produces atomic cross-file edits (`LspWorkspaceEdit` with `changes` and versioned `documentChanges`), decoupling per-file (`limits.max_source_bytes`, default `1 MiB`) from cumulative workspace scan (`16 MiB`, `512` files, `512` dirs) budgets, reusing a single `tokenize_with_comments` pass per file within each request, and enforcing a `2,000,000`-unit request-level binding work cap alongside 4-bucket `attach_binding_risks` indexing.
+   - `prepare_rename_at_position` (`LspPrepareRenameResult`) validates safe renameable targets and `rename_at_position` produces atomic cross-file edits (`LspWorkspaceEdit` with `changes` and versioned `documentChanges`), decoupling per-file (`limits.max_source_bytes`, default `1 MiB`) from cumulative workspace scan (`16 MiB` accepted source, `read_work_bytes` cap, two-layer token + AST node cap, `512` files, `512` dirs, root-cached manifests) budgets, avoiding redundant comment-lexing passes, and enforcing a `2,000,000`-unit request-level binding work cap alongside 4-bucket `attach_binding_risks` indexing and iterative `And`-chain deduplication.
    - `semantic_tokens_full` and `semantic_tokens_range` emit delta-encoded semantic token arrays (`semantic_token_types()`, `semantic_token_modifiers()`) with `MAX_SEMANTIC_TOKENS = 50000` budget and UTF-16 surrogate-pair accuracy.
 5. **Stateful Server & Dual-Target Reuse (`lsp/server.mbt`)**:
    - `LspServer` exposes both `feed_bytes(chunk) -> Result[Array[Bytes], LspTransportError]` (used by native `cuesmith lsp` over `LspStdio` + `cuesmith_read_stdin_chunk`) and `handle_json(payload) -> Array[String]` (enabling direct in-worker JSON-RPC dispatch on `wasm-gc` / `js` for the browser Web IDE over `@modsys.MemoryFs`).
-   - Enforces the JSON-RPC 2.0 / LSP 3.17 lifecycle (`initialize` -> `initialized` -> `shutdown` -> `exit`), shared open-document budgets across `didOpen`, `didChange`, and full-text `didSave` (`64` docs, `1 MiB` per doc, `16 MiB` cumulative UTF-8, `1,024` `contentChanges` per edit, failing closed and terminating the session on budget/edit-sync violation so stale edits can never be generated), standard error codes (`-32700`, `-32600`, `-32601`, `-32602`, `-32002`), `should_exit()` / `exit_code()` (`0` iff `shutdown` preceded `exit`), sibling diagnostic re-publishing on edits, and `didClose` clearing.
+   - Enforces the JSON-RPC 2.0 / LSP 3.17 lifecycle (`initialize` -> `initialized` -> `shutdown` -> `exit`), ignoring `textDocument/didSave` notifications for non-open URIs while sharing open-document budgets across `didOpen`, `didChange`, and open-doc `didSave` (`64` docs, `1 MiB` per doc, `16 MiB` cumulative UTF-8, `1,024` `contentChanges` per edit, failing closed and terminating the session on budget/edit-sync violation so stale edits can never be generated), standard error codes (`-32700`, `-32600`, `-32601`, `-32602`, `-32002`, `-32803`), `should_exit()` / `exit_code()` (`0` iff `shutdown` preceded `exit`), sibling diagnostic re-publishing on edits, and `didClose` clearing.
 
 ---
 

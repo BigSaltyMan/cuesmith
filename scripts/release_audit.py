@@ -95,6 +95,16 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "docs/language-support.md",
     "docs/release-checklist.md",
     "examples/basic-vet/main.mbt",
+    "examples/lib-modsys-graph/moon.work",
+    "examples/lib-modsys-graph/moon.mod",
+    "examples/lib-modsys-graph/moon.pkg",
+    "examples/lib-modsys-graph/main.mbt",
+    "examples/lib-modsys-graph/README.md",
+    "examples/lib-schema-diff/moon.work",
+    "examples/lib-schema-diff/moon.mod",
+    "examples/lib-schema-diff/moon.pkg",
+    "examples/lib-schema-diff/main.mbt",
+    "examples/lib-schema-diff/README.md",
     "examples/k8s-template/base.cue",
     "examples/json-schema-import/service.schema.json",
     "examples/multi-pkg-mod/cue.mod/module.cue",
@@ -118,6 +128,7 @@ REQUIRED_GIT_ARCHIVE_FILES = (
     "scripts/differential_oracle.py",
     "scripts/package_release.py",
     "scripts/release_audit.py",
+    "scripts/verify_registry_consumer.py",
     "modsys/modsys.mbt",
     "trim/trim.mbt",
     "compat/compat.mbt",
@@ -2644,20 +2655,22 @@ def audit_metadata_and_links(root: Path) -> tuple[AuditSectionResult, str]:
         else:
             version_sites_verified.append("lsp/server.mbt")
 
-    basic_vet_mod_path = root / "examples" / "basic-vet" / "moon.mod"
-    if not basic_vet_mod_path.is_file():
-        res.fail("missing examples/basic-vet/moon.mod")
-    else:
-        bv_text = basic_vet_mod_path.read_text(encoding="utf-8")
-        bv_m = re.search(r'"BigSaltyMan/cuesmith@([^"]+)"', bv_text)
-        if not bv_m or bv_m.group(1) != version:
-            found_bv = bv_m.group(1) if bv_m else None
-            res.fail(
-                f"examples/basic-vet/moon.mod dependency version does not match moon.mod version {version!r} "
-                f"(found {found_bv!r})"
-            )
+    for ex_name in ("basic-vet", "lib-modsys-graph", "lib-schema-diff"):
+        ex_rel = f"examples/{ex_name}/moon.mod"
+        ex_mod_path = root / "examples" / ex_name / "moon.mod"
+        if not ex_mod_path.is_file():
+            res.fail(f"missing {ex_rel}")
         else:
-            version_sites_verified.append("examples/basic-vet/moon.mod")
+            ex_text = ex_mod_path.read_text(encoding="utf-8")
+            ex_m = re.search(r'"BigSaltyMan/cuesmith@([^"]+)"', ex_text)
+            if not ex_m or ex_m.group(1) != version:
+                found_ex = ex_m.group(1) if ex_m else None
+                res.fail(
+                    f"{ex_rel} dependency version does not match moon.mod version {version!r} "
+                    f"(found {found_ex!r})"
+                )
+            else:
+                version_sites_verified.append(ex_rel)
 
     cli_e2e_path = root / "scripts" / "test_cli_native.py"
     if not cli_e2e_path.is_file():
@@ -2771,10 +2784,10 @@ def audit_fmt_and_mbti_drift(root: Path, *, allow_dirty: bool) -> AuditSectionRe
         )
 
     before_snap = snapshot_mbti_files(root)
-    info_proc = run_cmd(["moon", "info"], cwd=root)
+    info_proc = run_cmd(["moon", "info", "--frozen"], cwd=root)
     if info_proc.returncode != 0:
         res.fail(
-            f"moon info failed ({info_proc.returncode}):\n"
+            f"moon info --frozen failed ({info_proc.returncode}):\n"
             f"{info_proc.stdout}\n{info_proc.stderr}"
         )
         return res
@@ -2792,10 +2805,10 @@ def audit_fmt_and_mbti_drift(root: Path, *, allow_dirty: bool) -> AuditSectionRe
             k for k in (set(before_snap) & set(after_snap)) if before_snap[k] != after_snap[k]
         )
         res.fail(
-            f"`moon info` modified .mbti files (added={added}, removed={removed}, changed={changed})"
+            f"`moon info --frozen` modified .mbti files (added={added}, removed={removed}, changed={changed})"
         )
 
-    diff_proc = run_cmd(["git", "diff", "--exit-code", "--", "*.mbti"], cwd=root)
+    diff_proc = run_cmd(["git", "diff", "--exit-code", "HEAD", "--", "*.mbti"], cwd=root)
     untracked_proc = run_cmd(
         ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", "*.mbti"],
         cwd=root,
@@ -2813,7 +2826,7 @@ def audit_fmt_and_mbti_drift(root: Path, *, allow_dirty: bool) -> AuditSectionRe
             res.warn("tracked *.mbti files have uncommitted git diff (--allow-dirty)")
         else:
             res.fail(
-                "public interface drift detected (`git diff --exit-code -- '*.mbti'` failed):\n"
+                "public interface drift detected (`git diff --exit-code HEAD -- '*.mbti'` failed):\n"
                 + diff_proc.stdout[:2000]
             )
 
@@ -2977,13 +2990,15 @@ def _create_minimal_audit3_repo(
         encoding="utf-8",
         newline="\n",
     )
-    (root / "examples" / "basic-vet").mkdir(parents=True, exist_ok=True)
-    (root / "examples" / "basic-vet" / "moon.mod").write_text(
-        'name = "example/basic_vet"\nversion = "0.1.0"\n'
-        f'import {{\n  "BigSaltyMan/cuesmith@{rel_ver}",\n}}\n',
-        encoding="utf-8",
-        newline="\n",
-    )
+    for ex_name in ("basic-vet", "lib-modsys-graph", "lib-schema-diff"):
+        ex_pkg_name = ex_name.replace("-", "_")
+        (root / "examples" / ex_name).mkdir(parents=True, exist_ok=True)
+        (root / "examples" / ex_name / "moon.mod").write_text(
+            f'name = "example/{ex_pkg_name}"\nversion = "0.1.0"\n'
+            f'import {{\n  "BigSaltyMan/cuesmith@{rel_ver}",\n}}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
     (root / "CHANGELOG.md").write_text(
         f"## [{rel_ver}] - Unreleased\n", encoding="utf-8", newline="\n"
     )
@@ -4148,6 +4163,8 @@ def run_self_tests(*, json_output: bool = False) -> int:
                 "compat/compat.mbt",
                 "lsp/server.mbt",
                 "examples/basic-vet/moon.mod",
+                "examples/lib-modsys-graph/moon.mod",
+                "examples/lib-schema-diff/moon.mod",
                 "scripts/test_cli_native.py",
                 "CHANGELOG.md",
             }
@@ -4200,14 +4217,19 @@ def run_self_tests(*, json_output: bool = False) -> int:
             ),
             "lsp/server.mbt",
         )
-        _inject_and_assert(
+        for ex_mod_rel in (
             "examples/basic-vet/moon.mod",
-            lambda p: p.write_text(
-                p.read_text(encoding="utf-8").replace(f"@{rel_ver}", f"@{wrong_ver}"),
-                encoding="utf-8",
-            ),
-            "examples/basic-vet/moon.mod",
-        )
+            "examples/lib-modsys-graph/moon.mod",
+            "examples/lib-schema-diff/moon.mod",
+        ):
+            _inject_and_assert(
+                ex_mod_rel,
+                lambda p: p.write_text(
+                    p.read_text(encoding="utf-8").replace(f"@{rel_ver}", f"@{wrong_ver}"),
+                    encoding="utf-8",
+                ),
+                ex_mod_rel,
+            )
         _inject_and_assert(
             "scripts/test_cli_native.py",
             lambda p: p.write_text(
@@ -4330,18 +4352,24 @@ def run_self_tests(*, json_output: bool = False) -> int:
             if res_leak.passed or not any("PLAN_DEC2026.md" in e for e in res_leak.errors):
                 st15.fail(f"leaked PLAN_DEC2026.md in ZIP was not rejected: {res_leak.errors}")
 
-        # 15b: Missing required example in Git archive rejected
-        missing_ex_tar = _build_synthetic_tar(
-            [
-                (req, _synthetic_legal_file_bytes(req), tarfile.REGTYPE, "")
-                for req in REQUIRED_GIT_ARCHIVE_FILES
-                if req != "examples/basic-vet/main.mbt"
-            ]
-        )
-        res_ex = AuditSectionResult(name="tar_missing_example")
-        audit_git_archive_tar(missing_ex_tar, res_ex)
-        if res_ex.passed or not any("examples/basic-vet/main.mbt" in e for e in res_ex.errors):
-            st15.fail(f"missing required example in TAR was not rejected: {res_ex.errors}")
+        # 15b: Missing required examples or registry consumer script in Git archive rejected
+        for req_target in (
+            "examples/basic-vet/main.mbt",
+            "examples/lib-modsys-graph/main.mbt",
+            "examples/lib-schema-diff/main.mbt",
+            "scripts/verify_registry_consumer.py",
+        ):
+            missing_ex_tar = _build_synthetic_tar(
+                [
+                    (req, _synthetic_legal_file_bytes(req), tarfile.REGTYPE, "")
+                    for req in REQUIRED_GIT_ARCHIVE_FILES
+                    if req != req_target
+                ]
+            )
+            res_ex = AuditSectionResult(name=f"tar_missing_{req_target}")
+            audit_git_archive_tar(missing_ex_tar, res_ex)
+            if res_ex.passed or not any(req_target in e for e in res_ex.errors):
+                st15.fail(f"missing required {req_target} in TAR was not rejected: {res_ex.errors}")
 
         # 15c: Tampered .mbti detected by snapshot_mbti_files in isolated temp copy
         with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_mbti_") as tmp:
@@ -4353,6 +4381,25 @@ def run_self_tests(*, json_output: bool = False) -> int:
             snap_after = snapshot_mbti_files(mroot)
             if snap_before == snap_after:
                 st15.fail("snapshot_mbti_files failed to detect tampered .mbti file")
+
+        # 15d: Staged .mbti drift is caught by `git diff --exit-code HEAD -- *.mbti`
+        with tempfile.TemporaryDirectory(prefix="cuesmith_selftest_staged_mbti_") as tmp:
+            groot = Path(tmp)
+            run_cmd(["git", "init", "-q"], cwd=groot)
+            run_cmd(["git", "config", "user.email", "audit@example.com"], cwd=groot)
+            run_cmd(["git", "config", "user.name", "Audit"], cwd=groot)
+            (groot / "pkg.generated.mbti").write_text('package "BigSaltyMan/cuesmith"\n', encoding="utf-8")
+            run_cmd(["git", "add", "pkg.generated.mbti"], cwd=groot)
+            run_cmd(["git", "commit", "-q", "-m", "init"], cwd=groot)
+            (groot / "pkg.generated.mbti").write_text(
+                'package "BigSaltyMan/cuesmith"\npub fn staged_drift() -> Unit\n',
+                encoding="utf-8",
+            )
+            run_cmd(["git", "add", "pkg.generated.mbti"], cwd=groot)
+            # Plain `git diff` misses staged changes; `git diff --exit-code HEAD` catches them
+            staged_check = run_cmd(["git", "diff", "--exit-code", "HEAD", "--", "*.mbti"], cwd=groot)
+            if staged_check.returncode == 0:
+                st15.fail("git diff --exit-code HEAD failed to detect staged .mbti drift")
     except Exception as exc:
         st15.fail(f"unexpected exception: {exc}")
     cases.append(st15)

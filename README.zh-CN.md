@@ -6,7 +6,7 @@
 
 > **CueSmith `v0.3.3`**
 >
-> 分发入口：MoonBit 库见 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（`moon add BigSaltyMan/cuesmith`），四平台预编译原生 CLI 归档见 [GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases)，零后端在线 Web IDE 见 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。`v0.3.3` 提供统一 CLI no-follow 与特殊文件安全读取、线性哈希 LSP JSON-RPC 与 fail-closed 打开文档会话限额、解耦 `1 MiB` 单文件与 `16 MiB` 工作区累计预算、4 桶重命名风险索引与请求内词法复用、4 平台发行归档隔离冒烟、全 7 示例回归（`scripts/test_examples.py`）、`scripts/acceptance.py` 验收编排、语义等价校验的 20 轮基准（`docs/benchmarks.md`）与 `SECURITY.md`，并保持全部 10 个库包 **`.mbti` 零漂移**（`wasm` **689/689**、`wasm-gc` **689/689**、`js` **716/716**、`native` **692/692**，`cue v0.12.1` 差分预言机 `334/334` `common` 一致通过）。
+> 分发入口：MoonBit 库见 [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith)（`moon add BigSaltyMan/cuesmith`），四平台预编译原生 CLI 归档见 [GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases)，零后端在线 Web IDE 见 [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/)。`v0.3.3` 提供统一 CLI no-follow 与特殊文件安全读取、线性哈希 LSP JSON-RPC 与 fail-closed 打开文档会话限额、解耦 `1 MiB` 单文件与 `16 MiB` 工作区累计预算、4 桶重命名风险索引、4 平台发行归档隔离冒烟、全示例回归（`scripts/test_examples.py`）、`scripts/acceptance.py` 验收编排、语义等价校验的 20 轮基准（`docs/benchmarks.md`）与 `SECURITY.md`，并保持全部 10 个库包 **`.mbti` 零漂移**。全部 10 个纯库包覆盖 `wasm-gc`/`js`/`native` 三端（核心包同时通过 `wasm`；各目标测试数不同是因为 `native` 额外包含 `cmd/cuesmith` C11 垫片测试、`js` 额外包含 `cmd/studio` Web IDE 测试），差分预言机共 **357** 条向量（**334** 条 `common` 严格对齐 `cue v0.12.1` + **23** 条 `cuesmith_ext`，`0` 条 `known_diff`）。
 
 ---
 
@@ -47,9 +47,14 @@
 ```sh
 # Linux / macOS
 BIN="$(python3 scripts/build_cli.py)"
+```
 
+```powershell
 # Windows (PowerShell)
 $BIN = (python scripts/build_cli.py).Trim()
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $BIN -PathType Leaf)) {
+  throw "build_cli.py failed: $BIN"
+}
 ```
 
 ### MoonBit 库安装（`mooncakes.io`）
@@ -60,7 +65,7 @@ $BIN = (python scripts/build_cli.py).Trim()
 moon add BigSaltyMan/cuesmith
 ```
 
-如需基于当前本地源码开发联调，可通过 `moon.work` 关联本仓库并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.3.3`（完整示例见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)），再在包的 `moon.pkg` 中引入：
+如需基于当前本地源码开发联调，可通过 `moon.work` 关联本仓库并在 `moon.mod` 中声明 `BigSaltyMan/cuesmith@0.3.3`（3 个独立可运行 MoonBit 库示例见 [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)、[`examples/lib-modsys-graph`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/lib-modsys-graph) 与 [`examples/lib-schema-diff`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/lib-schema-diff)），再在包的 `moon.pkg` 中引入：
 
 ```text
 import {
@@ -74,31 +79,31 @@ Mooncakes 发布包完整包含 **10** 个纯三端库包（`BigSaltyMan/cuesmit
 
 ## 30 秒旗舰 CLI 速览
 
-完整子命令参数、退出码与 `--json` 协议详见 [`docs/cli.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md)。
+完整子命令参数、退出码与 `--json` 协议详见 [`docs/cli.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md)。以下示例直接使用上方源码构建得到的 `BIN` / `$BIN`（若已将 `cuesmith` 加入 `PATH`，也可直接替换为 `cuesmith`）：
 
 ```sh
 # 1. 跨格式 OpenAPI 兼容性报告（Markdown PR 摘要）
-cuesmith diff-schema --format markdown examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
+"$BIN" diff-schema --format markdown examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
 
 # 2. 语义等价自证裁剪冗余具体字段（可见 unified diff；Bash / POSIX sh）
-printf '#Server: { host: string | *"127.0.0.1", port: int | *8080 }\nsrv: #Server & { host: "127.0.0.1", port: 9090 }\n' | cuesmith trim --diff -
-# Windows PowerShell 等价命令：
-# "#Server: { host: string | *`"127.0.0.1`", port: int | *8080 }`nsrv: #Server & { host: `"127.0.0.1`", port: 9090 }`n" | cuesmith trim --diff -
+printf '#Server: { host: string | *"127.0.0.1", port: int | *8080 }\nsrv: #Server & { host: "127.0.0.1", port: 9090 }\n' | "$BIN" trim --diff -
+# Windows PowerShell 等价命令（使用上方 $BIN）：
+# "#Server: { host: string | *`"127.0.0.1`", port: int | *8080 }`nsrv: #Server & { host: `"127.0.0.1`", port: 9090 }`n" | & $BIN trim --diff -
 
 # 3. 模块包依赖图可视化（Mermaid / Graphviz DOT / RFC 8259 JSON）
-cuesmith graph --format mermaid examples/multi-pkg-mod/app
+"$BIN" graph --format mermaid examples/multi-pkg-mod/app
 ```
 
-预期失败的 SARIF 2.1.0 CI 门禁（检测到破坏性变更时会先原子写出 `compat.sarif`，再按预期以退出码 `1` 拦截）：
+预期失败的 SARIF 2.1.0 CI 门禁（写出到临时目录避免污染仓库根目录；检测到破坏性变更时会先原子写出 SARIF，再按预期以退出码 `1` 拦截）：
 
 ```sh
-cuesmith diff-schema --format sarif --fail-on-breaking -o compat.sarif examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
+"$BIN" diff-schema --format sarif --fail-on-breaking -o "${TMPDIR:-/tmp}/cuesmith-compat.sarif" examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
 ```
 
-纯 MoonBit LSP 3.17 语言服务器（基于二进制 JSON-RPC 2.0 `stdio` 的常驻服务，由 VS Code / Neovim 等编辑器拉起，配置见 [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp)）：
+纯 MoonBit LSP 3.17 语言服务器（基于二进制 JSON-RPC 2.0 `stdio` 的常驻服务，由 VS Code / Neovim 等编辑器拉起，请勿在交互终端中裸跑期待退出，配置见 [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp)；可用 `--help` 做快速无阻塞冒烟）：
 
 ```sh
-cuesmith lsp
+"$BIN" lsp --help
 ```
 
 ---
@@ -250,7 +255,7 @@ fn demo_format_and_schema() -> Unit {
 - **100% 纯 CUE `v0.12.1` 标准库（`builtins`）**：全部 **9** 个全局内置函数与全部 **22/22** 个纯标准库包（**`337/337` 导出符号**，详见 [`docs/builtins.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md)）。
 - **JSON、YAML 1.2、JSON Schema 与 OpenAPI 3.0/3.1（`codec`）**：严格 RFC 8259 JSON、YAML 1.2 Core Schema（锚点/别名、`<<` 合并键、多文档流、非字符串/显式 `?` 标量键）、直接 JSON Schema 校验（Draft 2020-12 根套件 `1,302/0/0`、Draft-07 根套件 `929/0/0`，以及启用 `--format-assertion` 时的 `optional/format` `890/0/0` 与 `809/0/0`，全 20 种格式含 UCD 16.0.0 IDNA 2008、离线自定义 `$schema`/`$vocabulary`、显式离线 `external_resources?`）、Draft-07/2020-12 导入、无损 Draft 2020-12 导出，以及 OpenAPI 3.0/3.1 单向导入。
 - **沙箱模块、`trim`、`compat` 与 11 能力 LSP 3.17（`modsys`、`trim`、`compat`、`lsp`）**：`cue.mod` + `:pkg` + `@extern(embed)` + 依赖图；等价自证 `trim`；跨格式 `diff-schema`（`CS001`–`CS022`、Markdown PR 与 SARIF 2.1.0）；完整 11 能力 LSP 3.17（`publishDiagnostics`、`hover`、`definition`、`references`、`documentSymbol`、`workspace/symbol`、`completion`、`formatting`、`codeAction`、`inlayHint`、`prepareRename`/`rename`、`semanticTokens/full` 与 `range`）。
-- **文档与示例导航**：[`docs/architecture.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) · [`docs/language-support.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) · [`docs/cli.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) · [`docs/cli-install.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli-install.md) · [`docs/builtins.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) · [`docs/benchmarks.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/benchmarks.md) · [`docs/contest-acceptance.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/contest-acceptance.md) · [`examples/`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples)（7 个端到端验证示例目录）。
+- **文档与示例导航**：[`docs/architecture.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) · [`docs/language-support.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) · [`docs/cli.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) · [`docs/cli-install.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli-install.md) · [`docs/builtins.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) · [`docs/benchmarks.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/benchmarks.md) · [`docs/contest-acceptance.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/contest-acceptance.md) · [`examples/`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples)（9 个端到端验证示例目录，含 3 个独立可运行 MoonBit 库示例：`basic-vet`、`lib-modsys-graph`、`lib-schema-diff`）。
 
 ---
 
@@ -258,28 +263,28 @@ fn demo_format_and_schema() -> Unit {
 
 ### 一键验收入口
 
-使用验收编排脚本快速复现（完整 11 项验收自查、6 项评优信号与 GitHub/Gitlink 同步核验见 [`docs/contest-acceptance.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/contest-acceptance.md)）：
+使用验收编排脚本快速复现（完整 11 项验收自查、6 项评优信号与公开渠道验证见 [`docs/contest-acceptance.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/contest-acceptance.md)）：
 
 ```sh
-# 评委快速复现（~1–2 分钟）：fmt/info/.mbti、wasm-gc 单测、原生 CLI 构建 + CLI/LSP E2E、全 7 示例（basic-vet wasm-gc；Web IDE 静态检查）、wasm-gc Quickstart、357 条预言机（检测到 cue 时跑 oracle，否则跑 self）
+# 评委快速复现（~1–2 分钟）：fmt/info/.mbti、wasm-gc 单测、原生 CLI 构建 + CLI/LSP E2E、全 9 示例（3 个库示例跑 wasm-gc；Web IDE 静态检查）、wasm-gc Quickstart、357 条预言机（自动检测 PATH 中的 cue，未安装则跑 self）
 python3 scripts/acceptance.py --quick
 
-# 完整发布级验收：四目标全量单测、三端 Quickstart 与 basic-vet、完整 Web IDE Node 测试、预言机（可传 --cue-bin）与严格 release_audit.py
-python3 scripts/acceptance.py --full --cue-bin /path/to/cue --json
+# 完整发布级验收：四目标全量单测、三端 Quickstart 与 3 个库示例、完整 Web IDE Node 测试、预言机（自动检测 PATH 或手动传入 --cue-bin <path>）与严格 release_audit.py
+python3 scripts/acceptance.py --full --json
 ```
 
 ### 20 轮实测基准摘要（`Windows-11 AMD64`，`warmup=3`，`runs=20`）
 
-完整环境元数据、64 位二进制 SHA-256、全部 9 组 LSP 数据、峰值工作集与方法说明详见 [`docs/benchmarks.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/benchmarks.md)。
+完整环境元数据、64 位二进制 SHA-256、全部 9 组 LSP 数据、峰值工作集与方法说明详见 [`docs/benchmarks.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/benchmarks.md)。下表加速比统一采用 `基线中位数 / CueSmith 中位数`（`> 1.00x` 表示 CueSmith 更快）。
 
-| 基准项 | 工作负载 | `cuesmith 0.3.3` 中位 / P95 | 基线对比 | 核验与说明 |
+| 基准项 | 工作负载 | `cuesmith 0.3.3` 中位 / P95 | 基线对比与加速比 | 核验与说明 |
 | --- | --- | ---: | ---: | --- |
-| **CLI**（`scripts/bench.py`） | `eval`（`./app` -> JSON） | **32.27** / 37.44 ms | `cue v0.12.1`：59.87 ms（**0.54x**） | 全 20 轮稳定性 + 精确 `Decimal` JSON 语义等价校验 |
-| **CLI**（`scripts/bench.py`） | `vet`（`./app`） | **33.59** / 35.63 ms | `cue v0.12.1`：57.86 ms（**0.58x**） | 全 20 轮同输入退出语义一致性校验 |
-| **CLI**（`scripts/bench.py`） | `fmt -`（stdin） | **30.82** / 42.62 ms | `cue v0.12.1`：51.23 ms（**0.60x**） | 有效性、双向交叉解析、幂等性与 3×2 语义等价校验 |
-| **LSP**（`scripts/bench_lsp.py`） | `standard` 500 文件 `rename`（501 处） | **574.56** / 600.40 ms | `v0.3.2`：586.64 ms（**1.02x**） | 峰值工作集 84.21 MiB（源码 0.10 MiB） |
-| **LSP**（`scripts/bench_lsp.py`） | `risk-dense` 500 文件 `rename`（501 处） | **855.94** / 922.17 ms | `v0.3.2`：952.05 ms（**1.11x**） | 峰值工作集 141.29 MiB（源码 0.23 MiB） |
-| **LSP**（`scripts/bench_lsp.py`） | `large-source` 500 文件 `rename`（2.89 MiB） | **9,367.81** / 9,760.42 ms | `v0.3.2`：拒绝（`-32803`） | `v0.3.3` 解耦至 `16 MiB`（`>16 MiB` 拒绝 `-32803`）；峰值工作集 1,402.83 MiB |
+| **CLI**（`scripts/bench.py`） | `eval`（`./app` -> JSON） | **32.27** / 37.44 ms | `cue v0.12.1`：59.87 ms（**快 1.86x**） | 全 20 轮稳定性 + 精确 `Decimal` JSON 语义等价校验 |
+| **CLI**（`scripts/bench.py`） | `vet`（`./app`） | **33.59** / 35.63 ms | `cue v0.12.1`：57.86 ms（**快 1.72x**） | 全 20 轮同输入退出语义一致性校验 |
+| **CLI**（`scripts/bench.py`） | `fmt -`（stdin） | **30.82** / 42.62 ms | `cue v0.12.1`：51.23 ms（**快 1.66x**） | 有效性、双向交叉解析、幂等性与 3×2 语义等价校验 |
+| **LSP**（`scripts/bench_lsp.py`） | `standard` 500 文件 `rename`（501 处） | **574.56** / 600.40 ms | `v0.3.2`：586.64 ms（**快 1.02x**） | 峰值工作集 84.21 MiB（源码 0.10 MiB） |
+| **LSP**（`scripts/bench_lsp.py`） | `risk-dense` 500 文件 `rename`（501 处） | **855.94** / 922.17 ms | `v0.3.2`：952.05 ms（**快 1.11x**） | 峰值工作集 141.29 MiB（源码 0.23 MiB） |
+| **LSP**（`scripts/bench_lsp.py`） | `large-source` 500 文件 `rename`（2.89 MiB） | **9,367.81** / 9,760.42 ms | `v0.3.2`：拒绝（`-32803`） | 解耦至 `16 MiB`（`>16 MiB` 拒绝 `-32803`）；峰值工作集 1,402.83 MiB |
 
 ---
 
@@ -287,7 +292,7 @@ python3 scripts/acceptance.py --full --cue-bin /path/to/cue --json
 
 - **安全策略与信任边界**：详见 [`SECURITY.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/SECURITY.md)（CLI no-follow 读取与原子写、离线默认 JSON Schema 与 `modsys` 沙箱、LSP 会话与工作区预算、逻辑预算与 OS 内存差异披露及 `SHA256SUMS` 校验范围）。
 
-> **版本引用说明**：下方许可与声明链接对应与 `moon.mod` 一致的 `v0.3.3` 标签（当前仓库检出、Mooncakes 发布包及各发行归档内均随附完全一致的本地副本；发布后可用 `scripts/release_audit.py --verify-remote` 核对远端标签一致性）。
+> **版本引用说明**：下方许可与声明链接对应与 `moon.mod` 一致的 `v0.3.3` 标签（当前仓库检出、Mooncakes 发布包及各发行归档内均随附完全一致的本地副本；如需运行 `scripts/release_audit.py --verify-remote`，请先 `git checkout v0.3.3` 切换至对应发布标签提交后再核对远端一致性）。
 
 - **CueSmith** 基于 [Apache License, Version 2.0](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSE) 开源；依据 Apache-2.0 第 4(d) 条编写的分章节第三方版权声明、适用许可正文、免责条款与分产物映射全文见 [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/NOTICE)。
 - **Unicode UCD 16.0.0（`Unicode-3.0`）**：[`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/eval/regex_unicode.mbt)（`scripts/gen_regex_unicode.py`）、[`builtins/strings.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/strings.mbt)（`str_lower_ranges`、`str_upper_ranges`、`str_char_to_title`、`str_is_space`）、[`builtins/strconv.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/strconv.mbt)（`scv_cat_c_ranges`、`scv_is_non_ascii_zs`）与 [`codec/json_schema_idna_tables.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/codec/json_schema_idna_tables.mbt)（`scripts/gen_idna_unicode.py`）派生查找表遵循 [Unicode License v3（`Unicode-3.0`）](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/Unicode-3.0.txt)（官方原文：[`unicode.org/license.txt`](https://www.unicode.org/license.txt)）。

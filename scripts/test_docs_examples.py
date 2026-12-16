@@ -48,7 +48,12 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from package_release import archive_name_for, read_moon_mod_version  # noqa: E402
+from package_release import (  # noqa: E402
+    COMMON_ARCHIVE_DOCS,
+    EDITOR_LSP_FILES,
+    archive_name_for,
+    read_moon_mod_version,
+)
 
 # Latest publicly published GitHub Release / Mooncakes baseline whose downloadable
 # release tarball + SHA256SUMS are live today. Distinct from `moon.mod`'s local
@@ -132,6 +137,66 @@ def validate_editor_lsp_readme(md_text: str, label: str = "examples/editor-lsp/R
     )
     for cap in REQUIRED_EDITOR_LSP_CAPABILITIES:
         _require(cap in md_text, f"{label}: missing documented LSP capability {cap!r}")
+
+
+def _extract_markdown_section(md_text: str, start_heading: str, end_heading: str, label: str) -> str:
+    start = md_text.find(start_heading)
+    _require(start >= 0, f"{label}: missing section heading {start_heading!r}")
+    end = md_text.find(end_heading, start + len(start_heading))
+    _require(end > start, f"{label}: missing closing section heading {end_heading!r}")
+    return md_text[start:end]
+
+
+def validate_cli_install_doc(
+    md_text: str,
+    *,
+    expected_published_version: str,
+    label: str = "docs/cli-install.md",
+) -> None:
+    """Verify docs/cli-install.md matches shipped COMMON_ARCHIVE_DOCS, per-platform published versions, and PS5.1 TLS 1.2."""
+    _require(
+        "Published `v0.3.2` baseline" not in md_text and "(`v0.3.2` and subsequent releases)" not in md_text,
+        f"{label}: contains stale v0.3.2 pre-release framing",
+    )
+    _require(
+        f"releases/tag/v{expected_published_version}" in md_text,
+        f"{label}: missing release tag link for v{expected_published_version}",
+    )
+    for doc_entry in ("README.md", "CHANGELOG.md", *EDITOR_LSP_FILES):
+        _require(
+            doc_entry in COMMON_ARCHIVE_DOCS and doc_entry in md_text,
+            f"{label}: CLI archive layout table missing shipped file {doc_entry!r}",
+        )
+
+    # Validate Linux, macOS, and Windows install blocks independently so single-platform version drift fails closed.
+    linux_sec = _extract_markdown_section(md_text, "## 2. Linux", "## 3. macOS", label)
+    macos_sec = _extract_markdown_section(md_text, "## 3. macOS", "## 4. Windows", label)
+    win_sec = _extract_markdown_section(md_text, "## 4. Windows", "## 5. Building from Source", label)
+
+    for plat_name, sec_text in (("Linux", linux_sec), ("macOS", macos_sec)):
+        bash_blocks = extract_fenced_blocks(sec_text, "bash")
+        _require(len(bash_blocks) == 1, f"{label}: expected 1 bash block in {plat_name} section, found {len(bash_blocks)}")
+        vers = re.findall(r'^\s*VERSION="([^"]+)"', bash_blocks[0], re.MULTILINE)
+        _require(
+            vers == [expected_published_version],
+            f"{label}: {plat_name} install snippet must pin unique published version {expected_published_version!r} (got {vers!r})",
+        )
+
+    ps_blocks = extract_fenced_blocks(win_sec, "powershell")
+    _require(len(ps_blocks) == 1, f"{label}: expected 1 powershell block in Windows section, found {len(ps_blocks)}")
+    ps_install = ps_blocks[0]
+    ps_vers = re.findall(r'^\s*\$Version\s*=\s*"([^"]+)"', ps_install, re.MULTILINE)
+    _require(
+        ps_vers == [expected_published_version],
+        f"{label}: Windows PowerShell install snippet must pin unique published version {expected_published_version!r} (got {ps_vers!r})",
+    )
+    _require("Invoke-WebRequest" in ps_install, f"{label}: missing Invoke-WebRequest in Windows powershell install block")
+    tls_pos = ps_install.find("Tls12")
+    iwr_pos = ps_install.find("Invoke-WebRequest")
+    _require(
+        "SecurityProtocol" in ps_install and tls_pos != -1 and tls_pos < iwr_pos,
+        f"{label}: PowerShell 5.1+ block must enable TLS 1.2 (SecurityProtocol / Tls12) BEFORE Invoke-WebRequest",
+    )
 
 
 def _extract_between(text: str, start_marker: str, end_marker: str, label: str) -> str:
@@ -854,20 +919,76 @@ def run_self_tests() -> int:
                 f"extracted workflow bash snippet unexpectedly succeeded for {neg_label}",
             )
 
+    # 12. Fault injection: docs/cli-install.md missing shipped file, missing TLS 1.2, or single-platform version drift
+    real_install_md = (root / "docs" / "cli-install.md").read_text(encoding="utf-8")
+    validate_cli_install_doc(real_install_md, expected_published_version=ver)
+    _expect_raises(
+        lambda: validate_cli_install_doc(
+            real_install_md.replace("CHANGELOG.md", "HISTORY.md"),
+            expected_published_version=ver,
+        ),
+        "cli-install missing CHANGELOG.md",
+        match="CHANGELOG.md",
+    )
+    _expect_raises(
+        lambda: validate_cli_install_doc(
+            real_install_md.replace("Tls12", "Tls11"),
+            expected_published_version=ver,
+        ),
+        "cli-install missing PowerShell TLS 1.2",
+        match="TLS 1.2",
+    )
+    # Single-platform drift: mutate ONLY Linux, ONLY macOS, or ONLY Windows
+    _expect_raises(
+        lambda: validate_cli_install_doc(
+            real_install_md.replace(f'VERSION="{ver}"', f'VERSION="{unpub_ver}"', 1),
+            expected_published_version=ver,
+        ),
+        "cli-install Linux-only version drift",
+        match="Linux install snippet",
+    )
+    macos_idx = real_install_md.find("## 3. macOS")
+    macos_drifted = (
+        real_install_md[:macos_idx]
+        + real_install_md[macos_idx:].replace(f'VERSION="{ver}"', f'VERSION="{unpub_ver}"', 1)
+    )
+    _expect_raises(
+        lambda: validate_cli_install_doc(
+            macos_drifted,
+            expected_published_version=ver,
+        ),
+        "cli-install macOS-only version drift",
+        match="macOS install snippet",
+    )
+    _expect_raises(
+        lambda: validate_cli_install_doc(
+            re.sub(
+                r'(\$Version\s*=\s*")' + re.escape(ver) + '"',
+                r'\g<1>' + unpub_ver + '"',
+                real_install_md,
+                count=1,
+            ),
+            expected_published_version=ver,
+        ),
+        "cli-install Windows-only version drift",
+        match="Windows PowerShell install snippet",
+    )
+
     bash_note = " + live bash positive/GITHUB_PATH/negative checks" if bash_path is not None else " (pure-Python verification)"
-    print(f"PASS: scripts/test_docs_examples.py self-tests verified (10 single-fault & SARIF-gate checks{bash_note}).")
+    print(f"PASS: scripts/test_docs_examples.py self-tests verified (15 single-fault & SARIF-gate checks{bash_note}).")
     return 0
 
 
 def run_full_verification(root: Path, *, targets: tuple[str, ...]) -> int:
     source_version = read_moon_mod_version(root)
 
-    # 1. Verify examples/basic-vet/moon.mod aligns with source_version
-    basic_vet_mod = (root / "examples" / "basic-vet" / "moon.mod").read_text(encoding="utf-8")
-    _require(
-        f'"BigSaltyMan/cuesmith@{source_version}"' in basic_vet_mod,
-        f"examples/basic-vet/moon.mod does not pin BigSaltyMan/cuesmith@{source_version}",
-    )
+    # 1. Verify all 3 standalone MoonBit library example moon.mod files align with source_version
+    for ex_name in ("basic-vet", "lib-modsys-graph", "lib-schema-diff"):
+        ex_mod = (root / "examples" / ex_name / "moon.mod").read_text(encoding="utf-8")
+        _require(
+            f'"BigSaltyMan/cuesmith@{source_version}"' in ex_mod,
+            f"examples/{ex_name}/moon.mod does not pin BigSaltyMan/cuesmith@{source_version}",
+        )
 
     # 2. Verify examples/editor-lsp/README.md lists all 11 LSP capabilities
     editor_lsp_md = (root / "examples" / "editor-lsp" / "README.md").read_text(encoding="utf-8")
@@ -877,7 +998,11 @@ def run_full_verification(root: Path, *, targets: tuple[str, ...]) -> int:
     compat_md = (root / "examples" / "schema-compat-gate" / "README.md").read_text(encoding="utf-8")
     validate_schema_compat_workflow(compat_md, expected_published_version=PUBLISHED_RELEASE_VERSION)
 
-    # 4. Verify README.md & README.zh-CN.md hygiene + verbatim compile & run Quickstart
+    # 4. Verify docs/cli-install.md archive inventory, published version, and PS 5.1 TLS 1.2
+    install_md = (root / "docs" / "cli-install.md").read_text(encoding="utf-8")
+    validate_cli_install_doc(install_md, expected_published_version=PUBLISHED_RELEASE_VERSION)
+
+    # 5. Verify README.md & README.zh-CN.md hygiene + verbatim compile & run Quickstart
     for fname, lang in (("README.md", "en"), ("README.zh-CN.md", "zh")):
         md_text = (root / fname).read_text(encoding="utf-8")
         validate_readme_moon_pkg_hygiene(md_text, fname)
@@ -891,7 +1016,7 @@ def run_full_verification(root: Path, *, targets: tuple[str, ...]) -> int:
     print(
         f"PASS: docs & Quickstart verification passed "
         f"(source={source_version}, published={PUBLISHED_RELEASE_VERSION}, "
-        f"targets={','.join(targets)}, README.md + README.zh-CN.md + editor-lsp + schema-compat-gate)."
+        f"targets={','.join(targets)}, README.md + README.zh-CN.md + cli-install + editor-lsp + schema-compat-gate)."
     )
     return 0
 

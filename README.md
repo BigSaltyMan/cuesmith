@@ -6,7 +6,7 @@ Pure MoonBit (`moonc >= 1.0.0-rc1`) implementation of **[CUE (Configure, Unify, 
 
 > **CueSmith `v0.3.3`**
 >
-> Distribution entrypoints: MoonBit library on [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`), prebuilt 4-platform native CLI archives on [GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases), and the zero-backend Web IDE at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). `v0.3.3` delivers uniform CLI no-follow I/O & special-file hardening, bounded linear-map LSP JSON-RPC & fail-closed open-document session limits, decoupled `1 MiB` per-file / `16 MiB` cumulative LSP workspace budgets, 4-bucket rename risk indexing + in-request lexer reuse, isolated release archive extraction smoke tests, all-7-examples verification (`scripts/test_examples.py`), `scripts/acceptance.py`, semantically verified 20-run benchmarks (`docs/benchmarks.md`), and `SECURITY.md` — keeping **0 `.mbti` diffs** across all 10 library packages (`wasm` **689/689**, `wasm-gc` **689/689**, `js` **716/716**, `native` **692/692**, `334/334` `common` differential oracle parity vs. `cue v0.12.1`).
+> Distribution entrypoints: MoonBit library on [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`), prebuilt 4-platform native CLI archives on [GitHub Releases](https://github.com/BigSaltyMan/cuesmith/releases), and the zero-backend Web IDE at [bigsaltyman.github.io/cuesmith](https://bigsaltyman.github.io/cuesmith/). `v0.3.3` delivers uniform CLI no-follow I/O & special-file hardening, bounded linear-hash-map LSP JSON-RPC & fail-closed open-document session limits, decoupled `1 MiB` per-file / `16 MiB` cumulative LSP workspace budgets, 4-bucket rename risk indexing, isolated release archive extraction smoke tests, all-examples verification (`scripts/test_examples.py`), `scripts/acceptance.py`, semantically verified 20-run benchmarks (`docs/benchmarks.md`), and `SECURITY.md` — keeping **0 `.mbti` diffs** across all 10 library packages. All 10 library packages compile across 3 targets (`wasm-gc`, `js`, `native`, plus `wasm` for core packages; test counts differ by target because `native` adds `cmd/cuesmith` C11 shim tests and `js` adds `cmd/studio` Web IDE tests) with **357** differential oracle vectors (**334** `common` matching `cue v0.12.1` + **23** `cuesmith_ext`, `0` `known_diff`).
 
 ---
 
@@ -47,9 +47,14 @@ Or build from a local checkout (Python 3 standard library only):
 ```sh
 # Linux / macOS
 BIN="$(python3 scripts/build_cli.py)"
+```
 
+```powershell
 # Windows (PowerShell)
 $BIN = (python scripts/build_cli.py).Trim()
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $BIN -PathType Leaf)) {
+  throw "build_cli.py failed: $BIN"
+}
 ```
 
 ### MoonBit Library (`mooncakes.io`)
@@ -60,7 +65,7 @@ Install the latest published package from [mooncakes.io](https://mooncakes.io/do
 moon add BigSaltyMan/cuesmith
 ```
 
-For local source development against this checkout, link the repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.3.3` in `moon.mod` (see [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet)). Import the library in your package's `moon.pkg`:
+For local source development against this checkout, link the repository via `moon.work` and pin `BigSaltyMan/cuesmith@0.3.3` in `moon.mod` (see standalone MoonBit library examples [`examples/basic-vet`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/basic-vet), [`examples/lib-modsys-graph`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/lib-modsys-graph), and [`examples/lib-schema-diff`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/lib-schema-diff)). Import the library in your package's `moon.pkg`:
 
 ```text
 import {
@@ -74,31 +79,31 @@ The Mooncakes package ships all **10** pure 3-target library packages (`BigSalty
 
 ## 30-Second Flagship CLI Showcase
 
-Full subcommand reference, flags, exit codes, and `--json` schemas live in [`docs/cli.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md).
+Full subcommand reference, flags, exit codes, and `--json` schemas live in [`docs/cli.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md). Set `BIN` from the source build above (or replace `"$BIN"` with `cuesmith` once installed on `PATH`):
 
 ```sh
 # 1. Cross-format OpenAPI compatibility report (Markdown PR Summary)
-cuesmith diff-schema --format markdown examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
+"$BIN" diff-schema --format markdown examples/schema-compat-gate/openapi-v1.yaml examples/schema-compat-gate/openapi-v2.yaml
 
 # 2. Equivalence-self-proved trimming of redundant concrete fields (visible unified diff; Bash / POSIX sh)
-printf '#Server: { host: string | *"127.0.0.1", port: int | *8080 }\nsrv: #Server & { host: "127.0.0.1", port: 9090 }\n' | cuesmith trim --diff -
-# PowerShell equivalent:
-# "#Server: { host: string | *`"127.0.0.1`", port: int | *8080 }`nsrv: #Server & { host: `"127.0.0.1`", port: 9090 }`n" | cuesmith trim --diff -
+printf '#Server: { host: string | *"127.0.0.1", port: int | *8080 }\nsrv: #Server & { host: "127.0.0.1", port: 9090 }\n' | "$BIN" trim --diff -
+# PowerShell equivalent (with $BIN set above):
+# "#Server: { host: string | *`"127.0.0.1`", port: int | *8080 }`nsrv: #Server & { host: `"127.0.0.1`", port: 9090 }`n" | & $BIN trim --diff -
 
 # 3. Module dependency graph visualization (Mermaid / Graphviz DOT / RFC 8259 JSON)
-cuesmith graph --format mermaid examples/multi-pkg-mod/app
+"$BIN" graph --format mermaid examples/multi-pkg-mod/app
 ```
 
-Expected-failure CI gate (writes `compat.sarif` atomically and intentionally exits `1` when breaking changes are detected):
+Expected-failure CI gate (writes SARIF 2.1.0 to a temp path without dirtying your checkout and intentionally exits `1` when breaking changes are detected):
 
 ```sh
-cuesmith diff-schema --format sarif --fail-on-breaking -o compat.sarif examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
+"$BIN" diff-schema --format sarif --fail-on-breaking -o "${TMPDIR:-/tmp}/cuesmith-compat.sarif" examples/schema-compat-gate/schema-v1.cue examples/schema-compat-gate/schema-v2.cue
 ```
 
-Long-running pure-MoonBit LSP 3.17 language server over binary JSON-RPC 2.0 `stdio` (launched by editors — see [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp)):
+Long-running pure-MoonBit LSP 3.17 language server over binary JSON-RPC 2.0 `stdio` (meant to be launched by VS Code / Neovim rather than an interactive terminal — see [`examples/editor-lsp`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples/editor-lsp); run `"$BIN" lsp --help` for a non-blocking smoke check):
 
 ```sh
-cuesmith lsp
+"$BIN" lsp --help
 ```
 
 ---
@@ -250,7 +255,7 @@ fn demo_format_and_schema() -> Unit {
 - **100% Pure CUE `v0.12.1` Standard Library (`builtins`)**: All **9** global built-ins and all **22/22** pure stdlib packages (**`337/337` exported symbols**, see [`docs/builtins.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md)).
 - **JSON, YAML 1.2, JSON Schema & OpenAPI 3.0/3.1 (`codec`)**: Strict RFC 8259 JSON, YAML 1.2 Core Schema (anchors/aliases, `<<` merge keys, multi-doc streams, non-string/explicit `?` scalar keys), direct JSON Schema validation (**100%** on Draft 2020-12 Root `1,302/0/0`, Draft-07 Root `929/0/0`, and with `--format-assertion` on Draft 2020-12 `optional/format` `890/0/0` and Draft-07 `optional/format` `809/0/0`, all 20 formats incl. UCD 16.0.0 IDNA 2008, offline custom `$schema`/`$vocabulary`, explicit offline `external_resources?`), Draft-07/2020-12 import, lossless Draft 2020-12 export, and OpenAPI 3.0/3.1 import-only.
 - **Sandboxed Modules, `trim`, `compat` & 11-Capability LSP 3.17 (`modsys`, `trim`, `compat`, `lsp`)**: `cue.mod` + `:pkg` + `@extern(embed)` + dependency graphs; equivalence-self-proved `trim`; OpenAPI/JSON Schema/CUE `diff-schema` (`CS001`–`CS022`, Markdown PR & SARIF 2.1.0); and 11-capability LSP 3.17 (`publishDiagnostics`, `hover`, `definition`, `references`, `documentSymbol`, `workspace/symbol`, `completion`, `formatting`, `codeAction`, `inlayHint`, `prepareRename`/`rename`, `semanticTokens/full` & `range`).
-- **Documentation & Examples**: [`docs/architecture.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) · [`docs/language-support.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) · [`docs/cli.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) · [`docs/cli-install.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli-install.md) · [`docs/builtins.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) · [`docs/benchmarks.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/benchmarks.md) · [`docs/contest-acceptance.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/contest-acceptance.md) · [`examples/`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples) (`basic-vet`, `k8s-template`, `json-schema-import`, `multi-pkg-mod`, `schema-compat-gate`, `editor-lsp`, `web-ide`).
+- **Documentation & Examples**: [`docs/architecture.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/architecture.md) · [`docs/language-support.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/language-support.md) · [`docs/cli.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli.md) · [`docs/cli-install.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/cli-install.md) · [`docs/builtins.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/builtins.md) · [`docs/benchmarks.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/benchmarks.md) · [`docs/contest-acceptance.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/contest-acceptance.md) · [`examples/`](https://github.com/BigSaltyMan/cuesmith/tree/master/examples) (9 verified examples including 3 standalone MoonBit library executables: `basic-vet`, `lib-modsys-graph`, `lib-schema-diff`, plus `k8s-template`, `json-schema-import`, `multi-pkg-mod`, `schema-compat-gate`, `editor-lsp`, `web-ide`).
 
 ---
 
@@ -258,28 +263,28 @@ fn demo_format_and_schema() -> Unit {
 
 ### 1-Command Reproducible Verification
 
-Run the verification orchestrator (see [`docs/contest-acceptance.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/contest-acceptance.md) for the full 11-Point Acceptance Self-Check, 6 Excellence Signals, and GitHub/Gitlink sync checklist):
+Run the verification orchestrator (see [`docs/contest-acceptance.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/contest-acceptance.md) for the full 11-Point Acceptance Self-Check, 6 Excellence Signals, and public distribution verification):
 
 ```sh
-# Fast check (~1–2 min): fmt/info/.mbti, wasm-gc unit tests, native CLI build + CLI/LSP E2E, all 7 examples (basic-vet wasm-gc; static Web IDE), wasm-gc Quickstart, 357-vector oracle (oracle if `cue` found, else self)
+# Fast check (~1–2 min): fmt/info/.mbti, wasm-gc unit tests, native CLI build + CLI/LSP E2E, all 9 examples (3 MoonBit library examples on wasm-gc; static Web IDE), wasm-gc Quickstart, 357-vector oracle (oracle if `cue` found on PATH, else self)
 python3 scripts/acceptance.py --quick
 
-# Full release gate: all 4 unit-test targets (wasm/wasm-gc/js/native), 3-target Quickstart & basic-vet, full Web IDE Node tests, oracle, strict release_audit.py
-python3 scripts/acceptance.py --full --cue-bin /path/to/cue --json
+# Full release gate: all 4 unit-test targets (wasm/wasm-gc/js/native), 3-target Quickstart & library examples, full Web IDE Node tests, oracle (auto-detects `cue` on PATH, or pass `--cue-bin <path>`), strict release_audit.py
+python3 scripts/acceptance.py --full --json
 ```
 
 ### Fresh 20-Run Benchmark Snapshot (`Windows-11 AMD64`, `warmup=3`, `runs=20`)
 
-Full environment provenance, 64-char binary SHA-256 hashes, all 9 LSP cells, Peak Working Set figures, and methodology notes are published in [`docs/benchmarks.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/benchmarks.md).
+Full environment provenance, 64-char binary SHA-256 hashes, all 9 LSP cells, Peak Working Set figures, and methodology notes are published in [`docs/benchmarks.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/benchmarks.md). Speedup values below are consistently expressed as `baseline_median / cuesmith_median` (`> 1.00x` means CueSmith is faster).
 
-| Benchmark | Workload | `cuesmith 0.3.3` Median / P95 | Comparison Baseline | Notes |
+| Benchmark | Workload | `cuesmith 0.3.3` Median / P95 | Comparison Baseline & Speedup | Notes |
 | --- | --- | ---: | ---: | --- |
-| **CLI** (`scripts/bench.py`) | `eval` (`./app` -> JSON) | **32.27** / 37.44 ms | `cue v0.12.1`: 59.87 ms (**0.54x**) | Verified exact `Decimal` JSON equality across all 20 runs |
-| **CLI** (`scripts/bench.py`) | `vet` (`./app`) | **33.59** / 35.63 ms | `cue v0.12.1`: 57.86 ms (**0.58x**) | Verified exit pass/fail match across all 20 runs |
-| **CLI** (`scripts/bench.py`) | `fmt -` (stdin) | **30.82** / 42.62 ms | `cue v0.12.1`: 51.23 ms (**0.60x**) | Verified valid, idempotent, bidirectional cross-parsed & 3×2 semantically equal |
-| **LSP** (`scripts/bench_lsp.py`) | `standard` 500 files `rename` (501 edits) | **574.56** / 600.40 ms | `v0.3.2`: 586.64 ms (**1.02x**) | 84.21 MiB Peak WS (0.10 MiB source) |
-| **LSP** (`scripts/bench_lsp.py`) | `risk-dense` 500 files `rename` (501 edits) | **855.94** / 922.17 ms | `v0.3.2`: 952.05 ms (**1.11x**) | 141.29 MiB Peak WS (0.23 MiB source) |
-| **LSP** (`scripts/bench_lsp.py`) | `large-source` 500 files `rename` (2.89 MiB) | **9,367.81** / 9,760.42 ms | `v0.3.2`: rejected (`-32803`) | `v0.3.3` unlocks `>1 MiB` up to `16 MiB` (`>16 MiB` rejected `-32803`); 1,402.83 MiB Peak WS |
+| **CLI** (`scripts/bench.py`) | `eval` (`./app` -> JSON) | **32.27** / 37.44 ms | `cue v0.12.1`: 59.87 ms (**1.86x faster**) | Verified exact `Decimal` JSON equality across all 20 runs |
+| **CLI** (`scripts/bench.py`) | `vet` (`./app`) | **33.59** / 35.63 ms | `cue v0.12.1`: 57.86 ms (**1.72x faster**) | Verified exit pass/fail match across all 20 runs |
+| **CLI** (`scripts/bench.py`) | `fmt -` (stdin) | **30.82** / 42.62 ms | `cue v0.12.1`: 51.23 ms (**1.66x faster**) | Verified valid, idempotent, bidirectional cross-parsed & 3×2 semantically equal |
+| **LSP** (`scripts/bench_lsp.py`) | `standard` 500 files `rename` (501 edits) | **574.56** / 600.40 ms | `v0.3.2`: 586.64 ms (**1.02x faster**) | 84.21 MiB Peak WS (0.10 MiB source) |
+| **LSP** (`scripts/bench_lsp.py`) | `risk-dense` 500 files `rename` (501 edits) | **855.94** / 922.17 ms | `v0.3.2`: 952.05 ms (**1.11x faster**) | 141.29 MiB Peak WS (0.23 MiB source) |
+| **LSP** (`scripts/bench_lsp.py`) | `large-source` 500 files `rename` (2.89 MiB) | **9,367.81** / 9,760.42 ms | `v0.3.2`: rejected (`-32803`) | Unlocks `>1 MiB` up to `16 MiB` (`>16 MiB` rejected `-32803`); 1,402.83 MiB Peak WS |
 
 ---
 
@@ -287,7 +292,7 @@ Full environment provenance, 64-char binary SHA-256 hashes, all 9 LSP cells, Pea
 
 - **Security Policy & Trust Boundaries**: See [`SECURITY.md`](https://github.com/BigSaltyMan/cuesmith/blob/master/SECURITY.md) for no-follow CLI I/O guarantees, offline-by-default JSON Schema & `modsys` sandboxing, LSP session/workspace budgets, logical-vs-OS memory disclosure, and `SHA256SUMS` integrity scope.
 
-> **Release references**: The license and notice links below reference tag `v0.3.3` matching `moon.mod` (identical copies are shipped in this repository checkout, the Mooncakes package, and every release archive; use `scripts/release_audit.py --verify-remote` to verify remote tag parity after publication).
+> **Release references**: The license and notice links below reference tag `v0.3.3` matching `moon.mod` (identical copies are shipped in this repository checkout, the Mooncakes package, and every release archive; to run `scripts/release_audit.py --verify-remote`, check out the tagged release commit first via `git checkout v0.3.3`).
 
 - **CueSmith** is licensed under the [Apache License, Version 2.0](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSE). See [`NOTICE`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/NOTICE) for section-scoped third-party copyright notices, applicable license texts, disclaimers, and per-artifact distribution mappings under Section 4(d) of Apache-2.0.
 - **Unicode UCD 16.0.0 (`Unicode-3.0`)**: Derived tables/predicates in [`eval/regex_unicode.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/eval/regex_unicode.mbt) (`scripts/gen_regex_unicode.py`), [`builtins/strings.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/strings.mbt) (`str_lower_ranges`, `str_upper_ranges`, `str_char_to_title`, `str_is_space`), [`builtins/strconv.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/builtins/strconv.mbt) (`scv_cat_c_ranges`, `scv_is_non_ascii_zs`), and [`codec/json_schema_idna_tables.mbt`](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/codec/json_schema_idna_tables.mbt) (`scripts/gen_idna_unicode.py`) are distributed under the [Unicode License v3 (`Unicode-3.0`)](https://github.com/BigSaltyMan/cuesmith/blob/v0.3.3/LICENSES/Unicode-3.0.txt) (canonical upstream: [`unicode.org/license.txt`](https://www.unicode.org/license.txt)).

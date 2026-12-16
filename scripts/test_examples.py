@@ -1,27 +1,34 @@
 #!/usr/bin/env python3
-"""End-to-end verification suite covering all 7 directories under examples/.
+"""End-to-end verification suite covering all 9 directories under examples/.
 
 Verifies:
   1. `examples/basic-vet`: MoonBit compilation & execution across target backends
      (`wasm-gc`, `js`, `native`) with strict stdout & JSON contract checks
      (rejecting silent `ERROR:` / `unexpected pass` paths), PLUS CLI `vet`
      positive/negative checks against `schema.cue`, `valid.json`, `invalid.json`.
-  2. `examples/k8s-template`: `staging.cue` and `prod.cue` overlays via `eval -c`,
+  2. `examples/lib-modsys-graph`: Standalone MoonBit library executable across
+     `wasm-gc`, `js`, and `native` verifying in-memory `cue.mod` evaluation,
+     Mermaid & RFC 8259 JSON dependency graphs (`include_stdlib=true`), and
+     equivalence-self-proved `trim` (`changed=true proof_verified=true`).
+  3. `examples/lib-schema-diff`: Standalone MoonBit library executable across
+     `wasm-gc`, `js`, and `native` verifying cross-format OpenAPI 3.0 breaking
+     schema diff (text, Markdown, SARIF 2.1.0) and compatible CUE JSON diff.
+  4. `examples/k8s-template`: `staging.cue` and `prod.cue` overlays via `eval -c`,
      `vet`, JSON export (asserting namespace, labels, replicas, container image,
      and CPU/memory resources), and YAML export.
-  3. `examples/json-schema-import`: `import-schema` into isolated temp dir,
+  5. `examples/json-schema-import`: `import-schema` into isolated temp dir,
      `vet -d "#Schema"` positive/negative (including `--json`), and `export-schema`
      round-trip structural validation.
-  4. `examples/multi-pkg-mod`: `export ./app` structured JSON field assertions,
+  6. `examples/multi-pkg-mod`: `export ./app` structured JSON field assertions,
      `vet ./app`, `trim --check ./app`, `graph --format mermaid --include-stdlib`,
      and `graph --format json`.
-  5. `examples/schema-compat-gate`: `diff-schema` text/json/sarif/markdown modes,
+  7. `examples/schema-compat-gate`: `diff-schema` text/json/sarif/markdown modes,
      negative CI gate (`--fail-on-breaking` exit code 1), and SARIF 2.1.0
      semantic & `tool.driver.version` validation.
-  6. `examples/editor-lsp`: strict VS Code `settings.json` parse & command/args
+  8. `examples/editor-lsp`: strict VS Code `settings.json` parse & command/args
      assertions, Neovim Lua config check, AND live stdio JSON-RPC replay of all
      steps in `testdata/lsp/basic_session.json` against `cuesmith lsp`.
-  7. `examples/web-ide`: static offline asset verification (zero external CDN
+  9. `examples/web-ide`: static offline asset verification (zero external CDN
      URLs), plus optional delegation to `scripts/test_studio.py` when
      `--run-web-ide` or `--web-ide-bundle-dir` is specified.
 
@@ -289,6 +296,180 @@ def check_basic_vet(root: Path, cli_bin: Path, targets: tuple[str, ...]) -> dict
         "cli_vet_valid": True,
         "cli_vet_invalid_errors": len(bad_payload["errors"]),
     }
+
+
+def validate_lib_modsys_graph_stdout(stdout: str, *, label: str) -> dict[str, Any]:
+    _require("ERROR:" not in stdout, f"{label}: lib-modsys-graph printed 'ERROR:':\n{stdout}")
+    s1 = "=== 1. eval_memory_module ==="
+    s2 = "=== 2. dep_graph_memory (mermaid + json) ==="
+    s3 = "=== 3. trim (equivalence self-proof) ==="
+    p1 = stdout.find(s1)
+    p2 = stdout.find(s2)
+    p3 = stdout.find(s3)
+    _require(
+        p1 != -1 and p2 > p1 and p3 > p2,
+        f"{label}: missing or out-of-order lib-modsys-graph sections:\n{stdout}",
+    )
+    sec1 = stdout[p1 + len(s1) : p2]
+    sec2 = stdout[p2 + len(s2) : p3]
+    sec3 = stdout[p3 + len(s3) :]
+
+    _require('"orders-api"' in sec1 and "8443" in sec1, f"{label}: section 1 eval mismatch:\n{sec1}")
+    jsep = "---JSON---"
+    jp = sec2.find(jsep)
+    _require(jp != -1, f"{label}: section 2 missing ---JSON--- separator:\n{sec2}")
+    mmd = sec2[:jp]
+    jtext = sec2[jp + len(jsep) :].strip()
+    _require(
+        "graph TD" in mmd and "example.com/platform/common" in mmd and "strings" in mmd,
+        f"{label}: section 2 Mermaid graph mismatch:\n{mmd}",
+    )
+    graph_obj = json.loads(jtext)
+    node_ids = {n.get("id") for n in graph_obj.get("nodes", []) if isinstance(n, dict)}
+    _require(
+        "example.com/platform/app" in node_ids
+        and "example.com/platform/common" in node_ids
+        and "strings" in node_ids
+        and "net" in node_ids,
+        f"{label}: section 2 JSON graph missing expected nodes: {sorted(str(x) for x in node_ids)}",
+    )
+    edges = {
+        (e.get("from"), e.get("to"), e.get("is_stdlib"))
+        for e in graph_obj.get("edges", [])
+        if isinstance(e, dict)
+    }
+    expected_edges = {
+        ("example.com/platform/app", "example.com/platform/common", False),
+        ("example.com/platform/app", "strings", True),
+        ("example.com/platform/common", "net", True),
+    }
+    _require(
+        edges == expected_edges,
+        f"{label}: section 2 JSON graph edges mismatch: got {sorted(edges)!r}, expected {sorted(expected_edges)!r}",
+    )
+    _require(
+        "changed=true proof_verified=true" in sec3 and "port: 9090" in sec3 and 'host: "127.0.0.1"' not in sec3,
+        f"{label}: section 3 trim self-proof mismatch:\n{sec3}",
+    )
+    return {"graph_nodes": len(node_ids), "graph_edges": len(edges), "trim_proof_verified": True}
+
+
+def check_lib_modsys_graph(root: Path, targets: tuple[str, ...]) -> dict[str, Any]:
+    ex_dir = root / "examples" / "lib-modsys-graph"
+    verified_targets: list[str] = []
+    last_info: dict[str, Any] = {}
+    for target in targets:
+        chk = _run_cmd(["moon", "check", "--deny-warn", "--target", target, "."], cwd=ex_dir, timeout=180.0)
+        _require(
+            chk.returncode == 0,
+            f"examples/lib-modsys-graph moon check --target {target} failed ({chk.returncode}):\n"
+            f"{chk.stdout.decode('utf-8', 'replace')}\n{chk.stderr.decode('utf-8', 'replace')}",
+        )
+        run = _run_cmd(["moon", "run", "--target", target, "."], cwd=ex_dir, timeout=180.0)
+        stdout_text = run.stdout.decode("utf-8", "replace")
+        stderr_text = run.stderr.decode("utf-8", "replace")
+        _require(
+            run.returncode == 0,
+            f"examples/lib-modsys-graph moon run --target {target} failed ({run.returncode}):\n"
+            f"{stdout_text}\n{stderr_text}",
+        )
+        last_info = validate_lib_modsys_graph_stdout(stdout_text, label=f"lib-modsys-graph[{target}]")
+        verified_targets.append(target)
+    return {"moon_targets": verified_targets, **last_info}
+
+
+def validate_lib_schema_diff_stdout(stdout: str, *, label: str) -> dict[str, Any]:
+    _require("ERROR:" not in stdout, f"{label}: lib-schema-diff printed 'ERROR:':\n{stdout}")
+    s1 = "=== 1. diff_schema (OpenAPI v1 -> v2) ==="
+    s2 = "=== 2. diff_schema (compatible CUE evolution) ==="
+    p1 = stdout.find(s1)
+    p2 = stdout.find(s2)
+    _require(p1 != -1 and p2 > p1, f"{label}: missing or out-of-order lib-schema-diff sections:\n{stdout}")
+    sec1 = stdout[p1 + len(s1) : p2]
+    sec2 = stdout[p2 + len(s2) :].strip()
+
+    _require(
+        "compatible=false breaking=2 compatible_changes=1" in sec1,
+        f"{label}: section 1 unexpected compatibility summary:\n{sec1}",
+    )
+    pt = sec1.find("---TEXT---")
+    pm = sec1.find("---MARKDOWN---")
+    ps = sec1.find("---SARIF---")
+    _require(
+        pt != -1 and pm > pt and ps > pm,
+        f"{label}: section 1 missing TEXT/MARKDOWN/SARIF markers:\n{sec1}",
+    )
+    text_body = sec1[pt + len("---TEXT---") : pm].strip()
+    md_text = sec1[pm + len("---MARKDOWN---") : ps]
+    sarif_text = sec1[ps + len("---SARIF---") :].strip()
+    _require(
+        bool(text_body)
+        and "Compatibility: BREAKING" in text_body
+        and "CS001" in text_body
+        and "currency" in text_body
+        and "CS005" in text_body
+        and "status" in text_body
+        and "CS012" in text_body
+        and "traceId" in text_body,
+        f"{label}: section 1 TEXT report mismatch:\n{text_body}",
+    )
+    _require(
+        "## CueSmith Schema Compatibility Report" in md_text and "BREAKING" in md_text,
+        f"{label}: section 1 Markdown report mismatch:\n{md_text}",
+    )
+    sarif_obj = json.loads(sarif_text)
+    _require(sarif_obj.get("version") == "2.1.0", f"{label}: SARIF version != 2.1.0")
+    results = sarif_obj.get("runs", [{}])[0].get("results", [])
+    _require(len(results) == 3, f"{label}: expected 3 SARIF results, got {len(results)}")
+    actual_sarif = {
+        (
+            r.get("ruleId"),
+            r.get("level"),
+            r.get("locations", [{}])[0].get("logicalLocations", [{}])[0].get("fullyQualifiedName"),
+        )
+        for r in results
+        if isinstance(r, dict)
+    }
+    expected_sarif = {
+        ("CS001", "error", "currency"),
+        ("CS005", "error", "status"),
+        ("CS012", "note", "traceId"),
+    }
+    _require(
+        actual_sarif == expected_sarif,
+        f"{label}: SARIF results mismatch: got {sorted(actual_sarif)!r}, expected {sorted(expected_sarif)!r}",
+    )
+
+    cue_obj = json.loads(sec2)
+    _require(
+        cue_obj.get("compatible") is True and cue_obj.get("breaking_count") == 0,
+        f"{label}: section 2 compatible CUE diff mismatch: {cue_obj!r}",
+    )
+    return {"sarif_results": len(results), "cue_compatible": True}
+
+
+def check_lib_schema_diff(root: Path, targets: tuple[str, ...]) -> dict[str, Any]:
+    ex_dir = root / "examples" / "lib-schema-diff"
+    verified_targets: list[str] = []
+    last_info: dict[str, Any] = {}
+    for target in targets:
+        chk = _run_cmd(["moon", "check", "--deny-warn", "--target", target, "."], cwd=ex_dir, timeout=180.0)
+        _require(
+            chk.returncode == 0,
+            f"examples/lib-schema-diff moon check --target {target} failed ({chk.returncode}):\n"
+            f"{chk.stdout.decode('utf-8', 'replace')}\n{chk.stderr.decode('utf-8', 'replace')}",
+        )
+        run = _run_cmd(["moon", "run", "--target", target, "."], cwd=ex_dir, timeout=180.0)
+        stdout_text = run.stdout.decode("utf-8", "replace")
+        stderr_text = run.stderr.decode("utf-8", "replace")
+        _require(
+            run.returncode == 0,
+            f"examples/lib-schema-diff moon run --target {target} failed ({run.returncode}):\n"
+            f"{stdout_text}\n{stderr_text}",
+        )
+        last_info = validate_lib_schema_diff_stdout(stdout_text, label=f"lib-schema-diff[{target}]")
+        verified_targets.append(target)
+    return {"moon_targets": verified_targets, **last_info}
 
 
 def validate_k8s_export_doc(
@@ -1136,13 +1317,68 @@ def run_self_tests() -> int:
             finally:
                 (wdir / fname).write_text(orig, encoding="utf-8")
 
+    # 6. lib-modsys-graph & lib-schema-diff stdout validator fault-injection checks
+    _expect_raises(
+        lambda: validate_lib_modsys_graph_stdout(
+            "=== 1. eval_memory_module ===\nERROR: boom\n", label="st"
+        ),
+        "lib-modsys-graph ERROR rejected",
+        "ERROR:",
+    )
+    _expect_raises(
+        lambda: validate_lib_modsys_graph_stdout(
+            '=== 1. eval_memory_module ===\n"orders-api" 8443\n'
+            '=== 2. dep_graph_memory (mermaid + json) ===\ngraph TD example.com/platform/common strings\n'
+            '---JSON---\n{"nodes":[{"id":"example.com/platform/app"},{"id":"example.com/platform/common"},{"id":"strings"},{"id":"net"}],"edges":[]}\n'
+            '=== 3. trim (equivalence self-proof) ===\nchanged=true proof_verified=true\nport: 9090\n',
+            label="st",
+        ),
+        "lib-modsys-graph missing JSON edges rejected",
+        "edges mismatch",
+    )
+    _expect_raises(
+        lambda: validate_lib_schema_diff_stdout(
+            "=== 1. diff_schema (OpenAPI v1 -> v2) ===\ncompatible=true\n=== 2. diff_schema (compatible CUE evolution) ===\n{}\n",
+            label="st",
+        ),
+        "lib-schema-diff wrong summary rejected",
+        "unexpected compatibility summary",
+    )
+    _expect_raises(
+        lambda: validate_lib_schema_diff_stdout(
+            "=== 1. diff_schema (OpenAPI v1 -> v2) ===\ncompatible=false breaking=2 compatible_changes=1\n"
+            "---TEXT---\n\n---MARKDOWN---\n## CueSmith Schema Compatibility Report\nBREAKING\n"
+            '---SARIF---\n{"version":"2.1.0","runs":[{"results":[]}]}\n'
+            '=== 2. diff_schema (compatible CUE evolution) ===\n{"compatible":true,"breaking_count":0}\n',
+            label="st",
+        ),
+        "lib-schema-diff empty TEXT section rejected",
+        "TEXT report mismatch",
+    )
+    _expect_raises(
+        lambda: validate_lib_schema_diff_stdout(
+            "=== 1. diff_schema (OpenAPI v1 -> v2) ===\ncompatible=false breaking=2 compatible_changes=1\n"
+            "---TEXT---\nCompatibility: BREAKING CS001 currency CS005 status CS012 traceId\n"
+            "---MARKDOWN---\n## CueSmith Schema Compatibility Report\nBREAKING\n"
+            '---SARIF---\n{"version":"2.1.0","runs":[{"results":['
+            '{"ruleId":"CS001","level":"error","locations":[{"logicalLocations":[{"fullyQualifiedName":"currency"}]}]},'
+            '{"ruleId":"CS999","level":"error","locations":[{"logicalLocations":[{"fullyQualifiedName":"status"}]}]},'
+            '{"ruleId":"CS012","level":"note","locations":[{"logicalLocations":[{"fullyQualifiedName":"traceId"}]}]}'
+            "]}]}\n"
+            '=== 2. diff_schema (compatible CUE evolution) ===\n{"compatible":true,"breaking_count":0}\n',
+            label="st",
+        ),
+        "lib-schema-diff wrong SARIF ruleId rejected",
+        "SARIF results mismatch",
+    )
+
     print("PASS: scripts/test_examples.py self-tests passed.")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify all 7 example projects under examples/."
+        description="Verify all 9 example projects under examples/."
     )
     parser.add_argument(
         "--cuesmith-bin",
@@ -1154,7 +1390,7 @@ def main(argv: list[str] | None = None) -> int:
         "--targets",
         type=str,
         default="wasm-gc,js,native",
-        help="Comma-separated MoonBit targets for examples/basic-vet (default: wasm-gc,js,native).",
+        help="Comma-separated MoonBit targets for standalone library examples (basic-vet, lib-modsys-graph, lib-schema-diff; default: wasm-gc,js,native).",
     )
     parser.add_argument(
         "--run-web-ide",
@@ -1196,6 +1432,8 @@ def main(argv: list[str] | None = None) -> int:
 
     checks = (
         ("basic-vet", lambda: check_basic_vet(root, cli_bin, targets)),
+        ("lib-modsys-graph", lambda: check_lib_modsys_graph(root, targets)),
+        ("lib-schema-diff", lambda: check_lib_schema_diff(root, targets)),
         ("k8s-template", lambda: check_k8s_template(root, cli_bin)),
         ("json-schema-import", lambda: check_json_schema_import(root, cli_bin)),
         ("multi-pkg-mod", lambda: check_multi_pkg_mod(root, cli_bin)),
