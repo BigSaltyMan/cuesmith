@@ -1128,22 +1128,44 @@ fn LspServer::handle_request(
         Some(d) => d
         None => return [json_rpc_result(id, JArray([]))]
       }
-      let analyzed = analyze_document(
-        doc,
-        self.docs,
+      let ws_roots = self.effective_workspace_roots()
+      let req_budget = RefRequestBudget::new(self.limits)
+      let budgeted_fs = wrap_backing_fs_for_refs(
         self.backing_fs,
-        self.limits,
+        ws_roots,
+        doc.norm_path,
+        req_budget,
       )
-      let locs = references_at_position(
-        doc,
-        self.docs,
-        self.backing_fs,
-        analyzed,
-        pos,
-        include_decl,
-        self.limits,
-      )
-      [json_rpc_result(id, JArray(locs.map(location_to_json)))]
+      let analyzed = analyze_document(doc, self.docs, budgeted_fs, self.limits)
+      if req_budget.exhausted {
+        return [
+          json_rpc_error(
+            id, -32803, "references workspace scan exceeded resource budget",
+          ),
+        ]
+      }
+      match
+        references_at_position_checked(
+          doc,
+          self.docs,
+          budgeted_fs,
+          analyzed,
+          pos,
+          include_decl,
+          ws_roots,
+          self.limits,
+          req_budget,
+        ) {
+        Ok(locs) => [json_rpc_result(id, JArray(locs.map(location_to_json)))]
+        Err(req_err) => {
+          let code : Int32 = match req_err.kind {
+            InvalidParams => -32602
+            RequestFailed => -32803
+            ContentModified => -32801
+          }
+          [json_rpc_error(id, code, req_err.message)]
+        }
+      }
     }
     "textDocument/documentSymbol" => {
       let uri = match parse_text_document_uri(params) {

@@ -791,3 +791,120 @@ test "wb: repeated string-label unification scales linearly without O(N^2) dedup
     }
   }
 }
+
+///|
+test "wb: Batch 1A DocCommentIndex memoizes same-line declarations (1 extraction for 200 same-line fields)" {
+  let buf = StringBuilder()
+  buf.write_string("package same_line\n")
+  for i in 0..<2000 {
+    buf.write_string("// doc line \{i}\n")
+  }
+  for i in 0..<200 {
+    if i > 0 {
+      buf.write_string(", ")
+    }
+    buf.write_string("f\{i}: \{i}")
+  }
+  buf.write_string("\n")
+  let src = buf.to_string()
+  let unit = build_parsed_doc_unit(
+    "file:///same_line.cue", "/same_line.cue", src,
+  ).unwrap()
+  let doc_comments = DocCommentIndex::new(unit.comments, unit.code_lines)
+  let out : Array[AstDeclInfo] = []
+  collect_decls_in_list(unit, doc_comments, [], unit.ast.decls, out)
+  assert_eq(out.length(), 200)
+  // All 200 fields share the exact same physical start line -> computed strictly ONCE!
+  assert_eq(doc_comments.compute_count, 1)
+  assert_true(out[0].doc_comment.contains("doc line 0"))
+  assert_true(out[0].doc_comment.contains("doc line 1999"))
+  assert_eq(out[199].doc_comment, out[0].doc_comment)
+
+  // Also verify empty-result lines are memoized once (line 2 is preceded by code line 1 `package same_line`)
+  let no_doc_line : Int32 = 2
+  assert_eq(doc_comments.leading_for_line(no_doc_line), "")
+  let before = doc_comments.compute_count
+  assert_eq(doc_comments.leading_for_line(no_doc_line), "")
+  assert_eq(doc_comments.compute_count, before)
+}
+
+///|
+test "wb: Batch 1A RefRequestBudget exhausts during analyze_document before references scan and blocks further disk reads" {
+  let pad = StringBuilder()
+  for _ in 0..<400 {
+    pad.write_char('x')
+  }
+  let dep_src = "package dep\n// " + pad.to_string() + "\n#T: int\n"
+  let app_src = "package app\nimport \"example.com/tiny/dep\"\nv: dep.#T\n"
+  let mem = @modsys.MemoryFs::from_files([
+    ("/tiny/cue.mod/module.cue", "module: \"example.com/tiny\"\n"),
+    ("/tiny/dep/d.cue", dep_src),
+    ("/tiny/app/main.cue", app_src),
+  ])
+  let base_fs = mem.to_module_fs()
+  let disk_reads : Ref[Int32] = { val: 0, }
+  let counting_fs : @modsys.ModuleFs = {
+    read_file: fn(p, max_b) {
+      disk_reads.val += 1
+      (base_fs.read_file)(p, max_b)
+    },
+    list_dir: base_fs.list_dir,
+    path_kind: base_fs.path_kind,
+  }
+  // Custom small budget (200 bytes) that exhausts inside analyze_document while reading dep/d.cue (~425 bytes)
+  let small_budget : RefRequestBudget = {
+    total_budget: 200L,
+    per_file_max: 1048576,
+    read_work_bytes: 0L,
+    accepted_bytes: 0L,
+    accepted_paths: Map([]),
+    exhausted: false,
+  }
+  let doc : OpenDoc = {
+    uri: "file:///tiny/app/main.cue",
+    path: "/tiny/app/main.cue",
+    norm_path: "/tiny/app/main.cue",
+    version: 1,
+    text: app_src,
+    line_index: LineIndex::new(app_src),
+  }
+  let wrapped = wrap_backing_fs_for_refs(
+    Some(counting_fs),
+    ["/tiny"],
+    doc.norm_path,
+    small_budget,
+  )
+  let analyzed = analyze_document(
+    doc,
+    [doc],
+    wrapped,
+    @eval.EvalLimits::default(),
+  )
+  // Sticky exhaustion MUST trigger inside analyze_document BEFORE references_at_position_checked runs!
+  assert_true(small_budget.exhausted)
+  let reads_after_analyze = disk_reads.val
+  // Any subsequent read via wrapped FS is rejected immediately with zero additional underlying disk reads
+  match (wrapped.unwrap().read_file)("/tiny/dep/d.cue", 1024) {
+    Err(TooLarge(_, _)) => ()
+    _ => fail("expected TooLarge after RefRequestBudget exhaustion")
+  }
+  assert_eq(disk_reads.val, reads_after_analyze)
+  // And references_at_position_checked immediately fails closed with RequestFailed (-32803)
+  match
+    references_at_position_checked(
+      doc,
+      [doc],
+      wrapped,
+      analyzed,
+      { line: 2, character: 8, },
+      true,
+      ["/tiny"],
+      @eval.EvalLimits::default(),
+      small_budget,
+    ) {
+    Err(err) => assert_eq(err.kind, RequestFailed)
+    Ok(_) =>
+      fail("expected RequestFailed after analyze_document budget exhaustion")
+  }
+  assert_eq(disk_reads.val, reads_after_analyze)
+}

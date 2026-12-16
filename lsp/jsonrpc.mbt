@@ -64,10 +64,15 @@ pub fn FrameReader::has_pending(self : FrameReader) -> Bool {
 }
 
 ///|
-fn find_header_terminator(buf : Array[Byte], start : Int32) -> Int32? {
+fn find_header_terminator_bounded(
+  buf : Array[Byte],
+  start : Int32,
+  max_header_bytes : Int32,
+) -> Int32? {
   let len = buf.length()
+  let max_hdr_i64 = max_header_bytes.to_int64()
   let mut i = start
-  while i + 3 < len {
+  while i <= len - 4 && (i - start).to_int64() <= max_hdr_i64 {
     if buf[i].to_int() == 13 &&
       buf[i + 1].to_int() == 10 &&
       buf[i + 2].to_int() == 13 &&
@@ -77,6 +82,87 @@ fn find_header_terminator(buf : Array[Byte], start : Int32) -> Int32? {
     i += 1
   }
   None
+}
+
+///|
+/// Zero-allocation fast path for canonical `"Content-Length:<decimal>"`
+/// headers normalized in place by `FrameReader::push_bytes`.
+/// Returns `None` on any non-canonical form, overflow, or over-limit length so
+/// `parse_lsp_headers` produces the exact legacy error.
+fn try_parse_canonical_content_length(
+  buf : Array[Byte],
+  start : Int32,
+  end : Int32,
+  max_frame_bytes : Int32,
+) -> Int32? {
+  let hdr_len = end - start
+  // "Content-Length:" (15 bytes) + 1..10 decimal digits
+  if hdr_len < 16 || hdr_len > 25 {
+    return None
+  }
+  if buf[start].to_int() != 67 || // 'C'
+    buf[start + 1].to_int() != 111 || // 'o'
+    buf[start + 2].to_int() != 110 || // 'n'
+    buf[start + 3].to_int() != 116 || // 't'
+    buf[start + 4].to_int() != 101 || // 'e'
+    buf[start + 5].to_int() != 110 || // 'n'
+    buf[start + 6].to_int() != 116 || // 't'
+    buf[start + 7].to_int() != 45 || // '-'
+    buf[start + 8].to_int() != 76 || // 'L'
+    buf[start + 9].to_int() != 101 || // 'e'
+    buf[start + 10].to_int() != 110 || // 'n'
+    buf[start + 11].to_int() != 103 || // 'g'
+    buf[start + 12].to_int() != 116 || // 't'
+    buf[start + 13].to_int() != 104 || // 'h'
+    buf[start + 14].to_int() != 58 { // ':'
+    return None
+  }
+  if hdr_len > 16 && buf[start + 15].to_int() == 48 {
+    return None
+  }
+  let mut acc : Int64 = 0L
+  for i in (start + 15)..<end {
+    let b = buf[i].to_int()
+    if b < 48 || b > 57 {
+      return None
+    }
+    acc = acc * 10L + (b - 48).to_int64()
+    if acc > 2147483647L {
+      return None
+    }
+  }
+  if acc > max_frame_bytes.to_int64() {
+    return None
+  }
+  Some(acc.to_int())
+}
+
+///|
+/// Compacts an incomplete frame in `buf` starting at `body_start` into a
+/// minimal canonical LSP frame `"Content-Length:<body_len>\r\n\r\n<partial>"`.
+fn canonicalize_pending_frame(
+  buf : Array[Byte],
+  body_start : Int32,
+  body_len : Int32,
+) -> Array[Byte] {
+  let out : Array[Byte] = []
+  append_utf8_string(out, "Content-Length:\{body_len}\r\n\r\n")
+  let len = buf.length()
+  for i in body_start..<len {
+    out.push(buf[i])
+  }
+  out
+}
+
+///|
+fn clamp_i64_to_i32(v : Int64) -> Int32 {
+  if v <= 0L {
+    0
+  } else if v > 2147483647L {
+    2147483647
+  } else {
+    v.to_int()
+  }
 }
 
 ///|
@@ -309,52 +395,77 @@ fn compact_buffer(buf : Array[Byte], consumed : Int32) -> Array[Byte] {
 }
 
 ///|
-/// Appends `chunk` to `self` and returns all complete decoded JSON-RPC
-/// frame payloads received so far.
-pub fn FrameReader::push_bytes(
-  self : FrameReader,
-  chunk : Bytes,
-) -> Result[Array[String], LspTransportError] {
-  for i in 0..<chunk.length() {
-    self.buf.push(chunk[i])
-  }
-  let frames : Array[String] = []
+fn parse_pending_frames_in_buf(
+  reader : FrameReader,
+  frames : Array[String],
+) -> Result[Int32?, LspTransportError] {
   let mut pos : Int32 = 0
-  let total = self.buf.length()
+  let total = reader.buf.length()
+  let max_hdr_i64 = reader.max_header_bytes.to_int64()
+  let max_hdr_with_term = max_hdr_i64 + 4L
   while pos < total {
-    match find_header_terminator(self.buf, pos) {
+    match
+      find_header_terminator_bounded(reader.buf, pos, reader.max_header_bytes) {
       None => {
-        let pending_len = total - pos
-        // Allow up to max_header_bytes + 4 while waiting for final \r\n\r\n
-        if pending_len > self.max_header_bytes + 4 {
-          self.buf = []
-          return Err(HeaderTooLarge(pending_len))
+        let pending_len = (total - pos).to_int64()
+        if pending_len > max_hdr_with_term {
+          reader.buf = []
+          return Err(HeaderTooLarge(clamp_i64_to_i32(pending_len)))
         }
-        break
+        reader.buf = compact_buffer(reader.buf, pos)
+        return Ok(None)
       }
       Some(hdr_end) => {
         let hdr_len = hdr_end - pos
-        if hdr_len > self.max_header_bytes {
-          self.buf = []
+        if hdr_len > reader.max_header_bytes {
+          reader.buf = []
           return Err(HeaderTooLarge(hdr_len))
         }
-        let body_len = match
-          parse_lsp_headers(self.buf, pos, hdr_end, self.max_frame_bytes) {
-          Ok(n) => n
-          Err(e) => {
-            self.buf = []
-            return Err(e)
+        let (body_len, is_canonical) = match
+          try_parse_canonical_content_length(
+            reader.buf,
+            pos,
+            hdr_end,
+            reader.max_frame_bytes,
+          ) {
+          Some(n) => (n, true)
+          None =>
+            match
+              parse_lsp_headers(
+                reader.buf,
+                pos,
+                hdr_end,
+                reader.max_frame_bytes,
+              ) {
+              Ok(n) => (n, false)
+              Err(e) => {
+                reader.buf = []
+                return Err(e)
+              }
+            }
+        }
+        let body_start_i64 = hdr_end.to_int64() + 4L
+        let avail_i64 = total.to_int64() - body_start_i64
+        let body_len_i64 = body_len.to_int64()
+        if avail_i64 < body_len_i64 {
+          let body_start = body_start_i64.to_int()
+          if !is_canonical {
+            reader.buf = canonicalize_pending_frame(
+              reader.buf,
+              body_start,
+              body_len,
+            )
+          } else if pos > 0 {
+            reader.buf = compact_buffer(reader.buf, pos)
           }
+          return Ok(Some(clamp_i64_to_i32(body_len_i64 - avail_i64)))
         }
-        let body_start = hdr_end + 4
-        if total - body_start < body_len {
-          break
-        }
-        let body_end = body_start + body_len
-        match decode_utf8_slice_strict(self.buf, body_start, body_end) {
+        let body_start = body_start_i64.to_int()
+        let body_end = (body_start_i64 + body_len_i64).to_int()
+        match decode_utf8_slice_strict(reader.buf, body_start, body_end) {
           Ok(payload) => frames.push(payload)
           Err(msg) => {
-            self.buf = []
+            reader.buf = []
             return Err(InvalidUtf8(msg))
           }
         }
@@ -362,7 +473,83 @@ pub fn FrameReader::push_bytes(
       }
     }
   }
-  self.buf = compact_buffer(self.buf, pos)
+  reader.buf = []
+  Ok(None)
+}
+
+///|
+/// Appends `chunk` to `self` incrementally (bounded peak unconsumed buffer
+/// supporting multi-frame chunks and arbitrary splitting) and returns all
+/// complete decoded JSON-RPC frame payloads received so far.
+pub fn FrameReader::push_bytes(
+  self : FrameReader,
+  chunk : Bytes,
+) -> Result[Array[String], LspTransportError] {
+  let frames : Array[String] = []
+  let chunk_len = chunk.length()
+  if chunk_len == 0 {
+    match parse_pending_frames_in_buf(self, frames) {
+      Ok(_) => return Ok(frames)
+      Err(e) => return Err(e)
+    }
+  }
+  let max_hdr_with_term = self.max_header_bytes.to_int64() + 4L
+  let mut pending_need : Int32? = None
+  if !self.buf.is_empty() {
+    match find_header_terminator_bounded(self.buf, 0, self.max_header_bytes) {
+      Some(hdr_end) =>
+        match
+          try_parse_canonical_content_length(
+            self.buf,
+            0,
+            hdr_end,
+            self.max_frame_bytes,
+          ) {
+          Some(body_len) => {
+            let body_start_i64 = hdr_end.to_int64() + 4L
+            let avail_i64 = self.buf.length().to_int64() - body_start_i64
+            let need_i64 = body_len.to_int64() - avail_i64
+            if need_i64 > 0L {
+              pending_need = Some(clamp_i64_to_i32(need_i64))
+            }
+          }
+          None => ()
+        }
+      None => ()
+    }
+  }
+  let mut cursor : Int32 = 0
+  while cursor < chunk_len {
+    let rem = chunk_len - cursor
+    let to_take : Int32 = match pending_need {
+      Some(need) if need > 0 => if rem < need { rem } else { need }
+      _ => {
+        let cur_i64 = self.buf.length().to_int64()
+        let header_window_i64 = max_hdr_with_term + 1L - cur_i64
+        let step_i64 = if header_window_i64 > 0L {
+          header_window_i64
+        } else {
+          1L
+        }
+        let rem_i64 = rem.to_int64()
+        let take_i64 = if rem_i64 < step_i64 { rem_i64 } else { step_i64 }
+        clamp_i64_to_i32(take_i64)
+      }
+    }
+    let next_len_i64 = self.buf.length().to_int64() + to_take.to_int64()
+    if next_len_i64 > 2147483647L {
+      self.buf = []
+      return Err(FrameTooLarge(2147483647, self.max_frame_bytes))
+    }
+    for i in 0..<to_take {
+      self.buf.push(chunk[cursor + i])
+    }
+    cursor += to_take
+    match parse_pending_frames_in_buf(self, frames) {
+      Ok(next_need) => pending_need = next_need
+      Err(e) => return Err(e)
+    }
+  }
   Ok(frames)
 }
 

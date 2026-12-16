@@ -454,14 +454,21 @@ fn adv_split_segments(norm_path : String) -> (String, Array[String]) {
 fn adv_is_subpath_or_equal(root_dir : String, candidate : String) -> Bool {
   let (rp_a, segs_a) = adv_split_segments(root_dir)
   let (rp_b, segs_b) = adv_split_segments(candidate)
-  if ascii_lower(rp_a) != ascii_lower(rp_b) {
+  let low_a = ascii_lower(rp_a)
+  let low_b = ascii_lower(rp_b)
+  if low_a != low_b {
     return false
   }
   if segs_a.length() > segs_b.length() {
     return false
   }
+  let is_win_drive = low_a.length() == 3 && low_a.has_suffix(":/")
   for i in 0..<segs_a.length() {
-    if segs_a[i] != segs_b[i] {
+    if is_win_drive {
+      if ascii_lower(segs_a[i]) != ascii_lower(segs_b[i]) {
+        return false
+      }
+    } else if segs_a[i] != segs_b[i] {
       return false
     }
   }

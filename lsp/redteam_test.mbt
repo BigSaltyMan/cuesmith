@@ -4163,8 +4163,8 @@ test "lsp redteam Batch 2 (B4): pure documentSymbol skips backing FS/eval and re
     assert_eq(bad_resp.get("result"), Some(JArray([])))
   }
 
-  // 2. references skips node_modules / _build / target auto-discovery and bounds empty-dir flood (>512 dirs)
-  let files : Array[(String, String)] = [
+  // 2a. references skips node_modules / _build / target auto-discovery cleanly
+  let clean_files : Array[(String, String)] = [
     ("/ws/cue.mod/module.cue", "module: \"example.com/refws\"\n"),
     ("/ws/app/main.cue", "package app\n#Target: { port: int }\n"),
     ("/ws/app/use.cue", "package app\nreal_use: #Target & { port: 80 }\n"),
@@ -4172,16 +4172,18 @@ test "lsp redteam Batch 2 (B4): pure documentSymbol skips backing FS/eval and re
     ("/ws/_build/out/ignored.cue", "package app\nbld: #Target\n"),
     ("/ws/target/debug/ignored.cue", "package app\ntgt: #Target\n"),
   ]
-  for i in 0..<600 {
-    files.push(("/ws/z_empty_\{i}/readme.txt", "no cue files"))
-  }
-  let mem = @modsys.MemoryFs::from_files(files)
-  let srv = @lsp.LspServer::new(fs=mem.to_module_fs(), root_uri="file:///ws")
-  init_server(srv, root_uri="file:///ws")
+  let clean_mem = @modsys.MemoryFs::from_files(clean_files)
+  let clean_srv = @lsp.LspServer::new(
+    fs=clean_mem.to_module_fs(),
+    root_uri="file:///ws",
+  )
+  init_server(clean_srv, root_uri="file:///ws")
   let main_uri = "file:///ws/app/main.cue"
-  let _ = did_open(srv, main_uri, 1, "package app\n#Target: { port: int }\n")
-  let refs_resp = parse_json_ok(
-    srv.handle_json(
+  let _ = did_open(
+    clean_srv, main_uri, 1, "package app\n#Target: { port: int }\n",
+  )
+  let clean_refs_resp = parse_json_ok(
+    clean_srv.handle_json(
       make_req(
         4,
         "textDocument/references",
@@ -4196,7 +4198,7 @@ test "lsp redteam Batch 2 (B4): pure documentSymbol skips backing FS/eval and re
       ),
     )[0],
   )
-  let locs = refs_resp.get("result").unwrap().as_array().unwrap()
+  let locs = clean_refs_resp.get("result").unwrap().as_array().unwrap()
   let uris : Array[String] = []
   for loc in locs {
     uris.push(loc.get("uri").unwrap().as_string().unwrap())
@@ -4206,6 +4208,43 @@ test "lsp redteam Batch 2 (B4): pure documentSymbol skips backing FS/eval and re
   assert_false(uris.contains("file:///ws/node_modules/pkg/ignored.cue"))
   assert_false(uris.contains("file:///ws/_build/out/ignored.cue"))
   assert_false(uris.contains("file:///ws/target/debug/ignored.cue"))
+
+  // 2b. references fails closed (-32803) when workspace dir scan exceeds ADV_MAX_SCAN_DIRS (600 > 512)
+  let flood_files : Array[(String, String)] = [
+    ("/ws/cue.mod/module.cue", "module: \"example.com/refws\"\n"),
+    ("/ws/app/main.cue", "package app\n#Target: { port: int }\n"),
+    ("/ws/app/use.cue", "package app\nreal_use: #Target & { port: 80 }\n"),
+  ]
+  for i in 0..<600 {
+    flood_files.push(("/ws/z_empty_\{i}/readme.txt", "no cue files"))
+  }
+  let flood_mem = @modsys.MemoryFs::from_files(flood_files)
+  let flood_srv = @lsp.LspServer::new(
+    fs=flood_mem.to_module_fs(),
+    root_uri="file:///ws",
+  )
+  init_server(flood_srv, root_uri="file:///ws")
+  let _ = did_open(
+    flood_srv, main_uri, 1, "package app\n#Target: { port: int }\n",
+  )
+  let flood_resp = parse_json_ok(
+    flood_srv.handle_json(
+      make_req(
+        4,
+        "textDocument/references",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(main_uri))])),
+          ("position", lsp_pos(1, 0)),
+          (
+            "context",
+            @lsp.JsonValue::obj([("includeDeclaration", JBool(true))]),
+          ),
+        ]),
+      ),
+    )[0],
+  )
+  let flood_err = flood_resp.get("error").unwrap()
+  assert_eq(flood_err.get("code"), Some(@lsp.JsonValue::int(-32803)))
 
   // 3. Real list-unification work-budget exhaustion via LspServer JSON-RPC returns null / -32803 without partial edits
   let buf = StringBuilder()
@@ -4244,4 +4283,856 @@ test "lsp redteam Batch 2 (B4): pure documentSymbol skips backing FS/eval and re
     rt_rename(heavy_srv, heavy_uri, 1, 0, "listen"),
     "rename analysis work budget exceeded",
   )
+}
+
+///|
+test "lsp redteam: Batch 1A FrameReader incremental chunks, canonical headers, and multi-frame chunks" {
+  // 1. Multi-frame combined chunk whose total length exceeds single max_frame_bytes
+  let p1 = "{\"a\":\"" + rt_repeat_str("x", 40) + "\"}"
+  let p2 = "{\"b\":\"" + rt_repeat_str("y", 40) + "\"}"
+  let f1 = @lsp.encode_frame(p1)
+  let f2 = @lsp.encode_frame(p2)
+  let combined_arr : Array[Byte] = []
+  for i in 0..<f1.length() {
+    combined_arr.push(f1[i])
+  }
+  for i in 0..<f2.length() {
+    combined_arr.push(f2[i])
+  }
+  let combined = Bytes::from_array(combined_arr)
+  assert_true(combined.length() > 64)
+  let r_multi = @lsp.FrameReader::new(max_frame_bytes=64)
+  assert_eq(r_multi.push_bytes(combined), Ok([p1, p2]))
+  assert_false(r_multi.has_pending())
+
+  // 2. Frame 1 complete + Frame 2 incomplete body in one chunk, followed by remainder
+  let split_at = f1.length() + 22
+  let part_a = Bytes::from_array(Array::makei(split_at, fn(i) { combined[i] }))
+  let part_b = Bytes::from_array(
+    Array::makei(combined.length() - split_at, fn(i) { combined[split_at + i] }),
+  )
+  let r_split = @lsp.FrameReader::new(max_frame_bytes=64)
+  assert_eq(r_split.push_bytes(part_a), Ok([p1]))
+  assert_true(r_split.has_pending())
+  assert_eq(r_split.push_bytes(part_b), Ok([p2]))
+  assert_false(r_split.has_pending())
+
+  // 3. Minimal custom max_header_bytes=16 with "content-length:1\r\n\r\n" split before body
+  let r_tiny = @lsp.FrameReader::new(max_header_bytes=16, max_frame_bytes=16)
+  assert_eq(r_tiny.push_bytes(utf8_bytes("content-length:1\r\n\r\n")), Ok([]))
+  assert_true(r_tiny.has_pending())
+  assert_eq(r_tiny.push_bytes(utf8_bytes("9")), Ok(["9"]))
+  assert_false(r_tiny.has_pending())
+
+  // 4. Duplicate identical Content-Length split across chunks succeeds; conflicting fails
+  let r_same_dup = @lsp.FrameReader::new()
+  assert_eq(
+    r_same_dup.push_bytes(
+      utf8_bytes("Content-Length: 2\r\ncontent-length: 2\r\n\r\n"),
+    ),
+    Ok([]),
+  )
+  assert_eq(r_same_dup.push_bytes(utf8_bytes("{}")), Ok(["{}"]))
+  let r_conflict = @lsp.FrameReader::new()
+  assert_true(
+    r_conflict.push_bytes(
+      utf8_bytes("Content-Length: 2\r\ncontent-length: 3\r\n\r\n"),
+    )
+    is Err(InvalidHeader(_)),
+  )
+
+  // 5. Large padded header (~8 KiB) + multi-KB UTF-8 body dripped in small chunks
+  let pad_hdr = "X-Pad: " +
+    rt_repeat_str("P", 7800) +
+    "\r\nContent-Length: 1024\r\n\r\n"
+  let body_utf8 = "\"" + rt_repeat_str("中", 340) + "aa\""
+  assert_eq(utf8_bytes(body_utf8).length(), 1024)
+  let full_bytes_arr : Array[Byte] = []
+  let phb = utf8_bytes(pad_hdr)
+  let bdy = utf8_bytes(body_utf8)
+  for i in 0..<phb.length() {
+    full_bytes_arr.push(phb[i])
+  }
+  for i in 0..<bdy.length() {
+    full_bytes_arr.push(bdy[i])
+  }
+  let full_bytes = Bytes::from_array(full_bytes_arr)
+  let oneshot = @lsp.FrameReader::new().push_bytes(full_bytes).unwrap()
+  assert_eq(oneshot, [body_utf8])
+  let r_drip = @lsp.FrameReader::new()
+  let drip_out : Array[String] = []
+  let mut idx : Int32 = 0
+  while idx < full_bytes.length() {
+    let end = if idx + 7 < full_bytes.length() {
+      idx + 7
+    } else {
+      full_bytes.length()
+    }
+    let slice = Bytes::from_array(
+      Array::makei(end - idx, fn(j) { full_bytes[idx + j] }),
+    )
+    let got = r_drip.push_bytes(slice).unwrap()
+    for g in got {
+      drip_out.push(g)
+    }
+    idx = end
+  }
+  assert_eq(drip_out, oneshot)
+  assert_false(r_drip.has_pending())
+
+  // 6. Oversized garbage chunk rejected without buffering full chunk
+  let r_junk = @lsp.FrameReader::new(max_header_bytes=32, max_frame_bytes=64)
+  assert_true(
+    r_junk.push_bytes(utf8_bytes(rt_repeat_str("Z", 10000)))
+    is Err(HeaderTooLarge(_)),
+  )
+  assert_false(r_junk.has_pending())
+}
+
+///|
+test "lsp redteam: Batch 1A references root confinement, zero out-of-root FS reads, multi-root, and 16 MiB cap" {
+  // 1. Strict zero out-of-root FS access (including /app vs /app2 prefix trap)
+  let base_mem = @modsys.MemoryFs::from_files([
+    ("/app/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+    ("/app/schema/s.cue", "package schema\n#Svc: { port: int }\n"),
+    (
+      "/app/svc/main.cue", "package svc\nimport \"example.com/app/schema\"\nx: schema.#Svc\n",
+    ),
+    ("/app2/cue.mod/module.cue", "module: \"example.com/app\"\n"),
+    (
+      "/app2/leak/leak.cue", "package leak\nimport \"example.com/app/schema\"\ny: schema.#Svc\n",
+    ),
+    ("/outside/cue.mod/module.cue", "module: \"example.com/outside\"\n"),
+    ("/outside/secret.cue", "package secret\ns: 1\n"),
+  ])
+  let base_fs = base_mem.to_module_fs()
+  let out_of_root_hits : Array[String] = []
+  let is_under_app = fn(p : String) -> Bool {
+    let np = @lsp.mod_normalize_path(p)
+    np == "/app" || np.has_prefix("/app/")
+  }
+  let counting_fs : @modsys.ModuleFs = {
+    read_file: fn(p, max_b) {
+      if !is_under_app(p) {
+        out_of_root_hits.push("read:" + p)
+      }
+      (base_fs.read_file)(p, max_b)
+    },
+    list_dir: fn(p, max_e) {
+      if !is_under_app(p) {
+        out_of_root_hits.push("list:" + p)
+      }
+      (base_fs.list_dir)(p, max_e)
+    },
+    path_kind: fn(p) {
+      if !is_under_app(p) {
+        out_of_root_hits.push("kind:" + p)
+      }
+      (base_fs.path_kind)(p)
+    },
+  }
+  let srv = @lsp.LspServer::new(fs=counting_fs, root_uri="file:///app")
+  init_server(srv, root_uri="file:///app")
+  let schema_uri = "file:///app/schema/s.cue"
+  let _ = did_open(srv, schema_uri, 1, "package schema\n#Svc: { port: int }\n")
+  let resp = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        10,
+        "textDocument/references",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(schema_uri))])),
+          ("position", lsp_pos(1, 1)),
+          (
+            "context",
+            @lsp.JsonValue::obj([("includeDeclaration", JBool(true))]),
+          ),
+        ]),
+      ),
+    )[0],
+  )
+  let locs = resp.get("result").unwrap().as_array().unwrap()
+  let uris = locs.map(fn(l) { l.get("uri").unwrap().as_string().unwrap() })
+  assert_true(uris.contains("file:///app/schema/s.cue"))
+  assert_true(uris.contains("file:///app/svc/main.cue"))
+  assert_false(uris.contains("file:///app2/leak/leak.cue"))
+  assert_eq(out_of_root_hits, [])
+
+  // 2. Multi-root workspace: target doc in root2 searches root2's module (not docs[0] in root1)
+  let mr_mem = @modsys.MemoryFs::from_files([
+    ("/ws1/cue.mod/module.cue", "module: \"example.com/one\"\n"),
+    ("/ws1/a/a.cue", "package a\n#X: int\n"),
+    ("/ws2/cue.mod/module.cue", "module: \"example.com/two\"\n"),
+    ("/ws2/schema/s.cue", "package schema\n#Item: { id: int }\n"),
+    (
+      "/ws2/app/use.cue", "package app\nimport \"example.com/two/schema\"\nv: schema.#Item\n",
+    ),
+  ])
+  let mr_srv = @lsp.LspServer::new(fs=mr_mem.to_module_fs())
+  let _ = mr_srv.handle_json(
+    make_req(
+      1,
+      "initialize",
+      @lsp.JsonValue::obj([
+        (
+          "workspaceFolders",
+          @lsp.JsonValue::JArray([
+            @lsp.JsonValue::obj([
+              ("uri", JString("file:///ws1")),
+              ("name", JString("ws1")),
+            ]),
+            @lsp.JsonValue::obj([
+              ("uri", JString("file:///ws2")),
+              ("name", JString("ws2")),
+            ]),
+          ]),
+        ),
+      ]),
+    ),
+  )
+  let _ = mr_srv.handle_json(
+    @lsp.JsonValue::obj([
+      ("jsonrpc", JString("2.0")),
+      ("method", JString("initialized")),
+      ("params", @lsp.JsonValue::obj([])),
+    ]).stringify(),
+  )
+  // Open ws1 doc FIRST, then ws2 doc SECOND, then query references on ws2 doc
+  let _ = did_open(mr_srv, "file:///ws1/a/a.cue", 1, "package a\n#X: int\n")
+  let ws2_schema_uri = "file:///ws2/schema/s.cue"
+  let _ = did_open(
+    mr_srv, ws2_schema_uri, 1, "package schema\n#Item: { id: int }\n",
+  )
+  let mr_resp = parse_json_ok(
+    mr_srv.handle_json(
+      make_req(
+        11,
+        "textDocument/references",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([("uri", JString(ws2_schema_uri))]),
+          ),
+          ("position", lsp_pos(1, 1)),
+          (
+            "context",
+            @lsp.JsonValue::obj([("includeDeclaration", JBool(true))]),
+          ),
+        ]),
+      ),
+    )[0],
+  )
+  let mr_uris = mr_resp
+    .get("result")
+    .unwrap()
+    .as_array()
+    .unwrap()
+    .map(fn(l) { l.get("uri").unwrap().as_string().unwrap() })
+  assert_true(mr_uris.contains("file:///ws2/schema/s.cue"))
+  assert_true(mr_uris.contains("file:///ws2/app/use.cue"))
+
+  // 3. Explicit mismatched root (target outside workspace_roots) never touches out-of-root sibling dirs
+  let ext_hits : Array[String] = []
+  let ext_mem = @modsys.MemoryFs::from_files([
+    ("/allowed/cue.mod/module.cue", "module: \"example.com/allowed\"\n"),
+    ("/other/cue.mod/module.cue", "module: \"example.com/other\"\n"),
+    ("/other/sub/a.cue", "package sub\n#Local: int\n"),
+    ("/other/sub/secret.txt", "top-secret"),
+    ("/other/sub/child/nested.cue", "package child\nc: 1\n"),
+    ("/other/sibling/b.cue", "package sibling\ns: 1\n"),
+  ])
+  let ext_base = ext_mem.to_module_fs()
+  let ext_fs : @modsys.ModuleFs = {
+    read_file: fn(p, max_b) {
+      let np = @lsp.mod_normalize_path(p)
+      if np.has_prefix("/other/sibling") ||
+        np == "/other/cue.mod/module.cue" ||
+        np == "/other/sub/secret.txt" ||
+        np.has_prefix("/other/sub/child") {
+        ext_hits.push("read:" + np)
+      }
+      (ext_base.read_file)(p, max_b)
+    },
+    list_dir: fn(p, max_e) {
+      let np = @lsp.mod_normalize_path(p)
+      if np == "/other" ||
+        np.has_prefix("/other/sibling") ||
+        np.has_prefix("/other/sub/child") {
+        ext_hits.push("list:" + np)
+      }
+      (ext_base.list_dir)(p, max_e)
+    },
+    path_kind: fn(p) {
+      let np = @lsp.mod_normalize_path(p)
+      if np == "/other/cue.mod" ||
+        np.has_prefix("/other/sibling") ||
+        np == "/other/sub/secret.txt" ||
+        np.has_prefix("/other/sub/child") {
+        ext_hits.push("kind:" + np)
+      }
+      (ext_base.path_kind)(p)
+    },
+  }
+  let ext_srv = @lsp.LspServer::new(fs=ext_fs, root_uri="file:///allowed")
+  init_server(ext_srv, root_uri="file:///allowed")
+  let ext_uri = "file:///other/sub/a.cue"
+  let _ = did_open(ext_srv, ext_uri, 1, "package sub\n#Local: int\n")
+  ext_hits.clear()
+  let ext_resp = parse_json_ok(
+    ext_srv.handle_json(
+      make_req(
+        12,
+        "textDocument/references",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(ext_uri))])),
+          ("position", lsp_pos(1, 1)),
+          (
+            "context",
+            @lsp.JsonValue::obj([("includeDeclaration", JBool(true))]),
+          ),
+        ]),
+      ),
+    )[0],
+  )
+  assert_true(ext_resp.get("result") is Some(_))
+  assert_eq(ext_hits, [])
+
+  // 4. Windows drive-case root confinement (C:/Work/App vs c:/work/app/schema/s.cue) (N3: assert cross-file ref!)
+  let win_mem = @modsys.MemoryFs::from_files([
+    ("C:/Work/App/cue.mod/module.cue", "module: \"example.com/win\"\n"),
+    ("C:/Work/App/schema/s.cue", "package schema\n#W: int\n"),
+    (
+      "C:/Work/App/app/u.cue", "package app\nimport \"example.com/win/schema\"\nw: schema.#W\n",
+    ),
+  ])
+  let win_base = win_mem.to_module_fs()
+  // Normalize lookup keys case-insensitively on drive paths to simulate Windows FS
+  let win_norm_key = fn(p : String) -> String {
+    let np = @lsp.mod_normalize_path(p)
+    if np.has_prefix("c:/work/app") {
+      "C:/Work/App" + np[11:].to_owned()
+    } else {
+      np
+    }
+  }
+  let win_fs : @modsys.ModuleFs = {
+    read_file: fn(p, max_b) { (win_base.read_file)(win_norm_key(p), max_b) },
+    list_dir: fn(p, max_e) { (win_base.list_dir)(win_norm_key(p), max_e) },
+    path_kind: fn(p) { (win_base.path_kind)(win_norm_key(p)) },
+  }
+  let win_srv = @lsp.LspServer::new(fs=win_fs, root_uri="file:///C:/Work/App")
+  init_server(win_srv, root_uri="file:///C:/Work/App")
+  let win_schema_uri = "file:///c:/work/app/schema/s.cue"
+  let _ = did_open(win_srv, win_schema_uri, 1, "package schema\n#W: int\n")
+  let win_incl = parse_json_ok(
+    win_srv.handle_json(
+      make_req(
+        13,
+        "textDocument/references",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([("uri", JString(win_schema_uri))]),
+          ),
+          ("position", lsp_pos(1, 1)),
+          (
+            "context",
+            @lsp.JsonValue::obj([("includeDeclaration", JBool(true))]),
+          ),
+        ]),
+      ),
+    )[0],
+  )
+  let win_incl_uris = win_incl
+    .get("result")
+    .unwrap()
+    .as_array()
+    .unwrap()
+    .map(fn(l) { l.get("uri").unwrap().as_string().unwrap() })
+  assert_eq(win_incl_uris.length(), 2)
+  assert_true(win_incl_uris.contains("file:///c:/work/app/schema/s.cue"))
+  assert_true(win_incl_uris.any(fn(u) { u.has_suffix("/app/u.cue") }))
+  let win_excl = parse_json_ok(
+    win_srv.handle_json(
+      make_req(
+        130,
+        "textDocument/references",
+        @lsp.JsonValue::obj([
+          (
+            "textDocument",
+            @lsp.JsonValue::obj([("uri", JString(win_schema_uri))]),
+          ),
+          ("position", lsp_pos(1, 1)),
+          (
+            "context",
+            @lsp.JsonValue::obj([("includeDeclaration", JBool(false))]),
+          ),
+        ]),
+      ),
+    )[0],
+  )
+  let win_excl_uris = win_excl
+    .get("result")
+    .unwrap()
+    .as_array()
+    .unwrap()
+    .map(fn(l) { l.get("uri").unwrap().as_string().unwrap() })
+  assert_eq(win_excl_uris.length(), 1)
+  assert_true(win_excl_uris[0].has_suffix("/app/u.cue"))
+
+  // 4b. Multi-root selector references (B2): different AND identical module prefixes, both open orders,
+  // with BOTH roots' `app/use.cue` open simultaneously so cross-root open docs cannot bleed across modules
+  for same_prefix in [false, true] {
+    let mod1 = if same_prefix {
+      "example.com/shared"
+    } else {
+      "example.com/one"
+    }
+    let mod2 = if same_prefix {
+      "example.com/shared"
+    } else {
+      "example.com/two"
+    }
+    let r1_use_src = "package app\nimport \"\{mod1}/schema\"\nv: schema.#Item\n"
+    let r2_use_src = "package app\nimport \"\{mod2}/schema\"\nv: schema.#Item\n"
+    let sel_mem = @modsys.MemoryFs::from_files([
+      ("/r1/cue.mod/module.cue", "module: \"\{mod1}\"\n"),
+      ("/r1/schema/s.cue", "package schema\n#Item: { wrong: string }\n"),
+      ("/r1/app/use.cue", r1_use_src),
+      ("/r2/cue.mod/module.cue", "module: \"\{mod2}\"\n"),
+      ("/r2/schema/s.cue", "package schema\n#Item: { id: int }\n"),
+      ("/r2/app/use.cue", r2_use_src),
+    ])
+    for r1_first in [true, false] {
+      let sel_srv = @lsp.LspServer::new(fs=sel_mem.to_module_fs())
+      let _ = sel_srv.handle_json(
+        make_req(
+          1,
+          "initialize",
+          @lsp.JsonValue::obj([
+            (
+              "workspaceFolders",
+              @lsp.JsonValue::JArray([
+                @lsp.JsonValue::obj([
+                  ("uri", JString("file:///r1")),
+                  ("name", JString("r1")),
+                ]),
+                @lsp.JsonValue::obj([
+                  ("uri", JString("file:///r2")),
+                  ("name", JString("r2")),
+                ]),
+              ]),
+            ),
+          ]),
+        ),
+      )
+      let _ = sel_srv.handle_json(
+        @lsp.JsonValue::obj([
+          ("jsonrpc", JString("2.0")),
+          ("method", JString("initialized")),
+          ("params", @lsp.JsonValue::obj([])),
+        ]).stringify(),
+      )
+      let r1_use_uri = "file:///r1/app/use.cue"
+      let r2_use_uri = "file:///r2/app/use.cue"
+      if r1_first {
+        let _ = did_open(sel_srv, r1_use_uri, 1, r1_use_src)
+        let _ = did_open(sel_srv, r2_use_uri, 1, r2_use_src)
+      } else {
+        let _ = did_open(sel_srv, r2_use_uri, 1, r2_use_src)
+        let _ = did_open(sel_srv, r1_use_uri, 1, r1_use_src)
+      }
+      // Query references on `#Item` inside `/r2/app/use.cue` (includeDeclaration = true -> exact 2 in /r2)
+      let sel_incl = parse_json_ok(
+        sel_srv.handle_json(
+          make_req(
+            131,
+            "textDocument/references",
+            @lsp.JsonValue::obj([
+              (
+                "textDocument",
+                @lsp.JsonValue::obj([("uri", JString(r2_use_uri))]),
+              ),
+              ("position", lsp_pos(2, 11)),
+              (
+                "context",
+                @lsp.JsonValue::obj([("includeDeclaration", JBool(true))]),
+              ),
+            ]),
+          ),
+        )[0],
+      )
+      let incl_uris = sel_incl
+        .get("result")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .map(fn(l) { l.get("uri").unwrap().as_string().unwrap() })
+      assert_eq(incl_uris.length(), 2)
+      assert_true(incl_uris.contains("file:///r2/schema/s.cue"))
+      assert_true(incl_uris.contains("file:///r2/app/use.cue"))
+      assert_false(incl_uris.any(fn(u) { u.has_prefix("file:///r1/") }))
+
+      // Query with includeDeclaration = false -> exact 1 in /r2, zero /r1
+      let sel_excl = parse_json_ok(
+        sel_srv.handle_json(
+          make_req(
+            132,
+            "textDocument/references",
+            @lsp.JsonValue::obj([
+              (
+                "textDocument",
+                @lsp.JsonValue::obj([("uri", JString(r2_use_uri))]),
+              ),
+              ("position", lsp_pos(2, 11)),
+              (
+                "context",
+                @lsp.JsonValue::obj([("includeDeclaration", JBool(false))]),
+              ),
+            ]),
+          ),
+        )[0],
+      )
+      let excl_uris = sel_excl
+        .get("result")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .map(fn(l) { l.get("uri").unwrap().as_string().unwrap() })
+      assert_eq(excl_uris.length(), 1)
+      assert_eq(excl_uris[0], "file:///r2/app/use.cue")
+    }
+  }
+
+  // 4c. Nested `cue.mod` parity between open and closed files (B4):
+  // (i) Subdir with `cue.mod/pkg/` only (no `module.cue`) stays in parent module -> returned whether open or closed
+  // (ii) Genuine nested module (`cue.mod/module.cue`, even same module prefix) -> excluded whether open or closed
+  let nest_use_ok_src = "package app\nimport \"example.com/parent/schema\"\nv: schema.#Item\n"
+  let nest_submod_src = "package sub\nimport \"example.com/parent/schema\"\nv: schema.#Item\n"
+  let nest_schema_src = "package schema\n#Item: { id: int }\n"
+  let nest_mem = @modsys.MemoryFs::from_files([
+    ("/nws/cue.mod/module.cue", "module: \"example.com/parent\"\n"),
+    ("/nws/schema/s.cue", nest_schema_src),
+    ("/nws/app/cue.mod/pkg/placeholder.txt", "not a module manifest"),
+    ("/nws/app/use.cue", nest_use_ok_src),
+    ("/nws/submod/cue.mod/module.cue", "module: \"example.com/parent\"\n"),
+    ("/nws/submod/use.cue", nest_submod_src),
+  ])
+  for open_consumers in [false, true] {
+    let n_srv = @lsp.LspServer::new(
+      fs=nest_mem.to_module_fs(),
+      root_uri="file:///nws",
+    )
+    init_server(n_srv, root_uri="file:///nws")
+    let n_schema_uri = "file:///nws/schema/s.cue"
+    let _ = did_open(n_srv, n_schema_uri, 1, nest_schema_src)
+    if open_consumers {
+      let _ = did_open(n_srv, "file:///nws/app/use.cue", 1, nest_use_ok_src)
+      let _ = did_open(n_srv, "file:///nws/submod/use.cue", 1, nest_submod_src)
+    }
+    let n_resp = parse_json_ok(
+      n_srv.handle_json(
+        make_req(
+          133,
+          "textDocument/references",
+          @lsp.JsonValue::obj([
+            (
+              "textDocument",
+              @lsp.JsonValue::obj([("uri", JString(n_schema_uri))]),
+            ),
+            ("position", lsp_pos(1, 1)),
+            (
+              "context",
+              @lsp.JsonValue::obj([("includeDeclaration", JBool(true))]),
+            ),
+          ]),
+        ),
+      )[0],
+    )
+    let n_uris = n_resp
+      .get("result")
+      .unwrap()
+      .as_array()
+      .unwrap()
+      .map(fn(l) { l.get("uri").unwrap().as_string().unwrap() })
+    assert_eq(n_uris.length(), 2)
+    assert_true(n_uris.contains("file:///nws/schema/s.cue"))
+    assert_true(n_uris.contains("file:///nws/app/use.cue"))
+    assert_false(n_uris.contains("file:///nws/submod/use.cue"))
+  }
+
+  // 5a. >16 MiB cumulative workspace budget during post-analysis scan triggers -32803 and stops reading immediately
+  let big_pad = rt_repeat_str("a", 950000)
+  let big_content = "package p\n// " + big_pad + "\nv: 1\n"
+  let read_count : Ref[Int32] = { val: 0, }
+  let read_bytes_total : Ref[Int64] = { val: 0L, }
+  let big_files : Array[(String, String)] = [
+    ("/big/cue.mod/module.cue", "module: \"example.com/big\"\n"),
+    ("/big/schema/s.cue", "package schema\n#Big: int\n"),
+  ]
+  for i in 0..<40 {
+    big_files.push(("/big/p\{i}/f.cue", big_content))
+  }
+  let big_mem = @modsys.MemoryFs::from_files(big_files)
+  let big_base = big_mem.to_module_fs()
+  let big_fs : @modsys.ModuleFs = {
+    read_file: fn(p, max_b) {
+      read_count.val += 1
+      let r = (big_base.read_file)(p, max_b)
+      match r {
+        Ok(s) => read_bytes_total.val += s.length().to_int64()
+        Err(_) => ()
+      }
+      r
+    },
+    list_dir: big_base.list_dir,
+    path_kind: big_base.path_kind,
+  }
+  let big_srv = @lsp.LspServer::new(fs=big_fs, root_uri="file:///big")
+  init_server(big_srv, root_uri="file:///big")
+  let big_uri = "file:///big/schema/s.cue"
+  let _ = did_open(big_srv, big_uri, 1, "package schema\n#Big: int\n")
+  read_count.val = 0
+  read_bytes_total.val = 0L
+  let big_resp = parse_json_ok(
+    big_srv.handle_json(
+      make_req(
+        14,
+        "textDocument/references",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(big_uri))])),
+          ("position", lsp_pos(1, 1)),
+          (
+            "context",
+            @lsp.JsonValue::obj([("includeDeclaration", JBool(true))]),
+          ),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    big_resp.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32803)),
+  )
+  assert_true(read_count.val <= 22)
+  assert_true(read_bytes_total.val <= 17L * 1024L * 1024L)
+
+  // 5b. B1: Budget exhaustion DURING analyze_document + build_dep_parsed_units (multi-dep request)
+  let dep_pad = rt_repeat_str("d", 900000)
+  let dep_files : Array[(String, String)] = [
+    ("/depbig/cue.mod/module.cue", "module: \"example.com/depbig\"\n"),
+  ]
+  let imp_buf = StringBuilder()
+  imp_buf.write_string("package app\nimport (\n")
+  for i in 0..<22 {
+    dep_files.push(
+      ("/depbig/d\{i}/f.cue", "package d\{i}\n// " + dep_pad + "\n#T: int\n"),
+    )
+    imp_buf.write_string("\t\"example.com/depbig/d\{i}\"\n")
+  }
+  imp_buf.write_string(")\n#Local: int\n")
+  for i in 0..<22 {
+    imp_buf.write_string("u\{i}: d\{i}.#T\n")
+  }
+  let dep_app_src = imp_buf.to_string()
+  dep_files.push(("/depbig/app/main.cue", dep_app_src))
+  let dep_mem = @modsys.MemoryFs::from_files(dep_files)
+  let dep_base = dep_mem.to_module_fs()
+  let dep_read_bytes : Ref[Int64] = { val: 0L, }
+  let dep_fs : @modsys.ModuleFs = {
+    read_file: fn(p, max_b) {
+      let r = (dep_base.read_file)(p, max_b)
+      match r {
+        Ok(s) => dep_read_bytes.val += s.length().to_int64()
+        Err(_) => ()
+      }
+      r
+    },
+    list_dir: dep_base.list_dir,
+    path_kind: dep_base.path_kind,
+  }
+  let dep_srv = @lsp.LspServer::new(fs=dep_fs, root_uri="file:///depbig")
+  init_server(dep_srv, root_uri="file:///depbig")
+  let dep_app_uri = "file:///depbig/app/main.cue"
+  let _ = did_open(dep_srv, dep_app_uri, 1, dep_app_src)
+  dep_read_bytes.val = 0L
+  let dep_resp = parse_json_ok(
+    dep_srv.handle_json(
+      make_req(
+        15,
+        "textDocument/references",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(dep_app_uri))])),
+          ("position", lsp_pos(25, 1)),
+          (
+            "context",
+            @lsp.JsonValue::obj([("includeDeclaration", JBool(true))]),
+          ),
+        ]),
+      ),
+    )[0],
+  )
+  assert_eq(
+    dep_resp.get("error").unwrap().get("code"),
+    Some(@lsp.JsonValue::int(-32803)),
+  )
+  // Full request (analyze_document + build_dep_parsed_units + scan) strictly bounded to <= 16 MiB + 1 file
+  assert_true(dep_read_bytes.val <= 17L * 1024L * 1024L)
+}
+
+///|
+test "lsp redteam: Batch 1A doc-comment indexing equivalence and dense file linear behavior" {
+  let src =
+    #|package docs
+    #|
+    #|// Line one
+    #|// Line two
+    #|top: 1 // trailing comment not standalone
+    #|
+    #|// Separated by blank line
+    #|
+    #|// Attached to nested
+    #|outer: {
+    #|	// Inner field doc
+    #|	inner: 2
+    #|	// Let binding doc
+    #|	let helper = 3
+    #|	use: helper
+    #|}
+  let srv = @lsp.LspServer::new()
+  init_server(srv)
+  let uri = "file:///docs.cue"
+  let _ = did_open(srv, uri, 1, src)
+  let hover_at = fn(line : Int32, ch : Int32) -> String raise Error {
+    let r = parse_json_ok(
+      srv.handle_json(
+        make_req(
+          20,
+          "textDocument/hover",
+          @lsp.JsonValue::obj([
+            ("textDocument", @lsp.JsonValue::obj([("uri", JString(uri))])),
+            ("position", lsp_pos(line, ch)),
+          ]),
+        ),
+      )[0],
+    )
+    r
+    .get("result")
+    .unwrap()
+    .get("contents")
+    .unwrap()
+    .get("value")
+    .unwrap()
+    .as_string()
+    .unwrap()
+  }
+  let h_top = hover_at(4, 1)
+  assert_true(h_top.contains("Line one\nLine two"))
+  assert_false(h_top.contains("trailing comment"))
+  let h_outer = hover_at(9, 1)
+  assert_true(h_outer.contains("Attached to nested"))
+  assert_false(h_outer.contains("Separated by blank line"))
+  let h_inner = hover_at(11, 2)
+  assert_true(h_inner.contains("Inner field doc"))
+  let h_let = hover_at(14, 7)
+  assert_true(h_let.contains("Let binding doc"))
+
+  // Multi-file same-package same-line-number isolation (comments in file A do not bleed into file B)
+  let mf_mem = @modsys.MemoryFs::from_files([
+    ("/mf/cue.mod/module.cue", "module: \"example.com/mf\"\n"),
+    ("/mf/p/a.cue", "package p\n// Alpha doc\nalpha: 1\n"),
+    ("/mf/p/b.cue", "package p\n// Beta doc\nbeta: 2\n"),
+  ])
+  let mf_srv = @lsp.LspServer::new(
+    fs=mf_mem.to_module_fs(),
+    root_uri="file:///mf",
+  )
+  init_server(mf_srv, root_uri="file:///mf")
+  let _ = did_open(
+    mf_srv, "file:///mf/p/a.cue", 1, "package p\n// Alpha doc\nalpha: 1\n",
+  )
+  let _ = did_open(
+    mf_srv, "file:///mf/p/b.cue", 1, "package p\n// Beta doc\nbeta: 2\n",
+  )
+  let ha = parse_json_ok(
+      mf_srv.handle_json(
+        make_req(
+          22,
+          "textDocument/hover",
+          @lsp.JsonValue::obj([
+            (
+              "textDocument",
+              @lsp.JsonValue::obj([("uri", JString("file:///mf/p/a.cue"))]),
+            ),
+            ("position", lsp_pos(2, 1)),
+          ]),
+        ),
+      )[0],
+    )
+    .get("result")
+    .unwrap()
+    .get("contents")
+    .unwrap()
+    .get("value")
+    .unwrap()
+    .as_string()
+    .unwrap()
+  let hb = parse_json_ok(
+      mf_srv.handle_json(
+        make_req(
+          23,
+          "textDocument/hover",
+          @lsp.JsonValue::obj([
+            (
+              "textDocument",
+              @lsp.JsonValue::obj([("uri", JString("file:///mf/p/b.cue"))]),
+            ),
+            ("position", lsp_pos(2, 1)),
+          ]),
+        ),
+      )[0],
+    )
+    .get("result")
+    .unwrap()
+    .get("contents")
+    .unwrap()
+    .get("value")
+    .unwrap()
+    .as_string()
+    .unwrap()
+  assert_true(ha.contains("Alpha doc"))
+  assert_false(ha.contains("Beta doc"))
+  assert_true(hb.contains("Beta doc"))
+  assert_false(hb.contains("Alpha doc"))
+
+  // Dense file: 1500 standalone comments + 1500 fields (would be 2.25M scans under O(N^2))
+  let dense = StringBuilder()
+  dense.write_string("package dense\n")
+  for i in 0..<1500 {
+    dense.write_string("// doc_\{i}\nf_\{i}: \{i}\n")
+  }
+  let dense_uri = "file:///dense.cue"
+  let _ = did_open(srv, dense_uri, 1, dense.to_string())
+  let h_last = parse_json_ok(
+    srv.handle_json(
+      make_req(
+        21,
+        "textDocument/hover",
+        @lsp.JsonValue::obj([
+          ("textDocument", @lsp.JsonValue::obj([("uri", JString(dense_uri))])),
+          ("position", lsp_pos(3000, 1)),
+        ]),
+      ),
+    )[0],
+  )
+  let last_md = h_last
+    .get("result")
+    .unwrap()
+    .get("contents")
+    .unwrap()
+    .get("value")
+    .unwrap()
+    .as_string()
+    .unwrap()
+  assert_true(last_md.contains("doc_1499"))
 }

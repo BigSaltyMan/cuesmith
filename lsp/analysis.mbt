@@ -2639,16 +2639,21 @@ fn build_code_line_set(tokens : Array[@syntax.Token]) -> Map[Int32, Bool] {
 }
 
 ///|
-/// Extracts contiguous standalone `//` doc comments immediately preceding
-/// `decl_start_line` (1-based).
-fn extract_leading_doc_comment(
+/// Per-unit standalone `//` comment index with memoized lookup per
+/// `decl_start_line` so multiple declarations on the same physical line
+/// (e.g. `a: 1, b: 2, ...` below a large comment block) never re-scan or
+/// re-join the block.
+priv struct DocCommentIndex {
+  by_line : Map[Int32, String]
+  cache : Map[Int32, String]
+  mut compute_count : Int32
+}
+
+///|
+fn DocCommentIndex::new(
   comments : Array[@syntax.Comment],
   code_lines : Map[Int32, Bool],
-  decl_start_line : Int32,
-) -> String {
-  if decl_start_line <= 1 || comments.is_empty() {
-    return ""
-  }
+) -> DocCommentIndex {
   let by_line : Map[Int32, String] = Map([])
   for c in comments {
     let ln = c.span.start.line
@@ -2656,10 +2661,28 @@ fn extract_leading_doc_comment(
       by_line.set(ln, strip_comment_prefix(c.text))
     }
   }
+  { by_line, cache: Map([]), compute_count: 0, }
+}
+
+///|
+fn DocCommentIndex::leading_for_line(
+  self : DocCommentIndex,
+  decl_start_line : Int32,
+) -> String {
+  if decl_start_line <= 1 || self.by_line.is_empty() {
+    return ""
+  }
+  match self.cache.get(decl_start_line) {
+    Some(cached) => return cached
+    None => ()
+  }
+  if self.compute_count < 2147483647 {
+    self.compute_count += 1
+  }
   let collected : Array[String] = []
   let mut cur = decl_start_line - 1
   while cur >= 1 {
-    match by_line.get(cur) {
+    match self.by_line.get(cur) {
       Some(line_text) => {
         collected.push(line_text)
         cur -= 1
@@ -2667,16 +2690,19 @@ fn extract_leading_doc_comment(
       None => break
     }
   }
-  if collected.is_empty() {
-    return ""
+  let result = if collected.is_empty() {
+    ""
+  } else {
+    let ordered : Array[String] = []
+    let mut i = collected.length() - 1
+    while i >= 0 {
+      ordered.push(collected[i])
+      i -= 1
+    }
+    ordered.join("\n")
   }
-  let ordered : Array[String] = []
-  let mut i = collected.length() - 1
-  while i >= 0 {
-    ordered.push(collected[i])
-    i -= 1
-  }
-  ordered.join("\n")
+  self.cache.set(decl_start_line, result)
+  result
 }
 
 ///|
@@ -3179,6 +3205,7 @@ fn build_dep_parsed_units(
   deps : Array[@eval.PackageUnit],
   overlay_fs : @modsys.ModuleFs,
   docs : Array[OpenDoc],
+  target_norm_path : String,
   limits : @eval.EvalLimits,
 ) -> Array[(String, String, Array[ParsedDocUnit])] {
   let out : Array[(String, String, Array[ParsedDocUnit])] = []
@@ -3186,16 +3213,11 @@ fn build_dep_parsed_units(
     ..@modsys.ModLimits::default(),
     eval_limits: limits,
   }
-  let mut manifest : @modsys.ModuleManifest? = None
-  for doc in docs {
-    let dir = mod_parent_dir(doc.norm_path).unwrap_or(".")
-    match @modsys.load_module_manifest(overlay_fs, dir, limits=mod_limits) {
-      Ok(Some(m)) => {
-        manifest = Some(m)
-        break
-      }
-      _ => ()
-    }
+  let target_dir = mod_parent_dir(target_norm_path).unwrap_or(".")
+  let manifest : @modsys.ModuleManifest? = match
+    @modsys.load_module_manifest(overlay_fs, target_dir, limits=mod_limits) {
+    Ok(Some(m)) => Some(m)
+    _ => None
   }
   for dep in deps {
     let units : Array[ParsedDocUnit] = []
@@ -3447,7 +3469,11 @@ pub fn analyze_document(
         Err(_) => []
       }
       let dep_units = build_dep_parsed_units(
-        fallback_deps, overlay_fs, docs, limits,
+        fallback_deps,
+        overlay_fs,
+        docs,
+        target_doc.norm_path,
+        limits,
       )
       return {
         target_unit: None,
@@ -3593,7 +3619,13 @@ pub fn analyze_document(
     }
     v
   }
-  let dep_units = build_dep_parsed_units(deps, overlay_fs, docs, limits)
+  let dep_units = build_dep_parsed_units(
+    deps,
+    overlay_fs,
+    docs,
+    target_doc.norm_path,
+    limits,
+  )
   let diagnostics_by_uri : Array[(String, Array[LspDiagnostic])] = []
   for k, v in diag_map {
     diagnostics_by_uri.push((k, v))
@@ -3799,18 +3831,20 @@ priv struct AstDeclInfo {
 ///|
 fn collect_decls_in_expr(
   unit : ParsedDocUnit,
+  doc_comments : DocCommentIndex,
   prefix : Array[String],
   expr : @syntax.Expr,
   out : Array[AstDeclInfo],
 ) -> Unit {
   match expr {
-    Struct(decls, _) => collect_decls_in_list(unit, prefix, decls, out)
+    Struct(decls, _) =>
+      collect_decls_in_list(unit, doc_comments, prefix, decls, out)
     Binary(_, l, r, _) => {
-      collect_decls_in_expr(unit, prefix, l, out)
-      collect_decls_in_expr(unit, prefix, r, out)
+      collect_decls_in_expr(unit, doc_comments, prefix, l, out)
+      collect_decls_in_expr(unit, doc_comments, prefix, r, out)
     }
     Paren(inner, _) | Unary(_, inner, _) | Alias(_, inner, _) =>
-      collect_decls_in_expr(unit, prefix, inner, out)
+      collect_decls_in_expr(unit, doc_comments, prefix, inner, out)
     _ => ()
   }
 }
@@ -3818,6 +3852,7 @@ fn collect_decls_in_expr(
 ///|
 fn collect_decls_in_list(
   unit : ParsedDocUnit,
+  doc_comments : DocCommentIndex,
   prefix : Array[String],
   decls : Array[@syntax.Decl],
   out : Array[AstDeclInfo],
@@ -3825,11 +3860,7 @@ fn collect_decls_in_list(
   for decl in decls {
     match decl {
       Field(labels, expr, _, decl_span) => {
-        let doc_comment = extract_leading_doc_comment(
-          unit.comments,
-          unit.code_lines,
-          decl_span.start.line,
-        )
+        let doc_comment = doc_comments.leading_for_line(decl_span.start.line)
         let cur_path = prefix.copy()
         let mut all_static = true
         for i, fl in labels {
@@ -3855,15 +3886,11 @@ fn collect_decls_in_list(
           }
         }
         if all_static {
-          collect_decls_in_expr(unit, cur_path, expr, out)
+          collect_decls_in_expr(unit, doc_comments, cur_path, expr, out)
         }
       }
       Let(name, expr, decl_span) => {
-        let doc_comment = extract_leading_doc_comment(
-          unit.comments,
-          unit.code_lines,
-          decl_span.start.line,
-        )
+        let doc_comment = doc_comments.leading_for_line(decl_span.start.line)
         let p = prefix.copy()
         p.push(name)
         out.push({
@@ -3876,11 +3903,12 @@ fn collect_decls_in_list(
           label_span: decl_span,
           doc_comment,
         })
-        collect_decls_in_expr(unit, p, expr, out)
+        collect_decls_in_expr(unit, doc_comments, p, expr, out)
       }
-      Embed(expr, _, _) => collect_decls_in_expr(unit, prefix, expr, out)
+      Embed(expr, _, _) =>
+        collect_decls_in_expr(unit, doc_comments, prefix, expr, out)
       Comprehension(_, body, _) =>
-        collect_decls_in_list(unit, prefix, body, out)
+        collect_decls_in_list(unit, doc_comments, prefix, body, out)
       Ellipsis(_) | Attribute(_) => ()
     }
   }
@@ -3890,7 +3918,8 @@ fn collect_decls_in_list(
 fn collect_package_decls(units : Array[ParsedDocUnit]) -> Array[AstDeclInfo] {
   let out : Array[AstDeclInfo] = []
   for u in units {
-    collect_decls_in_list(u, [], u.ast.decls, out)
+    let doc_comments = DocCommentIndex::new(u.comments, u.code_lines)
+    collect_decls_in_list(u, doc_comments, [], u.ast.decls, out)
   }
   out
 }
@@ -4870,49 +4899,367 @@ fn module_package_identity_of(
 }
 
 ///|
-/// Collects all workspace CUE files (open docs + disk files under module root)
-/// for cross-package `references`.
-fn collect_workspace_units(
-  docs : Array[OpenDoc],
+fn normalize_workspace_roots(workspace_roots : Array[String]) -> Array[String] {
+  let eff : Array[String] = []
+  for r in workspace_roots {
+    let nr = mod_normalize_path(r)
+    if !nr.is_empty() && !eff.contains(nr) {
+      eff.push(nr)
+    }
+  }
+  eff
+}
+
+///|
+/// Shared request-lifetime budget for `textDocument/references`, tracking
+/// real disk read work across pre-analysis (`analyze_document` +
+/// `build_dep_parsed_units`) and workspace BFS scanning, plus deduplicated
+/// accepted source bytes. `exhausted` is sticky so callers fail closed
+/// (`-32803`) even if an inner `@modsys` call swallows an I/O error.
+priv struct RefRequestBudget {
+  total_budget : Int64
+  per_file_max : Int32
+  mut read_work_bytes : Int64
+  mut accepted_bytes : Int64
+  accepted_paths : Map[String, Bool]
+  mut exhausted : Bool
+}
+
+///|
+fn RefRequestBudget::new(limits : @eval.EvalLimits) -> RefRequestBudget {
+  let per_file_max : Int32 = if limits.max_source_bytes <= 0 {
+    0
+  } else {
+    limits.max_source_bytes
+  }
+  {
+    total_budget: adv_effective_total_budget(limits),
+    per_file_max,
+    read_work_bytes: 0L,
+    accepted_bytes: 0L,
+    accepted_paths: Map([]),
+    exhausted: false,
+  }
+}
+
+///|
+fn RefRequestBudget::accept_unit(
+  self : RefRequestBudget,
+  norm_path : String,
+  source : String,
+) -> Bool {
+  let norm = mod_normalize_path(norm_path)
+  if self.accepted_paths.contains(norm) {
+    return true
+  }
+  let u8 = adv_utf8_byte_len(source).to_int64()
+  if u8 > self.per_file_max.to_int64() ||
+    self.accepted_bytes + u8 > self.total_budget {
+    self.exhausted = true
+    return false
+  }
+  self.accepted_bytes += u8
+  self.accepted_paths.set(norm, true)
+  true
+}
+
+///|
+fn path_base_name(norm_path : String) -> String {
+  let (_, segs) = adv_split_segments(norm_path)
+  if segs.is_empty() {
+    norm_path
+  } else {
+    segs[segs.length() - 1]
+  }
+}
+
+///|
+/// Single-layer FS wrapper for `textDocument/references` enforcing both:
+/// 1. Strict `workspace_roots` confinement (when roots are empty, preserves
+///    standalone mode; when target is outside explicit roots, restricts
+///    `list_dir` to `target_dir` only and `read_file`/`path_kind` to
+///    `target_norm` and same-dir `.cue` sibling files, never child subdirs or
+///    non-CUE files);
+/// 2. Request-wide `read_work_bytes` accounting against `budget.total_budget`
+///    across `analyze_document`, `build_dep_parsed_units`, and workspace BFS.
+fn wrap_backing_fs_for_refs(
   backing_fs : @modsys.ModuleFs?,
+  workspace_roots : Array[String],
+  target_norm_path : String,
+  budget : RefRequestBudget,
+) -> @modsys.ModuleFs? {
+  let fs = match backing_fs {
+    Some(f) => f
+    None => return None
+  }
+  let eff_roots = normalize_workspace_roots(workspace_roots)
+  let has_roots = !eff_roots.is_empty()
+  let target_norm = mod_normalize_path(target_norm_path)
+  let target_dir = mod_parent_dir(target_norm).unwrap_or(".")
+  let target_in_roots = !has_roots ||
+    is_in_explicit_workspace(target_norm, eff_roots)
+  let is_same_dir_cue = fn(norm : String) -> Bool {
+    match mod_parent_dir(norm) {
+      Some(pd) =>
+        pd == target_dir && adv_is_cue_file_entry(path_base_name(norm))
+      None => false
+    }
+  }
+  let allow_read = fn(raw_path : String) -> Bool {
+    if !has_roots {
+      return true
+    }
+    let norm = mod_normalize_path(raw_path)
+    if is_in_explicit_workspace(norm, eff_roots) {
+      return true
+    }
+    if !target_in_roots {
+      return norm == target_norm || is_same_dir_cue(norm)
+    }
+    false
+  }
+  let allow_list = fn(raw_path : String) -> Bool {
+    if !has_roots {
+      return true
+    }
+    let norm = mod_normalize_path(raw_path)
+    if is_in_explicit_workspace(norm, eff_roots) {
+      return true
+    }
+    if !target_in_roots {
+      return norm == target_dir
+    }
+    false
+  }
+  let allow_kind = fn(raw_path : String) -> Bool {
+    if !has_roots {
+      return true
+    }
+    let norm = mod_normalize_path(raw_path)
+    if is_in_explicit_workspace(norm, eff_roots) {
+      return true
+    }
+    if !target_in_roots {
+      return norm == target_norm || norm == target_dir || is_same_dir_cue(norm)
+    }
+    false
+  }
+  Some({
+    read_file: fn(path, max_bytes) {
+      if !allow_read(path) {
+        return Err(
+          PathEscape("path outside authorized workspace roots: '\{path}'"),
+        )
+      }
+      if budget.exhausted {
+        return Err(
+          TooLarge(
+            clamp_i64_to_i32(budget.read_work_bytes),
+            clamp_i64_to_i32(budget.total_budget),
+          ),
+        )
+      }
+      let rem_work = budget.total_budget - budget.read_work_bytes
+      if rem_work <= 0L {
+        budget.exhausted = true
+        return Err(
+          TooLarge(
+            clamp_i64_to_i32(budget.read_work_bytes),
+            clamp_i64_to_i32(budget.total_budget),
+          ),
+        )
+      }
+      let eff_max : Int32 = if max_bytes <= 0 {
+        max_bytes
+      } else {
+        let cap_i64 = if rem_work + 1L < max_bytes.to_int64() {
+          rem_work + 1L
+        } else {
+          max_bytes.to_int64()
+        }
+        clamp_i64_to_i32(cap_i64)
+      }
+      match (fs.read_file)(path, eff_max) {
+        Ok(src) => {
+          let u8 = adv_utf8_byte_len(src).to_int64()
+          budget.read_work_bytes += u8
+          if budget.read_work_bytes > budget.total_budget {
+            budget.exhausted = true
+            Err(
+              TooLarge(
+                clamp_i64_to_i32(budget.read_work_bytes),
+                clamp_i64_to_i32(budget.total_budget),
+              ),
+            )
+          } else {
+            Ok(src)
+          }
+        }
+        Err(TooLarge(a, b)) => {
+          let charge = if eff_max > 0 { eff_max.to_int64() } else { 0L }
+          budget.read_work_bytes += charge
+          if eff_max < max_bytes ||
+            budget.read_work_bytes >= budget.total_budget {
+            budget.exhausted = true
+          }
+          Err(TooLarge(a, b))
+        }
+        Err(NotFound(m)) => Err(NotFound(m))
+        Err(other) => {
+          let charge = if eff_max > 0 { eff_max.to_int64() } else { 0L }
+          budget.read_work_bytes += charge
+          if budget.read_work_bytes >= budget.total_budget {
+            budget.exhausted = true
+          }
+          Err(other)
+        }
+      }
+    },
+    list_dir: fn(path, max_entries) {
+      if !allow_list(path) {
+        return Err(
+          PathEscape("path outside authorized workspace roots: '\{path}'"),
+        )
+      }
+      (fs.list_dir)(path, max_entries)
+    },
+    path_kind: fn(path) {
+      if allow_kind(path) {
+        (fs.path_kind)(path)
+      } else {
+        Ok(Missing)
+      }
+    },
+  })
+}
+
+///|
+/// Collects all workspace CUE files (open docs + disk files under target's
+/// enclosing module root) for cross-package `references`, strictly sharing the
+/// request-wide `RefRequestBudget` and already-confined `budgeted_fs`.
+fn collect_workspace_units_bounded(
+  target_doc : OpenDoc,
+  docs : Array[OpenDoc],
+  budgeted_fs : @modsys.ModuleFs?,
   analyzed : AnalyzedPackage,
+  workspace_roots : Array[String],
   limits : @eval.EvalLimits,
-) -> Array[ParsedDocUnit] {
+  budget : RefRequestBudget,
+) -> (Array[ParsedDocUnit], Bool) {
+  if budget.exhausted {
+    return ([], true)
+  }
+  let eff_roots = normalize_workspace_roots(workspace_roots)
+  let target_dir = mod_parent_dir(target_doc.norm_path).unwrap_or(".")
+  let target_in_roots = eff_roots.is_empty() ||
+    is_in_explicit_workspace(target_doc.norm_path, eff_roots)
   let seen_norm : Map[String, Bool] = Map([])
   let out : Array[ParsedDocUnit] = []
+  let mut truncated = false
+
+  // Charge deduplicated accepted bytes for pkg_units AND dep_units from pre-analysis
   for pu in analyzed.pkg_units {
-    if !seen_norm.contains(pu.norm_path) {
-      seen_norm.set(pu.norm_path, true)
+    let norm = mod_normalize_path(pu.norm_path)
+    if !budget.accept_unit(norm, pu.source) {
+      truncated = true
+      break
+    }
+    if !seen_norm.contains(norm) {
+      seen_norm.set(norm, true)
       out.push(pu)
     }
   }
-  for doc in docs {
-    if !seen_norm.contains(doc.norm_path) {
-      match build_parsed_doc_unit(doc.uri, doc.norm_path, doc.text) {
-        Ok(pu) => {
-          seen_norm.set(doc.norm_path, true)
-          out.push(pu)
+  if !truncated {
+    for dep_entry in analyzed.dep_units {
+      for du in dep_entry.2 {
+        let norm = mod_normalize_path(du.norm_path)
+        if !budget.accept_unit(norm, du.source) {
+          truncated = true
+          break
         }
-        Err(_) => ()
+      }
+      if truncated {
+        break
       }
     }
   }
-  let overlay_fs = build_overlay_fs(docs, backing_fs)
+  if truncated || budget.exhausted {
+    return (out, true)
+  }
+
+  let overlay_fs = build_overlay_fs(docs, budgeted_fs)
   let mod_limits : @modsys.ModLimits = {
     ..@modsys.ModLimits::default(),
     eval_limits: limits,
   }
-  let mut mod_root : String? = None
-  for doc in docs {
-    let dir = mod_parent_dir(doc.norm_path).unwrap_or(".")
-    match @modsys.find_module_root(overlay_fs, dir) {
-      Ok(Some(r)) => {
-        mod_root = Some(r)
-        break
+  let dir_mod_root_cache : Map[String, String?] = Map([])
+  let cached_module_root = fn(dir : String) -> String? {
+    let nd = mod_normalize_path(dir)
+    match dir_mod_root_cache.get(nd) {
+      Some(cached) => cached
+      None => {
+        let found : String? = match @modsys.find_module_root(overlay_fs, nd) {
+          Ok(Some(r)) => {
+            let nr = mod_normalize_path(r)
+            if eff_roots.is_empty() || is_in_explicit_workspace(nr, eff_roots) {
+              Some(nr)
+            } else {
+              None
+            }
+          }
+          _ => None
+        }
+        dir_mod_root_cache.set(nd, found)
+        found
       }
-      _ => ()
     }
   }
+
+  // Determine the target document's module root FIRST so open documents from
+  // other roots or separate modules with the same import prefix are never mixed in.
+  let mod_root : String? = if target_in_roots {
+    cached_module_root(target_dir)
+  } else {
+    None
+  }
+  if budget.exhausted {
+    return (out, true)
+  }
+
+  for doc in docs {
+    let norm = mod_normalize_path(doc.norm_path)
+    if seen_norm.contains(norm) {
+      continue
+    }
+    let doc_dir = mod_parent_dir(norm).unwrap_or(".")
+    let eligible = match mod_root {
+      Some(target_root) =>
+        (eff_roots.is_empty() || is_in_explicit_workspace(norm, eff_roots)) &&
+        cached_module_root(doc_dir) == Some(target_root)
+      None => doc_dir == target_dir
+    }
+    if budget.exhausted {
+      return (out, true)
+    }
+    if !eligible {
+      continue
+    }
+    if !budget.accept_unit(norm, doc.text) {
+      truncated = true
+      break
+    }
+    match build_parsed_doc_unit(doc.uri, norm, doc.text) {
+      Ok(pu) => {
+        seen_norm.set(norm, true)
+        out.push(pu)
+      }
+      Err(_) => ()
+    }
+  }
+  if truncated || budget.exhausted || !target_in_roots {
+    return (out, truncated || budget.exhausted)
+  }
+
   match mod_root {
     Some(root) => {
       let queue : Array[String] = [root]
@@ -4920,19 +5267,47 @@ fn collect_workspace_units(
       let visited_dirs : Map[String, Bool] = Map([])
       let mut dirs_scanned : Int32 = 0
       let mut files_scanned : Int32 = 0
-      while q_head < queue.length() &&
-            files_scanned < mod_limits.max_files &&
-            dirs_scanned < ADV_MAX_SCAN_DIRS {
+      while q_head < queue.length() && !truncated && !budget.exhausted {
+        if dirs_scanned >= ADV_MAX_SCAN_DIRS {
+          truncated = true
+          break
+        }
         let dir = queue[q_head]
         q_head += 1
         if visited_dirs.contains(dir) {
           continue
+        }
+        if !eff_roots.is_empty() && !is_in_explicit_workspace(dir, eff_roots) {
+          continue
+        }
+        // Skip nested separate modules beneath `root`, matching `@modsys.find_module_root`:
+        // only a `cue.mod` directory with `module.cue` regular file starts a new module;
+        // a `cue.mod` dir without `module.cue` stays part of `root`, while abnormal
+        // symlink/special/error boundaries are skipped conservatively.
+        if dir != root {
+          let nested_cue_mod = if dir.has_suffix("/") {
+            "\{dir}cue.mod"
+          } else {
+            "\{dir}/cue.mod"
+          }
+          match (overlay_fs.path_kind)(nested_cue_mod) {
+            Ok(SymlinkOrSpecial) | Err(_) => continue
+            Ok(Dir) =>
+              match (overlay_fs.path_kind)("\{nested_cue_mod}/module.cue") {
+                Ok(Missing) => ()
+                Ok(File) | Ok(Dir) | Ok(SymlinkOrSpecial) | Err(_) => continue
+              }
+            Ok(Missing) | Ok(File) => ()
+          }
         }
         visited_dirs.set(dir, true)
         dirs_scanned += 1
         match (overlay_fs.list_dir)(dir, mod_limits.max_dir_entries) {
           Ok(entries) =>
             for entry in entries {
+              if truncated || budget.exhausted {
+                break
+              }
               if adv_should_skip_scan_dir(entry) {
                 continue
               }
@@ -4943,48 +5318,90 @@ fn collect_workspace_units(
               } else {
                 "\{dir}/\{entry}"
               }
+              let norm = mod_normalize_path(full)
+              if !eff_roots.is_empty() &&
+                !is_in_explicit_workspace(norm, eff_roots) {
+                continue
+              }
               match (overlay_fs.path_kind)(full) {
                 Ok(Dir) =>
-                  if queue.length() < ADV_MAX_SCAN_DIRS &&
-                    !visited_dirs.contains(full) {
-                    queue.push(full)
+                  if !visited_dirs.contains(norm) {
+                    if queue.length() >= ADV_MAX_SCAN_DIRS {
+                      truncated = true
+                      break
+                    }
+                    queue.push(norm)
                   }
                 Ok(File) if adv_is_cue_file_entry(entry) => {
+                  if seen_norm.contains(norm) {
+                    continue
+                  }
                   if files_scanned >= mod_limits.max_files {
+                    truncated = true
                     break
                   }
+                  let rem_acc = budget.total_budget - budget.accepted_bytes
+                  let rem_work = budget.total_budget - budget.read_work_bytes
+                  if rem_acc <= 0L || rem_work <= 0L {
+                    budget.exhausted = true
+                    truncated = true
+                    break
+                  }
+                  let rem_cap = if rem_acc < rem_work {
+                    rem_acc
+                  } else {
+                    rem_work
+                  }
+                  let read_limit_i64 = if rem_cap + 1L <
+                    budget.per_file_max.to_int64() {
+                    rem_cap + 1L
+                  } else {
+                    budget.per_file_max.to_int64()
+                  }
+                  let read_limit = clamp_i64_to_i32(read_limit_i64)
                   files_scanned += 1
-                  let norm = mod_normalize_path(full)
-                  if !seen_norm.contains(norm) {
-                    match
-                      (overlay_fs.read_file)(full, limits.max_source_bytes) {
-                      Ok(src) =>
-                        match
-                          build_parsed_doc_unit(
-                            resolve_uri_for_path(docs, full),
-                            norm,
-                            src,
-                          ) {
-                          Ok(pu) => {
-                            seen_norm.set(norm, true)
-                            out.push(pu)
-                          }
-                          Err(_) => ()
+                  match (overlay_fs.read_file)(full, read_limit) {
+                    Ok(src) => {
+                      if budget.exhausted || !budget.accept_unit(norm, src) {
+                        truncated = true
+                        break
+                      }
+                      match
+                        build_parsed_doc_unit(
+                          resolve_uri_for_path(docs, full),
+                          norm,
+                          src,
+                        ) {
+                        Ok(pu) => {
+                          seen_norm.set(norm, true)
+                          out.push(pu)
                         }
-                      Err(_) => ()
+                        Err(_) => ()
+                      }
                     }
+                    Err(TooLarge(_, _)) => {
+                      budget.exhausted = true
+                      truncated = true
+                      break
+                    }
+                    Err(_) =>
+                      if budget.exhausted {
+                        truncated = true
+                        break
+                      }
                   }
                 }
                 _ => ()
               }
             }
+          Err(TooLarge(_, _)) => truncated = true
           Err(_) => ()
         }
       }
     }
     None => ()
   }
-  out
+  (out, truncated || budget.exhausted)
 }
 
 ///|
@@ -5129,23 +5546,35 @@ pub fn definition_at_position(
 }
 
 ///|
-/// Resolves `textDocument/references` locations for `pos` in `doc`.
-pub fn references_at_position(
+/// Package-private checked implementation of `textDocument/references` sharing
+/// a single request-lifetime `RefRequestBudget` and `budgeted_fs` wrapper
+/// across pre-analysis, dependency resolution, and workspace scanning.
+fn references_at_position_checked(
   doc : OpenDoc,
   docs : Array[OpenDoc],
-  backing_fs : @modsys.ModuleFs?,
+  budgeted_fs : @modsys.ModuleFs?,
   analyzed : AnalyzedPackage,
   pos : LspPosition,
   include_declaration : Bool,
+  workspace_roots : Array[String],
   limits : @eval.EvalLimits,
-) -> Array[LspLocation] {
+  budget : RefRequestBudget,
+) -> Result[Array[LspLocation], LspRequestError] {
+  if budget.exhausted {
+    return Err(
+      adv_err(
+        RequestFailed,
+        "references workspace scan exceeded resource budget",
+      ),
+    )
+  }
   let unit = match analyzed.target_unit {
     Some(u) => u
-    None => return []
+    None => return Ok([])
   }
   let offset = doc.line_index.position_to_offset(pos)
   let pkg_decls = collect_package_decls(analyzed.pkg_units)
-  let overlay_fs = build_overlay_fs(docs, backing_fs)
+  let overlay_fs = build_overlay_fs(docs, budgeted_fs)
   let out : Array[LspLocation] = []
   match find_cursor_target(unit, offset) {
     None => ()
@@ -5209,9 +5638,17 @@ pub fn references_at_position(
             limits,
           ) {
           Some((base_imp, p_name)) => {
-            let ws_units = collect_workspace_units(
-              docs, backing_fs, analyzed, limits,
+            let (ws_units, truncated) = collect_workspace_units_bounded(
+              doc, docs, budgeted_fs, analyzed, workspace_roots, limits, budget,
             )
+            if truncated || budget.exhausted {
+              return Err(
+                adv_err(
+                  RequestFailed,
+                  "references workspace scan exceeded resource budget",
+                ),
+              )
+            }
             let cross_key = CrossPkgSymbol(base_imp, p_name, name, kind)
             for wu in ws_units {
               collect_expr_refs_in_decls(
@@ -5225,7 +5662,15 @@ pub fn references_at_position(
               )
             }
           }
-          None => ()
+          None =>
+            if budget.exhausted {
+              return Err(
+                adv_err(
+                  RequestFailed,
+                  "references workspace scan exceeded resource budget",
+                ),
+              )
+            }
         }
       }
     }
@@ -5268,9 +5713,17 @@ pub fn references_at_position(
               limits,
             ) {
             Some((base_imp, p_name)) => {
-              let ws_units = collect_workspace_units(
-                docs, backing_fs, analyzed, limits,
+              let (ws_units, truncated) = collect_workspace_units_bounded(
+                doc, docs, budgeted_fs, analyzed, workspace_roots, limits, budget,
               )
+              if truncated || budget.exhausted {
+                return Err(
+                  adv_err(
+                    RequestFailed,
+                    "references workspace scan exceeded resource budget",
+                  ),
+                )
+              }
               let cross_key = CrossPkgSymbol(base_imp, p_name, name, kind)
               for wu in ws_units {
                 collect_expr_refs_in_decls(
@@ -5284,7 +5737,15 @@ pub fn references_at_position(
                 )
               }
             }
-            None => ()
+            None =>
+              if budget.exhausted {
+                return Err(
+                  adv_err(
+                    RequestFailed,
+                    "references workspace scan exceeded resource budget",
+                  ),
+                )
+              }
           }
         }
       }
@@ -5311,9 +5772,17 @@ pub fn references_at_position(
                     None => ()
                   }
                 }
-                let ws_units = collect_workspace_units(
-                  docs, backing_fs, analyzed, limits,
+                let (ws_units, truncated) = collect_workspace_units_bounded(
+                  doc, docs, budgeted_fs, analyzed, workspace_roots, limits, budget,
                 )
+                if truncated || budget.exhausted {
+                  return Err(
+                    adv_err(
+                      RequestFailed,
+                      "references workspace scan exceeded resource budget",
+                    ),
+                  )
+                }
                 let cross_key = CrossPkgSymbol(
                   imp.base_path,
                   imp.pkg_name,
@@ -5380,7 +5849,50 @@ pub fn references_at_position(
       }
     }
   }
-  dedup_locations(out)
+  if budget.exhausted {
+    return Err(
+      adv_err(
+        RequestFailed,
+        "references workspace scan exceeded resource budget",
+      ),
+    )
+  }
+  Ok(dedup_locations(out))
+}
+
+///|
+/// Resolves `textDocument/references` locations for `pos` in `doc`.
+pub fn references_at_position(
+  doc : OpenDoc,
+  docs : Array[OpenDoc],
+  backing_fs : @modsys.ModuleFs?,
+  analyzed : AnalyzedPackage,
+  pos : LspPosition,
+  include_declaration : Bool,
+  limits : @eval.EvalLimits,
+) -> Array[LspLocation] {
+  let budget = RefRequestBudget::new(limits)
+  let budgeted_fs = wrap_backing_fs_for_refs(
+    backing_fs,
+    [],
+    doc.norm_path,
+    budget,
+  )
+  match
+    references_at_position_checked(
+      doc,
+      docs,
+      budgeted_fs,
+      analyzed,
+      pos,
+      include_declaration,
+      [],
+      limits,
+      budget,
+    ) {
+    Ok(locs) => locs
+    Err(_) => []
+  }
 }
 
 ///|
