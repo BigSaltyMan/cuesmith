@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "note": "Batch 1 initial official adjudication of existing unit tests that encode non-CUE embed/generated-field lexical visibility. Full inventory/update is completed in Batch 2A; no old test is deleted silently.",
+  "official_cue_version": "v0.12.1",
+  "policy": "Official cue v0.12.1 is the arbiter. For each conflicting assertion record the old test, minimal input, official result, old wrong assertion, a standard-semantics negative test, and a legal nearby positive test.",
+  "entries": [
+    {
+      "old_test_file": "eval/eval_test.mbt",
+      "old_test_name": "eval codex review fixes #19-#25 regressions",
+      "old_line": 905,
+      "case_name": "disj_emb",
+      "minimal_input": "({x: 1} | {x: 2})\ny: x\n",
+      "official_cue_version": "v0.12.1",
+      "official_exit_code": 1,
+      "official_result_summary": "y: reference \"x\" not found",
+      "old_assertion": "expects a disjunction of correlated structs with x=1,y=1 | x=2,y=2 (CueSmith v0.3.4 rejects with incomplete unresolved disjunction)",
+      "new_standard_negative": "same input must reject with UndefinedRef at y",
+      "legal_nearby_positive": "u: {\n  x: 2\n  {\n    y: x\n  }\n}\n => {\"u\":{\"x\":2,\"y\":2}}"
+    },
+    {
+      "old_test_file": "eval/eval_test.mbt",
+      "old_test_name": "eval codex review fixes #19-#25 regressions",
+      "old_line": 933,
+      "case_name": "disj_emb_def",
+      "minimal_input": "y: x\n*({x: 1}) | {x: 2}\n",
+      "official_cue_version": "v0.12.1",
+      "official_exit_code": 1,
+      "official_result_summary": "y: reference \"x\" not found",
+      "old_assertion": "expects default disjunction resolution x=1,y=1 (CueSmith v0.3.4 exits 0)",
+      "new_standard_negative": "same input must reject with UndefinedRef at y",
+      "legal_nearby_positive": "x: *1 | int\ny: x\n => export x=1,y=1 (ordinary declared field binding)"
+    },
+    {
+      "old_test_file": "eval/eval_test.mbt",
+      "old_test_name": "round 3 #8c: multi-embed disjunction correlation and multi-file branch specialization",
+      "old_line": 1312,
+      "case_name": "single_bad/single_ok",
+      "minimal_input": "s: {\n  { y: x }\n  ({ x: 1 } | { x: 2 })\n} & { x: 1, y: 1 }\n",
+      "official_cue_version": "v0.12.1",
+      "official_exit_code": 1,
+      "official_result_summary": "s.y: reference \"x\" not found",
+      "old_assertion": "expects s={x:1,y:1} for ok variant and ValueConflict for bad variant",
+      "new_standard_negative": "both variants reject with UndefinedRef because embedded fields do not create uppercase-free bare bindings",
+      "legal_nearby_positive": "u: {\n  x: 2\n  y: x\n  {\n    z: y\n  }\n}\n => {\"u\":{\"x\":2,\"y\":2,\"z\":2}}"
+    },
+    {
+      "old_test_file": "eval/eval_test.mbt",
+      "old_test_name": "commit 4: cross-dependent multi-disjunction embeds (single-file, multi-file, indirect)",
+      "old_line": 1522,
+      "case_name": "single_bad/single_ok",
+      "minimal_input": "s: {\n  ({y: x, tag: 0} | {y: x, tag: 1})\n  ({x: 1} | {x: 2})\n} & { x: 1, y: 1, tag: 1 }\n",
+      "official_cue_version": "v0.12.1",
+      "official_exit_code": 1,
+      "official_result_summary": "s.y: reference \"x\" not found",
+      "old_assertion": "expects correlation through embedded disjunction branches",
+      "new_standard_negative": "reject with UndefinedRef at s.y",
+      "legal_nearby_positive": "u: {\n  x: 2\n  y: x\n}\n => {\"u\":{\"x\":2,\"y\":2}}"
+    },
+    {
+      "old_test_file": "eval/eval_test.mbt",
+      "old_test_name": "commit 4: cross-dependent multi-disjunction embeds (single-file, multi-file, indirect)",
+      "old_line": 1559,
+      "case_name": "ind_let_bad",
+      "minimal_input": "s: {\n  let d1 = ({y: x, tag: 0} | {y: x, tag: 1})\n  let d2 = ({x: 1} | {x: 2})\n  d1\n  d2\n} & { x: 1, y: 2 }\n",
+      "official_cue_version": "v0.12.1",
+      "official_exit_code": 1,
+      "official_result_summary": "s.let[].y: reference \"x\" not found",
+      "old_assertion": "expects ValueConflict between x=1 and x=2 branches (CueSmith v0.3.4 rejects for the wrong reason)",
+      "new_standard_negative": "reject with UndefinedRef in the let expression",
+      "legal_nearby_positive": "u: {\n  x: 2\n  y: x\n}\n => {\"u\":{\"x\":2,\"y\":2}}"
+    },
+    {
+      "old_test_file": "eval/comprehension_test.mbt",
+      "old_test_name": "comprehension regression: comprehension-generated disjunction embed and dirty PinVal preservation",
+      "old_line": 339,
+      "case_name": "single",
+      "minimal_input": "a: {\n  if true {\n    ({x: 1} | {x: 2})\n  }\n  y: x + 10\n} & { x: 2 }\n",
+      "official_cue_version": "v0.12.1",
+      "official_exit_code": 1,
+      "official_result_summary": "a.y: reference \"x\" not found",
+      "old_assertion": "expects a={x:2,y:12} (CueSmith v0.3.4 accepts)",
+      "new_standard_negative": "reject with UndefinedRef at a.y",
+      "legal_nearby_positive": "a: {\n  x: 2\n  if true {\n    y: x + 10\n  }\n}\n => {\"a\":{\"x\":2,\"y\":12}} (condition body can read declared outer binding; verify exact official output in Batch 2A)"
+    },
+    {
+      "old_test_file": "eval/comprehension_test.mbt",
+      "old_test_name": "comprehension regression: forward and order-independent struct comprehension fixpoint",
+      "old_line": 410,
+      "case_name": "fwd",
+      "minimal_input": "b: a + 1\nif b == 2 {\n  x: 1\n}\nif true {\n  a: 1\n}\n",
+      "official_cue_version": "v0.12.1",
+      "official_exit_code": 1,
+      "official_result_summary": "b: reference \"a\" not found",
+      "old_assertion": "expects order-independent fixpoint a=1,b=2,x=1",
+      "new_standard_negative": "reject with UndefinedRef at b",
+      "legal_nearby_positive": "a: 1\nb: a + 1\nif b == 2 {\n  x: 1\n}\n => {\"a\":1,\"b\":2,\"x\":1}"
+    },
+    {
+      "old_test_file": "eval/comprehension_test.mbt",
+      "old_test_name": "comprehension regression: forward and order-independent struct comprehension fixpoint",
+      "old_line": 463,
+      "case_name": "chain",
+      "minimal_input": "if c == 3 {\n  d: 4\n}\nif b == 2 {\n  c: 3\n}\nif a == 1 {\n  b: 2\n}\nif true {\n  a: 1\n}\n",
+      "official_cue_version": "v0.12.1",
+      "official_exit_code": 1,
+      "official_result_summary": "generated fields are not bare bindings; official reports reference not found in condition chain",
+      "old_assertion": "expects 4-step reverse-order comprehension fixpoint",
+      "new_standard_negative": "run official cue during Batch 2A and assert UndefinedRef for the first unresolved condition reference",
+      "legal_nearby_positive": "a: 1\nb: a + 1\nc: b + 1\nd: c + 1\n => ordinary declared-field forward references remain legal"
+    }
+  ]
+}

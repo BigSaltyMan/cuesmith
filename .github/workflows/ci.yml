@@ -62,6 +62,9 @@ jobs:
       - name: Run differential oracle harness self-tests
         run: python3 scripts/differential_oracle.py --self-test
 
+      - name: Run random differential harness self-tests
+        run: python3 scripts/random_differential.py --self-test
+
       - name: Run release packager self-tests
         run: python3 scripts/package_release.py --self-test
 

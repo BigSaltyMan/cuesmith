@@ -1,0 +1,1440 @@
+{
+  "schema_version": 1,
+  "note": "Batch 1 fixed regressions; promote to testdata/oracle common after evaluator fixes.",
+  "cases": [
+    {
+      "id": "v035_b1_default_override_dep",
+      "group": "B1",
+      "files": {
+        "main.cue": "#D: {\n    x: *1 | int\n    y: x\n}\n\nu: #D & {\n    x: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "B1: dependent field must see overridden default",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b1_swap_order",
+      "group": "B1",
+      "files": {
+        "main.cue": "u: {\n    x: 2\n}\n\n#D: {\n    x: *1 | int\n    y: x\n}\n\nu: #D & {\n    x: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "conjunction operand/declaration order is not semantic",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b1_nested_struct",
+      "group": "B1",
+      "files": {
+        "main.cue": "#D: {\n    x: *1 | int\n    y: { n: x }\n}\n\nu: #D & {\n    x: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "nested struct dependency",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": {
+            "n": 2
+          }
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b1_list_ref",
+      "group": "B1",
+      "files": {
+        "main.cue": "#D: {\n    x: *1 | int\n    y: [x, x + 1]\n}\n\nu: #D & {\n    x: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "list dependency",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": [
+            2,
+            3
+          ]
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b1_interp",
+      "group": "B1",
+      "files": {
+        "main.cue": "#D: {\n    x: *\"a\" | string\n    y: \"v=\\(x)\"\n}\n\nu: #D & {\n    x: \"b\"\n}\n"
+      },
+      "expect": "ok",
+      "notes": "string interpolation dependency",
+      "expected_json": {
+        "u": {
+          "x": "b",
+          "y": "v=b"
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b1_chain",
+      "group": "B1",
+      "files": {
+        "main.cue": "#D: {\n    x: *1 | int\n    z: x\n    y: z + 1\n}\n\nu: #D & {\n    x: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "multi-level dependency",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "z": 2,
+          "y": 3
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b2_if_field_lost",
+      "group": "B2",
+      "files": {
+        "main.cue": "#D: {\n    enabled: *false | bool\n\n    if enabled {\n        port: 443\n    }\n}\n\napp: #D & {\n    enabled: true\n}\n"
+      },
+      "expect": "ok",
+      "notes": "B2: condition true in merged instance",
+      "expected_json": {
+        "app": {
+          "enabled": true,
+          "port": 443
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b2_if_true_to_false",
+      "group": "B2",
+      "files": {
+        "main.cue": "#D: {\n    enabled: *true | bool\n    if enabled {\n        port: int\n    }\n}\n\nu: #D & {\n    enabled: false\n    port: 999\n}\n"
+      },
+      "expect": "ok",
+      "notes": "condition false in merged instance drops conditional constraint",
+      "expected_json": {
+        "u": {
+          "enabled": false,
+          "port": 999
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b2_if_false_to_true_override",
+      "group": "B2",
+      "files": {
+        "main.cue": "#D: {\n    enabled: *false | bool\n    if enabled {\n        port: 443\n    }\n}\n\nu: #D & {\n    enabled: true\n    port: 8443\n}\n"
+      },
+      "expect": "error",
+      "notes": "conditional port 443 conflicts with 8443",
+      "expected_error_paths": [
+        "u.port"
+      ],
+      "v034_expected": "both_reject",
+      "v034_must_fail": false,
+      "v034_note": "both reject; not counted as semantic match",
+      "expected_error_kind": "ValueConflict"
+    },
+    {
+      "id": "v035_b3a_should_reject",
+      "group": "B3",
+      "files": {
+        "main.cue": "#D: {\n    x: *1 | int\n    y: x + 1\n}\n\nu: #D & {\n    x: 2\n    y: 2\n}\n"
+      },
+      "expect": "error",
+      "notes": "B3A: y must be 3, conflict with 2",
+      "expected_error_paths": [
+        "u.y"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "ValueConflict"
+    },
+    {
+      "id": "v035_b3b_should_accept",
+      "group": "B3",
+      "files": {
+        "main.cue": "#D: {\n    x: *1 | int\n    y: x + 1\n}\n\nu: #D & {\n    x: 2\n    y: 3\n}\n"
+      },
+      "expect": "ok",
+      "notes": "B3B: y=3 consistent with x=2",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 3
+        }
+      },
+      "v034_expected": "wrong_reject",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b4_no_default_arith",
+      "group": "B4",
+      "files": {
+        "main.cue": "#D: {\n    x: int\n    y: x + 1\n}\n\nu: #D & {\n    x: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "B4: abstract int resolves via external constraint",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 3
+        }
+      },
+      "v034_expected": "wrong_reject",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b4_no_default_ref",
+      "group": "B4",
+      "files": {
+        "main.cue": "#D: {\n    x: int\n    y: x\n}\n\nu: #D & {\n    x: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "B4 small ref case",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "wrong_reject",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b5a_inline_correct",
+      "group": "B5",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    y: x\n    x: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "same-struct duplicate field",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b5b_separate_decls",
+      "group": "B5",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    y: x\n}\n\nu: {\n    x: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "B5b: separate declarations are conjunction",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b5b_swap_conjuncts",
+      "group": "B5",
+      "files": {
+        "main.cue": "u: {\n    x: 2\n}\n\nu: {\n    x: *1 | int\n    y: x\n}\n"
+      },
+      "expect": "ok",
+      "notes": "B5b swapped declarations",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b5c_inline_conjunct",
+      "group": "B5",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    y: x\n} & {\n    x: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "B5c inline conjunction",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_p03_multi_instance",
+      "group": "P03",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  y: x\n}\nu: #D\nv: #D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "multiple instances of one definition isolated",
+      "expected_json": {
+        "u": {
+          "x": 1,
+          "y": 1
+        },
+        "v": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_p04_nested_outer",
+      "group": "P04",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  inner: {y: x}\n}\nu: #D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "nested struct reads outer field",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "inner": {
+            "y": 2
+          }
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_p05_nested_shadow",
+      "group": "P05",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  inner: {x: 3, y: x}\n}\nu: #D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "inner x shadows outer x",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "inner": {
+            "x": 3,
+            "y": 3
+          }
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_p06_nested_chain",
+      "group": "P06",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  inner: {a: x}\n  y: inner.a + 1\n}\nu: #D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "selector over dependent nested struct",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "inner": {
+            "a": 2
+          },
+          "y": 3
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_p07_let_dep",
+      "group": "P07",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  let k = x\n  y: k\n}\nu: #D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "let binding depends on overridden field",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_p09_list_unify",
+      "group": "P09",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  y: x\n}\nxs: [#D] & [{x: 2}]\n"
+      },
+      "expect": "ok",
+      "notes": "list element struct unification",
+      "expected_json": {
+        "xs": [
+          {
+            "x": 2,
+            "y": 2
+          }
+        ]
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_p10_disjunction_x",
+      "group": "P10",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  y: x\n}\nu: #D & {x: 2 | 3}\n"
+      },
+      "expect": "error",
+      "notes": "unresolved disjunction must be incomplete",
+      "expected_error_paths": [
+        "u.x",
+        "u.y"
+      ],
+      "v034_expected": "both_reject",
+      "v034_must_fail": false,
+      "v034_note": "both reject; not counted as semantic match",
+      "expected_error_kind": "Incomplete"
+    },
+    {
+      "id": "v035_p11_standalone_def",
+      "group": "P11",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  y: x\n}\nu: #D\n"
+      },
+      "expect": "ok",
+      "notes": "standalone default resolution",
+      "expected_json": {
+        "u": {
+          "x": 1,
+          "y": 1
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_p13_dynamic_label_dep",
+      "group": "P13",
+      "files": {
+        "main.cue": "#D: {\n  name: *\"a\" | string\n  \"\\(name)\": 1\n}\nu: #D & {name: \"b\"}\n"
+      },
+      "expect": "ok",
+      "notes": "dynamic label depends on overridden field",
+      "expected_json": {
+        "u": {
+          "name": "b",
+          "b": 1
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_p14_if_same_struct_dup",
+      "group": "P14",
+      "files": {
+        "main.cue": "u: {\n  enabled: *false | bool\n  if enabled {\n    port: 443\n  }\n  enabled: true\n}\n"
+      },
+      "expect": "ok",
+      "notes": "same-struct duplicate enables if",
+      "expected_json": {
+        "u": {
+          "enabled": true,
+          "port": 443
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_p15_if_default_true_override",
+      "group": "P15",
+      "files": {
+        "main.cue": "#D: {\n  enabled: *true | bool\n  if enabled {\n    port: 443\n  }\n}\nu: #D & {enabled: false}\n"
+      },
+      "expect": "ok",
+      "notes": "true->false drops conditional port",
+      "expected_json": {
+        "u": {
+          "enabled": false
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_p16_if_default_true_override_extra",
+      "group": "P16",
+      "files": {
+        "main.cue": "#D: {\n  enabled: *true | bool\n  if enabled {\n    port: 443\n  }\n}\nu: #D & {enabled: false, port: 999}\n"
+      },
+      "expect": "ok",
+      "notes": "dropped conditional port allows independent port",
+      "expected_json": {
+        "u": {
+          "enabled": false,
+          "port": 999
+        }
+      },
+      "v034_expected": "wrong_reject",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_p17_nested_list_dep",
+      "group": "P17",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  ys: [{v: x}, {v: x + 1}]\n}\nu: #D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "list of nested structs dependency",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "ys": [
+            {
+              "v": 2
+            },
+            {
+              "v": 3
+            }
+          ]
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_p18_embed_outer_conjunction",
+      "group": "P18",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n}\nu: {\n  #D\n  x: 2\n  y: x + 1\n}\n"
+      },
+      "expect": "ok",
+      "notes": "embedding definition and local conjunction",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 3
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_p19_definition_constraint_self",
+      "group": "P19",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  y: x + 1\n}\nu: #D & {x: 2, y: 3}\n"
+      },
+      "expect": "ok",
+      "notes": "definition self-constraint must accept y=3",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 3
+        }
+      },
+      "v034_expected": "wrong_reject",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_p20_default_override_string",
+      "group": "P20",
+      "files": {
+        "main.cue": "#D: {\n  x: *\"a\" | string\n  y: x\n}\nu: #D & {x: \"b\"}\n"
+      },
+      "expect": "ok",
+      "notes": "string default override",
+      "expected_json": {
+        "u": {
+          "x": "b",
+          "y": "b"
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_q04_for_comp_dep",
+      "group": "Q04",
+      "files": {
+        "main.cue": "#D: {\n  xs: *[1] | [...int]\n  out: [for v in xs {v * 2}]\n}\nu: #D & {xs: [2]}\n"
+      },
+      "expect": "ok",
+      "notes": "for comprehension depends on overridden xs",
+      "expected_json": {
+        "u": {
+          "xs": [
+            2
+          ],
+          "out": [
+            4
+          ]
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_q05_nested_external_valid",
+      "group": "Q05",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  inner: {a: x}\n}\nu: #D & {x: 2, inner: {a: 2}}\n"
+      },
+      "expect": "ok",
+      "notes": "nested external constraint consistent with x",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "inner": {
+            "a": 2
+          }
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_q06_nested_external_conflict",
+      "group": "Q06",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  inner: {a: x}\n}\nu: #D & {x: 2, inner: {a: 3}}\n"
+      },
+      "expect": "error",
+      "notes": "nested external constraint conflicts with x",
+      "expected_error_paths": [
+        "u.inner.a"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "ValueConflict"
+    },
+    {
+      "id": "v035_q07_embed_base_dep",
+      "group": "Q07",
+      "files": {
+        "main.cue": "#Base: {\n  x: *1 | int\n  y: x\n}\n#D: {\n  #Base\n}\nu: #D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "embedded base dependent field",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_q08_embed_base_outer_extra",
+      "group": "Q08",
+      "files": {
+        "main.cue": "#Base: {\n  y: x\n}\n#D: {\n  #Base\n  x: 2\n}\nu: #D\n"
+      },
+      "expect": "error",
+      "notes": "embedded base cannot see outer-only binding x",
+      "expected_error_paths": [
+        "#Base.y"
+      ],
+      "v034_expected": "both_reject",
+      "v034_must_fail": false,
+      "v034_note": "both reject; not counted as semantic match",
+      "expected_error_kind": "UndefinedRef"
+    },
+    {
+      "id": "v035_q09_embed_inline_outer_dep",
+      "group": "Q09",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  {\n    y: x\n  }\n}\nu: #D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "inline embed literal sees outer declared x",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_q10_if_derived_cond",
+      "group": "Q10",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  if x > 1 {\n    flag: true\n  }\n}\nu: #D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "conditional derived from overridden x",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "flag": true
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_q11_regular_def_dep",
+      "group": "Q11",
+      "files": {
+        "main.cue": "D: {\n  x: *1 | int\n  y: x\n}\nu: D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "regular field struct template dependency",
+      "expected_json": {
+        "D": {
+          "x": 1,
+          "y": 1
+        },
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_q12_three_way",
+      "group": "Q12",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  y: x\n}\nu: #D & {} & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "three-way conjunction",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_q13_three_way_repeat_decl",
+      "group": "Q13",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  y: x\n}\nu: #D\nu: {}\nu: {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "three-way repeated declaration",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_q15_nested_def_in_outer_dep",
+      "group": "Q15",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  inner: {\n    #I: {y: x}\n    a: #I\n  }\n}\nu: #D & {x: 2} & {inner: {a: {y: 2}}}\n"
+      },
+      "expect": "ok",
+      "notes": "nested definition references outer x",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "inner": {
+            "a": {
+              "y": 2
+            }
+          }
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_q16_alias_field_dep",
+      "group": "Q16",
+      "files": {
+        "main.cue": "#D: {\n  X = x: *1 | int\n  y: X\n}\nu: #D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "field alias dependency",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_q17_let_top_dep",
+      "group": "Q17",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  let a = x + 1\n  y: a\n}\nu: #D & {x: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "let arithmetic dependency",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 3
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_q18_multiple_refs",
+      "group": "Q18",
+      "files": {
+        "main.cue": "#D: {\n  x: *1 | int\n  y: x + 1\n}\nu: #D & {x: 2}\nv: #D & {x: 3}\n"
+      },
+      "expect": "ok",
+      "notes": "multiple instances with different arithmetic results",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 3
+        },
+        "v": {
+          "x": 3,
+          "y": 4
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b8_quoted_right_constrains_left",
+      "group": "B8",
+      "files": {
+        "main.cue": "u: {\n  x: *1 | int\n  y: x\n} & {\n  \"x\": 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "quoted field constrains existing declared slot",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_t08_inline_embed_nested_decl_ok",
+      "group": "T08",
+      "files": {
+        "main.cue": "u: {\n  x: 2\n  y: x\n  {\n    z: y\n  }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "legal inline embed sees declared outer y",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2,
+          "z": 2
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_r01_quoted_field_shadow",
+      "group": "R01",
+      "files": {
+        "main.cue": "u: {\n    x: 3\n    a: {\n        \"x\": 1\n        y: x\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "R01: quoted field does not shadow bare identifier",
+      "expected_json": {
+        "u": {
+          "x": 3,
+          "a": {
+            "x": 1,
+            "y": 3
+          }
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_r02_if_order_a",
+      "group": "R02",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if x == 1 {\n        y: 1\n    }\n    if true {\n        x: 2\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "R02: true->false condition withdraws y",
+      "expected_json": {
+        "u": {
+          "x": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_r02_if_order_b",
+      "group": "R02",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if true {\n        x: 2\n    }\n    if x == 1 {\n        y: 1\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "R02 swap order positive control",
+      "expected_json": {
+        "u": {
+          "x": 2
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_r03_pattern_dep",
+      "group": "R03",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    y: x\n    [=~\"^x$\"]: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "R03: pattern constraint participates before dependent y",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_r04_direct_ref_cycle_ok",
+      "group": "R04",
+      "files": {
+        "main.cue": "u: {\n    x: y\n    y: x\n} & {\n    x: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "R04: direct reference SCC resolved by external x=2",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "wrong_reject",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_r04_direct_ref_cycle_plus1",
+      "group": "R04",
+      "files": {
+        "main.cue": "u: {\n    x: y\n    y: x + 1\n} & {\n    x: 2\n}\n"
+      },
+      "expect": "error",
+      "notes": "R04: arithmetic dependency conflicts with x=2",
+      "expected_error_paths": [
+        "u.x"
+      ],
+      "expected_error_substrings": [
+        "conflicting values"
+      ],
+      "v034_expected": "diagnostic_mismatch",
+      "v034_must_fail": true,
+      "v034_note": "both reject; not counted as semantic match",
+      "expected_error_kind": "ValueConflict"
+    },
+    {
+      "id": "v035_r04_cond_self_cycle_2",
+      "group": "R07",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if x == 1 {\n        x: 2\n    }\n}\n"
+      },
+      "expect": "error",
+      "notes": "R07: condition reads self-written x, cycle",
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "CycleError"
+    },
+    {
+      "id": "v035_r04_cond_self_cycle_1",
+      "group": "R07",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if x == 1 {\n        x: 1\n    }\n}\n"
+      },
+      "expect": "error",
+      "notes": "R07: self condition cycle even if value stable",
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "CycleError"
+    },
+    {
+      "id": "v035_r05_embed_no_lexical_bind",
+      "group": "R05",
+      "files": {
+        "main.cue": "u: {\n    {x: 1}\n    y: x\n}\n"
+      },
+      "expect": "error",
+      "notes": "R05: embed field does not create bare identifier binding",
+      "expected_error_paths": [
+        "u.y"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "UndefinedRef"
+    },
+    {
+      "id": "v035_r05_inline_embed_direct",
+      "group": "R05",
+      "files": {
+        "main.cue": "u: {\n    x: 2\n    {\n        y: x\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "legal inline embed literal sees outer x",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_r06_comprehension_generated_visible",
+      "group": "R06",
+      "files": {
+        "main.cue": "u: {\n    if true {\n        b: 2\n    }\n    c: b\n}\n"
+      },
+      "expect": "error",
+      "notes": "R06: generated field is not a lexical binding",
+      "expected_error_paths": [
+        "u.c"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "UndefinedRef"
+    },
+    {
+      "id": "v035_r06_existing_test_equiv",
+      "group": "R06",
+      "files": {
+        "main.cue": "b: a + 1\nif b == 2 {\n    x: 1\n}\nif true {\n    a: 1\n}\n"
+      },
+      "expect": "error",
+      "notes": "R06: existing forward comprehension test is invalid CUE",
+      "expected_error_paths": [
+        "b"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "UndefinedRef"
+    },
+    {
+      "id": "v035_r07_cond_self_dep_a",
+      "group": "R07",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if x == 1 {\n        x: 2\n    }\n}\n"
+      },
+      "expect": "error",
+      "notes": "R07 duplicate cycle form",
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "CycleError"
+    },
+    {
+      "id": "v035_r07_cond_self_dep_b",
+      "group": "R07",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if x == 1 {\n        x: 1\n    }\n}\n"
+      },
+      "expect": "error",
+      "notes": "R07 duplicate cycle form stable",
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "CycleError"
+    },
+    {
+      "id": "v035_r08_disj_fold",
+      "group": "R08",
+      "files": {
+        "main.cue": "u: ({x: *1 | int, y: x} | {x: *1 | int, y: *1 | int}) & {x: 2}\n"
+      },
+      "expect": "error",
+      "notes": "R08: unresolved disjunction branches must not collapse",
+      "expected_error_paths": [
+        "u"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "Incomplete"
+    },
+    {
+      "id": "v035_r08_disj_fold_swap",
+      "group": "R08",
+      "files": {
+        "main.cue": "u: ({x: *1 | int, y: *1 | int} | {x: *1 | int, y: x}) & {x: 2}\n"
+      },
+      "expect": "error",
+      "notes": "R08 branch order swap",
+      "expected_error_paths": [
+        "u"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "Incomplete"
+    },
+    {
+      "id": "v035_r08_disj_then_y2",
+      "group": "R08",
+      "files": {
+        "main.cue": "u: ({x: *1 | int, y: x} | {x: *1 | int, y: *1 | int}) & {x: 2} & {y: 2}\n"
+      },
+      "expect": "ok",
+      "notes": "R08 later y constraint selects branch",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 2
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_r08_disj_then_y3",
+      "group": "R08",
+      "files": {
+        "main.cue": "u: ({x: *1 | int, y: x} | {x: *1 | int, y: *1 | int}) & {x: 2} & {y: 3}\n"
+      },
+      "expect": "ok",
+      "notes": "R08 later y constraint selects other branch",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 3
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_r09_cond_self_literal",
+      "group": "R09",
+      "files": {
+        "main.cue": "u: {\n    x: 1\n    if x == 1 {\n        x: 1\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "R09: independent concrete support makes condition self-reference legal",
+      "expected_json": {
+        "u": {
+          "x": 1
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_r10_default_cond_external_1",
+      "group": "R10",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if x == 1 {\n        x: 1\n    }\n} & {\n    x: 1\n}\n"
+      },
+      "expect": "ok",
+      "notes": "R10: external concrete support makes condition legal",
+      "expected_json": {
+        "u": {
+          "x": 1
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_r10_default_cond_no_external",
+      "group": "R10",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if x == 1 {\n        x: 1\n    }\n}\n"
+      },
+      "expect": "error",
+      "notes": "R10: no independent support -> cycle",
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "CycleError"
+    },
+    {
+      "id": "v035_r10_int_cond_external_1",
+      "group": "R10",
+      "files": {
+        "main.cue": "u: {\n    x: int\n    if x == 1 {\n        x: 1\n    }\n} & {\n    x: 1\n}\n"
+      },
+      "expect": "ok",
+      "notes": "R10: abstract int with external support",
+      "expected_json": {
+        "u": {
+          "x": 1
+        }
+      },
+      "v034_expected": "wrong_reject",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_r11_cond_external_conflict",
+      "group": "R11",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if x == 1 {\n        x: 2\n    }\n} & {\n    x: 1\n}\n"
+      },
+      "expect": "error",
+      "notes": "R11: condition independently determined then conflict",
+      "expected_error_paths": [
+        "u.x"
+      ],
+      "v034_expected": "both_reject",
+      "v034_must_fail": false,
+      "v034_note": "both reject; not counted as semantic match",
+      "v034_diagnostic_note": "old v0.3.4 diagnostics/classification differ from official",
+      "expected_error_kind": "ValueConflict"
+    },
+    {
+      "id": "v035_r12_cond_false_cycle",
+      "group": "R12",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if x == 2 {\n        x: 1\n    }\n}\n"
+      },
+      "expect": "error",
+      "notes": "R12: condition false but structural cycle",
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "CycleError"
+    },
+    {
+      "id": "v035_r12_cond_false_cycle_plus_y",
+      "group": "R12",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if x == 2 {\n        x: 1\n    }\n    y: x + 1\n}\n"
+      },
+      "expect": "error",
+      "notes": "U12: condition false cycle with dependent y",
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "CycleError"
+    },
+    {
+      "id": "v035_r13_retract_conflict",
+      "group": "R13",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if x == 1 {\n        y: 1\n    }\n    if true {\n        x: 2\n    }\n    y: 3\n}\n"
+      },
+      "expect": "ok",
+      "notes": "R13: retract speculative y:1 conflict",
+      "expected_json": {
+        "u": {
+          "x": 2,
+          "y": 3
+        }
+      },
+      "v034_expected": "wrong_reject",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_r13_real_conflict",
+      "group": "R13",
+      "files": {
+        "main.cue": "u: {\n    x: 1\n    if x == 1 {\n        y: 1\n    }\n    y: 3\n}\n"
+      },
+      "expect": "error",
+      "notes": "R13: real conflict remains",
+      "expected_error_paths": [
+        "u.y"
+      ],
+      "v034_expected": "both_reject",
+      "v034_must_fail": false,
+      "v034_note": "both reject; not counted as semantic match",
+      "expected_error_kind": "ValueConflict"
+    },
+    {
+      "id": "v035_r14_false_undefined",
+      "group": "R14",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    if false {\n        y: missing\n    }\n}\n"
+      },
+      "expect": "error",
+      "notes": "R14: inactive condition body still needs static name check",
+      "expected_error_paths": [
+        "u.y"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "UndefinedRef"
+    },
+    {
+      "id": "v035_r15_forward_ref_default",
+      "group": "R15",
+      "files": {
+        "main.cue": "u: {\n    x: *1 | int\n    y: x\n} & {\n    y: 2\n}\n"
+      },
+      "expect": "ok",
+      "notes": "R15: forward ref with default stays x=1 y=2",
+      "expected_json": {
+        "u": {
+          "x": 1,
+          "y": 2
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_r15_forward_ref_no_default",
+      "group": "R15",
+      "files": {
+        "main.cue": "u: {\n    x: int\n    y: x\n} & {\n    y: 2\n}\n"
+      },
+      "expect": "error",
+      "notes": "R15: no default, y does not back-propagate x",
+      "expected_error_paths": [
+        "u.x"
+      ],
+      "v034_expected": "both_reject",
+      "v034_must_fail": false,
+      "v034_note": "both reject; not counted as semantic match",
+      "expected_error_kind": "Incomplete"
+    },
+    {
+      "id": "v035_t01_disj_embed_top_ref",
+      "group": "T01",
+      "files": {
+        "main.cue": "({x: 1} | {x: 2})\ny: x\n"
+      },
+      "expect": "error",
+      "notes": "existing eval_test expectation conflicts official",
+      "expected_error_paths": [
+        "y"
+      ],
+      "expected_error_substrings": [
+        "reference"
+      ],
+      "v034_expected": "diagnostic_mismatch",
+      "v034_must_fail": true,
+      "v034_note": "both reject; not counted as semantic match",
+      "v034_diagnostic_note": "old v0.3.4 diagnostics/classification differ from official",
+      "expected_error_kind": "UndefinedRef"
+    },
+    {
+      "id": "v035_t02_disj_embed_default_top",
+      "group": "T02",
+      "files": {
+        "main.cue": "y: x\n*({x: 1}) | {x: 2}\n"
+      },
+      "expect": "error",
+      "notes": "existing eval_test expectation conflicts official",
+      "expected_error_paths": [
+        "y"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "UndefinedRef"
+    },
+    {
+      "id": "v035_t03_comprehension_disj_embed_ref",
+      "group": "T03",
+      "files": {
+        "main.cue": "a: {\n  if true {\n    ({x: 1} | {x: 2})\n  }\n  y: x + 10\n} & { x: 2 }\n"
+      },
+      "expect": "error",
+      "notes": "existing comprehension_test expectation conflicts official",
+      "expected_error_paths": [
+        "a.y"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "UndefinedRef"
+    },
+    {
+      "id": "v035_t05_cross_dependent_disj_embeds",
+      "group": "T05",
+      "files": {
+        "main.cue": "s: {\n  ({y: x, tag: 0} | {y: x, tag: 1})\n  ({x: 1} | {x: 2})\n} & { x: 1, y: 1, tag: 1 }\n"
+      },
+      "expect": "error",
+      "notes": "existing eval_test expectation conflicts official",
+      "expected_error_paths": [
+        "s.y"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "v034_diagnostic_note": "old v0.3.4 diagnostics/classification differ from official",
+      "expected_error_kind": "UndefinedRef"
+    },
+    {
+      "id": "v035_t06_indirect_let_disj",
+      "group": "T06",
+      "files": {
+        "main.cue": "s: {\n  let d1 = ({y: x, tag: 0} | {y: x, tag: 1})\n  let d2 = ({x: 1} | {x: 2})\n  d1\n  d2\n} & { x: 1, y: 2 }\n"
+      },
+      "expect": "error",
+      "notes": "existing eval_test expectation conflicts official",
+      "expected_error_substrings": [
+        "reference"
+      ],
+      "v034_expected": "diagnostic_mismatch",
+      "v034_must_fail": true,
+      "v034_note": "both reject; not counted as semantic match",
+      "v034_diagnostic_note": "old v0.3.4 diagnostics/classification differ from official",
+      "expected_error_kind": "UndefinedRef",
+      "expected_error_paths": [
+        "s.let[].y"
+      ]
+    },
+    {
+      "id": "v035_t07_forward_comp_chain",
+      "group": "T07",
+      "files": {
+        "main.cue": "if true {\n  a: 1\n}\nb: a + 1\n"
+      },
+      "expect": "error",
+      "notes": "existing comprehension_test expectation conflicts official",
+      "expected_error_paths": [
+        "b"
+      ],
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true,
+      "expected_error_kind": "UndefinedRef"
+    }
+  ]
+}
