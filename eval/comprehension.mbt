@@ -100,6 +100,9 @@ fn register_decls_scoped(
         match first.label {
           Ident(name, kind, _) => {
             if register_into_scope {
+              // Package-level fields participate in lexical lookup across all
+              // files of the package, while `let`/aliases stay file-local.
+              add_lexical_field(field_scope, kind, name)
               let _ = add_field_entry_checked(
                 field_scope,
                 decl_scope,
@@ -333,6 +336,70 @@ fn Evaluator::expand_comp_body_decls(
       _ => ()
     }
   }
+  // Phase 1: register all legal static body fields (shared FieldGroup
+  // entries, body-local lexical bindings, aliases) before evaluating any
+  // dynamic/interpolated labels in Phase 2.
+  for decl in body_decls {
+    match decl {
+      Field(labels, value, attrs, span) =>
+        if !labels.is_empty() {
+          let (first, rhs) = desugar_chained_field(labels, value, attrs, span)
+          match first.label {
+            Ident(name, kind, _) =>
+              if !is_field_forbidden_by_self_comp(self_allowed_keys, kind, name) {
+                add_lexical_field(body_scope, kind, name)
+                if add_field_entry_checked(
+                    field_scope,
+                    body_scope,
+                    kind,
+                    name,
+                    first.constraint,
+                    rhs,
+                  ) {
+                  body_dirty.val = true
+                }
+                match first.alias_name {
+                  Some(alias_name) =>
+                    body_scope.aliases.push({
+                      name: alias_name,
+                      target: FieldAlias(field_scope, kind, name),
+                      state: Unstarted,
+                    })
+                  None => ()
+                }
+              }
+            StringLit(name, _) =>
+              if !is_field_forbidden_by_self_comp(
+                  self_allowed_keys,
+                  Regular,
+                  name,
+                ) {
+                if add_field_entry_checked(
+                    field_scope,
+                    body_scope,
+                    Regular,
+                    name,
+                    first.constraint,
+                    rhs,
+                  ) {
+                  body_dirty.val = true
+                }
+                match first.alias_name {
+                  Some(alias_name) =>
+                    body_scope.aliases.push({
+                      name: alias_name,
+                      target: FieldAlias(field_scope, Regular, name),
+                      state: Unstarted,
+                    })
+                  None => ()
+                }
+              }
+            DynamicExpr(_, _) | DynamicInterp(_, _) | Pattern(_, _, _) => ()
+          }
+        }
+      _ => ()
+    }
+  }
   for decl in body_decls {
     match decl {
       Field(labels, value, attrs, span) => {
@@ -356,25 +423,6 @@ fn Evaluator::expand_comp_body_decls(
               )
               continue
             }
-            if add_field_entry_checked(
-                field_scope,
-                body_scope,
-                kind,
-                name,
-                first.constraint,
-                rhs,
-              ) {
-              body_dirty.val = true
-            }
-            match first.alias_name {
-              Some(alias_name) =>
-                body_scope.aliases.push({
-                  name: alias_name,
-                  target: FieldAlias(field_scope, kind, name),
-                  state: Unstarted,
-                })
-              None => ()
-            }
             out.push(
               StaticField(body_scope, kind, name, first.constraint, rhs, span),
             )
@@ -389,25 +437,6 @@ fn Evaluator::expand_comp_body_decls(
                 ),
               )
               continue
-            }
-            if add_field_entry_checked(
-                field_scope,
-                body_scope,
-                Regular,
-                name,
-                first.constraint,
-                rhs,
-              ) {
-              body_dirty.val = true
-            }
-            match first.alias_name {
-              Some(alias_name) =>
-                body_scope.aliases.push({
-                  name: alias_name,
-                  target: FieldAlias(field_scope, Regular, name),
-                  state: Unstarted,
-                })
-              None => ()
             }
             out.push(
               StaticField(

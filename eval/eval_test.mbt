@@ -624,7 +624,9 @@ test "eval cycle detection, EvalLimits guardrails, and unsupported Phase 2 featu
 ///|
 test "eval regressions: embedded field unify, open embed ellipsis, list concat limit, eq/utf8/paren default" {
   let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
-  // 1. Embedded field lookup unifies across local field and multiple embeds
+  // 1. Embedded fields do NOT create bare-identifier bindings in official CUE.
+  // Keep the original input as the standard negative: `url1` cannot see
+  // `port` introduced only by embedded #A/#B.
   let emb_unify = @eval.eval_source(
     (
       #|#A: { port: int }
@@ -640,14 +642,30 @@ test "eval regressions: embedded field unify, open embed ellipsis, list concat l
       #|}
     ),
   )
-  assert_false(emb_unify.is_bottom())
-  assert_eq(lookup_regular_field(emb_unify, "url1"), Some(String(":8080")))
-  match lookup_regular_field(emb_unify, "sub") {
-    Some(sub) =>
+  assert_true(emb_unify.is_bottom())
+  assert_eq(emb_unify.errors()[0].kind, UndefinedRef)
+  assert_eq(emb_unify.errors()[0].path, ["url1"])
+  // Legal nearby positive: an explicitly declared local field can be
+  // constrained by an embedded definition and read by a later interpolation.
+  let emb_local = @eval.eval_source(
+    (
+      #|#Base: { host: "localhost" }
+      #|sub: {
+      #|  #Base
+      #|  host: string
+      #|  url2: "http://\(host)"
+      #|}
+    ),
+  )
+  assert_false(emb_local.is_bottom())
+  match lookup_regular_field(emb_local, "sub") {
+    Some(sub) => {
+      assert_eq(lookup_regular_field(sub, "host"), Some(String("localhost")))
       assert_eq(
         lookup_regular_field(sub, "url2"),
         Some(String("http://localhost")),
       )
+    }
     None => fail("expected sub struct")
   }
   // 2. Embedding an ellipsis-opened definition preserves allow_ellipsis
@@ -755,7 +773,9 @@ test "eval codex review fixes #19-#25 regressions" {
   )
   assert_true(add_boom.is_bottom())
   assert_eq(add_boom.errors()[0].kind, ResourceLimit)
-  // #20: speculative embed probing must not permanently cache transient CycleError
+  // #20: embedded fields do not create bare bindings (official CUE). Keep the
+  // original probe inputs as standard negatives; add legal explicit-binding
+  // positives nearby, preserving order-independence coverage.
   let probe1 = @eval.eval_source(
     (
       #|a: b
@@ -764,10 +784,9 @@ test "eval codex review fixes #19-#25 regressions" {
       #|d: a
     ),
   )
-  assert_false(probe1.is_bottom())
-  assert_eq(lookup_regular_field(probe1, "a"), Some(Int(BigInt::from_int(1))))
-  assert_eq(lookup_regular_field(probe1, "d"), Some(Int(BigInt::from_int(1))))
-  assert_eq(lookup_regular_field(probe1, "c"), Some(Int(BigInt::from_int(1))))
+  assert_true(probe1.is_bottom())
+  assert_eq(probe1.errors()[0].kind, UndefinedRef)
+  assert_eq(probe1.errors()[0].path, ["a"])
   let probe2 = @eval.eval_source(
     (
       #|{ c: d }
@@ -776,10 +795,9 @@ test "eval codex review fixes #19-#25 regressions" {
       #|d: a
     ),
   )
-  assert_false(probe2.is_bottom())
-  assert_eq(lookup_regular_field(probe2, "a"), Some(Int(BigInt::from_int(1))))
-  assert_eq(lookup_regular_field(probe2, "d"), Some(Int(BigInt::from_int(1))))
-  assert_eq(lookup_regular_field(probe2, "c"), Some(Int(BigInt::from_int(1))))
+  assert_true(probe2.is_bottom())
+  assert_eq(probe2.errors()[0].kind, UndefinedRef)
+  assert_eq(probe2.errors()[0].path, ["a"])
   let probe_opaque = @eval.eval_source(
     (
       #|e: { c: d }
@@ -789,19 +807,78 @@ test "eval codex review fixes #19-#25 regressions" {
       #|d: a
     ),
   )
-  assert_false(probe_opaque.is_bottom())
+  assert_true(probe_opaque.is_bottom())
+  assert_eq(probe_opaque.errors()[0].kind, UndefinedRef)
+  assert_eq(probe_opaque.errors()[0].path, ["a"])
+  let probe1_pos = @eval.eval_source(
+    (
+      #|a: b
+      #|b: 1
+      #|{ c: d }
+      #|d: a
+    ),
+  )
+  assert_false(probe1_pos.is_bottom())
   assert_eq(
-    lookup_regular_field(probe_opaque, "a"),
+    lookup_regular_field(probe1_pos, "a"),
     Some(Int(BigInt::from_int(1))),
   )
   assert_eq(
-    lookup_regular_field(probe_opaque, "d"),
+    lookup_regular_field(probe1_pos, "d"),
     Some(Int(BigInt::from_int(1))),
   )
   assert_eq(
-    lookup_regular_field(probe_opaque, "c"),
+    lookup_regular_field(probe1_pos, "c"),
     Some(Int(BigInt::from_int(1))),
   )
+  let probe2_pos = @eval.eval_source(
+    (
+      #|{ c: d }
+      #|a: b
+      #|b: 1
+      #|d: a
+    ),
+  )
+  assert_false(probe2_pos.is_bottom())
+  assert_eq(
+    lookup_regular_field(probe2_pos, "a"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  assert_eq(
+    lookup_regular_field(probe2_pos, "d"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  assert_eq(
+    lookup_regular_field(probe2_pos, "c"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  let probe_opaque_pos = @eval.eval_source(
+    (
+      #|e: { c: d }
+      #|a: b
+      #|b: 1
+      #|e
+      #|d: a
+    ),
+  )
+  assert_false(probe_opaque_pos.is_bottom())
+  assert_eq(
+    lookup_regular_field(probe_opaque_pos, "a"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  assert_eq(
+    lookup_regular_field(probe_opaque_pos, "d"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  assert_eq(
+    lookup_regular_field(probe_opaque_pos, "c"),
+    Some(Int(BigInt::from_int(1))),
+  )
+  match lookup_regular_field(probe_opaque_pos, "e") {
+    Some(ev) =>
+      assert_eq(lookup_regular_field(ev, "c"), Some(Int(BigInt::from_int(1))))
+    None => fail("expected e struct")
+  }
   // #21: finite recursive definitions (#Node: { val?: int, next?: #Node })
   let rec_ok = @eval.eval_source(
     (
@@ -908,27 +985,28 @@ test "eval codex review fixes #19-#25 regressions" {
       #|y: x
     ),
   )
-  match disj_emb {
-    Disjunction(d) => {
-      assert_eq(d.items.length(), 2)
-      assert_eq(
-        lookup_regular_field(d.items[0].value, "x"),
-        Some(Int(BigInt::from_int(1))),
-      )
-      assert_eq(
-        lookup_regular_field(d.items[0].value, "y"),
-        Some(Int(BigInt::from_int(1))),
-      )
-      assert_eq(
-        lookup_regular_field(d.items[1].value, "x"),
-        Some(Int(BigInt::from_int(2))),
-      )
-      assert_eq(
-        lookup_regular_field(d.items[1].value, "y"),
-        Some(Int(BigInt::from_int(2))),
-      )
+  assert_true(disj_emb.is_bottom())
+  assert_eq(disj_emb.errors()[0].kind, UndefinedRef)
+  assert_eq(disj_emb.errors()[0].path, ["y"])
+  // Legal nearby positive: a field declared in the same struct is a lexical
+  // binding even when read from an embedded struct.
+  let disj_emb_pos = @eval.eval_source(
+    (
+      #|u: {
+      #|  x: 2
+      #|  {
+      #|    y: x
+      #|  }
+      #|}
+    ),
+  )
+  assert_false(disj_emb_pos.is_bottom())
+  match lookup_regular_field(disj_emb_pos, "u") {
+    Some(uv) => {
+      assert_eq(lookup_regular_field(uv, "x"), Some(Int(BigInt::from_int(2))))
+      assert_eq(lookup_regular_field(uv, "y"), Some(Int(BigInt::from_int(2))))
     }
-    _ => fail("expected correlated disjunction of structs")
+    None => fail("expected u struct")
   }
   let disj_emb_def = @eval.eval_source(
     (
@@ -936,13 +1014,26 @@ test "eval codex review fixes #19-#25 regressions" {
       #|*({x: 1}) | {x: 2}
     ),
   )
+  assert_true(disj_emb_def.is_bottom())
+  assert_eq(disj_emb_def.errors()[0].kind, UndefinedRef)
+  assert_eq(disj_emb_def.errors()[0].path, ["y"])
   let disj_def_res = @eval.resolve_default(disj_emb_def, budget)
+  assert_true(disj_def_res.is_bottom())
+  // Legal nearby positive: ordinary declared field with default disjunction.
+  let disj_emb_def_pos = @eval.eval_source(
+    (
+      #|x: *1 | int
+      #|y: x
+    ),
+  )
+  let disj_def_pos_res = @eval.resolve_default(disj_emb_def_pos, budget)
+  assert_false(disj_def_pos_res.is_bottom())
   assert_eq(
-    lookup_regular_field(disj_def_res, "x"),
+    lookup_regular_field(disj_def_pos_res, "x"),
     Some(Int(BigInt::from_int(1))),
   )
   assert_eq(
-    lookup_regular_field(disj_def_res, "y"),
+    lookup_regular_field(disj_def_pos_res, "y"),
     Some(Int(BigInt::from_int(1))),
   )
   // #24: iterative collect_or_branches & combine_struct_with_embeds depth/branch guards
@@ -1306,7 +1397,8 @@ test "round 3 #8b: cross-embed and conjunction aliased pattern propagation" {
 
 ///|
 test "round 3 #8c: multi-embed disjunction correlation and multi-file branch specialization" {
-  // Single-file multi-embed correlation
+  // Single-file multi-embed correlation: embedded fields do not bind `x`
+  // lexically in official CUE, so both variants reject with UndefinedRef.
   let single_bad = @eval.eval_source(
     (
       #|s: {
@@ -1316,7 +1408,8 @@ test "round 3 #8c: multi-embed disjunction correlation and multi-file branch spe
     ),
   )
   assert_true(single_bad.is_bottom())
-  assert_eq(single_bad.errors()[0].kind, ValueConflict)
+  assert_eq(single_bad.errors()[0].kind, UndefinedRef)
+  assert_eq(single_bad.errors()[0].path, ["s", "y"])
   let single_ok = @eval.eval_source(
     (
       #|s: {
@@ -1325,15 +1418,10 @@ test "round 3 #8c: multi-embed disjunction correlation and multi-file branch spe
       #|} & { x: 1, y: 1 }
     ),
   )
-  assert_false(single_ok.is_bottom())
-  match lookup_regular_field(single_ok, "s") {
-    Some(sv) => {
-      assert_eq(lookup_regular_field(sv, "x"), Some(Int(BigInt::from_int(1))))
-      assert_eq(lookup_regular_field(sv, "y"), Some(Int(BigInt::from_int(1))))
-    }
-    None => fail("expected s")
-  }
-  // Two disjunction embeds in the same struct
+  assert_true(single_ok.is_bottom())
+  assert_eq(single_ok.errors()[0].kind, UndefinedRef)
+  assert_eq(single_ok.errors()[0].path, ["s", "y"])
+  // Two disjunction embeds in the same struct: z cannot see embedded x/y.
   let two_disj = @eval.eval_source(
     (
       #|s: {
@@ -1343,10 +1431,26 @@ test "round 3 #8c: multi-embed disjunction correlation and multi-file branch spe
       #|} & { x: 2, y: 10 }
     ),
   )
-  assert_false(two_disj.is_bottom())
-  match lookup_regular_field(two_disj, "s") {
-    Some(sv) =>
+  assert_true(two_disj.is_bottom())
+  assert_eq(two_disj.errors()[0].kind, UndefinedRef)
+  assert_eq(two_disj.errors()[0].path, ["s", "z"])
+  // Legal nearby positive: explicitly declared fields in the same struct.
+  let local_pos = @eval.eval_source(
+    (
+      #|s: {
+      #|  x: 2
+      #|  y: 10
+      #|  z: x + y
+      #|}
+    ),
+  )
+  assert_false(local_pos.is_bottom())
+  match lookup_regular_field(local_pos, "s") {
+    Some(sv) => {
+      assert_eq(lookup_regular_field(sv, "x"), Some(Int(BigInt::from_int(2))))
+      assert_eq(lookup_regular_field(sv, "y"), Some(Int(BigInt::from_int(10))))
       assert_eq(lookup_regular_field(sv, "z"), Some(Int(BigInt::from_int(12))))
+    }
     None => fail("expected s")
   }
   // Multi-file disjunction embed correlation
@@ -1516,7 +1620,7 @@ test "commit 4: RawPattern closedness and open S coexisting with #D: S" {
 
 ///|
 test "commit 4: cross-dependent multi-disjunction embeds (single-file, multi-file, indirect)" {
-  // Single-file direct
+  // Single-file direct: embedded fields do not bind `x` lexically (official CUE).
   let single_bad = @eval.eval_source(
     (
       #|s: {
@@ -1526,7 +1630,8 @@ test "commit 4: cross-dependent multi-disjunction embeds (single-file, multi-fil
     ),
   )
   assert_true(single_bad.is_bottom())
-  assert_eq(single_bad.errors()[0].kind, ValueConflict)
+  assert_eq(single_bad.errors()[0].kind, UndefinedRef)
+  assert_eq(single_bad.errors()[0].path, ["s", "y"])
 
   let single_ok = @eval.eval_source(
     (
@@ -1536,13 +1641,12 @@ test "commit 4: cross-dependent multi-disjunction embeds (single-file, multi-fil
       #|} & { x: 1, y: 1, tag: 1 }
     ),
   )
-  assert_false(single_ok.is_bottom())
-  let sv = lookup_regular_field(single_ok, "s").unwrap()
-  assert_eq(lookup_regular_field(sv, "x"), Some(Int(BigInt::from_int(1))))
-  assert_eq(lookup_regular_field(sv, "y"), Some(Int(BigInt::from_int(1))))
-  assert_eq(lookup_regular_field(sv, "tag"), Some(Int(BigInt::from_int(1))))
+  assert_true(single_ok.is_bottom())
+  assert_eq(single_ok.errors()[0].kind, UndefinedRef)
+  assert_eq(single_ok.errors()[0].path, ["s", "y"])
 
-  // Multi-file split across two files
+  // Multi-file split across two files: x and y are declared package fields, so
+  // embedded contributions still correlate through ordinary unification.
   let multi_bad = @eval.eval_sources([
     "({y: x, tag: 0} | {y: x, tag: 1})", "({x: 1} | {x: 2})\nx: 1\ny: 2",
   ])
@@ -1555,7 +1659,7 @@ test "commit 4: cross-dependent multi-disjunction embeds (single-file, multi-fil
   assert_false(multi_ok.is_bottom())
   assert_eq(lookup_regular_field(multi_ok, "y"), Some(Int(BigInt::from_int(2))))
 
-  // Indirect via let bindings & defs
+  // Indirect via let bindings & defs: x is still only embedded, so reject.
   let ind_let_bad = @eval.eval_source(
     (
       #|s: {
@@ -1567,7 +1671,8 @@ test "commit 4: cross-dependent multi-disjunction embeds (single-file, multi-fil
     ),
   )
   assert_true(ind_let_bad.is_bottom())
-  assert_eq(ind_let_bad.errors()[0].kind, ValueConflict)
+  assert_eq(ind_let_bad.errors()[0].kind, UndefinedRef)
+  assert_eq(ind_let_bad.errors()[0].path, ["s", "let[]", "y"])
 
   let ind_def_bad = @eval.eval_source(
     (
@@ -1580,7 +1685,23 @@ test "commit 4: cross-dependent multi-disjunction embeds (single-file, multi-fil
     ),
   )
   assert_true(ind_def_bad.is_bottom())
-  assert_eq(ind_def_bad.errors()[0].kind, ValueConflict)
+  assert_eq(ind_def_bad.errors()[0].kind, UndefinedRef)
+  assert_eq(ind_def_bad.errors()[0].path, ["s", "#D1", "y"])
+  // Legal nearby positive: declared local fields correlate normally.
+  let local_pos = @eval.eval_source(
+    (
+      #|s: {
+      #|  x: 1
+      #|  y: x
+      #|  tag: 1
+      #|}
+    ),
+  )
+  assert_false(local_pos.is_bottom())
+  let lsv = lookup_regular_field(local_pos, "s").unwrap()
+  assert_eq(lookup_regular_field(lsv, "x"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(lsv, "y"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(lsv, "tag"), Some(Int(BigInt::from_int(1))))
 
   // Branch product budget check before enumerating
   let tight_br : @eval.EvalLimits = {
@@ -2953,4 +3074,84 @@ test "wave 4: recursive optional-field cycle deferral for structured Draft-07 an
   })
   assert_true(rl_res.is_bottom())
   assert_eq(rl_res.errors()[0].kind, ResourceLimit)
+}
+
+///|
+test "eval embed contributions are preserved when plan fallback is used" {
+  let pos = @eval.eval_source(
+    (
+      #|u: {
+      #|    x: {a: 1}
+      #|    {x: {b: 2}}
+      #|    y: x & {c: 3}
+      #|}
+    ),
+  )
+  assert_false(pos.is_bottom())
+  let u_pos = lookup_regular_field(pos, "u").unwrap()
+  let x_pos = lookup_regular_field(u_pos, "x").unwrap()
+  assert_eq(lookup_regular_field(x_pos, "a"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(x_pos, "b"), Some(Int(BigInt::from_int(2))))
+  let y_pos = lookup_regular_field(u_pos, "y").unwrap()
+  assert_eq(lookup_regular_field(y_pos, "a"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(y_pos, "b"), Some(Int(BigInt::from_int(2))))
+  assert_eq(lookup_regular_field(y_pos, "c"), Some(Int(BigInt::from_int(3))))
+
+  let swap = @eval.eval_source(
+    (
+      #|u: {
+      #|    x: {a: 1}
+      #|    {x: {b: 2}}
+      #|    y: {c: 3} & x
+      #|}
+    ),
+  )
+  assert_false(swap.is_bottom())
+  let u_swap = lookup_regular_field(swap, "u").unwrap()
+  let y_swap = lookup_regular_field(u_swap, "y").unwrap()
+  assert_eq(lookup_regular_field(y_swap, "a"), Some(Int(BigInt::from_int(1))))
+  assert_eq(lookup_regular_field(y_swap, "b"), Some(Int(BigInt::from_int(2))))
+  assert_eq(lookup_regular_field(y_swap, "c"), Some(Int(BigInt::from_int(3))))
+
+  let conflict = @eval.eval_source(
+    (
+      #|u: {
+      #|    x: {a: 1}
+      #|    {x: {b: 2}}
+      #|    y: x & {b: 3}
+      #|}
+    ),
+  )
+  assert_true(conflict.is_bottom())
+  assert_eq(conflict.errors()[0].kind, ValueConflict)
+  assert_eq(conflict.errors()[0].path, ["u", "y", "b"])
+
+  let inc = @eval.eval_source(
+    (
+      #|u: {
+      #|    x: {a: int}
+      #|    {x: {a: 2}}
+      #|    y: x & {b: 3}
+      #|}
+    ),
+  )
+  assert_false(inc.is_bottom())
+  let u_inc = lookup_regular_field(inc, "u").unwrap()
+  let y_inc = lookup_regular_field(u_inc, "y").unwrap()
+  assert_eq(lookup_regular_field(y_inc, "a"), Some(Int(BigInt::from_int(2))))
+  assert_eq(lookup_regular_field(y_inc, "b"), Some(Int(BigInt::from_int(3))))
+}
+
+///|
+test "static builtin names allowed in inactive branches but unknown refs fail" {
+  let inactive = @eval.eval_source("u: {if false {x: len}, a: 1}")
+  assert_false(inactive.is_bottom())
+  let u_in = lookup_regular_field(inactive, "u").unwrap()
+  assert_eq(lookup_regular_field(u_in, "a"), Some(Int(BigInt::from_int(1))))
+  let paren = @eval.eval_source("u: {if false {x: (len)(\"hi\")}, a: 1}")
+  assert_false(paren.is_bottom())
+  let unknown = @eval.eval_source("u: {if false {x: missing(\"hi\")}, a: 1}")
+  assert_true(unknown.is_bottom())
+  assert_eq(unknown.errors()[0].kind, UndefinedRef)
+  assert_eq(unknown.errors()[0].path, ["u", "x"])
 }

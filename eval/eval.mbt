@@ -161,6 +161,10 @@ priv struct Scope {
   embeds : Array[EmbedEntry]
   imports : Array[(String, String)]
   skip_optional_local : Bool
+  lexical_fields : Array[(@syntax.IdentKind, String)]
+  mut static_checked : Bool
+  mut static_errors : Array[CueError]
+  mut close_field_values : Bool
 }
 
 ///|
@@ -178,6 +182,8 @@ priv struct Evaluator {
   pkg_value_resolver : ((String, String, EvalBudget) -> Value?)?
   validator_resolver : ((String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult)?
   imported_packages : Map[String, Value]
+  imported_plan_scopes : Map[String, Scope]
+  imported_plan_roots : Map[String, Int32]
   mut current_pkg_id : Int32
   mut next_scope_id : Int32
   mut next_template_id : Int32
@@ -186,6 +192,7 @@ priv struct Evaluator {
   mut optional_cycle_depth : Int32
   deferred_opt_templates : Map[Int32, Array[DeferredOptField]]
   aliased_raw_patterns : Map[Int32, Array[RawPattern]]
+  plan_nodes : Array[PlanNode]
 }
 
 ///|
@@ -204,6 +211,8 @@ fn Evaluator::new_with_config_and_budget(
     pkg_value_resolver: config.pkg_value_resolver,
     validator_resolver: config.validator_resolver,
     imported_packages: Map([]),
+    imported_plan_scopes: Map([]),
+    imported_plan_roots: Map([]),
     current_pkg_id: 0,
     next_scope_id: 1,
     next_template_id: 1,
@@ -212,6 +221,7 @@ fn Evaluator::new_with_config_and_budget(
     optional_cycle_depth: 0,
     deferred_opt_templates: Map([]),
     aliased_raw_patterns: Map([]),
+    plan_nodes: [],
   }
 }
 
@@ -268,6 +278,10 @@ fn Evaluator::new_scope(
     embeds: [],
     imports: [],
     skip_optional_local,
+    lexical_fields: [],
+    static_checked: false,
+    static_errors: [],
+    close_field_values: false,
   }
 }
 
@@ -279,6 +293,17 @@ fn Evaluator::record_cycle_target(
 ) -> Unit {
   for i, pair in self.active_keys {
     if pair.0 == scope_id && pair.1 == key {
+      if self.min_cycle_depth < 0 || i < self.min_cycle_depth {
+        self.min_cycle_depth = i
+      }
+      return
+    }
+  }
+  // Plan materialization shares one slot FieldGroup across participant
+  // instance scopes; a self-reference may be resolved from a sibling scope
+  // while the group's active key was entered under the slot's owner scope.
+  for i, pair in self.active_keys {
+    if pair.1 == key {
       if self.min_cycle_depth < 0 || i < self.min_cycle_depth {
         self.min_cycle_depth = i
       }
@@ -1662,6 +1687,7 @@ fn Evaluator::preload_package_deps(
 ) -> Result[Unit, Value] {
   for i, dep in deps {
     self.current_pkg_id = i + 1
+    let mut plan_source_files : Array[@syntax.File] = []
     let raw_val = if dep.files.is_empty() {
       Struct(StructValue::normalized([], [], [], false))
     } else {
@@ -1673,10 +1699,11 @@ fn Evaluator::preload_package_deps(
           return Err(Bottom([err]))
         }
       }
+      plan_source_files = eff_dep_files
       self.eval_files_impl(eff_dep_files)
     }
     let checked = self.validate_determined_in_eval(raw_val)
-    let errs = collect_errors(checked)
+    let errs = filter_determined_errors(collect_errors(checked))
     if !errs.is_empty() {
       self.current_pkg_id = 0
       return Err(Bottom(errs))
@@ -1690,10 +1717,45 @@ fn Evaluator::preload_package_deps(
     }
     let canon_key = "\{dep.import_path}:\{dep.pkg_name}"
     self.imported_packages.set(canon_key, stripped)
-    if !dep.import_path.contains(":") &&
+    let alias_install = !dep.import_path.contains(":") &&
       !dep.import_path.is_empty() &&
-      dep.pkg_name == last_path_segment(dep.import_path) {
+      dep.pkg_name == last_path_segment(dep.import_path)
+    if alias_install {
       self.imported_packages.set(dep.import_path, stripped)
+    }
+    if plan_source_files.length() == 1 &&
+      plan_source_files[0].imports.is_empty() &&
+      plan_decls_compatible(plan_source_files[0].decls) {
+      let tscope = self.new_scope(None)
+      let scoped : Array[ScopedDecl] = []
+      let cursor : Ref[Int32] = { val: 0, }
+      register_decls_scoped(
+        tscope,
+        tscope,
+        plan_source_files[0].decls,
+        scoped,
+        true,
+        cursor,
+      )
+      match
+        self.plan_from_struct_decls(
+          plan_source_files[0].decls,
+          Some(tscope),
+          i + 1,
+        ) {
+        Ok(pid) => {
+          self.imported_plan_scopes.set(canon_key, tscope)
+          self.imported_plan_roots.set(canon_key, pid)
+          if alias_install {
+            self.imported_plan_scopes.set(dep.import_path, tscope)
+            self.imported_plan_roots.set(dep.import_path, pid)
+          }
+        }
+        Err(v) => {
+          self.current_pkg_id = 0
+          return Err(v)
+        }
+      }
     }
   }
   self.current_pkg_id = 0
@@ -1708,6 +1770,8 @@ pub struct SchemaSession {
   priv ev : Evaluator
   priv schema : Value
   priv ast_nodes_used : Int32
+  priv schema_plan : Int32?
+  priv schema_scope : Scope?
 }
 
 ///|
@@ -1725,19 +1789,41 @@ fn build_schema_session(
       expr,
       budget.limits().max_ast_nodes,
     ) {
-    Err(v) => return { ev, schema: v, ast_nodes_used: 0, }
+    Err(v) =>
+      return {
+        ev,
+        schema: v,
+        ast_nodes_used: 0,
+        schema_plan: None,
+        schema_scope: None,
+      }
     Ok(n) => n
   }
   match ev.preload_package_deps(config.package_deps, config.tags) {
-    Err(v) => return { ev, schema: v, ast_nodes_used, }
+    Err(v) =>
+      return {
+        ev,
+        schema: v,
+        ast_nodes_used,
+        schema_plan: None,
+        schema_scope: None,
+      }
     Ok(_) => ()
   }
+  let mut plan_files : Array[@syntax.File] = []
   let schema : Value = match expr {
     Some(e) => {
       let eff_files = match
         rewrite_files_with_tags(files, config.tags, ev.budget) {
         Ok(fs) => fs
-        Err(err) => return { ev, schema: Bottom([err]), ast_nodes_used, }
+        Err(err) =>
+          return {
+            ev,
+            schema: Bottom([err]),
+            ast_nodes_used,
+            schema_plan: None,
+            schema_scope: None,
+          }
       }
       ev.eval_files_expr_impl(eff_files, e)
     }
@@ -1748,8 +1834,16 @@ fn build_schema_session(
         let eff_files = match
           rewrite_files_with_tags(files, config.tags, ev.budget) {
           Ok(fs) => fs
-          Err(err) => return { ev, schema: Bottom([err]), ast_nodes_used, }
+          Err(err) =>
+            return {
+              ev,
+              schema: Bottom([err]),
+              ast_nodes_used,
+              schema_plan: None,
+              schema_scope: None,
+            }
         }
+        plan_files = eff_files
         if eff_files.length() == 1 {
           let scope = ev.new_scope(None)
           match ev.register_file_imports(scope, eff_files[0]) {
@@ -1762,7 +1856,38 @@ fn build_schema_session(
         }
       }
   }
-  { ev, schema, ast_nodes_used, }
+  let mut schema_plan : Int32? = None
+  let mut schema_scope : Scope? = None
+  if plan_files.length() == 1 &&
+    plan_files[0].imports.is_empty() &&
+    plan_decls_compatible(plan_files[0].decls) {
+    let tscope = ev.new_scope(None)
+    let scoped : Array[ScopedDecl] = []
+    let cursor : Ref[Int32] = { val: 0, }
+    register_decls_scoped(
+      tscope,
+      tscope,
+      plan_files[0].decls,
+      scoped,
+      true,
+      cursor,
+    )
+    match ev.plan_from_struct_decls(plan_files[0].decls, Some(tscope), 0) {
+      Ok(pid) => {
+        schema_plan = Some(pid)
+        schema_scope = Some(tscope)
+      }
+      Err(v) =>
+        return {
+          ev,
+          schema: v,
+          ast_nodes_used,
+          schema_plan: None,
+          schema_scope: None,
+        }
+    }
+  }
+  { ev, schema, ast_nodes_used, schema_plan, schema_scope, }
 }
 
 ///|
@@ -2224,7 +2349,12 @@ fn Evaluator::resolve_for_concrete_rec(
 /// `Evaluator` context so deferred recursive templates inside `matchN` and
 /// `list.MatchN` are preserved.
 pub fn SchemaSession::resolve_default(self : SchemaSession) -> SchemaSession {
-  { ..self, schema: self.ev.resolve_default_in_eval(self.schema), }
+  let base = match self.schema_plan {
+    Some(pid) => self.ev.materialize_plan(pid)
+    None => self.schema
+  }
+  let resolved = self.ev.resolve_default_in_eval(base)
+  { ..self, schema: resolved, schema_plan: None, schema_scope: None, }
 }
 
 ///|
@@ -2232,7 +2362,11 @@ pub fn SchemaSession::resolve_default(self : SchemaSession) -> SchemaSession {
 /// `list.MatchN`) within this session's `Evaluator` context, returning a value
 /// ready for structural concreteness checking.
 pub fn SchemaSession::resolve_for_concrete(self : SchemaSession) -> Value {
-  let resolved = self.ev.resolve_default_in_eval(self.schema)
+  let base = match self.schema_plan {
+    Some(pid) => self.ev.materialize_plan(pid)
+    None => self.schema
+  }
+  let resolved = self.ev.resolve_default_in_eval(base)
   clone_value_detached(
     self.ev.resolve_for_concrete_rec(resolved).0,
     self.ev.snapshot_max_depth(),
@@ -2246,12 +2380,30 @@ pub fn SchemaSession::resolve_for_concrete(self : SchemaSession) -> Value {
 pub fn SchemaSession::validate_schema(
   self : SchemaSession,
 ) -> Result[SchemaSession, Array[CueError]] {
-  let checked = self.ev.validate_determined_in_eval(self.schema)
-  let errs = collect_errors(checked)
-  if !errs.is_empty() {
-    Err(errs)
-  } else {
-    Ok({ ..self, schema: checked, })
+  match self.schema_plan {
+    Some(pid) => {
+      let static_errs = self.ev.plan_static_errors(pid)
+      if !static_errs.is_empty() {
+        return Err(static_errs)
+      }
+      let (snapshot, active_scope) = self.ev.materialize_plan_with_scope(pid)
+      let checked = self.ev.validate_determined_in_eval(snapshot)
+      let errs = filter_determined_errors(collect_errors(checked))
+      if !errs.is_empty() {
+        Err(errs)
+      } else {
+        Ok({ ..self, schema: checked, schema_scope: Some(active_scope), })
+      }
+    }
+    None => {
+      let checked = self.ev.validate_determined_in_eval(self.schema)
+      let errs = collect_errors(checked)
+      if !errs.is_empty() {
+        Err(errs)
+      } else {
+        Ok({ ..self, schema: checked, })
+      }
+    }
   }
 }
 
@@ -2264,31 +2416,91 @@ pub fn SchemaSession::select_def(
   def_name : String,
   kind : @syntax.IdentKind,
 ) -> Result[SchemaSession, Array[CueError]] {
-  let schema_errs = collect_errors(self.schema)
-  if !schema_errs.is_empty() {
-    return Err(schema_errs)
-  }
-  match self.schema {
-    Struct(s) => {
-      for f in s.fields {
-        if f.name == def_name && f.kind == kind {
-          return Ok({ ..self, schema: f.value, })
-        }
+  match self.schema_plan {
+    Some(pid) => {
+      let static_errs = self.ev.plan_static_errors(pid)
+      if !static_errs.is_empty() {
+        return Err(static_errs)
       }
-      Err([
+      let (root_val, root_scope) = self.ev.materialize_plan_with_scope(pid)
+      let root_errs = filter_determined_errors(collect_errors(root_val))
+      if !root_errs.is_empty() {
+        return Err(root_errs)
+      }
+      let not_found : Array[CueError] = [
         CueError::new(
           UndefinedRef,
           "definition `\{def_name}` not found in schema",
         ),
-      ])
+      ]
+      let lookup_scope = match self.schema_scope {
+        Some(sc) => sc
+        None => root_scope
+      }
+      match find_field_group(lookup_scope, kind, def_name) {
+        Some(fg) =>
+          match self.ev.plan_from_field_group(fg) {
+            Err(v) => Err(plan_failure_errors(v))
+            Ok(Some(subpid)) => {
+              let (snapshot, sub_scope) = self.ev.materialize_plan_with_scope(
+                subpid,
+              )
+              return Ok({
+                ..self,
+                schema: snapshot,
+                schema_plan: Some(subpid),
+                schema_scope: Some(sub_scope),
+              })
+            }
+            Ok(None) =>
+              match root_val {
+                Struct(s) => {
+                  for f in s.fields {
+                    if f.name == def_name && f.kind == kind {
+                      return Ok({
+                        ..self,
+                        schema: f.value,
+                        schema_plan: None,
+                        schema_scope: None,
+                      })
+                    }
+                  }
+                  Err(not_found)
+                }
+                _ => Err(not_found)
+              }
+          }
+        None => Err(not_found)
+      }
     }
-    _ =>
-      Err([
-        CueError::new(
-          UndefinedRef,
-          "definition `\{def_name}` not found in schema",
-        ),
-      ])
+    None => {
+      let schema_errs = collect_errors(self.schema)
+      if !schema_errs.is_empty() {
+        return Err(schema_errs)
+      }
+      match self.schema {
+        Struct(s) => {
+          for f in s.fields {
+            if f.name == def_name && f.kind == kind {
+              return Ok({ ..self, schema: f.value, })
+            }
+          }
+          Err([
+            CueError::new(
+              UndefinedRef,
+              "definition `\{def_name}` not found in schema",
+            ),
+          ])
+        }
+        _ =>
+          Err([
+            CueError::new(
+              UndefinedRef,
+              "definition `\{def_name}` not found in schema",
+            ),
+          ])
+      }
+    }
   }
 }
 
@@ -2318,15 +2530,68 @@ pub fn SchemaSession::unify_expr(
           ResourceLimit,
           LimitError::AstNodesExceeded(saturate_ast_inc(max_nodes), max_nodes).message(),
         ),
+        schema_plan: None,
+        schema_scope: None,
       }
     Ok(n) => n
   }
   let scope = self.ev.new_scope(None)
-  let data_val = self.ev.eval_expr_in_scope(scope, data_expr)
-  {
-    ev: self.ev,
-    schema: self.ev.unify_with_deferred(self.schema, data_val),
-    ast_nodes_used: self.ast_nodes_used + expr_nodes,
+  match self.schema_plan {
+    Some(pid) =>
+      match self.ev.plan_term_for_expr(scope, data_expr) {
+        Err(v) =>
+          {
+            ..self,
+            schema: v,
+            schema_plan: None,
+            schema_scope: None,
+            ast_nodes_used: self.ast_nodes_used + expr_nodes,
+          }
+        Ok(Some(data_pid)) =>
+          match self.ev.alloc_conjunction([pid, data_pid]) {
+            Err(v) =>
+              {
+                ..self,
+                schema: v,
+                schema_plan: None,
+                schema_scope: None,
+                ast_nodes_used: self.ast_nodes_used + expr_nodes,
+              }
+            Ok(combined) => {
+              let (snapshot, active_scope) = self.ev.materialize_plan_with_scope(
+                combined,
+              )
+              {
+                ..self,
+                schema: snapshot,
+                schema_plan: Some(combined),
+                schema_scope: Some(active_scope),
+                ast_nodes_used: self.ast_nodes_used + expr_nodes,
+              }
+            }
+          }
+        Ok(None) => {
+          let data_val = self.ev.eval_expr_in_scope(scope, data_expr)
+          let base = self.ev.materialize_plan(pid)
+          {
+            ..self,
+            schema: self.ev.unify_with_deferred(base, data_val),
+            schema_plan: None,
+            schema_scope: None,
+            ast_nodes_used: self.ast_nodes_used + expr_nodes,
+          }
+        }
+      }
+    None => {
+      let data_val = self.ev.eval_expr_in_scope(scope, data_expr)
+      {
+        ..self,
+        schema: self.ev.unify_with_deferred(self.schema, data_val),
+        schema_plan: None,
+        schema_scope: None,
+        ast_nodes_used: self.ast_nodes_used + expr_nodes,
+      }
+    }
   }
 }
 
@@ -2358,24 +2623,98 @@ pub fn SchemaSession::unify_file(
           ResourceLimit,
           LimitError::AstNodesExceeded(saturate_ast_inc(max_nodes), max_nodes).message(),
         ),
+        schema_plan: None,
+        schema_scope: None,
       }
     Ok(n) => n
   }
   let eff_file = match
     rewrite_files_with_tags([data_file], tags, self.ev.budget) {
     Ok(fs) => fs[0]
-    Err(err) => return { ..self, schema: Bottom([err]), }
+    Err(err) =>
+      return {
+        ..self,
+        schema: Bottom([err]),
+        schema_plan: None,
+        schema_scope: None,
+      }
   }
-  let scope = self.ev.new_scope(None)
-  match self.ev.register_file_imports(scope, eff_file) {
-    Err(v) => return { ..self, schema: v, }
-    Ok(_) => ()
-  }
-  let data_val = self.ev.eval_struct_decls_in_scope(scope, eff_file.decls, None)
-  {
-    ev: self.ev,
-    schema: self.ev.unify_with_deferred(self.schema, data_val),
-    ast_nodes_used: self.ast_nodes_used + file_nodes,
+  match self.schema_plan {
+    Some(pid) =>
+      if eff_file.imports.is_empty() && plan_decls_compatible(eff_file.decls) {
+        match self.ev.plan_from_struct_decls(eff_file.decls, None, 0) {
+          Err(v) =>
+            return {
+              ..self,
+              schema: v,
+              schema_plan: None,
+              schema_scope: None,
+              ast_nodes_used: self.ast_nodes_used + file_nodes,
+            }
+          Ok(data_pid) =>
+            match self.ev.alloc_conjunction([pid, data_pid]) {
+              Err(v) =>
+                return {
+                  ..self,
+                  schema: v,
+                  schema_plan: None,
+                  schema_scope: None,
+                  ast_nodes_used: self.ast_nodes_used + file_nodes,
+                }
+              Ok(combined) => {
+                let (snapshot, active_scope) = self.ev.materialize_plan_with_scope(
+                  combined,
+                )
+                {
+                  ..self,
+                  schema: snapshot,
+                  schema_plan: Some(combined),
+                  schema_scope: Some(active_scope),
+                  ast_nodes_used: self.ast_nodes_used + file_nodes,
+                }
+              }
+            }
+        }
+      } else {
+        let scope = self.ev.new_scope(None)
+        match self.ev.register_file_imports(scope, eff_file) {
+          Err(v) =>
+            return { ..self, schema: v, schema_plan: None, schema_scope: None, }
+          Ok(_) => ()
+        }
+        let data_val = self.ev.eval_struct_decls_in_scope(
+          scope,
+          eff_file.decls,
+          None,
+        )
+        let base = self.ev.materialize_plan(pid)
+        {
+          ..self,
+          schema: self.ev.unify_with_deferred(base, data_val),
+          schema_plan: None,
+          schema_scope: None,
+          ast_nodes_used: self.ast_nodes_used + file_nodes,
+        }
+      }
+    None => {
+      let scope = self.ev.new_scope(None)
+      match self.ev.register_file_imports(scope, eff_file) {
+        Err(v) => return { ..self, schema: v, }
+        Ok(_) => ()
+      }
+      let data_val = self.ev.eval_struct_decls_in_scope(
+        scope,
+        eff_file.decls,
+        None,
+      )
+      {
+        ..self,
+        schema: self.ev.unify_with_deferred(self.schema, data_val),
+        schema_plan: None,
+        schema_scope: None,
+        ast_nodes_used: self.ast_nodes_used + file_nodes,
+      }
+    }
   }
 }
 
@@ -2400,6 +2739,8 @@ pub fn SchemaSession::from_sources(
           ev: Evaluator::new_with_config_and_budget(config, eff_budget),
           schema: err_v,
           ast_nodes_used: 0,
+          schema_plan: None,
+          schema_scope: None,
         }
       None => ()
     }
@@ -2412,6 +2753,8 @@ pub fn SchemaSession::from_sources(
           ev: Evaluator::new_with_config_and_budget(config, eff_budget),
           schema: syntax_error_to_bottom(err),
           ast_nodes_used: 0,
+          schema_plan: None,
+          schema_scope: None,
         }
       Ok(file) => files.push(file)
     }
@@ -2771,23 +3114,33 @@ fn Evaluator::eval_field_group(
   self.min_cycle_depth = -1
   fg.state = Evaluating
   let (final_val, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-    let mut acc : Value = Top
-    for entry in fg.entries {
-      let ev_val = self.eval_expr_in_scope(entry.scope, entry.expr)
-      acc = self.unify_with_deferred(acc, ev_val)
-      match acc {
-        Bottom(errs) if has_resource_limit_error(errs) => break
-        _ => ()
-      }
-    }
-    match fg.kind {
-      Def | HiddenDef =>
-        if acc.is_bottom() {
-          acc
-        } else {
-          self.close_value_with_deferred(acc)
+    match self.try_plan_field_group(fg) {
+      Some(v) => v
+      None => {
+        let mut acc : Value = Top
+        for entry in fg.entries {
+          let raw_val = self.eval_expr_in_scope(entry.scope, entry.expr)
+          let ev_val = if entry.scope.close_field_values && !raw_val.is_bottom() {
+            self.close_value_with_deferred(raw_val)
+          } else {
+            raw_val
+          }
+          acc = self.unify_with_deferred(acc, ev_val)
+          match acc {
+            Bottom(errs) if has_resource_limit_error(errs) => break
+            _ => ()
+          }
         }
-      Regular | Hidden => acc
+        match fg.kind {
+          Def | HiddenDef =>
+            if acc.is_bottom() {
+              acc
+            } else {
+              self.close_value_with_deferred(acc)
+            }
+          Regular | Hidden => acc
+        }
+      }
     }
   })
   let fatal_opt : Array[CueError]? = if trapped.is_empty() {
@@ -3309,12 +3662,14 @@ fn is_bound_in_scope(
         }
       }
     }
-    match find_field_group(sc, kind, name) {
-      Some(fg) =>
-        if !(sc.skip_optional_local && fg.constraint == Optional) {
-          return true
-        }
-      None => ()
+    if scope_has_lexical_field(sc, kind, name) {
+      match find_lexical_field_group_owner(sc, kind, name) {
+        Some((_, fg)) =>
+          if !(sc.skip_optional_local && fg.constraint == Optional) {
+            return true
+          }
+        None => ()
+      }
     }
     cur = sc.parent
   }
@@ -3471,6 +3826,67 @@ fn Evaluator::lookup_field_in_single_scope(
 }
 
 ///|
+fn Evaluator::lookup_lexical_field_in_single_scope(
+  self : Evaluator,
+  sc : Scope,
+  kind : @syntax.IdentKind,
+  name : String,
+  span : @syntax.Span,
+  skip_optional_local : Bool,
+) -> Result[(Bool, Bool, Value), Value] {
+  let mut found = false
+  let mut saw_optional_local = false
+  let mut acc : Value = Top
+  if scope_has_lexical_field(sc, kind, name) {
+    match find_lexical_field_group_owner(sc, kind, name) {
+      Some((owner, fg)) => {
+        if skip_optional_local && fg.constraint == Optional {
+          saw_optional_local = true
+        } else {
+          let v = self.eval_field_group(owner, fg, Some(span))
+          match v {
+            Bottom(errs) if has_resource_limit_error(errs) =>
+              return Err(Bottom(errs))
+            _ => ()
+          }
+          acc = v
+          found = true
+        }
+        // An explicitly declared lexical field still receives constraints from
+        // embedded values in the same struct; embedded fields themselves never
+        // create new lexical bindings.
+        for i in 0..<owner.embeds.length() {
+          match owner.embeds[i].state {
+            Evaluating => continue
+            Unstarted =>
+              if !embed_expr_may_provide_field(owner.embeds[i].expr, kind, name) {
+                continue
+              }
+            Evaluated(_, _) => ()
+          }
+          let ev = self.eval_embed_entry(owner, i, Some(span))
+          match extract_embed_field(ev, kind, name, self.budget) {
+            Err(limit_v) => return Err(limit_v)
+            Ok(Some(fv)) => {
+              acc = if found { self.unify_with_deferred(acc, fv) } else { fv }
+              found = true
+              match acc {
+                Bottom(errs) if has_resource_limit_error(errs) =>
+                  return Err(Bottom(errs))
+                _ => ()
+              }
+            }
+            Ok(None) => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  Ok((found, saw_optional_local, acc))
+}
+
+///|
 fn Evaluator::lookup_ident(
   self : Evaluator,
   scope : Scope,
@@ -3494,7 +3910,7 @@ fn Evaluator::lookup_ident(
       }
     }
     match
-      self.lookup_field_in_single_scope(
+      self.lookup_lexical_field_in_single_scope(
         sc,
         kind,
         name,
@@ -3504,7 +3920,16 @@ fn Evaluator::lookup_ident(
       Err(limit_v) => return limit_v
       Ok((true, _, acc)) => return acc
       Ok((false, true, _)) => saw_optional_local = true
-      Ok((false, false, _)) => ()
+      Ok((false, false, _)) =>
+        if scope_has_lexical_field(sc, kind, name) {
+          // A lexical declaration in this scope shadows any outer field even
+          // if its shared slot is not ready yet.
+          return bottom_err(
+            UndefinedRef,
+            "undefined reference `\{name}`",
+            span~,
+          )
+        }
     }
     if kind == Regular {
       match find_scope_import(sc, name) {
@@ -4472,6 +4897,14 @@ fn Evaluator::eval_struct_decls_raw(
         pkg_scope is None,
         emb_cursor,
       )
+      let static_errs = static_check_scope_for_decls(scope, decls, self.budget)
+      if !static_errs.is_empty() {
+        self.budget.leave_depth()
+        if has_resource_limit_error(static_errs) {
+          return Err(Bottom(static_errs))
+        }
+        return Ok(raw_single(Bottom(static_errs)))
+      }
       if pkg_scope is None {
         for pin in pinned_embeds {
           match pin {
@@ -5068,6 +5501,21 @@ fn Evaluator::eval_files_raw_with_expr(
     file_scopes.push(fscope)
     file_scoped_decls.push(sd)
   }
+  let mut static_errs : Array[CueError] = []
+  for i, file in files {
+    static_errs = merge_errors(
+      static_errs,
+      static_check_scope_for_decls(file_scopes[i], file.decls, self.budget),
+    )
+  }
+  if !static_errs.is_empty() {
+    self.budget.leave_depth()
+    let sorted = dedup_sorted_errors(static_errs)
+    if has_resource_limit_error(sorted) {
+      return Err(Bottom(sorted))
+    }
+    return Ok(raw_single(Bottom(sorted)))
+  }
   for pin in pinned_embeds {
     match pin {
       PinAst(idx, tag, outer_sc, expr, close_res) =>
@@ -5414,6 +5862,7 @@ fn Evaluator::eval_expr_against_root_value(
     Struct(root_s) => {
       let eval_scope = self.new_scope(None, skip_optional_local=true)
       for f in root_s.fields {
+        add_lexical_field(eval_scope, f.kind, f.name)
         eval_scope.fields.push({
           name: f.name,
           kind: f.kind,
@@ -6453,7 +6902,7 @@ fn Evaluator::resolve_import_for_call(
       }
     }
     match
-      self.lookup_field_in_single_scope(
+      self.lookup_lexical_field_in_single_scope(
         sc,
         Regular,
         alias_name,
@@ -6695,6 +7144,7 @@ fn Evaluator::resolve_cmp_selector(
                         )
                         match f2.label {
                           Ident(n2, k2, _) => {
+                            add_lexical_field(rs, k2, n2)
                             let _ = add_field_entry_checked(
                               rs,
                               ds2,
@@ -7290,10 +7740,14 @@ fn Evaluator::eval_custom_cmp_less(
       state: Unstarted,
     })
   }
+  for fg in cmp_scope.fields {
+    add_lexical_field(cmp_scope, fg.kind, fg.name)
+  }
   for pair in wrapper_scopes {
     let w = pair.1
     for fg in cmp_scope.fields {
       w.fields.push(fg)
+      add_lexical_field(w, fg.kind, fg.name)
     }
     for lb in cmp_scope.lets {
       w.lets.push(lb)
@@ -8442,6 +8896,20 @@ fn Evaluator::eval_binary(
   match op {
     Or => return self.eval_disjunction_expr(scope, left_expr, right_expr)
     And => {
+      match self.plan_term_for_expr(scope, left_expr) {
+        Err(v) => return v
+        Ok(Some(lid)) =>
+          match self.plan_term_for_expr(scope, right_expr) {
+            Err(v) => return v
+            Ok(Some(rid)) =>
+              match self.alloc_conjunction([lid, rid]) {
+                Err(v) => return v
+                Ok(root) => return self.materialize_plan(root)
+              }
+            Ok(None) => ()
+          }
+        Ok(None) => ()
+      }
       let l = self.eval_expr_in_scope(scope, left_expr)
       match l {
         Bottom(errs) if has_resource_limit_error(errs) => return Bottom(errs)

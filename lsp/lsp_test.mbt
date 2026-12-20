@@ -2319,7 +2319,18 @@ test "lsp 3.17 R19 & R20: semanticTokens top-level field alias & workspace/symbo
 ///|
 test "lsp 3.17 R28: embedded struct bare reference rename & eval preservation" {
   let uri = "file:///ws/embed_bare.cue"
-  let src = "package app\nobj: { port: 80 }\nx: { obj, y: port }\n"
+  // Standard negative: bare `port` is not visible through an embedded field.
+  let bare = "package app\nobj: { port: 80 }\nx: { obj, y: port }\n"
+  match @codec.export_json([bare]) {
+    Ok(_) => fail("bare embedded field reference must reject")
+    Err(errs) => {
+      assert_true(errs.length() > 0)
+      assert_eq(errs[0].kind, @eval.UndefinedRef)
+      assert_eq(errs[0].path, ["x", "y"])
+    }
+  }
+  // Legal nearby positive: selector reference remains legal and must survive rename.
+  let src = "package app\nobj: { port: 80 }\nx: { obj, y: obj.port }\n"
   let srv = @lsp.LspServer::new()
   init_server(srv, root_uri="file:///ws")
   let _ = did_open(srv, uri, 1, src)
@@ -2340,7 +2351,7 @@ test "lsp 3.17 R28: embedded struct bare reference rename & eval preservation" {
   let after = adv_verify_workspace_edit_parses(Map([(uri, src)]), edit, false)
   let updated = after.get(uri).unwrap()
   assert_true(updated.contains("obj: { listen: 80 }"))
-  assert_true(updated.contains("x: { obj, y: listen }"))
+  assert_true(updated.contains("x: { obj, y: obj.listen }"))
   let j = match @codec.export_json([updated]) {
     Ok(s) => s
     Err(_) => fail("eval after R28 failed")

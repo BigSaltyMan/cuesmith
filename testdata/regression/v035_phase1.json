@@ -1435,6 +1435,333 @@
       "v034_expected": "wrong_accept",
       "v034_must_fail": true,
       "expected_error_kind": "UndefinedRef"
+    },
+    {
+      "id": "v035_b14_comp_body_shadow_if",
+      "group": "B14",
+      "files": {
+        "main.cue": "b: 9\nu: {\n    if true {\n        b: 2\n        c: b\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A: comprehension body field shadows outer same-named field",
+      "expected_json": {
+        "b": 9,
+        "u": {
+          "b": 2,
+          "c": 2
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b14_comp_body_shadow_if_rev",
+      "group": "B14",
+      "files": {
+        "main.cue": "b: 9\nu: {\n    if true {\n        c: b\n        b: 2\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A: body-local binding resolves forward reference and shadows outer field",
+      "expected_json": {
+        "b": 9,
+        "u": {
+          "b": 2,
+          "c": 2
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b14_comp_body_for_shadow",
+      "group": "B14",
+      "files": {
+        "main.cue": "b: 9\nu: {\n    for v in [2] {\n        b: v\n        c: b\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A: for-comprehension body field shadows outer same-named field",
+      "expected_json": {
+        "b": 9,
+        "u": {
+          "b": 2,
+          "c": 2
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b14_comp_body_no_outer",
+      "group": "B14",
+      "files": {
+        "main.cue": "u: {\n    if true {\n        b: 2\n        c: b\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A: body-local binding works without any outer same-named field",
+      "expected_json": {
+        "u": {
+          "b": 2,
+          "c": 2
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b14_comp_body_outer_reject",
+      "group": "B14",
+      "files": {
+        "main.cue": "u: {\n    if true {\n        b: 2\n        c: b\n    }\n}\nx: b\n"
+      },
+      "expect": "error",
+      "notes": "Batch 2A: comprehension body-local binding must not leak outside the body",
+      "expected_error_paths": [
+        "x"
+      ],
+      "expected_error_kind": "UndefinedRef",
+      "v034_expected": "both_reject",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b14_comp_body_string_label",
+      "group": "B14",
+      "files": {
+        "main.cue": "b: 9\nu: {\n    if true {\n        \"b\": 2\n        c: b\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A: string-label body field does not shadow bare identifier binding",
+      "expected_json": {
+        "b": 9,
+        "u": {
+          "b": 2,
+          "c": 9
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b15_embed_plan_pos",
+      "group": "B15",
+      "files": {
+        "main.cue": "u: {\n    x: {a: 1}\n    {x: {b: 2}}\n    y: x & {c: 3}\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A: plan fallback must preserve embed contribution to x",
+      "expected_json": {
+        "u": {
+          "x": {
+            "a": 1,
+            "b": 2
+          },
+          "y": {
+            "a": 1,
+            "b": 2,
+            "c": 3
+          }
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b15_embed_plan_swap",
+      "group": "B15",
+      "files": {
+        "main.cue": "u: {\n    x: {a: 1}\n    {x: {b: 2}}\n    y: {c: 3} & x\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A: conjunction operand swap preserves embed contribution",
+      "expected_json": {
+        "u": {
+          "x": {
+            "a": 1,
+            "b": 2
+          },
+          "y": {
+            "a": 1,
+            "b": 2,
+            "c": 3
+          }
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b15_embed_plan_conflict",
+      "group": "B15",
+      "files": {
+        "main.cue": "u: {\n    x: {a: 1}\n    {x: {b: 2}}\n    y: x & {b: 3}\n}\n"
+      },
+      "expect": "error",
+      "notes": "Batch 2A: embed contribution conflict must not be lost by plan path",
+      "expected_error_paths": [
+        "u.y.b"
+      ],
+      "expected_error_kind": "ValueConflict",
+      "v034_expected": "both_reject",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b15_embed_plan_incomplete",
+      "group": "B15",
+      "files": {
+        "main.cue": "u: {\n    x: {a: int}\n    {x: {a: 2}}\n    y: x & {b: 3}\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A: embed concrete value must satisfy incomplete declared constraint via plan fallback",
+      "expected_json": {
+        "u": {
+          "x": {
+            "a": 2
+          },
+          "y": {
+            "a": 2,
+            "b": 3
+          }
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_n8_inactive_builtin_len",
+      "group": "N8",
+      "files": {
+        "main.cue": "u: {if false {x: len}, a: 1}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A: builtin function name resolves consistently in inactive branch",
+      "expected_json": {
+        "u": {
+          "a": 1
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_n8_inactive_paren_len",
+      "group": "N8",
+      "files": {
+        "main.cue": "u: {if false {x: (len)(\"hi\")}, a: 1}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A: parenthesized builtin call in inactive branch resolves statically",
+      "expected_json": {
+        "u": {
+          "a": 1
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b14r2_dyn_before_static_shadow",
+      "group": "B14R2",
+      "files": {
+        "main.cue": "b: \"outer\"\nu: {\n    if true {\n        (b): 1\n        b: \"inner\"\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A B14-R2: dynamic label forward ref uses body-local b not outer b",
+      "expected_json": {
+        "b": "outer",
+        "u": {
+          "b": "inner",
+          "inner": 1
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b14r2_dyn_after_static_shadow",
+      "group": "B14R2",
+      "files": {
+        "main.cue": "b: \"outer\"\nu: {\n    if true {\n        b: \"inner\"\n        (b): 1\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A B14-R2: static field before dynamic label stays correct",
+      "expected_json": {
+        "b": "outer",
+        "u": {
+          "b": "inner",
+          "inner": 1
+        }
+      },
+      "v034_expected": "both_success_match",
+      "v034_must_fail": false
+    },
+    {
+      "id": "v035_b14r2_dyn_for_shadow",
+      "group": "B14R2",
+      "files": {
+        "main.cue": "b: \"outer\"\nu: {\n    for v in [1] {\n        (b): v\n        b: \"inner\"\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A B14-R2: for-comprehension dynamic label forward ref shadows outer",
+      "expected_json": {
+        "b": "outer",
+        "u": {
+          "b": "inner",
+          "inner": 1
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b14r2_interp_before_static",
+      "group": "B14R2",
+      "files": {
+        "main.cue": "b: \"outer\"\nu: {\n    if true {\n        \"\\(b)\": 1\n        b: \"inner\"\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A B14-R2: interpolated label forward ref uses body-local b",
+      "expected_json": {
+        "b": "outer",
+        "u": {
+          "b": "inner",
+          "inner": 1
+        }
+      },
+      "v034_expected": "silent_mismatch",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b14r2_dyn_inner_conflict",
+      "group": "B14R2",
+      "files": {
+        "main.cue": "b: \"outer\"\nu: {\n    if true {\n        (b): 1\n        b: \"inner\"\n        inner: 2\n    }\n}\n"
+      },
+      "expect": "error",
+      "notes": "Batch 2A B14-R2: dynamic key inner collides with explicit body field inner",
+      "expected_error_paths": [
+        "u.inner"
+      ],
+      "expected_error_kind": "ValueConflict",
+      "v034_expected": "wrong_accept",
+      "v034_must_fail": true
+    },
+    {
+      "id": "v035_b14r2_dyn_outer_ok",
+      "group": "B14R2",
+      "files": {
+        "main.cue": "b: \"outer\"\nu: {\n    if true {\n        (b): 1\n        b: \"inner\"\n        outer: 2\n    }\n}\n"
+      },
+      "expect": "ok",
+      "notes": "Batch 2A B14-R2: explicit outer field in body does not conflict with outer-scope b",
+      "expected_json": {
+        "b": "outer",
+        "u": {
+          "b": "inner",
+          "inner": 1,
+          "outer": 2
+        }
+      },
+      "v034_expected": "wrong_reject",
+      "v034_must_fail": true
     }
   ]
 }
