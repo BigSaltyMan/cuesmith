@@ -43,6 +43,8 @@ fn add_field_entry_checked(
         constraint,
         entries: [entry],
         state: Unstarted,
+        plan_ctx_id: 0,
+        plan_slot_idx: -1,
       })
       false
     }

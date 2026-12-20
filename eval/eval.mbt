@@ -18,6 +18,8 @@ priv struct FieldGroup {
   mut constraint : @syntax.FieldConstraint
   entries : Array[FieldEntry]
   mut state : EvalState
+  mut plan_ctx_id : Int32
+  mut plan_slot_idx : Int32
 }
 
 ///|
@@ -193,6 +195,14 @@ priv struct Evaluator {
   deferred_opt_templates : Map[Int32, Array[DeferredOptField]]
   aliased_raw_patterns : Map[Int32, Array[RawPattern]]
   plan_nodes : Array[PlanNode]
+  plan_node_class : Array[Int32]
+  plan_contexts : Array[PlanInstanceCtx]
+  mut plan_pending : Bool
+  mut plan_eval_depth : Int32
+  mut next_plan_instance_id : Int32
+  mut plan_active_instance_id : Int32
+  plan_projection_active : Map[String, Bool]
+  plan_support_stack : Array[PlanSupportFrame]
 }
 
 ///|
@@ -222,6 +232,14 @@ fn Evaluator::new_with_config_and_budget(
     deferred_opt_templates: Map([]),
     aliased_raw_patterns: Map([]),
     plan_nodes: [],
+    plan_node_class: [],
+    plan_contexts: [],
+    plan_pending: false,
+    plan_eval_depth: 0,
+    next_plan_instance_id: 1,
+    plan_active_instance_id: 0,
+    plan_projection_active: Map([]),
+    plan_support_stack: [],
   }
 }
 
@@ -1737,23 +1755,37 @@ fn Evaluator::preload_package_deps(
         true,
         cursor,
       )
-      match
-        self.plan_from_struct_decls(
-          plan_source_files[0].decls,
+      let embeds_ok = match
+        self.plan_decls_embeds_supported(
           Some(tscope),
-          i + 1,
+          plan_source_files[0].decls,
+          [],
         ) {
-        Ok(pid) => {
-          self.imported_plan_scopes.set(canon_key, tscope)
-          self.imported_plan_roots.set(canon_key, pid)
-          if alias_install {
-            self.imported_plan_scopes.set(dep.import_path, tscope)
-            self.imported_plan_roots.set(dep.import_path, pid)
-          }
-        }
+        Ok(flag) => flag
         Err(v) => {
           self.current_pkg_id = 0
           return Err(v)
+        }
+      }
+      if embeds_ok {
+        match
+          self.plan_from_struct_decls(
+            plan_source_files[0].decls,
+            Some(tscope),
+            i + 1,
+          ) {
+          Ok(pid) => {
+            self.imported_plan_scopes.set(canon_key, tscope)
+            self.imported_plan_roots.set(canon_key, pid)
+            if alias_install {
+              self.imported_plan_scopes.set(dep.import_path, tscope)
+              self.imported_plan_roots.set(dep.import_path, pid)
+            }
+          }
+          Err(v) => {
+            self.current_pkg_id = 0
+            return Err(v)
+          }
         }
       }
     }
@@ -1872,11 +1904,9 @@ fn build_schema_session(
       true,
       cursor,
     )
-    match ev.plan_from_struct_decls(plan_files[0].decls, Some(tscope), 0) {
-      Ok(pid) => {
-        schema_plan = Some(pid)
-        schema_scope = Some(tscope)
-      }
+    let embeds_ok = match
+      ev.plan_decls_embeds_supported(Some(tscope), plan_files[0].decls, []) {
+      Ok(flag) => flag
       Err(v) =>
         return {
           ev,
@@ -1885,6 +1915,22 @@ fn build_schema_session(
           schema_plan: None,
           schema_scope: None,
         }
+    }
+    if embeds_ok {
+      match ev.plan_from_struct_decls(plan_files[0].decls, Some(tscope), 0) {
+        Ok(pid) => {
+          schema_plan = Some(pid)
+          schema_scope = Some(tscope)
+        }
+        Err(v) =>
+          return {
+            ev,
+            schema: v,
+            ast_nodes_used,
+            schema_plan: None,
+            schema_scope: None,
+          }
+      }
     }
   }
   { ev, schema, ast_nodes_used, schema_plan, schema_scope, }
@@ -2537,51 +2583,52 @@ pub fn SchemaSession::unify_expr(
   }
   let scope = self.ev.new_scope(None)
   match self.schema_plan {
-    Some(pid) =>
-      match self.ev.plan_term_for_expr(scope, data_expr) {
+    Some(pid) => {
+      let data_pid = match self.ev.plan_term_for_expr(scope, data_expr) {
         Err(v) =>
-          {
+          return {
             ..self,
             schema: v,
             schema_plan: None,
             schema_scope: None,
             ast_nodes_used: self.ast_nodes_used + expr_nodes,
           }
-        Ok(Some(data_pid)) =>
-          match self.ev.alloc_conjunction([pid, data_pid]) {
+        Ok(Some(id)) => id
+        Ok(None) =>
+          match self.ev.alloc_plan(PExpr(scope, data_expr)) {
             Err(v) =>
-              {
+              return {
                 ..self,
                 schema: v,
                 schema_plan: None,
                 schema_scope: None,
                 ast_nodes_used: self.ast_nodes_used + expr_nodes,
               }
-            Ok(combined) => {
-              let (snapshot, active_scope) = self.ev.materialize_plan_with_scope(
-                combined,
-              )
-              {
-                ..self,
-                schema: snapshot,
-                schema_plan: Some(combined),
-                schema_scope: Some(active_scope),
-                ast_nodes_used: self.ast_nodes_used + expr_nodes,
-              }
-            }
+            Ok(id) => id
           }
-        Ok(None) => {
-          let data_val = self.ev.eval_expr_in_scope(scope, data_expr)
-          let base = self.ev.materialize_plan(pid)
-          {
+      }
+      let combined = match self.ev.conjoin_plan_ids(pid, data_pid) {
+        Err(v) =>
+          return {
             ..self,
-            schema: self.ev.unify_with_deferred(base, data_val),
+            schema: v,
             schema_plan: None,
             schema_scope: None,
             ast_nodes_used: self.ast_nodes_used + expr_nodes,
           }
-        }
+        Ok(id) => id
       }
+      let (snapshot, active_scope) = self.ev.materialize_plan_with_scope(
+        combined,
+      )
+      {
+        ..self,
+        schema: snapshot,
+        schema_plan: Some(combined),
+        schema_scope: Some(active_scope),
+        ast_nodes_used: self.ast_nodes_used + expr_nodes,
+      }
+    }
     None => {
       let data_val = self.ev.eval_expr_in_scope(scope, data_expr)
       {
@@ -2640,8 +2687,24 @@ pub fn SchemaSession::unify_file(
       }
   }
   match self.schema_plan {
-    Some(pid) =>
-      if eff_file.imports.is_empty() && plan_decls_compatible(eff_file.decls) {
+    Some(pid) => {
+      let data_plan_ok = if eff_file.imports.is_empty() &&
+        plan_decls_compatible(eff_file.decls) {
+        match self.ev.plan_decls_embeds_supported(None, eff_file.decls, []) {
+          Ok(flag) => flag
+          Err(v) =>
+            return {
+              ..self,
+              schema: v,
+              schema_plan: None,
+              schema_scope: None,
+              ast_nodes_used: self.ast_nodes_used + file_nodes,
+            }
+        }
+      } else {
+        false
+      }
+      if data_plan_ok {
         match self.ev.plan_from_struct_decls(eff_file.decls, None, 0) {
           Err(v) =>
             return {
@@ -2652,7 +2715,7 @@ pub fn SchemaSession::unify_file(
               ast_nodes_used: self.ast_nodes_used + file_nodes,
             }
           Ok(data_pid) =>
-            match self.ev.alloc_conjunction([pid, data_pid]) {
+            match self.ev.conjoin_plan_ids(pid, data_pid) {
               Err(v) =>
                 return {
                   ..self,
@@ -2696,6 +2759,7 @@ pub fn SchemaSession::unify_file(
           ast_nodes_used: self.ast_nodes_used + file_nodes,
         }
       }
+    }
     None => {
       let scope = self.ev.new_scope(None)
       match self.ev.register_file_imports(scope, eff_file) {
@@ -3086,6 +3150,14 @@ fn Evaluator::eval_field_group(
   fg : FieldGroup,
   ref_span : @syntax.Span?,
 ) -> Value {
+  if fg.plan_ctx_id > 0 &&
+    self.plan_contexts[fg.plan_ctx_id - 1].intercept_slots[fg.plan_slot_idx] {
+    return self.eval_plan_direct_slot(
+      fg.plan_ctx_id,
+      fg.plan_slot_idx,
+      ref_span,
+    )
+  }
   let key = field_active_key(fg.kind, fg.name)
   match fg.state {
     Evaluated(v, fatal_opt) => {
@@ -3143,6 +3215,20 @@ fn Evaluator::eval_field_group(
       }
     }
   })
+  if self.plan_pending {
+    fg.state = Unstarted
+    self.min_cycle_depth = prev_min_cycle
+    self.leave_active()
+    if self.plan_eval_depth > 0 {
+      return Top
+    }
+    self.plan_pending = false
+    return bottom_err(
+      CycleError,
+      "cyclic reference involving `\{fg.name}`",
+      span?=ref_span,
+    )
+  }
   let fatal_opt : Array[CueError]? = if trapped.is_empty() {
     None
   } else {
@@ -3207,6 +3293,20 @@ fn Evaluator::eval_let_binding(
   let (v, trapped) = self.budget.with_matcher_fatal_trap(fn() {
     self.eval_expr_in_scope(lb.decl_scope, lb.expr)
   })
+  if self.plan_pending {
+    lb.state = Unstarted
+    self.min_cycle_depth = prev_min_cycle
+    self.leave_active()
+    if self.plan_eval_depth > 0 {
+      return Top
+    }
+    self.plan_pending = false
+    return bottom_err(
+      CycleError,
+      "cyclic reference involving `\{lb.name}`",
+      span?=ref_span,
+    )
+  }
   let fatal_opt : Array[CueError]? = if trapped.is_empty() {
     None
   } else {
@@ -3291,6 +3391,20 @@ fn Evaluator::eval_alias_binding(
         }
     }
   })
+  if self.plan_pending {
+    ab.state = Unstarted
+    self.min_cycle_depth = prev_min_cycle
+    self.leave_active()
+    if self.plan_eval_depth > 0 {
+      return Top
+    }
+    self.plan_pending = false
+    return bottom_err(
+      CycleError,
+      "cyclic reference involving `\{ab.name}`",
+      span?=ref_span,
+    )
+  }
   let fatal_opt : Array[CueError]? = if trapped.is_empty() {
     None
   } else {
@@ -5869,6 +5983,8 @@ fn Evaluator::eval_expr_against_root_value(
           constraint: f.constraint,
           entries: [],
           state: Evaluated(f.value, None),
+          plan_ctx_id: 0,
+          plan_slot_idx: -1,
         })
       }
       let res = self.eval_expr_in_scope(eval_scope, expr)
@@ -7583,6 +7699,8 @@ fn Evaluator::eval_custom_cmp_less(
                 constraint: f.constraint,
                 entries: [],
                 state: Unstarted,
+                plan_ctx_id: 0,
+                plan_slot_idx: -1,
               })
             }
             match pre_field_vals.get(key) {
@@ -7707,6 +7825,8 @@ fn Evaluator::eval_custom_cmp_less(
         constraint: Normal,
         entries: [],
         state: Unstarted,
+        plan_ctx_id: 0,
+        plan_slot_idx: -1,
       }
       cmp_scope.fields.push(fg)
       fg
@@ -7721,6 +7841,8 @@ fn Evaluator::eval_custom_cmp_less(
         constraint: Normal,
         entries: [],
         state: Unstarted,
+        plan_ctx_id: 0,
+        plan_slot_idx: -1,
       }
       cmp_scope.fields.push(fg)
       fg
@@ -8896,27 +9018,19 @@ fn Evaluator::eval_binary(
   match op {
     Or => return self.eval_disjunction_expr(scope, left_expr, right_expr)
     And => {
-      match self.plan_term_for_expr(scope, left_expr) {
+      let cache : Map[String, Int32] = Map([])
+      let lid = match self.plan_or_expr(scope, left_expr, cache) {
         Err(v) => return v
-        Ok(Some(lid)) =>
-          match self.plan_term_for_expr(scope, right_expr) {
-            Err(v) => return v
-            Ok(Some(rid)) =>
-              match self.alloc_conjunction([lid, rid]) {
-                Err(v) => return v
-                Ok(root) => return self.materialize_plan(root)
-              }
-            Ok(None) => ()
-          }
-        Ok(None) => ()
+        Ok(id) => id
       }
-      let l = self.eval_expr_in_scope(scope, left_expr)
-      match l {
-        Bottom(errs) if has_resource_limit_error(errs) => return Bottom(errs)
-        _ => ()
+      let rid = match self.plan_or_expr(scope, right_expr, cache) {
+        Err(v) => return v
+        Ok(id) => id
       }
-      let r = self.eval_expr_in_scope(scope, right_expr)
-      return self.unify_with_deferred(l, r)
+      match self.conjoin_plan_ids(lid, rid) {
+        Err(v) => return v
+        Ok(root) => return self.materialize_plan(root)
+      }
     }
     Lor => {
       let l = self.resolve_for_op(self.eval_expr_in_scope(scope, left_expr))
@@ -9364,8 +9478,27 @@ fn Evaluator::eval_expr_in_scope(
     List(elems, ellipsis_type, has_ellipsis, _) =>
       self.eval_list_expr(scope, elems, ellipsis_type, has_ellipsis)
     Selector(target, label, span) =>
-      self.eval_selector(scope, target, label, span)
-    Index(target, index, span) => self.eval_index(scope, target, index, span)
+      match self.plan_term_for_expr(scope, expr) {
+        Err(v) => v
+        Ok(Some(pid)) =>
+          match self.plan_projection_supported(pid) {
+            Err(v) => v
+            Ok(true) => self.materialize_plan(pid)
+            Ok(false) => self.eval_selector(scope, target, label, span)
+          }
+        Ok(None) => self.eval_selector(scope, target, label, span)
+      }
+    Index(target, index, span) =>
+      match self.plan_term_for_expr(scope, expr) {
+        Err(v) => v
+        Ok(Some(pid)) =>
+          match self.plan_projection_supported(pid) {
+            Err(v) => v
+            Ok(true) => self.materialize_plan(pid)
+            Ok(false) => self.eval_index(scope, target, index, span)
+          }
+        Ok(None) => self.eval_index(scope, target, index, span)
+      }
     Slice(target, low, high, span) =>
       self.eval_slice(scope, target, low, high, span)
     Call(callee, args, span) => self.eval_call(scope, callee, args, span)
