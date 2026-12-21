@@ -23,7 +23,7 @@ fn add_field_entry_checked(
   constraint : @syntax.FieldConstraint,
   expr : @syntax.Expr,
 ) -> Bool {
-  let entry : FieldEntry = { scope: decl_scope, expr, }
+  let entry : FieldEntry = { scope: decl_scope, payload: FieldExpr(expr), }
   match find_field_group(field_scope, kind, name) {
     Some(fg) => {
       fg.constraint = merge_field_constraint(fg.constraint, constraint)
@@ -1529,7 +1529,7 @@ fn Evaluator::eval_list_comp_clauses(
   clauses : Array[@syntax.Clause],
   clause_idx : Int32,
   body_expr : @syntax.Expr,
-  values : Array[Value],
+  values : Array[Int32],
   errs : Array[CueError],
   self_field_depth~ : Int32 = -1,
 ) -> Result[Unit, Value] {
@@ -1545,35 +1545,23 @@ fn Evaluator::eval_list_comp_clauses(
     match self.budget.check_output_bytes(values.length() + 1) {
       Err(e) =>
         Err(bottom_err(ResourceLimit, e.message(), span=body_expr.span()))
-      Ok(_) => {
-        let out_idx = values.length()
-        let v = self.eval_expr_in_scope(cur_scope, body_expr)
-        match v {
-          Bottom(verrs) =>
-            if has_resource_limit_error(verrs) {
-              Err(Bottom(verrs))
-            } else {
-              let seg = out_idx.to_string()
-              for err in verrs {
-                errs.push(err.with_prefix(seg))
-              }
-              values.push(v)
-              Ok(())
-            }
-          _ => {
-            values.push(v)
+      Ok(_) =>
+        // Emit the constraint in its iteration scope. Nothing here demands the RHS.
+        match self.plan_or_expr(cur_scope, body_expr, Map([])) {
+          Err(v) => Err(v)
+          Ok(term) => {
+            values.push(term)
             Ok(())
           }
         }
-      }
     }
   } else {
     match clauses[clause_idx] {
       For(key_opt, val_name, source_expr, span) => {
         let prev_min_cycle = self.min_cycle_depth
         self.min_cycle_depth = -1
-        let src_val = self.resolve_for_op(
-          self.eval_expr_in_scope(cur_scope, source_expr),
+        let (src_val, positions) = self.list_control_source(
+          cur_scope, source_expr,
         )
         let hit_min_cycle = self.min_cycle_depth
         let resolved_src_val = if self_field_depth >= 0 &&
@@ -1631,12 +1619,14 @@ fn Evaluator::eval_list_comp_clauses(
               }
               let child = self.new_scope(Some(cur_scope))
               match key_opt {
-                Some(kname) if kname != "_" =>
+                Some(kname) if kname != "_" => {
+                  let kv = String(f.name)
                   child.aliases.push({
                     name: kname,
-                    target: ValueAlias(String(f.name)),
-                    state: Evaluated(String(f.name), None),
+                    target: ValueAlias(kv),
+                    state: Evaluated(kv, None),
                   })
+                }
                 _ => ()
               }
               if val_name != "_" {
@@ -1692,6 +1682,9 @@ fn Evaluator::eval_list_comp_clauses(
                   target: ValueAlias(elem),
                   state: Evaluated(elem, None),
                 })
+              }
+              if val_name != "_" && positions is Some(ids) {
+                child.element_terms.set(val_name, ids[i])
               }
               match
                 self.eval_list_comp_clauses(

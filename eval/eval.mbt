@@ -6,9 +6,22 @@ priv enum EvalState {
 }
 
 ///|
+#derive(Eq)
+priv enum FieldValueOrigin {
+  FieldValueIndependent
+  FieldValueDerived
+}
+
+///|
+priv enum FieldEntryPayload {
+  FieldExpr(@syntax.Expr)
+  FieldValue(Value, FieldValueOrigin, Int32)
+}
+
+///|
 priv struct FieldEntry {
   scope : Scope
-  expr : @syntax.Expr
+  payload : FieldEntryPayload
 }
 
 ///|
@@ -155,6 +168,7 @@ priv struct EmbedEntry {
 
 ///|
 priv struct Scope {
+  element_terms : Map[String, Int32]
   id : Int32
   parent : Scope?
   fields : Array[FieldGroup]
@@ -195,6 +209,9 @@ priv struct Evaluator {
   deferred_opt_templates : Map[Int32, Array[DeferredOptField]]
   aliased_raw_patterns : Map[Int32, Array[RawPattern]]
   plan_nodes : Array[PlanNode]
+  list_frames : Array[ListForceFrame]
+  list_shapes : Map[Int32, PreparedList]
+  list_building : Map[Int32, Bool]
   plan_node_class : Array[Int32]
   plan_contexts : Array[PlanInstanceCtx]
   mut plan_pending : Bool
@@ -202,6 +219,12 @@ priv struct Evaluator {
   mut next_plan_instance_id : Int32
   mut plan_active_instance_id : Int32
   plan_projection_active : Map[String, Bool]
+  plan_choice_meta : Map[Int32, PlanChoiceMeta]
+  mut plan_choice_selection : Map[String, Int32]
+  mut plan_choice_request : PlanChoiceRequest?
+  mut plan_choice_selected_fields : Map[Int32, Array[String]]
+  plan_structural_active : Map[String, Bool]
+  plan_selected_hosts : Map[String, Int32]
   plan_support_stack : Array[PlanSupportFrame]
 }
 
@@ -232,6 +255,9 @@ fn Evaluator::new_with_config_and_budget(
     deferred_opt_templates: Map([]),
     aliased_raw_patterns: Map([]),
     plan_nodes: [],
+    list_frames: [],
+    list_shapes: Map([]),
+    list_building: Map([]),
     plan_node_class: [],
     plan_contexts: [],
     plan_pending: false,
@@ -239,6 +265,12 @@ fn Evaluator::new_with_config_and_budget(
     next_plan_instance_id: 1,
     plan_active_instance_id: 0,
     plan_projection_active: Map([]),
+    plan_choice_meta: Map([]),
+    plan_choice_selection: Map([]),
+    plan_choice_request: None,
+    plan_choice_selected_fields: Map([]),
+    plan_structural_active: Map([]),
+    plan_selected_hosts: Map([]),
     plan_support_stack: [],
   }
 }
@@ -289,6 +321,7 @@ fn Evaluator::new_scope(
   self.next_scope_id += 1
   {
     id,
+    element_terms: Map([]),
     parent,
     fields: [],
     lets: [],
@@ -741,7 +774,10 @@ fn Evaluator::expand_deferred_on_struct(
         self.current_pkg_id = df.owner_pkg_id
         let mut cval : Value = Top
         for entry in df.entries {
-          let ev = self.eval_expr_in_scope(entry.scope, entry.expr)
+          let ev = match entry.payload {
+            FieldExpr(expr) => self.eval_expr_in_scope(entry.scope, expr)
+            FieldValue(value, _, _) => value
+          }
           cval = self.unify_with_deferred(cval, ev)
           match cval {
             Bottom(cerrs) if has_resource_limit_error(cerrs) => {
@@ -3191,7 +3227,10 @@ fn Evaluator::eval_field_group(
       None => {
         let mut acc : Value = Top
         for entry in fg.entries {
-          let raw_val = self.eval_expr_in_scope(entry.scope, entry.expr)
+          let raw_val = match entry.payload {
+            FieldExpr(expr) => self.eval_expr_in_scope(entry.scope, expr)
+            FieldValue(value, _, _) => value
+          }
           let ev_val = if entry.scope.close_field_values && !raw_val.is_bottom() {
             self.close_value_with_deferred(raw_val)
           } else {
@@ -3610,7 +3649,7 @@ fn Evaluator::eval_field_rhs_for_constraint(
   eval_fn : () -> Value,
 ) -> Value {
   if constraint == Optional {
-    let track_cycle = self.has_active_def()
+    let track_cycle = self.has_active_def() || self.plan_eval_depth > 0
     if track_cycle {
       self.optional_cycle_depth += 1
     }
@@ -4011,6 +4050,9 @@ fn Evaluator::lookup_ident(
   let mut cur : Scope? = Some(scope)
   let mut saw_optional_local = false
   while cur is Some(sc) {
+    if kind == Regular && sc.element_terms.get(name) is Some(pid) {
+      return self.force_list_term(pid)
+    }
     if kind == Regular {
       for ab in sc.aliases {
         if ab.name == name {
@@ -4798,16 +4840,22 @@ fn extract_embed_ast_branches(
                     )
                   FieldAlias(fs, fk, fn_name) =>
                     match find_field_group(fs, fk, fn_name) {
-                      Some(fg) if fg.entries.length() == 1 => {
-                        let nc = close_result || fk == Def || fk == HiddenDef
-                        extract_embed_ast_branches(
-                          fg.entries[0].scope,
-                          fg.entries[0].expr,
-                          nc,
-                          visited,
-                          budget,
-                        )
-                      }
+                      Some(fg) if fg.entries.length() == 1 =>
+                        match fg.entries[0].payload {
+                          FieldExpr(expr) => {
+                            let nc = close_result ||
+                              fk == Def ||
+                              fk == HiddenDef
+                            extract_embed_ast_branches(
+                              fg.entries[0].scope,
+                              expr,
+                              nc,
+                              visited,
+                              budget,
+                            )
+                          }
+                          FieldValue(_, _, _) => Ok(None)
+                        }
                       _ => Ok(None)
                     }
                   _ => Ok(None)
@@ -4847,16 +4895,21 @@ fn extract_embed_ast_branches(
           Some(fg) => {
             let key = (sc.id, field_active_key(kind, name))
             if !visited.contains(key) && fg.entries.length() == 1 {
-              visited.push(key)
-              let nc = close_result || kind == Def || kind == HiddenDef
-              found = extract_embed_ast_branches(
-                fg.entries[0].scope,
-                fg.entries[0].expr,
-                nc,
-                visited,
-                budget,
-              )
-              ignore(visited.pop())
+              match fg.entries[0].payload {
+                FieldExpr(expr) => {
+                  visited.push(key)
+                  let nc = close_result || kind == Def || kind == HiddenDef
+                  found = extract_embed_ast_branches(
+                    fg.entries[0].scope,
+                    expr,
+                    nc,
+                    visited,
+                    budget,
+                  )
+                  ignore(visited.pop())
+                }
+                FieldValue(_, _, _) => ()
+              }
             }
             break
           }
@@ -5340,7 +5393,7 @@ fn Evaluator::eval_struct_decls_raw(
                 fn() {
                   match fg_opt {
                     Some(fg) => fg.entries.copy()
-                    None => [{ scope: dscope, expr: rhs, }]
+                    None => [{ scope: dscope, payload: FieldExpr(rhs), }]
                   }
                 },
               ) {
@@ -5408,7 +5461,7 @@ fn Evaluator::eval_struct_decls_raw(
                       Regular,
                       first.constraint,
                       v,
-                      fn() { [{ scope: dscope, expr: rhs, }] },
+                      fn() { [{ scope: dscope, payload: FieldExpr(rhs), }] },
                     ) {
                     Err(limit_v) => {
                       self.budget.leave_depth()
@@ -5457,7 +5510,7 @@ fn Evaluator::eval_struct_decls_raw(
                       Regular,
                       first.constraint,
                       v,
-                      fn() { [{ scope: dscope, expr: rhs, }] },
+                      fn() { [{ scope: dscope, payload: FieldExpr(rhs), }] },
                     ) {
                     Err(limit_v) => {
                       self.budget.leave_depth()
@@ -6272,77 +6325,53 @@ fn Evaluator::eval_bytes_interp(
 }
 
 ///|
-fn Evaluator::eval_list_expr(
+fn Evaluator::expand_list_template(
   self : Evaluator,
   scope : Scope,
   elems : Array[@syntax.ListElem],
-  ellipsis_type : @syntax.Expr?,
-  has_ellipsis : Bool,
-) -> Value {
-  let values : Array[Value] = []
-  let errs : Array[CueError] = []
+  tail : @syntax.Expr?,
+  open_list : Bool,
+) -> Result[PreparedList, Value] {
+  let positions : Array[Int32] = []
+  let errors : Array[CueError] = []
   for elem in elems {
+    match self.budget.consume_step() {
+      Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
     match elem {
-      Expr(expr) => {
-        match self.budget.check_output_bytes(values.length() + 1) {
-          Err(e) =>
-            return bottom_err(ResourceLimit, e.message(), span=expr.span())
-          Ok(_) => ()
+      Expr(e) =>
+        match self.plan_or_expr(scope, e, Map([])) {
+          Err(v) => return Err(v)
+          Ok(id) => positions.push(id)
         }
-        let out_idx = values.length()
-        let v = self.eval_expr_in_scope(scope, expr)
-        match v {
-          Bottom(verrs) => {
-            if has_resource_limit_error(verrs) {
-              return Bottom(verrs)
-            }
-            let seg = out_idx.to_string()
-            for err in verrs {
-              errs.push(err.with_prefix(seg))
-            }
-          }
-          _ => ()
-        }
-        values.push(v)
-      }
-      Comprehension(clauses, body_expr, _) =>
+      Comprehension(clauses, body, _) =>
         match
           self.eval_list_comp_clauses(
             scope,
             clauses,
             0,
-            body_expr,
-            values,
-            errs,
+            body,
+            positions,
+            errors,
             self_field_depth=current_field_active_depth(self),
           ) {
-          Err(limit_v) => return limit_v
+          Err(v) => return Err(v)
           Ok(_) => ()
         }
     }
   }
-  if !errs.is_empty() {
-    return Bottom(dedup_sorted_errors(errs))
+  if !errors.is_empty() {
+    return Err(Bottom(dedup_sorted_errors(errors)))
   }
-  let tail : Value? = if has_ellipsis {
-    match ellipsis_type {
-      Some(ty_expr) => {
-        let (tv, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-          self.eval_expr_in_scope(scope, ty_expr)
-        })
-        let marked = self.budget.mark_deferred_matcher_fatal(tv, trapped)
-        match marked {
-          Bottom(terrs) if has_resource_limit_error(terrs) =>
-            return Bottom(terrs)
-          _ => Some(marked)
-        }
-      }
-      None => Some(Top)
+  let tails : Array[Int32] = []
+  if tail is Some(e) {
+    match self.plan_or_expr(scope, e, Map([])) {
+      Err(v) => return Err(v)
+      Ok(id) => tails.push(id)
     }
-  } else {
-    None
   }
-  List({ elems: values, tail, })
+  Ok({ positions, tails, open_list, })
 }
 
 ///|
@@ -6513,6 +6542,28 @@ fn Evaluator::eval_selector(
 }
 
 ///|
+fn Evaluator::open_index_result(
+  self : Evaluator,
+  tail : Value?,
+  idx : Int32,
+) -> Value {
+  // Preserve the abstract constraint for schema inspection and replay any
+  // deferred matcher failures. A concrete tail never creates a position.
+  if tail is Some(t) {
+    if t is Bottom(errs) {
+      if self.budget.replay_deferred_matcher_fatal(errs) is Some(limit) {
+        return Bottom([limit])
+      }
+      return t
+    }
+    if !is_concrete_value(t) {
+      return t
+    }
+  }
+  bottom_err(InvalidOp, "list index \{idx} out of bounds")
+}
+
+///|
 fn Evaluator::eval_index(
   self : Evaluator,
   scope : Scope,
@@ -6520,6 +6571,49 @@ fn Evaluator::eval_index(
   index_expr : @syntax.Expr,
   span : @syntax.Span,
 ) -> Value {
+  if !self.list_frames.is_empty() &&
+    unwrap_plan_parens(target_expr) is Ident(name, kind, _) {
+    let mut cur : Scope? = Some(scope)
+    while cur is Some(sc) {
+      if kind == Regular &&
+        (
+          sc.aliases.any(fn(a) { a.name == name }) ||
+          sc.lets.any(fn(l) { l.name == name })
+        ) {
+        break
+      }
+      if scope_has_lexical_field(sc, kind, name) {
+        if find_lexical_field_group_owner(sc, kind, name) is Some((_, fg)) {
+          for frame in self.list_frames {
+            if frame.owner is Some(owner) && physical_equal(owner, fg) {
+              let key = self.resolve_for_op(
+                self.eval_expr_in_scope(scope, index_expr),
+              )
+              guard key is Int(n) else {
+                return if key.is_bottom() {
+                  key
+                } else {
+                  bottom_err(InvalidOp, "list index must be integer")
+                }
+              }
+              if n < 0N || n >= BigInt::from_int(frame.shape.positions.length()) {
+                return bottom_err(InvalidOp, "list index out of bounds")
+              }
+              return match self.force_list_position(frame, n.to_int()) {
+                PlanReady(v, _) => v
+                PlanPending => {
+                  self.plan_pending = true
+                  Top
+                }
+              }
+            }
+          }
+        }
+        break
+      }
+      cur = sc.parent
+    }
+  }
   let target = self.resolve_for_op(self.eval_expr_in_scope(scope, target_expr))
   let index = self.resolve_for_op(self.eval_expr_in_scope(scope, index_expr))
   match (target, index) {
@@ -6538,25 +6632,7 @@ fn Evaluator::eval_index(
       if i < len_big {
         l.elems[i.to_int()]
       } else {
-        match l.tail {
-          Some(t) => {
-            match t {
-              Bottom(terrs) =>
-                match self.budget.replay_deferred_matcher_fatal(terrs) {
-                  Some(rl) => return Bottom([rl])
-                  None => ()
-                }
-              _ => ()
-            }
-            t
-          }
-          None =>
-            bottom_err(
-              InvalidOp,
-              "list index \{i.to_string()} out of bounds",
-              span~,
-            )
-        }
+        self.open_index_result(l.tail, i.to_int())
       }
     }
     (Struct(s), String(name)) =>
@@ -6715,7 +6791,7 @@ fn Evaluator::eval_builtin_call(
       if v.is_bottom() {
         v
       } else {
-        self.close_value_with_deferred(v)
+        self.close_argument_value(v)
       }
     }
     "len" => {
@@ -7146,14 +7222,19 @@ fn Evaluator::resolve_cmp_field_group(
   }
   let parts : Array[CmpTemplateResult] = []
   for entry in fg.entries {
+    let expr = match entry.payload {
+      FieldExpr(expr) => expr
+      FieldValue(_, _, _) =>
+        return Err([
+          CueError::new(
+            InvalidArg,
+            "list.\{fn_name}: comparator entry must be an expression",
+            span~,
+          ),
+        ])
+    }
     match
-      self.resolve_cmp_template_expr(
-        entry.scope,
-        entry.expr,
-        span,
-        fn_name,
-        visited,
-      ) {
+      self.resolve_cmp_template_expr(entry.scope, expr, span, fn_name, visited) {
       Ok(r) => parts.push(r)
       Err(errs) => return Err(errs)
     }
@@ -9475,8 +9556,11 @@ fn Evaluator::eval_expr_in_scope(
       let struct_scope = self.new_scope(Some(scope))
       self.eval_struct_decls_in_scope(struct_scope, decls, None)
     }
-    List(elems, ellipsis_type, has_ellipsis, _) =>
-      self.eval_list_expr(scope, elems, ellipsis_type, has_ellipsis)
+    List(_, _, _, _) =>
+      match self.plan_or_expr(scope, expr, Map([])) {
+        Err(v) => v
+        Ok(pid) => self.force_list_term(pid)
+      }
     Selector(target, label, span) =>
       match self.plan_term_for_expr(scope, expr) {
         Err(v) => v
