@@ -237,15 +237,14 @@ fn plan_decls_compatible(decls : Array[@syntax.Decl]) -> Bool {
           continue
         }
         let (first, _rhs) = desugar_chained_field(labels, value, attrs, span)
-        match first.label {
-          Ident(_, _, _)
-          | StringLit(_, _)
-          | DynamicExpr(_, _)
-          | DynamicInterp(_, _)
-          | Pattern(_, _, _) => ()
-        }
-        if first.constraint != Normal {
-          return false
+        match first.constraint {
+          Normal => ()
+          Optional =>
+            match first.label {
+              Ident(_, _, _) | StringLit(_, _) => ()
+              _ => return false
+            }
+          _ => return false
         }
       }
       Let(_, _, _) => ()
@@ -1359,7 +1358,10 @@ fn Evaluator::plan_term_for_expr_inner(
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
+  let saved_pkg = self.current_pkg_id
+  self.current_pkg_id = scope.owner_pkg_id
   let res = self.plan_term_for_expr_body(scope, expr, visited, cache)
+  self.current_pkg_id = saved_pkg
   self.budget.leave_depth()
   res
 }
@@ -2052,6 +2054,11 @@ fn Evaluator::projection_slot_term(
   si : Int32,
 ) -> ProjectionResult {
   let group = prep.slot_groups[si]
+  if group.constraint == Optional {
+    return ProjectionFailed(
+      bottom_err(UndefinedRef, "optional field `\{group.name}` is not present"),
+    )
+  }
   let ids : Array[Int32] = []
   if prep.ctx_id > 0 {
     let ctx = self.plan_contexts[prep.ctx_id - 1]
@@ -2271,7 +2278,14 @@ fn Evaluator::resolve_projection_at(
       match prep.slot_index.get(key_text) {
         None => ProjectionAbsent
         Some(si) =>
-          if rest_empty {
+          if prep.slot_groups[si].constraint == Optional {
+            ProjectionFailed(
+              bottom_err(
+                UndefinedRef,
+                "optional field `\{key.name}` is not present",
+              ),
+            )
+          } else if rest_empty {
             ProjectionSlot(prep, si)
           } else {
             match self.projection_slot_term(prep, si) {
@@ -3711,8 +3725,10 @@ fn Evaluator::resolve_direct_ident_step(
         }
         visited.set(vkey, true)
         match ab.target {
-          FieldAlias(_field_scope, tkind, tname) =>
-            if tkind == Regular {
+          FieldAlias(field_scope, tkind, tname) =>
+            if tkind == Regular &&
+              plan_scope_ids.contains(field_scope.id) &&
+              find_field_group(field_scope, tkind, tname) is Some(_) {
               let field_key = field_key_cache_key(
                 FieldKey::new(Regular, tname, 0),
               )
@@ -3740,6 +3756,10 @@ fn Evaluator::resolve_direct_ident_step(
       }
     }
     if scope_has_lexical_field(sc, Regular, name) {
+      match find_field_group(sc, Regular, name) {
+        Some(_) => ()
+        None => return Ok(PNone)
+      }
       let key = field_key_cache_key(FieldKey::new(Regular, name, 0))
       match slot_index.get(key) {
         Some(si) => return Ok(PSlot(si))
@@ -4204,8 +4224,9 @@ fn Evaluator::build_plan_context(
               Ok(t) => t
             }
             match target {
-              Some(ti) => targets.push(ti)
-              None => pieces.push((entry.scope, operand))
+              Some(ti) if slot_groups[ti].constraint != Optional =>
+                targets.push(ti)
+              _ => pieces.push((entry.scope, operand))
             }
           }
         }
@@ -5269,6 +5290,7 @@ fn Evaluator::expand_plan_struct_scope(
     Ok(_) => ()
   }
   let pscope = self.new_scope(parent_scope)
+  pscope.owner_pkg_id = owner_pkg_id
   plan_scope_ids.set(pscope.id, true)
   if under_closed {
     pscope.close_field_values = true
@@ -5710,13 +5732,16 @@ fn Evaluator::force_prepared_slot(
       )
     Ok(_) => ()
   }
+  let group = prep.slot_groups[si]
+  if group.constraint == Optional {
+    return PlanReady(
+      bottom_err(UndefinedRef, "optional field `\{group.name}` is not present"),
+      prep.result_scope,
+    )
+  }
   let prev_pending = self.plan_pending
   self.plan_pending = false
-  let value = self.eval_field_group(
-    prep.slot_owner_scopes[si],
-    prep.slot_groups[si],
-    None,
-  )
+  let value = self.eval_field_group(prep.slot_owner_scopes[si], group, None)
   let hit_pending = self.plan_pending
   self.plan_pending = prev_pending
   if hit_pending {
@@ -5749,6 +5774,7 @@ fn Evaluator::force_prepared_instance(
     }
   }
   let local_fields : Array[StructField] = []
+  let local_deferred : Array[DeferredOptField] = []
   for si, group in prep.slot_groups {
     match self.budget.consume_step() {
       Err(e) =>
@@ -5758,27 +5784,65 @@ fn Evaluator::force_prepared_instance(
         )
       Ok(_) => ()
     }
+    let owner_scope = prep.slot_owner_scopes[si]
+    let slot_pkg = match prep.scope_pkgs.get(owner_scope.id) {
+      Some(pkg) => pkg
+      None => owner_scope.owner_pkg_id
+    }
+    let foreign_hidden = (group.kind == Hidden || group.kind == HiddenDef) &&
+      slot_pkg != self.current_pkg_id
     let prev_pending = self.plan_pending
     self.plan_pending = false
-    let value = self.eval_field_group(prep.slot_owner_scopes[si], group, None)
+    let raw_value = if group.constraint == Optional {
+      self.eval_field_rhs_for_constraint(Optional, group.name, fn() {
+        self.eval_field_group(owner_scope, group, None)
+      })
+    } else {
+      self.eval_field_group(owner_scope, group, None)
+    }
     let hit_pending = self.plan_pending
     self.plan_pending = prev_pending
     if hit_pending {
       return PlanPending
     }
-    match value {
+    match raw_value {
       Bottom(errs) if has_resource_limit_error(errs) =>
         return PlanReady(Bottom(errs), prep.result_scope)
       _ => ()
     }
-    local_fields.push({
-      name: group.name,
-      kind: group.kind,
-      constraint: group.constraint,
-      value,
-    })
+    let mut value = raw_value
+    if group.constraint == Optional && self.has_active_def() {
+      match self.inspect_optional_cycle(value) {
+        HasResourceLimit(errs) =>
+          return PlanReady(Bottom(errs), prep.result_scope)
+        DeferredCycle => {
+          if !foreign_hidden {
+            local_deferred.push({
+              name: group.name,
+              kind: group.kind,
+              entries: group.entries.copy(),
+              owner_pkg_id: slot_pkg,
+            })
+          }
+          value = Top
+        }
+        NoCycle => ()
+      }
+    }
+    if !foreign_hidden {
+      local_fields.push({
+        name: group.name,
+        kind: group.kind,
+        constraint: group.constraint,
+        value,
+      })
+    }
   }
   let deferred_ids : Array[Int32] = prep.value_deferred_ids.copy()
+  match self.register_deferred_opt_id(local_deferred) {
+    Some(id) => deferred_ids.push(id)
+    None => ()
+  }
   match self.register_aliased_patterns_id(prep.raw_patterns) {
     Some(id) => deferred_ids.push(id)
     None => ()
@@ -6135,6 +6199,7 @@ fn Evaluator::try_plan_field_group(self : Evaluator, fg : FieldGroup) -> Value? 
           !fg.entries[0].scope.close_field_values => ()
         Binary(Or, _, _, _) => ()
         Unary(Default, _, _) => ()
+        Ident(_, Def, _) | Ident(_, HiddenDef, _) => ()
         Call(callee, args, _) if args.length() == 1 &&
           plan_callee_is_close(callee) &&
           !is_bound_in_scope(fg.entries[0].scope, "close", Regular) => ()
@@ -6947,6 +7012,7 @@ fn Evaluator::get_or_create_plan_body_scope(
     Ok(_) => ()
   }
   let sc = self.new_scope(Some(parent_scope))
+  sc.owner_pkg_id = desc.owner_pkg
   view.plan_scope_ids.set(sc.id, true)
   view.scope_pkgs.set(sc.id, desc.owner_pkg)
   if desc.under_closed {
@@ -9524,6 +9590,7 @@ fn Evaluator::expand_plan_source_struct_scope(
       let view = vs.view
       let participant = vs.participant
       let pscope = self.new_scope(parent_scope)
+      pscope.owner_pkg_id = owner_pkg_id
       view.plan_scope_ids.set(pscope.id, true)
       view.scope_pkgs.set(pscope.id, owner_pkg_id)
       if under_closed {
@@ -10421,6 +10488,7 @@ fn Evaluator::expand_plan_value_struct_into_view(
   match value {
     Struct(sv) => {
       let pscope = self.new_scope(None)
+      pscope.owner_pkg_id = owner_pkg_id
       view.plan_scope_ids.set(pscope.id, true)
       view.scope_pkgs.set(pscope.id, owner_pkg_id)
       for rule in sv.closed_rules {
@@ -11185,7 +11253,11 @@ fn Evaluator::eval_plan_source_pattern_into(
           steps: contrib_steps,
           kind: Regular,
           name: group.name,
-          constraint: Normal,
+          constraint: if group.constraint == Optional {
+            Optional
+          } else {
+            Normal
+          },
           expr: rhs,
           owner_pkg: spec.owner_pkg,
           lexical: false,
@@ -11483,7 +11555,9 @@ fn Evaluator::eval_plan_source_comp_clauses(
   if idx < clauses.length() {
     match clauses[idx] {
       If(cond, span) => {
-        let cv = self.resolve_for_op(self.eval_expr_in_scope(cur_scope, cond))
+        let cv = self.resolve_for_op(
+          self.eval_expr_in_scope_with_use(cur_scope, cond, ConditionOperand),
+        )
         match cv {
           Bottom(errs) if has_resource_limit_error(errs) =>
             return Err(Bottom(errs))
@@ -14321,7 +14395,7 @@ fn Evaluator::plan_evidence_field_concrete(
           Ok(_) => ()
         }
         let group = state.view.slot_groups[si]
-        if group.kind != Regular {
+        if group.kind != Regular || group.constraint == Optional {
           continue
         }
         match self.plan_eval_evidence_slot(state, si) {
@@ -17356,13 +17430,21 @@ fn Evaluator::materialize_plan_struct_choice_fork_result(
         next_sel.set(req.key, i)
         self.plan_choice_selection = next_sel
         self.plan_pending = false
-        let arm_result = self.materialize_struct_result(root_ids)
+        let (arm_result, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+          self.materialize_struct_result(root_ids)
+        })
         let selection_path = plan_selection_pairs(next_sel)
         let hit_pending = self.plan_pending
         self.plan_choice_selection = prev_sel
         self.plan_active_instance_id = prev_active
         self.plan_pending = prev_pending
         self.plan_choice_request = prev_request
+        if !trapped.is_empty() {
+          let fatal = pick_trapped_fatal(trapped)
+          self.budget.record_matcher_fatal(fatal)
+          fatal_val = Some(Bottom(fatal))
+          break
+        }
         match arm_result.outcome {
           PlanPending => pending = true
           PlanReady(v, scope) =>
@@ -17657,6 +17739,7 @@ fn Evaluator::plan_struct_incompatible_embeds(
   cache : Map[String, Int32],
 ) -> Result[Int32?, Value] {
   let _ = cache
+  let _ = span
   let mut has_planner_source = false
   for decl in decls {
     if plan_decl_has_embed_deep(decl) {
@@ -17667,25 +17750,11 @@ fn Evaluator::plan_struct_incompatible_embeds(
     return Ok(None)
   }
   let main_decls : Array[@syntax.Decl] = []
-  let optional_decls : Array[@syntax.Decl] = []
-  let optional_names : Array[String] = []
   for decl in decls {
     match decl {
-      Field(labels, value, attrs, fspan) =>
+      Field(labels, _, _, _) =>
         if !labels.is_empty() {
-          let (first, _rhs) = desugar_chained_field(labels, value, attrs, fspan)
-          if first.constraint == Optional {
-            optional_decls.push(decl)
-            match first.label {
-              Ident(name, Regular, _) | StringLit(name, _) =>
-                if !optional_names.contains(name) {
-                  optional_names.push(name)
-                }
-              _ => ()
-            }
-          } else {
-            main_decls.push(decl)
-          }
+          main_decls.push(decl)
         } else {
           main_decls.push(decl)
         }
@@ -17693,7 +17762,7 @@ fn Evaluator::plan_struct_incompatible_embeds(
       _ => main_decls.push(decl)
     }
   }
-  if main_decls.length() == decls.length() && optional_decls.is_empty() {
+  if main_decls.length() == decls.length() {
     // No incompatible metadata that can be split away.
     return Ok(None)
   }
@@ -17708,35 +17777,8 @@ fn Evaluator::plan_struct_incompatible_embeds(
     Ok(false) => return Ok(None)
     Ok(true) => ()
   }
-  let main_pid = match
+  match
     self.plan_from_struct_decls(main_decls, Some(scope), self.current_pkg_id) {
-    Err(v) => return Err(v)
-    Ok(pid) => pid
-  }
-  if !optional_names.is_empty() {
-    match self.plan_nodes[self.plan_unwrap_bindings(main_pid)] {
-      PStruct(node) =>
-        for name in optional_names {
-          if !node.regular_fields.contains(name) {
-            node.regular_fields.push(name)
-          }
-        }
-      _ => ()
-    }
-  }
-  let parts : Array[Int32] = [main_pid]
-  if !optional_decls.is_empty() {
-    let opt_expr : @syntax.Expr = Struct(optional_decls, span)
-    let opt_pid = match self.alloc_plan(PExpr(scope, opt_expr)) {
-      Err(v) => return Err(v)
-      Ok(id) => id
-    }
-    parts.push(opt_pid)
-  }
-  if parts.length() == 1 {
-    return Ok(Some(parts[0]))
-  }
-  match self.normalize_meet(parts) {
     Err(v) => Err(v)
     Ok(pid) => Ok(Some(pid))
   }

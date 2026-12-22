@@ -177,6 +177,7 @@ priv struct Scope {
   embeds : Array[EmbedEntry]
   imports : Array[(String, String)]
   skip_optional_local : Bool
+  mut owner_pkg_id : Int32
   lexical_fields : Array[(@syntax.IdentKind, String)]
   mut static_checked : Bool
   mut static_errors : Array[CueError]
@@ -319,6 +320,10 @@ fn Evaluator::new_scope(
 ) -> Scope {
   let id = self.next_scope_id
   self.next_scope_id += 1
+  let owner_pkg_id = match parent {
+    Some(p) => p.owner_pkg_id
+    None => self.current_pkg_id
+  }
   {
     id,
     element_terms: Map([]),
@@ -329,6 +334,7 @@ fn Evaluator::new_scope(
     embeds: [],
     imports: [],
     skip_optional_local,
+    owner_pkg_id,
     lexical_fields: [],
     static_checked: false,
     static_errors: [],
@@ -3227,6 +3233,8 @@ fn Evaluator::eval_field_group(
       None => {
         let mut acc : Value = Top
         for entry in fg.entries {
+          let saved_pkg = self.current_pkg_id
+          self.current_pkg_id = entry.scope.owner_pkg_id
           let raw_val = match entry.payload {
             FieldExpr(expr) => self.eval_expr_in_scope(entry.scope, expr)
             FieldValue(value, _, _) => value
@@ -3236,6 +3244,7 @@ fn Evaluator::eval_field_group(
           } else {
             raw_val
           }
+          self.current_pkg_id = saved_pkg
           acc = self.unify_with_deferred(acc, ev_val)
           match acc {
             Bottom(errs) if has_resource_limit_error(errs) => break
@@ -3374,6 +3383,82 @@ fn Evaluator::eval_let_binding(
 }
 
 ///|
+priv enum OptionalReadPresence {
+  OptionalReadReadable
+  OptionalReadAbsent
+}
+
+///|
+priv enum ReadUse {
+  Ordinary
+  ConditionOperand
+}
+
+///|
+priv enum ReadOrigin {
+  DirectAbsent
+  Bound(String)
+  Other
+}
+
+///|
+priv struct LexicalReadResult {
+  found : Bool
+  saw_optional_local : Bool
+  value : Value
+  origin : ReadOrigin
+}
+
+///|
+fn eval_state_has_fatal(state : EvalState) -> Bool {
+  match state {
+    Evaluated(_, Some(_)) => true
+    _ => false
+  }
+}
+
+///|
+fn Evaluator::optional_read_presence(
+  self : Evaluator,
+  group : FieldGroup,
+) -> OptionalReadPresence {
+  let _ = self
+  if group.constraint != Optional {
+    OptionalReadReadable
+  } else {
+    OptionalReadAbsent
+  }
+}
+
+///|
+/// Unified value-read admission: lexical binding is resolved first, then only
+/// the effective non-Optional constraint group is readable. Intermediate plan
+/// source errors are stored per round in SourceResult.errors and recomputed
+/// against fresh views; only stable absence reaches an instance/result. When
+/// evaluating a definition body as a schema rather than an instance, absence
+/// stays deferred (Top) so unused definitions do not poison the host.
+fn Evaluator::read_bound_field(
+  self : Evaluator,
+  owner : Scope,
+  group : FieldGroup,
+  span : @syntax.Span?,
+) -> Value {
+  match self.optional_read_presence(group) {
+    OptionalReadReadable => self.eval_field_group(owner, group, span)
+    OptionalReadAbsent =>
+      if self.has_active_def() {
+        Top
+      } else {
+        bottom_err(
+          UndefinedRef,
+          "cannot reference optional field: \{group.name}",
+          span?,
+        )
+      }
+  }
+}
+
+///|
 fn Evaluator::eval_alias_binding(
   self : Evaluator,
   scope : Scope,
@@ -3420,7 +3505,7 @@ fn Evaluator::eval_alias_binding(
         )
       FieldAlias(field_scope, kind, fname) =>
         match find_field_group(field_scope, kind, fname) {
-          Some(fg) => self.eval_field_group(field_scope, fg, ref_span)
+          Some(fg) => self.read_bound_field(field_scope, fg, ref_span)
           None =>
             bottom_err(
               UndefinedRef,
@@ -3940,10 +4025,11 @@ fn Evaluator::lookup_field_in_single_scope(
       if skip_optional_local && fg.constraint == Optional {
         saw_optional_local = true
       } else {
-        let v = self.eval_field_group(sc, fg, Some(span))
+        let v = self.read_bound_field(sc, fg, Some(span))
         match v {
           Bottom(errs) if has_resource_limit_error(errs) =>
             return Err(Bottom(errs))
+          Bottom(_) if fg.constraint == Optional => return Err(v)
           _ => ()
         }
         acc = v
@@ -3987,23 +4073,51 @@ fn Evaluator::lookup_lexical_field_in_single_scope(
   span : @syntax.Span,
   skip_optional_local : Bool,
 ) -> Result[(Bool, Bool, Value), Value] {
+  match
+    self.lookup_lexical_field_with_origin(
+      sc, kind, name, span, skip_optional_local,
+    ) {
+    Ok(r) => Ok((r.found, r.saw_optional_local, r.value))
+    Err(pair) => Err(pair.0)
+  }
+}
+
+///|
+fn Evaluator::lookup_lexical_field_with_origin(
+  self : Evaluator,
+  sc : Scope,
+  kind : @syntax.IdentKind,
+  name : String,
+  span : @syntax.Span,
+  skip_optional_local : Bool,
+) -> Result[LexicalReadResult, (Value, ReadOrigin)] {
   let mut found = false
   let mut saw_optional_local = false
   let mut acc : Value = Top
+  let mut origin : ReadOrigin = Other
   if scope_has_lexical_field(sc, kind, name) {
     match find_lexical_field_group_owner(sc, kind, name) {
       Some((owner, fg)) => {
+        let mut optional_without_local_presence = false
         if skip_optional_local && fg.constraint == Optional {
           saw_optional_local = true
+        } else if fg.constraint == Optional {
+          optional_without_local_presence = true
         } else {
-          let v = self.eval_field_group(owner, fg, Some(span))
+          let v = self.read_bound_field(owner, fg, Some(span))
+          let read_origin = if eval_state_has_fatal(fg.state) {
+            Other
+          } else {
+            Bound(name)
+          }
           match v {
             Bottom(errs) if has_resource_limit_error(errs) =>
-              return Err(Bottom(errs))
+              return Err((Bottom(errs), read_origin))
             _ => ()
           }
           acc = v
           found = true
+          origin = read_origin
         }
         // An explicitly declared lexical field still receives constraints from
         // embedded values in the same struct; embedded fields themselves never
@@ -4019,71 +4133,132 @@ fn Evaluator::lookup_lexical_field_in_single_scope(
           }
           let ev = self.eval_embed_entry(owner, i, Some(span))
           match extract_embed_field(ev, kind, name, self.budget) {
-            Err(limit_v) => return Err(limit_v)
+            Err(limit_v) => return Err((limit_v, origin))
             Ok(Some(fv)) => {
+              if optional_without_local_presence && !found {
+                let own = self.eval_field_group(owner, fg, Some(span))
+                let own_origin = if eval_state_has_fatal(fg.state) {
+                  Other
+                } else {
+                  Bound(name)
+                }
+                match own {
+                  Bottom(errs) if has_resource_limit_error(errs) =>
+                    return Err((Bottom(errs), own_origin))
+                  _ => ()
+                }
+                acc = own
+                found = true
+                origin = own_origin
+              }
               acc = if found { self.unify_with_deferred(acc, fv) } else { fv }
               found = true
               match acc {
                 Bottom(errs) if has_resource_limit_error(errs) =>
-                  return Err(Bottom(errs))
+                  return Err((Bottom(errs), origin))
                 _ => ()
               }
             }
             Ok(None) => ()
           }
         }
+        if optional_without_local_presence && !found {
+          let absent = self.read_bound_field(owner, fg, Some(span))
+          match absent {
+            Bottom(errs) => return Err((Bottom(errs), DirectAbsent))
+            _ => {
+              acc = absent
+              found = true
+              origin = DirectAbsent
+            }
+          }
+        }
       }
       None => ()
     }
   }
-  Ok((found, saw_optional_local, acc))
+  Ok({ found, saw_optional_local, value: acc, origin, })
 }
 
 ///|
-fn Evaluator::lookup_ident(
+fn Evaluator::alias_read_origin(
+  self : Evaluator,
+  ab : AliasBinding,
+) -> ReadOrigin {
+  let _ = self
+  match ab.target {
+    FieldAlias(field_scope, kind, fname) =>
+      match find_field_group(field_scope, kind, fname) {
+        Some(fg) =>
+          if fg.constraint == Optional {
+            DirectAbsent
+          } else {
+            Bound(fname)
+          }
+        None => Other
+      }
+    ExprAlias(_, _) | SelfStructAlias(_) | ValueAlias(_) => Other
+  }
+}
+
+///|
+fn Evaluator::lookup_ident_with_origin(
   self : Evaluator,
   scope : Scope,
   name : String,
   kind : @syntax.IdentKind,
   span : @syntax.Span,
-) -> Value {
+) -> (Value, ReadOrigin) {
   let mut cur : Scope? = Some(scope)
   let mut saw_optional_local = false
   while cur is Some(sc) {
     if kind == Regular && sc.element_terms.get(name) is Some(pid) {
-      return self.force_list_term(pid)
+      return (self.force_list_term(pid), Other)
     }
     if kind == Regular {
       for ab in sc.aliases {
         if ab.name == name {
-          return self.eval_alias_binding(sc, ab, Some(span))
+          let v = self.eval_alias_binding(sc, ab, Some(span))
+          let origin = if eval_state_has_fatal(ab.state) {
+            Other
+          } else {
+            self.alias_read_origin(ab)
+          }
+          return (v, origin)
         }
       }
       for lb in sc.lets {
         if lb.name == name {
-          return self.eval_let_binding(sc, lb, Some(span))
+          let v = self.eval_let_binding(sc, lb, Some(span))
+          let origin = if eval_state_has_fatal(lb.state) {
+            Other
+          } else {
+            Bound(lb.name)
+          }
+          return (v, origin)
         }
       }
     }
     match
-      self.lookup_lexical_field_in_single_scope(
+      self.lookup_lexical_field_with_origin(
         sc,
         kind,
         name,
         span,
         sc.skip_optional_local,
       ) {
-      Err(limit_v) => return limit_v
-      Ok((true, _, acc)) => return acc
-      Ok((false, true, _)) => saw_optional_local = true
-      Ok((false, false, _)) =>
-        if scope_has_lexical_field(sc, kind, name) {
+      Err(pair) => return pair
+      Ok(r) =>
+        if r.found {
+          return (r.value, r.origin)
+        } else if r.saw_optional_local {
+          saw_optional_local = true
+        } else if scope_has_lexical_field(sc, kind, name) {
           // A lexical declaration in this scope shadows any outer field even
           // if its shared slot is not ready yet.
-          return bottom_err(
-            UndefinedRef,
-            "undefined reference `\{name}`",
-            span~,
+          return (
+            bottom_err(UndefinedRef, "undefined reference `\{name}`", span~),
+            Other,
           )
         }
     }
@@ -4091,12 +4266,15 @@ fn Evaluator::lookup_ident(
       match find_scope_import(sc, name) {
         Some(full_path) =>
           match self.imported_packages.get(full_path) {
-            Some(pkg_val) => return pkg_val
+            Some(pkg_val) => return (pkg_val, Other)
             None =>
-              return bottom_err(
-                InvalidOp,
-                "imported package `\{full_path}` cannot be used as a value",
-                span~,
+              return (
+                bottom_err(
+                  InvalidOp,
+                  "imported package `\{full_path}` cannot be used as a value",
+                  span~,
+                ),
+                Other,
               )
           }
         None => ()
@@ -4106,15 +4284,31 @@ fn Evaluator::lookup_ident(
   }
   if kind == Regular {
     match lookup_predeclared(name) {
-      Some(v) => return v
+      Some(v) => return (v, Other)
       None => ()
     }
   }
   if saw_optional_local {
-    bottom_err(UndefinedRef, "optional field `\{name}` is not present", span~)
+    (
+      bottom_err(UndefinedRef, "optional field `\{name}` is not present", span~),
+      DirectAbsent,
+    )
   } else {
-    bottom_err(UndefinedRef, "undefined reference `\{name}`", span~)
+    (bottom_err(UndefinedRef, "undefined reference `\{name}`", span~), Other)
   }
+}
+
+///|
+fn Evaluator::lookup_ident_with_use(
+  self : Evaluator,
+  scope : Scope,
+  name : String,
+  kind : @syntax.IdentKind,
+  span : @syntax.Span,
+  read_use : ReadUse,
+) -> Value {
+  let (v, origin) = self.lookup_ident_with_origin(scope, name, kind, span)
+  annotate_read(read_use, origin, v)
 }
 
 ///|
@@ -4221,6 +4415,56 @@ fn has_matching_raw_aliased_pattern(
 }
 
 ///|
+fn is_root_optional_absent_error(err : CueError) -> Bool {
+  err.kind == UndefinedRef &&
+  err.path.is_empty() &&
+  err.message.has_prefix("cannot reference optional field:")
+}
+
+///|
+fn cue_errors_are_root_optional_absent(errs : Array[CueError]) -> Bool {
+  if errs.is_empty() {
+    return false
+  }
+  for err in errs {
+    if !is_root_optional_absent_error(err) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Pure diagnostic annotation for a condition operand read. The cached/raw
+/// value is never modified; only matching root optional-absence errors are
+/// copied with the actual binding-name prefix.
+fn annotate_read(read_use : ReadUse, origin : ReadOrigin, v : Value) -> Value {
+  match (read_use, origin) {
+    (ConditionOperand, Bound(name)) =>
+      match v {
+        Bottom(errs) => {
+          if has_resource_limit_error(errs) {
+            return Bottom(errs)
+          }
+          let out : Array[CueError] = []
+          for e in errs {
+            if is_root_optional_absent_error(e) {
+              out.push(e.with_prefix(name))
+            } else {
+              out.push(e)
+            }
+          }
+          Bottom(out)
+        }
+        _ => v
+      }
+    (ConditionOperand, DirectAbsent)
+    | (ConditionOperand, Other)
+    | (Ordinary, _) => v
+  }
+}
+
+///|
 fn merge_struct_fields_and_patterns(
   fields : Array[StructField],
   patterns : Array[PatternConstraint],
@@ -4229,6 +4473,7 @@ fn merge_struct_fields_and_patterns(
   closed_rules : Array[AllowedSet],
   allow_ellipsis : Bool,
   deferred_ids : Array[Int32],
+  preserve_root_optional_errors~ : Bool = false,
 ) -> Value {
   let merged_fields : Array[StructField] = []
   for f in fields {
@@ -4354,7 +4599,9 @@ fn merge_struct_fields_and_patterns(
           Some(rl) => return Bottom([rl])
           None => ()
         }
-        if !is_def_incomplete_only(f.kind, ferrs) {
+        if !is_def_incomplete_only(f.kind, ferrs) &&
+          !(preserve_root_optional_errors &&
+          cue_errors_are_root_optional_absent(ferrs)) {
           for err in ferrs {
             errs = merge_errors(errs, [err.with_prefix(f.name)])
           }
@@ -4419,6 +4666,7 @@ fn Evaluator::combine_struct_with_embeds_raw(
   embed_idx : Int32,
   accum_structs : Array[StructValue],
   had_any_embed : Bool,
+  preserve_root_optional_errors~ : Bool = false,
 ) -> Result[RawDisjunctResult, Value] {
   let structs = accum_structs.copy()
   let scalars : Array[Value] = []
@@ -4477,8 +4725,16 @@ fn Evaluator::combine_struct_with_embeds_raw(
           }
           let (inner_res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
             self.combine_struct_with_embeds_raw(
-              local_fields, local_patterns, raw_patterns, local_deferred, local_allow_ellipsis,
-              next_embeds, 0, structs, saw_embed,
+              local_fields,
+              local_patterns,
+              raw_patterns,
+              local_deferred,
+              local_allow_ellipsis,
+              next_embeds,
+              0,
+              structs,
+              saw_embed,
+              preserve_root_optional_errors~,
             )
           })
           if !trapped.is_empty() {
@@ -4555,6 +4811,7 @@ fn Evaluator::combine_struct_with_embeds_raw(
         0,
         structs,
         false,
+        preserve_root_optional_errors~,
       ) {
       Err(limit_v) => return Err(limit_v)
       Ok(r) => r
@@ -4588,6 +4845,7 @@ fn Evaluator::combine_struct_with_embeds_raw(
       [],
       local_allow_ellipsis,
       all_deferred_ids,
+      preserve_root_optional_errors~,
     )
     let res = match merged {
       Struct(rs) => self.expand_deferred_on_struct(rs)
@@ -4673,8 +4931,14 @@ fn Evaluator::combine_struct_with_embeds_raw(
   let eff_ellipsis = (local_allow_ellipsis || any_embed_ellipsis) &&
     closed_rules.is_empty()
   let merged = merge_struct_fields_and_patterns(
-    all_fields, all_patterns, all_raw_patterns, self, closed_rules, eff_ellipsis,
+    all_fields,
+    all_patterns,
+    all_raw_patterns,
+    self,
+    closed_rules,
+    eff_ellipsis,
     all_deferred_ids,
+    preserve_root_optional_errors~,
   )
   let res = match merged {
     Struct(rs) => self.expand_deferred_on_struct(rs)
@@ -5604,6 +5868,7 @@ fn Evaluator::eval_struct_decls_raw(
       0,
       [],
       false,
+      preserve_root_optional_errors=pkg_scope is Some(_) || scope.parent is None,
     )
   }
   self.budget.leave_depth()
@@ -6440,12 +6705,13 @@ fn Evaluator::select_from_value(
 }
 
 ///|
-fn Evaluator::eval_selector(
+fn Evaluator::eval_selector_with_use(
   self : Evaluator,
   scope : Scope,
   target_expr : @syntax.Expr,
   label : @syntax.SelectorLabel,
   span : @syntax.Span,
+  read_use : ReadUse,
 ) -> Value {
   match target_expr {
     Ident(aname, Regular, _) => {
@@ -6537,7 +6803,9 @@ fn Evaluator::eval_selector(
     }
     _ => ()
   }
-  let raw_target = self.eval_expr_in_scope(scope, target_expr)
+  let raw_target = self.eval_expr_in_scope_with_use(
+    scope, target_expr, read_use,
+  )
   self.select_from_value(raw_target, label, span)
 }
 
@@ -6564,12 +6832,13 @@ fn Evaluator::open_index_result(
 }
 
 ///|
-fn Evaluator::eval_index(
+fn Evaluator::eval_index_with_use(
   self : Evaluator,
   scope : Scope,
   target_expr : @syntax.Expr,
   index_expr : @syntax.Expr,
   span : @syntax.Span,
+  read_use : ReadUse,
 ) -> Value {
   if !self.list_frames.is_empty() &&
     unwrap_plan_parens(target_expr) is Ident(name, kind, _) {
@@ -6587,7 +6856,7 @@ fn Evaluator::eval_index(
           for frame in self.list_frames {
             if frame.owner is Some(owner) && physical_equal(owner, fg) {
               let key = self.resolve_for_op(
-                self.eval_expr_in_scope(scope, index_expr),
+                self.eval_expr_in_scope_with_use(scope, index_expr, read_use),
               )
               guard key is Int(n) else {
                 return if key.is_bottom() {
@@ -6614,8 +6883,12 @@ fn Evaluator::eval_index(
       cur = sc.parent
     }
   }
-  let target = self.resolve_for_op(self.eval_expr_in_scope(scope, target_expr))
-  let index = self.resolve_for_op(self.eval_expr_in_scope(scope, index_expr))
+  let target = self.resolve_for_op(
+    self.eval_expr_in_scope_with_use(scope, target_expr, read_use),
+  )
+  let index = self.resolve_for_op(
+    self.eval_expr_in_scope_with_use(scope, index_expr, read_use),
+  )
   match (target, index) {
     (Bottom(ea), Bottom(eb)) => Bottom(merge_errors(ea, eb))
     (Bottom(e), _) | (_, Bottom(e)) => Bottom(e)
@@ -6669,15 +6942,18 @@ fn Evaluator::eval_index(
 }
 
 ///|
-fn Evaluator::eval_slice(
+fn Evaluator::eval_slice_with_use(
   self : Evaluator,
   scope : Scope,
   target_expr : @syntax.Expr,
   low_expr : @syntax.Expr?,
   high_expr : @syntax.Expr?,
   span : @syntax.Span,
+  read_use : ReadUse,
 ) -> Value {
-  let target = self.resolve_for_op(self.eval_expr_in_scope(scope, target_expr))
+  let target = self.resolve_for_op(
+    self.eval_expr_in_scope_with_use(scope, target_expr, read_use),
+  )
   let elems = match target {
     Bottom(errs) => return Bottom(errs)
     List(l) =>
@@ -6705,7 +6981,9 @@ fn Evaluator::eval_slice(
   let lo = match low_expr {
     None => 0
     Some(le) => {
-      let lv = self.resolve_for_op(self.eval_expr_in_scope(scope, le))
+      let lv = self.resolve_for_op(
+        self.eval_expr_in_scope_with_use(scope, le, read_use),
+      )
       match lv {
         Bottom(errs) => return Bottom(errs)
         Int(n) =>
@@ -6734,7 +7012,9 @@ fn Evaluator::eval_slice(
   let hi = match high_expr {
     None => len
     Some(he) => {
-      let hv = self.resolve_for_op(self.eval_expr_in_scope(scope, he))
+      let hv = self.resolve_for_op(
+        self.eval_expr_in_scope_with_use(scope, he, read_use),
+      )
       match hv {
         Bottom(errs) => return Bottom(errs)
         Int(n) =>
@@ -8570,18 +8850,21 @@ fn unary_bound_op(op : @syntax.UnaryOp) -> BoundOp? {
 }
 
 ///|
-fn Evaluator::eval_unary(
+fn Evaluator::eval_unary_with_use(
   self : Evaluator,
   scope : Scope,
   op : @syntax.UnaryOp,
   operand : @syntax.Expr,
   span : @syntax.Span,
+  read_use : ReadUse,
 ) -> Value {
   match op {
-    Default => return self.eval_expr_in_scope(scope, operand)
+    Default => return self.eval_expr_in_scope_with_use(scope, operand, read_use)
     _ => ()
   }
-  let v = self.resolve_for_op(self.eval_expr_in_scope(scope, operand))
+  let v = self.resolve_for_op(
+    self.eval_expr_in_scope_with_use(scope, operand, read_use),
+  )
   match v {
     Bottom(errs) => return Bottom(errs)
     _ => ()
@@ -9088,13 +9371,14 @@ fn Evaluator::repeat_list(
 }
 
 ///|
-fn Evaluator::eval_binary(
+fn Evaluator::eval_binary_with_use(
   self : Evaluator,
   scope : Scope,
   op : @syntax.BinaryOp,
   left_expr : @syntax.Expr,
   right_expr : @syntax.Expr,
   span : @syntax.Span,
+  read_use : ReadUse,
 ) -> Value {
   match op {
     Or => return self.eval_disjunction_expr(scope, left_expr, right_expr)
@@ -9114,13 +9398,15 @@ fn Evaluator::eval_binary(
       }
     }
     Lor => {
-      let l = self.resolve_for_op(self.eval_expr_in_scope(scope, left_expr))
+      let l = self.resolve_for_op(
+        self.eval_expr_in_scope_with_use(scope, left_expr, read_use),
+      )
       match l {
         Bottom(e) => return Bottom(e)
         Bool(true) => return Bool(true)
         Bool(false) => {
           let r = self.resolve_for_op(
-            self.eval_expr_in_scope(scope, right_expr),
+            self.eval_expr_in_scope_with_use(scope, right_expr, read_use),
           )
           return match r {
             Bottom(e) => Bottom(e)
@@ -9150,13 +9436,15 @@ fn Evaluator::eval_binary(
       }
     }
     Land => {
-      let l = self.resolve_for_op(self.eval_expr_in_scope(scope, left_expr))
+      let l = self.resolve_for_op(
+        self.eval_expr_in_scope_with_use(scope, left_expr, read_use),
+      )
       match l {
         Bottom(e) => return Bottom(e)
         Bool(false) => return Bool(false)
         Bool(true) => {
           let r = self.resolve_for_op(
-            self.eval_expr_in_scope(scope, right_expr),
+            self.eval_expr_in_scope_with_use(scope, right_expr, read_use),
           )
           return match r {
             Bottom(e) => Bottom(e)
@@ -9187,12 +9475,16 @@ fn Evaluator::eval_binary(
     }
     _ => ()
   }
-  let lhs = self.resolve_for_op(self.eval_expr_in_scope(scope, left_expr))
+  let lhs = self.resolve_for_op(
+    self.eval_expr_in_scope_with_use(scope, left_expr, read_use),
+  )
   match lhs {
     Bottom(errs) if has_resource_limit_error(errs) => return Bottom(errs)
     _ => ()
   }
-  let rhs = self.resolve_for_op(self.eval_expr_in_scope(scope, right_expr))
+  let rhs = self.resolve_for_op(
+    self.eval_expr_in_scope_with_use(scope, right_expr, read_use),
+  )
   match (lhs, rhs) {
     (Bottom(ea), Bottom(eb)) => return Bottom(merge_errors(ea, eb))
     (Bottom(e), _) | (_, Bottom(e)) => return Bottom(e)
@@ -9522,6 +9814,16 @@ fn Evaluator::eval_expr_in_scope(
   scope : Scope,
   expr : @syntax.Expr,
 ) -> Value {
+  self.eval_expr_in_scope_with_use(scope, expr, Ordinary)
+}
+
+///|
+fn Evaluator::eval_expr_in_scope_with_use(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+  read_use : ReadUse,
+) -> Value {
   match self.budget.consume_step() {
     Err(e) => return bottom_err(ResourceLimit, e.message())
     Ok(_) => ()
@@ -9548,10 +9850,12 @@ fn Evaluator::eval_expr_in_scope(
     Bottom(span) => bottom_err(ValueConflict, "explicit bottom `_|_`", span~)
     StringInterp(parts, span) => self.eval_string_interp(scope, parts, span)
     BytesInterp(parts, span) => self.eval_bytes_interp(scope, parts, span)
-    Ident(name, kind, span) => self.lookup_ident(scope, name, kind, span)
-    Unary(op, inner, span) => self.eval_unary(scope, op, inner, span)
+    Ident(name, kind, span) =>
+      self.lookup_ident_with_use(scope, name, kind, span, read_use)
+    Unary(op, inner, span) =>
+      self.eval_unary_with_use(scope, op, inner, span, read_use)
     Binary(op, left, right, span) =>
-      self.eval_binary(scope, op, left, right, span)
+      self.eval_binary_with_use(scope, op, left, right, span, read_use)
     Struct(decls, _) => {
       let struct_scope = self.new_scope(Some(scope))
       self.eval_struct_decls_in_scope(struct_scope, decls, None)
@@ -9568,9 +9872,11 @@ fn Evaluator::eval_expr_in_scope(
           match self.plan_projection_supported(pid) {
             Err(v) => v
             Ok(true) => self.materialize_plan(pid)
-            Ok(false) => self.eval_selector(scope, target, label, span)
+            Ok(false) =>
+              self.eval_selector_with_use(scope, target, label, span, read_use)
           }
-        Ok(None) => self.eval_selector(scope, target, label, span)
+        Ok(None) =>
+          self.eval_selector_with_use(scope, target, label, span, read_use)
       }
     Index(target, index, span) =>
       match self.plan_term_for_expr(scope, expr) {
@@ -9579,14 +9885,16 @@ fn Evaluator::eval_expr_in_scope(
           match self.plan_projection_supported(pid) {
             Err(v) => v
             Ok(true) => self.materialize_plan(pid)
-            Ok(false) => self.eval_index(scope, target, index, span)
+            Ok(false) =>
+              self.eval_index_with_use(scope, target, index, span, read_use)
           }
-        Ok(None) => self.eval_index(scope, target, index, span)
+        Ok(None) =>
+          self.eval_index_with_use(scope, target, index, span, read_use)
       }
     Slice(target, low, high, span) =>
-      self.eval_slice(scope, target, low, high, span)
+      self.eval_slice_with_use(scope, target, low, high, span, read_use)
     Call(callee, args, span) => self.eval_call(scope, callee, args, span)
-    Paren(inner, _) => self.eval_expr_in_scope(scope, inner)
+    Paren(inner, _) => self.eval_expr_in_scope_with_use(scope, inner, read_use)
     Alias(name, inner, _) =>
       match inner {
         Struct(decls, _) => {

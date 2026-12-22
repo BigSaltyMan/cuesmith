@@ -6301,3 +6301,1131 @@ test "batch3b round6 inactive fork projection variants" {
     plan_assert_u_value(src, expected)
   }
 }
+
+///|
+fn b44_decl_has_optional(decls : Array[@syntax.Decl], name : String) -> Bool {
+  for decl in decls {
+    match decl {
+      Field(labels, value, attrs, span) =>
+        if !labels.is_empty() {
+          let (first, _rhs) = desugar_chained_field(labels, value, attrs, span)
+          if first.constraint == Optional {
+            match first.label {
+              Ident(n, Regular, _) | StringLit(n, _) =>
+                if n == name {
+                  return true
+                }
+              _ => ()
+            }
+          }
+        }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+test "batch3b b44 optional fields stay in structural plans" {
+  let src_a = "#D: close({\n  x: *9 | int\n  opt?: int\n  y: x + 7\n})\nu: #D & {x: 23}\n"
+  let src_b = "let t = close({\n  x: *7 | int\n  y: x + 9\n})\nu: t & {x: 14, opt?: int}\n"
+  let cases : Array[(String, String, String, String, String, Bool)] = [
+    ("A", src_a, "*9 | int", "23", "x + 7", true),
+    ("B", src_b, "*7 | int", "14", "x + 9", false),
+  ]
+  for item in cases {
+    let (label, src, default_rhs, override_rhs, y_rhs, optional_inside_close) = item
+    let ev = Evaluator::new_with_config(EvalConfig::default())
+    let file = @syntax.parse_file(src).unwrap()
+    let scope = ev.new_scope(None)
+    let scoped : Array[ScopedDecl] = []
+    let cursor : Ref[Int32] = { val: 0, }
+    register_decls_scoped(scope, scope, file.decls, scoped, true, cursor)
+    let fg = find_field_group(scope, Regular, "u").unwrap()
+    let expr = match fg.entries[0].payload {
+      FieldExpr(e) => e
+      _ => fail("\{label}: missing u expression")
+    }
+    let pid = match ev.plan_term_for_expr(scope, expr) {
+      Ok(Some(p)) => p
+      Ok(None) => fail("\{label}: expected structural plan")
+      Err(_) => fail("\{label}: planning failed")
+    }
+    let norm = match ev.normalize_meet([pid]) {
+      Ok(p) => p
+      Err(_) => fail("\{label}: normalize_meet failed")
+    }
+    let participants = match ev.collect_plan_instance_parts([norm]) {
+      Ok(parts) => {
+        let (ps, _, _, _) = parts
+        ps
+      }
+      Err(_) => fail("\{label}: instance parts failed")
+    }
+    assert_eq(participants.length(), 2)
+    let mut optional_pid : Int32? = None
+    for p in participants {
+      match ev.plan_nodes[p] {
+        PStruct(node) =>
+          if b44_decl_has_optional(node.decls, "opt") {
+            assert_true(optional_pid is None)
+            optional_pid = Some(p)
+          }
+        _ => fail("\{label}: participant is not PStruct")
+      }
+    }
+    let optional_pid = match optional_pid {
+      Some(p) => p
+      None => fail("\{label}: optional field lost structural plan")
+    }
+    let mut has_shallow_close = false
+    let mut shallow_wraps_optional = false
+    for i, _ in ev.plan_nodes {
+      match ev.plan_nodes[i] {
+        PShallowClosed(inner, _) => {
+          has_shallow_close = true
+          let inner_u = ev.plan_unwrap_bindings(inner)
+          match ev.plan_nodes[inner_u] {
+            PStruct(_) =>
+              if inner_u == optional_pid {
+                shallow_wraps_optional = true
+              }
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+    }
+    assert_true(has_shallow_close)
+    assert_eq(shallow_wraps_optional, optional_inside_close)
+    match ev.prepare_plan_instance_roots([norm]) {
+      PreparedReady(prep) => {
+        let mut x_index : Int32 = -1
+        let mut y_index : Int32 = -1
+        let mut opt_index : Int32 = -1
+        for i, g in prep.slot_groups {
+          if g.name == "x" {
+            x_index = i
+          } else if g.name == "y" {
+            y_index = i
+          } else if g.name == "opt" {
+            opt_index = i
+          }
+        }
+        assert_true(x_index >= 0 && y_index >= 0 && opt_index >= 0)
+        let x_group = prep.slot_groups[x_index]
+        assert_true(x_group.constraint == Normal)
+        assert_eq(x_group.entries.length(), 2)
+        let x_rhs : Array[String] = []
+        for entry in x_group.entries {
+          match entry.payload {
+            FieldExpr(e) => x_rhs.push(@syntax.format_expr(e))
+            _ => fail("\{label}: x slot entry is not an expression")
+          }
+        }
+        assert_true(x_rhs.contains(default_rhs))
+        assert_true(x_rhs.contains(override_rhs))
+        let y_group = prep.slot_groups[y_index]
+        assert_eq(y_group.entries.length(), 1)
+        match y_group.entries[0].payload {
+          FieldExpr(e) => assert_eq(@syntax.format_expr(e), y_rhs)
+          _ => fail("\{label}: y slot rhs missing")
+        }
+        let opt_group = prep.slot_groups[opt_index]
+        assert_true(opt_group.constraint == Optional)
+        assert_eq(opt_group.entries.length(), 1)
+        match ev.force_prepared_instance(prep) {
+          PlanReady(v, _) => {
+            assert_eq(
+              plan_test_field(v, "x"),
+              Some(Int(if optional_inside_close { 23N } else { 14N })),
+            )
+            assert_eq(
+              plan_test_field(v, "y"),
+              Some(Int(if optional_inside_close { 30N } else { 23N })),
+            )
+            match v {
+              Struct(s) =>
+                match find_field_index(s.fields, Regular, "opt") {
+                  Some(i) => assert_true(s.fields[i].constraint == Optional)
+                  None => fail("\{label}: optional constraint dropped")
+                }
+              _ => fail("\{label}: expected struct result")
+            }
+          }
+          PlanPending => fail("\{label}: force pending")
+        }
+      }
+      PreparedErr(_, _) => fail("\{label}: prepare failed")
+    }
+  }
+}
+
+///|
+test "batch3b b44 optional deformation positive matrix" {
+  let positive : Array[(String, Array[(String, Value)])] = [
+    (
+      "#X: close({\n  p: *3 | int\n  q?: int\n  z: p * 2 + 1\n})\nout: #X & {p: 10}\n",
+      [],
+    ),
+    (
+      "u: {x: *2 | int, a: x + 1, opt?: int, y: a * 3 - 2} & {x: 5}\n",
+      [("x", Int(5N)), ("a", Int(6N)), ("y", Int(16N))],
+    ),
+    (
+      "#D: close({x: *9 | int, y: x + 7})\nu: (#D & {x: 23}) & {opt?: int}\n",
+      [("x", Int(23N)), ("y", Int(30N))],
+    ),
+    (
+      "#D: close({x: *9 | int, y: x + 7})\nu: #D & ({x: 23} & {opt?: int})\n",
+      [("x", Int(23N)), ("y", Int(30N))],
+    ),
+    (
+      "let t = close({x: *7 | int, y: x + 9})\nu: {x: 14, opt?: int} & t\n",
+      [("x", Int(14N)), ("y", Int(23N))],
+    ),
+    (
+      "let t = close({x: *7 | int, y: x + 9})\nu: t & {x: *1 | int} & {x: 14, opt?: int}\n",
+      [("x", Int(14N)), ("y", Int(23N))],
+    ),
+    (
+      "u: {a?: 1, x: *5 | int, y: x + 2} & {x: 9}\n",
+      [("x", Int(9N)), ("y", Int(11N))],
+    ),
+    (
+      "u: {x: *1 | int, x: 3, opt?: int, y: x + 1}\n",
+      [("x", Int(3N)), ("y", Int(4N))],
+    ),
+    (
+      "u: {y: x + 1, opt?: int, x: 3, x: *1 | int}\n",
+      [("x", Int(3N)), ("y", Int(4N))],
+    ),
+    (
+      "#D: close({X = x: *2 | int, opt?: int, y: X + 5})\nu: #D & {x: 8}\n",
+      [("x", Int(8N)), ("y", Int(13N))],
+    ),
+    (
+      "#D: close({x: *2 | int, let k = x + 1, opt?: int, y: k * 2})\nu: #D & {x: 8}\n",
+      [("x", Int(8N)), ("y", Int(18N))],
+    ),
+    (
+      "u: close({\"x\": *9 | int, \"opt\"?: int}) & {\"x\": 23}\n",
+      [("x", Int(23N))],
+    ),
+    ("u: {x: 5, opt?: x + 1}\n", [("x", Int(5N))]),
+    ("u: {x: 5, opt?: x + 1, opt: 6}\n", [("x", Int(5N)), ("opt", Int(6N))]),
+    (
+      "u: close({\n  x: *2 | int\n  opt?: int\n  y: x + 4\n  [string]: int\n}) & {x: 7}\n",
+      [("x", Int(7N)), ("y", Int(11N))],
+    ),
+    (
+      "#D: close({x: *9 | int, opt?: int, y: x + 7})\nu: #D & {x: 23, y: 30}\n",
+      [("x", Int(23N)), ("y", Int(30N))],
+    ),
+    (
+      "let t = close({x: *7 | int, y: x + 9})\nu: t & {x: 14, opt?: int, y: 23}\n",
+      [("x", Int(14N)), ("y", Int(23N))],
+    ),
+    ("u: close({x?: int}) & {x: 1}\n", [("x", Int(1N))]),
+  ]
+  for pair in positive {
+    let (src, fields) = pair
+    if fields.is_empty() {
+      let v = eval_source(src)
+      assert_false(v.is_bottom())
+      let out = plan_test_field(v, "out").unwrap()
+      assert_eq(plan_test_field(out, "p"), Some(Int(10N)))
+      assert_eq(plan_test_field(out, "z"), Some(Int(21N)))
+    } else {
+      plan_assert_u_fields(src, fields)
+    }
+  }
+  let comp = eval_source(
+    "#D: close({xs: *[1] | [...int], k: *2 | int, opt?: int, ys: [for v in xs {v + k}]})\nu: #D & {xs: [3, 4], k: 5}\n",
+  )
+  assert_false(comp.is_bottom())
+  let comp_u = plan_test_field(comp, "u").unwrap()
+  assert_eq(plan_test_field(comp_u, "k"), Some(Int(5N)))
+  match plan_test_field(comp_u, "ys").unwrap() {
+    List(l) => {
+      assert_eq(l.elems.length(), 2)
+      assert_eq(l.elems[0], Int(8N))
+      assert_eq(l.elems[1], Int(9N))
+    }
+    _ => fail("expected comprehension list result")
+  }
+  let nested = eval_source(
+    "#D: close({s: {x: *2 | int, opt?: int, y: x + 3}})\nu: #D & {s: {x: 6}}\n",
+  )
+  assert_false(nested.is_bottom())
+  plan_assert_u_child_fields(
+    "#D: close({s: {x: *2 | int, opt?: int, y: x + 3}})\nu: #D & {s: {x: 6}}\n",
+    "s",
+    [("x", Int(6N)), ("y", Int(9N))],
+  )
+  plan_assert_u_child_fields(
+    "#D: close({s: {x: *2 | int, y: x + 3}})\nu: #D & {s: {x: 6, opt?: int}}\n",
+    "s",
+    [("x", Int(6N)), ("y", Int(9N))],
+  )
+  let two = eval_source(
+    "#D: close({x: *2 | int, opt?: int, y: x + 3})\nu: #D & {x: 5}\nv: #D & {x: 7, opt: 9}\n",
+  )
+  assert_false(two.is_bottom())
+  assert_eq(
+    plan_test_field(plan_test_field(two, "u").unwrap(), "y"),
+    Some(Int(8N)),
+  )
+  assert_eq(
+    plan_test_field(plan_test_field(two, "v").unwrap(), "y"),
+    Some(Int(10N)),
+  )
+  let dotted = eval_source(
+    "#D: close({x: *3 | int, a?: {v: x + 2}, y: x + 4})\nu: #D & {x: 10, a: {v: 12}}\n",
+  )
+  assert_false(dotted.is_bottom())
+  assert_eq(
+    plan_test_field(plan_test_field(dotted, "u").unwrap(), "y"),
+    Some(Int(14N)),
+  )
+  let listed = eval_source(
+    "#D: close({x: *2 | int, y: x + 3})\nu: [#D] & [{x: 5, opt?: int}]\n",
+  )
+  assert_false(listed.is_bottom())
+  match plan_test_field(listed, "u").unwrap() {
+    List(l) => {
+      let elem = l.elems[0]
+      assert_eq(plan_test_field(elem, "x"), Some(Int(5N)))
+      assert_eq(plan_test_field(elem, "y"), Some(Int(8N)))
+    }
+    _ => fail("expected list result")
+  }
+  let recursive = eval_source(
+    "#Node: {val: int, next?: #Node}\nu: #Node & {val: 1}\nv: #Node & {val: 1, next: {val: 2}}\n",
+  )
+  assert_false(recursive.is_bottom())
+  assert_eq(
+    plan_test_field(plan_test_field(recursive, "u").unwrap(), "val"),
+    Some(Int(1N)),
+  )
+  let next = plan_test_field(plan_test_field(recursive, "v").unwrap(), "next").unwrap()
+  assert_eq(plan_test_field(next, "val"), Some(Int(2N)))
+}
+
+///|
+test "batch3b b44 optional deformation rejections and budget" {
+  plan_assert_error_path("u: {a?: int} & {a: \"bad\"}\n", TypeConflict, [
+    "u", "a",
+  ])
+  plan_assert_error_path("u: close({x?: int}) & {y: 1}\n", FieldNotAllowed, [
+    "u", "y",
+  ])
+  plan_assert_error_path("u: close({x?: int}) & {x: \"b\"}\n", TypeConflict, [
+    "u", "x",
+  ])
+  plan_assert_error_path("u: {x: 5, opt?: x + 1, opt: 7}\n", ValueConflict, [
+    "u", "opt",
+  ])
+  plan_assert_error_path(
+    "#D: close({x: *3 | int, a?: {v: x + 2}, y: x + 4})\nu: #D & {x: 10, a: {v: 13}}\n",
+    ValueConflict,
+    ["u", "a", "v"],
+  )
+  plan_assert_error_path(
+    "#D: close({x: *9 | int, opt?: int, y: x + 7})\nu: #D & {x: 23, y: 16}\n",
+    ValueConflict,
+    ["u", "y"],
+  )
+  plan_assert_error_path(
+    "let t = close({x: *7 | int, y: x + 9})\nu: t & {x: 14, opt?: int, y: 16}\n",
+    ValueConflict,
+    ["u", "y"],
+  )
+  plan_assert_error_path(
+    "u: {x: *2 | int, opt?: int, y: x + 4, [string]: int} & {x: \"bad\"}\n",
+    TypeConflict,
+    ["u", "x"],
+  )
+  plan_assert_error_path(
+    "u: {\n  x?: string\n  [string]: int\n  y: 1\n} & {x: \"bad\"}\n",
+    TypeConflict,
+    ["u", "x"],
+  )
+  plan_assert_error_path(
+    "#D: close({x?: 1, y: 2})\nu: #D\nv: u.x\n",
+    UndefinedRef,
+    ["v"],
+  )
+  plan_assert_error_path(
+    "u: {x?: 1, y: 2}\nk: \"x\"\nv: u[k]\n",
+    UndefinedRef,
+    ["v"],
+  )
+  let low = eval_source(
+    "#D: close({\n  x: *9 | int\n  opt?: int\n  y: x + 7\n})\nu: #D & {x: 23}\n",
+    limits={ ..EvalLimits::default(), max_eval_steps: 4, },
+  )
+  assert_true(low.is_bottom())
+  assert_eq(low.errors()[0].kind, ResourceLimit)
+}
+
+///|
+fn b45_assert_error_message(
+  src : String,
+  kind : CueErrorKind,
+  path : Array[String],
+  needle : String,
+) -> Unit raise {
+  let v = eval_source(src)
+  let errs = collect_errors(v)
+  assert_true(errs.length() > 0)
+  if !plan_has_error_path(errs, kind, path) {
+    fail("missing error path for source:\n\{src}")
+  }
+  assert_true(
+    errs.any(fn(e) {
+      e.kind == kind && e.path == path && e.message.contains(needle)
+    }),
+  )
+}
+
+///|
+fn b45_assert_error_path(
+  src : String,
+  kind : CueErrorKind,
+  path : Array[String],
+) -> Unit raise {
+  let v = eval_source(src)
+  let errs = collect_errors(v)
+  assert_true(errs.length() > 0)
+  assert_true(plan_has_error_path(errs, kind, path))
+}
+
+///|
+test "batch3b b45 absent optional reads reject with official paths and messages" {
+  let read_cases : Array[(String, Array[String])] = [
+    ("u: {\n  a?: 1\n  b: a\n}\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  b: a + 0\n}\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  let t = a\n  b: t\n}\n", ["u", "b"]),
+    ("u: {\n  b: a\n  a?: 1\n}\n", ["u", "b"]),
+    ("a: 99\nu: {\n  a?: 1\n  b: a\n}\n", ["u", "b"]),
+    ("u: {\n  string?: \"x\"\n  b: string\n}\n", ["u", "b"]),
+    ("u: {\n  a?: {x: 1}\n  b: a.x\n}\n", ["u", "b"]),
+    ("u: {\n  X = a?: 1\n  b: X\n}\n", ["u", "b"]),
+    ("u: {\n  X=a?: 1\n  b: X + 0\n}\n", ["u", "b"]),
+    ("a: 99\nu: {\n  X=a?: 1\n  b: X\n}\n", ["u", "b"]),
+    ("u: {\n  let t = a\n  a?: 1\n  b: t\n}\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  let t = a\n  let u2 = t\n  b: u2\n}\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  s: {b: a}\n}\n", ["u", "s", "b"]),
+    ("u: {\n  a?: 1\n  s: {a?: 2, b: a}\n}\n", ["u", "s", "b"]),
+    ("u: {\n  a: 1\n  s: {a?: 2, b: a}\n}\n", ["u", "s", "b"]),
+    ("u: {\n  _a?: 1\n  b: _a\n}\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  [string]: int\n  b: a\n}\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  [=~\"^a$\"]: 1\n  b: a\n}\n", ["u", "b"]),
+    ("u: {\n  a?: b\n  b?: a\n  c: a\n}\n", ["u", "c"]),
+    ("#D: {a?: 1}\n#E: {a?: 1, #D, b: a}\nu: #E\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  xs: [a]\n}\n", ["u", "xs", "0"]),
+    ("u: {\n  a?: 1\n  xs: [for i in [1, 2] {i + a}]\n}\n", ["u", "xs", "0"]),
+    ("#D: {int?: 1, b: int}\nu: #D\n", ["u", "b"]),
+    ("#D: close({\n  a?: 1\n  b: a\n})\nu: #D\n", ["u", "b"]),
+    ("u: [{a?: 1, b: a}]\n", ["u", "0", "b"]),
+    ("#D: {a?: 1, b: a}\nv: #D\n", ["v", "b"]),
+    ("u: {\n  x: 1\n  a?: 1\n  if x == 2 {a: 1}\n  b: a\n}\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  b: a\n  if b == 1 {a: 1}\n}\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  b: a\n  if b + 0 == 1 {a: 1}\n}\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  b: a\n  if b {x: 1}\n}\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  let t = a\n  if t == 1 {x: 1}\n}\n", ["u", "t"]),
+  ]
+  for item in read_cases {
+    let (src, path) = item
+    let v = eval_source(src)
+    if !v.is_bottom() {
+      fail(
+        "expected bottom for source:\n\{src}\nerrors=\{collect_errors(v).length()}",
+      )
+    }
+    let errs = collect_errors(v)
+    assert_true(plan_has_error_path(errs, UndefinedRef, path))
+    assert_true(
+      errs.any(fn(e) {
+        e.kind == UndefinedRef &&
+        e.path == path &&
+        e.message.contains("cannot reference optional field")
+      }),
+    )
+  }
+  b45_assert_error_message(
+    "u: {\n  \"a\"?: 1\n  b: a\n}\n",
+    UndefinedRef,
+    ["u", "b"],
+    "undefined reference",
+  )
+  b45_assert_error_message(
+    "u: {\n  \"a\": 1\n  b: a\n}\n",
+    UndefinedRef,
+    ["u", "b"],
+    "undefined reference",
+  )
+  b45_assert_error_message(
+    "u: {\n  a?: 1\n  if a == 1 {b: 1}\n}\n",
+    UndefinedRef,
+    ["u"],
+    "cannot reference optional field: a",
+  )
+  b45_assert_error_path("u: {\n  a?: b\n  b?: a\n} & {a: 1}\n", UndefinedRef, [
+    "u", "a",
+  ])
+  b45_assert_error_path(
+    "u: {\n  a?: 1\n  b: 2\n  if a + b == 3 {x: 1}\n}\n",
+    UndefinedRef,
+    ["u"],
+  )
+}
+
+///|
+test "batch3b b45 present optional reads remain admissible and recompute" {
+  let positive : Array[(String, Array[(String, Value)])] = [
+    ("u: {a?: 1, b: a} & {a: 1}\n", [("a", Int(1N)), ("b", Int(1N))]),
+    ("u: {a: 1} & {a?: 1, b: a}\n", [("a", Int(1N)), ("b", Int(1N))]),
+    ("u: {a?: 1, b: a}\nu: {a: 1}\n", [("a", Int(1N)), ("b", Int(1N))]),
+    ("u: {a?: 1, a: 1, b: a}\n", [("a", Int(1N)), ("b", Int(1N))]),
+    ("u: {a: 1, a?: 1, b: a}\n", [("a", Int(1N)), ("b", Int(1N))]),
+    ("u: {a?: 1, b: a + 0} & {a: 1}\n", [("a", Int(1N)), ("b", Int(1N))]),
+    ("u: {a?: 1, let t = a, b: t} & {a: 1}\n", [("a", Int(1N)), ("b", Int(1N))]),
+    ("u: {let t = a, a?: 1, b: t} & {a: 1}\n", [("a", Int(1N)), ("b", Int(1N))]),
+    ("u: {X=a?: 1, b: X} & {a: 1}\n", [("a", Int(1N)), ("b", Int(1N))]),
+    ("u: {X=a?: 1, b: X + 0} & {a: 1}\n", [("a", Int(1N)), ("b", Int(1N))]),
+  ]
+  for item in positive {
+    let (src, fields) = item
+    plan_assert_u_fields(src, fields)
+  }
+  plan_assert_u_child_fields("u: {\n  a?: 1\n  s: {b: a}\n} & {a: 1}\n", "s", [
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields(
+    "u: {\n  x: 1\n  a?: 1\n  if x == 1 {a: 1}\n  b: a\n}\n",
+    [("x", Int(1N)), ("a", Int(1N)), ("b", Int(1N))],
+  )
+  plan_assert_u_fields(
+    "u: {\n  x: 1\n  a?: 1\n  for i in [x] {a: i}\n  b: a\n}\n",
+    [("x", Int(1N)), ("a", Int(1N)), ("b", Int(1N))],
+  )
+  plan_assert_u_fields("u: {\n  a?: 1\n  \"a\": 1\n  b: a\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  a?: 1\n  [string]: int\n  a: 1\n  b: a\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("#D: close({\n  X=a?: 1\n  b: X\n})\nu: #D & {a: 1}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("#D: close({a?: 1, b: a})\nu: #D & {a: 1}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_child_fields("u: {\n  a?: 1\n  s: {a: 2, b: a}\n}\n", "s", [
+    ("a", Int(2N)),
+    ("b", Int(2N)),
+  ])
+  plan_assert_u_fields("u: {\n  a?: {x: 1}\n  b: a.x\n} & {a: {x: 1}}\n", [
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  _a?: 1\n  _a: 1\n  b: _a\n}\n", [("b", Int(1N))])
+  // Root-level dot/index/dynamic projections on an actually present optional.
+  for
+    src in [
+      "u: {a?: 1} & {a: 1}\nv: u.a\n", "u: {a?: 1} & {a: 1}\nv: u[\"a\"]\n", "u: {a?: 1} & {a: 1}\nk: \"a\"\nv: u[k]\n",
+    ] {
+    let r = eval_source(src)
+    assert_false(r.is_bottom())
+    assert_eq(plan_test_field(r, "v"), Some(Int(1N)))
+  }
+  // Unmanifested optional RHS and unactivated reads do not poison host.
+  for
+    src in [
+      "u: {a?: 1}\n", "u: {\n  a?: 1\n  if false {b: a}\n}\n", "u: {\n  a?: b\n  b?: a\n}\n",
+      "u: {\n  a?: a + 1\n  x: 1\n}\n", "u: {\n  a?: 1 & 2\n  x: 1\n}\n", "u: {\n  a?: 1\n  [string]: a\n}\n",
+    ] {
+    let r = eval_source(src)
+    assert_false(r.is_bottom())
+  }
+  // Two independent instances of one template: present succeeds, absent fails.
+  plan_assert_u_fields("#D: {a?: 1, b: a}\nu: #D & {a: 1}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_error_path("#D: {a?: 1, b: a}\nv: #D\n", UndefinedRef, ["v", "b"])
+  // Shared definition with both instances present recomputes each.
+  let both = eval_source("#D: {a?: 1, b: a}\nu: #D & {a: 1}\nv: #D & {a: 2}\n")
+  assert_true(both.is_bottom())
+  plan_assert_u_fields("#D: {a?: 1, b: a}\nu: #D & {a: 1}\nv: #D & {a: 1}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+}
+
+///|
+test "batch3b b45 optional disjunction recursion projection and list boundaries" {
+  // Default/non-default disjunction arms reading an absent optional: only
+  // viable fallback remains; selected default reads present optional.
+  plan_assert_u_fields("u: {\n  a?: 1\n  b: *1 | a\n}\n", [("b", Int(1N))])
+  plan_assert_u_fields("u: {\n  a?: 1\n  b: *a | 2\n}\n", [("b", Int(2N))])
+  plan_assert_u_fields("u: {\n  a?: 1\n  b: 2 | a\n}\n", [("b", Int(2N))])
+  plan_assert_u_fields("u: {\n  a?: 1\n  b: *a | 2\n} & {a: 1}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  // Present optional list literal and list element; absent rejects at position.
+  plan_assert_u_fields("u: {\n  a?: 1\n  xs: [a]\n} & {a: 1}\n", [
+    ("a", Int(1N)),
+  ])
+  plan_assert_error_path("u: {\n  a?: 1\n  xs: [a]\n}\n", UndefinedRef, [
+    "u", "xs", "0",
+  ])
+  plan_assert_error_path("u: [{a?: 1, b: a}]\n", UndefinedRef, ["u", "0", "b"])
+  // Nested r#Node recursion with an unused optional self-read must not hit
+  // max-depth ResourceLimit and must keep actual next values stable.
+  for
+    src in [
+      "#Node: {val: int, next?: #Node}\nu: #Node & {val: 1}\n", "#Node: {val: int, next?: #Node, bad?: next}\nu: #Node & {val: 1}\n",
+      "#Node: {val: int, next?: #Node, bad?: next}\nu: #Node & {val: 1, next: {val: 2}}\n",
+    ] {
+    let r = eval_source(src)
+    assert_false(r.is_bottom())
+  }
+  let node = eval_source(
+    "#Node: {val: int, next?: #Node, bad?: next}\nu: #Node & {val: 1, next: {val: 2}}\n",
+  )
+  assert_false(node.is_bottom())
+  let next = plan_test_field(plan_test_field(node, "u").unwrap(), "next").unwrap()
+  assert_eq(plan_test_field(next, "val"), Some(Int(2N)))
+  // Quoted optional declaration has no lexical binding; quoted outer field can
+  // still be read from nested scope when no optional binding shadows it.
+  let quoted_outer = eval_source("a: 99\nu: {\n  \"a\"?: 1\n  b: a\n}\n")
+  assert_false(quoted_outer.is_bottom())
+  let uq = plan_test_field(quoted_outer, "u").unwrap()
+  assert_eq(plan_test_field(uq, "b"), Some(Int(99N)))
+  // Actual external conflict is not hidden by optional read precedence.
+  plan_assert_error_path("u: {\n  a?: 1\n  b: a\n} & {a: 2}\n", ValueConflict, [
+    "u", "a",
+  ])
+  // Low budget stays ResourceLimit instead of becoming a semantic absence.
+  let low = eval_source("u: {\n  a?: 1\n  b: a\n} & {a: 1}\n", limits={
+    ..EvalLimits::default(),
+    max_eval_steps: 2,
+  })
+  assert_true(low.is_bottom())
+  assert_eq(low.errors()[0].kind, ResourceLimit)
+}
+
+///|
+test "batch3b b45 whitebox absent optional has no direct copy edge and recovers" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let file = @syntax.parse_file("u: {a?: 1, b: a}\n").unwrap()
+  let scope = ev.new_scope(None)
+  let scoped : Array[ScopedDecl] = []
+  let cursor : Ref[Int32] = { val: 0, }
+  register_decls_scoped(scope, scope, file.decls, scoped, true, cursor)
+  let u_fg = find_field_group(scope, Regular, "u").unwrap()
+  let u_expr = match u_fg.entries[0].payload {
+    FieldExpr(e) => e
+    _ => fail("missing u expression")
+  }
+  let pid = match ev.plan_term_for_expr(scope, u_expr) {
+    Ok(Some(p)) => p
+    _ => fail("expected u struct plan")
+  }
+  let norm = match ev.normalize_meet([pid]) {
+    Ok(p) => p
+    Err(_) => fail("normalize failed")
+  }
+  let prep = match ev.prepare_plan_instance_roots([norm]) {
+    PreparedReady(p) => p
+    PreparedErr(_, _) => fail("prepare failed")
+  }
+  let mut a_si : Int32 = -1
+  let mut b_si : Int32 = -1
+  for i, g in prep.slot_groups {
+    if g.name == "a" {
+      a_si = i
+    } else if g.name == "b" {
+      b_si = i
+    }
+  }
+  assert_true(a_si >= 0 && b_si >= 0)
+  assert_true(prep.slot_groups[a_si].constraint == Optional)
+  assert_true(prep.slot_groups[b_si].constraint == Normal)
+  assert_true(prep.ctx_id > 0)
+  let ctx = ev.plan_contexts[prep.ctx_id - 1]
+  let b_root = ctx.comp_root[b_si]
+  let b_units = ctx.comp_units[b_root]
+  // The absent optional target must stay a guarded expression read, not a
+  // copied value/constraint unit from slot a.
+  assert_eq(b_units.length(), 1)
+  match ev.plan_nodes[ev.plan_unwrap_bindings(b_units[0].plan)] {
+    PExpr(_, expr) => assert_eq(@syntax.format_expr(expr), "a")
+    _ => fail("absent optional read was copied into a direct plan unit")
+  }
+  match ev.force_prepared_instance(prep) {
+    PlanReady(v, _) => {
+      let errs = collect_errors(v)
+      assert_true(errs.length() > 0)
+      assert_eq(errs[0].kind, UndefinedRef)
+      assert_true(errs[0].message.contains("cannot reference optional field"))
+    }
+    PlanPending => fail("force unexpectedly pending")
+  }
+  // Presenting a real field rebuilds the effective slot as Normal and lets
+  // direct resolution read the final value (not the old absent error).
+  let present_src = "u: {a?: int, b: a} & {a: 9}\n"
+  let pfile = @syntax.parse_file(present_src).unwrap()
+  let pscope = ev.new_scope(None)
+  let scoped2 : Array[ScopedDecl] = []
+  let cursor2 : Ref[Int32] = { val: 0, }
+  register_decls_scoped(pscope, pscope, pfile.decls, scoped2, true, cursor2)
+  let pu_fg = find_field_group(pscope, Regular, "u").unwrap()
+  let pu_expr = match pu_fg.entries[0].payload {
+    FieldExpr(e) => e
+    _ => fail("missing present u expression")
+  }
+  let ppid = match ev.plan_term_for_expr(pscope, pu_expr) {
+    Ok(Some(p)) => p
+    _ => fail("expected present u plan")
+  }
+  let pnorm = match ev.normalize_meet([ppid]) {
+    Ok(p) => p
+    Err(_) => fail("present normalize failed")
+  }
+  let pprep = match ev.prepare_plan_instance_roots([pnorm]) {
+    PreparedReady(p) => p
+    PreparedErr(_, _) => fail("present prepare failed")
+  }
+  match ev.force_prepared_instance(pprep) {
+    PlanReady(v, _) => {
+      assert_eq(plan_test_field(v, "a"), Some(Int(9N)))
+      assert_eq(plan_test_field(v, "b"), Some(Int(9N)))
+    }
+    PlanPending => fail("present force unexpectedly pending")
+  }
+  // A rejected evaluation must not poison the next independent expression.
+  let bad_expr = @syntax.parse_expr("{a?: 1, b: a}").unwrap()
+  let bad = ev.eval_expr_in_scope(ev.new_scope(None), bad_expr)
+  assert_true(collect_errors(bad).length() > 0)
+  let good_expr = @syntax.parse_expr("{a?: 1, b: a} & {a: 1}").unwrap()
+  let good = ev.eval_expr_in_scope(ev.new_scope(None), good_expr)
+  let good_errs = collect_errors(good)
+  assert_eq(good_errs.length(), 0)
+  assert_eq(plan_test_field(good, "b"), Some(Int(1N)))
+  let bad_again = ev.eval_expr_in_scope(ev.new_scope(None), bad_expr)
+  assert_true(collect_errors(bad_again).length() > 0)
+}
+
+///|
+test "batch3b b45 dynamic labels and conditional retraction boundaries" {
+  let dyn_present = eval_source(
+    "u: {\n  x: 1\n  a?: 1\n  k: \"a\"\n  \"\\(k)\": x\n  b: a\n}\n",
+  )
+  assert_false(dyn_present.is_bottom())
+  let du = plan_test_field(dyn_present, "u").unwrap()
+  assert_eq(plan_test_field(du, "a"), Some(Int(1N)))
+  assert_eq(plan_test_field(du, "b"), Some(Int(1N)))
+  let dyn_comp_present = eval_source(
+    "u: {\n  x: 1\n  a?: 1\n  for k in [\"a\"] {\"\\(k)\": x}\n  b: a\n}\n",
+  )
+  assert_false(dyn_comp_present.is_bottom())
+  let dcu = plan_test_field(dyn_comp_present, "u").unwrap()
+  assert_eq(plan_test_field(dcu, "a"), Some(Int(1N)))
+  assert_eq(plan_test_field(dcu, "b"), Some(Int(1N)))
+  b45_assert_error_message(
+    "u: {\n  x: 1\n  a?: 1\n  for k in [] {\"\\(k)\": x}\n  b: a\n}\n",
+    UndefinedRef,
+    ["u", "b"],
+    "cannot reference optional field: a",
+  )
+  b45_assert_error_message(
+    "u: {\n  a?: 1\n  k: \"a\"\n  x: {\"\\(k)\": a}\n}\n",
+    UndefinedRef,
+    ["u", "x", "a"],
+    "cannot reference optional field: a",
+  )
+  plan_assert_u_fields("u: {\n  a?: 1\n  b: a\n} & {if true {a: 1}}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  b45_assert_error_message(
+    "u: {\n  a?: 1\n  b: a\n} & {if false {a: 1}}\n",
+    UndefinedRef,
+    ["u", "b"],
+    "cannot reference optional field: a",
+  )
+  plan_assert_u_fields("u: {\n  a?: 1\n  b: a\n} & {for i in [1] {a: i}}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  let sources = eval_source(
+    "u: {\n  a?: 1\n  if true {b: a}\n  if true {a: 1}\n}\n",
+  )
+  assert_false(sources.is_bottom())
+  let su = plan_test_field(sources, "u").unwrap()
+  assert_eq(plan_test_field(su, "a"), Some(Int(1N)))
+  assert_eq(plan_test_field(su, "b"), Some(Int(1N)))
+}
+
+///|
+fn b46_struct_scope(ev : Evaluator, src : String) -> Scope raise {
+  let expr = @syntax.parse_expr(src).unwrap()
+  let decls = match expr {
+    Struct(ds, _) => ds
+    _ => fail("expected struct expression for B46 test scope")
+  }
+  let scope = ev.new_scope(None)
+  let scoped : Array[ScopedDecl] = []
+  let cursor : Ref[Int32] = { val: 0, }
+  register_decls_scoped(scope, scope, decls, scoped, true, cursor)
+  scope
+}
+
+///|
+fn b46_let_is_unstarted(scope : Scope, name : String) -> Bool {
+  for lb in scope.lets {
+    if lb.name == name {
+      match lb.state {
+        Unstarted => return true
+        _ => return false
+      }
+    }
+  }
+  false
+}
+
+///|
+fn b46_let_errors(scope : Scope, name : String) -> Array[CueError]? {
+  for lb in scope.lets {
+    if lb.name == name {
+      match lb.state {
+        Evaluated(Bottom(errs), _) => return Some(errs)
+        _ => return None
+      }
+    }
+  }
+  None
+}
+
+///|
+fn b46_field_errors(scope : Scope, name : String) -> Array[CueError]? {
+  match find_field_group(scope, Regular, name) {
+    Some(fg) =>
+      match fg.state {
+        Evaluated(Bottom(errs), _) => Some(errs)
+        _ => None
+      }
+    None => None
+  }
+}
+
+///|
+fn b46_first_path_and_kind(v : Value) -> (CueErrorKind, Array[String]) raise {
+  let errs = collect_errors(v)
+  if errs.is_empty() {
+    fail("expected an error value")
+  }
+  (errs[0].kind, errs[0].path)
+}
+
+///|
+test "batch3b b46 annotate_read copies only root optional errors" {
+  let opt = CueError::new(UndefinedRef, "cannot reference optional field: a")
+  let conflict = CueError::new(ValueConflict, "conflicting values 1 and 2")
+  let already = CueError::new(
+    UndefinedRef,
+    "cannot reference optional field: a",
+  ).with_prefix("u")
+  let mixed = Bottom([opt, conflict, already])
+  match annotate_read(ConditionOperand, Bound("b"), mixed) {
+    Bottom(es) => {
+      assert_eq(es.length(), 3)
+      assert_eq(es[0].kind, UndefinedRef)
+      assert_eq(es[0].path, ["b"])
+      assert_eq(es[0].message, "cannot reference optional field: a")
+      assert_eq(es[1].kind, ValueConflict)
+      assert_eq(es[1].path, [])
+      assert_eq(es[2].kind, UndefinedRef)
+      assert_eq(es[2].path, ["u"])
+    }
+    _ => fail("expected Bottom result from annotate_read")
+  }
+  // The caller's original error array is never mutated.
+  match mixed {
+    Bottom(es) => {
+      assert_eq(es[0].path, [])
+      assert_eq(es[2].path, ["u"])
+    }
+    _ => fail("expected mixed Bottom input")
+  }
+  for
+    pair in [
+      (ConditionOperand, DirectAbsent),
+      (ConditionOperand, Other),
+      (Ordinary, Bound("b")),
+    ] {
+    let (read_use, origin) = pair
+    match annotate_read(read_use, origin, Bottom([opt])) {
+      Bottom(es) => assert_eq(es[0].path, [])
+      _ => fail("expected unannotated Bottom")
+    }
+  }
+  match
+    annotate_read(
+      ConditionOperand,
+      Bound("b"),
+      Bottom([CueError::new(ResourceLimit, "evaluation steps exceeded")]),
+    ) {
+    Bottom(es) => {
+      assert_eq(es[0].kind, ResourceLimit)
+      assert_eq(es[0].path, [])
+    }
+    _ => fail("expected resource Bottom")
+  }
+  assert_eq(annotate_read(ConditionOperand, Bound("b"), Int(1N)), Int(1N))
+}
+
+///|
+test "batch3b b46 condition paths come from the executed operand" {
+  let cases : Array[(String, Array[String])] = [
+    (
+      "u: {\n  a?: bool\n  let zz = a\n  let aa = a\n  if zz || aa {x: 1}\n}\n",
+      ["u", "zz"],
+    ),
+    (
+      "u: {\n  a?: bool\n  let zz = a\n  let aa = a\n  if zz && aa {x: 1}\n}\n",
+      ["u", "zz"],
+    ),
+    (
+      "u: {\n  a?: bool\n  let zz = a\n  let aa = a\n  if (zz || aa) {x: 1}\n}\n",
+      ["u", "zz"],
+    ),
+    (
+      "u: {\n  a?: bool\n  let zz = a\n  let aa = a\n  if !zz || aa {x: 1}\n}\n",
+      ["u", "zz"],
+    ),
+    (
+      "u: {\n  a?: bool\n  let ok = false\n  let aa = a\n  if ok || aa {x: 1}\n}\n",
+      ["u", "aa"],
+    ),
+    (
+      "u: {\n  a?: bool\n  let ok = true\n  let aa = a\n  if ok && aa {x: 1}\n}\n",
+      ["u", "aa"],
+    ),
+    ("u: {\n  a?: 1\n  b: a\n  if (b == 1) {a: 1}\n}\n", ["u", "b"]),
+    ("u: {\n  a?: bool\n  b: a\n  if !b {x: 1}\n}\n", ["u", "b"]),
+    ("u: {\n  a?: 1\n  let t = a\n  if t == 1 {x: 1}\n}\n", ["u", "t"]),
+    ("u: {\n  a?: 1\n  if a == 1 {b: 1}\n}\n", ["u"]),
+    ("u: {\n  a?: 1\n  b: 2\n  if a + b == 3 {x: 1}\n}\n", ["u"]),
+  ]
+  for item in cases {
+    let (src, path) = item
+    b45_assert_error_message(
+      src,
+      UndefinedRef,
+      path,
+      "cannot reference optional field: a",
+    )
+  }
+  plan_assert_u_fields(
+    "u: {\n  a?: 1\n  b: a\n  if b == 1 {x: 1}\n} & {a: 1}\n",
+    [("a", Int(1N)), ("b", Int(1N)), ("x", Int(1N))],
+  )
+  plan_assert_u_fields(
+    "u: {\n  a?: 1\n  b: a\n  if b == 1 {x: 1}\n} & {if true {a: 1}}\n",
+    [("a", Int(1N)), ("b", Int(1N)), ("x", Int(1N))],
+  )
+  plan_assert_u_fields(
+    "u: {\n  x: 1\n  a?: 1\n  for k in [\"a\"] {\"\\(k)\": x}\n  b: a\n  if b == 1 {y: 1}\n}\n",
+    [("a", Int(1N)), ("b", Int(1N)), ("y", Int(1N))],
+  )
+  // Existing recursive definition boundary remains admissible.
+  let recursive = eval_source(
+    "#Node: {val: int, next?: #Node, bad?: next}\nu: #Node & {val: 1, next: {val: 2}}\n",
+  )
+  assert_false(recursive.is_bottom())
+}
+
+///|
+test "batch3b b46 skipped condition rhs stays unstarted and costs no steps" {
+  let decl_src = "{\n  a?: bool\n  let zz = a\n  let aa = a\n}"
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = b46_struct_scope(ev, decl_src)
+  let cond = @syntax.parse_expr("zz || aa").unwrap()
+  let before = ev.budget.steps_used()
+  let v = ev.eval_expr_in_scope_with_use(scope, cond, ConditionOperand)
+  let after = ev.budget.steps_used()
+  let (kind, path) = b46_first_path_and_kind(v)
+  assert_eq(kind, UndefinedRef)
+  assert_eq(path, ["zz"])
+  assert_true(b46_let_is_unstarted(scope, "aa"))
+  assert_eq(ev.budget.current_depth(), 0)
+
+  // Same top-level short-circuit shape with a literal RHS must spend the
+  // same steps; the skipped `aa` binding is never touched.
+  let ev_ctrl = Evaluator::new_with_config(EvalConfig::default())
+  let scope_ctrl = b46_struct_scope(ev_ctrl, decl_src)
+  let cond_ctrl = @syntax.parse_expr("zz || false").unwrap()
+  let b0 = ev_ctrl.budget.steps_used()
+  let v_ctrl = ev_ctrl.eval_expr_in_scope_with_use(
+    scope_ctrl,
+    cond_ctrl,
+    ConditionOperand,
+  )
+  let delta_ctrl = ev_ctrl.budget.steps_used() - b0
+  let (kind_ctrl, path_ctrl) = b46_first_path_and_kind(v_ctrl)
+  assert_eq(kind_ctrl, UndefinedRef)
+  assert_eq(path_ctrl, ["zz"])
+  assert_eq(after - before, delta_ctrl)
+
+  // && short-circuits on the same left Bottom error.
+  let ev_and = Evaluator::new_with_config(EvalConfig::default())
+  let scope_and = b46_struct_scope(ev_and, decl_src)
+  let cond_and = @syntax.parse_expr("zz && aa").unwrap()
+  let v_and = ev_and.eval_expr_in_scope_with_use(
+    scope_and,
+    cond_and,
+    ConditionOperand,
+  )
+  let (kind_and, path_and) = b46_first_path_and_kind(v_and)
+  assert_eq(kind_and, UndefinedRef)
+  assert_eq(path_and, ["zz"])
+  assert_true(b46_let_is_unstarted(scope_and, "aa"))
+
+  // Actual RHS execution is a positive control and attributes to `aa`.
+  let ev_pos = Evaluator::new_with_config(EvalConfig::default())
+  let scope_pos = b46_struct_scope(
+    ev_pos, "{\n  a?: bool\n  let ok = false\n  let aa = a\n}",
+  )
+  let cond_pos = @syntax.parse_expr("ok || aa").unwrap()
+  let v_pos = ev_pos.eval_expr_in_scope_with_use(
+    scope_pos,
+    cond_pos,
+    ConditionOperand,
+  )
+  let (kind_pos, path_pos) = b46_first_path_and_kind(v_pos)
+  assert_eq(kind_pos, UndefinedRef)
+  assert_eq(path_pos, ["aa"])
+  assert_true(!b46_let_is_unstarted(scope_pos, "aa"))
+  match b46_let_errors(scope_pos, "aa") {
+    Some(errs) => assert_eq(errs[0].path, [])
+    None => fail("expected cached raw aa error")
+  }
+
+  let ev_and_pos = Evaluator::new_with_config(EvalConfig::default())
+  let scope_and_pos = b46_struct_scope(
+    ev_and_pos, "{\n  a?: bool\n  let ok = true\n  let aa = a\n}",
+  )
+  let cond_and_pos = @syntax.parse_expr("ok && aa").unwrap()
+  let v_and_pos = ev_and_pos.eval_expr_in_scope_with_use(
+    scope_and_pos,
+    cond_and_pos,
+    ConditionOperand,
+  )
+  let (kind_and_pos, path_and_pos) = b46_first_path_and_kind(v_and_pos)
+  assert_eq(kind_and_pos, UndefinedRef)
+  assert_eq(path_and_pos, ["aa"])
+  assert_true(!b46_let_is_unstarted(scope_and_pos, "aa"))
+}
+
+///|
+test "batch3b b46 cached reads stay raw across ordinary and condition uses" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = b46_struct_scope(ev, "{\n  a?: bool\n  let ax = a\n}")
+  let ident = @syntax.parse_expr("ax").unwrap()
+  let ordinary = ev.eval_expr_in_scope(scope, ident)
+  let (kind_o1, path_o1) = b46_first_path_and_kind(ordinary)
+  assert_eq(kind_o1, UndefinedRef)
+  assert_eq(path_o1, [])
+  match b46_let_errors(scope, "ax") {
+    Some(errs) => assert_eq(errs[0].path, [])
+    None => fail("expected raw cached ax error")
+  }
+  let conditional = ev.eval_expr_in_scope_with_use(
+    scope,
+    ident,
+    ConditionOperand,
+  )
+  let (kind_c1, path_c1) = b46_first_path_and_kind(conditional)
+  assert_eq(kind_c1, UndefinedRef)
+  assert_eq(path_c1, ["ax"])
+  match b46_let_errors(scope, "ax") {
+    Some(errs) => assert_eq(errs[0].path, [])
+    None => fail("condition read polluted ax cache")
+  }
+  let ordinary2 = ev.eval_expr_in_scope(scope, ident)
+  let (_, path_o2) = b46_first_path_and_kind(ordinary2)
+  assert_eq(path_o2, [])
+  let conditional2 = ev.eval_expr_in_scope_with_use(
+    scope,
+    ident,
+    ConditionOperand,
+  )
+  let (_, path_c2) = b46_first_path_and_kind(conditional2)
+  assert_eq(path_c2, ["ax"])
+
+  let fscope = b46_struct_scope(ev, "{\n  a?: 1\n  b: a\n}")
+  let bident = @syntax.parse_expr("b").unwrap()
+  let fb = ev.eval_expr_in_scope(fscope, bident)
+  let (_, fpath1) = b46_first_path_and_kind(fb)
+  assert_eq(fpath1, [])
+  match b46_field_errors(fscope, "b") {
+    Some(errs) => assert_eq(errs[0].path, [])
+    None => fail("expected raw cached field error")
+  }
+  let fbc = ev.eval_expr_in_scope_with_use(fscope, bident, ConditionOperand)
+  let (_, fpath2) = b46_first_path_and_kind(fbc)
+  assert_eq(fpath2, ["b"])
+  match b46_field_errors(fscope, "b") {
+    Some(errs) => assert_eq(errs[0].path, [])
+    None => fail("condition read polluted field cache")
+  }
+  let fb2 = ev.eval_expr_in_scope(fscope, bident)
+  let (_, fpath3) = b46_first_path_and_kind(fb2)
+  assert_eq(fpath3, [])
+}
+
+///|
+test "batch3b b46 condition reads preserve resource limit and recover" {
+  let low_limits : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
+  let low = Evaluator::new_with_config(EvalConfig::new(limits=low_limits))
+  let low_scope = b46_struct_scope(low, "{\n  a?: bool\n  let zz = a\n}")
+  let low_cond = @syntax.parse_expr("zz || zz").unwrap()
+  let low_v = low.eval_expr_in_scope_with_use(
+    low_scope,
+    low_cond,
+    ConditionOperand,
+  )
+  let (low_kind, low_path) = b46_first_path_and_kind(low_v)
+  assert_eq(low_kind, ResourceLimit)
+  assert_eq(low_path, [])
+  assert_eq(low.budget.current_depth(), 0)
+
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let bad_scope = b46_struct_scope(
+    ev, "{\n  a?: bool\n  let zz = a\n  let aa = a\n}",
+  )
+  let bad = ev.eval_expr_in_scope_with_use(
+    bad_scope,
+    @syntax.parse_expr("zz || aa").unwrap(),
+    ConditionOperand,
+  )
+  let (bad_kind, bad_path) = b46_first_path_and_kind(bad)
+  assert_eq(bad_kind, UndefinedRef)
+  assert_eq(bad_path, ["zz"])
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  let good_scope = b46_struct_scope(ev, "{\n  a: 1\n  b: a + 1\n}")
+  let good = ev.eval_expr_in_scope(good_scope, @syntax.parse_expr("b").unwrap())
+  assert_eq(good, Int(2N))
+  assert_eq(ev.budget.current_depth(), 0)
+}
