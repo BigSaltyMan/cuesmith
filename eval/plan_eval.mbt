@@ -910,17 +910,17 @@ fn Evaluator::plan_from_struct_decls(
   parent_scope : Scope?,
   owner_pkg_id : Int32,
 ) -> Result[Int32, Value] {
-  let parent_env = match parent_scope {
-    Some(ps) => static_env_from_scope(ps)
-    None => StaticEnv::new()
-  }
-  let env = static_env_from_decls(parent_env, decls)
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  let ctx = StaticCheckCtx::new(self.budget)
-  static_check_decls(ctx, env, decls, [])
+  let outcome = run_static_declaration_check(
+    parent_scope,
+    [],
+    decls,
+    [],
+    self.budget,
+  )
   let regular_fields : Array[String] = []
   match
     self.collect_plan_regular_names(parent_scope, decls, regular_fields, []) {
@@ -932,7 +932,7 @@ fn Evaluator::plan_from_struct_decls(
     parent_scope,
     owner_pkg_id,
     regular_fields,
-    static_errors: dedup_sorted_errors(ctx.errors),
+    static_errors: dedup_sorted_errors(outcome.errors),
   }
   self.alloc_plan(PStruct(node))
 }

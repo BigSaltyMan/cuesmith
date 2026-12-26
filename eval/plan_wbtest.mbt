@@ -1272,7 +1272,7 @@ test "batch2b unified b23 projection preserves merged constraints" {
   assert_eq(plan_test_field(leu, "c"), Some(Int(3N)))
 
   let alias_v = eval_source(
-    "s: {\n  D=d: {a: 1}\n  d: {b: 2}\n}\nu: s.d & {c: 3}\n",
+    "s: {\n  D=d: {a: 1}\n  d: {b: 2}\n  #Keep: D\n}\nu: s.d & {c: 3}\n",
   )
   assert_false(alias_v.is_bottom())
   let alu = plan_test_field(alias_v, "u").unwrap()
@@ -14450,4 +14450,376 @@ test "batch4b r2 w14 budget and failure recovery" {
   assert_eq(ev.budget.current_depth(), 0)
   assert_false(ev.plan_pending)
   assert_true(ev.host_frames.is_empty())
+}
+
+///|
+fn b4c_parse_struct_decls(src : String) -> Array[@syntax.Decl] raise {
+  match @syntax.parse_expr(src).unwrap() {
+    Struct(decls, _) => decls
+    _ => fail("expected struct expression: " + src)
+  }
+}
+
+///|
+fn b4c_static_check_decls(
+  decls : Array[@syntax.Decl],
+  prefix : Array[String],
+) -> (StaticCheckCtx, StaticEnv) {
+  let ctx = StaticCheckCtx::new(EvalBudget::new(EvalLimits::default()))
+  let (frame, primary_ids) = collect_static_frame_bindings(
+    ctx,
+    None,
+    decls,
+    prefix,
+    [],
+  )
+  static_check_registered_decls(ctx, frame, decls, prefix, primary_ids)
+  finalize_static_frame(ctx, frame)
+  (ctx, frame)
+}
+
+///|
+fn b4c_decl_let_ids(ctx : StaticCheckCtx, name : String) -> Array[Int32] {
+  let out : Array[Int32] = []
+  for i, rec in ctx.bindings {
+    if rec.name == name {
+      match rec.kind {
+        DeclLet => out.push(i)
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+///|
+test "batch4c n34 w1 lexical declaration identity" {
+  let decls = b4c_parse_struct_decls(
+    "{\n  let x = 1\n  child: {\n    let x = 2\n    a: x\n  }\n}\n",
+  )
+  let (ctx, _) = b4c_static_check_decls(decls, ["u"])
+  let xs = b4c_decl_let_ids(ctx, "x")
+  assert_eq(xs.length(), 2)
+  assert_true(xs[0] != xs[1])
+  assert_false(ctx.usages[xs[0]].referenced)
+  assert_true(ctx.usages[xs[1]].referenced)
+  assert_eq(ctx.errors.length(), 1)
+  assert_true(
+    ctx.errors[0].message.contains("unreferenced alias or let clause x"),
+  )
+  assert_eq(ctx.errors[0].path, ["u"])
+  let outer = b4c_parse_struct_decls(
+    "{\n  let x = 1\n  child: {\n    a: x\n  }\n}\n",
+  )
+  let (ctx_outer, _) = b4c_static_check_decls(outer, ["u"])
+  let outer_x = b4c_decl_let_ids(ctx_outer, "x")
+  assert_eq(outer_x.length(), 1)
+  assert_true(ctx_outer.usages[outer_x[0]].referenced)
+  assert_true(ctx_outer.errors.is_empty())
+  let siblings = b4c_parse_struct_decls(
+    "{\n  a: {\n    let x = 1\n    y: x\n  }\n  b: {\n    let x = 2\n    z: 3\n  }\n}\n",
+  )
+  let (ctx_sib, _) = b4c_static_check_decls(siblings, [])
+  let sib_x = b4c_decl_let_ids(ctx_sib, "x")
+  assert_eq(sib_x.length(), 2)
+  assert_true(sib_x[0] != sib_x[1])
+  let mut ref_count = 0
+  for id in sib_x {
+    if ctx_sib.usages[id].referenced {
+      ref_count += 1
+    }
+  }
+  assert_eq(ref_count, 1)
+  assert_eq(ctx_sib.errors.length(), 1)
+  assert_eq(ctx_sib.errors[0].path, ["b"])
+  assert_true(
+    ctx_sib.errors[0].message.contains("unreferenced alias or let clause x"),
+  )
+}
+
+///|
+test "batch4c n34 w2 pure query and reference registration" {
+  let decls = b4c_parse_struct_decls("{\n  let x = 1\n  a: 1\n}\n")
+  let ctx = StaticCheckCtx::new(EvalBudget::new(EvalLimits::default()))
+  let (frame, _) = collect_static_frame_bindings(ctx, None, decls, [], [])
+  let xid = match resolve_static_binding(ctx, frame, Regular, "x") {
+    ResolvedDeclaration(id) => id
+    _ => fail("expected let x declaration")
+  }
+  assert_false(ctx.usages[xid].referenced)
+  assert_true(static_name_is_bound(ctx, frame, Regular, "x"))
+  assert_false(ctx.usages[xid].referenced)
+  static_check_expr(ctx, frame, @syntax.parse_expr("x").unwrap(), [])
+  assert_true(ctx.usages[xid].referenced)
+  let ctx2 = StaticCheckCtx::new(EvalBudget::new(EvalLimits::default()))
+  let (frame2, _) = collect_static_frame_bindings(ctx2, None, decls, [], [])
+  let xid2 = match resolve_static_binding(ctx2, frame2, Regular, "x") {
+    ResolvedDeclaration(id) => id
+    _ => fail("expected let x declaration")
+  }
+  static_check_expr(ctx2, frame2, @syntax.parse_expr("a.x").unwrap(), [])
+  assert_false(ctx2.usages[xid2].referenced)
+  static_check_expr(ctx2, frame2, @syntax.parse_expr("a[x]").unwrap(), [])
+  assert_true(ctx2.usages[xid2].referenced)
+}
+
+///|
+test "batch4c n34 w3 declaration and clause let policies" {
+  let r = eval_source("u: {\n    let x = 1\n    a: 2\n}\n")
+  assert_true(r.is_bottom())
+  let errs = collect_errors(r)
+  assert_eq(errs.length(), 1)
+  assert_eq(errs[0].kind, SyntaxError)
+  assert_eq(errs[0].path, ["u"])
+  assert_eq(errs[0].message, "unreferenced alias or let clause x")
+  let list_clause = eval_source("u: [for x in [1] let y = 2 {x}]\n")
+  assert_false(list_clause.is_bottom())
+  let struct_clause = eval_source(
+    "u: {\n    for x in [1] let y = 2 {\n        a: x\n    }\n}\n",
+  )
+  assert_false(struct_clause.is_bottom())
+  let pattern = eval_source("u: {\n    [K=string]: int\n}\n")
+  assert_false(pattern.is_bottom())
+  let forward = eval_source("u: {\n    a: x\n    let x = 1\n}\n")
+  assert_false(forward.is_bottom())
+  let two = eval_source("u: {\n    let y = 1\n    let x = 2\n    a: 3\n}\n")
+  assert_true(two.is_bottom())
+  assert_eq(collect_errors(two).length(), 2)
+}
+
+///|
+test "batch4c n34 w4 optional runtime laziness" {
+  let src =
+    #|u: {
+    #|    a?: int
+    #|    let t = a
+    #|    if false {
+    #|        x: t
+    #|    }
+    #|}
+  let r = eval_source(src)
+  assert_false(r.is_bottom())
+  assert_true(collect_errors(r).is_empty())
+  let decls = b4c_parse_struct_decls(
+    "{\n    a?: int\n    let t = a\n    if false {\n        x: t\n    }\n}\n",
+  )
+  let (ctx, _) = b4c_static_check_decls(decls, ["u"])
+  assert_true(ctx.errors.is_empty())
+  let tids = b4c_decl_let_ids(ctx, "t")
+  assert_eq(tids.length(), 1)
+  assert_true(ctx.usages[tids[0]].referenced)
+}
+
+///|
+test "batch4c n34 w5 diagnostic path and span" {
+  let r1 = eval_source("u: {\n    a?: 1\n    let t = a\n    x: 2\n}\n")
+  assert_true(r1.is_bottom())
+  let errs1 = collect_errors(r1)
+  assert_eq(errs1.length(), 1)
+  assert_eq(errs1[0].kind, SyntaxError)
+  assert_eq(errs1[0].path, ["u"])
+  assert_eq(errs1[0].message, "unreferenced alias or let clause t")
+  match errs1[0].span {
+    Some(span) => {
+      assert_eq(span.start.line, 3)
+      assert_eq(span.start.column, 5)
+    }
+    None => fail("missing unused let span")
+  }
+  let r2 = eval_source(
+    "u: {\n    a?: bool\n    let zz = a\n    let aa = a\n    if zz || false {x: 1}\n}\n",
+  )
+  assert_true(r2.is_bottom())
+  let errs2 = collect_errors(r2)
+  assert_eq(errs2.length(), 1)
+  assert_eq(errs2[0].path, ["u"])
+  assert_eq(errs2[0].message, "unreferenced alias or let clause aa")
+  let r3 = eval_source(
+    "u: {\n    a?: bool\n    let zz = a\n    let aa = a\n    if zz && true {x: 1}\n}\n",
+  )
+  assert_true(r3.is_bottom())
+  let errs3 = collect_errors(r3)
+  assert_eq(errs3.length(), 1)
+  assert_eq(errs3[0].path, ["u"])
+  assert_eq(errs3[0].message, "unreferenced alias or let clause aa")
+  let multi = eval_source("u: {\n    let x = 1\n    let y = 2\n    a: 3\n}\n")
+  assert_true(multi.is_bottom())
+  let errs_m = collect_errors(multi)
+  assert_eq(errs_m.length(), 2)
+  let x_span : Ref[@syntax.Position?] = { val: None, }
+  let y_span : Ref[@syntax.Position?] = { val: None, }
+  for err in errs_m {
+    assert_eq(err.path, ["u"])
+    if err.message.contains("clause x") {
+      match err.span {
+        Some(span) => x_span.val = Some(span.start)
+        None => fail("missing x span")
+      }
+    } else if err.message.contains("clause y") {
+      match err.span {
+        Some(span) => y_span.val = Some(span.start)
+        None => fail("missing y span")
+      }
+    } else {
+      fail("unexpected unused message: " + err.message)
+    }
+  }
+  match x_span.val {
+    Some(pos) => {
+      assert_eq(pos.line, 2)
+      assert_eq(pos.column, 5)
+    }
+    None => fail("missing x diagnostic")
+  }
+  match y_span.val {
+    Some(pos) => {
+      assert_eq(pos.line, 3)
+      assert_eq(pos.column, 5)
+    }
+    None => fail("missing y diagnostic")
+  }
+}
+
+///|
+test "batch4c n34 w6 ordinary eval file eval and plan consistency" {
+  let file = @syntax.parse_file("u: {\n    let x = 1\n    a: 2\n}\n").unwrap()
+  let decls = file.decls
+  let ev1 = Evaluator::new_with_config(EvalConfig::default())
+  let s1 = ev1.new_scope(None)
+  let raw1 = match ev1.eval_struct_decls_raw(s1, decls, None) {
+    Ok(raw) => raw
+    Err(_) => fail("eval_struct_decls_raw failed")
+  }
+  let errs1 = match raw1.items[0].value {
+    Bottom(errs) => errs
+    _ => fail("expected struct raw static bottom")
+  }
+  let ev2 = Evaluator::new_with_config(EvalConfig::default())
+  let raw2 = match ev2.eval_files_raw_with_expr([file], None, []) {
+    Ok(raw) => raw
+    Err(_) => fail("eval_files_raw_with_expr failed")
+  }
+  let errs2 = match raw2.items[0].value {
+    Bottom(errs) => errs
+    _ => fail("expected file raw static bottom")
+  }
+  let ev3 = Evaluator::new_with_config(EvalConfig::default())
+  let pid = match ev3.plan_from_struct_decls(decls, None, 0) {
+    Ok(id) => id
+    Err(_) => fail("plan_from_struct_decls failed")
+  }
+  let errs3 = ev3.plan_static_errors(pid)
+  for errs in [errs1, errs2, errs3] {
+    let found : Array[CueError] = []
+    for err in errs {
+      if err.message.contains("unreferenced alias or let clause x") {
+        found.push(err)
+      }
+    }
+    assert_eq(found.length(), 1)
+    let err = found[0]
+    assert_eq(err.kind, SyntaxError)
+    assert_eq(err.path, ["u"])
+    assert_eq(err.message, "unreferenced alias or let clause x")
+    match err.span {
+      Some(span) => {
+        assert_eq(span.start.line, 2)
+        assert_eq(span.start.column, 5)
+      }
+      None => fail("missing static span")
+    }
+  }
+}
+
+///|
+test "batch4c n34 w7 cache and scope isolation" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = ev.new_scope(None)
+  let file = @syntax.parse_file("u: {\n    let x = 1\n    a: 2\n}\n").unwrap()
+  let errs1 = static_check_scope_for_decls(scope, file.decls, ev.budget)
+  assert_true(scope.static_checked)
+  assert_eq(errs1.length(), 1)
+  let errs2 = static_check_scope_for_decls(scope, file.decls, ev.budget)
+  assert_eq(errs2.length(), 1)
+  assert_eq(errs2[0].message, errs1[0].message)
+  assert_eq(scope.static_errors.length(), 1)
+  let ev_fail = Evaluator::new_with_config(EvalConfig::default())
+  let bad = batch4a_eval_toplevel(ev_fail, "u: {\n    let x = 1\n    a: 2\n}\n")
+  assert_true(bad.is_bottom())
+  let good = batch4a_eval_toplevel(
+    ev_fail, "u: {\n    let y = 1\n    a: y\n}\n",
+  )
+  assert_false(good.is_bottom())
+  let ev_files = Evaluator::new_with_config(EvalConfig::default())
+  let fa = @syntax.parse_file("package p\nlet x = 1\na: x\n").unwrap()
+  let fb = @syntax.parse_file("package p\nlet x = 2\nb: 2\n").unwrap()
+  let raw = match ev_files.eval_files_raw_with_expr([fa, fb], None, []) {
+    Ok(raw) => raw
+    Err(_) => fail("multi-file raw eval failed")
+  }
+  let file_errs = match raw.items[0].value {
+    Bottom(errs) => errs
+    _ => fail("expected multi-file static bottom")
+  }
+  let unref = file_errs.filter(fn(e) {
+    e.message.contains("unreferenced alias or let clause x")
+  })
+  assert_eq(unref.length(), 1)
+}
+
+///|
+test "batch4c n34 w8 budget and failure recovery" {
+  let low_steps : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
+  let ev_steps = Evaluator::new_with_config(EvalConfig::new(limits=low_steps))
+  let scope_steps = ev_steps.new_scope(None)
+  let file_steps = @syntax.parse_file("u: {\n    let x = 1\n    a: 2\n}\n").unwrap()
+  let errs_steps = static_check_scope_for_decls(
+    scope_steps,
+    file_steps.decls,
+    ev_steps.budget,
+  )
+  assert_true(errs_steps.any(fn(e) { e.kind == ResourceLimit }))
+  assert_false(scope_steps.static_checked)
+  let low_depth : EvalLimits = { ..EvalLimits::default(), max_depth: 2, }
+  let ev_depth = Evaluator::new_with_config(EvalConfig::new(limits=low_depth))
+  let scope_depth = ev_depth.new_scope(None)
+  let file_depth = @syntax.parse_file(
+    "u: {\n    a: {\n        b: {\n            c: {\n                d: 1\n            }\n        }\n    }\n}\n",
+  ).unwrap()
+  let errs_depth = static_check_scope_for_decls(
+    scope_depth,
+    file_depth.decls,
+    ev_depth.budget,
+  )
+  assert_true(errs_depth.any(fn(e) { e.kind == ResourceLimit }))
+  assert_false(scope_depth.static_checked)
+  let sb = StringBuilder()
+  sb.write_string("u: {\n")
+  for i in 0..<100 {
+    sb.write_string("    let x\{i} = \{i}\n")
+  }
+  for i in 0..<100 {
+    sb.write_string("    f\{i}: x\{i}\n")
+  }
+  sb.write_string("}\n")
+  let big_file = @syntax.parse_file(sb.to_string()).unwrap()
+  let ev_big = Evaluator::new_with_config(EvalConfig::default())
+  let big_scope = ev_big.new_scope(None)
+  let big_errs = static_check_scope_for_decls(
+    big_scope,
+    big_file.decls,
+    ev_big.budget,
+  )
+  assert_true(big_errs.is_empty())
+  assert_true(big_scope.static_checked)
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let bad = batch4a_eval_toplevel(ev, "u: {\n    let x = 1\n    a: 2\n}\n")
+  assert_true(bad.is_bottom())
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_eq(ev.effective_list_building.length(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  let good = batch4a_eval_toplevel(ev, "u: {\n    let x = 1\n    a: x\n}\n")
+  assert_false(good.is_bottom())
 }

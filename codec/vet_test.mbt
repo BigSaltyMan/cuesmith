@@ -566,6 +566,7 @@ test "vet with def_name preserves recursive templates, matchN, aliased patterns,
     #|let secret = "internal"
     #|#Helper: "from_helper"
     #|#Target: { x: string }
+    #|#SecretUse: secret
   match @codec.vet(isolated_schema, "{ x: #Helper }", def_name="#Target") {
     Err(errs) => assert_eq(errs[0].kind, UndefinedRef)
     Ok(_) => fail("expected UndefinedRef when data references #Helper")

@@ -2434,7 +2434,7 @@ test "Codex Round 2C export fixes (findings 6-10)" {
 
   // 8. Per-file lexical scope tracking for multi-file export
   let fa1 = @syntax.parse_file("#Node: {\n  val: string\n  next?: #Node\n}\n").unwrap()
-  let fb1 = @syntax.parse_file("let string = 1\n").unwrap()
+  let fb1 = @syntax.parse_file("let string = 1\n#UseString: string\n").unwrap()
   match
     @codec.export_json_schema_files_with_config(
       [fa1, fb1],
@@ -2454,7 +2454,9 @@ test "Codex Round 2C export fixes (findings 6-10)" {
   let fa2 = @syntax.parse_file(
     "#Node: {\n  val: string\n  next?: { label: string, child: #Node }\n}\n",
   ).unwrap()
-  let fb2 = @syntax.parse_file("let string = 1\nlet close = 0\n").unwrap()
+  let fb2 = @syntax.parse_file(
+    "let string = 1\nlet close = 0\n#UseBindings: { s: string, c: close }\n",
+  ).unwrap()
   match
     @codec.export_json_schema_files_with_config(
       [fa2, fb2],
@@ -2873,7 +2875,7 @@ test "Codex Round 3B import/export fixes (findings 1-4)" {
       )
   }
   // Caller `let close = 0` must not leak into root `#Wrap` calling predeclared `close(#S)`
-  let root_wrap_close_src = "#Wrap: {\n  next?: #S | close(#S)\n  tag?: int\n}\n#S: {\n  self?: #S\n  let close = 0\n  w: #Wrap & { tag: 1 }\n}\n"
+  let root_wrap_close_src = "#Wrap: {\n  next?: #S | close(#S)\n  tag?: int\n}\n#S: {\n  self?: #S\n  let close = 0\n  #UseClose: close\n  w: #Wrap & { tag: 1 }\n}\n"
   match
     @codec.export_json_schema_with_config(
       root_wrap_close_src,
