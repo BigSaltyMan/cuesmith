@@ -37,6 +37,21 @@ priv enum PlanPathSeg {
 }
 
 ///|
+priv enum HostSlotSegment {
+  HostSlotField(FieldKey)
+  HostSlotDynamicKey(Int32)
+}
+
+///|
+priv struct HostSlotRef {
+  host_binding : HostBinding
+  segment : HostSlotSegment
+  access_span : @syntax.Span?
+  view_generation : Int32
+  selection_identity : String
+}
+
+///|
 priv struct PlanChoiceArm {
   plan : Int32
   is_default : Bool
@@ -86,17 +101,20 @@ priv enum PlanNode {
   PListTemplate(Scope, @syntax.Expr, Int32)
   PListSources(Array[Int32])
   PListClosed(Int32)
+  PListSlice(Int32, Int32?, Int32?)
   PExpr(Scope, @syntax.Expr)
   PExprClose(Scope, @syntax.Expr)
   PTop
   PConflict(Array[CueError])
   PBinding(Int32, String)
   PProjection(Int32, Array[PlanPathSeg])
+  PHostSlot(HostSlotRef)
   PValue(Value, FieldValueOrigin, Int32)
   PChoice(Array[PlanChoiceArm], Bool)
   PCloseArg(Int32)
   PShallowClosed(Int32, Array[String])
   PSelectedHost(Array[Int32], Array[(String, Int32)])
+  PListAndOr(Bool, Int32)
 }
 
 ///|
@@ -217,9 +235,24 @@ fn plan_embed_expr_compatible(expr : @syntax.Expr) -> Bool {
     PlanShapeOther =>
       match unwrap_plan_parens(expr) {
         Selector(_, _, _) | Index(_, _, _) => true
+        List(_, _, _, _) => true
         Call(callee, args, _) =>
-          args.length() == 1 && plan_callee_is_close(callee)
+          args.length() == 1 &&
+          (
+            plan_callee_is_close(callee) ||
+            plan_callee_is_and(callee) ||
+            plan_callee_is_or(callee)
+          )
+        Slice(_, _, _, _) => true
         Ident(_, _, _) => true
+        Null(_)
+        | Bool(_, _)
+        | Int(_, _)
+        | Float(_, _)
+        | String(_, _)
+        | Bytes(_, _)
+        | StringInterp(_, _)
+        | BytesInterp(_, _) => true
         Binary(Or, left, right, _) =>
           plan_embed_expr_compatible(left) && plan_embed_expr_compatible(right)
         Unary(Default, inner, _) => plan_embed_expr_compatible(inner)
@@ -238,23 +271,44 @@ fn plan_decls_compatible(decls : Array[@syntax.Decl]) -> Bool {
         }
         let (first, _rhs) = desugar_chained_field(labels, value, attrs, span)
         match first.constraint {
-          Normal => ()
-          Optional =>
+          Normal | Required | Optional =>
             match first.label {
-              Ident(_, _, _) | StringLit(_, _) => ()
-              _ => return false
+              Ident(_, _, _)
+              | StringLit(_, _)
+              | Pattern(_, _, _)
+              | DynamicExpr(_, _)
+              | DynamicInterp(_, _) => ()
             }
-          _ => return false
         }
       }
       Let(_, _, _) => ()
       Embed(expr, _, _) => if !plan_embed_expr_compatible(expr) { return false }
-      Ellipsis(_) => return false
+      Ellipsis(_) => ()
       Comprehension(_, _, _) => ()
       Attribute(_) => ()
     }
   }
   true
+}
+
+///|
+fn plan_struct_decls_have_ellipsis(decls : Array[@syntax.Decl]) -> Bool {
+  for decl in decls {
+    match decl {
+      Ellipsis(_) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn plan_value_allows_ellipsis(v : Value) -> Bool {
+  match v {
+    Struct(s) => s.allow_ellipsis
+    Constrained(inner, _) => plan_value_allows_ellipsis(inner)
+    _ => false
+  }
 }
 
 ///|
@@ -1053,6 +1107,47 @@ fn Evaluator::plan_regular_names(
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
+  match self.plan_nodes[self.plan_unwrap_bindings(plan_id)] {
+    PHostSlot(_) =>
+      match self.resolve_constraint_head(plan_id) {
+        ConstraintHeadReady(pid) =>
+          if pid != plan_id {
+            return self.plan_regular_names(pid)
+          } else {
+            return Ok([])
+          }
+        ConstraintHeadWaiting =>
+          return Err(bottom_err(Incomplete, "incomplete host projection head"))
+        ConstraintHeadFailed(v) => return Err(v)
+      }
+    PProjection(target, path) =>
+      match self.resolve_projection(target, path) {
+        ProjectionTerms(pid) => return self.plan_regular_names(pid)
+        ProjectionSlot(prep, si) =>
+          match self.projection_slot_term(prep, si) {
+            ProjectionTerms(pid) => return self.plan_regular_names(pid)
+            ProjectionPending =>
+              return Err(
+                bottom_err(Incomplete, "incomplete host projection head"),
+              )
+            ProjectionFailed(v) => return Err(v)
+            ProjectionAbsent | ProjectionUnsupported | ProjectionSlot(_, _) =>
+              return Ok([])
+          }
+        ProjectionPending =>
+          return Err(bottom_err(Incomplete, "incomplete host projection head"))
+        ProjectionFailed(v) => return Err(v)
+        ProjectionAbsent | ProjectionUnsupported => return Ok([])
+      }
+    PCloseArg(_) =>
+      match self.demand_close_term(plan_id) {
+        DemandCloseReady(pid) => return self.plan_regular_names(pid)
+        DemandCloseWaiting =>
+          return Err(bottom_err(Incomplete, "incomplete close head"))
+        DemandCloseFailed(v) => return Err(v)
+      }
+    _ => ()
+  }
   match self.plan_nodes[plan_id] {
     PStruct(node) => Ok(node.regular_fields.copy())
     PClosed(_, names) | PShallowClosed(_, names) => Ok(names.copy())
@@ -1073,13 +1168,16 @@ fn Evaluator::plan_regular_names(
     | PListTemplate(_, _, _)
     | PListSources(_)
     | PListClosed(_)
+    | PListSlice(_, _, _)
     | PExpr(_, _)
     | PExprClose(_, _)
     | PTop
     | PConflict(_)
     | PProjection(_, _)
+    | PHostSlot(_)
     | PChoice(_, _)
-    | PCloseArg(_) => Ok([])
+    | PCloseArg(_)
+    | PListAndOr(_, _) => Ok([])
     PSelectedHost(roots, _) => {
       let out : Array[String] = []
       for root in roots {
@@ -1165,13 +1263,51 @@ fn Evaluator::plan_regular_names(
           | PListTemplate(_, _, _)
           | PListSources(_)
           | PListClosed(_)
+          | PListSlice(_, _, _)
           | PExpr(_, _)
           | PExprClose(_, _)
           | PTop
           | PConflict(_)
-          | PProjection(_, _)
           | PChoice(_, _)
-          | PCloseArg(_) => ()
+          | PListAndOr(_, _) => ()
+          PHostSlot(_) =>
+            match self.resolve_constraint_head(pid) {
+              ConstraintHeadReady(pid2) => if pid2 != pid { stack.push(pid2) }
+              ConstraintHeadWaiting =>
+                return Err(
+                  bottom_err(Incomplete, "incomplete host projection head"),
+                )
+              ConstraintHeadFailed(v) => return Err(v)
+            }
+          PProjection(target, path) =>
+            match self.resolve_projection(target, path) {
+              ProjectionTerms(pid2) => stack.push(pid2)
+              ProjectionSlot(prep, si) =>
+                match self.projection_slot_term(prep, si) {
+                  ProjectionTerms(pid2) => stack.push(pid2)
+                  ProjectionPending =>
+                    return Err(
+                      bottom_err(Incomplete, "incomplete host projection head"),
+                    )
+                  ProjectionFailed(v) => return Err(v)
+                  ProjectionAbsent
+                  | ProjectionUnsupported
+                  | ProjectionSlot(_, _) => ()
+                }
+              ProjectionPending =>
+                return Err(
+                  bottom_err(Incomplete, "incomplete host projection head"),
+                )
+              ProjectionFailed(v) => return Err(v)
+              ProjectionAbsent | ProjectionUnsupported => ()
+            }
+          PCloseArg(_) =>
+            match self.demand_close_term(pid) {
+              DemandCloseReady(pid2) => stack.push(pid2)
+              DemandCloseWaiting =>
+                return Err(bottom_err(Incomplete, "incomplete close head"))
+              DemandCloseFailed(v) => return Err(v)
+            }
           PBinding(inner, _) => stack.push(inner)
         }
       }
@@ -1201,7 +1337,7 @@ fn Evaluator::plan_term_for_expr(
   expr : @syntax.Expr,
 ) -> Result[Int32?, Value] {
   let cache : Map[String, Int32] = Map([])
-  self.plan_term_for_expr_inner(scope, expr, [], cache)
+  self.plan_operand_for_demand(scope, expr, [], cache, OperandFinalValue)
 }
 
 ///|
@@ -1284,11 +1420,12 @@ fn Evaluator::plan_field_group_in_scope(
         match entry.payload {
           FieldExpr(expr) =>
             match
-              self.plan_term_for_expr_inner(
+              self.plan_operand_for_demand(
                 entry.scope,
                 expr,
                 next_visited,
                 cache,
+                OperandFieldBinding,
               ) {
               Ok(Some(pid)) =>
                 match self.plan_close_entry_expr(entry.scope, pid) {
@@ -1415,6 +1552,14 @@ fn plan_seg_key(seg : PlanPathSeg) -> String {
 }
 
 ///|
+fn plan_projection_position_key(
+  path : Array[PlanPathSeg],
+  offset : Int32,
+) -> String {
+  plan_encoded_key([offset.to_string(), plan_path_key(path)])
+}
+
+///|
 fn plan_path_key(path : Array[PlanPathSeg]) -> String {
   let buf = StringBuilder()
   for seg in path {
@@ -1490,6 +1635,822 @@ fn Evaluator::plan_make_projection(
 }
 
 ///|
+fn host_field_key_eq(a : FieldKey, b : FieldKey) -> Bool {
+  a.kind == b.kind && a.name == b.name && a.owner_pkg == b.owner_pkg
+}
+
+///|
+fn host_binding_eq(a : HostBinding, b : HostBinding) -> Bool {
+  a.host_id == b.host_id &&
+  a.owner_scope_id == b.owner_scope_id &&
+  a.owner_pkg == b.owner_pkg &&
+  a.parent_host_id == b.parent_host_id &&
+  host_field_key_eq(a.key, b.key)
+}
+
+///|
+priv enum PureBinding {
+  PureFieldBinding(Scope, FieldGroup)
+  PureOtherBinding
+  PureMissingBinding
+}
+
+///|
+fn Evaluator::resolve_binding_identity_inner(
+  self : Evaluator,
+  scope : Scope,
+  name : String,
+  kind : @syntax.IdentKind,
+  visited : Map[String, Bool],
+  depth : Int32,
+) -> Result[PureBinding, Value] {
+  let max_depth = self.budget.limits().max_depth
+  if depth > max_depth {
+    return Err(
+      bottom_err(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+  }
+  let mut cur : Scope? = Some(scope)
+  while cur is Some(sc) {
+    if kind == Regular && sc.element_terms.get(name) is Some(_) {
+      return Ok(PureOtherBinding)
+    }
+    if kind == Regular {
+      let mut alias_found = false
+      for ab in sc.aliases {
+        if !alias_found && ab.name == name {
+          alias_found = true
+          let vkey = "A:\{sc.id}:\{name}"
+          if visited.contains(vkey) {
+            return Ok(PureOtherBinding)
+          }
+          visited.set(vkey, true)
+          match ab.target {
+            FieldAlias(field_scope, tkind, tname) =>
+              match find_field_group(field_scope, tkind, tname) {
+                Some(fg) => return Ok(PureFieldBinding(field_scope, fg))
+                None => return Ok(PureOtherBinding)
+              }
+            ExprAlias(target_scope, texpr) =>
+              match unwrap_plan_parens(texpr) {
+                Ident(next_name, next_kind, _) => {
+                  match self.budget.consume_step() {
+                    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+                    Ok(_) => ()
+                  }
+                  match
+                    self.resolve_binding_identity_inner(
+                      target_scope,
+                      next_name,
+                      next_kind,
+                      visited,
+                      depth + 1,
+                    ) {
+                    Err(v) => return Err(v)
+                    Ok(PureFieldBinding(os, fg)) =>
+                      return Ok(PureFieldBinding(os, fg))
+                    Ok(PureOtherBinding) | Ok(PureMissingBinding) =>
+                      return Ok(PureOtherBinding)
+                  }
+                }
+                _ => return Ok(PureOtherBinding)
+              }
+            SelfStructAlias(_) | ValueAlias(_) => return Ok(PureOtherBinding)
+          }
+        }
+      }
+      let mut let_found = false
+      for lb in sc.lets {
+        if !let_found && lb.name == name {
+          let_found = true
+          let vkey = "L:\{sc.id}:\{name}"
+          if visited.contains(vkey) {
+            return Ok(PureOtherBinding)
+          }
+          visited.set(vkey, true)
+          match unwrap_plan_parens(lb.expr) {
+            Ident(next_name, next_kind, _) => {
+              match self.budget.consume_step() {
+                Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+                Ok(_) => ()
+              }
+              match
+                self.resolve_binding_identity_inner(
+                  lb.decl_scope,
+                  next_name,
+                  next_kind,
+                  visited,
+                  depth + 1,
+                ) {
+                Err(v) => return Err(v)
+                Ok(PureFieldBinding(os, fg)) =>
+                  return Ok(PureFieldBinding(os, fg))
+                Ok(PureOtherBinding) | Ok(PureMissingBinding) =>
+                  return Ok(PureOtherBinding)
+              }
+            }
+            _ => return Ok(PureOtherBinding)
+          }
+        }
+      }
+    }
+    if scope_has_lexical_field(sc, kind, name) {
+      match find_lexical_field_group_owner(sc, kind, name) {
+        Some((owner, fg)) =>
+          if !(sc.skip_optional_local && fg.constraint == Optional) {
+            return Ok(PureFieldBinding(owner, fg))
+          }
+        None => return Ok(PureOtherBinding)
+      }
+    }
+    if kind == Regular && find_scope_import(sc, name) is Some(_) {
+      return Ok(PureOtherBinding)
+    }
+    cur = sc.parent
+  }
+  Ok(PureMissingBinding)
+}
+
+///|
+fn Evaluator::resolve_binding_identity(
+  self : Evaluator,
+  scope : Scope,
+  name : String,
+  kind : @syntax.IdentKind,
+) -> Result[PureBinding, Value] {
+  let visited : Map[String, Bool] = Map([])
+  self.resolve_binding_identity_inner(scope, name, kind, visited, 0)
+}
+
+///|
+priv struct ActiveHostTarget {
+  binding : HostBinding
+  view_generation : Int32
+  selection_identity : String
+}
+
+///|
+fn Evaluator::host_selection_identity(self : Evaluator) -> String {
+  plan_selection_key(plan_selection_pairs(self.plan_choice_selection))
+}
+
+///|
+fn Evaluator::find_host_frame_by_binding(
+  self : Evaluator,
+  binding : HostBinding,
+) -> HostFrame? {
+  let mut i = self.host_frames.length()
+  while i > 0 {
+    i -= 1
+    let fr = self.host_frames[i]
+    if fr.binding.host_id == binding.host_id &&
+      fr.binding.owner_scope_id == binding.owner_scope_id &&
+      fr.binding.owner_pkg == binding.owner_pkg &&
+      fr.binding.parent_host_id == binding.parent_host_id &&
+      host_field_key_eq(fr.binding.key, binding.key) {
+      return Some(fr)
+    }
+  }
+  None
+}
+
+///|
+fn Evaluator::active_host_target(
+  self : Evaluator,
+  scope : Scope,
+  target_expr : @syntax.Expr,
+) -> Result[ActiveHostTarget?, Value] {
+  if self.host_frames.is_empty() {
+    return Ok(None)
+  }
+  let mut has_env = false
+  for fr in self.host_frames {
+    match fr.env {
+      Some(_) => {
+        has_env = true
+        break
+      }
+      None => ()
+    }
+  }
+  if !has_env {
+    return Ok(None)
+  }
+  match unwrap_plan_parens(target_expr) {
+    Ident(name, kind, _) =>
+      match self.resolve_binding_identity(scope, name, kind) {
+        Err(v) => Err(v)
+        Ok(PureFieldBinding(owner, fg)) => {
+          let key = FieldKey::new(fg.kind, fg.name, owner.owner_pkg_id)
+          let mut i = self.host_frames.length()
+          while i > 0 {
+            i -= 1
+            let fr = self.host_frames[i]
+            if fr.binding.owner_scope_id == owner.id &&
+              fr.binding.owner_pkg == owner.owner_pkg_id &&
+              host_field_key_eq(fr.binding.key, key) {
+              match fr.env {
+                Some(env) => {
+                  let binding = fr.binding
+                  return Ok(
+                    Some({
+                      binding,
+                      view_generation: env.view_generation,
+                      selection_identity: env.selection_identity,
+                    }),
+                  )
+                }
+                None => ()
+              }
+            }
+          }
+          Ok(None)
+        }
+        Ok(PureOtherBinding) | Ok(PureMissingBinding) => Ok(None)
+      }
+    _ => Ok(None)
+  }
+}
+
+///|
+fn Evaluator::make_host_slot_ref(
+  self : Evaluator,
+  scope : Scope,
+  target : @syntax.Expr,
+  segment : HostSlotSegment,
+  access_span : @syntax.Span?,
+) -> Result[HostSlotRef?, Value] {
+  match self.active_host_target(scope, target) {
+    Err(v) => Err(v)
+    Ok(Some(active)) =>
+      Ok(
+        Some({
+          host_binding: active.binding,
+          segment,
+          access_span,
+          view_generation: active.view_generation,
+          selection_identity: active.selection_identity,
+        }),
+      )
+    Ok(None) => Ok(None)
+  }
+}
+
+///|
+priv enum HostSlotLookup {
+  HostSlotResolved(HostFrame, HostSlotEnv, Int32, String)
+  HostSlotPending
+  HostSlotError(Value)
+}
+
+///|
+fn plan_view_potential_field_info(
+  view : PlanSourceView,
+) -> (Array[String], Bool) {
+  let names : Array[String] = []
+  let mut dynamic = false
+  for spec in view.sources {
+    match spec.kind {
+      PlanSourceComp(_, body, _) => plan_comp_potential_writes(body, names)
+      PlanSourceDynamic(_, _, _, _) => dynamic = true
+      PlanSourcePattern(_, _, _, _) => dynamic = true
+      PlanSourceProjection(_) => ()
+    }
+  }
+  (names, dynamic)
+}
+
+///|
+fn Evaluator::resolve_host_slot_lookup(
+  self : Evaluator,
+  slot_ref : HostSlotRef,
+) -> HostSlotLookup {
+  let frame = match self.find_host_frame_by_binding(slot_ref.host_binding) {
+    Some(f) => f
+    None =>
+      return HostSlotError(
+        bottom_err(UndefinedRef, "host projection binding is not active"),
+      )
+  }
+  let env = match frame.env {
+    Some(e) => e
+    None =>
+      return HostSlotError(
+        bottom_err(UndefinedRef, "host projection environment is not ready"),
+      )
+  }
+  if env.binding.host_id != slot_ref.host_binding.host_id ||
+    env.binding.owner_scope_id != slot_ref.host_binding.owner_scope_id ||
+    env.binding.owner_pkg != slot_ref.host_binding.owner_pkg ||
+    !host_field_key_eq(env.binding.key, slot_ref.host_binding.key) ||
+    env.view_generation != slot_ref.view_generation ||
+    env.selection_identity != slot_ref.selection_identity {
+    return HostSlotError(
+      bottom_err(InvalidOp, "stale host projection reference"),
+    )
+  }
+  let key : FieldKey = match slot_ref.segment {
+    HostSlotField(k) => k
+    HostSlotDynamicKey(key_plan) =>
+      match env.dynamic_keys.get(key_plan) {
+        Some(k) => k
+        None => {
+          let key_head = match self.resolve_constraint_head(key_plan) {
+            ConstraintHeadWaiting => return HostSlotPending
+            ConstraintHeadFailed(v) => return HostSlotError(v)
+            ConstraintHeadReady(pid) => pid
+          }
+          match self.materialize_plan_outcome(key_head) {
+            PlanPending => return HostSlotPending
+            PlanReady(key_value, _) =>
+              match key_value {
+                Bottom(errs) => return HostSlotError(Bottom(errs))
+                _ => {
+                  let resolved = self.resolve_for_op(key_value)
+                  match resolved {
+                    Bottom(errs) => return HostSlotError(Bottom(errs))
+                    String(field_name) => {
+                      let k = FieldKey::new(
+                        Regular,
+                        field_name,
+                        self.current_pkg_id,
+                      )
+                      env.dynamic_keys.set(key_plan, k)
+                      k
+                    }
+                    Int(_) =>
+                      return HostSlotError(
+                        bottom_err(
+                          InvalidOp,
+                          "cannot index host struct instance with integer key",
+                        ),
+                      )
+                    _ =>
+                      if is_concrete_value(resolved) {
+                        return HostSlotError(
+                          bottom_err(
+                            InvalidOp,
+                            "index key must be string or int",
+                          ),
+                        )
+                      } else {
+                        return HostSlotError(
+                          bottom_err(
+                            Incomplete,
+                            "indexing requires concrete target and index",
+                          ),
+                        )
+                      }
+                  }
+                }
+              }
+          }
+        }
+      }
+  }
+  let field_name = key.name
+  let key_text = field_key_cache_key(key)
+  match env.slot_index.get(key_text) {
+    None =>
+      if env.phase == HostCollecting {
+        HostSlotPending
+      } else if env.potential_fields.contains(field_name) || env.dynamic_sources {
+        HostSlotError(bottom_err(Incomplete, "incomplete value _"))
+      } else {
+        let err = match slot_ref.access_span {
+          Some(sp) =>
+            bottom_err(UndefinedRef, "undefined field: \{field_name}", span=sp)
+          None => bottom_err(UndefinedRef, "undefined field: \{field_name}")
+        }
+        HostSlotError(err)
+      }
+    Some(si) => {
+      let group = env.slot_groups[si]
+      if group.constraint == Optional {
+        let err = match slot_ref.access_span {
+          Some(sp) =>
+            bottom_err(
+              UndefinedRef,
+              "cannot reference optional field: \{field_name}",
+              span=sp,
+            )
+          None =>
+            bottom_err(
+              UndefinedRef,
+              "cannot reference optional field: \{field_name}",
+            )
+        }
+        HostSlotError(err)
+      } else {
+        HostSlotResolved(frame, env, si, field_name)
+      }
+    }
+  }
+}
+
+///|
+fn Evaluator::materialize_host_slot(
+  self : Evaluator,
+  slot_ref : HostSlotRef,
+) -> PlanOutcome {
+  match self.resolve_host_slot_lookup(slot_ref) {
+    HostSlotPending => PlanPending
+    HostSlotError(v) => PlanReady(v, self.new_scope(None))
+    HostSlotResolved(frame, env, si, _field_name) =>
+      match env.phase {
+        HostCollecting => {
+          let v = self.eval_field_group(
+            env.slot_owner_scopes[si],
+            env.slot_groups[si],
+            None,
+          )
+          if self.plan_pending {
+            PlanPending
+          } else {
+            PlanReady(v, self.new_scope(None))
+          }
+        }
+        HostReady =>
+          match frame.prep {
+            Some(prep) =>
+              if prep.ctx_id != env.ctx_id {
+                PlanReady(
+                  bottom_err(InvalidOp, "stale host projection context"),
+                  self.new_scope(None),
+                )
+              } else {
+                self.force_prepared_slot(prep, si)
+              }
+            None =>
+              PlanReady(
+                bottom_err(UndefinedRef, "host projection slot is not ready"),
+                self.new_scope(None),
+              )
+          }
+        HostBuildingContext => PlanPending
+      }
+  }
+}
+
+///|
+fn Evaluator::resolve_host_slot_term(
+  self : Evaluator,
+  slot_ref : HostSlotRef,
+) -> ProjectionResult {
+  match self.resolve_host_slot_lookup(slot_ref) {
+    HostSlotPending => ProjectionPending
+    HostSlotError(v) => ProjectionFailed(v)
+    HostSlotResolved(frame, env, si, _field_name) =>
+      match env.phase {
+        HostReady =>
+          match frame.prep {
+            Some(prep) =>
+              if prep.ctx_id != env.ctx_id {
+                ProjectionFailed(
+                  bottom_err(InvalidOp, "stale host projection context"),
+                )
+              } else {
+                self.projection_slot_term(prep, si)
+              }
+            None =>
+              ProjectionFailed(
+                bottom_err(UndefinedRef, "host projection slot is not ready"),
+              )
+          }
+        HostCollecting | HostBuildingContext =>
+          self.plan_slot_group_entries_terms(env.slot_groups[si], None, true)
+      }
+  }
+}
+
+///|
+fn Evaluator::env_for_active_host(
+  self : Evaluator,
+  active : ActiveHostTarget,
+) -> HostSlotEnv? {
+  match self.find_host_frame_by_binding(active.binding) {
+    Some(frame) =>
+      match frame.env {
+        Some(env) =>
+          if env.view_generation == active.view_generation &&
+            env.selection_identity == active.selection_identity {
+            Some(env)
+          } else {
+            None
+          }
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+fn Evaluator::host_slot_for_direct_projection(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+  shadow : Array[String],
+  host~ : HostBinding? = None,
+) -> Result[Int32?, Value] {
+  match unwrap_plan_parens(expr) {
+    Selector(target, label, _) => {
+      let target_name = match unwrap_plan_parens(target) {
+        Ident(name, _, _) => Some(name)
+        _ => None
+      }
+      match target_name {
+        Some(name) if plan_shadow_has(shadow, name) => Ok(None)
+        None => Ok(None)
+        Some(_) => {
+          let key : FieldKey = match label {
+            Ident(sel_name, sel_kind) =>
+              FieldKey::new(sel_kind, sel_name, self.current_pkg_id)
+            StringLit(sel_name) =>
+              FieldKey::new(Regular, sel_name, self.current_pkg_id)
+          }
+          match self.active_host_target(scope, target) {
+            Err(v) => Err(v)
+            Ok(Some(active)) =>
+              if !host_matches(host, active.binding) {
+                Ok(None)
+              } else {
+                match self.env_for_active_host(active) {
+                  Some(env) =>
+                    match env.slot_index.get(field_key_cache_key(key)) {
+                      Some(si) =>
+                        if env.slot_groups[si].constraint != Optional {
+                          Ok(Some(si))
+                        } else {
+                          Ok(None)
+                        }
+                      None => Ok(None)
+                    }
+                  None => Ok(None)
+                }
+              }
+            Ok(None) => Ok(None)
+          }
+        }
+      }
+    }
+    Index(target, index, _) =>
+      match unwrap_plan_parens(index) {
+        String(field_name, _) => {
+          let target_name = match unwrap_plan_parens(target) {
+            Ident(name, _, _) => Some(name)
+            _ => None
+          }
+          match target_name {
+            Some(name) if plan_shadow_has(shadow, name) => Ok(None)
+            None => Ok(None)
+            Some(_) => {
+              let key = FieldKey::new(Regular, field_name, self.current_pkg_id)
+              match self.active_host_target(scope, target) {
+                Err(v) => Err(v)
+                Ok(Some(active)) =>
+                  if !host_matches(host, active.binding) {
+                    Ok(None)
+                  } else {
+                    match self.env_for_active_host(active) {
+                      Some(env) =>
+                        match env.slot_index.get(field_key_cache_key(key)) {
+                          Some(si) =>
+                            if env.slot_groups[si].constraint != Optional {
+                              Ok(Some(si))
+                            } else {
+                              Ok(None)
+                            }
+                          None => Ok(None)
+                        }
+                      None => Ok(None)
+                    }
+                  }
+                Ok(None) => Ok(None)
+              }
+            }
+          }
+        }
+        _ => Ok(None)
+      }
+    _ => Ok(None)
+  }
+}
+
+///|
+fn host_matches(host : HostBinding?, binding : HostBinding) -> Bool {
+  match host {
+    Some(h) => host_binding_eq(h, binding)
+    None => false
+  }
+}
+
+///|
+fn Evaluator::add_host_projection_dep(
+  self : Evaluator,
+  scope : Scope,
+  target : @syntax.Expr,
+  key : FieldKey,
+  shadow : Array[String],
+  out : Map[Int32, Bool],
+  host~ : HostBinding? = None,
+) -> Result[Unit, Value] {
+  match unwrap_plan_parens(target) {
+    Ident(name, _, _) if plan_shadow_has(shadow, name) => Ok(())
+    _ =>
+      match self.active_host_target(scope, target) {
+        Err(v) => Err(v)
+        Ok(Some(active)) =>
+          if !host_matches(host, active.binding) {
+            Ok(())
+          } else {
+            match self.env_for_active_host(active) {
+              Some(env) =>
+                match env.slot_index.get(field_key_cache_key(key)) {
+                  Some(si) => {
+                    out.set(si, true)
+                    Ok(())
+                  }
+                  None => Ok(())
+                }
+              None => Ok(())
+            }
+          }
+        Ok(None) => Ok(())
+      }
+  }
+}
+
+///|
+fn selector_label_span(
+  span : @syntax.Span,
+  label : @syntax.SelectorLabel,
+) -> @syntax.Span {
+  let width : Int32 = match label {
+    Ident(name, _) => name.length()
+    StringLit(name) => name.length() + 2
+  }
+  let start : @syntax.Position = {
+    offset: span.end.offset - width,
+    line: span.end.line,
+    column: span.end.column - width,
+  }
+  { start, end: span.end, }
+}
+
+///|
+priv enum PlanResultBoundary {
+  BoundaryOrdinary
+  BoundaryBuiltinAnd
+}
+
+///|
+priv struct PlannedOperand {
+  term : Int32
+  boundary : PlanResultBoundary
+  span : @syntax.Span?
+}
+
+///|
+priv enum OperandDemand {
+  OperandConstraint
+  OperandFinalValue
+  OperandEmbed
+  OperandFieldBinding
+  OperandLetBinding
+  OperandSelector
+  OperandIndex
+  OperandSlice
+  OperandIteration
+  OperandBuiltinListArgument
+}
+
+///|
+priv enum OperandAdmission {
+  OperandReady(Int32)
+  OperandWaiting
+  OperandFailed(Value)
+}
+
+///|
+fn plan_expr_result_boundary(
+  scope : Scope,
+  expr : @syntax.Expr,
+) -> PlanResultBoundary {
+  match expr {
+    Paren(inner, _) => plan_expr_result_boundary(scope, inner)
+    Call(callee, args, _) =>
+      if args.length() == 1 &&
+        plan_callee_is_and(callee) &&
+        !is_bound_in_scope(scope, "and", Regular) {
+        BoundaryBuiltinAnd
+      } else {
+        BoundaryOrdinary
+      }
+    _ => BoundaryOrdinary
+  }
+}
+
+///|
+fn Evaluator::plan_operand_with_boundary(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+  visited : Array[(Int32, String)],
+  cache : Map[String, Int32],
+) -> Result[PlannedOperand?, Value] {
+  let boundary = plan_expr_result_boundary(scope, expr)
+  match self.plan_term_for_expr_inner(scope, expr, visited, cache) {
+    Err(v) => Err(v)
+    Ok(None) => Ok(None)
+    Ok(Some(term)) => Ok(Some({ term, boundary, span: Some(expr.span()), }))
+  }
+}
+
+///|
+fn plan_operand_boundary_error(
+  boundary : PlanResultBoundary,
+  demand : OperandDemand,
+  span : @syntax.Span?,
+) -> Value? {
+  match boundary {
+    BoundaryOrdinary => None
+    BoundaryBuiltinAnd =>
+      match demand {
+        OperandConstraint
+        | OperandFinalValue
+        | OperandEmbed
+        | OperandFieldBinding
+        | OperandLetBinding => None
+        OperandSelector | OperandIndex =>
+          Some(bottom_err(Incomplete, "incomplete projection target", span?))
+        OperandSlice =>
+          Some(bottom_err(Incomplete, "non-concrete slice subject", span?))
+        OperandIteration =>
+          Some(bottom_err(Incomplete, "incomplete iteration source", span?))
+        OperandBuiltinListArgument =>
+          Some(bottom_err(Incomplete, "incomplete list argument", span?))
+      }
+  }
+}
+
+///|
+fn Evaluator::admit_planned_operand(
+  self : Evaluator,
+  operand : PlannedOperand,
+  demand : OperandDemand,
+) -> OperandAdmission {
+  match plan_operand_boundary_error(operand.boundary, demand, operand.span) {
+    None => OperandReady(operand.term)
+    Some(err) =>
+      if self.plan_pending {
+        OperandWaiting
+      } else {
+        OperandFailed(err)
+      }
+  }
+}
+
+///|
+fn Evaluator::plan_operand_for_demand(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+  visited : Array[(Int32, String)],
+  cache : Map[String, Int32],
+  demand : OperandDemand,
+) -> Result[Int32?, Value] {
+  match self.plan_operand_with_boundary(scope, expr, visited, cache) {
+    Err(v) => Err(v)
+    Ok(None) => Ok(None)
+    Ok(Some(op)) =>
+      match self.admit_planned_operand(op, demand) {
+        OperandReady(id) => Ok(Some(id))
+        OperandWaiting => {
+          self.plan_pending = true
+          Ok(None)
+        }
+        OperandFailed(v) => Err(v)
+      }
+  }
+}
+
+///|
+fn Evaluator::plan_operand_failure(
+  self : Evaluator,
+  v : Value,
+) -> Result[Int32, Value] {
+  let errs = plan_failure_errors(v)
+  if has_resource_limit_error(errs) {
+    Err(v)
+  } else {
+    self.alloc_plan(PConflict(dedup_sorted_errors(errs)))
+  }
+}
+
+///|
 fn Evaluator::plan_projection_from_target(
   self : Evaluator,
   scope : Scope,
@@ -1497,14 +2458,47 @@ fn Evaluator::plan_projection_from_target(
   seg : PlanPathSeg,
   visited : Array[(Int32, String)],
   cache : Map[String, Int32],
+  access_span? : @syntax.Span,
+  demand~ : OperandDemand = OperandSelector,
 ) -> Result[Int32?, Value] {
-  match self.plan_term_for_expr_inner(scope, target, visited, cache) {
-    Err(v) => Err(v)
-    Ok(None) => Ok(None)
-    Ok(Some(pid)) =>
+  let host_segment : HostSlotSegment? = match seg {
+    PlanPathField(k) => Some(HostSlotField(k))
+    PlanPathIndex(_) => None
+    PlanPathDynamic(kpid) => Some(HostSlotDynamicKey(kpid))
+  }
+  match host_segment {
+    Some(segment) =>
+      match self.make_host_slot_ref(scope, target, segment, access_span) {
+        Err(v) => return Err(v)
+        Ok(Some(slot_ref)) =>
+          return match self.alloc_plan(PHostSlot(slot_ref)) {
+            Err(v) => Err(v)
+            Ok(pid) => Ok(Some(pid))
+          }
+        Ok(None) => ()
+      }
+    None => ()
+  }
+  let operand = match
+    self.plan_operand_with_boundary(scope, target, visited, cache) {
+    Err(v) => return Err(v)
+    Ok(None) => return Ok(None)
+    Ok(Some(op)) => op
+  }
+  match self.admit_planned_operand(operand, demand) {
+    OperandReady(pid) =>
       match self.plan_make_projection(pid, seg, cache) {
         Err(v) => Err(v)
         Ok(proj) => Ok(Some(proj))
+      }
+    OperandWaiting => {
+      self.plan_pending = true
+      Ok(None)
+    }
+    OperandFailed(v) =>
+      match self.plan_operand_failure(v) {
+        Err(v) => Err(v)
+        Ok(pid) => Ok(Some(pid))
       }
   }
 }
@@ -1539,7 +2533,24 @@ fn Evaluator::plan_term_for_expr_body(
       } else {
         self.plan_struct_incompatible_embeds(scope, decls, span, cache)
       }
-    List(elems, _, open_list, _) =>
+    List(elems, _, open_list, _) => {
+      for elem in elems {
+        match elem {
+          Expr(e_raw) =>
+            match unwrap_plan_parens(e_raw) {
+              Unary(Default, _, esp) =>
+                return Err(
+                  bottom_err(
+                    InvalidOp,
+                    "preference mark not allowed at this position",
+                    span=esp,
+                  ),
+                )
+              _ => ()
+            }
+          _ => ()
+        }
+      }
       if open_list || elems.any(fn(e) { e is Comprehension(_, _, _) }) {
         match self.alloc_plan(PListTemplate(scope, expr, self.current_pkg_id)) {
           Ok(id) => Ok(Some(id))
@@ -1560,6 +2571,7 @@ fn Evaluator::plan_term_for_expr_body(
           Err(v) => Err(v)
         }
       }
+    }
     Binary(And, _, _, _) => {
       let operands : Array[@syntax.Expr] = []
       let stack : Array[@syntax.Expr] = [expr]
@@ -1634,7 +2646,7 @@ fn Evaluator::plan_term_for_expr_body(
         Ok(id) => Ok(Some(id))
       }
     }
-    Selector(target, label, _) => {
+    Selector(target, label, sel_span) => {
       let import_result : Result[Int32?, Value] = match (target, label) {
         (Ident(alias_name, Regular, _), Ident(def_name, kind)) =>
           if kind == Hidden || kind == HiddenDef {
@@ -1720,6 +2732,7 @@ fn Evaluator::plan_term_for_expr_body(
                 ),
                 visited,
                 cache,
+                access_span=selector_label_span(sel_span, label),
               )
             StringLit(sel_name) =>
               self.plan_projection_from_target(
@@ -1730,6 +2743,7 @@ fn Evaluator::plan_term_for_expr_body(
                 ),
                 visited,
                 cache,
+                access_span=selector_label_span(sel_span, label),
               )
           }
       }
@@ -1747,6 +2761,7 @@ fn Evaluator::plan_term_for_expr_body(
               PlanPathIndex(idx),
               visited,
               cache,
+              access_span=index.span(),
             )
           }
         }
@@ -1759,12 +2774,13 @@ fn Evaluator::plan_term_for_expr_body(
             ),
             visited,
             cache,
+            access_span=index.span(),
+            demand=OperandIndex,
           )
         _ =>
-          match self.plan_term_for_expr_inner(scope, target, visited, cache) {
+          match self.active_host_target(scope, target) {
             Err(v) => Err(v)
-            Ok(None) => Ok(None)
-            Ok(Some(tpid)) => {
+            Ok(Some(active)) => {
               let key_pid = match
                 self.plan_term_for_expr_inner(scope, index, visited, cache) {
                 Err(v) => return Err(v)
@@ -1775,14 +2791,101 @@ fn Evaluator::plan_term_for_expr_body(
                     Ok(kpid) => kpid
                   }
               }
-              match
-                self.plan_make_projection(tpid, PlanPathDynamic(key_pid), cache) {
+              let slot_ref : HostSlotRef = {
+                host_binding: active.binding,
+                segment: HostSlotDynamicKey(key_pid),
+                access_span: Some(index.span()),
+                view_generation: active.view_generation,
+                selection_identity: active.selection_identity,
+              }
+              match self.alloc_plan(PHostSlot(slot_ref)) {
                 Err(v) => Err(v)
-                Ok(proj) => Ok(Some(proj))
+                Ok(pid) => Ok(Some(pid))
               }
             }
+            Ok(None) =>
+              match
+                self.plan_operand_with_boundary(scope, target, visited, cache) {
+                Err(v) => Err(v)
+                Ok(None) => Ok(None)
+                Ok(Some(op)) =>
+                  match self.admit_planned_operand(op, OperandIndex) {
+                    OperandWaiting => {
+                      self.plan_pending = true
+                      Ok(None)
+                    }
+                    OperandFailed(v) =>
+                      match self.plan_operand_failure(v) {
+                        Err(v) => Err(v)
+                        Ok(pid) => Ok(Some(pid))
+                      }
+                    OperandReady(tpid) => {
+                      let key_pid = match
+                        self.plan_term_for_expr_inner(
+                          scope, index, visited, cache,
+                        ) {
+                        Err(v) => return Err(v)
+                        Ok(Some(kpid)) => kpid
+                        Ok(None) =>
+                          match self.alloc_plan(PExpr(scope, index)) {
+                            Err(v) => return Err(v)
+                            Ok(kpid) => kpid
+                          }
+                      }
+                      match
+                        self.plan_make_projection(
+                          tpid,
+                          PlanPathDynamic(key_pid),
+                          cache,
+                        ) {
+                        Err(v) => Err(v)
+                        Ok(proj) => Ok(Some(proj))
+                      }
+                    }
+                  }
+              }
           }
       }
+    Slice(target, low, high, _) => {
+      let target_pid = match
+        self.plan_operand_with_boundary(scope, target, visited, cache) {
+        Err(v) => return Err(v)
+        Ok(None) => return Ok(None)
+        Ok(Some(op)) =>
+          match self.admit_planned_operand(op, OperandSlice) {
+            OperandReady(pid) => pid
+            OperandWaiting => {
+              self.plan_pending = true
+              return Ok(None)
+            }
+            OperandFailed(v) =>
+              return match self.plan_operand_failure(v) {
+                Err(v) => Err(v)
+                Ok(pid) => Ok(Some(pid))
+              }
+          }
+      }
+      let low_pid : Int32? = match low {
+        None => None
+        Some(e) =>
+          match self.plan_or_expr(scope, e, cache) {
+            Err(v) => return Err(v)
+            Ok(pid) => Some(pid)
+          }
+      }
+      let high_pid : Int32? = match high {
+        None => None
+        Some(e) =>
+          match self.plan_or_expr(scope, e, cache) {
+            Err(v) => return Err(v)
+            Ok(pid) => Some(pid)
+          }
+      }
+      match self.alloc_plan(PListSlice(target_pid, low_pid, high_pid)) {
+        Err(v) => Err(v)
+        Ok(id) => Ok(Some(id))
+      }
+    }
     Ident(name, kind, _) => {
       if kind == Regular && name == "_" && !is_bound_in_scope(scope, name, kind) {
         return match self.alloc_plan(PTop) {
@@ -1859,11 +2962,12 @@ fn Evaluator::plan_term_for_expr_body(
               let next_visited = visited.copy()
               next_visited.push(visit_key)
               match
-                self.plan_term_for_expr_inner(
+                self.plan_operand_for_demand(
                   lb.decl_scope,
                   lb.expr,
                   next_visited,
                   cache,
+                  OperandLetBinding,
                 ) {
                 Err(v) => return Err(v)
                 Ok(None) => return Ok(None)
@@ -1909,6 +3013,14 @@ fn Evaluator::plan_term_for_expr_body(
           Err(v) => Err(v)
           Ok(pid) => Ok(Some(pid))
         }
+      } else if args.length() == 1 &&
+        plan_callee_is_and(callee) &&
+        !is_bound_in_scope(scope, "and", Regular) {
+        self.plan_builtin_and_or(scope, true, args[0], visited, cache)
+      } else if args.length() == 1 &&
+        plan_callee_is_or(callee) &&
+        !is_bound_in_scope(scope, "or", Regular) {
+        self.plan_builtin_and_or(scope, false, args[0], visited, cache)
       } else {
         Ok(None)
       }
@@ -2048,68 +3160,60 @@ fn Evaluator::plan_unwrap_bindings(self : Evaluator, plan_id : Int32) -> Int32 {
 }
 
 ///|
-fn Evaluator::projection_slot_term(
+fn Evaluator::plan_slot_group_entries_terms(
   self : Evaluator,
-  prep : PreparedInstance,
-  si : Int32,
+  group : FieldGroup,
+  active_override : Int32?,
+  empty_waiting : Bool,
 ) -> ProjectionResult {
-  let group = prep.slot_groups[si]
-  if group.constraint == Optional {
-    return ProjectionFailed(
-      bottom_err(UndefinedRef, "optional field `\{group.name}` is not present"),
-    )
-  }
   let ids : Array[Int32] = []
-  if prep.ctx_id > 0 {
-    let ctx = self.plan_contexts[prep.ctx_id - 1]
-    let root = ctx.comp_root[si]
-    for unit in ctx.comp_units[root] {
-      ids.push(unit.plan)
-    }
+  let cache : Map[String, Int32] = Map([])
+  let saved_active = self.plan_active_instance_id
+  match active_override {
+    Some(id) => self.plan_active_instance_id = id
+    None => ()
   }
-  if ids.is_empty() {
-    // Simple struct instances skip dependency-graph construction for budget
-    // parity; materialize the slot constraint terms lazily from the prepared
-    // merged slot group (never from an evaluated snapshot).
-    let cache : Map[String, Int32] = Map([])
-    let saved_active = self.plan_active_instance_id
-    self.plan_active_instance_id = prep.id
-    let mut failure : Value? = None
-    for entry in group.entries {
-      match self.plan_entry_term_closed(entry, [], cache) {
-        Err(v) => {
-          failure = Some(v)
-          break
-        }
-        Ok(Some(pid)) => ids.push(pid)
-        Ok(None) => {
-          let planned = match entry.payload {
-            FieldExpr(expr) =>
-              if entry.scope.close_field_values {
-                self.alloc_plan(PExprClose(entry.scope, expr))
-              } else {
-                self.plan_or_expr(entry.scope, expr, cache)
-              }
-            FieldValue(value, origin, owner_pkg) =>
-              self.plan_term_for_value(value, origin, owner_pkg)
-          }
-          match planned {
-            Err(v) => {
-              failure = Some(v)
-              break
+  let mut failure : Value? = None
+  for entry in group.entries {
+    match self.plan_entry_term_closed(entry, [], cache) {
+      Err(v) => {
+        failure = Some(v)
+        break
+      }
+      Ok(Some(pid)) => ids.push(pid)
+      Ok(None) => {
+        let planned = match entry.payload {
+          FieldExpr(expr) =>
+            if entry.scope.close_field_values {
+              self.alloc_plan(PExprClose(entry.scope, expr))
+            } else {
+              self.plan_or_expr(entry.scope, expr, cache)
             }
-            Ok(pid) => ids.push(pid)
+          FieldValue(value, origin, owner_pkg) =>
+            self.plan_term_for_value(value, origin, owner_pkg)
+        }
+        match planned {
+          Err(v) => {
+            failure = Some(v)
+            break
           }
+          Ok(pid) => ids.push(pid)
         }
       }
     }
-    self.plan_active_instance_id = saved_active
-    match failure {
-      Some(v) => return ProjectionFailed(v)
-      None => ()
-    }
+  }
+  match active_override {
+    Some(_) => self.plan_active_instance_id = saved_active
+    None => ()
+  }
+  match failure {
+    Some(v) => return ProjectionFailed(v)
+    None => ()
   }
   if ids.is_empty() {
+    if empty_waiting {
+      return ProjectionPending
+    }
     return ProjectionFailed(
       bottom_err(Incomplete, "incomplete projection target"),
     )
@@ -2128,6 +3232,232 @@ fn Evaluator::projection_slot_term(
       ProjectionTerms(closed)
     }
   }
+}
+
+///|
+fn Evaluator::projection_slot_term(
+  self : Evaluator,
+  prep : PreparedInstance,
+  si : Int32,
+) -> ProjectionResult {
+  let group = prep.slot_groups[si]
+  if group.constraint == Optional {
+    return ProjectionFailed(
+      self.eval_bottom_failure(
+        AbsentOptionalRead,
+        UndefinedRef,
+        "optional field `\{group.name}` is not present",
+        origin_slot=group.name,
+      ),
+    )
+  }
+  let ids : Array[Int32] = []
+  if prep.ctx_id > 0 {
+    let ctx = self.plan_contexts[prep.ctx_id - 1]
+    let root = ctx.comp_root[si]
+    for unit in ctx.comp_units[root] {
+      ids.push(unit.plan)
+    }
+  }
+  if ids.is_empty() {
+    // Simple struct instances skip dependency-graph construction for budget
+    // parity; materialize the slot constraint terms lazily from the prepared
+    // merged slot group (never from an evaluated snapshot).
+    return self.plan_slot_group_entries_terms(group, Some(prep.id), false)
+  }
+  match self.normalize_meet(ids) {
+    Err(v) => ProjectionFailed(v)
+    Ok(pid) => {
+      let closed = if group.kind == Def || group.kind == HiddenDef {
+        match self.close_plan(pid) {
+          Err(v) => return ProjectionFailed(v)
+          Ok(id) => id
+        }
+      } else {
+        pid
+      }
+      ProjectionTerms(closed)
+    }
+  }
+}
+
+///|
+priv enum ConstraintHeadOutcome {
+  ConstraintHeadReady(Int32)
+  ConstraintHeadWaiting
+  ConstraintHeadFailed(Value)
+}
+
+///|
+fn host_slot_segment_key(segment : HostSlotSegment) -> String {
+  match segment {
+    HostSlotField(key) => "F:" + field_key_cache_key(key)
+    HostSlotDynamicKey(key_plan) => "K:" + key_plan.to_string()
+  }
+}
+
+///|
+fn constraint_head_guard_key(
+  slot_ref : HostSlotRef,
+  position : String,
+) -> String {
+  let binding = slot_ref.host_binding
+  plan_encoded_key([
+    "constraint_head",
+    binding.host_id.to_string(),
+    binding.owner_scope_id.to_string(),
+    binding.owner_pkg.to_string(),
+    binding.parent_host_id.to_string(),
+    plan_ident_kind_tag(binding.key.kind),
+    binding.key.name,
+    binding.key.owner_pkg.to_string(),
+    slot_ref.view_generation.to_string(),
+    slot_ref.selection_identity,
+    host_slot_segment_key(slot_ref.segment),
+    position,
+  ])
+}
+
+///|
+fn host_slot_absent_error(slot_ref : HostSlotRef) -> Value {
+  let field_name = match slot_ref.segment {
+    HostSlotField(key) => key.name
+    HostSlotDynamicKey(_) => ""
+  }
+  let message = if field_name.is_empty() {
+    "projected field not found"
+  } else {
+    "undefined field: \{field_name}"
+  }
+  match slot_ref.access_span {
+    Some(span) => bottom_err(UndefinedRef, message, span~)
+    None => bottom_err(UndefinedRef, message)
+  }
+}
+
+///|
+fn Evaluator::resolve_constraint_head(
+  self : Evaluator,
+  plan_id : Int32,
+) -> ConstraintHeadOutcome {
+  self.resolve_constraint_head_at(plan_id, "")
+}
+
+///|
+fn Evaluator::resolve_constraint_head_at(
+  self : Evaluator,
+  plan_id : Int32,
+  position : String,
+) -> ConstraintHeadOutcome {
+  match self.budget.consume_step() {
+    Err(e) =>
+      return ConstraintHeadFailed(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match self.budget.enter_depth() {
+    Err(e) =>
+      return ConstraintHeadFailed(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let saved_sel = self.plan_choice_selection
+  let saved_req = self.plan_choice_request
+  let saved_active = self.plan_active_instance_id
+  let saved_pending = self.plan_pending
+  let saved_pkg = self.current_pkg_id
+  let saved_frames = self.host_frames.length()
+  let entered : Array[String] = []
+  let result = self.resolve_constraint_head_inner(plan_id, position, entered)
+  for key in entered {
+    self.plan_constraint_head_active.remove(key)
+  }
+  self.plan_choice_selection = saved_sel
+  // Do not swallow a fresh choice request raised while resolving the head.
+  match saved_req {
+    Some(_) => self.plan_choice_request = saved_req
+    None => ()
+  }
+  self.plan_active_instance_id = saved_active
+  self.plan_pending = saved_pending
+  self.current_pkg_id = saved_pkg
+  while self.host_frames.length() > saved_frames {
+    ignore(self.host_frames.pop())
+  }
+  self.budget.leave_depth()
+  result
+}
+
+///|
+fn Evaluator::resolve_constraint_head_inner(
+  self : Evaluator,
+  plan_id : Int32,
+  position : String,
+  entered : Array[String],
+) -> ConstraintHeadOutcome {
+  let max_steps = self.budget.limits().max_depth
+  let mut steps = 0
+  let mut cur = plan_id
+  for ;; {
+    steps += 1
+    if steps > max_steps + 1 {
+      return ConstraintHeadFailed(
+        bottom_err(ResourceLimit, "constraint head resolution too deep"),
+      )
+    }
+    match self.budget.consume_step() {
+      Err(e) =>
+        return ConstraintHeadFailed(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let mut head = cur
+    for ;; {
+      match self.plan_nodes[head] {
+        PBinding(inner, _) => head = inner
+        _ => break
+      }
+    }
+    match self.plan_nodes[head] {
+      PHostSlot(slot_ref) => {
+        let key = constraint_head_guard_key(slot_ref, position)
+        if self.plan_constraint_head_active.contains(key) {
+          return ConstraintHeadWaiting
+        }
+        self.plan_constraint_head_active.set(key, true)
+        entered.push(key)
+        match self.resolve_host_slot_term(slot_ref) {
+          ProjectionTerms(pid) => {
+            cur = pid
+            continue
+          }
+          ProjectionSlot(prep, si) =>
+            match self.projection_slot_term(prep, si) {
+              ProjectionTerms(pid) => {
+                cur = pid
+                continue
+              }
+              ProjectionPending => return ConstraintHeadWaiting
+              ProjectionFailed(v) => return ConstraintHeadFailed(v)
+              ProjectionAbsent =>
+                return ConstraintHeadFailed(host_slot_absent_error(slot_ref))
+              ProjectionUnsupported =>
+                return ConstraintHeadFailed(
+                  bottom_err(Incomplete, "incomplete host projection head"),
+                )
+              ProjectionSlot(_, _) => return ConstraintHeadWaiting
+            }
+          ProjectionPending => return ConstraintHeadWaiting
+          ProjectionFailed(v) => return ConstraintHeadFailed(v)
+          ProjectionAbsent =>
+            return ConstraintHeadFailed(host_slot_absent_error(slot_ref))
+          ProjectionUnsupported =>
+            return ConstraintHeadFailed(
+              bottom_err(Incomplete, "incomplete host projection head"),
+            )
+        }
+      }
+      _ => return ConstraintHeadReady(cur)
+    }
+  }
+  ConstraintHeadWaiting
 }
 
 ///|
@@ -2225,6 +3555,22 @@ fn Evaluator::resolve_projection_at(
             }
           other => return other
         }
+      PHostSlot(_) =>
+        match
+          self.resolve_constraint_head_at(
+            term,
+            plan_projection_position_key(path, offset),
+          ) {
+          ConstraintHeadReady(pid) => {
+            if pid == term {
+              return ProjectionPending
+            }
+            term = pid
+            continue
+          }
+          ConstraintHeadWaiting => return ProjectionPending
+          ConstraintHeadFailed(v) => return ProjectionFailed(v)
+        }
       PCloseArg(_) =>
         match self.demand_close_term(term) {
           DemandCloseReady(pid) => {
@@ -2258,9 +3604,10 @@ fn Evaluator::resolve_projection_at(
   }
   match seg {
     PlanPathField(key) => {
-      match self.plan_is_struct_like(term) {
-        Err(v) => return ProjectionFailed(v)
-        Ok(false) =>
+      match self.plan_struct_like_typed(term) {
+        PlanStructLikeWaiting => return ProjectionPending
+        PlanStructLikeFailed(v) => return ProjectionFailed(v)
+        PlanStructLikeReady(false) =>
           if target_choice {
             return ProjectionFailed(
               bottom_err(InvalidOp, "cannot select field on non-struct target"),
@@ -2268,11 +3615,12 @@ fn Evaluator::resolve_projection_at(
           } else {
             return ProjectionUnsupported
           }
-        Ok(true) => ()
+        PlanStructLikeReady(true) => ()
       }
-      let prep = match self.prepare_plan_instance_roots([term]) {
-        PreparedErr(v, _) => return ProjectionFailed(v)
-        PreparedReady(p) => p
+      let prep = match self.prepare_plan_instance_roots_typed([term]) {
+        PreparedCheckPending => return ProjectionPending
+        PreparedCheckErr(v, _) => return ProjectionFailed(v)
+        PreparedCheckReady(p) => p
       }
       let key_text = field_key_cache_key(key)
       match prep.slot_index.get(key_text) {
@@ -2280,9 +3628,11 @@ fn Evaluator::resolve_projection_at(
         Some(si) =>
           if prep.slot_groups[si].constraint == Optional {
             ProjectionFailed(
-              bottom_err(
+              self.eval_bottom_failure(
+                AbsentOptionalRead,
                 UndefinedRef,
                 "optional field `\{key.name}` is not present",
+                origin_slot=key.name,
               ),
             )
           } else if rest_empty {
@@ -2297,8 +3647,12 @@ fn Evaluator::resolve_projection_at(
       }
     }
     PlanPathIndex(idx) =>
-      match self.prepare_list(term) {
-        ListShape(shape) => {
+      match
+        self.resolve_effective_list(
+          term,
+          demand=EffectiveListDemandProjectionTarget,
+        ) {
+        EffectiveListReady(shape) => {
           let elems = shape.positions
           if idx >= elems.length() && shape.open_list {
             ProjectionUnsupported
@@ -2315,9 +3669,12 @@ fn Evaluator::resolve_projection_at(
             }
           }
         }
-        ListFailure(v) => ProjectionFailed(v)
-        ListWaiting => ProjectionPending
-        NotAListPlan =>
+        EffectiveListChoice(choice_pid) | EffectiveListEquivalent(choice_pid) =>
+          self.project_structural_target_plan(choice_pid, path, offset)
+        EffectiveListNeedChoice(v) => ProjectionFailed(v)
+        EffectiveListWaiting => ProjectionPending
+        EffectiveListFailed(v) => ProjectionFailed(v)
+        EffectiveListNotList =>
           if target_choice {
             ProjectionFailed(
               bottom_err(InvalidOp, "cannot index non-list target"),
@@ -2495,6 +3852,7 @@ fn Evaluator::plan_is_list_like(
       | PListTemplate(_, _, _)
       | PListSources(_)
       | PListClosed(_)
+      | PListSlice(_, _, _)
       | PConflict(_) => ()
       PClosed(inner, _) => work.push((inner, depth + 1))
       PChoice(arms, _) =>
@@ -2512,6 +3870,53 @@ fn Evaluator::plan_is_list_like(
           for id in ids {
             work.push((id, depth + 1))
           }
+        }
+      PHostSlot(_) =>
+        match self.resolve_constraint_head(cur) {
+          ConstraintHeadReady(pid2) =>
+            if pid2 == cur {
+              return Err(
+                bottom_err(Incomplete, "incomplete host projection head"),
+              )
+            } else {
+              work.push((pid2, depth + 1))
+            }
+          ConstraintHeadWaiting =>
+            return Err(
+              bottom_err(Incomplete, "incomplete host projection head"),
+            )
+          ConstraintHeadFailed(v) => return Err(v)
+        }
+      PProjection(target, path) =>
+        match self.resolve_projection(target, path) {
+          ProjectionTerms(pid2) => work.push((pid2, depth + 1))
+          ProjectionSlot(prep, si) =>
+            match self.projection_slot_term(prep, si) {
+              ProjectionTerms(pid2) => work.push((pid2, depth + 1))
+              ProjectionPending =>
+                return Err(
+                  bottom_err(Incomplete, "incomplete host projection head"),
+                )
+              ProjectionFailed(v) => return Err(v)
+              ProjectionAbsent | ProjectionUnsupported => return Ok(false)
+              ProjectionSlot(_, _) =>
+                return Err(
+                  bottom_err(Incomplete, "incomplete host projection head"),
+                )
+            }
+          ProjectionPending =>
+            return Err(
+              bottom_err(Incomplete, "incomplete host projection head"),
+            )
+          ProjectionFailed(v) => return Err(v)
+          ProjectionAbsent | ProjectionUnsupported => return Ok(false)
+        }
+      PCloseArg(_) =>
+        match self.demand_close_term(cur) {
+          DemandCloseReady(pid2) => work.push((pid2, depth + 1))
+          DemandCloseWaiting =>
+            return Err(bottom_err(Incomplete, "incomplete close head"))
+          DemandCloseFailed(v) => return Err(v)
         }
       _ => return Ok(false)
     }
@@ -2555,6 +3960,12 @@ fn Evaluator::plan_projection_supported_depth(
         let target_u = self.plan_unwrap_bindings(target)
         match self.plan_nodes[target_u] {
           PChoice(_, _) => Ok(true)
+          PConflict(_) => Ok(true)
+          PHostSlot(_) =>
+            match path[0] {
+              PlanPathField(_) | PlanPathIndex(_) | PlanPathDynamic(_) =>
+                Ok(true)
+            }
           _ =>
             match path[0] {
               PlanPathField(_) => self.plan_is_struct_like(target)
@@ -2581,6 +3992,8 @@ fn Evaluator::plan_projection_supported_depth(
         }
         Ok(true)
       }
+    PHostSlot(_) => Ok(true)
+    PConflict(_) => Ok(true)
     _ => Ok(false)
   }
 }
@@ -2590,19 +4003,29 @@ fn Evaluator::materialize_projection(
   self : Evaluator,
   target : Int32,
   path : Array[PlanPathSeg],
+  host~ : HostBinding? = None,
 ) -> PlanOutcome {
+  let target = match self.resolve_constraint_head(target) {
+    ConstraintHeadWaiting => return PlanPending
+    ConstraintHeadFailed(v) => return PlanReady(v, self.new_scope(None))
+    ConstraintHeadReady(pid) => pid
+  }
   match self.resolve_projection(target, path) {
     ProjectionSlot(prep, si) => self.force_prepared_slot(prep, si)
-    ProjectionTerms(pid) => self.materialize_plan_outcome(pid)
+    ProjectionTerms(pid) => self.materialize_plan_outcome(pid, host~)
     ProjectionAbsent =>
       PlanReady(
-        Bottom([CueError::new(UndefinedRef, "projected field not found")]),
+        self.eval_bottom_failure(
+          MissingProjection,
+          UndefinedRef,
+          "projected field not found",
+        ),
         self.new_scope(None),
       )
     ProjectionPending => PlanPending
     ProjectionFailed(v) => PlanReady(v, self.new_scope(None))
     ProjectionUnsupported =>
-      match self.materialize_plan_outcome(target) {
+      match self.materialize_plan_outcome(target, host~) {
         PlanPending => PlanPending
         PlanReady(v, _) =>
           PlanReady(self.project_value_path(v, path), self.new_scope(None))
@@ -2666,7 +4089,7 @@ fn Evaluator::normalize_meet_inner(
   // Only the language-neutral top value `_` (Ptop) is eliminated from a
   // conjunction; opaque expressions, conflicts, closures and limit failures
   // remain contributors.
-  let flat : Array[Int32] = []
+  let mut flat : Array[Int32] = []
   let mut top_id = -1
   for id in raw_flat {
     match self.plan_nodes[id] {
@@ -2677,6 +4100,31 @@ fn Evaluator::normalize_meet_inner(
   if flat.is_empty() {
     return Ok(top_id)
   }
+  let resolved_flat : Array[Int32] = []
+  let mut head_changed = false
+  for id in flat {
+    match self.resolve_constraint_head(id) {
+      ConstraintHeadReady(pid) => {
+        if pid != id {
+          head_changed = true
+        }
+        resolved_flat.push(pid)
+      }
+      ConstraintHeadWaiting => resolved_flat.push(id)
+      ConstraintHeadFailed(v) =>
+        match self.constraint_head_failure_plan(v) {
+          Err(e) => return Err(e)
+          Ok(pid) => {
+            head_changed = true
+            resolved_flat.push(pid)
+          }
+        }
+    }
+  }
+  if head_changed {
+    return self.normalize_meet(resolved_flat)
+  }
+  flat = resolved_flat
   if flat.length() == 1 {
     return Ok(flat[0])
   }
@@ -2972,6 +4420,7 @@ fn Evaluator::normalize_meet_inner(
       | PListTemplate(_, _, _)
       | PListSources(_)
       | PListClosed(_)
+      | PListSlice(_, _, _)
       | PValue(List(_), _, _) => lists.push(id)
       _ => others.push(id)
     }
@@ -3001,6 +4450,18 @@ fn Evaluator::normalize_meet_inner(
 }
 
 ///|
+fn Evaluator::constraint_head_failure_plan(
+  self : Evaluator,
+  failure : Value,
+) -> Result[Int32, Value] {
+  let errs = plan_failure_errors(failure)
+  if has_resource_limit_error(errs) {
+    return Err(Bottom(errs))
+  }
+  self.alloc_plan(PConflict(dedup_sorted_errors(errs)))
+}
+
+///|
 fn Evaluator::normalize_meet(
   self : Evaluator,
   terms : Array[Int32],
@@ -3021,7 +4482,8 @@ fn Evaluator::plan_or_expr(
   expr : @syntax.Expr,
   cache : Map[String, Int32],
 ) -> Result[Int32, Value] {
-  match self.plan_term_for_expr_inner(scope, expr, [], cache) {
+  match
+    self.plan_operand_for_demand(scope, expr, [], cache, OperandConstraint) {
     Err(v) => Err(v)
     Ok(Some(id)) => Ok(id)
     Ok(None) => self.alloc_plan(PExpr(scope, expr))
@@ -3029,23 +4491,32 @@ fn Evaluator::plan_or_expr(
 }
 
 ///|
-fn Evaluator::plan_is_struct_like(
+priv enum PlanStructLikeOutcome {
+  PlanStructLikeReady(Bool)
+  PlanStructLikeWaiting
+  PlanStructLikeFailed(Value)
+}
+
+///|
+fn Evaluator::plan_struct_like_typed(
   self : Evaluator,
   plan_id : Int32,
-) -> Result[Bool, Value] {
+) -> PlanStructLikeOutcome {
   let total = self.plan_nodes.length()
   while self.plan_node_class.length() < total {
     self.plan_node_class.push(0)
   }
   let cached = self.plan_node_class[plan_id]
   if cached == 1 {
-    return Ok(false)
+    return PlanStructLikeReady(false)
   }
   if cached == 2 {
-    return Ok(true)
+    return PlanStructLikeReady(true)
   }
   if cached == 3 {
-    return Err(bottom_err(ResourceLimit, "cyclic plan node graph"))
+    return PlanStructLikeFailed(
+      bottom_err(ResourceLimit, "cyclic plan node graph"),
+    )
   }
   let max_depth = self.budget.limits().max_depth
   let stack_nodes : Array[Int32] = [plan_id]
@@ -3053,7 +4524,8 @@ fn Evaluator::plan_is_struct_like(
   let touched : Array[Int32] = [plan_id]
   self.plan_node_class[plan_id] = 3
   let mut failure : Value? = None
-  while stack_nodes.length() > 0 && failure is None {
+  let mut waiting = false
+  while stack_nodes.length() > 0 && failure is None && !waiting {
     match self.budget.consume_step() {
       Err(e) => {
         failure = Some(bottom_err(ResourceLimit, e.message()))
@@ -3087,13 +4559,37 @@ fn Evaluator::plan_is_struct_like(
       | PListTemplate(_, _, _)
       | PListSources(_)
       | PListClosed(_)
+      | PListSlice(_, _, _)
       | PExpr(_, _)
       | PExprClose(_, _)
       | PTop
       | PConflict(_)
-      | PProjection(_, _)
       | PChoice(_, _)
-      | PCloseArg(_) => {
+      | PListAndOr(_, _) => {
+        self.plan_node_class[cur] = 1
+        ignore(stack_nodes.pop())
+        ignore(stack_next.pop())
+      }
+      PHostSlot(_) =>
+        match self.resolve_constraint_head(cur) {
+          ConstraintHeadReady(pid2) =>
+            if pid2 == cur {
+              waiting = true
+            } else {
+              match self.plan_struct_like_typed(pid2) {
+                PlanStructLikeFailed(v) => failure = Some(v)
+                PlanStructLikeWaiting => waiting = true
+                PlanStructLikeReady(flag) => {
+                  self.plan_node_class[cur] = if flag { 2 } else { 1 }
+                  ignore(stack_nodes.pop())
+                  ignore(stack_next.pop())
+                }
+              }
+            }
+          ConstraintHeadWaiting => waiting = true
+          ConstraintHeadFailed(v) => failure = Some(v)
+        }
+      PProjection(_, _) | PCloseArg(_) => {
         self.plan_node_class[cur] = 1
         ignore(stack_nodes.pop())
         ignore(stack_next.pop())
@@ -3176,16 +4672,34 @@ fn Evaluator::plan_is_struct_like(
       }
     }
   }
-  match failure {
-    Some(v) => {
-      for id in touched {
-        if self.plan_node_class[id] == 3 {
-          self.plan_node_class[id] = 0
-        }
+  if waiting || failure is Some(_) {
+    for id in touched {
+      if self.plan_node_class[id] == 3 {
+        self.plan_node_class[id] = 0
       }
-      Err(v)
     }
-    None => Ok(self.plan_node_class[plan_id] == 2)
+  }
+  match failure {
+    Some(v) => PlanStructLikeFailed(v)
+    None =>
+      if waiting {
+        PlanStructLikeWaiting
+      } else {
+        PlanStructLikeReady(self.plan_node_class[plan_id] == 2)
+      }
+  }
+}
+
+///|
+fn Evaluator::plan_is_struct_like(
+  self : Evaluator,
+  plan_id : Int32,
+) -> Result[Bool, Value] {
+  match self.plan_struct_like_typed(plan_id) {
+    PlanStructLikeReady(flag) => Ok(flag)
+    PlanStructLikeWaiting =>
+      Err(bottom_err(Incomplete, "incomplete host projection head"))
+    PlanStructLikeFailed(v) => Err(v)
   }
 }
 
@@ -3205,6 +4719,7 @@ fn Evaluator::close_plan(
   let res : Result[Int32, Value] = match self.plan_nodes[plan_id] {
     PListTemplate(_, _, _) | PListSources(_) =>
       self.alloc_plan(PListClosed(plan_id))
+    PListSlice(_, _, _) => self.alloc_plan(PListClosed(plan_id))
     PListClosed(_) => Ok(plan_id)
     PList(elems) => {
       let next_elems : Array[Int32] = []
@@ -3261,6 +4776,17 @@ fn Evaluator::close_plan(
     | PClosed(_, _)
     | PConflict(_)
     | PProjection(_, _) => Ok(plan_id)
+    PHostSlot(_) =>
+      match self.resolve_constraint_head(plan_id) {
+        ConstraintHeadReady(pid) =>
+          if pid == plan_id {
+            Ok(plan_id)
+          } else {
+            self.close_plan(pid)
+          }
+        ConstraintHeadWaiting => Ok(plan_id)
+        ConstraintHeadFailed(v) => Err(v)
+      }
     PChoice(arms, had_default) => {
       let next_arms : Array[PlanChoiceArm] = []
       let mut changed = false
@@ -3360,11 +4886,61 @@ priv struct PreparedList {
 }
 
 ///|
+#cfg(false)
 priv enum ListPreparation {
   ListShape(PreparedList)
   ListWaiting
   ListFailure(Value)
   NotAListPlan
+}
+
+///|
+
+///|
+/// Why the consumer needs the effective list. Structural resolution keeps the
+/// original arms; the demand decides when a disjunctive list source may be
+/// adjudicated (projection, iteration/slice operand, or final value).
+priv enum EffectiveListDemand {
+  EffectiveListDemandConstraint
+  EffectiveListDemandEmbed
+  EffectiveListDemandProjectionTarget
+  EffectiveListDemandIteration
+  EffectiveListDemandSliceOperand
+  EffectiveListDemandFinalValue
+}
+
+///|
+fn effective_list_demand_tag(demand : EffectiveListDemand) -> String {
+  match demand {
+    EffectiveListDemandConstraint => "constraint"
+    EffectiveListDemandEmbed => "embed"
+    EffectiveListDemandProjectionTarget => "projection"
+    EffectiveListDemandIteration => "iteration"
+    EffectiveListDemandSliceOperand => "slice"
+    EffectiveListDemandFinalValue => "final"
+  }
+}
+
+///|
+fn effective_list_demand_preserves_arms(demand : EffectiveListDemand) -> Bool {
+  match demand {
+    EffectiveListDemandConstraint
+    | EffectiveListDemandEmbed
+    | EffectiveListDemandProjectionTarget
+    | EffectiveListDemandFinalValue => true
+    EffectiveListDemandIteration | EffectiveListDemandSliceOperand => false
+  }
+}
+
+///|
+priv enum EffectiveListOutcome {
+  EffectiveListReady(PreparedList)
+  EffectiveListChoice(Int32)
+  EffectiveListEquivalent(Int32)
+  EffectiveListNeedChoice(Value)
+  EffectiveListWaiting
+  EffectiveListFailed(Value)
+  EffectiveListNotList
 }
 
 ///|
@@ -3379,43 +4955,930 @@ fn Evaluator::force_list_term(self : Evaluator, id : Int32) -> Value {
 }
 
 ///|
+#cfg(false)
 fn Evaluator::prepare_list(self : Evaluator, pid : Int32) -> ListPreparation {
-  let id = self.plan_unwrap_bindings(pid)
-  match self.budget.consume_step() {
-    Err(e) => return ListFailure(bottom_err(ResourceLimit, e.message()))
-    Ok(_) => ()
+  match self.resolve_effective_list(pid, demand=EffectiveListDemandFinalValue) {
+    EffectiveListReady(shape) => ListShape(shape)
+    EffectiveListChoice(_) | EffectiveListEquivalent(_) => NotAListPlan
+    EffectiveListNeedChoice(_) => NotAListPlan
+    EffectiveListWaiting => ListWaiting
+    EffectiveListFailed(v) => ListFailure(v)
+    EffectiveListNotList => NotAListPlan
   }
-  if self.list_shapes.get(id) is Some(shape) {
-    return ListShape(shape)
-  }
-  if self.list_building.contains(id) {
-    return ListWaiting
-  }
-  match self.budget.enter_depth() {
-    Err(e) => return ListFailure(bottom_err(ResourceLimit, e.message()))
-    Ok(_) => ()
-  }
-  self.list_building.set(id, true)
-  let saved = self.plan_pending
-  self.plan_pending = false
-  let result = self.prepare_list_inner(id)
-  let pending = self.plan_pending
-  self.plan_pending = saved
-  self.list_building.remove(id)
-  self.budget.leave_depth()
-  if result is ListFailure(v) && plan_embed_value_is_resource_error(v) {
-    return result
-  }
-  if pending {
-    return ListWaiting
-  }
-  if result is ListShape(shape) {
-    self.list_shapes.set(id, shape)
-  }
-  result
 }
 
 ///|
+fn Evaluator::current_host_view_generation(self : Evaluator) -> Int32 {
+  let mut i = self.host_frames.length()
+  while i > 0 {
+    i -= 1
+    match self.host_frames[i].env {
+      Some(env) => return env.view_generation
+      None => ()
+    }
+  }
+  0
+}
+
+///|
+fn Evaluator::effective_list_cache_key(
+  self : Evaluator,
+  id : Int32,
+  demand : EffectiveListDemand,
+) -> String {
+  plan_encoded_key([
+    id.to_string(),
+    self.plan_active_instance_id.to_string(),
+    self.current_pkg_id.to_string(),
+    plan_selection_key(plan_selection_pairs(self.plan_choice_selection)),
+    self.current_host_view_generation().to_string(),
+    effective_list_demand_tag(demand),
+  ])
+}
+
+///|
+fn Evaluator::resolve_effective_list(
+  self : Evaluator,
+  pid : Int32,
+  demand~ : EffectiveListDemand = EffectiveListDemandFinalValue,
+) -> EffectiveListOutcome {
+  let id = self.plan_unwrap_bindings(pid)
+  match self.budget.consume_step() {
+    Err(e) => return EffectiveListFailed(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let key = self.effective_list_cache_key(id, demand)
+  match self.effective_list_cache.get(key) {
+    Some(outcome) => return outcome
+    None => ()
+  }
+  if self.effective_list_building.contains(key) {
+    return EffectiveListWaiting
+  }
+  match self.budget.enter_depth() {
+    Err(e) => return EffectiveListFailed(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  self.effective_list_building.set(key, true)
+  let saved_pending = self.plan_pending
+  self.plan_pending = false
+  let raw = self.resolve_effective_list_inner(id, demand)
+  let hit_pending = self.plan_pending
+  self.plan_pending = saved_pending
+  self.effective_list_building.remove(key)
+  self.budget.leave_depth()
+  let outcome = match raw {
+    EffectiveListFailed(v) =>
+      if plan_embed_value_is_resource_error(v) {
+        raw
+      } else if hit_pending {
+        EffectiveListWaiting
+      } else {
+        raw
+      }
+    _ => if hit_pending { EffectiveListWaiting } else { raw }
+  }
+  match outcome {
+    EffectiveListReady(_)
+    | EffectiveListChoice(_)
+    | EffectiveListEquivalent(_) => self.effective_list_cache.set(key, outcome)
+    _ => ()
+  }
+  outcome
+}
+
+///|
+priv enum PlanChoiceMapLeaf {
+  ChoiceMapLeafReady(Int32)
+  ChoiceMapLeafWaiting
+  ChoiceMapLeafFailed(Value)
+}
+
+///|
+priv enum PlanChoiceMapOutcome {
+  ChoiceMapWaiting
+  ChoiceMapFailed(Value)
+  ChoiceMapReady(Int32)
+}
+
+///|
+fn Evaluator::map_choice_tree_plans(
+  self : Evaluator,
+  pid : Int32,
+  f : (Int32) -> PlanChoiceMapLeaf,
+  depth : Int32,
+) -> PlanChoiceMapOutcome {
+  match self.budget.consume_step() {
+    Err(e) => return ChoiceMapFailed(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let max_depth = self.budget.limits().max_depth
+  if depth > max_depth {
+    return ChoiceMapFailed(
+      bottom_err(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+  }
+  let cur = self.plan_unwrap_bindings(pid)
+  match self.plan_nodes[cur] {
+    PChoice(arms, had_default) => {
+      let meta = self.ensure_choice_meta(cur, arms, had_default)
+      let new_arms : Array[PlanChoiceArm] = []
+      for arm in arms {
+        let arm_unwrapped = self.plan_unwrap_bindings(arm.plan)
+        let arm_is_choice = match self.plan_nodes[arm_unwrapped] {
+          PChoice(_, _) => true
+          _ => false
+        }
+        let leaf = if arm_is_choice {
+          match self.map_choice_tree_plans(arm.plan, f, depth + 1) {
+            ChoiceMapWaiting => return ChoiceMapWaiting
+            ChoiceMapFailed(v) => return ChoiceMapFailed(v)
+            ChoiceMapReady(id) => ChoiceMapLeafReady(id)
+          }
+        } else {
+          f(arm.plan)
+        }
+        match leaf {
+          ChoiceMapLeafWaiting => return ChoiceMapWaiting
+          ChoiceMapLeafFailed(v) =>
+            if plan_embed_value_is_resource_error(v) {
+              return ChoiceMapFailed(v)
+            } else {
+              match self.alloc_plan(PConflict(plan_failure_errors(v))) {
+                Err(e) => return ChoiceMapFailed(e)
+                Ok(cid) =>
+                  new_arms.push({ plan: cid, is_default: arm.is_default, })
+              }
+            }
+          ChoiceMapLeafReady(id) =>
+            new_arms.push({ plan: id, is_default: arm.is_default, })
+        }
+      }
+      match self.alloc_plan(PChoice(new_arms, had_default)) {
+        Err(v) => ChoiceMapFailed(v)
+        Ok(npid) => {
+          self.plan_choice_meta.set(npid, {
+            groups: meta.groups.copy(),
+            arm_decisions: meta.arm_decisions.copy(),
+          })
+          ChoiceMapReady(npid)
+        }
+      }
+    }
+    _ =>
+      match f(cur) {
+        ChoiceMapLeafWaiting => ChoiceMapWaiting
+        ChoiceMapLeafFailed(v) => ChoiceMapFailed(v)
+        ChoiceMapLeafReady(id) => ChoiceMapReady(id)
+      }
+  }
+}
+
+///|
+fn effective_list_mapped_choice_outcome(
+  pid : Int32,
+  demand : EffectiveListDemand,
+) -> EffectiveListOutcome {
+  match demand {
+    EffectiveListDemandIteration | EffectiveListDemandSliceOperand =>
+      EffectiveListEquivalent(pid)
+    _ => EffectiveListChoice(pid)
+  }
+}
+
+///|
+fn Evaluator::map_choice_list_slice_plan(
+  self : Evaluator,
+  choice_pid : Int32,
+  low_opt : Int32?,
+  high_opt : Int32?,
+) -> EffectiveListOutcome {
+  match
+    self.map_choice_tree_plans(
+      choice_pid,
+      fn(arm) {
+        match self.alloc_plan(PListSlice(arm, low_opt, high_opt)) {
+          Err(v) => ChoiceMapLeafFailed(v)
+          Ok(id) => ChoiceMapLeafReady(id)
+        }
+      },
+      0,
+    ) {
+    ChoiceMapWaiting => EffectiveListWaiting
+    ChoiceMapFailed(v) => EffectiveListFailed(v)
+    ChoiceMapReady(id) => EffectiveListChoice(id)
+  }
+}
+
+///|
+fn Evaluator::map_choice_list_closed_plan(
+  self : Evaluator,
+  choice_pid : Int32,
+) -> EffectiveListOutcome {
+  match
+    self.map_choice_tree_plans(
+      choice_pid,
+      fn(arm) {
+        match self.alloc_plan(PListClosed(arm)) {
+          Err(v) => ChoiceMapLeafFailed(v)
+          Ok(id) => ChoiceMapLeafReady(id)
+        }
+      },
+      0,
+    ) {
+    ChoiceMapWaiting => EffectiveListWaiting
+    ChoiceMapFailed(v) => EffectiveListFailed(v)
+    ChoiceMapReady(id) => EffectiveListChoice(id)
+  }
+}
+
+///|
+fn plan_value_is_unresolved_disjunction(v : Value) -> Bool {
+  match v {
+    Bottom(errs) => {
+      let mut found = false
+      for e in errs {
+        if e.kind == Incomplete && e.message.contains("unresolved disjunction") {
+          found = true
+        }
+      }
+      found
+    }
+    _ => false
+  }
+}
+
+///|
+fn Evaluator::rebuild_equivalent_choice(
+  self : Evaluator,
+  choice_id : Int32,
+  candidates : Array[EffectiveCandidate],
+  had_default : Bool,
+) -> Result[Int32, Value] {
+  let cur = self.plan_unwrap_bindings(choice_id)
+  let (arms, node_had) = match self.plan_nodes[cur] {
+    PChoice(arms, had) => (arms, had)
+    _ => return Ok(choice_id)
+  }
+  let meta = self.ensure_choice_meta(cur, arms, node_had)
+  let winning : Array[Int32] = []
+  for cand in candidates {
+    match self.candidate_origin_plan(cand.origin) {
+      Ok(pid) => winning.push(pid)
+      Err(v) => return Err(v)
+    }
+  }
+  let kept : Array[Int32] = []
+  for i, arm in arms {
+    let au = self.plan_unwrap_bindings(arm.plan)
+    let mut hit = false
+    for w in winning {
+      if au == self.plan_unwrap_bindings(w) {
+        hit = true
+      }
+    }
+    if hit {
+      kept.push(i)
+    }
+  }
+  let new_arms : Array[PlanChoiceArm] = []
+  let new_decisions : Array[Array[PlanChoiceDecision]] = []
+  if kept.is_empty() {
+    let mut any_def = node_had || had_default
+    for i, cand in candidates {
+      let pid = winning[i]
+      let is_default = cand.status is PlanPrefPreferred
+      if is_default {
+        any_def = true
+      }
+      new_arms.push({ plan: pid, is_default, })
+      new_decisions.push([
+        {
+          group: 0,
+          selected_default: is_default,
+          selected_has_mark: self.plan_choice_has_explicit_mark(pid),
+        },
+      ])
+    }
+    match self.alloc_plan(PChoice(new_arms, any_def)) {
+      Err(v) => Err(v)
+      Ok(pid) => {
+        let new_meta : PlanChoiceMeta = {
+          groups: [{ had_default: any_def, }],
+          arm_decisions: new_decisions,
+        }
+        self.plan_choice_meta.set(pid, new_meta)
+        Ok(pid)
+      }
+    }
+  } else {
+    let mut any_def = node_had || had_default
+    for idx in kept {
+      let arm = arms[idx]
+      if arm.is_default {
+        any_def = true
+      }
+      new_arms.push(arm)
+      if idx < meta.arm_decisions.length() {
+        new_decisions.push(meta.arm_decisions[idx].copy())
+      } else {
+        new_decisions.push([
+          {
+            group: 0,
+            selected_default: arm.is_default,
+            selected_has_mark: self.plan_choice_has_explicit_mark(arm.plan),
+          },
+        ])
+      }
+    }
+    match self.alloc_plan(PChoice(new_arms, any_def)) {
+      Err(v) => Err(v)
+      Ok(pid) => {
+        let groups = if meta.groups.is_empty() {
+          [{ had_default: any_def, }]
+        } else {
+          meta.groups.copy()
+        }
+        self.plan_choice_meta.set(pid, { groups, arm_decisions: new_decisions, })
+        Ok(pid)
+      }
+    }
+  }
+}
+
+///|
+fn Evaluator::adjudicate_effective_list_choice(
+  self : Evaluator,
+  choice_id : Int32,
+  demand : EffectiveListDemand,
+) -> EffectiveListOutcome {
+  let cur = self.plan_unwrap_bindings(choice_id)
+  match self.plan_nodes[cur] {
+    PChoice(_, _) => ()
+    _ => return self.resolve_effective_list(cur, demand~)
+  }
+  let list_like = match self.plan_is_list_like(cur) {
+    Err(v) => return EffectiveListFailed(v)
+    Ok(flag) => flag
+  }
+  if !list_like {
+    return EffectiveListNotList
+  }
+  if effective_list_demand_preserves_arms(demand) {
+    return EffectiveListChoice(cur)
+  }
+  match self.resolve_selector_target(cur, PlanSelectForListOperand) {
+    SelectorTargetSelected(pid) =>
+      if self.plan_unwrap_bindings(pid) == cur {
+        EffectiveListWaiting
+      } else {
+        self.resolve_effective_list(pid, demand~)
+      }
+    SelectorTargetEquivalent(candidates, had_default) =>
+      match self.rebuild_equivalent_choice(cur, candidates, had_default) {
+        Err(v) => EffectiveListFailed(v)
+        Ok(pid) => EffectiveListEquivalent(pid)
+      }
+    SelectorTargetPending => EffectiveListWaiting
+    SelectorTargetFailed(v) =>
+      if plan_value_is_unresolved_disjunction(v) {
+        EffectiveListNeedChoice(v)
+      } else {
+        EffectiveListFailed(v)
+      }
+  }
+}
+
+///|
+fn Evaluator::slice_effective_list_shape(
+  self : Evaluator,
+  shape : PreparedList,
+  low_opt : Int32?,
+  high_opt : Int32?,
+) -> EffectiveListOutcome {
+  let len = shape.positions.length()
+  let lo = match low_opt {
+    None => 0
+    Some(pid) =>
+      match self.materialize_plan_outcome(pid) {
+        PlanPending => return EffectiveListWaiting
+        PlanReady(v, _) =>
+          match v {
+            Bottom(errs) => return EffectiveListFailed(Bottom(errs))
+            Int(n) =>
+              match bigint_to_nonneg_int(n, len) {
+                Some(x) => x
+                None =>
+                  return EffectiveListFailed(
+                    bottom_err(
+                      InvalidOp,
+                      "slice lower bound \{n} out of range [0:\{len}]",
+                    ),
+                  )
+              }
+            _ =>
+              return EffectiveListFailed(
+                bottom_err(
+                  if is_concrete_value(v) {
+                    InvalidOp
+                  } else {
+                    Incomplete
+                  },
+                  "slice lower bound must be an integer",
+                ),
+              )
+          }
+      }
+  }
+  let hi = match high_opt {
+    None => len
+    Some(pid) =>
+      match self.materialize_plan_outcome(pid) {
+        PlanPending => return EffectiveListWaiting
+        PlanReady(v, _) =>
+          match v {
+            Bottom(errs) => return EffectiveListFailed(Bottom(errs))
+            Int(n) =>
+              match bigint_to_nonneg_int(n, len) {
+                Some(x) => x
+                None =>
+                  return EffectiveListFailed(
+                    bottom_err(
+                      InvalidOp,
+                      "slice upper bound \{n} out of range [0:\{len}]",
+                    ),
+                  )
+              }
+            _ =>
+              return EffectiveListFailed(
+                bottom_err(
+                  if is_concrete_value(v) {
+                    InvalidOp
+                  } else {
+                    Incomplete
+                  },
+                  "slice upper bound must be an integer",
+                ),
+              )
+          }
+      }
+  }
+  if lo > hi {
+    return EffectiveListFailed(
+      bottom_err(InvalidOp, "invalid slice bounds [\{lo}:\{hi}]"),
+    )
+  }
+  let positions : Array[Int32] = []
+  for i in lo..<hi {
+    positions.push(shape.positions[i])
+  }
+  EffectiveListReady({ positions, tails: [], open_list: false, })
+}
+
+///|
+fn Evaluator::meet_prepared_list_shapes(
+  self : Evaluator,
+  shapes : Array[PreparedList],
+) -> EffectiveListOutcome {
+  let mut min_len = 0
+  let mut exact = -1
+  for shape in shapes {
+    let n = shape.positions.length()
+    if n > min_len {
+      min_len = n
+    }
+    if !shape.open_list {
+      if exact < 0 || n < exact {
+        exact = n
+      }
+    }
+  }
+  if exact >= 0 && exact < min_len {
+    return EffectiveListFailed(
+      bottom_err(
+        ValueConflict,
+        "incompatible list lengths: \{exact} and \{min_len}",
+      ),
+    )
+  }
+  let positions : Array[Int32] = []
+  for i in 0..<min_len {
+    let terms : Array[Int32] = []
+    for shape in shapes {
+      match self.budget.consume_step() {
+        Err(e) =>
+          return EffectiveListFailed(bottom_err(ResourceLimit, e.message()))
+        Ok(_) => ()
+      }
+      if i < shape.positions.length() {
+        terms.push(shape.positions[i])
+      } else {
+        for t in shape.tails {
+          terms.push(t)
+        }
+      }
+    }
+    match self.combine_plan_ids(terms) {
+      Err(v) => return EffectiveListFailed(v)
+      Ok(id) => positions.push(id)
+    }
+  }
+  let tails : Array[Int32] = []
+  if exact < 0 {
+    for shape in shapes {
+      for t in shape.tails {
+        tails.push(t)
+      }
+    }
+  }
+  EffectiveListReady({ positions, tails, open_list: exact < 0, })
+}
+
+///|
+fn Evaluator::meet_effective_list_ids(
+  self : Evaluator,
+  ids : Array[Int32],
+  demand : EffectiveListDemand,
+) -> EffectiveListOutcome {
+  if ids.is_empty() {
+    return EffectiveListReady({ positions: [], tails: [], open_list: true, })
+  }
+  let shapes : Array[PreparedList] = []
+  let meet_terms : Array[Int32] = []
+  let mut has_choice = false
+  for pid in ids {
+    match self.budget.consume_step() {
+      Err(e) =>
+        return EffectiveListFailed(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    match
+      self.resolve_effective_list(pid, demand=EffectiveListDemandConstraint) {
+      EffectiveListReady(shape) => {
+        shapes.push(shape)
+        meet_terms.push(pid)
+      }
+      EffectiveListChoice(choice_pid) => {
+        has_choice = true
+        meet_terms.push(choice_pid)
+      }
+      EffectiveListEquivalent(eq_pid) => {
+        has_choice = true
+        meet_terms.push(eq_pid)
+      }
+      EffectiveListNeedChoice(v) => return EffectiveListNeedChoice(v)
+      EffectiveListWaiting => return EffectiveListWaiting
+      EffectiveListFailed(v) => return EffectiveListFailed(v)
+      EffectiveListNotList => return EffectiveListNotList
+    }
+  }
+  if !has_choice {
+    return self.meet_prepared_list_shapes(shapes)
+  }
+  match self.normalize_meet(meet_terms) {
+    Err(v) => EffectiveListFailed(v)
+    Ok(npid) => {
+      let cur = self.plan_unwrap_bindings(npid)
+      match self.plan_nodes[cur] {
+        PChoice(_, _) => self.adjudicate_effective_list_choice(cur, demand)
+        PConflict(errs) => EffectiveListFailed(Bottom(errs))
+        _ => self.resolve_effective_list(cur, demand~)
+      }
+    }
+  }
+}
+
+///|
+fn Evaluator::resolve_conjunction_effective_list(
+  self : Evaluator,
+  ids : Array[Int32],
+  demand : EffectiveListDemand,
+) -> EffectiveListOutcome {
+  let flat : Array[Int32] = []
+  match self.flatten_plan_conjunction_ids(ids, flat) {
+    Err(v) => return EffectiveListFailed(v)
+    Ok(_) => ()
+  }
+  let mut shape : ContributionShape = ContributionNoContribution
+  let struct_roots : Array[Int32] = []
+  let list_ids : Array[Int32] = []
+  let transparent_ids : Array[Int32] = []
+  for raw_id in flat {
+    match self.budget.consume_step() {
+      Err(e) =>
+        return EffectiveListFailed(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let cur = match self.resolve_constraint_head_at(raw_id, "effective_conj") {
+      ConstraintHeadWaiting => return EffectiveListWaiting
+      ConstraintHeadFailed(v) => return EffectiveListFailed(v)
+      ConstraintHeadReady(pid) => self.plan_unwrap_bindings(pid)
+    }
+    match self.plan_nodes[cur] {
+      PTop => ()
+      PConjunction(_) => ()
+      PConflict(errs) => return EffectiveListFailed(Bottom(errs))
+      PStruct(_)
+      | PValue(Struct(_), _, _)
+      | PClosed(_, _)
+      | PShallowClosed(_, _) => struct_roots.push(cur)
+      PList(_)
+      | PListTemplate(_, _, _)
+      | PListSources(_)
+      | PListClosed(_)
+      | PListSlice(_, _, _)
+      | PValue(List(_), _, _) => list_ids.push(cur)
+      PChoice(_, _)
+      | PProjection(_, _)
+      | PHostSlot(_)
+      | PCloseArg(_)
+      | PListAndOr(_, _) =>
+        match
+          self.resolve_effective_list(cur, demand=EffectiveListDemandConstraint) {
+          EffectiveListReady(_)
+          | EffectiveListChoice(_)
+          | EffectiveListEquivalent(_) => list_ids.push(cur)
+          EffectiveListNeedChoice(_) => list_ids.push(cur)
+          EffectiveListWaiting => return EffectiveListWaiting
+          EffectiveListFailed(v) => return EffectiveListFailed(v)
+          EffectiveListNotList =>
+            shape = combine_contribution_shape(
+              shape,
+              ContributionOtherConstraint,
+            )
+        }
+      PValue(_, _, _) =>
+        shape = combine_contribution_shape(
+          shape,
+          ContributionScalarContribution,
+        )
+      PExpr(_, _) | PExprClose(_, _) | PSelectedHost(_, _) | PBinding(_, _) =>
+        transparent_ids.push(cur)
+    }
+  }
+  if !list_ids.is_empty() && !transparent_ids.is_empty() {
+    for tid in transparent_ids {
+      match self.materialize_plan_outcome(tid) {
+        PlanPending => return EffectiveListWaiting
+        PlanReady(v, _) =>
+          match v {
+            Top => ()
+            Bottom(errs) => return EffectiveListFailed(Bottom(errs))
+            _ => return EffectiveListNotList
+          }
+      }
+    }
+  }
+  if !struct_roots.is_empty() {
+    match self.prepare_plan_instance_roots_typed(struct_roots) {
+      PreparedCheckPending => return EffectiveListWaiting
+      PreparedCheckErr(v, _) => return EffectiveListFailed(v)
+      PreparedCheckReady(prep) =>
+        if prep.effective_lists_only {
+          for term in prep.embed_lists {
+            list_ids.push(term)
+          }
+        } else if prep.inert_conditional_struct {
+          ()
+        } else {
+          shape = combine_contribution_shape(shape, ContributionExplicitStruct)
+        }
+    }
+  }
+  match shape {
+    ContributionFailed(v) => return EffectiveListFailed(v)
+    ContributionPending => return EffectiveListWaiting
+    _ => ()
+  }
+  if !list_ids.is_empty() {
+    let with_list = combine_contribution_shape(
+      shape,
+      ContributionTransparentList,
+    )
+    match with_list {
+      ContributionFailed(v) => EffectiveListFailed(v)
+      ContributionPending => EffectiveListWaiting
+      ContributionTransparentList =>
+        self.meet_effective_list_ids(list_ids, demand)
+      _ => EffectiveListNotList
+    }
+  } else {
+    EffectiveListNotList
+  }
+}
+
+///|
+fn effective_list_map_choice_result(
+  outcome : EffectiveListOutcome,
+  demand : EffectiveListDemand,
+) -> EffectiveListOutcome {
+  match outcome {
+    EffectiveListChoice(pid) | EffectiveListEquivalent(pid) =>
+      effective_list_mapped_choice_outcome(pid, demand)
+    other => other
+  }
+}
+
+///|
+fn Evaluator::resolve_effective_list_inner(
+  self : Evaluator,
+  id : Int32,
+  demand : EffectiveListDemand,
+) -> EffectiveListOutcome {
+  let head = match self.resolve_constraint_head_at(id, "effective_list") {
+    ConstraintHeadWaiting => return EffectiveListWaiting
+    ConstraintHeadFailed(v) => return EffectiveListFailed(v)
+    ConstraintHeadReady(pid) => pid
+  }
+  if self.plan_unwrap_bindings(head) != id {
+    return self.resolve_effective_list(head, demand~)
+  }
+  match self.plan_nodes[id] {
+    PList(positions) =>
+      EffectiveListReady({ positions, tails: [], open_list: false, })
+    PListTemplate(scope, expr, pkg) => {
+      guard expr is List(elems, tail, open_list, _) else {
+        return EffectiveListNotList
+      }
+      let saved = self.current_pkg_id
+      self.current_pkg_id = pkg
+      let res = self.expand_list_template(scope, elems, tail, open_list)
+      self.current_pkg_id = saved
+      match res {
+        Ok(outcome) =>
+          match outcome {
+            EffectiveListChoice(choice_pid) =>
+              if effective_list_demand_preserves_arms(demand) {
+                outcome
+              } else {
+                self.adjudicate_effective_list_choice(choice_pid, demand)
+              }
+            EffectiveListEquivalent(choice_pid) =>
+              if effective_list_demand_preserves_arms(demand) {
+                EffectiveListChoice(choice_pid)
+              } else {
+                outcome
+              }
+            _ => outcome
+          }
+        Err(v) => EffectiveListFailed(v)
+      }
+    }
+    PListSources(ids) => self.meet_effective_list_ids(ids, demand)
+    PListSlice(target, low_opt, high_opt) =>
+      match
+        self.resolve_effective_list(
+          target,
+          demand=EffectiveListDemandSliceOperand,
+        ) {
+        EffectiveListReady(shape) =>
+          self.slice_effective_list_shape(shape, low_opt, high_opt)
+        EffectiveListChoice(choice_pid) | EffectiveListEquivalent(choice_pid) =>
+          effective_list_map_choice_result(
+            self.map_choice_list_slice_plan(choice_pid, low_opt, high_opt),
+            demand,
+          )
+        EffectiveListNeedChoice(_) =>
+          EffectiveListFailed(
+            bottom_err(Incomplete, "non-concrete slice subject"),
+          )
+        EffectiveListWaiting => EffectiveListWaiting
+        EffectiveListFailed(v) => EffectiveListFailed(v)
+        EffectiveListNotList => EffectiveListNotList
+      }
+    PListClosed(inner) =>
+      match
+        self.resolve_effective_list(
+          inner,
+          demand=EffectiveListDemandSliceOperand,
+        ) {
+        EffectiveListReady(shape) => {
+          let positions : Array[Int32] = []
+          let tails : Array[Int32] = []
+          for pair in [(shape.positions, positions), (shape.tails, tails)] {
+            for term in pair.0 {
+              match self.close_plan(term) {
+                Ok(child) => pair.1.push(child)
+                Err(v) => return EffectiveListFailed(v)
+              }
+            }
+          }
+          EffectiveListReady({ positions, tails, open_list: shape.open_list, })
+        }
+        EffectiveListChoice(choice_pid) | EffectiveListEquivalent(choice_pid) =>
+          effective_list_map_choice_result(
+            self.map_choice_list_closed_plan(choice_pid),
+            demand,
+          )
+        EffectiveListNeedChoice(v) => EffectiveListNeedChoice(v)
+        EffectiveListWaiting => EffectiveListWaiting
+        EffectiveListFailed(v) => EffectiveListFailed(v)
+        EffectiveListNotList => EffectiveListNotList
+      }
+    PProjection(target, path) => {
+      let res = self.resolve_projection(target, path)
+      let resolved = match res {
+        ProjectionSlot(prep, si) => self.projection_slot_term(prep, si)
+        _ => res
+      }
+      match resolved {
+        ProjectionTerms(pid) =>
+          if self.plan_unwrap_bindings(pid) == id {
+            EffectiveListWaiting
+          } else {
+            self.resolve_effective_list(pid, demand~)
+          }
+        ProjectionPending => EffectiveListWaiting
+        ProjectionFailed(v) => EffectiveListFailed(v)
+        ProjectionAbsent | ProjectionUnsupported | ProjectionSlot(_, _) =>
+          EffectiveListNotList
+      }
+    }
+    PValue(List(l), origin, pkg) => {
+      let positions : Array[Int32] = []
+      for v in l.elems {
+        match self.plan_term_for_value(v, origin, pkg) {
+          Err(v) => return EffectiveListFailed(v)
+          Ok(i) => positions.push(i)
+        }
+      }
+      let tails : Array[Int32] = []
+      if l.tail is Some(v) {
+        match self.plan_term_for_value(v, origin, pkg) {
+          Err(v) => return EffectiveListFailed(v)
+          Ok(i) => tails.push(i)
+        }
+      }
+      EffectiveListReady({ positions, tails, open_list: l.tail is Some(_), })
+    }
+    PConflict(errs) => EffectiveListFailed(Bottom(errs))
+    PChoice(_, _) => self.adjudicate_effective_list_choice(id, demand)
+    PHostSlot(_) =>
+      match self.resolve_constraint_head_at(id, "prepare_list") {
+        ConstraintHeadReady(pid) =>
+          if pid == id {
+            EffectiveListWaiting
+          } else {
+            self.resolve_effective_list(pid, demand~)
+          }
+        ConstraintHeadWaiting => EffectiveListWaiting
+        ConstraintHeadFailed(v) => EffectiveListFailed(v)
+      }
+    PCloseArg(_) =>
+      match self.demand_close_term(id) {
+        DemandCloseReady(pid) =>
+          if pid == id {
+            EffectiveListWaiting
+          } else {
+            self.resolve_effective_list(pid, demand~)
+          }
+        DemandCloseWaiting => EffectiveListWaiting
+        DemandCloseFailed(v) => EffectiveListFailed(v)
+      }
+    PStruct(_) =>
+      match self.prepare_plan_instance_roots_typed([id]) {
+        PreparedCheckPending => EffectiveListWaiting
+        PreparedCheckErr(v, _) => EffectiveListFailed(v)
+        PreparedCheckReady(prep) =>
+          if prep.effective_lists_only {
+            match prep.embed_lists.length() {
+              0 => EffectiveListNotList
+              1 => self.resolve_effective_list(prep.embed_lists[0], demand~)
+              _ => self.meet_effective_list_ids(prep.embed_lists, demand)
+            }
+          } else {
+            EffectiveListNotList
+          }
+      }
+    PConjunction(ids) => self.resolve_conjunction_effective_list(ids, demand)
+    PListAndOr(is_and, arg_pid) =>
+      match self.plan_and_or_list_term(is_and, arg_pid) {
+        PlanListOpReady(pid) =>
+          if self.plan_unwrap_bindings(pid) == id {
+            EffectiveListWaiting
+          } else {
+            self.resolve_effective_list(pid, demand~)
+          }
+        PlanListOpEmptyOr =>
+          EffectiveListFailed(
+            bottom_err(ValueConflict, "empty list in call to or"),
+          )
+        PlanListOpWaiting => EffectiveListWaiting
+        PlanListOpNotList =>
+          EffectiveListFailed(
+            bottom_err(InvalidArg, "and() expects a list argument"),
+          )
+        PlanListOpFailed(v) => EffectiveListFailed(v)
+      }
+    _ => EffectiveListNotList
+  }
+}
+
+///|
+#cfg(false)
 fn Evaluator::prepare_list_inner(
   self : Evaluator,
   id : Int32,
@@ -3434,6 +5897,87 @@ fn Evaluator::prepare_list_inner(
       }
     }
     PListSources(ids) => self.meet_list_shapes(ids)
+    PListSlice(target, low_opt, high_opt) => {
+      let result = self.prepare_list(target)
+      guard result is ListShape(shape) else { return result }
+      let len = shape.positions.length()
+      let lo = match low_opt {
+        None => 0
+        Some(pid) =>
+          match self.materialize_plan_outcome(pid) {
+            PlanPending => return ListWaiting
+            PlanReady(v, _) =>
+              match v {
+                Bottom(errs) => return ListFailure(Bottom(errs))
+                Int(n) =>
+                  match bigint_to_nonneg_int(n, len) {
+                    Some(x) => x
+                    None =>
+                      return ListFailure(
+                        bottom_err(
+                          InvalidOp,
+                          "slice lower bound \{n} out of range [0:\{len}]",
+                        ),
+                      )
+                  }
+                _ =>
+                  return ListFailure(
+                    bottom_err(
+                      if is_concrete_value(v) {
+                        InvalidOp
+                      } else {
+                        Incomplete
+                      },
+                      "slice lower bound must be an integer",
+                    ),
+                  )
+              }
+          }
+      }
+      let hi = match high_opt {
+        None => len
+        Some(pid) =>
+          match self.materialize_plan_outcome(pid) {
+            PlanPending => return ListWaiting
+            PlanReady(v, _) =>
+              match v {
+                Bottom(errs) => return ListFailure(Bottom(errs))
+                Int(n) =>
+                  match bigint_to_nonneg_int(n, len) {
+                    Some(x) => x
+                    None =>
+                      return ListFailure(
+                        bottom_err(
+                          InvalidOp,
+                          "slice upper bound \{n} out of range [0:\{len}]",
+                        ),
+                      )
+                  }
+                _ =>
+                  return ListFailure(
+                    bottom_err(
+                      if is_concrete_value(v) {
+                        InvalidOp
+                      } else {
+                        Incomplete
+                      },
+                      "slice upper bound must be an integer",
+                    ),
+                  )
+              }
+          }
+      }
+      if lo > hi {
+        return ListFailure(
+          bottom_err(InvalidOp, "invalid slice bounds [\{lo}:\{hi}]"),
+        )
+      }
+      let positions = []
+      for i in lo..<hi {
+        positions.push(shape.positions[i])
+      }
+      ListShape({ positions, tails: [], open_list: false, })
+    }
     PListClosed(inner) => {
       let result = self.prepare_list(inner)
       guard result is ListShape(shape) else { return result }
@@ -3490,11 +6034,53 @@ fn Evaluator::prepare_list_inner(
         SelectorTargetPending => ListWaiting
         SelectorTargetFailed(v) => ListFailure(v)
       }
+    PHostSlot(_) =>
+      match self.resolve_constraint_head_at(id, "prepare_list") {
+        ConstraintHeadReady(pid) =>
+          if pid == id {
+            ListFailure(
+              bottom_err(Incomplete, "incomplete host projection head"),
+            )
+          } else {
+            self.prepare_list(pid)
+          }
+        ConstraintHeadWaiting => ListWaiting
+        ConstraintHeadFailed(v) => ListFailure(v)
+      }
+    PCloseArg(_) =>
+      match self.demand_close_term(id) {
+        DemandCloseReady(pid) =>
+          if pid == id {
+            ListFailure(
+              bottom_err(Incomplete, "incomplete close argument head"),
+            )
+          } else {
+            self.prepare_list(pid)
+          }
+        DemandCloseWaiting => ListWaiting
+        DemandCloseFailed(v) => ListFailure(v)
+      }
+    PStruct(_) =>
+      match self.prepare_plan_instance_roots_typed([id]) {
+        PreparedCheckPending => ListWaiting
+        PreparedCheckErr(v, _) => ListFailure(v)
+        PreparedCheckReady(prep) =>
+          if prep.effective_lists_only {
+            match prep.embed_lists.length() {
+              0 => NotAListPlan
+              1 => self.prepare_list(prep.embed_lists[0])
+              _ => self.meet_list_shapes(prep.embed_lists)
+            }
+          } else {
+            NotAListPlan
+          }
+      }
     _ => NotAListPlan
   }
 }
 
 ///|
+#cfg(false)
 fn Evaluator::meet_list_shapes(
   self : Evaluator,
   ids : Array[Int32],
@@ -3563,24 +6149,36 @@ fn Evaluator::list_control_source(
   scope : Scope,
   expr : @syntax.Expr,
 ) -> (Value, Array[Int32]?) {
-  match self.plan_term_for_expr(scope, expr) {
+  match self.plan_operand_with_boundary(scope, expr, [], Map([])) {
     Err(v) => return (v, None)
-    Ok(Some(id)) =>
-      match self.prepare_list(id) {
-        ListShape(shape) =>
-          return (
-            List({
-              elems: Array::make(shape.positions.length(), Top),
-              tail: None,
-            }),
-            Some(shape.positions),
-          )
-        ListFailure(v) => return (v, None)
-        ListWaiting => {
+    Ok(Some(op)) =>
+      match self.admit_planned_operand(op, OperandIteration) {
+        OperandWaiting => {
           self.plan_pending = true
           return (bottom_err(CycleError, "list shape pending"), None)
         }
-        NotAListPlan => ()
+        OperandFailed(v) => return (v, None)
+        OperandReady(id) =>
+          match
+            self.resolve_effective_list(id, demand=EffectiveListDemandIteration) {
+            EffectiveListReady(shape) =>
+              return (
+                List({
+                  elems: Array::make(shape.positions.length(), Top),
+                  tail: None,
+                }),
+                Some(shape.positions),
+              )
+            EffectiveListNeedChoice(v) => return (v, None)
+            EffectiveListChoice(_) | EffectiveListEquivalent(_) =>
+              return (bottom_err(Incomplete, "unresolved disjunction"), None)
+            EffectiveListWaiting => {
+              self.plan_pending = true
+              return (bottom_err(CycleError, "list shape pending"), None)
+            }
+            EffectiveListFailed(v) => return (v, None)
+            EffectiveListNotList => ()
+          }
       }
     Ok(None) => ()
   }
@@ -3592,9 +6190,11 @@ fn Evaluator::materialize_plan_list(
   self : Evaluator,
   shape : PreparedList,
   owner~ : FieldGroup? = None,
+  host~ : HostBinding? = None,
 ) -> PlanOutcome {
   let frame : ListForceFrame = {
     owner,
+    host,
     shape,
     active: Map([]),
     ready: Map([]),
@@ -3608,6 +6208,7 @@ fn Evaluator::materialize_plan_list(
 ///|
 priv struct ListForceFrame {
   owner : FieldGroup?
+  host : HostBinding?
   shape : PreparedList
   active : Map[Int32, PlanSupportFrame]
   ready : Map[Int32, Value]
@@ -3632,7 +6233,10 @@ fn Evaluator::force_list_position(
   let support : PlanSupportFrame = { ctx_id: 0, root: i, value: [Top], }
   frame.active.set(i, support)
   self.plan_support_stack.push(support)
-  let result = self.materialize_plan_outcome(frame.shape.positions[i])
+  let result = self.materialize_plan_outcome(
+    frame.shape.positions[i],
+    host=frame.host,
+  )
   ignore(self.plan_support_stack.pop())
   frame.active.remove(i)
   if result is PlanReady(v, _) && !v.is_bottom() {
@@ -3669,7 +6273,7 @@ fn Evaluator::force_list_contents(
             }
             let seg = i.to_string()
             for err in verrs {
-              errs.push(err.with_prefix(seg))
+              errs.push(self.prefix_eval_failure_error(err, seg))
             }
           }
           _ => ()
@@ -3881,6 +6485,38 @@ fn plan_shadow_has(shadow : Array[String], name : String) -> Bool {
 /// Collects field-slot dependencies of an entry expression, following lexical
 /// lets/aliases inside the current plan scopes. Every visited AST node and
 /// scope step is charged to the evaluator budget.
+fn Evaluator::collect_target_is_owner_slot(
+  self : Evaluator,
+  scope : Scope,
+  target : @syntax.Expr,
+  shadow : Array[String],
+  slot_index : Map[String, Int32],
+  plan_scope_ids : Map[Int32, Bool],
+  owner_slot : Int32,
+) -> Result[Bool, Value] {
+  match unwrap_plan_parens(target) {
+    Ident(name, Regular, _) if !plan_shadow_has(shadow, name) =>
+      match self.resolve_binding_identity(scope, name, Regular) {
+        Err(v) => Err(v)
+        Ok(PureFieldBinding(owner, _)) =>
+          if !plan_scope_ids.contains(owner.id) {
+            Ok(false)
+          } else {
+            match
+              slot_index.get(
+                field_key_cache_key(FieldKey::new(Regular, name, 0)),
+              ) {
+              Some(si) => Ok(si == owner_slot)
+              None => Ok(false)
+            }
+          }
+        Ok(PureOtherBinding) | Ok(PureMissingBinding) => Ok(false)
+      }
+    _ => Ok(false)
+  }
+}
+
+///|
 fn Evaluator::collect_plan_dep_slots(
   self : Evaluator,
   scope : Scope,
@@ -3888,6 +6524,8 @@ fn Evaluator::collect_plan_dep_slots(
   slot_index : Map[String, Int32],
   plan_scope_ids : Map[Int32, Bool],
   out : Map[Int32, Bool],
+  host~ : HostBinding? = None,
+  owner_slot~ : Int32 = -1,
 ) -> Result[Unit, Value] {
   let stack : Array[PlanDepWork] = [{ scope, expr, shadow: [], }]
   let visited : Map[String, Bool] = Map([])
@@ -4133,10 +6771,75 @@ fn Evaluator::collect_plan_dep_slots(
           None => ()
         }
       }
-      Selector(target, _, _) =>
-        stack.push({ scope: item.scope, expr: target, shadow: item.shadow, })
+      Selector(target, label, _) => {
+        let key : FieldKey = match label {
+          Ident(sel_name, sel_kind) =>
+            FieldKey::new(sel_kind, sel_name, self.current_pkg_id)
+          StringLit(sel_name) =>
+            FieldKey::new(Regular, sel_name, self.current_pkg_id)
+        }
+        match
+          self.add_host_projection_dep(
+            item.scope,
+            target,
+            key,
+            item.shadow,
+            out,
+            host~,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
+        }
+        let target_self = match
+          self.collect_target_is_owner_slot(
+            item.scope,
+            target,
+            item.shadow,
+            slot_index,
+            plan_scope_ids,
+            owner_slot,
+          ) {
+          Err(v) => return Err(v)
+          Ok(flag) => flag
+        }
+        if !target_self {
+          stack.push({ scope: item.scope, expr: target, shadow: item.shadow, })
+        }
+      }
       Index(target, index, _) => {
-        stack.push({ scope: item.scope, expr: target, shadow: item.shadow, })
+        match unwrap_plan_parens(index) {
+          String(field_name, _) => {
+            let key = FieldKey::new(Regular, field_name, self.current_pkg_id)
+            match
+              self.add_host_projection_dep(
+                item.scope,
+                target,
+                key,
+                item.shadow,
+                out,
+                host~,
+              ) {
+              Err(v) => return Err(v)
+              Ok(_) => ()
+            }
+          }
+          _ => ()
+        }
+        let target_self = match
+          self.collect_target_is_owner_slot(
+            item.scope,
+            target,
+            item.shadow,
+            slot_index,
+            plan_scope_ids,
+            owner_slot,
+          ) {
+          Err(v) => return Err(v)
+          Ok(flag) => flag
+        }
+        if !target_self {
+          stack.push({ scope: item.scope, expr: target, shadow: item.shadow, })
+        }
         stack.push({ scope: item.scope, expr: index, shadow: item.shadow, })
       }
       Slice(target, low, high, _) => {
@@ -4173,6 +6876,7 @@ fn Evaluator::build_plan_context(
   slot_groups : Array[FieldGroup],
   slot_index : Map[String, Int32],
   plan_scope_ids : Map[Int32, Bool],
+  host~ : HostBinding? = None,
 ) -> Result[Int32, Value] {
   let n = slot_groups.length()
   if n == 0 {
@@ -4222,6 +6926,20 @@ fn Evaluator::build_plan_context(
               ) {
               Err(v) => return Err(v)
               Ok(t) => t
+            }
+            let target = match target {
+              Some(_) => target
+              None =>
+                match
+                  self.host_slot_for_direct_projection(
+                    entry.scope,
+                    operand,
+                    [],
+                    host~,
+                  ) {
+                  Err(v) => return Err(v)
+                  Ok(t) => t
+                }
             }
             match target {
               Some(ti) if slot_groups[ti].constraint != Optional =>
@@ -4437,7 +7155,13 @@ fn Evaluator::build_plan_context(
       if !skip_deps {
         match
           self.collect_plan_dep_slots(
-            pscope, pexpr, slot_index, plan_scope_ids, dep_slots,
+            pscope,
+            pexpr,
+            slot_index,
+            plan_scope_ids,
+            dep_slots,
+            host~,
+            owner_slot=m,
           ) {
           Err(v) => return Err(v)
           Ok(_) => ()
@@ -4802,6 +7526,7 @@ fn Evaluator::plan_attempt_component(
   ctx_id : Int32,
   root : Int32,
   ref_span : @syntax.Span?,
+  host~ : HostBinding? = None,
 ) -> Bool {
   let _ = ref_span
   let ctx = self.plan_contexts[ctx_id - 1]
@@ -4818,7 +7543,7 @@ fn Evaluator::plan_attempt_component(
   self.plan_support_stack.push(frame)
   let pid = ctx.comp_plan[root]
   let outcome = if pid >= 0 {
-    self.materialize_plan_outcome(pid)
+    self.materialize_plan_outcome(pid, host~)
   } else {
     PlanReady(Top, self.new_scope(None))
   }
@@ -4846,6 +7571,7 @@ fn Evaluator::eval_plan_scc(
   ctx_id : Int32,
   scc_idx : Int32,
   ref_span : @syntax.Span?,
+  host~ : HostBinding? = None,
 ) -> Unit {
   let ctx = self.plan_contexts[ctx_id - 1]
   if ctx.scc_status[scc_idx] != 0 {
@@ -4857,7 +7583,7 @@ fn Evaluator::eval_plan_scc(
     if roots.length() == 1 {
       let root = roots[0]
       if ctx.comp_status[root] != 2 &&
-        !self.plan_attempt_component(ctx_id, root, ref_span) {
+        !self.plan_attempt_component(ctx_id, root, ref_span, host~) {
         let name = ctx.groups[ctx.comp_members[root][0]].name
         let err = bottom_err(
           CycleError,
@@ -4911,7 +7637,7 @@ fn Evaluator::eval_plan_scc(
         Ok(id) => id
       }
       if pid >= 0 {
-        match self.materialize_plan_outcome(pid) {
+        match self.materialize_plan_outcome(pid, host~) {
           PlanPending => ()
           PlanReady(v, _) => {
             match v {
@@ -4955,7 +7681,7 @@ fn Evaluator::eval_plan_scc(
         }
         Ok(_) => ()
       }
-      if self.plan_attempt_component(ctx_id, r, ref_span) {
+      if self.plan_attempt_component(ctx_id, r, ref_span, host~) {
         progress = true
         match ctx.comp_val[r] {
           Bottom(errs) if has_resource_limit_error(errs) => {
@@ -5005,6 +7731,7 @@ fn Evaluator::resolve_plan_component_body(
   ctx_id : Int32,
   root : Int32,
   ref_span : @syntax.Span?,
+  host~ : HostBinding? = None,
 ) -> PlanOutcome {
   let ctx = self.plan_contexts[ctx_id - 1]
   if ctx.comp_status[root] == 2 {
@@ -5023,7 +7750,7 @@ fn Evaluator::resolve_plan_component_body(
   let scc = ctx.scc_of_root[root]
   if scc >= 0 {
     if ctx.scc_status[scc] == 0 {
-      self.eval_plan_scc(ctx_id, scc, ref_span)
+      self.eval_plan_scc(ctx_id, scc, ref_span, host~)
     }
     let ctx2 = self.plan_contexts[ctx_id - 1]
     if ctx2.comp_status[root] == 2 {
@@ -5034,7 +7761,7 @@ fn Evaluator::resolve_plan_component_body(
     }
     return PlanPending
   }
-  if self.plan_attempt_component(ctx_id, root, ref_span) {
+  if self.plan_attempt_component(ctx_id, root, ref_span, host~) {
     let ctx2 = self.plan_contexts[ctx_id - 1]
     return PlanReady(ctx2.comp_val[root], self.new_scope(None))
   }
@@ -5047,6 +7774,7 @@ fn Evaluator::eval_plan_direct_slot(
   ctx_id : Int32,
   si : Int32,
   ref_span : @syntax.Span?,
+  host~ : HostBinding? = None,
 ) -> Value {
   let ctx = self.plan_contexts[ctx_id - 1]
   let root = ctx.comp_root[si]
@@ -5069,7 +7797,7 @@ fn Evaluator::eval_plan_direct_slot(
     self.plan_pending = true
     return Top
   }
-  match self.resolve_plan_component_body(ctx_id, root, ref_span) {
+  match self.resolve_plan_component_body(ctx_id, root, ref_span, host~) {
     PlanReady(v, _) => v
     PlanPending => {
       self.plan_pending = true
@@ -5153,13 +7881,31 @@ fn Evaluator::collect_plan_parts_flagged(
       | PListTemplate(_, _, _)
       | PListSources(_)
       | PListClosed(_)
+      | PListSlice(_, _, _)
       | PExpr(_, _)
       | PExprClose(_, _)
       | PTop
       | PConflict(_)
       | PProjection(_, _)
       | PChoice(_, _)
-      | PCloseArg(_) => ()
+      | PCloseArg(_)
+      | PListAndOr(_, _) => ()
+      PHostSlot(_) =>
+        match self.resolve_constraint_head(pid) {
+          ConstraintHeadReady(pid2) =>
+            if pid2 != pid {
+              stack.push((pid2, uc))
+            } else {
+              return Err(
+                bottom_err(Incomplete, "incomplete host projection head"),
+              )
+            }
+          ConstraintHeadWaiting =>
+            return Err(
+              bottom_err(Incomplete, "incomplete host projection head"),
+            )
+          ConstraintHeadFailed(v) => return Err(v)
+        }
       PBinding(inner, _) => stack.push((inner, uc))
     }
   }
@@ -5352,14 +8098,16 @@ fn Evaluator::expand_plan_struct_scope(
 fn Evaluator::materialize_plan_outcome(
   self : Evaluator,
   plan_id : Int32,
+  host~ : HostBinding? = None,
 ) -> PlanOutcome {
-  self.materialize_candidate_result(plan_id).outcome
+  self.materialize_candidate_result(plan_id, host~).outcome
 }
 
 ///|
 fn Evaluator::materialize_candidate_result(
   self : Evaluator,
   plan_id : Int32,
+  host~ : HostBinding? = None,
 ) -> PlanEvalResult {
   match self.budget.consume_step() {
     Err(e) =>
@@ -5376,7 +8124,7 @@ fn Evaluator::materialize_candidate_result(
     Ok(_) => ()
   }
   self.plan_eval_depth += 1
-  let res = self.materialize_plan_inner_result(plan_id)
+  let res = self.materialize_plan_inner_result(plan_id, host~)
   self.plan_eval_depth -= 1
   self.budget.leave_depth()
   res
@@ -5409,24 +8157,57 @@ fn Evaluator::materialize_plan_with_scope(
 fn Evaluator::materialize_plan_inner_result(
   self : Evaluator,
   plan_id : Int32,
+  host~ : HostBinding? = None,
 ) -> PlanEvalResult {
   match self.plan_nodes[plan_id] {
     PTop => return plan_eval_plain(PlanReady(Top, self.new_scope(None)))
-    PConflict(errs) =>
+    PConflict(errs) => {
+      for err in errs {
+        if self.lookup_eval_failure(err) is None {
+          let (cause, origin_operand) = eval_fallback_cause(err)
+          ignore(self.record_error_failure(err, cause, origin_operand?))
+        }
+      }
       return plan_eval_plain(PlanReady(Bottom(errs), self.new_scope(None)))
+    }
     PValue(v, _, _) =>
       return plan_eval_plain(PlanReady(v, self.new_scope(None)))
     PChoice(arms, had_default) =>
       return plan_eval_plain(
-        self.materialize_plan_choice_node(plan_id, arms, had_default),
+        self.materialize_plan_choice_node(plan_id, arms, had_default, host~),
       )
     PCloseArg(arg_plan) =>
-      return plan_eval_plain(self.materialize_close_argument_plan(arg_plan))
+      return plan_eval_plain(
+        self.materialize_close_argument_plan(arg_plan, host~),
+      )
+    PListAndOr(is_and, arg_pid) =>
+      return plan_eval_plain(
+        match self.plan_and_or_list_term(is_and, arg_pid) {
+          PlanListOpReady(pid) => self.materialize_plan_outcome(pid, host~)
+          PlanListOpWaiting => PlanPending
+          PlanListOpEmptyOr =>
+            PlanReady(
+              bottom_err(ValueConflict, "empty list in call to or"),
+              self.new_scope(None),
+            )
+          PlanListOpNotList =>
+            PlanReady(
+              bottom_err(InvalidArg, "and() expects a list argument"),
+              self.new_scope(None),
+            )
+          PlanListOpFailed(v) => PlanReady(v, self.new_scope(None))
+        },
+      )
     PSelectedHost(roots, path) =>
-      return self.materialize_selected_host_roots(roots, path)
-    PBinding(inner, _) => return self.materialize_candidate_result(inner)
+      return self.materialize_selected_host_roots(roots, path, host~)
+    PBinding(inner, _) => return self.materialize_candidate_result(inner, host~)
     PProjection(target, path) =>
-      return plan_eval_plain(self.materialize_projection(target, path))
+      return plan_eval_plain(self.materialize_projection(target, path, host~))
+    PHostSlot(slot_ref) =>
+      return match self.materialize_host_slot(slot_ref) {
+        PlanReady(v, scope) => plan_eval_plain(PlanReady(v, scope))
+        PlanPending => plan_eval_plain(PlanPending)
+      }
     PExpr(scope, expr) => {
       let prev_pending = self.plan_pending
       self.plan_pending = false
@@ -5454,13 +8235,25 @@ fn Evaluator::materialize_plan_inner_result(
       }
       return plan_eval_plain(PlanReady(finalized, self.new_scope(None)))
     }
-    PList(_) | PListTemplate(_, _, _) | PListSources(_) | PListClosed(_) =>
+    PList(_)
+    | PListTemplate(_, _, _)
+    | PListSources(_)
+    | PListClosed(_)
+    | PListSlice(_, _, _) =>
       return plan_eval_plain(
-        match self.prepare_list(plan_id) {
-          ListShape(shape) => self.materialize_plan_list(shape)
-          ListWaiting => PlanPending
-          ListFailure(v) => PlanReady(v, self.new_scope(None))
-          NotAListPlan =>
+        match
+          self.resolve_effective_list(
+            plan_id,
+            demand=EffectiveListDemandFinalValue,
+          ) {
+          EffectiveListReady(shape) => self.materialize_plan_list(shape, host~)
+          EffectiveListChoice(choice_pid)
+          | EffectiveListEquivalent(choice_pid) =>
+            self.materialize_plan_outcome(choice_pid, host~)
+          EffectiveListNeedChoice(v) => PlanReady(v, self.new_scope(None))
+          EffectiveListWaiting => PlanPending
+          EffectiveListFailed(v) => PlanReady(v, self.new_scope(None))
+          EffectiveListNotList =>
             PlanReady(
               bottom_err(InvalidOp, "invalid list contributor"),
               self.new_scope(None),
@@ -5468,25 +8261,98 @@ fn Evaluator::materialize_plan_inner_result(
         },
       )
     PConjunction(ids) =>
-      match self.plan_is_struct_like(plan_id) {
-        Err(v) => return plan_eval_plain(PlanReady(v, self.new_scope(None)))
-        Ok(true) => ()
-        Ok(false) =>
-          return plan_eval_plain(self.materialize_plan_mixed_conjunction(ids))
-      }
+      return self.materialize_plan_mixed_conjunction_result(ids, host~)
     _ => ()
   }
-  self.materialize_struct_result([plan_id])
+  self.materialize_struct_result([plan_id], host~)
 }
 
 ///|
-fn Evaluator::materialize_plan_mixed_conjunction(
+fn plan_value_brief(v : Value) -> String {
+  match v {
+    Null => "null"
+    Bool(b) => if b { "true" } else { "false" }
+    Int(n) => n.to_string()
+    Float(d) => d.format_cue()
+    String(s) => format_cue_string_lit(s)
+    Bytes(bs) => format_cue_bytes_lit(bs)
+    List(l) => {
+      let buf = StringBuilder()
+      buf.write_char('[')
+      for i, elem in l.elems {
+        if i > 0 {
+          buf.write_string(", ")
+        }
+        buf.write_string(plan_value_brief(elem))
+      }
+      buf.write_char(']')
+      buf.to_string()
+    }
+    Struct(sv) =>
+      if sv.fields.is_empty() {
+        if sv.allow_ellipsis {
+          "{...}"
+        } else {
+          "{}"
+        }
+      } else {
+        "{...}"
+      }
+    _ => value_kind_name(v)
+  }
+}
+
+///|
+fn plan_value_nonstruct_mismatch_atom(v : Value) -> Bool {
+  match v {
+    List(_)
+    | Int(_)
+    | Float(_)
+    | String(_)
+    | Bytes(_)
+    | Bool(_)
+    | Null
+    | NumKind(_)
+    | BoolKind
+    | StringKind(_, _)
+    | BytesKind(_)
+    | Disjunction(_) => true
+    _ => false
+  }
+}
+
+///|
+fn Evaluator::combine_mixed_conjunction_values(
+  self : Evaluator,
+  a : Value,
+  a_explicit_struct : Bool,
+  b : Value,
+  b_explicit_struct : Bool,
+) -> Value {
+  match (a, b) {
+    (Struct(_), _) if a_explicit_struct && plan_value_nonstruct_mismatch_atom(b) =>
+      bottom_err(
+        ValueConflict,
+        "conflicting values \{plan_value_brief(b)} and \{plan_value_brief(a)} (mismatched types \{value_kind_name(b)} and struct)",
+      )
+    (_, Struct(_)) if b_explicit_struct && plan_value_nonstruct_mismatch_atom(a) =>
+      bottom_err(
+        ValueConflict,
+        "conflicting values \{plan_value_brief(a)} and \{plan_value_brief(b)} (mismatched types \{value_kind_name(a)} and struct)",
+      )
+    _ => self.unify_with_deferred(a, b)
+  }
+}
+
+///|
+fn Evaluator::materialize_plan_mixed_conjunction_result(
   self : Evaluator,
   ids : Array[Int32],
-) -> PlanOutcome {
-  let flat_ids : Array[Int32] = []
+  host~ : HostBinding? = None,
+) -> PlanEvalResult {
+  let mut flat_ids : Array[Int32] = []
   match self.flatten_plan_conjunction_ids(ids, flat_ids) {
-    Err(v) => return PlanReady(v, self.new_scope(None))
+    Err(v) => return plan_eval_plain(PlanReady(v, self.new_scope(None)))
     Ok(_) => ()
   }
   let mut has_close_arg = false
@@ -5504,14 +8370,15 @@ fn Evaluator::materialize_plan_mixed_conjunction(
       match self.plan_nodes[cur] {
         PCloseArg(_) =>
           match self.demand_close_term(cur) {
-            DemandCloseWaiting => return PlanPending
+            DemandCloseWaiting => return plan_eval_plain(PlanPending)
             DemandCloseFailed(v) =>
               match v {
                 Bottom(errs) if has_resource_limit_error(errs) =>
-                  return PlanReady(v, self.new_scope(None))
+                  return plan_eval_plain(PlanReady(v, self.new_scope(None)))
                 _ =>
                   match self.close_failure_plan(v) {
-                    Err(e) => return PlanReady(e, self.new_scope(None))
+                    Err(e) =>
+                      return plan_eval_plain(PlanReady(e, self.new_scope(None)))
                     Ok(cid) => {
                       next_ids.push(cid)
                       close_changed = true
@@ -5528,71 +8395,424 @@ fn Evaluator::materialize_plan_mixed_conjunction(
     }
     if close_changed {
       match self.normalize_meet(next_ids) {
-        Err(v) => return PlanReady(v, self.new_scope(None))
-        Ok(npid) => return self.materialize_plan_outcome(npid)
+        Err(v) => return plan_eval_plain(PlanReady(v, self.new_scope(None)))
+        Ok(npid) =>
+          return plan_eval_plain(self.materialize_plan_outcome(npid, host~))
       }
     }
   }
-  let struct_ids : Array[Int32] = []
-  let mut work_items : Array[Int32] = []
-  let mut inserted_struct = false
+  let resolved_flat : Array[Int32] = []
+  let mut head_replaced = false
   for id in flat_ids {
-    match self.plan_is_struct_like(id) {
-      Err(v) => return PlanReady(v, self.new_scope(None))
-      Ok(true) => {
-        struct_ids.push(id)
-        if !inserted_struct {
-          inserted_struct = true
-          work_items.push(-1)
+    match self.resolve_constraint_head(id) {
+      ConstraintHeadReady(pid) => {
+        if pid != id {
+          head_replaced = true
         }
+        resolved_flat.push(pid)
       }
-      Ok(false) => work_items.push(id)
+      ConstraintHeadWaiting => return plan_eval_plain(PlanPending)
+      ConstraintHeadFailed(v) =>
+        return plan_eval_plain(PlanReady(v, self.new_scope(None)))
     }
   }
-  let mut acc : Value = Top
+  if head_replaced {
+    match self.normalize_meet(resolved_flat) {
+      Err(v) => return plan_eval_plain(PlanReady(v, self.new_scope(None)))
+      Ok(npid) =>
+        return plan_eval_plain(self.materialize_plan_outcome(npid, host~))
+    }
+  }
+  flat_ids = resolved_flat
+  let projection_flat : Array[Int32] = []
+  let mut projection_replaced = false
+  for id in flat_ids {
+    let cur_id = self.plan_unwrap_bindings(id)
+    match self.plan_nodes[cur_id] {
+      PProjection(target, path) =>
+        match self.resolve_projection(target, path) {
+          ProjectionTerms(pid) => {
+            if pid != id {
+              projection_replaced = true
+            }
+            projection_flat.push(pid)
+          }
+          ProjectionSlot(prep, si) =>
+            match self.projection_slot_term(prep, si) {
+              ProjectionTerms(pid) => {
+                projection_replaced = true
+                projection_flat.push(pid)
+              }
+              ProjectionPending => return plan_eval_plain(PlanPending)
+              ProjectionFailed(v) =>
+                return plan_eval_plain(PlanReady(v, self.new_scope(None)))
+              ProjectionAbsent =>
+                return plan_eval_plain(
+                  PlanReady(
+                    bottom_err(UndefinedRef, "projected field not found"),
+                    self.new_scope(None),
+                  ),
+                )
+              ProjectionUnsupported | ProjectionSlot(_, _) =>
+                projection_flat.push(id)
+            }
+          ProjectionPending => return plan_eval_plain(PlanPending)
+          ProjectionFailed(v) =>
+            return plan_eval_plain(PlanReady(v, self.new_scope(None)))
+          ProjectionAbsent =>
+            return plan_eval_plain(
+              PlanReady(
+                bottom_err(UndefinedRef, "projected field not found"),
+                self.new_scope(None),
+              ),
+            )
+          ProjectionUnsupported => projection_flat.push(id)
+        }
+      _ => projection_flat.push(id)
+    }
+  }
+  if projection_replaced {
+    match self.normalize_meet(projection_flat) {
+      Err(v) => return plan_eval_plain(PlanReady(v, self.new_scope(None)))
+      Ok(npid) =>
+        return plan_eval_plain(self.materialize_plan_outcome(npid, host~))
+    }
+  }
+  flat_ids = projection_flat
+  let replay_ids = flat_ids.copy()
+  let mut has_choice = false
+  for id in flat_ids {
+    let cur = self.plan_unwrap_bindings(id)
+    match self.plan_nodes[cur] {
+      PChoice(_, _) => has_choice = true
+      _ => ()
+    }
+  }
+  if has_choice {
+    match self.normalize_meet(flat_ids) {
+      Err(v) => return plan_eval_plain(PlanReady(v, self.new_scope(None)))
+      Ok(npid) =>
+        return plan_eval_plain(self.materialize_plan_outcome(npid, host~))
+    }
+  }
+  let structural_ids : Array[Int32] = []
+  let mut explicit_struct_roots = false
+  for id in flat_ids {
+    let cur = self.plan_unwrap_bindings(id)
+    match self.plan_nodes[cur] {
+      PStruct(_) | PValue(Struct(_), _, _) => {
+        structural_ids.push(cur)
+        explicit_struct_roots = true
+      }
+      PClosed(_, _) | PShallowClosed(_, _) => structural_ids.push(cur)
+      _ => ()
+    }
+  }
+  let fork_roots = if structural_ids.is_empty() {
+    replay_ids.copy()
+  } else {
+    structural_ids
+  }
+  let saved_sel = self.plan_choice_selection
+  let saved_req = self.plan_choice_request
+  self.plan_choice_request = None
+  let prep_res = self.prepare_plan_instance_roots_typed(flat_ids, host~)
+  let req = self.plan_choice_request
+  self.plan_choice_request = None
+  match req {
+    Some(r) => {
+      let resource_failure = match prep_res {
+        PreparedCheckErr(v, _) =>
+          match v {
+            Bottom(errs) => has_resource_limit_error(errs)
+            _ => false
+          }
+        _ => false
+      }
+      if !resource_failure {
+        let fork_res = self.materialize_plan_struct_choice_fork_result(
+          fork_roots,
+          r,
+          host~,
+          replay_ids=Some(replay_ids),
+        )
+        self.plan_choice_selection = saved_sel
+        self.plan_choice_request = saved_req
+        return fork_res
+      }
+    }
+    None => ()
+  }
+  let prep = match prep_res {
+    PreparedCheckPending => {
+      self.plan_choice_selection = saved_sel
+      self.plan_choice_request = saved_req
+      return plan_eval_plain(PlanPending)
+    }
+    PreparedCheckErr(v, scope) => {
+      self.plan_choice_selection = saved_sel
+      self.plan_choice_request = saved_req
+      return plan_eval_plain(PlanReady(v, scope))
+    }
+    PreparedCheckReady(prep) => prep
+  }
+  let struct_present = !prep.effective_lists_only &&
+    !prep.inert_conditional_struct
+  let list_terms : Array[Int32] = []
+  if prep.effective_lists_only {
+    for term in prep.embed_lists {
+      if !list_terms.contains(term) {
+        list_terms.push(term)
+      }
+    }
+  }
+  let other_terms : Array[Int32] = []
+  for id in flat_ids {
+    let cur = self.plan_unwrap_bindings(id)
+    match self.plan_nodes[cur] {
+      PList(_)
+      | PListTemplate(_, _, _)
+      | PListSources(_)
+      | PListClosed(_)
+      | PListSlice(_, _, _)
+      | PValue(List(_), _, _) =>
+        if !list_terms.contains(cur) {
+          list_terms.push(cur)
+        }
+      PStruct(_)
+      | PValue(Struct(_), _, _)
+      | PClosed(_, _)
+      | PShallowClosed(_, _)
+      | PConjunction(_)
+      | PTop
+      | PChoice(_, _) => ()
+      PConflict(errs) =>
+        return plan_eval_plain(PlanReady(Bottom(errs), self.new_scope(None)))
+      _ => other_terms.push(cur)
+    }
+  }
+  if struct_present && !list_terms.is_empty() {
+    self.plan_choice_selection = saved_sel
+    self.plan_choice_request = saved_req
+    return plan_eval_plain(
+      PlanReady(
+        bottom_err(
+          ValueConflict,
+          "conflicting values (mismatched types list and struct)",
+        ),
+        self.new_scope(None),
+      ),
+    )
+  }
+  let list_plan : Int32? = if list_terms.is_empty() {
+    None
+  } else if list_terms.length() == 1 {
+    Some(list_terms[0])
+  } else {
+    match self.alloc_plan(PListSources(list_terms)) {
+      Err(v) => {
+        self.plan_choice_selection = saved_sel
+        self.plan_choice_request = saved_req
+        return plan_eval_plain(PlanReady(v, self.new_scope(None)))
+      }
+      Ok(id) => Some(id)
+    }
+  }
   let mut out_scope = self.new_scope(None)
-  let mut progress = true
-  while work_items.length() > 0 && progress {
-    progress = false
-    let next_items : Array[Int32] = []
-    for item in work_items {
-      if item == -1 {
-        match self.materialize_plan_struct_roots(struct_ids) {
-          PlanPending => next_items.push(-1)
-          PlanReady(sv, sscope) => {
-            progress = true
-            acc = self.unify_with_deferred(acc, sv)
-            out_scope = sscope
-            self.plan_record_support(sv)
-            match acc {
-              Bottom(errs) if !has_incomplete_error(errs) =>
-                return PlanReady(acc, out_scope)
-              _ => ()
+  let mut acc : Value = Top
+  let mut acc_explicit = false
+  let mut have_acc = false
+  let mut pending_struct = struct_present
+  let mut pending_list = match list_plan {
+    Some(_) => true
+    None => false
+  }
+  let other_pending : Array[Bool] = Array::make(other_terms.length(), true)
+  let mut loop_changed = true
+  while loop_changed {
+    loop_changed = false
+    if pending_struct {
+      let outcome = self.force_prepared_instance(prep)
+      match self.plan_choice_request {
+        Some(r) => {
+          self.plan_choice_request = None
+          let fork_res = self.materialize_plan_struct_choice_fork_result(
+            fork_roots,
+            r,
+            host~,
+            replay_ids=Some(replay_ids),
+          )
+          self.plan_choice_selection = saved_sel
+          self.plan_choice_request = saved_req
+          return fork_res
+        }
+        None => ()
+      }
+      match outcome {
+        PlanPending => ()
+        PlanReady(v, scope) => {
+          pending_struct = false
+          loop_changed = true
+          out_scope = scope
+          if !have_acc {
+            have_acc = true
+            acc = v
+            acc_explicit = explicit_struct_roots
+          } else {
+            let next = self.combine_mixed_conjunction_values(
+              acc, acc_explicit, v, explicit_struct_roots,
+            )
+            acc_explicit = match next {
+              Struct(_) => acc_explicit || explicit_struct_roots
+              _ => false
+            }
+            acc = next
+          }
+          if !v.is_bottom() {
+            self.plan_record_support(v)
+          }
+          match acc {
+            Bottom(errs) if !has_incomplete_error(errs) => {
+              self.plan_choice_selection = saved_sel
+              self.plan_choice_request = saved_req
+              return plan_eval_plain(PlanReady(acc, out_scope))
+            }
+            _ => ()
+          }
+        }
+      }
+    }
+    if pending_list {
+      match list_plan {
+        Some(lp) => {
+          let list_outcome = if prep.effective_lists_only {
+            self.with_prep_host_env(prep, fn() {
+              self.materialize_plan_outcome(lp, host~)
+            })
+          } else {
+            self.materialize_plan_outcome(lp, host~)
+          }
+          match self.plan_choice_request {
+            Some(r) => {
+              self.plan_choice_request = None
+              let fork_res = self.materialize_plan_struct_choice_fork_result(
+                fork_roots,
+                r,
+                host~,
+                replay_ids=Some(replay_ids),
+              )
+              self.plan_choice_selection = saved_sel
+              self.plan_choice_request = saved_req
+              return fork_res
+            }
+            None => ()
+          }
+          match list_outcome {
+            PlanPending => ()
+            PlanReady(v, scope) => {
+              pending_list = false
+              loop_changed = true
+              out_scope = scope
+              if !have_acc {
+                have_acc = true
+                acc = v
+                acc_explicit = false
+              } else {
+                let next = self.combine_mixed_conjunction_values(
+                  acc, acc_explicit, v, false,
+                )
+                acc_explicit = match next {
+                  Struct(_) => acc_explicit
+                  _ => false
+                }
+                acc = next
+              }
+              if !v.is_bottom() {
+                self.plan_record_support(v)
+              }
+              match acc {
+                Bottom(errs) if !has_incomplete_error(errs) => {
+                  self.plan_choice_selection = saved_sel
+                  self.plan_choice_request = saved_req
+                  return plan_eval_plain(PlanReady(acc, out_scope))
+                }
+                _ => ()
+              }
             }
           }
         }
-      } else {
-        match self.materialize_plan_outcome(item) {
-          PlanPending => next_items.push(item)
-          PlanReady(v, _) => {
-            progress = true
-            acc = self.unify_with_deferred(acc, v)
-            self.plan_record_support(v)
+        None => pending_list = false
+      }
+    }
+    for i in 0..<other_terms.length() {
+      if other_pending[i] {
+        let outcome = self.materialize_plan_outcome(other_terms[i], host~)
+        match self.plan_choice_request {
+          Some(r) => {
+            self.plan_choice_request = None
+            let fork_res = self.materialize_plan_struct_choice_fork_result(
+              fork_roots,
+              r,
+              host~,
+              replay_ids=Some(replay_ids),
+            )
+            self.plan_choice_selection = saved_sel
+            self.plan_choice_request = saved_req
+            return fork_res
+          }
+          None => ()
+        }
+        match outcome {
+          PlanPending => ()
+          PlanReady(v, scope) => {
+            other_pending[i] = false
+            loop_changed = true
+            out_scope = scope
+            if !have_acc {
+              have_acc = true
+              acc = v
+              acc_explicit = false
+            } else {
+              let next = self.combine_mixed_conjunction_values(
+                acc, acc_explicit, v, false,
+              )
+              acc_explicit = match next {
+                Struct(_) => acc_explicit
+                _ => false
+              }
+              acc = next
+            }
+            if !v.is_bottom() {
+              self.plan_record_support(v)
+            }
             match acc {
-              Bottom(errs) if !has_incomplete_error(errs) =>
-                return PlanReady(acc, out_scope)
+              Bottom(errs) if !has_incomplete_error(errs) => {
+                self.plan_choice_selection = saved_sel
+                self.plan_choice_request = saved_req
+                return plan_eval_plain(PlanReady(acc, out_scope))
+              }
               _ => ()
             }
           }
         }
       }
     }
-    work_items = next_items
   }
-  if work_items.length() > 0 {
-    return PlanPending
+  self.plan_choice_selection = saved_sel
+  self.plan_choice_request = saved_req
+  let mut any_pending = pending_struct || pending_list
+  for flag in other_pending {
+    if flag {
+      any_pending = true
+    }
   }
-  PlanReady(acc, out_scope)
+  if any_pending {
+    return plan_eval_plain(PlanPending)
+  }
+  if !have_acc {
+    return plan_eval_plain(PlanReady(Top, out_scope))
+  }
+  plan_eval_plain(PlanReady(acc, out_scope))
 }
 
 ///|
@@ -5601,6 +8821,8 @@ priv struct PreparedInstance {
   slot_groups : Array[FieldGroup]
   slot_owner_scopes : Array[Scope]
   slot_index : Map[String, Int32]
+  slot_evidence : Array[SlotEvidence]
+  plan_scope_ids : Map[Int32, Bool]
   result_scope : Scope
   scope_pkgs : Map[Int32, Int32]
   closed_rules : Array[AllowedSet]
@@ -5609,7 +8831,17 @@ priv struct PreparedInstance {
   raw_patterns : Array[RawPattern]
   value_deferred_ids : Array[Int32]
   embed_values : Array[Value]
+  embed_lists : Array[Int32]
+  effective_lists_only : Bool
+  scalar_only : Bool
+  inert_conditional_struct : Bool
+  allow_ellipsis : Bool
   ctx_id : Int32
+  host_binding : HostBinding?
+  host_view_generation : Int32
+  host_selection_identity : String
+  host_potential_fields : Array[String]
+  host_dynamic_sources : Bool
 }
 
 ///|
@@ -5619,12 +8851,110 @@ priv enum PreparedOutcome {
 }
 
 ///|
-fn Evaluator::prepare_plan_instance_roots(
+priv enum PreparedCheckOutcome {
+  PreparedCheckReady(PreparedInstance)
+  PreparedCheckPending
+  PreparedCheckErr(Value, Scope)
+}
+
+///|
+priv enum ListEmbedResolution {
+  ListEmbedPending
+  ListEmbedTerm(Int32)
+  ListEmbedValue
+}
+
+///|
+fn Evaluator::resolve_prepared_embed_list_desc(
+  self : Evaluator,
+  view : PlanSourceView,
+  spec : SourceSpec,
+  ld : PlanEmbedListDesc,
+  embed_values : Array[Value],
+) -> Result[ListEmbedResolution, Value] {
+  let target_spec = match self.find_plan_source_spec(view, ld.desc.spec_key) {
+    Some(sp) => sp
+    None => spec
+  }
+  let saved_sel = self.plan_choice_selection
+  let extra_sel = if target_spec.participant >= 0 &&
+    target_spec.participant < view.participant_selections.length() {
+    view.participant_selections[target_spec.participant]
+  } else {
+    []
+  }
+  if !extra_sel.is_empty() {
+    self.plan_choice_selection = plan_apply_selection_pairs(
+      saved_sel, extra_sel,
+    )
+  }
+  let base_scope = match self.find_plan_source_spec(view, ld.desc.spec_key) {
+    Some(sp) => sp.scope
+    None => spec.scope
+  }
+  let res : Result[ListEmbedResolution, Value] = match
+    self.resolve_plan_embed_descriptor(view, base_scope, ld.desc) {
+    Err(v) => Err(v)
+    Ok(resolved) =>
+      match resolved {
+        PlanEmbedResTerm(term) =>
+          match
+            self.resolve_effective_list(term, demand=EffectiveListDemandEmbed) {
+            EffectiveListReady(_)
+            | EffectiveListChoice(_)
+            | EffectiveListEquivalent(_) => Ok(ListEmbedTerm(term))
+            EffectiveListNeedChoice(v) => Err(v)
+            EffectiveListWaiting => Ok(ListEmbedPending)
+            EffectiveListFailed(v) => Err(v)
+            EffectiveListNotList =>
+              match
+                self.select_plan_embed_term_choices(
+                  term,
+                  plan_embed_choice_key(ld.desc),
+                  0,
+                ) {
+                Err(v) => Err(v)
+                Ok(picked) =>
+                  match self.materialize_plan_outcome(picked) {
+                    PlanPending => Ok(ListEmbedPending)
+                    PlanReady(v, _) =>
+                      match v {
+                        Bottom(_) => Err(v)
+                        _ => {
+                          embed_values.push(v)
+                          Ok(ListEmbedValue)
+                        }
+                      }
+                  }
+              }
+          }
+        PlanEmbedResScalar(v) =>
+          match v {
+            Bottom(_) => Err(v)
+            _ => {
+              embed_values.push(v)
+              Ok(ListEmbedValue)
+            }
+          }
+        PlanEmbedResPending => Ok(ListEmbedPending)
+        PlanEmbedResFailed(v) => Err(v)
+        PlanEmbedResUnsupported =>
+          Err(bottom_err(Incomplete, "incomplete host projection head"))
+      }
+  }
+  self.plan_choice_selection = saved_sel
+  res
+}
+
+///|
+fn Evaluator::prepare_plan_instance_roots_typed(
   self : Evaluator,
   root_ids : Array[Int32],
-) -> PreparedOutcome {
+  view_out? : Ref[PlanSourceView?],
+  host~ : HostBinding? = None,
+) -> PreparedCheckOutcome {
   let parts = match self.collect_plan_instance_parts(root_ids) {
-    Err(v) => return PreparedErr(v, self.new_scope(None))
+    Err(v) => return PreparedCheckErr(v, self.new_scope(None))
     Ok(p) => p
   }
   let (participants, closed_pids, boundaries, participant_selections) = parts
@@ -5639,18 +8969,28 @@ fn Evaluator::prepare_plan_instance_roots(
     }
   }
   if !static_errs.is_empty() {
-    return PreparedErr(
+    self.tag_static_errors(static_errs)
+    return PreparedCheckErr(
       Bottom(dedup_sorted_errors(static_errs)),
       self.new_scope(None),
     )
   }
   let solution = match
-    self.solve_plan_sources(participants, closed_pids, participant_selections) {
-    Err(v) => return PreparedErr(v, self.new_scope(None))
+    self.solve_plan_sources(
+      participants,
+      closed_pids,
+      participant_selections,
+      host~,
+    ) {
+    Err(v) => return PreparedCheckErr(v, self.new_scope(None))
     Ok(s) => s
   }
+  match view_out {
+    Some(dest) => dest.val = Some(solution.view)
+    None => ()
+  }
   if !solution.errors.is_empty() {
-    return PreparedErr(
+    return PreparedCheckErr(
       Bottom(dedup_sorted_errors(solution.errors)),
       self.new_scope(None),
     )
@@ -5663,7 +9003,7 @@ fn Evaluator::prepare_plan_instance_roots(
       solution.results,
       participant_selections,
     ) {
-    Err(v) => return PreparedErr(v, self.new_scope(None))
+    Err(v) => return PreparedCheckErr(v, self.new_scope(None))
     Ok(r) => r
   }
   for rule in solution.view.value_closed_rules {
@@ -5671,8 +9011,71 @@ fn Evaluator::prepare_plan_instance_roots(
       closed_rules.push(rule)
     }
   }
+  let view = solution.view
+  let participant_count = participants.length()
+  let shapes : Array[ContributionShape] = view.participant_shapes.copy()
+  while shapes.length() < participant_count {
+    shapes.push(ContributionNoContribution)
+  }
+  let boundary_count = view.struct_boundaries.length()
+  let boundary_produced : Array[ContributionShape] = Array::make(
+    boundary_count,
+    ContributionNoContribution,
+  )
+  for bi, rec in view.struct_boundaries {
+    boundary_produced[bi] = rec.produced
+  }
+  let mut any_pending = false
+  for spec in view.sources {
+    let pidx = spec.participant
+    match solution.results.get(spec.key) {
+      Some(r) => {
+        if r.pending {
+          any_pending = true
+        }
+        let rshape = if r.pending { ContributionPending } else { r.shape }
+        if spec.boundary >= 0 && spec.boundary < boundary_count {
+          boundary_produced[spec.boundary] = combine_contribution_shape(
+            boundary_produced[spec.boundary],
+            rshape,
+          )
+        } else if pidx >= 0 && pidx < participant_count {
+          shapes[pidx] = combine_contribution_shape(shapes[pidx], rshape)
+        }
+      }
+      None => any_pending = true
+    }
+  }
+  if boundary_count > 0 {
+    let mut bi = boundary_count
+    while bi > 0 {
+      bi -= 1
+      let rec = view.struct_boundaries[bi]
+      let fin = finalize_struct_boundary(rec.facts, boundary_produced[bi])
+      if rec.parent >= 0 && rec.parent < boundary_count {
+        boundary_produced[rec.parent] = combine_contribution_shape(
+          boundary_produced[rec.parent],
+          fin,
+        )
+      } else if rec.participant >= 0 && rec.participant < participant_count {
+        shapes[rec.participant] = combine_contribution_shape(
+          shapes[rec.participant],
+          fin,
+        )
+      }
+    }
+  }
+  for pi in 0..<participant_count {
+    if pi < view.participant_list_terms.length() &&
+      !view.participant_list_terms[pi].is_empty() {
+      shapes[pi] = combine_contribution_shape(
+        shapes[pi],
+        ContributionTransparentList,
+      )
+    }
+  }
   let embed_values : Array[Value] = []
-  for spec in solution.view.sources {
+  for spec in view.sources {
     match solution.results.get(spec.key) {
       Some(r) =>
         for v in r.embed_values {
@@ -5681,11 +9084,154 @@ fn Evaluator::prepare_plan_instance_roots(
       None => ()
     }
   }
-  let view = solution.view
+  let embed_lists_resolved : Array[Int32] = []
+  for pi in 0..<participant_count {
+    if pi < view.participant_list_terms.length() {
+      for term in view.participant_list_terms[pi] {
+        if !embed_lists_resolved.contains(term) {
+          embed_lists_resolved.push(term)
+        }
+      }
+    }
+  }
+  let participant_lists_resolved : Array[Array[Int32]] = []
+  for _ in 0..<participant_count {
+    participant_lists_resolved.push([])
+  }
+  let list_collect = self.with_host_view_env(host, view, HostCollecting, fn() {
+    for spec in view.sources {
+      match solution.results.get(spec.key) {
+        Some(r) =>
+          for ld in r.embed_lists {
+            match
+              self.resolve_prepared_embed_list_desc(
+                view, spec, ld, embed_values,
+              ) {
+              Err(v) => return Err(v)
+              Ok(ListEmbedPending) => return Ok(true)
+              Ok(ListEmbedTerm(term)) => {
+                embed_lists_resolved.push(term)
+                if spec.participant >= 0 && spec.participant < participant_count {
+                  participant_lists_resolved[spec.participant].push(term)
+                }
+              }
+              Ok(ListEmbedValue) => ()
+            }
+          }
+        None => ()
+      }
+    }
+    Ok(false)
+  })
+  match list_collect {
+    Err(v) => return PreparedCheckErr(v, self.new_scope(None))
+    Ok(true) => return PreparedCheckPending
+    Ok(false) => ()
+  }
+  for pi in 0..<participant_count {
+    if !participant_lists_resolved[pi].is_empty() {
+      shapes[pi] = combine_contribution_shape(
+        shapes[pi],
+        ContributionTransparentList,
+      )
+    }
+  }
+  let mut allow_ellipsis = false
+  for flag in view.ellipsis_flags {
+    if flag {
+      allow_ellipsis = true
+    }
+  }
+  for pid in participants {
+    match self.plan_nodes[pid] {
+      PStruct(node) =>
+        if plan_struct_decls_have_ellipsis(node.decls) {
+          allow_ellipsis = true
+        }
+      PValue(v, _, _) =>
+        if plan_value_allows_ellipsis(v) {
+          allow_ellipsis = true
+        }
+      _ => ()
+    }
+  }
+  for v in embed_values {
+    if plan_value_allows_ellipsis(v) {
+      allow_ellipsis = true
+    }
+  }
+  let eff_allow_ellipsis = allow_ellipsis && closed_rules.is_empty()
+  let mut combined : ContributionShape = ContributionNoContribution
+  for pi in 0..<participant_count {
+    combined = combine_contribution_shape(combined, shapes[pi])
+  }
+  if !closed_rules.is_empty() {
+    combined = combine_contribution_shape(combined, ContributionExplicitStruct)
+  }
+  if !embed_lists_resolved.is_empty() && participant_count == 0 {
+    combined = combine_contribution_shape(combined, ContributionTransparentList)
+  }
+  if any_pending {
+    return PreparedCheckPending
+  }
+  match combined {
+    ContributionPending => return PreparedCheckPending
+    ContributionFailed(v) => return PreparedCheckErr(v, self.new_scope(None))
+    _ => ()
+  }
+  let effective_lists_only = match combined {
+    ContributionTransparentList => !embed_lists_resolved.is_empty()
+    _ => false
+  }
+  let inert_conditional_struct = match combined {
+    ContributionNoContribution => true
+    _ => false
+  }
+  let scalar_only = match combined {
+    ContributionScalarContribution => true
+    _ => false
+  }
+  let (host_potential_fields, host_dynamic_sources) = plan_view_potential_field_info(
+    view,
+  )
   let result_scope = self.new_scope(None)
   for group in view.slot_groups {
     result_scope.fields.push(group)
     add_lexical_field(result_scope, group.kind, group.name)
+  }
+  let mut bound_host_frame : HostFrame? = None
+  let mut saved_host_env : HostSlotEnv? = None
+  let mut saved_host_prep : PreparedInstance? = None
+  let mut final_env : HostSlotEnv? = None
+  match host {
+    Some(binding) =>
+      match self.find_host_frame_by_binding(binding) {
+        Some(fr) => {
+          bound_host_frame = Some(fr)
+          saved_host_env = fr.env
+          saved_host_prep = fr.prep
+          let gen = self.next_host_view_generation
+          self.next_host_view_generation += 1
+          let env : HostSlotEnv = {
+            binding,
+            view_generation: gen,
+            slot_groups: view.slot_groups,
+            slot_owner_scopes: view.slot_owner_scopes,
+            slot_index: view.slot_index,
+            phase: HostBuildingContext,
+            selection_identity: self.host_selection_identity(),
+            ctx_id: 0,
+            potential_fields: host_potential_fields,
+            dynamic_sources: host_dynamic_sources,
+            dynamic_keys: Map([]),
+          }
+          fr.env = Some(env)
+          fr.prep = None
+          final_env = Some(env)
+        }
+        None => ()
+      }
+    None => ()
   }
   let id = self.next_plan_instance_id
   self.next_plan_instance_id += 1
@@ -5695,17 +9241,52 @@ fn Evaluator::prepare_plan_instance_roots(
     view.slot_groups,
     view.slot_index,
     view.plan_scope_ids,
+    host~,
   )
   self.plan_active_instance_id = prev_active
   let ctx_id = match ctx_result {
-    Err(v) => return PreparedErr(v, result_scope)
+    Err(v) => {
+      match bound_host_frame {
+        Some(fr) => {
+          fr.env = saved_host_env
+          fr.prep = saved_host_prep
+        }
+        None => ()
+      }
+      return PreparedCheckErr(v, result_scope)
+    }
     Ok(cid) => cid
   }
-  PreparedReady({
+  let mut host_generation = 0
+  let mut host_selection = ""
+  match final_env {
+    Some(env) => {
+      let ready_env : HostSlotEnv = {
+        binding: env.binding,
+        view_generation: env.view_generation,
+        slot_groups: env.slot_groups,
+        slot_owner_scopes: env.slot_owner_scopes,
+        slot_index: env.slot_index,
+        phase: HostReady,
+        selection_identity: env.selection_identity,
+        ctx_id,
+        potential_fields: env.potential_fields,
+        dynamic_sources: env.dynamic_sources,
+        dynamic_keys: env.dynamic_keys,
+      }
+      final_env = Some(ready_env)
+      host_generation = ready_env.view_generation
+      host_selection = ready_env.selection_identity
+    }
+    None => ()
+  }
+  let prep : PreparedInstance = {
     id,
     slot_groups: view.slot_groups,
     slot_owner_scopes: view.slot_owner_scopes,
     slot_index: view.slot_index,
+    slot_evidence: view.slot_evidence,
+    plan_scope_ids: view.plan_scope_ids.copy(),
     result_scope,
     scope_pkgs: view.scope_pkgs.copy(),
     closed_rules,
@@ -5714,12 +9295,132 @@ fn Evaluator::prepare_plan_instance_roots(
     raw_patterns: solution.raw_patterns,
     value_deferred_ids: view.value_deferred_ids.copy(),
     embed_values,
+    embed_lists: if effective_lists_only {
+      embed_lists_resolved
+    } else {
+      []
+    },
+    effective_lists_only,
+    scalar_only,
+    inert_conditional_struct,
+    allow_ellipsis: eff_allow_ellipsis,
     ctx_id,
-  })
+    host_binding: host,
+    host_view_generation: host_generation,
+    host_selection_identity: host_selection,
+    host_potential_fields,
+    host_dynamic_sources,
+  }
+  match bound_host_frame {
+    Some(fr) => {
+      match final_env {
+        Some(env) => fr.env = Some(env)
+        None => ()
+      }
+      fr.prep = Some(prep)
+    }
+    None => ()
+  }
+  PreparedCheckReady(prep)
+}
+
+///|
+#warnings("-unused_value")
+fn Evaluator::prepare_plan_instance_roots(
+  self : Evaluator,
+  root_ids : Array[Int32],
+  host~ : HostBinding? = None,
+) -> PreparedOutcome {
+  let outcome = match self.prepare_plan_instance_roots_typed(root_ids, host~) {
+    PreparedCheckReady(prep) => PreparedReady(prep)
+    PreparedCheckErr(v, scope) => PreparedErr(v, scope)
+    PreparedCheckPending =>
+      PreparedErr(
+        bottom_err(Incomplete, "incomplete host projection head"),
+        self.new_scope(None),
+      )
+  }
+  match outcome {
+    PreparedReady(prep) => {
+      let _ = prep.id
+      outcome
+    }
+    PreparedErr(v, scope) => {
+      let _ = scope.id
+      PreparedErr(v, scope)
+    }
+  }
+}
+
+///|
+fn Evaluator::with_prep_host_env(
+  self : Evaluator,
+  prep : PreparedInstance,
+  f : () -> PlanOutcome,
+) -> PlanOutcome {
+  match prep.host_binding {
+    Some(binding) => {
+      let mut active = false
+      match self.find_host_frame_by_binding(binding) {
+        Some(frame) =>
+          match frame.env {
+            Some(env) =>
+              if env.view_generation == prep.host_view_generation &&
+                env.selection_identity == prep.host_selection_identity &&
+                env.ctx_id == prep.ctx_id {
+                match frame.prep {
+                  Some(active_prep) if active_prep.id == prep.id =>
+                    active = true
+                  _ => ()
+                }
+              }
+            None => ()
+          }
+        None => ()
+      }
+      if active {
+        f()
+      } else {
+        let temp_env : HostSlotEnv = {
+          binding,
+          view_generation: prep.host_view_generation,
+          slot_groups: prep.slot_groups,
+          slot_owner_scopes: prep.slot_owner_scopes,
+          slot_index: prep.slot_index,
+          phase: HostReady,
+          selection_identity: prep.host_selection_identity,
+          ctx_id: prep.ctx_id,
+          potential_fields: prep.host_potential_fields,
+          dynamic_sources: prep.host_dynamic_sources,
+          dynamic_keys: Map([]),
+        }
+        self.host_frames.push({
+          binding,
+          env: Some(temp_env),
+          prep: Some(prep),
+        })
+        let res = f()
+        ignore(self.host_frames.pop())
+        res
+      }
+    }
+    None => f()
+  }
 }
 
 ///|
 fn Evaluator::force_prepared_slot(
+  self : Evaluator,
+  prep : PreparedInstance,
+  si : Int32,
+) -> PlanOutcome {
+  self.with_prep_host_env(prep, fn() {
+    self.force_prepared_slot_inner(prep, si)
+  })
+}
+
+///|
+fn Evaluator::force_prepared_slot_inner(
   self : Evaluator,
   prep : PreparedInstance,
   si : Int32,
@@ -5735,7 +9436,12 @@ fn Evaluator::force_prepared_slot(
   let group = prep.slot_groups[si]
   if group.constraint == Optional {
     return PlanReady(
-      bottom_err(UndefinedRef, "optional field `\{group.name}` is not present"),
+      self.eval_bottom_failure(
+        AbsentOptionalRead,
+        UndefinedRef,
+        "optional field `\{group.name}` is not present",
+        origin_slot=group.name,
+      ),
       prep.result_scope,
     )
   }
@@ -5753,6 +9459,16 @@ fn Evaluator::force_prepared_slot(
 
 ///|
 fn Evaluator::force_prepared_instance(
+  self : Evaluator,
+  prep : PreparedInstance,
+) -> PlanOutcome {
+  self.with_prep_host_env(prep, fn() {
+    self.force_prepared_instance_inner(prep)
+  })
+}
+
+///|
+fn Evaluator::force_prepared_instance_inner(
   self : Evaluator,
   prep : PreparedInstance,
 ) -> PlanOutcome {
@@ -5853,14 +9569,16 @@ fn Evaluator::force_prepared_instance(
     prep.raw_patterns,
     self,
     prep.closed_rules,
-    false,
+    prep.allow_ellipsis,
     deferred_ids,
   )
   let merged = match merged0 {
     Struct(s) => self.expand_deferred_on_struct(s)
     _ => merged0
   }
-  let mut final_value = if !prep.patterns.is_empty() {
+  let mut final_value = if prep.scalar_only {
+    Top
+  } else if !prep.patterns.is_empty() {
     match merged {
       Struct(s) => {
         let combined : Array[PatternConstraint] = prep.patterns.copy()
@@ -5878,10 +9596,13 @@ fn Evaluator::force_prepared_instance(
     merged
   }
   if !prep.embed_values.is_empty() {
-    let has_local_shape = !local_fields.is_empty() ||
-      !prep.patterns.is_empty() ||
-      !prep.raw_patterns.is_empty() ||
-      !prep.closed_rules.is_empty()
+    let has_local_shape = !prep.scalar_only &&
+      (
+        !local_fields.is_empty() ||
+        !prep.patterns.is_empty() ||
+        !prep.raw_patterns.is_empty() ||
+        !prep.closed_rules.is_empty()
+      )
     let mut acc : Value = if has_local_shape { final_value } else { Top }
     for v in prep.embed_values {
       match self.budget.consume_step() {
@@ -5905,28 +9626,82 @@ fn Evaluator::force_prepared_instance(
 }
 
 ///|
-fn Evaluator::materialize_plan_struct_roots(
+priv enum StructRootsRaw {
+  StructRootsRawEval(PlanOutcome)
+  StructRootsRawLists(PreparedInstance, Array[Int32])
+  StructRootsRawTop(PlanOutcome)
+}
+
+///|
+fn Evaluator::prepare_force_struct_roots_raw(
   self : Evaluator,
   root_ids : Array[Int32],
+  host~ : HostBinding? = None,
+) -> StructRootsRaw {
+  match self.prepare_plan_instance_roots_typed(root_ids, host~) {
+    PreparedCheckPending => StructRootsRawEval(PlanPending)
+    PreparedCheckErr(v, scope) => StructRootsRawEval(PlanReady(v, scope))
+    PreparedCheckReady(prep) =>
+      if prep.effective_lists_only {
+        StructRootsRawLists(prep, prep.embed_lists)
+      } else {
+        let outcome = self.force_prepared_instance(prep)
+        if prep.inert_conditional_struct {
+          StructRootsRawTop(outcome)
+        } else {
+          StructRootsRawEval(outcome)
+        }
+      }
+  }
+}
+
+///|
+fn Evaluator::materialize_effective_list_roots(
+  self : Evaluator,
+  list_ids : Array[Int32],
+  host~ : HostBinding? = None,
 ) -> PlanOutcome {
-  self.materialize_struct_result(root_ids).outcome
+  let combined = match self.normalize_meet(list_ids) {
+    Err(v) => return PlanReady(v, self.new_scope(None))
+    Ok(id) => id
+  }
+  match
+    self.resolve_effective_list(combined, demand=EffectiveListDemandFinalValue) {
+    EffectiveListReady(shape) => self.materialize_plan_list(shape, host~)
+    EffectiveListChoice(choice_pid) | EffectiveListEquivalent(choice_pid) =>
+      self.materialize_plan_outcome(choice_pid, host~)
+    EffectiveListNeedChoice(v) => PlanReady(v, self.new_scope(None))
+    EffectiveListWaiting => PlanPending
+    EffectiveListFailed(v) => PlanReady(v, self.new_scope(None))
+    EffectiveListNotList =>
+      PlanReady(
+        bottom_err(InvalidOp, "invalid effective list embed"),
+        self.new_scope(None),
+      )
+  }
 }
 
 ///|
 fn Evaluator::materialize_struct_result(
   self : Evaluator,
   root_ids : Array[Int32],
+  host~ : HostBinding? = None,
 ) -> PlanEvalResult {
-  self.materialize_struct_result_impl(root_ids, None)
+  self.materialize_struct_result_impl(root_ids, None, host~)
 }
 
 ///|
 fn Evaluator::materialize_struct_probe_result(
   self : Evaluator,
   root_ids : Array[Int32],
+  host~ : HostBinding? = None,
 ) -> (PlanEvalResult, Bool) {
   let fork_flag : Ref[Bool] = { val: false, }
-  let res = self.materialize_struct_result_impl(root_ids, Some(fork_flag))
+  let res = self.materialize_struct_result_impl(
+    root_ids,
+    Some(fork_flag),
+    host~,
+  )
   (res, fork_flag.val)
 }
 
@@ -5935,6 +9710,7 @@ fn Evaluator::materialize_struct_result_impl(
   self : Evaluator,
   root_ids : Array[Int32],
   fork_flag : Ref[Bool]?,
+  host~ : HostBinding? = None,
 ) -> PlanEvalResult {
   match self.budget.enter_depth() {
     Err(e) =>
@@ -5946,40 +9722,36 @@ fn Evaluator::materialize_struct_result_impl(
   let saved_selection = self.plan_choice_selection
   let saved_request = self.plan_choice_request
   self.plan_choice_request = None
-  let outcome = match self.prepare_plan_instance_roots(root_ids) {
-    PreparedErr(v, scope) => PlanReady(v, scope)
-    PreparedReady(prep) => self.force_prepared_instance(prep)
-  }
+  let raw = self.prepare_force_struct_roots_raw(root_ids, host~)
   let req = self.plan_choice_request
   self.plan_choice_request = None
-  let result = match outcome {
-    PlanReady(v, scope) =>
+  let resource_failure = match raw {
+    StructRootsRawEval(PlanReady(v, _)) | StructRootsRawTop(PlanReady(v, _)) =>
       match v {
-        Bottom(errs) if has_resource_limit_error(errs) =>
-          plan_eval_plain(PlanReady(Bottom(errs), scope))
-        _ =>
-          match req {
-            Some(r) => {
-              match fork_flag {
-                Some(flag) => flag.val = true
-                None => ()
-              }
-              self.materialize_plan_struct_choice_fork_result(root_ids, r)
-            }
-            None => plan_eval_plain(PlanReady(v, scope))
-          }
+        Bottom(errs) => has_resource_limit_error(errs)
+        _ => false
       }
-    PlanPending =>
-      match req {
-        Some(r) => {
-          match fork_flag {
-            Some(flag) => flag.val = true
-            None => ()
-          }
-          self.materialize_plan_struct_choice_fork_result(root_ids, r)
-        }
-        None => plan_eval_plain(PlanPending)
+    _ => false
+  }
+  let result = match (req, raw) {
+    (Some(r), _) if !resource_failure => {
+      match fork_flag {
+        Some(flag) => flag.val = true
+        None => ()
       }
+      self.materialize_plan_struct_choice_fork_result(root_ids, r, host~)
+    }
+    (_, StructRootsRawEval(PlanReady(v, scope)))
+    | (_, StructRootsRawTop(PlanReady(v, scope))) =>
+      plan_eval_plain(PlanReady(v, scope))
+    (_, StructRootsRawEval(PlanPending))
+    | (_, StructRootsRawTop(PlanPending)) => plan_eval_plain(PlanPending)
+    (_, StructRootsRawLists(prep, lists)) =>
+      plan_eval_plain(
+        self.with_prep_host_env(prep, fn() {
+          self.materialize_effective_list_roots(lists, host~)
+        }),
+      )
   }
   self.plan_choice_selection = saved_selection
   self.plan_choice_request = saved_request
@@ -6183,7 +9955,13 @@ fn plan_expr_is_pure_value(expr : @syntax.Expr) -> Bool {
 }
 
 ///|
-fn Evaluator::try_plan_field_group(self : Evaluator, fg : FieldGroup) -> Value? {
+fn Evaluator::try_plan_field_group(
+  self : Evaluator,
+  owner_scope : Scope,
+  fg : FieldGroup,
+  host~ : HostBinding? = None,
+) -> Value? {
+  let _ = owner_scope
   if fg.entries.is_empty() || fg.constraint != Normal {
     return None
   }
@@ -6195,6 +9973,14 @@ fn Evaluator::try_plan_field_group(self : Evaluator, fg : FieldGroup) -> Value? 
             return None
           }
         List(_, _, _, _) => ()
+        Slice(_, _, _, _) => ()
+        Index(_, _, _) => ()
+        Call(callee, args, _) if args.length() == 1 &&
+          plan_callee_is_and(callee) &&
+          !is_bound_in_scope(fg.entries[0].scope, "and", Regular) => ()
+        Call(callee, args, _) if args.length() == 1 &&
+          plan_callee_is_or(callee) &&
+          !is_bound_in_scope(fg.entries[0].scope, "or", Regular) => ()
         Binary(And, _, _, _) if fg.kind == Regular &&
           !fg.entries[0].scope.close_field_values => ()
         Binary(Or, _, _, _) => ()
@@ -6244,14 +10030,23 @@ fn Evaluator::try_plan_field_group(self : Evaluator, fg : FieldGroup) -> Value? 
     combined
   }
   let outcome = match self.plan_nodes[self.plan_unwrap_bindings(root)] {
-    PList(_) | PListTemplate(_, _, _) | PListSources(_) | PListClosed(_) =>
-      match self.prepare_list(root) {
-        ListShape(shape) => self.materialize_plan_list(shape, owner=Some(fg))
-        ListFailure(v) => return Some(v)
-        ListWaiting => PlanPending
-        NotAListPlan => return None
+    PList(_)
+    | PListTemplate(_, _, _)
+    | PListSources(_)
+    | PListClosed(_)
+    | PListSlice(_, _, _) =>
+      match
+        self.resolve_effective_list(root, demand=EffectiveListDemandFinalValue) {
+        EffectiveListReady(shape) =>
+          self.materialize_plan_list(shape, owner=Some(fg), host~)
+        EffectiveListChoice(choice_pid) | EffectiveListEquivalent(choice_pid) =>
+          self.materialize_plan_outcome(choice_pid, host~)
+        EffectiveListNeedChoice(v) => return Some(v)
+        EffectiveListFailed(v) => return Some(v)
+        EffectiveListWaiting => PlanPending
+        EffectiveListNotList => return None
       }
-    _ => self.materialize_plan_outcome(root)
+    _ => self.materialize_plan_outcome(root, host~)
   }
   match outcome {
     PlanReady(value, _) => Some(value)
@@ -6283,6 +10078,7 @@ priv enum PlanIterSelector {
 ///|
 priv struct PlanScopeSourceStep {
   bindings : Array[(String, Value)]
+  iteration_bindings : Array[(String, String)]
   source_expr : @syntax.Expr
   selector : PlanIterSelector
   value_name : String
@@ -6321,6 +10117,7 @@ priv struct PlanListProjectionRef {
   steps : Array[PlanScopeStep]
   parent_depth : Int32
   path : Array[PlanEmbedPathSeg]
+  recipes : Array[EmbedOperandRecipe?]
   elem_index : Int32
   owner_pkg : Int32
   under_closed : Bool
@@ -6369,6 +10166,7 @@ priv struct PlanBodyScope {
   parent : PlanBodyParent
   static_fields : Array[PlanBodyField]
   lets : Array[(String, @syntax.Expr)]
+  binding_context : BodyBindingContext?
 }
 
 ///|
@@ -6392,6 +10190,7 @@ priv struct PlanYieldGroup {
 priv struct PlanActiveClosed {
   mut any : Bool
   mut pending : Bool
+  mut yielded : Bool
   rules : Array[Array[String]]
   rule_patterns : Array[Array[Value]]
   rule_owners : Array[String]
@@ -6403,6 +10202,7 @@ priv struct PlanActiveClosed {
 priv struct SourceSpec {
   key : String
   participant : Int32
+  boundary : Int32
   owner_pkg : Int32
   under_closed : Bool
   scope : Scope
@@ -6432,6 +10232,14 @@ priv struct PlanResolvedFieldMeta {
 }
 
 ///|
+priv struct EmbedOperandRecipe {
+  original_operand : @syntax.Expr
+  boundary : PlanResultBoundary
+  demand : OperandDemand
+  span : @syntax.Span?
+}
+
+///|
 priv enum PlanEmbedPathSeg {
   PlanEmbedPathField(FieldKey)
   PlanEmbedPathIndex(Int32)
@@ -6445,6 +10253,7 @@ priv struct PlanEmbedParsed {
   steps : Array[PlanScopeStep]
   steps_parent_depth : Int32
   path : Array[PlanEmbedPathSeg]
+  recipes : Array[EmbedOperandRecipe?]
   closes : Array[Int32]
 }
 
@@ -6456,6 +10265,7 @@ priv struct PlanEmbedSourceDesc {
   steps_parent_depth : Int32
   expr : @syntax.Expr
   path : Array[PlanEmbedPathSeg]
+  recipes : Array[EmbedOperandRecipe?]
   closes : Array[Int32]
   owner_pkg : Int32
   under_closed : Bool
@@ -6465,6 +10275,15 @@ priv struct PlanEmbedSourceDesc {
   fallback_origin : FieldValueOrigin
   resolved_fields : Array[PlanResolvedFieldMeta]
   closed : Bool
+}
+
+///|
+priv struct PlanEmbedListDesc {
+  desc : PlanEmbedSourceDesc
+  selection_identity : String
+  yield_owner_id : String
+  yield_group_id : String
+  parent_yield : String
 }
 
 ///|
@@ -6482,10 +10301,224 @@ priv struct PlanValueContribution {
 }
 
 ///|
+priv enum SlotContributionOrigin {
+  StaticDeclaration
+  ActiveYield
+  DynamicLabel
+  PatternContribution
+  EmbeddedContribution
+  ExternalContribution
+}
+
+///|
+priv struct SlotContributionEvidence {
+  field_key : FieldKey
+  source_key : String
+  spec_key : String
+  entry_index : Int32
+  origin : SlotContributionOrigin
+  declared_constraint : @syntax.FieldConstraint
+  effective_constraint : @syntax.FieldConstraint
+  dynamic_key : Bool
+  pattern_generated : Bool
+}
+
+///|
+priv struct SlotEvidence {
+  contributions : Array[SlotContributionEvidence]
+}
+
+///|
+priv enum ContributionShape {
+  ContributionNoContribution
+  ContributionExplicitStruct
+  ContributionTransparentList
+  ContributionScalarContribution
+  ContributionOtherConstraint
+  ContributionPending
+  ContributionFailed(Value)
+}
+
+///|
+fn contribution_shape_tag(shape : ContributionShape) -> String {
+  match shape {
+    ContributionNoContribution => "none"
+    ContributionExplicitStruct => "struct"
+    ContributionTransparentList => "list"
+    ContributionScalarContribution => "scalar"
+    ContributionOtherConstraint => "other"
+    ContributionPending => "pending"
+    ContributionFailed(_) => "failed"
+  }
+}
+
+///|
+priv enum StructBoundaryRole {
+  StructExpression
+  ComprehensionYield
+}
+
+///|
+priv struct StructBoundaryFacts {
+  role : StructBoundaryRole
+  has_regular_field : Bool
+  has_required_field : Bool
+  has_optional_field : Bool
+  has_ellipsis : Bool
+  has_pattern : Bool
+  has_embed_source : Bool
+  has_comprehension_source : Bool
+  syntactically_empty : Bool
+}
+
+///|
+fn collect_struct_boundary_facts(
+  decls : Array[@syntax.Decl],
+  role : StructBoundaryRole,
+) -> StructBoundaryFacts {
+  let mut has_regular_field = false
+  let mut has_required_field = false
+  let mut has_optional_field = false
+  let mut has_ellipsis = false
+  let mut has_pattern = false
+  let mut has_embed_source = false
+  let mut has_comprehension_source = false
+  for decl in decls {
+    match decl {
+      Field(labels, value, attrs, span) =>
+        if !labels.is_empty() {
+          let (first, _rhs) = desugar_chained_field(labels, value, attrs, span)
+          match first.label {
+            Ident(_, kind, _) =>
+              match first.constraint {
+                Optional => has_optional_field = true
+                Required => if kind == Regular { has_required_field = true }
+                Normal => if kind == Regular { has_regular_field = true }
+              }
+            StringLit(_, _) =>
+              match first.constraint {
+                Optional => has_optional_field = true
+                Required => has_required_field = true
+                Normal => has_regular_field = true
+              }
+            DynamicExpr(_, _) | DynamicInterp(_, _) => ()
+            Pattern(_, _, _) => has_pattern = true
+          }
+        }
+      Embed(_, _, _) => has_embed_source = true
+      Comprehension(_, _, _) => has_comprehension_source = true
+      Ellipsis(_) => has_ellipsis = true
+      Let(_, _, _) | Attribute(_) => ()
+    }
+  }
+  {
+    role,
+    has_regular_field,
+    has_required_field,
+    has_optional_field,
+    has_ellipsis,
+    has_pattern,
+    has_embed_source,
+    has_comprehension_source,
+    syntactically_empty: decls.is_empty(),
+  }
+}
+
+///|
+fn finalize_struct_boundary(
+  facts : StructBoundaryFacts,
+  produced : ContributionShape,
+) -> ContributionShape {
+  let _ = facts.has_optional_field
+  match produced {
+    ContributionFailed(_) | ContributionPending => produced
+    _ => {
+      let structural_evidence = facts.has_embed_source ||
+        facts.has_comprehension_source
+      let barrier_explicit = (facts.has_ellipsis || facts.has_pattern) &&
+        !structural_evidence
+      let explicit = facts.has_regular_field ||
+        facts.has_required_field ||
+        barrier_explicit
+      if explicit {
+        combine_contribution_shape(ContributionExplicitStruct, produced)
+      } else {
+        match facts.role {
+          ComprehensionYield =>
+            if facts.syntactically_empty {
+              combine_contribution_shape(ContributionExplicitStruct, produced)
+            } else {
+              produced
+            }
+          StructExpression =>
+            if facts.syntactically_empty {
+              combine_contribution_shape(ContributionExplicitStruct, produced)
+            } else if facts.has_embed_source || facts.has_comprehension_source {
+              produced
+            } else {
+              combine_contribution_shape(ContributionExplicitStruct, produced)
+            }
+        }
+      }
+    }
+  }
+}
+
+///|
+fn combine_contribution_shape(
+  a : ContributionShape,
+  b : ContributionShape,
+) -> ContributionShape {
+  match (a, b) {
+    (ContributionFailed(v), _) | (_, ContributionFailed(v)) =>
+      ContributionFailed(v)
+    (ContributionPending, _) | (_, ContributionPending) => ContributionPending
+    (ContributionNoContribution, x) | (x, ContributionNoContribution) => x
+    (ContributionTransparentList, ContributionTransparentList) =>
+      ContributionTransparentList
+    (ContributionExplicitStruct, ContributionTransparentList)
+    | (ContributionTransparentList, ContributionExplicitStruct)
+    | (ContributionTransparentList, ContributionScalarContribution)
+    | (ContributionScalarContribution, ContributionTransparentList)
+    | (ContributionTransparentList, ContributionOtherConstraint)
+    | (ContributionOtherConstraint, ContributionTransparentList) =>
+      ContributionFailed(
+        Bottom([
+          CueError::new(
+            ValueConflict,
+            "conflicting values (mismatched types list and struct)",
+          ),
+        ]),
+      )
+    (ContributionExplicitStruct, ContributionExplicitStruct)
+    | (ContributionExplicitStruct, ContributionOtherConstraint)
+    | (ContributionOtherConstraint, ContributionExplicitStruct) =>
+      ContributionExplicitStruct
+    (ContributionExplicitStruct, ContributionScalarContribution)
+    | (ContributionScalarContribution, ContributionExplicitStruct) =>
+      ContributionFailed(
+        Bottom([
+          CueError::new(
+            ValueConflict,
+            "conflicting values (mismatched types int and struct)",
+          ),
+        ]),
+      )
+    (ContributionScalarContribution, ContributionScalarContribution) =>
+      ContributionScalarContribution
+    (ContributionScalarContribution, ContributionOtherConstraint)
+    | (ContributionOtherConstraint, ContributionScalarContribution)
+    | (ContributionOtherConstraint, ContributionOtherConstraint) =>
+      ContributionOtherConstraint
+  }
+}
+
+///|
 priv struct SourceResult {
   contributions : Array[PlanContribution]
   value_contributions : Array[PlanValueContribution]
   embed_sources : Array[PlanEmbedSourceDesc]
+  embed_lists : Array[PlanEmbedListDesc]
   patterns : Array[PatternConstraint]
   raw_patterns : Array[RawPattern]
   embed_values : Array[Value]
@@ -6494,7 +10527,30 @@ priv struct SourceResult {
   errors : Array[CueError]
   mut pending : Bool
   mut closed_any : Bool
+  mut zero_yield : Bool
   mut yield_groups : Array[PlanYieldGroup]
+  mut shape : ContributionShape
+}
+
+///|
+fn pending_source_result() -> SourceResult {
+  {
+    contributions: [],
+    value_contributions: [],
+    embed_sources: [],
+    embed_lists: [],
+    patterns: [],
+    raw_patterns: [],
+    embed_values: [],
+    reads: [],
+    writes: [],
+    errors: [],
+    pending: true,
+    closed_any: false,
+    zero_yield: false,
+    yield_groups: [],
+    shape: ContributionPending,
+  }
 }
 
 ///|
@@ -6502,9 +10558,11 @@ priv struct PlanSourceView {
   slot_groups : Array[FieldGroup]
   slot_owner_scopes : Array[Scope]
   slot_index : Map[String, Int32]
+  slot_evidence : Array[SlotEvidence]
   plan_scope_ids : Map[Int32, Bool]
   sources : Array[SourceSpec]
   closed_flags : Array[Bool]
+  ellipsis_flags : Array[Bool]
   static_entry_counts : Array[Int32]
   injected_entries : Map[String, Array[(String, Scope, @syntax.Expr)]]
   body_scopes : Map[String, Scope]
@@ -6517,6 +10575,12 @@ priv struct PlanSourceView {
   plan_alias_projections : Map[String, PlanListProjectionRef]
   list_roots : Map[String, Int32]
   participant_selections : Array[Array[(String, Int32)]]
+  struct_boundaries : Array[PlanStructBoundary]
+  participant_shapes : Array[ContributionShape]
+  participant_has_ellipsis : Array[Bool]
+  participant_list_terms : Array[Array[Int32]]
+  mut current_allow_ellipsis : Bool
+  mut pending : Bool
 }
 
 ///|
@@ -6694,6 +10758,15 @@ fn plan_comp_clause_reads(
 priv struct PlanEmbedViewState {
   view : PlanSourceView
   participant : Int32
+  boundary : Int32
+}
+
+///|
+priv struct PlanStructBoundary {
+  facts : StructBoundaryFacts
+  participant : Int32
+  parent : Int32
+  mut produced : ContributionShape
 }
 
 ///|
@@ -6707,6 +10780,7 @@ priv struct PlanEmbedActiveState {
   out_contribs : Array[PlanContribution]
   out_value_contribs : Array[PlanValueContribution]
   out_embed_sources : Array[PlanEmbedSourceDesc]
+  out_embed_lists : Array[PlanEmbedListDesc]
   out_patterns : Array[PatternConstraint]
   out_raw : Array[RawPattern]
   out_embed_values : Array[Value]
@@ -6722,6 +10796,69 @@ priv struct PlanEmbedActiveState {
 priv enum PlanEmbedSink {
   PlanEmbedView(PlanEmbedViewState)
   PlanEmbedActive(PlanEmbedActiveState)
+}
+
+///|
+priv enum EmbedExpansion {
+  EmbedExpanded(Bool, ContributionShape)
+  EmbedNoContribution
+  EmbedWaiting
+  EmbedNeedChoice
+  EmbedFailed(Value)
+}
+
+///|
+fn embed_expansion_flag(exp : EmbedExpansion) -> Bool {
+  match exp {
+    EmbedExpanded(flag, _) => flag
+    _ => false
+  }
+}
+
+///|
+fn embed_value_contribution_shape(value : Value) -> ContributionShape {
+  match value {
+    Top => ContributionNoContribution
+    Struct(_) => ContributionExplicitStruct
+    List(_) => ContributionTransparentList
+    _ => ContributionScalarContribution
+  }
+}
+
+///|
+fn combine_embed_expansion(
+  a : EmbedExpansion,
+  b : EmbedExpansion,
+) -> EmbedExpansion {
+  match (a, b) {
+    (EmbedFailed(v), _) | (_, EmbedFailed(v)) => EmbedFailed(v)
+    (EmbedWaiting, _) | (_, EmbedWaiting) => EmbedWaiting
+    (EmbedNeedChoice, _) | (_, EmbedNeedChoice) => EmbedNeedChoice
+    (EmbedNoContribution, x) | (x, EmbedNoContribution) => x
+    (EmbedExpanded(f1, s1), EmbedExpanded(f2, s2)) =>
+      EmbedExpanded(f1 || f2, combine_contribution_shape(s1, s2))
+  }
+}
+
+///|
+fn merge_embed_expansion(
+  parent : ContributionShape,
+  exp : EmbedExpansion,
+) -> ContributionShape {
+  match exp {
+    EmbedExpanded(_, shape) => combine_contribution_shape(parent, shape)
+    EmbedNoContribution => parent
+    EmbedWaiting | EmbedNeedChoice =>
+      match parent {
+        ContributionFailed(_) => parent
+        _ => ContributionPending
+      }
+    EmbedFailed(v) =>
+      match parent {
+        ContributionFailed(_) => parent
+        _ => ContributionFailed(v)
+      }
+  }
 }
 
 ///|
@@ -6765,6 +10902,10 @@ fn plan_body_cache_identity(desc : PlanBodyScope) -> String {
     plan_body_parent_tag(desc.parent),
     desc.owner_pkg.to_string(),
     desc.under_closed.to_string(),
+    match desc.binding_context {
+      Some(c) => if c.is_yield_body { "y" } else { "n" }
+      None => "?"
+    },
     desc.static_fields.length().to_string(),
   ]
   for f in desc.static_fields {
@@ -6797,6 +10938,13 @@ fn plan_body_signature(desc : PlanBodyScope) -> String {
   plan_sig_push(buf, plan_body_parent_tag(desc.parent))
   plan_sig_push(buf, desc.owner_pkg.to_string())
   plan_sig_push(buf, desc.under_closed.to_string())
+  plan_sig_push(
+    buf,
+    match desc.binding_context {
+      Some(c) => if c.is_yield_body { "y" } else { "n" }
+      None => "?"
+    },
+  )
   plan_sig_push(buf, desc.static_fields.length().to_string())
   for f in desc.static_fields {
     plan_sig_push(buf, f.decl_idx.to_string())
@@ -6855,6 +11003,16 @@ fn plan_iter_selector_key(selector : PlanIterSelector) -> String {
 }
 
 ///|
+fn plan_iteration_bindings_key(bindings : Array[(String, String)]) -> String {
+  let parts : Array[String] = ["I", bindings.length().to_string()]
+  for pair in bindings {
+    parts.push(pair.0)
+    parts.push(pair.1)
+  }
+  plan_encoded_key(parts)
+}
+
+///|
 fn plan_alias_source_key(scope_id : Int32, name : String) -> String {
   plan_encoded_key([scope_id.to_string(), "src", name])
 }
@@ -6874,6 +11032,7 @@ fn plan_scope_source_lex_key(
     desc.owner_pkg.to_string(),
     desc.under_closed.to_string(),
     desc.identity,
+    plan_iteration_bindings_key(desc.iteration_bindings),
     desc.source_parent_depth.to_string(),
     desc.source_env_absolute.to_string(),
     plan_steps_lex_key(desc.source_env_base_steps),
@@ -6899,6 +11058,57 @@ fn plan_steps_lex_key(steps : Array[PlanScopeStep]) -> String {
     }
   }
   lex_key
+}
+
+///|
+fn slot_evidence_ensure(view : PlanSourceView, si : Int32) -> Unit {
+  while view.slot_evidence.length() <= si {
+    view.slot_evidence.push({ contributions: [], })
+  }
+}
+
+///|
+fn slot_evidence_record(
+  view : PlanSourceView,
+  si : Int32,
+  entry_index : Int32,
+  field_key : FieldKey,
+  spec_key : String,
+  source_key : String,
+  origin : SlotContributionOrigin,
+  declared_constraint : @syntax.FieldConstraint,
+  effective_constraint : @syntax.FieldConstraint,
+  dynamic_key : Bool,
+  pattern_generated : Bool,
+) -> Unit {
+  slot_evidence_ensure(view, si)
+  let slot = view.slot_evidence[si]
+  let rec : SlotContributionEvidence = {
+    field_key,
+    source_key,
+    spec_key,
+    entry_index,
+    origin,
+    declared_constraint,
+    effective_constraint,
+    dynamic_key,
+    pattern_generated,
+  }
+  for i, existing in slot.contributions {
+    if existing.entry_index == entry_index &&
+      existing.spec_key == spec_key &&
+      existing.source_key == source_key {
+      slot.contributions[i] = rec
+      return
+    }
+  }
+  for i, existing in slot.contributions {
+    if existing.entry_index == entry_index {
+      slot.contributions[i] = rec
+      return
+    }
+  }
+  slot.contributions.push(rec)
 }
 
 ///|
@@ -6935,6 +11145,7 @@ fn Evaluator::ensure_plan_source_slot(
       view.slot_groups.push(group)
       view.slot_owner_scopes.push(owner_scope)
       view.slot_index.set(key_text, si)
+      slot_evidence_ensure(view, si)
       view.static_entry_counts.push(0)
       Ok((si, group))
     }
@@ -7004,7 +11215,13 @@ fn Evaluator::get_or_create_plan_body_scope(
   cache_key : String,
 ) -> Result[Scope, Value] {
   match view.body_scopes.get(cache_key) {
-    Some(sc) => return Ok(sc)
+    Some(sc) => {
+      match desc.binding_context {
+        Some(ctx) => sc.body_binding_context = Some(ctx)
+        None => ()
+      }
+      return Ok(sc)
+    }
     None => ()
   }
   match self.budget.consume_step() {
@@ -7013,6 +11230,7 @@ fn Evaluator::get_or_create_plan_body_scope(
   }
   let sc = self.new_scope(Some(parent_scope))
   sc.owner_pkg_id = desc.owner_pkg
+  sc.body_binding_context = desc.binding_context
   view.plan_scope_ids.set(sc.id, true)
   view.scope_pkgs.set(sc.id, desc.owner_pkg)
   if desc.under_closed {
@@ -7069,6 +11287,12 @@ fn Evaluator::attach_plan_source_entry(
   group : FieldGroup,
   entry_scope : Scope,
   expr : @syntax.Expr,
+  field_key : FieldKey,
+  origin : SlotContributionOrigin,
+  declared_constraint : @syntax.FieldConstraint,
+  effective_constraint : @syntax.FieldConstraint,
+  dynamic_key : Bool,
+  pattern_generated : Bool,
 ) -> Result[Unit, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
@@ -7086,6 +11310,10 @@ fn Evaluator::attach_plan_source_entry(
           }
           old_group.state = Unstarted
           if old_group.kind == group.kind && old_group.name == group.name {
+            slot_evidence_record(
+              view, old_si, old_ei, field_key, spec_key, contrib_key, origin, declared_constraint,
+              effective_constraint, dynamic_key, pattern_generated,
+            )
             return Ok(())
           }
         }
@@ -7096,6 +11324,10 @@ fn Evaluator::attach_plan_source_entry(
   group.entries.push({ scope: entry_scope, payload: FieldExpr(expr), })
   group.state = Unstarted
   view.contribution_entries.set(map_key, (si, idx))
+  slot_evidence_record(
+    view, si, idx, field_key, spec_key, contrib_key, origin, declared_constraint,
+    effective_constraint, dynamic_key, pattern_generated,
+  )
   Ok(())
 }
 
@@ -7322,6 +11554,7 @@ fn plan_list_projection_ref_key(proj : PlanListProjectionRef) -> String {
   for seg in proj.path {
     parts.push(plan_embed_path_seg_signature(seg))
   }
+  parts.push(plan_embed_recipes_signature(proj.recipes))
   parts.push(proj.elem_index.to_string())
   parts.push(proj.owner_pkg.to_string())
   parts.push(proj.under_closed.to_string())
@@ -7371,6 +11604,7 @@ fn Evaluator::parse_plan_embed_expr_inner(
   let core = unwrap_plan_parens(expr)
   match core {
     Selector(target, label, _) => {
+      let recipe = embed_make_recipe(scope, target, OperandSelector)
       let parsed = match
         self.parse_plan_embed_expr(
           view, base_scope, scope, target, steps, parent_depth, owner_pkg, visited,
@@ -7381,12 +11615,16 @@ fn Evaluator::parse_plan_embed_expr_inner(
       }
       match label {
         Ident(sel_name, sel_kind) =>
-          parsed.path.push(
+          embed_parsed_push_seg(
+            parsed,
             PlanEmbedPathField(FieldKey::new(sel_kind, sel_name, owner_pkg)),
+            Some(recipe),
           )
         StringLit(sel_name) =>
-          parsed.path.push(
+          embed_parsed_push_seg(
+            parsed,
             PlanEmbedPathField(FieldKey::new(Regular, sel_name, owner_pkg)),
+            Some(recipe),
           )
       }
       Ok(Some(parsed))
@@ -7394,6 +11632,7 @@ fn Evaluator::parse_plan_embed_expr_inner(
     Index(target, index, _) => {
       let key_steps = steps.copy()
       let key_depth = parent_depth
+      let recipe = embed_make_recipe(scope, target, OperandIndex)
       let parsed = match
         self.parse_plan_embed_expr(
           view, base_scope, scope, target, steps, parent_depth, owner_pkg, visited,
@@ -7408,13 +11647,20 @@ fn Evaluator::parse_plan_embed_expr_inner(
           if idx < 0 {
             return Ok(None)
           }
-          parsed.path.push(PlanEmbedPathIndex(idx))
+          embed_parsed_push_seg(parsed, PlanEmbedPathIndex(idx), Some(recipe))
         }
         String(sel_name, _) =>
-          parsed.path.push(
+          embed_parsed_push_seg(
+            parsed,
             PlanEmbedPathField(FieldKey::new(Regular, sel_name, owner_pkg)),
+            Some(recipe),
           )
-        _ => parsed.path.push(PlanEmbedPathDynamic(index, key_steps, key_depth))
+        _ =>
+          embed_parsed_push_seg(
+            parsed,
+            PlanEmbedPathDynamic(index, key_steps, key_depth),
+            Some(recipe),
+          )
       }
       Ok(Some(parsed))
     }
@@ -7446,6 +11692,7 @@ fn Evaluator::parse_plan_embed_expr_inner(
             steps,
             steps_parent_depth: parent_depth,
             path: [],
+            recipes: [],
             closes: [],
           }),
         )
@@ -7461,6 +11708,7 @@ fn Evaluator::parse_plan_embed_expr_inner(
           steps,
           steps_parent_depth: parent_depth,
           path: [],
+          recipes: [],
           closes: [],
         }),
       )
@@ -7496,17 +11744,20 @@ fn Evaluator::resolve_plan_embed_root_ident(
             }
             match view.plan_alias_projections.get(key) {
               Some(proj) => {
-                let path = proj.path.copy()
-                path.push(PlanEmbedPathListElem(proj.elem_index))
-                return Ok(
-                  Some({
-                    root: proj.root,
-                    steps: proj.steps.copy(),
-                    steps_parent_depth: proj.parent_depth,
-                    path,
-                    closes: [],
-                  }),
+                let parsed : PlanEmbedParsed = {
+                  root: proj.root,
+                  steps: proj.steps.copy(),
+                  steps_parent_depth: proj.parent_depth,
+                  path: proj.path.copy(),
+                  recipes: proj.recipes.copy(),
+                  closes: [],
+                }
+                embed_parsed_push_seg(
+                  parsed,
+                  PlanEmbedPathListElem(proj.elem_index),
+                  None,
                 )
+                return Ok(Some(parsed))
               }
               None => ()
             }
@@ -7567,8 +11818,10 @@ fn Evaluator::resolve_plan_embed_root_ident(
                   Ok(Some(p)) => {
                     match src.selector {
                       PlanIterWhole => ()
-                      PlanIterField(k) => p.path.push(PlanEmbedPathField(k))
-                      PlanIterIndex(i) => p.path.push(PlanEmbedPathIndex(i))
+                      PlanIterField(k) =>
+                        embed_parsed_push_seg(p, PlanEmbedPathField(k), None)
+                      PlanIterIndex(i) =>
+                        embed_parsed_push_seg(p, PlanEmbedPathIndex(i), None)
                     }
                     return Ok(Some(p))
                   }
@@ -7584,6 +11837,7 @@ fn Evaluator::resolve_plan_embed_root_ident(
                 steps: cur_steps,
                 steps_parent_depth: cur_depth,
                 path: [],
+                recipes: [],
                 closes: [],
               }),
             )
@@ -7646,6 +11900,7 @@ fn Evaluator::resolve_plan_embed_root_ident(
           steps: cur_steps,
           steps_parent_depth: cur_depth,
           path: [],
+          recipes: [],
           closes: [],
         }),
       )
@@ -7669,6 +11924,7 @@ fn Evaluator::resolve_plan_embed_root_ident(
       steps: orig_steps,
       steps_parent_depth: orig_depth,
       path: [],
+      recipes: [],
       closes: [],
     }),
   )
@@ -7720,6 +11976,7 @@ fn Evaluator::build_plan_embed_descriptor(
         steps_parent_depth: p.steps_parent_depth,
         expr: p.root,
         path: p.path,
+        recipes: p.recipes,
         closes: p.closes,
         owner_pkg,
         under_closed,
@@ -7743,6 +12000,7 @@ fn Evaluator::build_plan_embed_descriptor(
         steps_parent_depth: parent_depth,
         expr,
         path: [],
+        recipes: [],
         closes,
         owner_pkg,
         under_closed,
@@ -7799,13 +12057,31 @@ fn Evaluator::eval_embed_descriptor_fallback_value(
     Bottom(_) => Ok(PlanEmbedResFailed(raw))
     _ => {
       let mut cur = raw
-      for seg in desc.path {
+      for path_idx, seg in desc.path {
         match self.budget.consume_step() {
           Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
           Ok(_) => ()
         }
         if cur.is_bottom() {
           break
+        }
+        match embed_desc_recipe_at(desc, path_idx) {
+          Some(recipe) =>
+            match
+              plan_operand_boundary_error(
+                recipe.boundary,
+                recipe.demand,
+                recipe.span,
+              ) {
+              Some(err) =>
+                if self.plan_pending {
+                  return Ok(PlanEmbedResPending)
+                } else {
+                  return Ok(PlanEmbedResFailed(err))
+                }
+              None => ()
+            }
+          None => ()
         }
         match seg {
           PlanEmbedPathField(key) =>
@@ -7906,6 +12182,23 @@ fn Evaluator::list_binding_plan(
   steps : Array[PlanScopeStep],
   depth : Int32,
 ) -> Result[Int32?, Value] {
+  match self.list_binding_operand_plan(view, base, scope, expr, steps, depth) {
+    Err(v) => Err(v)
+    Ok(None) => Ok(None)
+    Ok(Some(op)) => Ok(Some(op.term))
+  }
+}
+
+///|
+fn Evaluator::list_binding_operand_plan(
+  self : Evaluator,
+  view : PlanSourceView,
+  base : Scope,
+  scope : Scope,
+  expr : @syntax.Expr,
+  steps : Array[PlanScopeStep],
+  depth : Int32,
+) -> Result[PlannedOperand?, Value] {
   let key = plan_encoded_key([
     base.id.to_string(),
     depth.to_string(),
@@ -7914,13 +12207,230 @@ fn Evaluator::list_binding_plan(
     self.current_pkg_id.to_string(),
   ])
   if view.list_roots.get(key) is Some(id) {
-    return Ok(Some(id))
+    return Ok(
+      Some({
+        term: id,
+        boundary: plan_expr_result_boundary(scope, expr),
+        span: Some(expr.span()),
+      }),
+    )
   }
-  let result = self.plan_term_for_expr(scope, expr)
-  if result is Ok(Some(id)) && !self.plan_pending {
-    view.list_roots.set(key, id)
+  let result = self.plan_operand_with_boundary(scope, expr, [], Map([]))
+  match result {
+    Ok(Some(op)) => {
+      if !self.plan_pending {
+        view.list_roots.set(key, op.term)
+      }
+      Ok(Some(op))
+    }
+    Ok(None) => Ok(None)
+    Err(v) => Err(v)
   }
-  result
+}
+
+///|
+fn plan_embed_choice_key(desc : PlanEmbedSourceDesc) -> String {
+  let parts : Array[String] = [
+    desc.identity,
+    "recipes",
+    plan_embed_recipes_signature(desc.recipes),
+  ]
+  if !desc.closes.is_empty() {
+    parts.push("embed-choice")
+    for pos in desc.closes {
+      parts.push("close:\{pos}")
+    }
+  }
+  plan_encoded_key(parts)
+}
+
+///|
+fn Evaluator::select_plan_embed_term_choices(
+  self : Evaluator,
+  term : Int32,
+  key : String,
+  depth : Int32,
+) -> Result[Int32, Value] {
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let max_depth = self.budget.limits().max_depth
+  if depth > max_depth {
+    return Err(
+      bottom_err(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+  }
+  let cur = self.plan_unwrap_bindings(term)
+  match self.plan_nodes[cur] {
+    PChoice(_, _) =>
+      match self.select_or_request_embed_choice(key, cur) {
+        Err(v) => Err(v)
+        Ok(Some(arm)) =>
+          self.select_plan_embed_term_choices(arm, key + "/a", depth + 1)
+        Ok(None) => Ok(cur)
+      }
+    PConjunction(ids) => {
+      let next : Array[Int32] = []
+      let mut changed = false
+      for i, id in ids {
+        let child_key = plan_encoded_key([key, "c", i.to_string()])
+        let picked = match
+          self.select_plan_embed_term_choices(id, child_key, depth + 1) {
+          Err(v) => return Err(v)
+          Ok(pid) => pid
+        }
+        if picked != id {
+          changed = true
+        }
+        next.push(picked)
+      }
+      if changed {
+        self.alloc_plan(PConjunction(next))
+      } else {
+        Ok(term)
+      }
+    }
+    PClosed(inner, names) => {
+      let picked = match
+        self.select_plan_embed_term_choices(
+          inner,
+          plan_encoded_key([key, "cl"]),
+          depth + 1,
+        ) {
+        Err(v) => return Err(v)
+        Ok(pid) => pid
+      }
+      if picked == inner {
+        Ok(term)
+      } else {
+        self.alloc_plan(PClosed(picked, names))
+      }
+    }
+    PShallowClosed(inner, names) => {
+      let picked = match
+        self.select_plan_embed_term_choices(
+          inner,
+          plan_encoded_key([key, "scl"]),
+          depth + 1,
+        ) {
+        Err(v) => return Err(v)
+        Ok(pid) => pid
+      }
+      if picked == inner {
+        Ok(term)
+      } else {
+        self.alloc_plan(PShallowClosed(picked, names))
+      }
+    }
+    PSelectedHost(roots, path_sel) => {
+      let next : Array[Int32] = []
+      let mut changed = false
+      let path_key = plan_selection_key(path_sel)
+      let saved_sel = self.plan_choice_selection
+      if !path_sel.is_empty() {
+        self.plan_choice_selection = plan_apply_selection_pairs(
+          saved_sel, path_sel,
+        )
+      }
+      let mut failure : Value? = None
+      for i, id in roots {
+        let child_key = plan_encoded_key([key, "h", i.to_string(), path_key])
+        match self.select_plan_embed_term_choices(id, child_key, depth + 1) {
+          Err(v) => {
+            failure = Some(v)
+            break
+          }
+          Ok(picked) => {
+            if picked != id {
+              changed = true
+            }
+            next.push(picked)
+          }
+        }
+      }
+      self.plan_choice_selection = saved_sel
+      match failure {
+        Some(v) => Err(v)
+        None =>
+          if changed {
+            self.alloc_plan(PSelectedHost(next, path_sel.copy()))
+          } else {
+            Ok(term)
+          }
+      }
+    }
+    PProjection(target, path) =>
+      match self.resolve_projection(target, path) {
+        ProjectionTerms(pid) => {
+          let picked = match
+            self.select_plan_embed_term_choices(
+              pid,
+              plan_encoded_key([key, "p"]),
+              depth + 1,
+            ) {
+            Err(v) => return Err(v)
+            Ok(id) => id
+          }
+          if picked == cur {
+            Ok(cur)
+          } else {
+            Ok(picked)
+          }
+        }
+        ProjectionSlot(prep, si) =>
+          match self.projection_slot_term(prep, si) {
+            ProjectionTerms(pid) => {
+              let picked = match
+                self.select_plan_embed_term_choices(
+                  pid,
+                  plan_encoded_key([key, "ps"]),
+                  depth + 1,
+                ) {
+                Err(v) => return Err(v)
+                Ok(id) => id
+              }
+              if picked == cur {
+                Ok(cur)
+              } else {
+                Ok(picked)
+              }
+            }
+            ProjectionPending =>
+              Err(bottom_err(Incomplete, "incomplete host projection head"))
+            ProjectionFailed(v) => Err(v)
+            ProjectionAbsent =>
+              Err(bottom_err(UndefinedRef, "projected field not found"))
+            ProjectionUnsupported | ProjectionSlot(_, _) => Ok(term)
+          }
+        ProjectionPending =>
+          Err(bottom_err(Incomplete, "incomplete host projection head"))
+        ProjectionFailed(v) => Err(v)
+        ProjectionAbsent =>
+          Err(bottom_err(UndefinedRef, "projected field not found"))
+        ProjectionUnsupported => Ok(term)
+      }
+    PCloseArg(_) =>
+      match self.demand_close_term(cur) {
+        DemandCloseReady(pid) =>
+          if pid == cur {
+            Ok(term)
+          } else {
+            self.select_plan_embed_term_choices(
+              pid,
+              plan_encoded_key([key, "ac"]),
+              depth + 1,
+            )
+          }
+        DemandCloseWaiting =>
+          Err(bottom_err(Incomplete, "incomplete close head"))
+        DemandCloseFailed(v) => Err(v)
+      }
+    _ => Ok(term)
+  }
 }
 
 ///|
@@ -7945,8 +12455,8 @@ fn Evaluator::resolve_plan_embed_descriptor(
     Ok(sc) => sc
   }
   let cache : Map[String, Int32] = Map([])
-  let planned = match
-    self.list_binding_plan(
+  let planned_op = match
+    self.list_binding_operand_plan(
       view,
       base_scope,
       scope,
@@ -7957,18 +12467,143 @@ fn Evaluator::resolve_plan_embed_descriptor(
     Err(v) => return Err(v)
     Ok(opt) => opt
   }
-  match planned {
+  let mut planned_root : Int32? = match planned_op {
+    Some(op) => Some(op.term)
+    None => None
+  }
+  let mut path_start : Int32 = 0
+  if planned_root is None && !desc.path.is_empty() {
+    match embed_desc_recipe_at(desc, 0) {
+      Some(recipe) =>
+        match
+          plan_operand_boundary_error(
+            recipe.boundary,
+            recipe.demand,
+            recipe.span,
+          ) {
+          Some(err) =>
+            if self.plan_pending {
+              return Ok(PlanEmbedResPending)
+            } else {
+              return Ok(PlanEmbedResFailed(err))
+            }
+          None => ()
+        }
+      None => ()
+    }
+    match desc.path[0] {
+      PlanEmbedPathField(key) =>
+        match
+          self.make_host_slot_ref(
+            scope,
+            desc.expr,
+            HostSlotField(key),
+            Some(desc.expr.span()),
+          ) {
+          Err(v) => return Err(v)
+          Ok(Some(slot_ref)) =>
+            match self.alloc_plan(PHostSlot(slot_ref)) {
+              Err(v) => return Err(v)
+              Ok(root_pid) => {
+                planned_root = Some(root_pid)
+                path_start = 1
+              }
+            }
+          Ok(None) => ()
+        }
+      PlanEmbedPathDynamic(key_expr, env_steps, env_depth) => {
+        let kscope = match
+          self.resolve_plan_env_scope(view, base_scope, env_steps, env_depth) {
+          Err(v) => return Err(v)
+          Ok(sc) => sc
+        }
+        let kpid = match
+          self.plan_term_for_expr_inner(kscope, key_expr, [], cache) {
+          Err(v) => return Err(v)
+          Ok(Some(p)) => p
+          Ok(None) =>
+            match self.alloc_plan(PExpr(kscope, key_expr)) {
+              Err(v) => return Err(v)
+              Ok(p) => p
+            }
+        }
+        match
+          self.make_host_slot_ref(
+            scope,
+            desc.expr,
+            HostSlotDynamicKey(kpid),
+            Some(key_expr.span()),
+          ) {
+          Err(v) => return Err(v)
+          Ok(Some(slot_ref)) =>
+            match self.alloc_plan(PHostSlot(slot_ref)) {
+              Err(v) => return Err(v)
+              Ok(root_pid) => {
+                planned_root = Some(root_pid)
+                path_start = 1
+              }
+            }
+          Ok(None) => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  match planned_root {
     None => self.eval_embed_descriptor_fallback_value(view, base_scope, desc)
     Some(pid) => {
       let mut cur = pid
-      for seg in desc.path {
+      match self.resolve_constraint_head(cur) {
+        ConstraintHeadWaiting => return Ok(PlanEmbedResPending)
+        ConstraintHeadFailed(v) =>
+          return if plan_embed_value_is_resource_error(v) {
+            Err(v)
+          } else {
+            Ok(PlanEmbedResFailed(v))
+          }
+        ConstraintHeadReady(pid2) => cur = pid2
+      }
+      for path_idx in path_start..<desc.path.length() {
+        let seg = desc.path[path_idx]
+        match embed_desc_recipe_at(desc, path_idx) {
+          Some(recipe) =>
+            match
+              self.admit_planned_operand(
+                { term: cur, boundary: recipe.boundary, span: recipe.span, },
+                recipe.demand,
+              ) {
+              OperandReady(pid) => cur = pid
+              OperandWaiting => return Ok(PlanEmbedResPending)
+              OperandFailed(v) =>
+                return if plan_embed_value_is_resource_error(v) {
+                  Err(v)
+                } else {
+                  Ok(PlanEmbedResFailed(v))
+                }
+            }
+          None => ()
+        }
+        match self.resolve_constraint_head(cur) {
+          ConstraintHeadWaiting => return Ok(PlanEmbedResPending)
+          ConstraintHeadFailed(v) =>
+            return if plan_embed_value_is_resource_error(v) {
+              Err(v)
+            } else {
+              Ok(PlanEmbedResFailed(v))
+            }
+          ConstraintHeadReady(pid2) => cur = pid2
+        }
         match self.budget.consume_step() {
           Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
           Ok(_) => ()
         }
         if seg is PlanEmbedPathListElem(pos) {
-          match self.prepare_list(cur) {
-            ListShape(shape) => {
+          match
+            self.resolve_effective_list(
+              cur,
+              demand=EffectiveListDemandProjectionTarget,
+            ) {
+            EffectiveListReady(shape) => {
               if pos < 0 || pos >= shape.positions.length() {
                 return Ok(
                   PlanEmbedResFailed(
@@ -7979,14 +12614,22 @@ fn Evaluator::resolve_plan_embed_descriptor(
               cur = shape.positions[pos]
               continue
             }
-            ListFailure(v) =>
+            EffectiveListChoice(_) | EffectiveListEquivalent(_) =>
+              return Ok(PlanEmbedResUnsupported)
+            EffectiveListNeedChoice(v) =>
               if plan_embed_value_is_resource_error(v) {
                 return Err(v)
               } else {
                 return Ok(PlanEmbedResFailed(v))
               }
-            ListWaiting => return Ok(PlanEmbedResPending)
-            NotAListPlan => return Ok(PlanEmbedResUnsupported)
+            EffectiveListFailed(v) =>
+              if plan_embed_value_is_resource_error(v) {
+                return Err(v)
+              } else {
+                return Ok(PlanEmbedResFailed(v))
+              }
+            EffectiveListWaiting => return Ok(PlanEmbedResPending)
+            EffectiveListNotList => return Ok(PlanEmbedResUnsupported)
           }
         }
         let pseg : PlanPathSeg = match seg {
@@ -8067,6 +12710,16 @@ fn Evaluator::resolve_plan_embed_descriptor(
           }
         }
       }
+      match self.resolve_constraint_head(cur) {
+        ConstraintHeadWaiting => return Ok(PlanEmbedResPending)
+        ConstraintHeadFailed(v) =>
+          return if plan_embed_value_is_resource_error(v) {
+            Err(v)
+          } else {
+            Ok(PlanEmbedResFailed(v))
+          }
+        ConstraintHeadReady(pid2) => cur = pid2
+      }
       Ok(PlanEmbedResTerm(cur))
     }
   }
@@ -8084,6 +12737,21 @@ fn Evaluator::analyze_plan_embed_term(
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
+  }
+  match self.resolve_constraint_head(term) {
+    ConstraintHeadWaiting => return Ok(PlanEmbedAnalyzePending)
+    ConstraintHeadFailed(v) =>
+      return if plan_embed_value_is_resource_error(v) {
+        Err(v)
+      } else {
+        Ok(PlanEmbedAnalyzeFailed(v))
+      }
+    ConstraintHeadReady(pid) =>
+      if pid != term {
+        return self.analyze_plan_embed_term(
+          pid, fallback_pkg, visited, out, patterns,
+        )
+      }
   }
   let t = self.plan_unwrap_bindings(term)
   let visit_key = t.to_string()
@@ -8173,6 +12841,7 @@ fn Evaluator::analyze_plan_embed_term(
         }
         _ => Ok(PlanEmbedAnalyzeNonStruct)
       }
+    PHostSlot(_) => Ok(PlanEmbedAnalyzePending)
     PConjunction(ids) => {
       let mut has_struct = false
       let mut closed = false
@@ -8315,11 +12984,26 @@ fn Evaluator::analyze_plan_embed_term(
     | PListTemplate(_, _, _)
     | PListSources(_)
     | PListClosed(_)
+    | PListSlice(_, _, _)
     | PExpr(_, _)
     | PExprClose(_, _)
     | PTop
     | PConflict(_) => Ok(PlanEmbedAnalyzeNonStruct)
-    PChoice(_, _) | PCloseArg(_) => Ok(PlanEmbedAnalyzeUnsupported)
+    PChoice(_, _) | PListAndOr(_, _) => Ok(PlanEmbedAnalyzeUnsupported)
+    PCloseArg(_) =>
+      match self.demand_close_term(t) {
+        DemandCloseReady(pid) =>
+          self.analyze_plan_embed_term(
+            pid, fallback_pkg, visited, out, patterns,
+          )
+        DemandCloseWaiting => Ok(PlanEmbedAnalyzePending)
+        DemandCloseFailed(v) =>
+          if plan_embed_value_is_resource_error(v) {
+            Err(v)
+          } else {
+            Ok(PlanEmbedAnalyzeFailed(v))
+          }
+      }
   }
   visited.set(visit_key, false)
   result
@@ -8334,7 +13018,7 @@ fn Evaluator::emit_plan_source_active_value_result(
   owner_pkg_id : Int32,
   under_closed : Bool,
   path_prefix : String,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
   match value {
     Bottom(errs) =>
       if has_resource_limit_error(errs) {
@@ -8343,7 +13027,7 @@ fn Evaluator::emit_plan_source_active_value_result(
         for e in errs {
           act.out_errors.push(e)
         }
-        Ok(true)
+        Ok(EmbedExpanded(true, ContributionNoContribution))
       }
     Struct(_) =>
       self.expand_plan_source_active_value_embed(
@@ -8357,7 +13041,12 @@ fn Evaluator::emit_plan_source_active_value_result(
       )
     _ => {
       act.out_embed_values.push(value)
-      Ok(true)
+      let shape = match value {
+        Top => ContributionNoContribution
+        List(_) => ContributionTransparentList
+        _ => ContributionScalarContribution
+      }
+      Ok(EmbedExpanded(true, shape))
     }
   }
 }
@@ -8367,7 +13056,7 @@ fn Evaluator::expand_plan_source_active_descriptor(
   self : Evaluator,
   act : PlanEmbedActiveState,
   desc : PlanEmbedSourceDesc,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
   let base_scope = match self.find_plan_source_spec(act.view, desc.spec_key) {
     Some(spec) => spec.scope
     None => act.spec.scope
@@ -8379,6 +13068,32 @@ fn Evaluator::expand_plan_source_active_descriptor(
   }
   match resolved {
     PlanEmbedResTerm(term) => {
+      let list_like = match self.plan_is_list_like(term) {
+        Err(v) => return Err(v)
+        Ok(flag) => flag
+      }
+      if list_like {
+        act.out_embed_lists.push({
+          desc,
+          selection_identity: self.host_selection_identity(),
+          yield_owner_id: act.owner_yield_id,
+          yield_group_id: act.yield_group_id,
+          parent_yield: match act.parent_yield {
+            Some(s) => s
+            None => ""
+          },
+        })
+        return Ok(EmbedExpanded(true, ContributionTransparentList))
+      }
+      let term = match
+        self.select_plan_embed_term_choices(
+          term,
+          plan_embed_choice_key(desc),
+          0,
+        ) {
+        Err(v) => return Err(v)
+        Ok(pid) => pid
+      }
       let metas : Array[PlanResolvedFieldMeta] = []
       let pats : Array[Value] = []
       let visited : Map[String, Bool] = Map([])
@@ -8411,56 +13126,87 @@ fn Evaluator::expand_plan_source_active_descriptor(
               plan_encoded_key([desc.spec_key, desc.identity, "desc"]),
             )
           }
-          Ok(true)
+          Ok(EmbedExpanded(true, ContributionExplicitStruct))
         }
         Ok(PlanEmbedAnalyzeNonStruct) =>
           match
-            self.eval_embed_descriptor_fallback_value(
-              act.view,
-              base_scope,
-              desc,
-            ) {
-            Err(v) => Err(v)
-            Ok(PlanEmbedResScalar(v)) =>
-              self.emit_plan_source_active_value_result(
-                act,
-                v,
-                desc.fallback_origin,
-                desc.owner_pkg,
-                desc.under_closed,
-                desc.source_key,
-              )
-            Ok(PlanEmbedResPending) => {
-              act.closed.pending = true
-              Ok(true)
+            self.resolve_effective_list(term, demand=EffectiveListDemandEmbed) {
+            EffectiveListReady(_)
+            | EffectiveListChoice(_)
+            | EffectiveListEquivalent(_) => {
+              act.out_embed_lists.push({
+                desc,
+                selection_identity: self.host_selection_identity(),
+                yield_owner_id: act.owner_yield_id,
+                yield_group_id: act.yield_group_id,
+                parent_yield: match act.parent_yield {
+                  Some(s) => s
+                  None => ""
+                },
+              })
+              Ok(EmbedExpanded(true, ContributionTransparentList))
             }
-            Ok(PlanEmbedResFailed(v)) =>
-              self.emit_plan_source_active_value_result(
-                act,
-                v,
-                FieldValueDerived,
-                desc.owner_pkg,
-                desc.under_closed,
-                desc.source_key,
-              )
-            Ok(PlanEmbedResUnsupported) =>
-              match desc.fallback_value {
-                Some(v) =>
-                  self.emit_plan_source_active_value_result(
-                    act,
-                    v,
-                    desc.fallback_origin,
-                    desc.owner_pkg,
-                    desc.under_closed,
-                    desc.source_key,
-                  )
-                None => Ok(false)
+            EffectiveListNeedChoice(v) =>
+              if plan_embed_value_is_resource_error(v) {
+                Err(v)
+              } else {
+                self.emit_plan_source_active_value_result(
+                  act,
+                  v,
+                  FieldValueDerived,
+                  desc.owner_pkg,
+                  desc.under_closed,
+                  desc.source_key,
+                )
               }
-            Ok(PlanEmbedResTerm(_)) => Ok(false)
+            EffectiveListWaiting => {
+              act.closed.pending = true
+              Ok(EmbedWaiting)
+            }
+            EffectiveListFailed(v) =>
+              if plan_embed_value_is_resource_error(v) {
+                Err(v)
+              } else {
+                self.emit_plan_source_active_value_result(
+                  act,
+                  v,
+                  FieldValueDerived,
+                  desc.owner_pkg,
+                  desc.under_closed,
+                  desc.source_key,
+                )
+              }
+            EffectiveListNotList =>
+              match self.materialize_plan_outcome(term) {
+                PlanPending => {
+                  act.closed.pending = true
+                  Ok(EmbedWaiting)
+                }
+                PlanReady(v, _) =>
+                  if v is Bottom(_) {
+                    self.emit_plan_source_active_value_result(
+                      act,
+                      v,
+                      FieldValueDerived,
+                      desc.owner_pkg,
+                      desc.under_closed,
+                      desc.source_key,
+                    )
+                  } else {
+                    self.emit_plan_source_active_value_result(
+                      act,
+                      v,
+                      desc.fallback_origin,
+                      desc.owner_pkg,
+                      desc.under_closed,
+                      desc.source_key,
+                    )
+                  }
+              }
           }
         Ok(PlanEmbedAnalyzePending) => {
           act.closed.pending = true
-          Ok(true)
+          Ok(EmbedWaiting)
         }
         Ok(PlanEmbedAnalyzeFailed(v)) =>
           self.emit_plan_source_active_value_result(
@@ -8483,38 +13229,9 @@ fn Evaluator::expand_plan_source_active_descriptor(
                 desc.source_key,
               )
             None =>
-              match
-                self.eval_embed_descriptor_fallback_value(
-                  act.view,
-                  base_scope,
-                  desc,
-                ) {
-                Err(v) => Err(v)
-                Ok(PlanEmbedResScalar(v)) =>
-                  self.emit_plan_source_active_value_result(
-                    act,
-                    v,
-                    FieldValueDerived,
-                    desc.owner_pkg,
-                    desc.under_closed,
-                    desc.source_key,
-                  )
-                Ok(PlanEmbedResPending) => {
-                  act.closed.pending = true
-                  Ok(true)
-                }
-                Ok(PlanEmbedResFailed(v)) =>
-                  self.emit_plan_source_active_value_result(
-                    act,
-                    v,
-                    FieldValueDerived,
-                    desc.owner_pkg,
-                    desc.under_closed,
-                    desc.source_key,
-                  )
-                Ok(PlanEmbedResUnsupported) => Ok(false)
-                Ok(PlanEmbedResTerm(_)) => Ok(false)
-              }
+              Err(
+                bottom_err(Incomplete, "embed contribution requires resolution"),
+              )
           }
       }
     }
@@ -8529,7 +13246,7 @@ fn Evaluator::expand_plan_source_active_descriptor(
       )
     PlanEmbedResPending => {
       act.closed.pending = true
-      Ok(true)
+      Ok(EmbedWaiting)
     }
     PlanEmbedResFailed(v) =>
       self.emit_plan_source_active_value_result(
@@ -8552,38 +13269,7 @@ fn Evaluator::expand_plan_source_active_descriptor(
             desc.source_key,
           )
         None =>
-          match
-            self.eval_embed_descriptor_fallback_value(
-              act.view,
-              base_scope,
-              desc,
-            ) {
-            Err(v) => Err(v)
-            Ok(PlanEmbedResScalar(v)) =>
-              self.emit_plan_source_active_value_result(
-                act,
-                v,
-                FieldValueDerived,
-                desc.owner_pkg,
-                desc.under_closed,
-                desc.source_key,
-              )
-            Ok(PlanEmbedResPending) => {
-              act.closed.pending = true
-              Ok(true)
-            }
-            Ok(PlanEmbedResFailed(v)) =>
-              self.emit_plan_source_active_value_result(
-                act,
-                v,
-                FieldValueDerived,
-                desc.owner_pkg,
-                desc.under_closed,
-                desc.source_key,
-              )
-            Ok(PlanEmbedResUnsupported) => Ok(false)
-            Ok(PlanEmbedResTerm(_)) => Ok(false)
-          }
+          Err(bottom_err(Incomplete, "embed contribution requires resolution"))
       }
   }
 }
@@ -8597,7 +13283,7 @@ fn Evaluator::expand_plan_source_active_selector(
   owner_pkg_id : Int32,
   under_closed : Bool,
   path_prefix : String,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
   let desc = match
     self.build_plan_embed_descriptor(
       act.view,
@@ -8632,7 +13318,7 @@ fn Evaluator::expand_plan_source_active_value_embed(
   owner_pkg_id : Int32,
   under_closed : Bool,
   path_prefix : String,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
   let _ = (field_key, under_closed)
   match value {
     Struct(sv) => {
@@ -8686,11 +13372,16 @@ fn Evaluator::expand_plan_source_active_value_embed(
           act.out_writes.push(f.name)
         }
       }
-      Ok(true)
+      Ok(EmbedExpanded(true, ContributionExplicitStruct))
     }
     _ => {
       act.out_embed_values.push(value)
-      Ok(true)
+      let shape = match value {
+        Top => ContributionNoContribution
+        List(_) => ContributionTransparentList
+        _ => ContributionScalarContribution
+      }
+      Ok(EmbedExpanded(true, shape))
     }
   }
 }
@@ -8703,7 +13394,7 @@ fn Evaluator::expand_plan_source_embed_value_value(
   owner_pkg_id : Int32,
   path_prefix : String,
   parent_mode : PlanBodyParent,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
   let _ = parent_mode
   match sink {
     PlanEmbedActive(act) =>
@@ -8719,14 +13410,19 @@ fn Evaluator::expand_plan_source_embed_value_value(
     PlanEmbedView(vs) =>
       match value {
         Struct(_) =>
-          self.expand_plan_value_struct_into_view(
-            vs.view,
-            value,
-            FieldValueDerived,
-            owner_pkg_id,
-            path_prefix,
-          )
-        _ => Ok(false)
+          match
+            self.expand_plan_value_struct_into_view(
+              vs.view,
+              value,
+              FieldValueDerived,
+              owner_pkg_id,
+              path_prefix,
+              EmbeddedContribution,
+            ) {
+            Err(v) => Err(v)
+            Ok(flag) => Ok(EmbedExpanded(flag, ContributionExplicitStruct))
+          }
+        _ => Ok(EmbedNoContribution)
       }
   }
 }
@@ -8740,7 +13436,7 @@ fn Evaluator::expand_plan_source_embed_value(
   owner_pkg_id : Int32,
   path_prefix : String,
   parent_mode : PlanBodyParent,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
@@ -8752,7 +13448,18 @@ fn Evaluator::expand_plan_source_embed_value(
           sink, parent_scope, expr, owner_pkg_id, true, path_prefix, parent_mode,
         ) {
         Err(v) => return Err(v)
-        Ok(PlanEmbedChoiceExpanded(flag)) => return Ok(flag)
+        Ok(PlanEmbedChoiceExpanded(exp)) => return Ok(exp)
+        Ok(PlanEmbedChoicePending) =>
+          match sink {
+            PlanEmbedActive(act) => {
+              act.closed.pending = true
+              return Ok(EmbedWaiting)
+            }
+            PlanEmbedView(vs) => {
+              vs.view.pending = true
+              return Ok(EmbedWaiting)
+            }
+          }
         Ok(PlanEmbedChoiceNotSource) => ()
       }
     _ => ()
@@ -8769,7 +13476,7 @@ fn Evaluator::expand_plan_source_embed_value(
         parent_mode,
       )
     PlanShapeAnd(l, r) => {
-      let left_ok = match
+      let left_exp = match
         self.expand_plan_source_embed_value(
           sink,
           parent_scope,
@@ -8779,9 +13486,9 @@ fn Evaluator::expand_plan_source_embed_value(
           parent_mode,
         ) {
         Err(v) => return Err(v)
-        Ok(flag) => flag
+        Ok(exp) => exp
       }
-      let right_ok = match
+      let right_exp = match
         self.expand_plan_source_embed_value(
           sink,
           parent_scope,
@@ -8791,9 +13498,9 @@ fn Evaluator::expand_plan_source_embed_value(
           parent_mode,
         ) {
         Err(v) => return Err(v)
-        Ok(flag) => flag
+        Ok(exp) => exp
       }
-      Ok(left_ok || right_ok)
+      Ok(combine_embed_expansion(left_exp, right_exp))
     }
     PlanShapeDefRef(_, _) =>
       match sink {
@@ -8807,7 +13514,7 @@ fn Evaluator::expand_plan_source_embed_value(
             path_prefix,
             parent_mode~,
           )
-        PlanEmbedView(_) => Ok(false)
+        PlanEmbedView(_) => Ok(EmbedNoContribution)
       }
     PlanShapeOther =>
       match sink {
@@ -8837,42 +13544,15 @@ fn Evaluator::expand_plan_source_embed_value(
               self.expand_plan_source_active_fallback(act, parent_scope, expr)
           }
         PlanEmbedView(_) =>
-          match unwrap_plan_parens(expr) {
-            Call(callee, args, _) =>
-              if args.length() == 1 &&
-                plan_callee_is_close(callee) &&
-                !is_bound_in_scope(parent_scope, "close", Regular) {
-                match plan_embed_expr_shape(args[0]) {
-                  PlanShapeStruct(decls) =>
-                    match
-                      self.expand_plan_source_struct_scope(
-                        sink,
-                        Some(parent_scope),
-                        decls,
-                        owner_pkg_id,
-                        true,
-                        path_prefix,
-                        parent_mode,
-                      ) {
-                      Err(v) => Err(v)
-                      Ok(_) => Ok(true)
-                    }
-                  _ =>
-                    self.expand_plan_source_embed_expr(
-                      sink,
-                      parent_scope,
-                      expr,
-                      owner_pkg_id,
-                      true,
-                      path_prefix,
-                      parent_mode~,
-                    )
-                }
-              } else {
-                Ok(false)
-              }
-            _ => Ok(false)
-          }
+          self.expand_plan_source_embed_expr(
+            sink,
+            parent_scope,
+            expr,
+            owner_pkg_id,
+            true,
+            path_prefix,
+            parent_mode~,
+          )
       }
   }
 }
@@ -8901,6 +13581,153 @@ fn plan_callee_is_close(callee : @syntax.Expr) -> Bool {
 }
 
 ///|
+fn plan_callee_is_and(callee : @syntax.Expr) -> Bool {
+  match unwrap_plan_parens(callee) {
+    Ident("and", Regular, _) => true
+    _ => false
+  }
+}
+
+///|
+fn plan_callee_is_or(callee : @syntax.Expr) -> Bool {
+  match unwrap_plan_parens(callee) {
+    Ident("or", Regular, _) => true
+    _ => false
+  }
+}
+
+///|
+priv enum PlanListOpResult {
+  PlanListOpReady(Int32)
+  PlanListOpEmptyOr
+  PlanListOpWaiting
+  PlanListOpNotList
+  PlanListOpFailed(Value)
+}
+
+///|
+fn Evaluator::plan_and_or_positions(
+  self : Evaluator,
+  is_and : Bool,
+  positions : Array[Int32],
+) -> Result[PlanListOpResult, Value] {
+  if is_and {
+    if positions.is_empty() {
+      match self.alloc_plan(PTop) {
+        Err(v) => Err(v)
+        Ok(id) => Ok(PlanListOpReady(id))
+      }
+    } else {
+      match self.normalize_meet(positions) {
+        Err(v) => Err(v)
+        Ok(id) => Ok(PlanListOpReady(id))
+      }
+    }
+  } else if positions.is_empty() {
+    Ok(PlanListOpEmptyOr)
+  } else if positions.length() == 1 {
+    Ok(PlanListOpReady(positions[0]))
+  } else {
+    let arms : Array[PlanChoiceArm] = []
+    for id in positions {
+      arms.push({ plan: id, is_default: false, })
+    }
+    match self.alloc_plan(PChoice(arms, false)) {
+      Err(v) => Err(v)
+      Ok(id) => Ok(PlanListOpReady(id))
+    }
+  }
+}
+
+///|
+fn Evaluator::plan_and_or_list_term(
+  self : Evaluator,
+  is_and : Bool,
+  term : Int32,
+) -> PlanListOpResult {
+  match
+    self.resolve_effective_list(term, demand=EffectiveListDemandConstraint) {
+    EffectiveListReady(shape) =>
+      match self.plan_and_or_positions(is_and, shape.positions) {
+        Err(v) => PlanListOpFailed(v)
+        Ok(res) => res
+      }
+    EffectiveListChoice(choice_pid) | EffectiveListEquivalent(choice_pid) =>
+      match
+        self.map_choice_tree_plans(
+          choice_pid,
+          fn(arm) {
+            match self.plan_and_or_list_term(is_and, arm) {
+              PlanListOpReady(id) => ChoiceMapLeafReady(id)
+              PlanListOpEmptyOr =>
+                ChoiceMapLeafFailed(
+                  Bottom([
+                    CueError::new(ValueConflict, "empty list in call to or"),
+                  ]),
+                )
+              PlanListOpWaiting => ChoiceMapLeafWaiting
+              PlanListOpFailed(v) => ChoiceMapLeafFailed(v)
+              PlanListOpNotList =>
+                ChoiceMapLeafFailed(
+                  Bottom([
+                    CueError::new(InvalidArg, "and() expects a list argument"),
+                  ]),
+                )
+            }
+          },
+          0,
+        ) {
+        ChoiceMapWaiting => PlanListOpWaiting
+        ChoiceMapFailed(v) => PlanListOpFailed(v)
+        ChoiceMapReady(id) => PlanListOpReady(id)
+      }
+    EffectiveListNeedChoice(v) => PlanListOpFailed(v)
+    EffectiveListWaiting => PlanListOpWaiting
+    EffectiveListFailed(v) => PlanListOpFailed(v)
+    EffectiveListNotList => PlanListOpNotList
+  }
+}
+
+///|
+fn Evaluator::plan_builtin_and_or(
+  self : Evaluator,
+  scope : Scope,
+  is_and : Bool,
+  arg : @syntax.Expr,
+  visited : Array[(Int32, String)],
+  cache : Map[String, Int32],
+) -> Result[Int32?, Value] {
+  let arg_pid = match
+    self.plan_operand_with_boundary(scope, arg, visited, cache) {
+    Err(v) => return Err(v)
+    Ok(None) => return Ok(None)
+    Ok(Some(op)) =>
+      match self.admit_planned_operand(op, OperandBuiltinListArgument) {
+        OperandReady(id) => id
+        OperandWaiting => {
+          self.plan_pending = true
+          return Ok(None)
+        }
+        OperandFailed(v) =>
+          return match self.plan_operand_failure(v) {
+            Err(v) => Err(v)
+            Ok(pid) => Ok(Some(pid))
+          }
+      }
+  }
+  match self.plan_and_or_list_term(is_and, arg_pid) {
+    PlanListOpReady(id) => Ok(Some(id))
+    PlanListOpEmptyOr | PlanListOpNotList => Ok(None)
+    PlanListOpWaiting =>
+      match self.alloc_plan(PListAndOr(is_and, arg_pid)) {
+        Err(v) => Err(v)
+        Ok(id) => Ok(Some(id))
+      }
+    PlanListOpFailed(v) => Err(v)
+  }
+}
+
+///|
 fn Evaluator::expand_plan_source_active_field_entries(
   self : Evaluator,
   act : PlanEmbedActiveState,
@@ -8909,43 +13736,41 @@ fn Evaluator::expand_plan_source_active_field_entries(
   owner_pkg_id : Int32,
   under_closed : Bool,
   path_prefix : String,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
+  let mut result : EmbedExpansion = EmbedNoContribution
   for j, entry in fg.entries {
     match self.budget.consume_step() {
       Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
       Ok(_) => ()
     }
     let entry_path = plan_encoded_key([path_prefix, "fe", j.to_string()])
-    match entry.payload {
+    let one = match entry.payload {
       FieldExpr(expr) =>
-        match
-          self.expand_plan_source_embed_expr(
-            PlanEmbedActive(act),
-            entry.scope,
-            expr,
-            owner_pkg_id,
-            under_closed,
-            entry_path,
-            parent_mode=PlanParentFieldOwner(field_key),
-          ) {
-          Err(v) => return Err(v)
-          Ok(_) => ()
-        }
+        self.expand_plan_source_embed_expr(
+          PlanEmbedActive(act),
+          entry.scope,
+          expr,
+          owner_pkg_id,
+          under_closed,
+          entry_path,
+          parent_mode=PlanParentFieldOwner(field_key),
+        )
       FieldValue(value, origin, owner_pkg) =>
         if plan_value_is_struct(value) {
-          match
-            self.expand_plan_source_active_value_embed(
-              act, field_key, value, origin, owner_pkg, under_closed, entry_path,
-            ) {
-            Err(v) => return Err(v)
-            Ok(_) => ()
-          }
+          self.expand_plan_source_active_value_embed(
+            act, field_key, value, origin, owner_pkg, under_closed, entry_path,
+          )
         } else {
           act.out_embed_values.push(value)
+          Ok(EmbedExpanded(true, embed_value_contribution_shape(value)))
         }
     }
+    match one {
+      Err(v) => return Err(v)
+      Ok(exp) => result = combine_embed_expansion(result, exp)
+    }
   }
-  Ok(true)
+  Ok(result)
 }
 
 ///|
@@ -8954,7 +13779,7 @@ fn Evaluator::expand_plan_source_active_fallback(
   act : PlanEmbedActiveState,
   scope : Scope,
   expr : @syntax.Expr,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
   let prev_pending = self.plan_pending
   self.plan_pending = false
   let v = self.eval_expr_in_scope(scope, expr)
@@ -8962,7 +13787,7 @@ fn Evaluator::expand_plan_source_active_fallback(
   self.plan_pending = prev_pending
   if hit_pending {
     act.closed.pending = true
-    return Ok(true)
+    return Ok(EmbedWaiting)
   }
   match v {
     Bottom(errs) =>
@@ -8972,7 +13797,7 @@ fn Evaluator::expand_plan_source_active_fallback(
         for e in errs {
           act.out_errors.push(e)
         }
-        Ok(true)
+        Ok(EmbedExpanded(true, ContributionNoContribution))
       }
     _ => {
       let fb_key = plan_encoded_key([
@@ -9002,7 +13827,7 @@ fn Evaluator::expand_plan_source_active_close(
   under_closed : Bool,
   path_prefix : String,
   parent_mode : PlanBodyParent,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
   let cache : Map[String, Int32] = Map([])
   let planned = match self.plan_term_for_expr_inner(scope, inner, [], cache) {
     Err(v) => return Err(v)
@@ -9038,7 +13863,7 @@ fn Evaluator::expand_plan_source_active_close(
   match self.demand_close_term(pid) {
     DemandCloseWaiting => {
       act.closed.pending = true
-      Ok(true)
+      Ok(EmbedWaiting)
     }
     DemandCloseFailed(v) =>
       if plan_embed_value_is_resource_error(v) {
@@ -9054,7 +13879,7 @@ fn Evaluator::expand_plan_source_active_close(
               CueError::new(InvalidOp, "close argument failed"),
             )
         }
-        Ok(true)
+        Ok(EmbedExpanded(true, ContributionNoContribution))
       }
     DemandCloseReady(closed) =>
       self.expand_plan_term_embed_active(
@@ -9073,7 +13898,7 @@ fn Evaluator::expand_plan_source_active_regular_binding(
   owner_pkg_id : Int32,
   under_closed : Bool,
   path_prefix : String,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
   let mut cur : Scope? = Some(scope)
   while cur is Some(sc) {
     for ab in sc.aliases {
@@ -9087,7 +13912,7 @@ fn Evaluator::expand_plan_source_active_regular_binding(
               span=original_expr.span(),
             ),
           )
-          return Ok(true)
+          return Ok(EmbedExpanded(true, ContributionNoContribution))
         }
         act.binding_visited.push(vkey)
         let result = match ab.target {
@@ -9110,7 +13935,7 @@ fn Evaluator::expand_plan_source_active_regular_binding(
                   plan_encoded_key([path_prefix, "alias"]),
                 )
               }
-              None => Ok(true)
+              None => Ok(EmbedExpanded(true, ContributionNoContribution))
             }
           ExprAlias(tscope, expr) =>
             self.expand_plan_source_embed_expr(
@@ -9180,7 +14005,7 @@ fn Evaluator::expand_plan_source_active_regular_binding(
               span=original_expr.span(),
             ),
           )
-          return Ok(true)
+          return Ok(EmbedExpanded(true, ContributionNoContribution))
         }
         act.binding_visited.push(vkey)
         let result = self.expand_plan_source_embed_expr(
@@ -9213,7 +14038,7 @@ fn Evaluator::expand_plan_source_active_regular_binding(
                 span=original_expr.span(),
               ),
             )
-            return Ok(true)
+            return Ok(EmbedExpanded(true, ContributionNoContribution))
           }
           act.binding_visited.push(vkey)
           let fkey = plan_view_scope_field_key(
@@ -9234,12 +14059,51 @@ fn Evaluator::expand_plan_source_active_regular_binding(
           let _ = act.binding_visited.pop()
           return result
         }
-        None => return Ok(true)
+        None => return Ok(EmbedExpanded(true, ContributionNoContribution))
       }
     }
     cur = sc.parent
   }
   self.expand_plan_source_active_fallback(act, scope, original_expr)
+}
+
+///|
+fn plan_merge_view_shape(
+  view : PlanSourceView,
+  participant : Int32,
+  shape : ContributionShape,
+) -> Unit {
+  if participant >= 0 && participant < view.participant_shapes.length() {
+    view.participant_shapes[participant] = combine_contribution_shape(
+      view.participant_shapes[participant],
+      shape,
+    )
+  }
+}
+
+///|
+fn plan_merge_view_list_term(
+  view : PlanSourceView,
+  participant : Int32,
+  term : Int32,
+) -> Unit {
+  if participant >= 0 && participant < view.participant_list_terms.length() {
+    let terms = view.participant_list_terms[participant]
+    if !terms.contains(term) {
+      terms.push(term)
+    }
+  }
+}
+
+///|
+fn plan_direct_list_expr_candidate(expr : @syntax.Expr) -> Bool {
+  match unwrap_plan_parens(expr) {
+    Slice(_, _, _, _) | List(_, _, _, _) => true
+    Call(callee, args, _) =>
+      args.length() == 1 &&
+      (plan_callee_is_and(callee) || plan_callee_is_or(callee))
+    _ => false
+  }
 }
 
 ///|
@@ -9252,12 +14116,72 @@ fn Evaluator::expand_plan_source_embed_expr(
   under_closed : Bool,
   path_prefix : String,
   parent_mode~ : PlanBodyParent = PlanParentCurrent,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
   let expr_span = expr.span()
+  if plan_direct_list_expr_candidate(expr) {
+    match
+      self.plan_operand_for_demand(pscope, expr, [], Map([]), OperandEmbed) {
+      Err(v) => return Err(v)
+      Ok(Some(list_pid)) => {
+        let list_ok = match self.plan_is_list_like(list_pid) {
+          Err(v) =>
+            if plan_embed_value_is_resource_error(v) {
+              return Err(v)
+            } else {
+              false
+            }
+          Ok(flag) => flag
+        }
+        if list_ok {
+          match sink {
+            PlanEmbedView(vs) => {
+              plan_merge_view_list_term(vs.view, vs.participant, list_pid)
+              return Ok(EmbedExpanded(false, ContributionTransparentList))
+            }
+            PlanEmbedActive(act) => {
+              let desc = match
+                self.build_plan_embed_descriptor(
+                  act.view,
+                  act.spec.scope,
+                  pscope,
+                  expr,
+                  act.steps_prefix,
+                  0,
+                  owner_pkg_id,
+                  under_closed,
+                  true,
+                  plan_encoded_key([act.spec.key, path_prefix, "dl"]),
+                  act.spec.key,
+                  path_prefix,
+                  None,
+                  FieldValueDerived,
+                  false,
+                ) {
+                Err(v) => return Err(v)
+                Ok(d) => d
+              }
+              act.out_embed_lists.push({
+                desc,
+                selection_identity: self.host_selection_identity(),
+                yield_owner_id: act.owner_yield_id,
+                yield_group_id: act.yield_group_id,
+                parent_yield: match act.parent_yield {
+                  Some(s) => s
+                  None => ""
+                },
+              })
+              return Ok(EmbedExpanded(true, ContributionTransparentList))
+            }
+          }
+        }
+      }
+      Ok(None) => ()
+    }
+  }
   match plan_embed_expr_shape(expr) {
     PlanShapeOther =>
       match
@@ -9265,7 +14189,18 @@ fn Evaluator::expand_plan_source_embed_expr(
           sink, pscope, expr, owner_pkg_id, under_closed, path_prefix, parent_mode,
         ) {
         Err(v) => return Err(v)
-        Ok(PlanEmbedChoiceExpanded(flag)) => return Ok(flag)
+        Ok(PlanEmbedChoiceExpanded(exp)) => return Ok(exp)
+        Ok(PlanEmbedChoicePending) =>
+          match sink {
+            PlanEmbedActive(act) => {
+              act.closed.pending = true
+              return Ok(EmbedWaiting)
+            }
+            PlanEmbedView(vs) => {
+              vs.view.pending = true
+              return Ok(EmbedWaiting)
+            }
+          }
         Ok(PlanEmbedChoiceNotSource) => ()
       }
     _ => ()
@@ -9290,7 +14225,7 @@ fn Evaluator::expand_plan_source_embed_expr(
         PlanEmbedActive(act) => act.out_contribs.length()
         PlanEmbedView(_) => 0
       }
-      let left_ok = match
+      let left_exp = match
         self.expand_plan_source_embed_expr(
           sink,
           pscope,
@@ -9301,9 +14236,9 @@ fn Evaluator::expand_plan_source_embed_expr(
           parent_mode~,
         ) {
         Err(v) => return Err(v)
-        Ok(flag) => flag
+        Ok(exp) => exp
       }
-      let right_ok = match
+      let right_exp = match
         self.expand_plan_source_embed_expr(
           sink,
           pscope,
@@ -9314,7 +14249,7 @@ fn Evaluator::expand_plan_source_embed_expr(
           parent_mode~,
         ) {
         Err(v) => return Err(v)
-        Ok(flag) => flag
+        Ok(exp) => exp
       }
       match sink {
         PlanEmbedActive(act) =>
@@ -9347,7 +14282,7 @@ fn Evaluator::expand_plan_source_embed_expr(
           }
         PlanEmbedView(_) => ()
       }
-      Ok(left_ok || right_ok)
+      Ok(combine_embed_expansion(left_exp, right_exp))
     }
     PlanShapeDefRef(name, kind) =>
       match find_lexical_field_group_owner(pscope, kind, name) {
@@ -9398,6 +14333,8 @@ fn Evaluator::expand_plan_source_embed_expr(
             PlanEmbedView(_) => 0
           }
           let mut child_closed = false
+          let mut saw_any = false
+          let mut child_exp : EmbedExpansion = EmbedNoContribution
           for j, entry in fg.entries {
             match entry.payload {
               FieldExpr(expr) =>
@@ -9411,7 +14348,13 @@ fn Evaluator::expand_plan_source_embed_expr(
                     PlanParentFieldOwner(FieldKey::new(kind, name, def_pkg)),
                   ) {
                   Err(v) => return Err(v)
-                  Ok(flag) => if flag { child_closed = true }
+                  Ok(exp) => {
+                    saw_any = true
+                    child_exp = combine_embed_expansion(child_exp, exp)
+                    if embed_expansion_flag(exp) {
+                      child_closed = true
+                    }
+                  }
                 }
               FieldValue(value, _, _) =>
                 if plan_value_is_struct(value) {
@@ -9424,15 +14367,28 @@ fn Evaluator::expand_plan_source_embed_expr(
                       PlanParentFieldOwner(FieldKey::new(kind, name, def_pkg)),
                     ) {
                     Err(v) => return Err(v)
-                    Ok(flag) => if flag { child_closed = true }
+                    Ok(exp) => {
+                      saw_any = true
+                      child_exp = combine_embed_expansion(child_exp, exp)
+                      if embed_expansion_flag(exp) {
+                        child_closed = true
+                      }
+                    }
                   }
                 } else {
+                  saw_any = true
                   match sink {
                     PlanEmbedActive(act) => act.out_embed_values.push(value)
                     PlanEmbedView(_) => ()
                   }
                 }
             }
+          }
+          match child_exp {
+            EmbedWaiting => return Ok(EmbedWaiting)
+            EmbedNeedChoice => return Ok(EmbedNeedChoice)
+            EmbedFailed(v) => return Ok(EmbedFailed(v))
+            _ => ()
           }
           if is_active {
             match sink {
@@ -9458,7 +14414,12 @@ fn Evaluator::expand_plan_source_embed_expr(
               PlanEmbedView(_) => ()
             }
           }
-          Ok(true)
+          let def_shape = if saw_any {
+            ContributionExplicitStruct
+          } else {
+            ContributionNoContribution
+          }
+          Ok(EmbedExpanded(true, def_shape))
         }
         None =>
           match sink {
@@ -9470,9 +14431,9 @@ fn Evaluator::expand_plan_source_embed_expr(
                   span=expr_span,
                 ),
               )
-              Ok(true)
+              Ok(EmbedExpanded(true, ContributionNoContribution))
             }
-            PlanEmbedView(_) => Ok(false)
+            PlanEmbedView(_) => Ok(EmbedNoContribution)
           }
       }
     PlanShapeOther =>
@@ -9499,6 +14460,20 @@ fn Evaluator::expand_plan_source_embed_expr(
                   under_closed,
                   plan_encoded_key([path_prefix, "closecall"]),
                   parent_mode,
+                )
+              } else if args.length() == 1 &&
+                (
+                  (
+                    plan_callee_is_and(callee) &&
+                    !is_bound_in_scope(pscope, "and", Regular)
+                  ) ||
+                  (
+                    plan_callee_is_or(callee) &&
+                    !is_bound_in_scope(pscope, "or", Regular)
+                  )
+                ) {
+                self.expand_plan_source_active_selector(
+                  act, pscope, expr, owner_pkg_id, under_closed, path_prefix,
                 )
               } else {
                 self.expand_plan_source_active_fallback(act, pscope, expr)
@@ -9534,7 +14509,13 @@ fn Evaluator::expand_plan_source_embed_expr(
                   parent_mode,
                 ) {
                 Err(v) => Err(v)
-                Ok(_) => Ok(true)
+                Ok(exp) =>
+                  match exp {
+                    EmbedExpanded(_, shape) => Ok(EmbedExpanded(true, shape))
+                    EmbedNoContribution =>
+                      Ok(EmbedExpanded(true, ContributionNoContribution))
+                    other => Ok(other)
+                  }
               }
             None => {
               // A projection contributes the same constraints whether written
@@ -9542,12 +14523,13 @@ fn Evaluator::expand_plan_source_embed_expr(
               vs.view.sources.push({
                 key: path_prefix,
                 participant: vs.participant,
+                boundary: vs.boundary,
                 owner_pkg: owner_pkg_id,
                 under_closed,
                 scope: pscope,
                 kind: PlanSourceProjection(expr),
               })
-              Ok(false)
+              Ok(EmbedNoContribution)
             }
           }
         }
@@ -9565,30 +14547,55 @@ fn Evaluator::expand_plan_source_struct_scope(
   under_closed : Bool,
   path_prefix : String,
   parent_mode : PlanBodyParent,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
   match sink {
-    PlanEmbedActive(act) =>
-      self.eval_plan_source_active_body(
-        act,
-        match parent_scope {
-          Some(sc) => sc
-          None =>
-            return Err(bottom_err(InvalidOp, "missing active parent scope"))
-        },
-        decls,
-        plan_encoded_key([path_prefix, "body"]),
-        owner_pkg_id,
-        under_closed,
-        parent_mode,
-        false,
-      )
+    PlanEmbedActive(act) => {
+      let parent = match parent_scope {
+        Some(sc) => sc
+        None => return Err(bottom_err(InvalidOp, "missing active parent scope"))
+      }
+      match
+        self.eval_plan_source_active_body(
+          act,
+          parent,
+          decls,
+          plan_encoded_key([path_prefix, "body"]),
+          owner_pkg_id,
+          under_closed,
+          parent_mode,
+          false,
+        ) {
+        Err(v) => Err(v)
+        Ok((flag, shape)) => Ok(EmbedExpanded(flag, shape))
+      }
+    }
     PlanEmbedView(vs) => {
       let view = vs.view
       let participant = vs.participant
+      let facts = collect_struct_boundary_facts(decls, StructExpression)
+      let boundary_id = view.struct_boundaries.length()
+      view.struct_boundaries.push({
+        facts,
+        participant,
+        parent: vs.boundary,
+        produced: ContributionNoContribution,
+      })
+      let child_sink = PlanEmbedView({
+        view,
+        participant,
+        boundary: boundary_id,
+      })
+      if plan_struct_decls_have_ellipsis(decls) {
+        view.current_allow_ellipsis = true
+        if participant >= 0 &&
+          participant < view.participant_has_ellipsis.length() {
+          view.participant_has_ellipsis[participant] = true
+        }
+      }
       let pscope = self.new_scope(parent_scope)
       pscope.owner_pkg_id = owner_pkg_id
       view.plan_scope_ids.set(pscope.id, true)
@@ -9598,9 +14605,106 @@ fn Evaluator::expand_plan_source_struct_scope(
       }
       let scoped : Array[ScopedDecl] = []
       let cursor : Ref[Int32] = { val: 0, }
+      let view_ctx_key = plan_encoded_key([path_prefix, "viewstruct"])
+      let view_ctx = build_body_binding_context(decls, view_ctx_key, false)
+      let view_base_scope = match parent_scope {
+        Some(sc) => sc
+        None => pscope
+      }
+      let view_analysis : BodyBindingAnalysis = {
+        current: view_ctx,
+        parent_scope: view_base_scope,
+        dep_cache: Map([]),
+        dep_visiting: Map([]),
+        presence_cache: Map([]),
+        presence_visiting: Map([]),
+        evidence_scope: None,
+        evidence_cache: Map([]),
+        evidence_visiting: Map([]),
+      }
+      let view_decisions = match
+        self.compute_body_field_decisions(
+          view_analysis, view_ctx, view_base_scope, decls,
+        ) {
+        Err(v) => return Err(v)
+        Ok(d) => d
+      }
       register_decls_scoped(pscope, pscope, decls, scoped, true, cursor)
+      for di, decl in decls {
+        match decl {
+          Field(labels, value, attrs, span) =>
+            if !labels.is_empty() {
+              let (first, _rhs) = desugar_chained_field(
+                labels, value, attrs, span,
+              )
+              match view_decisions.get(di) {
+                Some(dec) =>
+                  if body_field_decision_is_promoted(dec) {
+                    let found : (String, @syntax.IdentKind)? = match
+                      first.label {
+                      Ident(name, kind, _) => Some((name, kind))
+                      StringLit(name, _) => Some((name, Regular))
+                      _ => None
+                    }
+                    match found {
+                      Some(pair) =>
+                        match find_field_group(pscope, pair.1, pair.0) {
+                          Some(group) =>
+                            group.constraint = merge_field_constraint(
+                              group.constraint,
+                              dec.effective_constraint,
+                            )
+                          None => ()
+                        }
+                      None => ()
+                    }
+                  }
+                None => ()
+              }
+            }
+          _ => ()
+        }
+      }
+      pscope.body_binding_context = Some(view_ctx)
       while pscope.embeds.length() > 0 {
         ignore(pscope.embeds.pop())
+      }
+      let decl_infos : Map[String, Array[(Int32, @syntax.FieldConstraint)]] = Map([],
+      )
+      for di, decl in decls {
+        match decl {
+          Field(labels, value, attrs, span) =>
+            if !labels.is_empty() {
+              let (first, _rhs) = desugar_chained_field(
+                labels, value, attrs, span,
+              )
+              let pair_opt : (String, @syntax.FieldConstraint)? = match
+                first.label {
+                Ident(name, kind, _) =>
+                  Some(
+                    (plan_ident_kind_tag(kind) + ":" + name, first.constraint),
+                  )
+                StringLit(name, _) => Some(("R:" + name, first.constraint))
+                _ => None
+              }
+              match pair_opt {
+                Some(pair) => {
+                  let key = pair.0
+                  let arr = match decl_infos.get(key) {
+                    Some(a) => a
+                    None => {
+                      let a : Array[(Int32, @syntax.FieldConstraint)] = []
+                      decl_infos.set(key, a)
+                      a
+                    }
+                  }
+                  arr.push((di, pair.1))
+                }
+                None => ()
+              }
+            }
+          _ => ()
+        }
       }
       for fi in 0..<pscope.fields.length() {
         match self.budget.consume_step() {
@@ -9608,9 +14712,13 @@ fn Evaluator::expand_plan_source_struct_scope(
           Ok(_) => ()
         }
         let fg = pscope.fields[fi]
-        let key_text = field_key_cache_key(
-          FieldKey::new(fg.kind, fg.name, owner_pkg_id),
-        )
+        let field_key = FieldKey::new(fg.kind, fg.name, owner_pkg_id)
+        let infos : Array[(Int32, @syntax.FieldConstraint)] = match
+          decl_infos.get(plan_ident_kind_tag(fg.kind) + ":" + fg.name) {
+          Some(a) => a
+          None => []
+        }
+        let key_text = field_key_cache_key(field_key)
         match view.slot_index.get(key_text) {
           Some(found) => {
             let shared = view.slot_groups[found]
@@ -9618,20 +14726,84 @@ fn Evaluator::expand_plan_source_struct_scope(
               shared.constraint,
               fg.constraint,
             )
+            let start = shared.entries.length()
             for entry in fg.entries {
               shared.entries.push(entry)
             }
             shared.state = Unstarted
             pscope.fields[fi] = shared
+            for j in 0..<fg.entries.length() {
+              let info = if j < infos.length() {
+                infos[j]
+              } else {
+                (-1, fg.constraint)
+              }
+              let di = info.0
+              let declared = info.1
+              let eff = if di >= 0 {
+                match view_decisions.get(di) {
+                  Some(d) => d.effective_constraint
+                  None => declared
+                }
+              } else {
+                declared
+              }
+              slot_evidence_record(
+                view,
+                found,
+                start + j,
+                field_key,
+                path_prefix,
+                path_prefix + "/d" + di.to_string(),
+                StaticDeclaration,
+                declared,
+                eff,
+                false,
+                false,
+              )
+            }
           }
           None => {
-            view.slot_index.set(key_text, view.slot_groups.length())
+            let si = view.slot_groups.length()
+            view.slot_index.set(key_text, si)
             view.slot_groups.push(fg)
             view.slot_owner_scopes.push(pscope)
+            slot_evidence_ensure(view, si)
+            for j in 0..<fg.entries.length() {
+              let info = if j < infos.length() {
+                infos[j]
+              } else {
+                (-1, fg.constraint)
+              }
+              let di = info.0
+              let declared = info.1
+              let eff = if di >= 0 {
+                match view_decisions.get(di) {
+                  Some(d) => d.effective_constraint
+                  None => declared
+                }
+              } else {
+                declared
+              }
+              slot_evidence_record(
+                view,
+                si,
+                j,
+                field_key,
+                path_prefix,
+                path_prefix + "/d" + di.to_string(),
+                StaticDeclaration,
+                declared,
+                eff,
+                false,
+                false,
+              )
+            }
           }
         }
       }
       let mut closed_any = false
+      let mut produced : ContributionShape = ContributionNoContribution
       for di, decl in decls {
         match decl {
           Field(labels, value, attrs, span) =>
@@ -9640,20 +14812,37 @@ fn Evaluator::expand_plan_source_struct_scope(
                 labels, value, attrs, span,
               )
               let key = path_prefix + "/d" + di.to_string()
+              let eff_constraint : @syntax.FieldConstraint = match
+                view_decisions.get(di) {
+                Some(d) => d.effective_constraint
+                None => first.constraint
+              }
               match first.label {
                 DynamicExpr(_, _) | DynamicInterp(_, _) =>
                   view.sources.push({
                     key,
                     participant,
+                    boundary: boundary_id,
                     owner_pkg: owner_pkg_id,
                     under_closed,
                     scope: pscope,
-                    kind: PlanSourceDynamic(first, first.constraint, rhs, span),
+                    kind: PlanSourceDynamic(
+                      {
+                        alias_name: first.alias_name,
+                        label: first.label,
+                        constraint: eff_constraint,
+                        span: first.span,
+                      },
+                      eff_constraint,
+                      rhs,
+                      span,
+                    ),
                   })
                 Pattern(alias_opt, key_expr, _) =>
                   view.sources.push({
                     key,
                     participant,
+                    boundary: boundary_id,
                     owner_pkg: owner_pkg_id,
                     under_closed,
                     scope: pscope,
@@ -9666,6 +14855,7 @@ fn Evaluator::expand_plan_source_struct_scope(
             view.sources.push({
               key: path_prefix + "/d" + di.to_string(),
               participant,
+              boundary: boundary_id,
               owner_pkg: owner_pkg_id,
               under_closed,
               scope: pscope,
@@ -9674,7 +14864,7 @@ fn Evaluator::expand_plan_source_struct_scope(
           Embed(expr, _, _) =>
             match
               self.expand_plan_source_embed_expr(
-                sink,
+                child_sink,
                 pscope,
                 expr,
                 owner_pkg_id,
@@ -9682,12 +14872,27 @@ fn Evaluator::expand_plan_source_struct_scope(
                 path_prefix + "/e" + di.to_string(),
               ) {
               Err(v) => return Err(v)
-              Ok(flag) => if flag { closed_any = true }
+              Ok(exp) =>
+                match exp {
+                  EmbedExpanded(flag, _) => {
+                    produced = merge_embed_expansion(produced, exp)
+                    if flag {
+                      closed_any = true
+                    }
+                  }
+                  EmbedNoContribution => ()
+                  EmbedWaiting | EmbedNeedChoice => {
+                    view.pending = true
+                    closed_any = true
+                  }
+                  EmbedFailed(v) => return Err(v)
+                }
             }
           _ => ()
         }
       }
-      Ok(closed_any)
+      view.struct_boundaries[boundary_id].produced = produced
+      Ok(EmbedExpanded(closed_any, ContributionNoContribution))
     }
   }
 }
@@ -9735,6 +14940,10 @@ fn plan_collect_active_closed_embed_fields(
 }
 
 ///|
+
+///|
+
+///|
 fn Evaluator::eval_plan_source_active_body(
   self : Evaluator,
   st : PlanEmbedActiveState,
@@ -9745,18 +14954,49 @@ fn Evaluator::eval_plan_source_active_body(
   under_closed : Bool,
   parent_mode : PlanBodyParent,
   is_comprehension_body : Bool,
-) -> Result[Bool, Value] {
+) -> Result[(Bool, ContributionShape), Value] {
   let view = st.view
   let self_allowed = st.self_allowed
   let static_fields : Array[PlanBodyField] = []
   let lets : Array[(String, @syntax.Expr)] = []
   let direct_fields : Array[String] = []
+  let boundary_role = if is_comprehension_body {
+    ComprehensionYield
+  } else {
+    StructExpression
+  }
+  let boundary_facts = collect_struct_boundary_facts(decls, boundary_role)
+  let body_ctx = build_body_binding_context(
+    decls, body_key, is_comprehension_body,
+  )
+  let analysis : BodyBindingAnalysis = {
+    current: body_ctx,
+    parent_scope,
+    dep_cache: Map([]),
+    dep_visiting: Map([]),
+    presence_cache: Map([]),
+    presence_visiting: Map([]),
+    evidence_scope: None,
+    evidence_cache: Map([]),
+    evidence_visiting: Map([]),
+  }
+  let decisions = match
+    self.compute_body_field_decisions(analysis, body_ctx, parent_scope, decls) {
+    Err(v) => return Err(v)
+    Ok(d) => d
+  }
+  let mut produced : ContributionShape = ContributionNoContribution
   for di, decl in decls {
     match decl {
       Let(name, expr, _) => lets.push((name, expr))
       Field(labels, value, attrs, span) =>
         if !labels.is_empty() {
           let (first, rhs) = desugar_chained_field(labels, value, attrs, span)
+          let eff_constraint : @syntax.FieldConstraint = match
+            decisions.get(di) {
+            Some(d) => d.effective_constraint
+            None => first.constraint
+          }
           match first.label {
             Ident(name, kind, _) =>
               if !(kind == Regular && !plan_self_allows(self_allowed, name)) {
@@ -9764,7 +15004,7 @@ fn Evaluator::eval_plan_source_active_body(
                   decl_idx: di,
                   kind,
                   name,
-                  constraint: first.constraint,
+                  constraint: eff_constraint,
                   expr: rhs,
                   alias_name: first.alias_name,
                   lexical: true,
@@ -9776,7 +15016,7 @@ fn Evaluator::eval_plan_source_active_body(
                   decl_idx: di,
                   kind: Regular,
                   name,
-                  constraint: first.constraint,
+                  constraint: eff_constraint,
                   expr: rhs,
                   alias_name: first.alias_name,
                   lexical: false,
@@ -9795,6 +15035,7 @@ fn Evaluator::eval_plan_source_active_body(
     parent: parent_mode,
     static_fields,
     lets,
+    binding_context: Some(body_ctx),
   }
   let steps = st.steps_prefix.copy()
   steps.push(PlanScopeBody(desc))
@@ -9805,6 +15046,7 @@ fn Evaluator::eval_plan_source_active_body(
     Err(v) => return Err(v)
     Ok(sc) => sc
   }
+  body_scope.body_binding_context = Some(body_ctx)
   for f in static_fields {
     match self.budget.consume_step() {
       Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
@@ -9834,6 +15076,12 @@ fn Evaluator::eval_plan_source_active_body(
         group,
         body_scope,
         f.expr,
+        fkey,
+        ActiveYield,
+        f.constraint,
+        f.constraint,
+        false,
+        false,
       ) {
       Err(v) => return Err(v)
       Ok(_) => ()
@@ -9852,6 +15100,21 @@ fn Evaluator::eval_plan_source_active_body(
       Field(labels, value, attrs, span) =>
         if !labels.is_empty() {
           let (first, rhs) = desugar_chained_field(labels, value, attrs, span)
+          let eff_constraint : @syntax.FieldConstraint = match
+            decisions.get(di) {
+            Some(d) => d.effective_constraint
+            None => first.constraint
+          }
+          let promoted = match decisions.get(di) {
+            Some(d) => body_field_decision_is_promoted(d)
+            None => first.constraint == Optional && eff_constraint != Optional
+          }
+          if promoted {
+            produced = combine_contribution_shape(
+              produced,
+              ContributionExplicitStruct,
+            )
+          }
           match first.label {
             Ident(name, kind, _) =>
               if kind == Regular && !plan_self_allows(self_allowed, name) {
@@ -9870,7 +15133,7 @@ fn Evaluator::eval_plan_source_active_body(
                   steps,
                   kind,
                   name,
-                  constraint: first.constraint,
+                  constraint: eff_constraint,
                   expr: rhs,
                   owner_pkg: owner_pkg_id,
                   lexical: true,
@@ -9898,7 +15161,7 @@ fn Evaluator::eval_plan_source_active_body(
                   steps,
                   kind: Regular,
                   name,
-                  constraint: first.constraint,
+                  constraint: eff_constraint,
                   expr: rhs,
                   owner_pkg: owner_pkg_id,
                   lexical: false,
@@ -9952,7 +15215,7 @@ fn Evaluator::eval_plan_source_active_body(
                       steps: dyn_steps,
                       kind: Regular,
                       name: dyn_name,
-                      constraint: first.constraint,
+                      constraint: eff_constraint,
                       expr: rhs,
                       owner_pkg: owner_pkg_id,
                       lexical: false,
@@ -9962,13 +15225,14 @@ fn Evaluator::eval_plan_source_active_body(
                     if !st.out_writes.contains(dyn_name) {
                       st.out_writes.push(dyn_name)
                     }
+                    produced = combine_contribution_shape(
+                      produced,
+                      ContributionExplicitStruct,
+                    )
                     let fkey = FieldKey::new(Regular, dyn_name, owner_pkg_id)
                     let (si, group) = match
                       self.ensure_plan_source_slot(
-                        view,
-                        fkey,
-                        first.constraint,
-                        body_scope,
+                        view, fkey, eff_constraint, body_scope,
                       ) {
                       Err(v) => return Err(v)
                       Ok(pair) => pair
@@ -9985,6 +15249,12 @@ fn Evaluator::eval_plan_source_active_body(
                         group,
                         body_scope,
                         rhs,
+                        fkey,
+                        DynamicLabel,
+                        eff_constraint,
+                        eff_constraint,
+                        true,
+                        false,
                       ) {
                       Err(v) => return Err(v)
                       Ok(_) => ()
@@ -10065,7 +15335,7 @@ fn Evaluator::eval_plan_source_active_body(
                       steps: dyn_steps,
                       kind: Regular,
                       name: dyn_name,
-                      constraint: first.constraint,
+                      constraint: eff_constraint,
                       expr: rhs,
                       owner_pkg: owner_pkg_id,
                       lexical: false,
@@ -10075,13 +15345,14 @@ fn Evaluator::eval_plan_source_active_body(
                     if !st.out_writes.contains(dyn_name) {
                       st.out_writes.push(dyn_name)
                     }
+                    produced = combine_contribution_shape(
+                      produced,
+                      ContributionExplicitStruct,
+                    )
                     let fkey = FieldKey::new(Regular, dyn_name, owner_pkg_id)
                     let (si, group) = match
                       self.ensure_plan_source_slot(
-                        view,
-                        fkey,
-                        first.constraint,
-                        body_scope,
+                        view, fkey, eff_constraint, body_scope,
                       ) {
                       Err(v) => return Err(v)
                       Ok(pair) => pair
@@ -10098,6 +15369,12 @@ fn Evaluator::eval_plan_source_active_body(
                         group,
                         body_scope,
                         rhs,
+                        fkey,
+                        DynamicLabel,
+                        eff_constraint,
+                        eff_constraint,
+                        true,
+                        false,
                       ) {
                       Err(v) => return Err(v)
                       Ok(_) => ()
@@ -10160,18 +15437,44 @@ fn Evaluator::eval_plan_source_active_body(
         }
       Let(_, _, _) => ()
       Embed(expr, _, _) => {
-        let sink = PlanEmbedActive({ ..st, body_key, steps_prefix: steps, })
+        let sink_state : PlanEmbedActiveState = {
+          ..st,
+          body_key,
+          steps_prefix: steps,
+        }
         match
           self.expand_plan_source_embed_expr(
-            sink,
+            PlanEmbedActive(sink_state),
             body_scope,
             expr,
             owner_pkg_id,
             under_closed,
             plan_encoded_key([body_key, "e", di.to_string()]),
+            parent_mode~,
           ) {
           Err(v) => return Err(v)
-          Ok(_) => ()
+          Ok(exp) =>
+            match exp {
+              EmbedExpanded(_, shape) =>
+                produced = combine_contribution_shape(produced, shape)
+              EmbedNoContribution => ()
+              EmbedWaiting | EmbedNeedChoice => st.closed.pending = true
+              EmbedFailed(v) =>
+                if plan_embed_value_is_resource_error(v) {
+                  return Err(v)
+                } else {
+                  match v {
+                    Bottom(errs) =>
+                      for e in errs {
+                        st.out_errors.push(e)
+                      }
+                    _ =>
+                      st.out_errors.push(
+                        CueError::new(InvalidOp, "embed contribution failed"),
+                      )
+                  }
+                }
+            }
         }
       }
       Comprehension(clauses2, body2, _span2) => {
@@ -10191,6 +15494,7 @@ fn Evaluator::eval_plan_source_active_body(
             st.out_contribs,
             st.out_value_contribs,
             st.out_embed_sources,
+            st.out_embed_lists,
             st.out_patterns,
             st.out_raw,
             st.out_errors,
@@ -10202,10 +15506,15 @@ fn Evaluator::eval_plan_source_active_body(
             parent_yield=nested_parent,
           ) {
           Err(v) => return Err(v)
-          Ok(_) => ()
+          Ok(nested_shape) =>
+            produced = combine_contribution_shape(produced, nested_shape)
         }
       }
-      Ellipsis(span) =>
+      Ellipsis(span) => {
+        produced = combine_contribution_shape(
+          produced,
+          ContributionExplicitStruct,
+        )
         st.out_errors.push(
           CueError::new(
             InvalidOp,
@@ -10213,6 +15522,7 @@ fn Evaluator::eval_plan_source_active_body(
             span~,
           ),
         )
+      }
       Attribute(_) => ()
     }
     match decl {
@@ -10314,7 +15624,12 @@ fn Evaluator::eval_plan_source_active_body(
       rules: own_rules,
     })
   }
-  Ok(st.closed.rules.length() > rules_before)
+  Ok(
+    (
+      st.closed.rules.length() > rules_before,
+      finalize_struct_boundary(boundary_facts, produced),
+    ),
+  )
 }
 
 ///|
@@ -10393,15 +15708,17 @@ fn Evaluator::build_plan_source_view(
   participants : Array[Int32],
   closed_pids : Map[Int32, Bool],
   participant_selections : Array[Array[(String, Int32)]],
+  host~ : HostBinding? = None,
 ) -> Result[PlanSourceView, Value] {
-  self.plan_choice_selected_fields = Map([])
   let view : PlanSourceView = {
     slot_groups: [],
     slot_owner_scopes: [],
     slot_index: Map([]),
+    slot_evidence: [],
     plan_scope_ids: Map([]),
     sources: [],
     closed_flags: [],
+    ellipsis_flags: [],
     static_entry_counts: [],
     injected_entries: Map([]),
     body_scopes: Map([]),
@@ -10414,10 +15731,44 @@ fn Evaluator::build_plan_source_view(
     plan_alias_projections: Map([]),
     list_roots: Map([]),
     participant_selections: [],
+    struct_boundaries: [],
+    participant_shapes: [],
+    participant_has_ellipsis: [],
+    participant_list_terms: [],
+    current_allow_ellipsis: false,
+    pending: false,
   }
   for sel in participant_selections {
     view.participant_selections.push(sel.copy())
   }
+  for _ in 0..<participants.length() {
+    view.participant_shapes.push(ContributionNoContribution)
+    view.participant_has_ellipsis.push(false)
+    view.participant_list_terms.push([])
+  }
+  match host {
+    Some(_) =>
+      self.with_host_view_env(host, view, HostCollecting, fn() {
+        self.build_plan_source_view_into(
+          view, participants, closed_pids, participant_selections,
+        )
+      })
+    None =>
+      self.build_plan_source_view_into(
+        view, participants, closed_pids, participant_selections,
+      )
+  }
+}
+
+///|
+fn Evaluator::build_plan_source_view_into(
+  self : Evaluator,
+  view : PlanSourceView,
+  participants : Array[Int32],
+  closed_pids : Map[Int32, Bool],
+  participant_selections : Array[Array[(String, Int32)]],
+) -> Result[PlanSourceView, Value] {
+  self.plan_choice_selected_fields = Map([])
   let pid_seen : Map[Int32, Int32] = Map([])
   for idx, pid in participants {
     match self.budget.consume_step() {
@@ -10445,30 +15796,69 @@ fn Evaluator::build_plan_source_view(
         saved_sel, extra_sel,
       )
     }
+    view.current_allow_ellipsis = false
+    let rule_count_before = view.value_closed_rules.length()
     let step_res : Result[Bool, Value] = match self.plan_nodes[pid] {
       PStruct(node) => {
-        let sink = PlanEmbedView({ view, participant: idx, })
-        self.expand_plan_source_struct_scope(
-          sink,
-          node.parent_scope,
-          node.decls,
-          node.owner_pkg_id,
-          closed_pids.contains(pid),
+        let sink = PlanEmbedView({ view, participant: idx, boundary: -1, })
+        match
+          self.expand_plan_source_struct_scope(
+            sink,
+            node.parent_scope,
+            node.decls,
+            node.owner_pkg_id,
+            closed_pids.contains(pid),
+            prefix,
+            PlanParentCurrent,
+          ) {
+          Err(v) => Err(v)
+          Ok(exp) =>
+            match exp {
+              EmbedExpanded(flag, _) => Ok(flag)
+              EmbedNoContribution => Ok(false)
+              EmbedWaiting | EmbedNeedChoice => {
+                view.pending = true
+                Ok(false)
+              }
+              EmbedFailed(v) => Err(v)
+            }
+        }
+      }
+      PValue(v, origin, owner_pkg) => {
+        if plan_value_allows_ellipsis(v) {
+          view.current_allow_ellipsis = true
+        }
+        if plan_value_is_struct(v) {
+          plan_merge_view_shape(view, idx, ContributionExplicitStruct)
+        }
+        self.expand_plan_value_struct_into_view(
+          view,
+          v,
+          origin,
+          owner_pkg,
           prefix,
-          PlanParentCurrent,
+          ExternalContribution,
         )
       }
-      PValue(v, origin, owner_pkg) =>
-        self.expand_plan_value_struct_into_view(
-          view, v, origin, owner_pkg, prefix,
-        )
       _ => Ok(false)
     }
     self.plan_choice_selection = saved_sel
     match step_res {
       Err(v) => return Err(v)
-      Ok(flag) => view.closed_flags.push(flag)
+      Ok(flag) => {
+        if view.current_allow_ellipsis {
+          while view.value_closed_rules.length() > rule_count_before {
+            ignore(view.value_closed_rules.pop())
+          }
+        }
+        view.closed_flags.push(flag)
+        view.ellipsis_flags.push(view.current_allow_ellipsis)
+      }
     }
+  }
+  view.static_entry_counts.clear()
+  while view.slot_evidence.length() < view.slot_groups.length() {
+    view.slot_evidence.push({ contributions: [], })
   }
   for g in view.slot_groups {
     view.static_entry_counts.push(g.entries.length())
@@ -10484,6 +15874,7 @@ fn Evaluator::expand_plan_value_struct_into_view(
   origin : FieldValueOrigin,
   owner_pkg_id : Int32,
   path_prefix : String,
+  slot_origin : SlotContributionOrigin,
 ) -> Result[Bool, Value] {
   match value {
     Struct(sv) => {
@@ -10538,6 +15929,19 @@ fn Evaluator::expand_plan_value_struct_into_view(
         })
         group.state = Unstarted
         view.contribution_entries.set(map_key, (si, entry_idx))
+        slot_evidence_record(
+          view,
+          si,
+          entry_idx,
+          fkey,
+          path_prefix,
+          entry_path,
+          slot_origin,
+          f.constraint,
+          f.constraint,
+          false,
+          false,
+        )
       }
       Ok(true)
     }
@@ -10613,6 +16017,9 @@ fn Evaluator::rebuild_plan_contribution_scope(
             state: Evaluated(value, None),
           })
         }
+        for pair in desc.iteration_bindings {
+          child.iteration_bindings.push(pair)
+        }
         if desc.value_name != "" {
           let source_steps : Array[PlanScopeStep] = if desc.source_env_absolute {
             let arr = desc.source_env_base_steps.copy()
@@ -10656,20 +16063,27 @@ fn Evaluator::rebuild_plan_contribution_scope(
                 ) {
                 Err(v) => return Err(v)
                 Ok(Some(pid)) =>
-                  match self.prepare_list(pid) {
-                    ListShape(shape) =>
+                  match
+                    self.resolve_effective_list(
+                      pid,
+                      demand=EffectiveListDemandProjectionTarget,
+                    ) {
+                    EffectiveListReady(shape) =>
                       if proj.elem_index < shape.positions.length() {
                         child.element_terms.set(
                           desc.value_name,
                           shape.positions[proj.elem_index],
                         )
                       }
-                    ListFailure(v) =>
+                    EffectiveListChoice(_)
+                    | EffectiveListEquivalent(_)
+                    | EffectiveListNeedChoice(_) => self.plan_pending = true
+                    EffectiveListFailed(v) =>
                       if plan_embed_value_is_resource_error(v) {
                         return Err(v)
                       }
-                    ListWaiting => self.plan_pending = true
-                    NotAListPlan => ()
+                    EffectiveListWaiting => self.plan_pending = true
+                    EffectiveListNotList => ()
                   }
                 Ok(None) => ()
               }
@@ -10698,6 +16112,12 @@ fn Evaluator::attach_plan_source_value_entry(
   value : Value,
   origin : FieldValueOrigin,
   owner_pkg_id : Int32,
+  field_key : FieldKey,
+  slot_origin : SlotContributionOrigin,
+  declared_constraint : @syntax.FieldConstraint,
+  effective_constraint : @syntax.FieldConstraint,
+  dynamic_key : Bool,
+  pattern_generated : Bool,
 ) -> Result[Unit, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
@@ -10715,6 +16135,10 @@ fn Evaluator::attach_plan_source_value_entry(
           }
           old_group.state = Unstarted
           if old_group.kind == group.kind && old_group.name == group.name {
+            slot_evidence_record(
+              view, old_si, old_ei, field_key, spec_key, contrib_key, slot_origin,
+              declared_constraint, effective_constraint, dynamic_key, pattern_generated,
+            )
             return Ok(())
           }
         }
@@ -10728,6 +16152,10 @@ fn Evaluator::attach_plan_source_value_entry(
   })
   group.state = Unstarted
   view.contribution_entries.set(map_key, (si, idx))
+  slot_evidence_record(
+    view, si, idx, field_key, spec_key, contrib_key, slot_origin, declared_constraint,
+    effective_constraint, dynamic_key, pattern_generated,
+  )
   Ok(())
 }
 
@@ -10740,24 +16168,55 @@ fn Evaluator::expand_plan_embed_term_into_view(
   participant : Int32,
   path_prefix : String,
   under_closed : Bool,
+  boundary : Int32,
 ) -> Result[Bool, Value] {
+  if view.pending {
+    return Ok(false)
+  }
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  let t = self.plan_unwrap_bindings(term)
+  let t = match self.resolve_constraint_head(term) {
+    ConstraintHeadWaiting => {
+      view.pending = true
+      return Ok(false)
+    }
+    ConstraintHeadFailed(v) => return Err(v)
+    ConstraintHeadReady(pid) =>
+      if pid != term {
+        return self.expand_plan_embed_term_into_view(
+          view, pid, desc, participant, path_prefix, under_closed, boundary,
+        )
+      } else {
+        self.plan_unwrap_bindings(term)
+      }
+  }
   match self.plan_nodes[t] {
     PStruct(node) => {
-      let sink = PlanEmbedView({ view, participant, })
-      self.expand_plan_source_struct_scope(
-        sink,
-        node.parent_scope,
-        node.decls,
-        node.owner_pkg_id,
-        under_closed,
-        path_prefix,
-        PlanParentCurrent,
-      )
+      let sink = PlanEmbedView({ view, participant, boundary, })
+      match
+        self.expand_plan_source_struct_scope(
+          sink,
+          node.parent_scope,
+          node.decls,
+          node.owner_pkg_id,
+          under_closed,
+          path_prefix,
+          PlanParentCurrent,
+        ) {
+        Err(v) => Err(v)
+        Ok(exp) =>
+          match exp {
+            EmbedExpanded(flag, _) => Ok(flag)
+            EmbedNoContribution => Ok(false)
+            EmbedWaiting | EmbedNeedChoice => {
+              view.pending = true
+              Ok(false)
+            }
+            EmbedFailed(v) => Err(v)
+          }
+      }
     }
     PConjunction(ids) => {
       let mut closed_any = false
@@ -10770,6 +16229,7 @@ fn Evaluator::expand_plan_embed_term_into_view(
             participant,
             plan_encoded_key([path_prefix, "c", i.to_string()]),
             under_closed,
+            boundary,
           ) {
           Err(v) => return Err(v)
           Ok(flag) => if flag { closed_any = true }
@@ -10783,7 +16243,8 @@ fn Evaluator::expand_plan_embed_term_into_view(
         patterns: [],
         allow_all: false,
       }
-      if !view.value_closed_rules.contains(rule) {
+      if !self.plan_term_has_ellipsis(inner) &&
+        !view.value_closed_rules.contains(rule) {
         view.value_closed_rules.push(rule)
       }
       match
@@ -10794,6 +16255,7 @@ fn Evaluator::expand_plan_embed_term_into_view(
           participant,
           plan_encoded_key([path_prefix, "cl"]),
           true,
+          boundary,
         ) {
         Err(v) => Err(v)
         Ok(_) => Ok(true)
@@ -10805,7 +16267,8 @@ fn Evaluator::expand_plan_embed_term_into_view(
         patterns: [],
         allow_all: false,
       }
-      if !view.value_closed_rules.contains(rule) {
+      if !self.plan_term_has_ellipsis(inner) &&
+        !view.value_closed_rules.contains(rule) {
         view.value_closed_rules.push(rule)
       }
       match
@@ -10816,10 +16279,15 @@ fn Evaluator::expand_plan_embed_term_into_view(
           participant,
           plan_encoded_key([path_prefix, "scl"]),
           under_closed,
+          boundary,
         ) {
         Err(v) => Err(v)
         Ok(_) => Ok(true)
       }
+    }
+    PHostSlot(_) => {
+      view.pending = true
+      Ok(false)
     }
     PValue(v, origin, owner_pkg) =>
       match v {
@@ -10830,34 +16298,39 @@ fn Evaluator::expand_plan_embed_term_into_view(
             origin,
             owner_pkg,
             plan_encoded_key([path_prefix, "pv"]),
+            EmbeddedContribution,
           )
         _ => Ok(false)
       }
     PBinding(inner, _) =>
       self.expand_plan_embed_term_into_view(
-        view, inner, desc, participant, path_prefix, under_closed,
+        view, inner, desc, participant, path_prefix, under_closed, boundary,
       )
     PProjection(target, path) =>
       match self.resolve_projection(target, path) {
         ProjectionTerms(pid) =>
           self.expand_plan_embed_term_into_view(
-            view, pid, desc, participant, path_prefix, under_closed,
+            view, pid, desc, participant, path_prefix, under_closed, boundary,
           )
         ProjectionSlot(prep, si) =>
           match self.projection_slot_term(prep, si) {
             ProjectionTerms(pid) =>
               self.expand_plan_embed_term_into_view(
-                view, pid, desc, participant, path_prefix, under_closed,
+                view, pid, desc, participant, path_prefix, under_closed, boundary,
               )
-            ProjectionPending =>
-              Err(bottom_err(CycleError, "projected value is pending"))
+            ProjectionPending => {
+              view.pending = true
+              Ok(false)
+            }
             ProjectionFailed(v) => Err(v)
             ProjectionAbsent =>
               Err(bottom_err(UndefinedRef, "projected field not found"))
             ProjectionUnsupported | ProjectionSlot(_, _) => Ok(false)
           }
-        ProjectionPending =>
-          Err(bottom_err(CycleError, "projected value is pending"))
+        ProjectionPending => {
+          view.pending = true
+          Ok(false)
+        }
         ProjectionFailed(v) => Err(v)
         ProjectionAbsent =>
           Err(bottom_err(UndefinedRef, "projected field not found"))
@@ -10867,10 +16340,12 @@ fn Evaluator::expand_plan_embed_term_into_view(
       match self.demand_close_term(t) {
         DemandCloseReady(pid) =>
           self.expand_plan_embed_term_into_view(
-            view, pid, desc, participant, path_prefix, under_closed,
+            view, pid, desc, participant, path_prefix, under_closed, boundary,
           )
-        DemandCloseWaiting =>
-          Err(bottom_err(CycleError, "close argument is pending"))
+        DemandCloseWaiting => {
+          view.pending = true
+          Ok(false)
+        }
         DemandCloseFailed(v) => Err(v)
       }
     PSelectedHost(roots, path_sel) => {
@@ -10891,12 +16366,20 @@ fn Evaluator::expand_plan_embed_term_into_view(
             participant,
             plan_encoded_key([path_prefix, "h", i.to_string()]),
             under_closed,
+            boundary,
           ) {
           Err(v) => {
             failure = Some(v)
             break
           }
-          Ok(flag) => if flag { closed_any = true }
+          Ok(flag) => {
+            if flag {
+              closed_any = true
+            }
+            if view.pending {
+              break
+            }
+          }
         }
       }
       self.plan_choice_selection = saved_sel
@@ -10909,11 +16392,12 @@ fn Evaluator::expand_plan_embed_term_into_view(
     | PListTemplate(_, _, _)
     | PListSources(_)
     | PListClosed(_)
+    | PListSlice(_, _, _)
     | PExpr(_, _)
     | PExprClose(_, _)
     | PTop
     | PConflict(_) => Ok(false)
-    PChoice(_, _) => Ok(false)
+    PChoice(_, _) | PListAndOr(_, _) => Ok(false)
   }
 }
 
@@ -10933,9 +16417,19 @@ fn Evaluator::inject_plan_embed_fallback_value(
         desc.fallback_origin,
         desc.owner_pkg,
         path_prefix,
+        EmbeddedContribution,
       )
     _ => Ok(false)
   }
+}
+
+///|
+priv enum EmbedInjectOutcome {
+  EmbedInjected
+  EmbedNoContribution
+  EmbedWaiting
+  EmbedFailed(Value)
+  EmbedRequiresResolution
 }
 
 ///|
@@ -10945,7 +16439,7 @@ fn Evaluator::inject_plan_embed_descriptor(
   spec : SourceSpec,
   desc : PlanEmbedSourceDesc,
   scope_by_key : Map[String, Scope],
-) -> Result[Bool, Value] {
+) -> Result[EmbedInjectOutcome, Value] {
   let base_scope = match scope_by_key.get(desc.spec_key) {
     Some(sc) => sc
     None => spec.scope
@@ -10958,6 +16452,15 @@ fn Evaluator::inject_plan_embed_descriptor(
   }
   match resolved {
     PlanEmbedResTerm(term) => {
+      let term = match
+        self.select_plan_embed_term_choices(
+          term,
+          plan_embed_choice_key(desc),
+          0,
+        ) {
+        Err(v) => return Err(v)
+        Ok(pid) => pid
+      }
       let metas : Array[PlanResolvedFieldMeta] = []
       let pats : Array[Value] = []
       let visited : Map[String, Bool] = Map([])
@@ -10966,53 +16469,68 @@ fn Evaluator::inject_plan_embed_descriptor(
         Err(v) => Err(v)
         Ok(PlanEmbedAnalyzeStruct(_)) => {
           let expand_term = self.strip_plan_embed_final_close(term, desc)
-          self.expand_plan_embed_term_into_view(
-            view,
-            expand_term,
-            desc,
-            spec.participant,
-            path_prefix,
-            desc.under_closed,
-          )
+          match
+            self.expand_plan_embed_term_into_view(
+              view,
+              expand_term,
+              desc,
+              spec.participant,
+              path_prefix,
+              desc.under_closed,
+              spec.boundary,
+            ) {
+            Err(v) => Err(v)
+            Ok(_) => Ok(EmbedInjected)
+          }
         }
-        Ok(_) =>
+        Ok(PlanEmbedAnalyzeNonStruct) =>
           match desc.fallback_value {
             Some(v) =>
-              self.inject_plan_embed_fallback_value(view, desc, v, path_prefix)
-            None => Ok(false)
+              match
+                self.inject_plan_embed_fallback_value(
+                  view, desc, v, path_prefix,
+                ) {
+                Err(e) => Err(e)
+                Ok(true) => Ok(EmbedInjected)
+                Ok(false) => Ok(EmbedNoContribution)
+              }
+            None => Ok(EmbedRequiresResolution)
+          }
+        Ok(PlanEmbedAnalyzePending) => Ok(EmbedWaiting)
+        Ok(PlanEmbedAnalyzeFailed(v)) => Ok(EmbedFailed(v))
+        Ok(PlanEmbedAnalyzeUnsupported) =>
+          match desc.fallback_value {
+            Some(v) =>
+              match
+                self.inject_plan_embed_fallback_value(
+                  view, desc, v, path_prefix,
+                ) {
+                Err(e) => Err(e)
+                Ok(true) => Ok(EmbedInjected)
+                Ok(false) => Ok(EmbedNoContribution)
+              }
+            None => Ok(EmbedRequiresResolution)
           }
       }
     }
     PlanEmbedResScalar(v) =>
-      self.inject_plan_embed_fallback_value(view, desc, v, path_prefix)
-    PlanEmbedResPending =>
-      match desc.fallback_value {
-        Some(v) =>
-          self.inject_plan_embed_fallback_value(view, desc, v, path_prefix)
-        None => Err(bottom_err(CycleError, "projected value is pending"))
+      match self.inject_plan_embed_fallback_value(view, desc, v, path_prefix) {
+        Err(e) => Err(e)
+        Ok(true) => Ok(EmbedInjected)
+        Ok(false) => Ok(EmbedNoContribution)
       }
-    PlanEmbedResFailed(v) =>
-      if plan_embed_value_is_resource_error(v) {
-        Err(v)
-      } else {
-        Err(v)
-      }
+    PlanEmbedResPending => Ok(EmbedWaiting)
+    PlanEmbedResFailed(v) => Ok(EmbedFailed(v))
     PlanEmbedResUnsupported =>
       match desc.fallback_value {
         Some(v) =>
-          self.inject_plan_embed_fallback_value(view, desc, v, path_prefix)
-        None =>
           match
-            self.eval_embed_descriptor_fallback_value(view, base_scope, desc) {
-            Err(v) => Err(v)
-            Ok(PlanEmbedResScalar(v)) =>
-              self.inject_plan_embed_fallback_value(view, desc, v, path_prefix)
-            Ok(PlanEmbedResFailed(v)) => Err(v)
-            Ok(PlanEmbedResPending) =>
-              Err(bottom_err(CycleError, "projected value is pending"))
-            Ok(PlanEmbedResUnsupported) => Ok(false)
-            Ok(PlanEmbedResTerm(_)) => Ok(false)
+            self.inject_plan_embed_fallback_value(view, desc, v, path_prefix) {
+            Err(e) => Err(e)
+            Ok(true) => Ok(EmbedInjected)
+            Ok(false) => Ok(EmbedNoContribution)
           }
+        None => Ok(EmbedRequiresResolution)
       }
   }
 }
@@ -11069,6 +16587,13 @@ fn Evaluator::inject_plan_previous_results(
               Ok(sc) => sc
             }
             let field_key = FieldKey::new(c.kind, c.name, c.owner_pkg)
+            let contrib_origin : SlotContributionOrigin = if c.dynamic_key {
+              DynamicLabel
+            } else if c.pattern_generated {
+              PatternContribution
+            } else {
+              ActiveYield
+            }
             let key_text = field_key_cache_key(field_key)
             let (si, group) = match view.slot_index.get(key_text) {
               Some(si) => {
@@ -11101,6 +16626,12 @@ fn Evaluator::inject_plan_previous_results(
                 group,
                 entry_scope,
                 c.expr,
+                field_key,
+                contrib_origin,
+                c.constraint,
+                c.constraint,
+                c.dynamic_key,
+                c.pattern_generated,
               ) {
               Err(v) => return Err(v)
               Ok(_) => ()
@@ -11165,6 +16696,12 @@ fn Evaluator::inject_plan_previous_results(
                 vc.value,
                 vc.origin,
                 field_key.owner_pkg,
+                field_key,
+                EmbeddedContribution,
+                vc.constraint,
+                vc.constraint,
+                vc.dynamic_key,
+                false,
               ) {
               Err(v) => return Err(v)
               Ok(_) => ()
@@ -11186,17 +16723,31 @@ fn Evaluator::inject_plan_previous_results(
     // Phase 2: once the complete view is built, resolve projection/source
     // descriptors into slots without holding stale scopes across fresh views.
     for spec in batch {
+      if view.pending {
+        break
+      }
       match prev.get(spec.key) {
         Some(res) =>
           for desc in res.embed_sources {
+            if view.pending {
+              break
+            }
             match
               self.inject_plan_embed_descriptor(view, spec, desc, scope_by_key) {
               Err(v) => return Err(v)
-              Ok(_) => ()
+              Ok(EmbedInjected) | Ok(EmbedNoContribution) => ()
+              Ok(EmbedWaiting) | Ok(EmbedRequiresResolution) => {
+                view.pending = true
+                break
+              }
+              Ok(EmbedFailed(v)) => return Err(v)
             }
           }
         None => ()
       }
+    }
+    if view.pending {
+      break
     }
   }
   Ok(())
@@ -11336,6 +16887,7 @@ fn Evaluator::eval_plan_source_spec_inner(
     contributions: [],
     value_contributions: [],
     embed_sources: [],
+    embed_lists: [],
     patterns: [],
     raw_patterns: [],
     embed_values: [],
@@ -11344,7 +16896,9 @@ fn Evaluator::eval_plan_source_spec_inner(
     errors: [],
     pending: false,
     closed_any: false,
+    zero_yield: false,
     yield_groups: [],
+    shape: ContributionNoContribution,
   }
   match spec.kind {
     PlanSourceDynamic(first, constraint, rhs, span) => {
@@ -11385,6 +16939,7 @@ fn Evaluator::eval_plan_source_spec_inner(
             pattern_generated: false,
           })
           res.writes.push(dyn_name)
+          res.shape = ContributionExplicitStruct
           Ok(res)
         }
         other => {
@@ -11426,13 +16981,17 @@ fn Evaluator::eval_plan_source_spec_inner(
           res.writes,
         ) {
         Err(v) => Err(v)
-        Ok(_) => Ok(res)
+        Ok(_) => {
+          res.shape = ContributionNoContribution
+          Ok(res)
+        }
       }
     }
     PlanSourceProjection(expr) => {
       let closed : PlanActiveClosed = {
         any: false,
         pending: false,
+        yielded: false,
         rules: [],
         rule_patterns: [],
         rule_owners: [],
@@ -11449,6 +17008,7 @@ fn Evaluator::eval_plan_source_spec_inner(
         out_contribs: res.contributions,
         out_value_contribs: res.value_contributions,
         out_embed_sources: res.embed_sources,
+        out_embed_lists: res.embed_lists,
         out_patterns: res.patterns,
         out_raw: res.raw_patterns,
         out_embed_values: res.embed_values,
@@ -11469,11 +17029,24 @@ fn Evaluator::eval_plan_source_spec_inner(
           spec.key,
         ) {
         Err(v) => Err(v)
-        Ok(_) => {
-          res.closed_any = closed.any
-          res.pending = closed.pending
-          Ok(res)
-        }
+        Ok(exp) =>
+          match exp {
+            EmbedFailed(v) => Err(v)
+            _ => {
+              let exp_pending = match exp {
+                EmbedWaiting | EmbedNeedChoice => true
+                _ => false
+              }
+              res.closed_any = closed.any
+              res.pending = closed.pending || exp_pending
+              res.shape = if res.pending {
+                ContributionPending
+              } else {
+                merge_embed_expansion(ContributionNoContribution, exp)
+              }
+              Ok(res)
+            }
+          }
       }
     }
     PlanSourceComp(clauses, body, span) => {
@@ -11484,6 +17057,7 @@ fn Evaluator::eval_plan_source_spec_inner(
       let closed : PlanActiveClosed = {
         any: false,
         pending: false,
+        yielded: false,
         rules: [],
         rule_patterns: [],
         rule_owners: [],
@@ -11503,6 +17077,7 @@ fn Evaluator::eval_plan_source_spec_inner(
           res.contributions,
           res.value_contributions,
           res.embed_sources,
+          res.embed_lists,
           res.patterns,
           res.raw_patterns,
           res.errors,
@@ -11513,10 +17088,12 @@ fn Evaluator::eval_plan_source_spec_inner(
           parent_yield=None,
         ) {
         Err(v) => Err(v)
-        Ok(_) => {
+        Ok(shape) => {
           res.closed_any = closed.any
           res.pending = closed.pending
+          res.zero_yield = !closed.yielded
           res.yield_groups = closed.yield_groups
+          res.shape = if closed.pending { ContributionPending } else { shape }
           Ok(res)
         }
       }
@@ -11538,6 +17115,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
   out_contribs : Array[PlanContribution],
   out_value_contribs : Array[PlanValueContribution],
   out_embed_sources : Array[PlanEmbedSourceDesc],
+  out_embed_lists : Array[PlanEmbedListDesc],
   out_patterns : Array[PatternConstraint],
   out_raw : Array[RawPattern],
   out_errors : Array[CueError],
@@ -11547,7 +17125,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
   self_allowed~ : Map[String, Bool]? = None,
   group_id~ : String = "",
   parent_yield~ : String? = None,
-) -> Result[Unit, Value] {
+) -> Result[ContributionShape, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
@@ -11565,7 +17143,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
             for e in errs {
               out_errors.push(e)
             }
-            Ok(())
+            Ok(ContributionNoContribution)
           }
           Bool(true) =>
             self.eval_plan_source_comp_clauses(
@@ -11580,6 +17158,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
               out_contribs,
               out_value_contribs,
               out_embed_sources,
+              out_embed_lists,
               out_patterns,
               out_raw,
               out_errors,
@@ -11590,7 +17169,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
               group_id~,
               parent_yield~,
             )
-          Bool(false) => Ok(())
+          Bool(false) => Ok(ContributionNoContribution)
           other =>
             if !is_concrete_value(other) {
               out_errors.push(
@@ -11600,7 +17179,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
                   span~,
                 ),
               )
-              Ok(())
+              Ok(ContributionNoContribution)
             } else {
               out_errors.push(
                 CueError::new(
@@ -11609,7 +17188,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
                   span~,
                 ),
               )
-              Ok(())
+              Ok(ContributionNoContribution)
             }
         }
       }
@@ -11621,7 +17200,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
             for e in errs {
               out_errors.push(e)
             }
-            Ok(())
+            Ok(ContributionNoContribution)
           }
           _ => {
             let child = self.new_scope(Some(cur_scope))
@@ -11648,6 +17227,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
             next_steps.push(
               PlanScopeSource({
                 bindings,
+                iteration_bindings: [],
                 source_expr: expr,
                 selector: PlanIterWhole,
                 value_name: name,
@@ -11673,6 +17253,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
               out_contribs,
               out_value_contribs,
               out_embed_sources,
+              out_embed_lists,
               out_patterns,
               out_raw,
               out_errors,
@@ -11687,6 +17268,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
         }
       }
       For(key_opt, val_name, source_expr, cspan) => {
+        let mut branch_shape : ContributionShape = ContributionNoContribution
         let mut self_ref = false
         match unwrap_plan_parens(source_expr) {
           Ident(name, Regular, _) =>
@@ -11745,7 +17327,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
           Struct(StructValue::normalized(fields, [], [], false))
         } else {
           let planned = match
-            self.list_binding_plan(
+            self.list_binding_operand_plan(
               view,
               spec.scope,
               cur_scope,
@@ -11754,17 +17336,30 @@ fn Evaluator::eval_plan_source_comp_clauses(
               0,
             ) {
             Err(v) => return Err(v)
-            Ok(Some(id)) => self.prepare_list(id)
-            Ok(None) => NotAListPlan
+            Ok(None) => EffectiveListNotList
+            Ok(Some(op)) =>
+              match self.admit_planned_operand(op, OperandIteration) {
+                OperandReady(id) =>
+                  self.resolve_effective_list(
+                    id,
+                    demand=EffectiveListDemandIteration,
+                  )
+                OperandWaiting => {
+                  closed.pending = true
+                  return Ok(ContributionPending)
+                }
+                OperandFailed(v) => EffectiveListFailed(v)
+              }
           }
           match planned {
-            ListShape(shape) => {
+            EffectiveListReady(shape) => {
               bound_positions = Some(shape.positions)
               read_projection = Some({
                 root: source_expr,
                 steps: steps.copy(),
                 parent_depth: 0,
                 path: [],
+                recipes: [],
                 elem_index: -1,
                 owner_pkg: spec.owner_pkg,
                 under_closed: spec.under_closed,
@@ -11775,12 +17370,22 @@ fn Evaluator::eval_plan_source_comp_clauses(
                 tail: None,
               })
             }
-            ListWaiting => {
+            EffectiveListWaiting => {
               closed.pending = true
-              return Ok(())
+              return Ok(ContributionPending)
             }
-            ListFailure(v) => v
-            NotAListPlan =>
+            EffectiveListFailed(v) => v
+            EffectiveListNeedChoice(v) => v
+            EffectiveListChoice(choice_pid)
+            | EffectiveListEquivalent(choice_pid) =>
+              match self.materialize_plan_outcome(choice_pid) {
+                PlanPending => {
+                  closed.pending = true
+                  return Ok(ContributionPending)
+                }
+                PlanReady(v, _) => v
+              }
+            EffectiveListNotList =>
               self.resolve_for_op(
                 self.eval_expr_in_scope(cur_scope, source_expr),
               )
@@ -11793,7 +17398,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
             for e in errs {
               out_errors.push(e)
             }
-            Ok(())
+            Ok(ContributionNoContribution)
           }
           Struct(s) => {
             for fi, f in s.fields {
@@ -11822,6 +17427,42 @@ fn Evaluator::eval_plan_source_comp_clauses(
                   target: ValueAlias(bval),
                   state: Evaluated(bval, None),
                 })
+              }
+              let iter_bindings : Array[(String, String)] = []
+              match key_opt {
+                Some(kname) =>
+                  if kname != "_" {
+                    iter_bindings.push(
+                      (
+                        kname,
+                        plan_encoded_key([
+                          path_key,
+                          "iter",
+                          idx.to_string(),
+                          "k",
+                          kname,
+                        ]),
+                      ),
+                    )
+                  }
+                None => ()
+              }
+              if val_name != "_" {
+                iter_bindings.push(
+                  (
+                    val_name,
+                    plan_encoded_key([
+                      path_key,
+                      "iter",
+                      idx.to_string(),
+                      "v",
+                      val_name,
+                    ]),
+                  ),
+                )
+              }
+              for pair in iter_bindings {
+                child.iteration_bindings.push(pair)
               }
               let child_path = plan_encoded_key([
                 path_key,
@@ -11852,6 +17493,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
                 next_steps.push(
                   PlanScopeSource({
                     bindings,
+                    iteration_bindings: iter_bindings.copy(),
                     source_expr,
                     selector,
                     value_name,
@@ -11879,6 +17521,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
                   out_contribs,
                   out_value_contribs,
                   out_embed_sources,
+                  out_embed_lists,
                   out_patterns,
                   out_raw,
                   out_errors,
@@ -11890,10 +17533,11 @@ fn Evaluator::eval_plan_source_comp_clauses(
                   parent_yield~,
                 ) {
                 Err(v) => return Err(v)
-                Ok(_) => ()
+                Ok(shape) =>
+                  branch_shape = combine_contribution_shape(branch_shape, shape)
               }
             }
-            Ok(())
+            Ok(branch_shape)
           }
           List(l) => {
             for i, elem in l.elems {
@@ -11921,6 +17565,42 @@ fn Evaluator::eval_plan_source_comp_clauses(
                   target: ValueAlias(bval),
                   state: Evaluated(bval, None),
                 })
+              }
+              let iter_bindings : Array[(String, String)] = []
+              match key_opt {
+                Some(kname) =>
+                  if kname != "_" {
+                    iter_bindings.push(
+                      (
+                        kname,
+                        plan_encoded_key([
+                          path_key,
+                          "iter",
+                          idx.to_string(),
+                          "k",
+                          kname,
+                        ]),
+                      ),
+                    )
+                  }
+                None => ()
+              }
+              if val_name != "_" {
+                iter_bindings.push(
+                  (
+                    val_name,
+                    plan_encoded_key([
+                      path_key,
+                      "iter",
+                      idx.to_string(),
+                      "v",
+                      val_name,
+                    ]),
+                  ),
+                )
+              }
+              for pair in iter_bindings {
+                child.iteration_bindings.push(pair)
               }
               if val_name != "_" && bound_positions is Some(ids) {
                 child.element_terms.set(val_name, ids[i])
@@ -11953,6 +17633,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
                     steps: proj.steps.copy(),
                     parent_depth: proj.parent_depth,
                     path: proj.path.copy(),
+                    recipes: proj.recipes.copy(),
                     elem_index: i,
                     owner_pkg: proj.owner_pkg,
                     under_closed: proj.under_closed,
@@ -12002,6 +17683,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
                 next_steps.push(
                   PlanScopeSource({
                     bindings,
+                    iteration_bindings: iter_bindings.copy(),
                     source_expr: resolved.expr,
                     selector: elem_selector,
                     value_name,
@@ -12029,6 +17711,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
                   out_contribs,
                   out_value_contribs,
                   out_embed_sources,
+                  out_embed_lists,
                   out_patterns,
                   out_raw,
                   out_errors,
@@ -12040,10 +17723,11 @@ fn Evaluator::eval_plan_source_comp_clauses(
                   parent_yield~,
                 ) {
                 Err(v) => return Err(v)
-                Ok(_) => ()
+                Ok(shape) =>
+                  branch_shape = combine_contribution_shape(branch_shape, shape)
               }
             }
-            Ok(())
+            Ok(branch_shape)
           }
           other => {
             let kind = if is_concrete_value(other) {
@@ -12058,12 +17742,13 @@ fn Evaluator::eval_plan_source_comp_clauses(
                 span=cspan,
               ),
             )
-            Ok(())
+            Ok(ContributionNoContribution)
           }
         }
       }
     }
   } else {
+    closed.yielded = true
     let body_key = plan_encoded_key([path_key, "body"])
     let active_state : PlanEmbedActiveState = {
       view,
@@ -12075,6 +17760,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
       out_contribs,
       out_value_contribs,
       out_embed_sources,
+      out_embed_lists,
       out_patterns,
       out_raw,
       out_embed_values,
@@ -12097,7 +17783,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
         true,
       ) {
       Err(v) => Err(v)
-      Ok(_) => Ok(())
+      Ok((_, shape)) => Ok(shape)
     }
   }
 }
@@ -12217,6 +17903,7 @@ fn plan_contribution_signature_line(c : PlanContribution) -> String {
           plan_sig_push(buf, pair.0)
           plan_sig_push(buf, value_sort_key(pair.1))
         }
+        plan_sig_push(buf, plan_iteration_bindings_key(desc.iteration_bindings))
         plan_sig_push(buf, @syntax.format_expr(desc.source_expr))
         plan_sig_push(buf, plan_iter_selector_key(desc.selector))
         plan_sig_push(buf, desc.value_name)
@@ -12278,6 +17965,7 @@ fn plan_embed_source_signature_line(d : PlanEmbedSourceDesc) -> String {
   for line in path_lines {
     plan_sig_push(buf, line)
   }
+  plan_sig_push(buf, plan_embed_recipes_signature(d.recipes))
   plan_sig_push(buf, d.closes.length().to_string())
   for pos in d.closes {
     plan_sig_push(buf, pos.to_string())
@@ -12318,6 +18006,17 @@ fn plan_embed_source_signature_line(d : PlanEmbedSourceDesc) -> String {
   for line in field_lines {
     plan_sig_push(buf, line)
   }
+  buf.to_string()
+}
+
+///|
+fn plan_embed_list_signature_line(d : PlanEmbedListDesc) -> String {
+  let buf = StringBuilder()
+  plan_sig_push(buf, plan_embed_source_signature_line(d.desc))
+  plan_sig_push(buf, d.selection_identity)
+  plan_sig_push(buf, d.yield_owner_id)
+  plan_sig_push(buf, d.yield_group_id)
+  plan_sig_push(buf, d.parent_yield)
   buf.to_string()
 }
 
@@ -12808,6 +18507,14 @@ fn Evaluator::plan_source_results_signature(
         for line in embed_source_lines {
           plan_sig_push(buf, line)
         }
+        let embed_list_lines : Array[String] = []
+        for d in r.embed_lists {
+          embed_list_lines.push(plan_embed_list_signature_line(d))
+        }
+        plan_sig_push(buf, embed_list_lines.length().to_string())
+        for line in embed_list_lines {
+          plan_sig_push(buf, line)
+        }
         let pat_lines : Array[String] = []
         for p in r.patterns {
           let pb = StringBuilder()
@@ -12858,6 +18565,7 @@ fn Evaluator::plan_source_results_signature(
         for line in yield_lines {
           plan_sig_push(buf, line)
         }
+        plan_sig_push(buf, contribution_shape_tag(r.shape))
         let err_lines : Array[String] = []
         for e in r.errors {
           let eb = StringBuilder()
@@ -12871,6 +18579,7 @@ fn Evaluator::plan_source_results_signature(
           plan_sig_push(buf, line)
         }
         plan_sig_push(buf, r.pending.to_string())
+        plan_sig_push(buf, r.zero_yield.to_string())
       }
       None => plan_sig_push(buf, "missing")
     }
@@ -13946,15 +19655,60 @@ fn Evaluator::collect_plan_term_evidence_atoms(
           }
         ProjectionAbsent | ProjectionUnsupported => ()
       }
+    PCloseArg(_) =>
+      match self.demand_close_term(t) {
+        DemandCloseReady(pid) =>
+          match
+            self.collect_plan_term_evidence_atoms(
+              state,
+              pid,
+              fallback_scope,
+              out,
+              depth + 1,
+            ) {
+            Err(v) => return Err(v)
+            Ok(_) => ()
+          }
+        DemandCloseWaiting => state.pending_flag[0] = true
+        DemandCloseFailed(v) =>
+          match self.plan_evidence_failure_value(v) {
+            Err(e) => return Err(e)
+            Ok(_) => ()
+          }
+      }
     PList(_)
     | PListTemplate(_, _, _)
     | PListSources(_)
     | PListClosed(_)
+    | PListSlice(_, _, _)
     | PStruct(_)
     | PTop
     | PConflict(_)
     | PChoice(_, _)
-    | PCloseArg(_) => ()
+    | PListAndOr(_, _) => ()
+    PHostSlot(_) =>
+      match self.resolve_constraint_head(t) {
+        ConstraintHeadReady(pid) =>
+          if pid != t {
+            match
+              self.collect_plan_term_evidence_atoms(
+                state,
+                pid,
+                fallback_scope,
+                out,
+                depth + 1,
+              ) {
+              Err(v) => return Err(v)
+              Ok(_) => ()
+            }
+          }
+        ConstraintHeadWaiting => state.pending_flag[0] = true
+        ConstraintHeadFailed(v) =>
+          match self.plan_evidence_failure_value(v) {
+            Err(e) => return Err(e)
+            Ok(_) => ()
+          }
+      }
   }
   Ok(())
 }
@@ -14416,6 +20170,7 @@ fn Evaluator::check_plan_source_cycles(
   closed_pids : Map[Int32, Bool],
   view : PlanSourceView,
   results : Map[String, SourceResult],
+  host~ : HostBinding? = None,
 ) -> Result[Unit, Value] {
   let graph = match self.build_plan_source_graph(view, results) {
     Err(v) => return Err(v)
@@ -14463,6 +20218,7 @@ fn Evaluator::check_plan_source_cycles(
         participants,
         closed_pids,
         view.participant_selections,
+        host~,
       ) {
       Err(v) => return Err(v)
       Ok(v) => v
@@ -14644,11 +20400,57 @@ fn Evaluator::plan_source_order_and_cycles(
 }
 
 ///|
+fn[T] Evaluator::with_host_view_env(
+  self : Evaluator,
+  host : HostBinding?,
+  view : PlanSourceView,
+  phase : HostPhase,
+  f : () -> T,
+) -> T {
+  match host {
+    Some(binding) =>
+      match self.find_host_frame_by_binding(binding) {
+        Some(frame) => {
+          let prev_env = frame.env
+          let prev_prep = frame.prep
+          let gen = self.next_host_view_generation
+          self.next_host_view_generation += 1
+          let (potential_fields, dynamic_sources) = plan_view_potential_field_info(
+            view,
+          )
+          let env : HostSlotEnv = {
+            binding,
+            view_generation: gen,
+            slot_groups: view.slot_groups,
+            slot_owner_scopes: view.slot_owner_scopes,
+            slot_index: view.slot_index,
+            phase,
+            selection_identity: self.host_selection_identity(),
+            ctx_id: 0,
+            potential_fields,
+            dynamic_sources,
+            dynamic_keys: Map([]),
+          }
+          frame.env = Some(env)
+          frame.prep = None
+          let result = f()
+          frame.env = prev_env
+          frame.prep = prev_prep
+          result
+        }
+        None => f()
+      }
+    None => f()
+  }
+}
+
+///|
 fn Evaluator::solve_plan_sources(
   self : Evaluator,
   participants : Array[Int32],
   closed_pids : Map[Int32, Bool],
   participant_selections : Array[Array[(String, Int32)]],
+  host~ : HostBinding? = None,
 ) -> Result[PlanSourceSolution, Value] {
   let mut prev_results : Map[String, SourceResult] = Map([])
   let mut prev_sig : String? = None
@@ -14656,7 +20458,10 @@ fn Evaluator::solve_plan_sources(
   for ;; {
     let order_view = match
       self.build_plan_source_view(
-        participants, closed_pids, participant_selections,
+        participants,
+        closed_pids,
+        participant_selections,
+        host~,
       ) {
       Err(v) => return Err(v)
       Ok(v) => v
@@ -14671,15 +20476,24 @@ fn Evaluator::solve_plan_sources(
       })
     }
     let empty_excluded : Map[String, Bool] = Map([])
-    match
-      self.inject_plan_previous_results(
-        order_view, prev_results, empty_excluded,
-      ) {
+    let inject_order = self.with_host_view_env(
+      host,
+      order_view,
+      HostCollecting,
+      fn() {
+        self.inject_plan_previous_results(
+          order_view, prev_results, empty_excluded,
+        )
+      },
+    )
+    match inject_order {
       Err(v) => return Err(v)
       Ok(_) => ()
     }
     let ordered = match
-      self.plan_source_order_and_cycles(order_view, prev_results) {
+      self.with_host_view_env(host, order_view, HostCollecting, fn() {
+        self.plan_source_order_and_cycles(order_view, prev_results)
+      }) {
       Err(v) => return Err(v)
       Ok(t) => t
     }
@@ -14696,33 +20510,39 @@ fn Evaluator::solve_plan_sources(
       }
       let fresh_view = match
         self.build_plan_source_view(
-          participants, closed_pids, participant_selections,
+          participants,
+          closed_pids,
+          participant_selections,
+          host~,
         ) {
         Err(v) => return Err(v)
         Ok(v) => v
       }
-      match
-        self.inject_plan_previous_results(fresh_view, state_results, excluded) {
-        Err(v) => return Err(v)
-        Ok(_) => ()
-      }
-      let mut fresh_spec : SourceSpec? = None
-      for fs in fresh_view.sources {
-        if fs.key == key {
-          fresh_spec = Some(fs)
-          break
+      let r = self.with_host_view_env(host, fresh_view, HostCollecting, fn() {
+        match
+          self.inject_plan_previous_results(fresh_view, state_results, excluded) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
         }
-      }
-      let r = match fresh_spec {
-        Some(fs) =>
-          match self.eval_plan_source_spec(fresh_view, fs) {
-            Err(v) => return Err(v)
-            Ok(r) => r
+        if fresh_view.pending {
+          return Ok(pending_source_result())
+        }
+        let mut fresh_spec : SourceSpec? = None
+        for fs in fresh_view.sources {
+          if fs.key == key {
+            fresh_spec = Some(fs)
+            break
           }
-        None =>
-          return Err(
-            bottom_err(CycleError, "conditional source `\{key}` missing"),
-          )
+        }
+        match fresh_spec {
+          Some(fs) => self.eval_plan_source_spec(fresh_view, fs)
+          None =>
+            Err(bottom_err(CycleError, "conditional source `\{key}` missing"))
+        }
+      })
+      let r = match r {
+        Err(v) => return Err(v)
+        Ok(r) => r
       }
       state_results.set(key, r)
     }
@@ -14753,24 +20573,50 @@ fn Evaluator::solve_plan_sources(
       }
       let final_view = match
         self.build_plan_source_view(
-          participants, closed_pids, participant_selections,
+          participants,
+          closed_pids,
+          participant_selections,
+          host~,
         ) {
         Err(v) => return Err(v)
         Ok(v) => v
       }
-      match
-        self.inject_plan_previous_results(
-          final_view, state_results, empty_excluded,
-        ) {
+      let final_check = self.with_host_view_env(
+        host,
+        final_view,
+        HostCollecting,
+        fn() {
+          match
+            self.inject_plan_previous_results(
+              final_view, state_results, empty_excluded,
+            ) {
+            Err(v) => return Err(v)
+            Ok(_) => ()
+          }
+          match
+            self.check_plan_source_cycles(
+              participants,
+              closed_pids,
+              final_view,
+              state_results,
+              host~,
+            ) {
+            Err(v) => return Err(v)
+            Ok(_) => Ok(())
+          }
+        },
+      )
+      match final_check {
         Err(v) => return Err(v)
         Ok(_) => ()
       }
-      match
-        self.check_plan_source_cycles(
-          participants, closed_pids, final_view, state_results,
-        ) {
-        Err(v) => return Err(v)
-        Ok(_) => ()
+      if final_view.pending {
+        return Err(
+          bottom_err(
+            CycleError,
+            "cyclic reference: conditional embeds remained pending",
+          ),
+        )
       }
       let pats : Array[PatternConstraint] = []
       let raws : Array[RawPattern] = []
@@ -14927,10 +20773,28 @@ fn Evaluator::collect_plan_instance_parts(
       | PListTemplate(_, _, _)
       | PListSources(_)
       | PListClosed(_)
+      | PListSlice(_, _, _)
       | PExpr(_, _)
       | PExprClose(_, _)
       | PTop
-      | PConflict(_) => ()
+      | PConflict(_)
+      | PListAndOr(_, _) => ()
+      PHostSlot(_) =>
+        match self.resolve_constraint_head(pid) {
+          ConstraintHeadReady(pid2) =>
+            if pid2 == pid {
+              return Err(
+                bottom_err(Incomplete, "incomplete host projection head"),
+              )
+            } else {
+              stack.push((pid2, bnds.copy(), uc, sel.copy()))
+            }
+          ConstraintHeadWaiting =>
+            return Err(
+              bottom_err(Incomplete, "incomplete host projection head"),
+            )
+          ConstraintHeadFailed(v) => return Err(v)
+        }
       PChoice(_, _) =>
         return Err(
           bottom_err(
@@ -14941,6 +20805,38 @@ fn Evaluator::collect_plan_instance_parts(
     }
   }
   Ok((participants, closed_pids, boundaries, participant_selections))
+}
+
+///|
+fn Evaluator::plan_term_has_ellipsis(self : Evaluator, term : Int32) -> Bool {
+  let t = self.plan_unwrap_bindings(term)
+  match self.plan_nodes[t] {
+    PStruct(node) => plan_struct_decls_have_ellipsis(node.decls)
+    PValue(v, _, _) => plan_value_allows_ellipsis(v)
+    PClosed(inner, _) | PShallowClosed(inner, _) =>
+      self.plan_term_has_ellipsis(inner)
+    PConjunction(ids) => {
+      for id in ids {
+        if self.plan_term_has_ellipsis(id) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn Evaluator::plan_participant_allows_ellipsis(
+  self : Evaluator,
+  pid : Int32,
+) -> Bool {
+  match self.plan_nodes[self.plan_unwrap_bindings(pid)] {
+    PStruct(node) => plan_struct_decls_have_ellipsis(node.decls)
+    PValue(v, _, _) => plan_value_allows_ellipsis(v)
+    _ => false
+  }
 }
 
 ///|
@@ -14965,7 +20861,9 @@ fn Evaluator::collect_closed_rules(
   for i, pid in participants {
     if i < final_view.closed_flags.length() &&
       final_view.closed_flags[i] &&
-      !covered.contains(pid) {
+      !covered.contains(pid) &&
+      !self.plan_participant_allows_ellipsis(pid) &&
+      !(i < final_view.ellipsis_flags.length() && final_view.ellipsis_flags[i]) {
       match self.plan_nodes[pid] {
         PStruct(node) => {
           all_boundaries.push({
@@ -14987,7 +20885,11 @@ fn Evaluator::collect_closed_rules(
           let idx = spec.participant
           if idx >= 0 && idx < participants.length() {
             let pid = participants[idx]
-            if !covered.contains(pid) && !extra_closed.contains(pid) {
+            if !covered.contains(pid) &&
+              !extra_closed.contains(pid) &&
+              !self.plan_participant_allows_ellipsis(pid) &&
+              !(idx < final_view.ellipsis_flags.length() &&
+              final_view.ellipsis_flags[idx]) {
               match self.plan_nodes[pid] {
                 PStruct(node) => {
                   all_boundaries.push({
@@ -15008,6 +20910,26 @@ fn Evaluator::collect_closed_rules(
   }
   let rules : Array[AllowedSet] = []
   for boundary in all_boundaries {
+    let mut ellipsis_boundary = false
+    for bpid in boundary.pids {
+      if self.plan_participant_allows_ellipsis(bpid) {
+        ellipsis_boundary = true
+        break
+      }
+      for i, pid in participants {
+        if pid == bpid &&
+          i < final_view.ellipsis_flags.length() &&
+          final_view.ellipsis_flags[i] {
+          ellipsis_boundary = true
+        }
+      }
+      if ellipsis_boundary {
+        break
+      }
+    }
+    if ellipsis_boundary {
+      continue
+    }
     match self.budget.consume_step() {
       Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
       Ok(_) => ()
@@ -15359,7 +21281,7 @@ fn Evaluator::plan_expr_provably_scalar(
 
 ///|
 priv enum PlanSelectorPurpose {
-  PlanSelectForProjection
+  PlanSelectForListOperand
 }
 
 ///|
@@ -15592,6 +21514,7 @@ fn combine_plan_preference_status(
 fn Evaluator::build_plan_preference_tree(
   self : Evaluator,
   pid : Int32,
+  host~ : HostBinding? = None,
 ) -> Result[PlanPreferenceBuild, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
@@ -15601,7 +21524,7 @@ fn Evaluator::build_plan_preference_tree(
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  let res = self.build_plan_preference_tree_inner(pid)
+  let res = self.build_plan_preference_tree_inner(pid, host~)
   self.budget.leave_depth()
   res
 }
@@ -15678,6 +21601,7 @@ fn plan_preference_tree_rewrite_single_leaf(
 fn Evaluator::build_plan_preference_tree_inner(
   self : Evaluator,
   pid : Int32,
+  host~ : HostBinding? = None,
 ) -> Result[PlanPreferenceBuild, Value] {
   let cur = self.plan_unwrap_bindings(pid)
   match self.plan_nodes[cur] {
@@ -15687,6 +21611,7 @@ fn Evaluator::build_plan_preference_tree_inner(
       let dead_errs : Array[CueError] = []
       let mut cycle_errs : Array[CueError] = []
       let mut pending = false
+      let mut ready_default = false
       for i, arm in arms {
         match self.budget.consume_step() {
           Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
@@ -15707,7 +21632,7 @@ fn Evaluator::build_plan_preference_tree_inner(
           let prev_active = self.plan_active_instance_id
           self.plan_pending = false
           let (res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-            self.build_plan_preference_tree(arm_unwrapped)
+            self.build_plan_preference_tree(arm_unwrapped, host~)
           })
           let hit_pending = self.plan_pending
           self.plan_pending = prev_pending
@@ -15745,6 +21670,15 @@ fn Evaluator::build_plan_preference_tree_inner(
                   if hit_pending {
                     pending = true
                   } else {
+                    let mut is_default = false
+                    for d in decisions {
+                      if d.selected_default {
+                        is_default = true
+                      }
+                    }
+                    if is_default {
+                      ready_default = true
+                    }
                     pref_arms.push({ tree, decisions, })
                   }
               }
@@ -15754,7 +21688,7 @@ fn Evaluator::build_plan_preference_tree_inner(
           let prev_active = self.plan_active_instance_id
           self.plan_pending = false
           let (eval_res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-            self.materialize_candidate_result(arm.plan)
+            self.materialize_candidate_result(arm.plan, host~)
           })
           let hit_pending = self.plan_pending
           self.plan_pending = prev_pending
@@ -15794,6 +21728,15 @@ fn Evaluator::build_plan_preference_tree_inner(
                           value: v,
                         })
                     }
+                    let mut is_default = false
+                    for d in decisions {
+                      if d.selected_default {
+                        is_default = true
+                      }
+                    }
+                    if is_default {
+                      ready_default = true
+                    }
                     pref_arms.push({ tree, decisions, })
                   }
               }
@@ -15803,7 +21746,7 @@ fn Evaluator::build_plan_preference_tree_inner(
       if !cycle_errs.is_empty() {
         return Err(Bottom(cycle_errs))
       }
-      if pending {
+      if pending && !ready_default {
         return Ok(PlanPrefBuildPending)
       }
       if pref_arms.is_empty() {
@@ -15832,7 +21775,7 @@ fn Evaluator::build_plan_preference_tree_inner(
       let prev_active = self.plan_active_instance_id
       self.plan_pending = false
       let (eval_res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-        self.materialize_candidate_result(pid)
+        self.materialize_candidate_result(pid, host~)
       })
       let hit_pending = self.plan_pending
       self.plan_pending = prev_pending
@@ -15988,8 +21931,9 @@ fn Evaluator::classify_choice_target(
 fn Evaluator::resolve_effective_candidates(
   self : Evaluator,
   pid : Int32,
+  host~ : HostBinding? = None,
 ) -> EffectiveChoiceResult {
-  match self.build_plan_preference_tree(pid) {
+  match self.build_plan_preference_tree(pid, host~) {
     Err(v) => EffectiveChoiceFailed(v)
     Ok(build) =>
       match build {
@@ -16034,9 +21978,10 @@ fn Evaluator::materialize_plan_choice_node(
   pid : Int32,
   arms : Array[PlanChoiceArm],
   had_default : Bool,
+  host~ : HostBinding? = None,
 ) -> PlanOutcome {
   let _ = (arms, had_default)
-  match self.resolve_effective_candidates(pid) {
+  match self.resolve_effective_candidates(pid, host~) {
     EffectiveChoiceWaiting => PlanPending
     EffectiveChoiceFailed(v) => PlanReady(v, self.new_scope(None))
     EffectiveChoiceReady(ready) =>
@@ -16127,7 +22072,7 @@ fn Evaluator::resolve_selector_target(
   purpose : PlanSelectorPurpose,
 ) -> SelectorTargetOutcome {
   match purpose {
-    PlanSelectForProjection => ()
+    PlanSelectForListOperand => ()
   }
   let cur = self.plan_unwrap_bindings(pid)
   match self.plan_nodes[cur] {
@@ -16345,6 +22290,19 @@ fn Evaluator::close_resolved_plan_shallow(
 ) -> CloseOriginOutcome {
   let cur = self.plan_unwrap_bindings(plan_pid)
   match self.plan_nodes[cur] {
+    PHostSlot(_) =>
+      match self.resolve_constraint_head_at(plan_pid, "close_shallow") {
+        ConstraintHeadReady(pid) =>
+          if pid == cur {
+            CloseOriginFailed(
+              bottom_err(Incomplete, "incomplete host projection head"),
+            )
+          } else {
+            self.close_resolved_plan_shallow(pid, leaf_value)
+          }
+        ConstraintHeadWaiting => CloseOriginWaiting
+        ConstraintHeadFailed(v) => CloseOriginFailed(v)
+      }
     PChoice(_, _) =>
       match self.resolve_effective_candidates(cur) {
         EffectiveChoiceWaiting => CloseOriginWaiting
@@ -16496,6 +22454,19 @@ fn Evaluator::demand_close_term(
       } else {
         self.demand_close_term(inner)
       }
+    PHostSlot(_) =>
+      match self.resolve_constraint_head(arg_plan) {
+        ConstraintHeadReady(pid) =>
+          if pid == cur {
+            DemandCloseFailed(
+              bottom_err(CycleError, "cyclic close argument boundary"),
+            )
+          } else {
+            self.demand_close_term(pid)
+          }
+        ConstraintHeadWaiting => DemandCloseWaiting
+        ConstraintHeadFailed(v) => DemandCloseFailed(v)
+      }
     PProjection(_, _)
     | PChoice(_, _)
     | PSelectedHost(_, _)
@@ -16634,11 +22605,12 @@ fn Evaluator::plan_builtin_close(
 fn Evaluator::materialize_close_argument_plan(
   self : Evaluator,
   arg_plan : Int32,
+  host~ : HostBinding? = None,
 ) -> PlanOutcome {
   match self.demand_close_term(arg_plan) {
     DemandCloseWaiting => PlanPending
     DemandCloseFailed(v) => PlanReady(v, self.new_scope(None))
-    DemandCloseReady(pid) => self.materialize_plan_outcome(pid)
+    DemandCloseReady(pid) => self.materialize_plan_outcome(pid, host~)
   }
 }
 
@@ -16689,46 +22661,91 @@ fn Evaluator::finalize_plan_preference_leaves(
 }
 
 ///|
+priv enum ChoiceSourcePlanOutcome {
+  ChoiceSourcePlanNone
+  ChoiceSourcePlanPending
+  ChoiceSourcePlanFound(Int32)
+}
+
+///|
 fn Evaluator::resolve_choice_source_plan(
   self : Evaluator,
   scope : Scope,
   expr : @syntax.Expr,
   cache : Map[String, Int32],
-) -> Result[Int32?, Value] {
+) -> Result[ChoiceSourcePlanOutcome, Value] {
   let planned = match self.plan_term_for_expr_inner(scope, expr, [], cache) {
     Err(v) => return Err(v)
     Ok(opt) => opt
   }
   match planned {
-    None => Ok(None)
+    None => Ok(ChoiceSourcePlanNone)
     Some(pid) => {
-      let cur = self.plan_unwrap_bindings(pid)
-      match self.plan_nodes[cur] {
-        PChoice(_, _) => Ok(Some(cur))
-        PProjection(target, path) =>
-          match self.resolve_projection(target, path) {
-            ProjectionTerms(pid2) => {
-              let cur2 = self.plan_unwrap_bindings(pid2)
-              match self.plan_nodes[cur2] {
-                PChoice(_, _) => Ok(Some(cur2))
-                _ => Ok(None)
-              }
-            }
-            ProjectionSlot(prep, si) =>
-              match self.projection_slot_term(prep, si) {
-                ProjectionTerms(pid2) => {
-                  let cur2 = self.plan_unwrap_bindings(pid2)
-                  match self.plan_nodes[cur2] {
-                    PChoice(_, _) => Ok(Some(cur2))
-                    _ => Ok(None)
-                  }
+      let mut cur = self.plan_unwrap_bindings(pid)
+      let max_steps = self.budget.limits().max_depth
+      let mut steps = 0
+      for ;; {
+        steps += 1
+        if steps > max_steps + 1 {
+          return Err(
+            bottom_err(ResourceLimit, "choice source resolution too deep"),
+          )
+        }
+        match self.budget.consume_step() {
+          Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+        cur = self.plan_unwrap_bindings(cur)
+        match self.plan_nodes[cur] {
+          PHostSlot(_) =>
+            match self.resolve_constraint_head_at(cur, "choice_source") {
+              ConstraintHeadReady(pid2) =>
+                if pid2 == cur {
+                  return Ok(ChoiceSourcePlanPending)
+                } else {
+                  cur = pid2
+                  continue
                 }
-                _ => Ok(None)
+              ConstraintHeadWaiting => return Ok(ChoiceSourcePlanPending)
+              ConstraintHeadFailed(v) => return Err(v)
+            }
+          PProjection(target, path) =>
+            match self.resolve_projection(target, path) {
+              ProjectionTerms(pid2) => {
+                cur = pid2
+                continue
               }
-            _ => Ok(None)
-          }
-        _ => Ok(None)
+              ProjectionSlot(prep, si) =>
+                match self.projection_slot_term(prep, si) {
+                  ProjectionTerms(pid2) => {
+                    cur = pid2
+                    continue
+                  }
+                  ProjectionPending => return Ok(ChoiceSourcePlanPending)
+                  ProjectionFailed(v) => return Err(v)
+                  ProjectionAbsent
+                  | ProjectionUnsupported
+                  | ProjectionSlot(_, _) => return Ok(ChoiceSourcePlanNone)
+                }
+              ProjectionPending => return Ok(ChoiceSourcePlanPending)
+              ProjectionFailed(v) => return Err(v)
+              ProjectionAbsent | ProjectionUnsupported =>
+                return Ok(ChoiceSourcePlanNone)
+            }
+          PCloseArg(_) =>
+            match self.demand_close_term(cur) {
+              DemandCloseReady(pid2) => {
+                cur = pid2
+                continue
+              }
+              DemandCloseWaiting => return Ok(ChoiceSourcePlanPending)
+              DemandCloseFailed(v) => return Err(v)
+            }
+          PChoice(_, _) => return Ok(ChoiceSourcePlanFound(cur))
+          _ => return Ok(ChoiceSourcePlanNone)
+        }
       }
+      Ok(ChoiceSourcePlanNone)
     }
   }
 }
@@ -16771,6 +22788,30 @@ fn Evaluator::select_or_request_embed_choice(
 }
 
 ///|
+fn Evaluator::emit_plan_active_head_failure(
+  self : Evaluator,
+  act : PlanEmbedActiveState,
+  failure : Value,
+) -> Result[EmbedExpansion, Value] {
+  let _ = self
+  if plan_embed_value_is_resource_error(failure) {
+    return Err(failure)
+  }
+  match failure {
+    Bottom(errs) => {
+      for e in errs {
+        act.out_errors.push(e)
+      }
+      Ok(EmbedExpanded(true, ContributionNoContribution))
+    }
+    _ => {
+      act.out_errors.push(CueError::new(InvalidOp, "projection failed"))
+      Ok(EmbedExpanded(true, ContributionNoContribution))
+    }
+  }
+}
+
+///|
 fn Evaluator::expand_plan_term_embed_active(
   self : Evaluator,
   act : PlanEmbedActiveState,
@@ -16780,12 +22821,29 @@ fn Evaluator::expand_plan_term_embed_active(
   under_closed : Bool,
   path_prefix : String,
   parent_mode : PlanBodyParent,
-) -> Result[Bool, Value] {
+) -> Result[EmbedExpansion, Value] {
+  if act.closed.pending {
+    return Ok(EmbedWaiting)
+  }
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  let t = self.plan_unwrap_bindings(term)
+  let t = match self.resolve_constraint_head(term) {
+    ConstraintHeadWaiting => {
+      act.closed.pending = true
+      return Ok(EmbedWaiting)
+    }
+    ConstraintHeadFailed(v) => return self.emit_plan_active_head_failure(act, v)
+    ConstraintHeadReady(pid) =>
+      if pid != term {
+        return self.expand_plan_term_embed_active(
+          act, pid, scope, owner_pkg_id, under_closed, path_prefix, parent_mode,
+        )
+      } else {
+        self.plan_unwrap_bindings(term)
+      }
+  }
   match self.plan_nodes[t] {
     PStruct(node) => {
       let parent = match node.parent_scope {
@@ -16803,7 +22861,7 @@ fn Evaluator::expand_plan_term_embed_active(
       )
     }
     PConjunction(ids) => {
-      let mut closed_any = false
+      let mut acc : EmbedExpansion = EmbedNoContribution
       for i, id in ids {
         match
           self.expand_plan_term_embed_active(
@@ -16816,10 +22874,10 @@ fn Evaluator::expand_plan_term_embed_active(
             parent_mode,
           ) {
           Err(v) => return Err(v)
-          Ok(flag) => if flag { closed_any = true }
+          Ok(exp) => acc = combine_embed_expansion(acc, exp)
         }
       }
-      Ok(closed_any)
+      Ok(acc)
     }
     PClosed(inner, names) => {
       register_plan_active_close_rule(
@@ -16851,7 +22909,7 @@ fn Evaluator::expand_plan_term_embed_active(
           parent_mode,
         ) {
         Err(v) => Err(v)
-        Ok(flag) => {
+        Ok(exp) => {
           let pats : Array[Value] = []
           for i in pat_start..<act.out_patterns.length() {
             pats.push(act.out_patterns[i].key_constraint)
@@ -16862,7 +22920,7 @@ fn Evaluator::expand_plan_term_embed_active(
             pats,
             plan_encoded_key([path_prefix, "scl"]),
           )
-          Ok(flag)
+          Ok(exp)
         }
       }
     }
@@ -16892,7 +22950,7 @@ fn Evaluator::expand_plan_term_embed_active(
               )
             ProjectionPending => {
               act.closed.pending = true
-              Ok(true)
+              Ok(EmbedWaiting)
             }
             ProjectionFailed(v) =>
               if plan_embed_value_is_resource_error(v) {
@@ -16903,13 +22961,13 @@ fn Evaluator::expand_plan_term_embed_active(
                     for e in errs {
                       act.out_errors.push(e)
                     }
-                    Ok(true)
+                    Ok(EmbedExpanded(true, ContributionNoContribution))
                   }
                   _ => {
                     act.out_errors.push(
                       CueError::new(InvalidOp, "projection failed"),
                     )
-                    Ok(true)
+                    Ok(EmbedExpanded(true, ContributionNoContribution))
                   }
                 }
               }
@@ -16917,13 +22975,14 @@ fn Evaluator::expand_plan_term_embed_active(
               act.out_errors.push(
                 CueError::new(UndefinedRef, "projected field not found"),
               )
-              Ok(true)
+              Ok(EmbedExpanded(true, ContributionNoContribution))
             }
-            ProjectionUnsupported | ProjectionSlot(_, _) => Ok(false)
+            ProjectionUnsupported | ProjectionSlot(_, _) =>
+              Ok(EmbedNoContribution)
           }
         ProjectionPending => {
           act.closed.pending = true
-          Ok(true)
+          Ok(EmbedWaiting)
         }
         ProjectionFailed(v) =>
           if plan_embed_value_is_resource_error(v) {
@@ -16934,13 +22993,13 @@ fn Evaluator::expand_plan_term_embed_active(
                 for e in errs {
                   act.out_errors.push(e)
                 }
-                Ok(true)
+                Ok(EmbedExpanded(true, ContributionNoContribution))
               }
               _ => {
                 act.out_errors.push(
                   CueError::new(InvalidOp, "projection failed"),
                 )
-                Ok(true)
+                Ok(EmbedExpanded(true, ContributionNoContribution))
               }
             }
           }
@@ -16948,10 +23007,14 @@ fn Evaluator::expand_plan_term_embed_active(
           act.out_errors.push(
             CueError::new(UndefinedRef, "projected field not found"),
           )
-          Ok(true)
+          Ok(EmbedExpanded(true, ContributionNoContribution))
         }
-        ProjectionUnsupported => Ok(false)
+        ProjectionUnsupported => Ok(EmbedNoContribution)
       }
+    PHostSlot(_) => {
+      act.closed.pending = true
+      Ok(EmbedWaiting)
+    }
     PValue(v, origin, owner_pkg) =>
       match v {
         Struct(_) =>
@@ -16965,13 +23028,9 @@ fn Evaluator::expand_plan_term_embed_active(
             path_prefix,
           )
         _ =>
-          match
-            self.emit_plan_source_active_value_result(
-              act, v, origin, owner_pkg, under_closed, path_prefix,
-            ) {
-            Err(v) => Err(v)
-            Ok(_) => Ok(true)
-          }
+          self.emit_plan_source_active_value_result(
+            act, v, origin, owner_pkg, under_closed, path_prefix,
+          )
       }
     PExpr(expr_scope, expr) =>
       self.expand_plan_source_embed_expr(
@@ -17006,7 +23065,7 @@ fn Evaluator::expand_plan_term_embed_active(
             plan_encoded_key([path_prefix, "a"]),
             parent_mode,
           )
-        Ok(None) => Ok(false)
+        Ok(None) => Ok(EmbedNoContribution)
       }
     PSelectedHost(roots, path_sel) => {
       let saved_sel = self.plan_choice_selection
@@ -17016,7 +23075,7 @@ fn Evaluator::expand_plan_term_embed_active(
         )
       }
       let mut failure : Value? = None
-      let mut closed_any = false
+      let mut acc : EmbedExpansion = EmbedNoContribution
       for i, id in roots {
         match
           self.expand_plan_term_embed_active(
@@ -17032,13 +23091,18 @@ fn Evaluator::expand_plan_term_embed_active(
             failure = Some(v)
             break
           }
-          Ok(flag) => if flag { closed_any = true }
+          Ok(exp) => {
+            acc = combine_embed_expansion(acc, exp)
+            if act.closed.pending {
+              break
+            }
+          }
         }
       }
       self.plan_choice_selection = saved_sel
       match failure {
         Some(v) => Err(v)
-        None => Ok(closed_any)
+        None => Ok(acc)
       }
     }
     PBinding(inner, _) =>
@@ -17049,7 +23113,7 @@ fn Evaluator::expand_plan_term_embed_active(
       match self.demand_close_term(t) {
         DemandCloseWaiting => {
           act.closed.pending = true
-          Ok(true)
+          Ok(EmbedWaiting)
         }
         DemandCloseFailed(v) =>
           if plan_embed_value_is_resource_error(v) {
@@ -17065,7 +23129,7 @@ fn Evaluator::expand_plan_term_embed_active(
                   CueError::new(InvalidOp, "close argument failed"),
                 )
             }
-            Ok(true)
+            Ok(EmbedExpanded(true, ContributionNoContribution))
           }
         DemandCloseReady(pid) =>
           self.expand_plan_term_embed_active(
@@ -17076,8 +23140,10 @@ fn Evaluator::expand_plan_term_embed_active(
     | PListTemplate(_, _, _)
     | PListSources(_)
     | PListClosed(_)
+    | PListSlice(_, _, _)
     | PTop
-    | PConflict(_) => Ok(false)
+    | PConflict(_)
+    | PListAndOr(_, _) => Ok(EmbedNoContribution)
   }
 }
 
@@ -17090,15 +23156,33 @@ fn Evaluator::expand_plan_selected_term_into_view(
   path_prefix : String,
   under_closed : Bool,
   scope_hint : Scope?,
+  boundary : Int32,
 ) -> Result[Bool, Value] {
+  if view.pending {
+    return Ok(false)
+  }
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  let t = self.plan_unwrap_bindings(term)
+  let t = match self.resolve_constraint_head(term) {
+    ConstraintHeadWaiting => {
+      view.pending = true
+      return Ok(false)
+    }
+    ConstraintHeadFailed(v) => return Err(v)
+    ConstraintHeadReady(pid) =>
+      if pid != term {
+        return self.expand_plan_selected_term_into_view(
+          view, pid, participant, path_prefix, under_closed, scope_hint, boundary,
+        )
+      } else {
+        self.plan_unwrap_bindings(term)
+      }
+  }
   match self.plan_nodes[t] {
     PStruct(node) => {
-      let sink = PlanEmbedView({ view, participant, })
+      let sink = PlanEmbedView({ view, participant, boundary, })
       let parent = match node.parent_scope {
         Some(sc) => Some(sc)
         None => scope_hint
@@ -17118,15 +23202,28 @@ fn Evaluator::expand_plan_selected_term_into_view(
             )
         }
       }
-      self.expand_plan_source_struct_scope(
-        sink,
-        parent,
-        node.decls,
-        node.owner_pkg_id,
-        under_closed,
-        path_prefix,
-        PlanParentCurrent,
-      )
+      match
+        self.expand_plan_source_struct_scope(
+          sink,
+          parent,
+          node.decls,
+          node.owner_pkg_id,
+          under_closed,
+          path_prefix,
+          PlanParentCurrent,
+        ) {
+        Err(v) => Err(v)
+        Ok(exp) =>
+          match exp {
+            EmbedExpanded(flag, _) => Ok(flag)
+            EmbedNoContribution => Ok(false)
+            EmbedWaiting | EmbedNeedChoice => {
+              view.pending = true
+              Ok(false)
+            }
+            EmbedFailed(v) => Err(v)
+          }
+      }
     }
     PConjunction(ids) => {
       let mut closed_any = false
@@ -17139,6 +23236,7 @@ fn Evaluator::expand_plan_selected_term_into_view(
             plan_encoded_key([path_prefix, "c", i.to_string()]),
             under_closed,
             scope_hint,
+            boundary,
           ) {
           Err(v) => return Err(v)
           Ok(flag) => if flag { closed_any = true }
@@ -17163,6 +23261,7 @@ fn Evaluator::expand_plan_selected_term_into_view(
         plan_encoded_key([path_prefix, "cl"]),
         true,
         scope_hint,
+        boundary,
       )
     }
     PShallowClosed(inner, names) => {
@@ -17182,7 +23281,12 @@ fn Evaluator::expand_plan_selected_term_into_view(
         plan_encoded_key([path_prefix, "scl"]),
         under_closed,
         scope_hint,
+        boundary,
       )
+    }
+    PHostSlot(_) => {
+      view.pending = true
+      Ok(false)
     }
     PValue(v, origin, owner_pkg) =>
       match v {
@@ -17193,6 +23297,7 @@ fn Evaluator::expand_plan_selected_term_into_view(
             origin,
             owner_pkg,
             plan_encoded_key([path_prefix, "pv"]),
+            ExternalContribution,
           )
         _ => Ok(false)
       }
@@ -17206,6 +23311,7 @@ fn Evaluator::expand_plan_selected_term_into_view(
             plan_encoded_key([path_prefix, "p"]),
             under_closed,
             scope_hint,
+            boundary,
           )
         ProjectionSlot(prep, si) =>
           match self.projection_slot_term(prep, si) {
@@ -17217,30 +23323,48 @@ fn Evaluator::expand_plan_selected_term_into_view(
                 plan_encoded_key([path_prefix, "ps"]),
                 under_closed,
                 scope_hint,
+                boundary,
               )
-            ProjectionPending =>
-              Err(bottom_err(CycleError, "projected value is pending"))
+            ProjectionPending => {
+              view.pending = true
+              Ok(false)
+            }
             ProjectionFailed(v) => Err(v)
             ProjectionAbsent =>
               Err(bottom_err(UndefinedRef, "projected field not found"))
             ProjectionUnsupported | ProjectionSlot(_, _) => Ok(false)
           }
-        ProjectionPending =>
-          Err(bottom_err(CycleError, "projected value is pending"))
+        ProjectionPending => {
+          view.pending = true
+          Ok(false)
+        }
         ProjectionFailed(v) => Err(v)
         ProjectionAbsent =>
           Err(bottom_err(UndefinedRef, "projected field not found"))
         ProjectionUnsupported => Ok(false)
       }
     PExpr(expr_scope, expr) =>
-      self.expand_plan_source_embed_expr(
-        PlanEmbedView({ view, participant, }),
-        expr_scope,
-        expr,
-        self.current_pkg_id,
-        under_closed,
-        plan_encoded_key([path_prefix, "e"]),
-      )
+      match
+        self.expand_plan_source_embed_expr(
+          PlanEmbedView({ view, participant, boundary, }),
+          expr_scope,
+          expr,
+          self.current_pkg_id,
+          under_closed,
+          plan_encoded_key([path_prefix, "e"]),
+        ) {
+        Err(v) => Err(v)
+        Ok(exp) =>
+          match exp {
+            EmbedExpanded(flag, _) => Ok(flag)
+            EmbedNoContribution => Ok(false)
+            EmbedWaiting | EmbedNeedChoice => {
+              view.pending = true
+              Ok(false)
+            }
+            EmbedFailed(v) => Err(v)
+          }
+      }
     PChoice(_, _) =>
       match self.select_or_request_embed_choice(path_prefix, t) {
         Err(v) => Err(v)
@@ -17252,21 +23376,24 @@ fn Evaluator::expand_plan_selected_term_into_view(
             plan_encoded_key([path_prefix, "a"]),
             under_closed,
             scope_hint,
+            boundary,
           )
         Ok(None) => Ok(false)
       }
     PBinding(inner, _) =>
       self.expand_plan_selected_term_into_view(
-        view, inner, participant, path_prefix, under_closed, scope_hint,
+        view, inner, participant, path_prefix, under_closed, scope_hint, boundary,
       )
     PCloseArg(_) =>
       match self.demand_close_term(t) {
         DemandCloseReady(pid) =>
           self.expand_plan_selected_term_into_view(
-            view, pid, participant, path_prefix, under_closed, scope_hint,
+            view, pid, participant, path_prefix, under_closed, scope_hint, boundary,
           )
-        DemandCloseWaiting =>
-          Err(bottom_err(CycleError, "close argument is pending"))
+        DemandCloseWaiting => {
+          view.pending = true
+          Ok(false)
+        }
         DemandCloseFailed(v) => Err(v)
       }
     PSelectedHost(roots, path_sel) => {
@@ -17287,12 +23414,20 @@ fn Evaluator::expand_plan_selected_term_into_view(
             plan_encoded_key([path_prefix, "h", i.to_string()]),
             under_closed,
             scope_hint,
+            boundary,
           ) {
           Err(v) => {
             failure = Some(v)
             break
           }
-          Ok(flag) => if flag { closed_any = true }
+          Ok(flag) => {
+            if flag {
+              closed_any = true
+            }
+            if view.pending {
+              break
+            }
+          }
         }
       }
       self.plan_choice_selection = saved_sel
@@ -17305,16 +23440,19 @@ fn Evaluator::expand_plan_selected_term_into_view(
     | PListTemplate(_, _, _)
     | PListSources(_)
     | PListClosed(_)
+    | PListSlice(_, _, _)
     | PExprClose(_, _)
     | PTop
-    | PConflict(_) => Ok(false)
+    | PConflict(_)
+    | PListAndOr(_, _) => Ok(false)
   }
 }
 
 ///|
 priv enum PlanEmbedChoiceResult {
   PlanEmbedChoiceNotSource
-  PlanEmbedChoiceExpanded(Bool)
+  PlanEmbedChoiceExpanded(EmbedExpansion)
+  PlanEmbedChoicePending
 }
 
 ///|
@@ -17338,14 +23476,70 @@ fn Evaluator::try_expand_embed_choice_source(
   let cache : Map[String, Int32] = Map([])
   let choice_pid = match self.resolve_choice_source_plan(scope, expr, cache) {
     Err(v) => return Err(v)
-    Ok(None) => return Ok(PlanEmbedChoiceNotSource)
-    Ok(Some(pid)) => pid
+    Ok(ChoiceSourcePlanNone) => return Ok(PlanEmbedChoiceNotSource)
+    Ok(ChoiceSourcePlanPending) => return Ok(PlanEmbedChoicePending)
+    Ok(ChoiceSourcePlanFound(pid)) => pid
+  }
+  let choice_list_like = match self.plan_is_list_like(choice_pid) {
+    Err(v) => return Err(v)
+    Ok(flag) => flag
+  }
+  if choice_list_like {
+    match sink {
+      PlanEmbedActive(act) => {
+        let exp = match
+          self.expand_plan_source_active_selector(
+            act, scope, expr, owner_pkg_id, under_closed, path_prefix,
+          ) {
+          Err(v) => return Err(v)
+          Ok(ok) => ok
+        }
+        return Ok(PlanEmbedChoiceExpanded(exp))
+      }
+      PlanEmbedView(vs) => {
+        plan_merge_view_list_term(vs.view, vs.participant, choice_pid)
+        return Ok(
+          PlanEmbedChoiceExpanded(
+            EmbedExpanded(false, ContributionTransparentList),
+          ),
+        )
+      }
+    }
   }
   let arm_pid = match
     self.select_or_request_embed_choice(path_prefix, choice_pid) {
     Err(v) => return Err(v)
     Ok(None) => return Ok(PlanEmbedChoiceNotSource)
     Ok(Some(pid)) => pid
+  }
+  match self.plan_is_list_like(arm_pid) {
+    Err(v) => return Err(v)
+    Ok(true) =>
+      match sink {
+        PlanEmbedActive(act) => {
+          let exp = match
+            self.expand_plan_source_active_selector(
+              act, scope, expr, owner_pkg_id, under_closed, path_prefix,
+            ) {
+            Err(v) => return Err(v)
+            Ok(ok) => ok
+          }
+          return Ok(PlanEmbedChoiceExpanded(exp))
+        }
+        PlanEmbedView(vs) => {
+          vs.view.sources.push({
+            key: path_prefix,
+            participant: vs.participant,
+            boundary: vs.boundary,
+            owner_pkg: owner_pkg_id,
+            under_closed,
+            scope,
+            kind: PlanSourceProjection(expr),
+          })
+          return Ok(PlanEmbedChoiceExpanded(EmbedNoContribution))
+        }
+      }
+    Ok(false) => ()
   }
   let expanded = match sink {
     PlanEmbedActive(act) =>
@@ -17359,18 +23553,23 @@ fn Evaluator::try_expand_embed_choice_source(
         parent_mode,
       )
     PlanEmbedView(vs) =>
-      self.expand_plan_selected_term_into_view(
-        vs.view,
-        arm_pid,
-        vs.participant,
-        plan_encoded_key([path_prefix, "sel"]),
-        under_closed,
-        Some(scope),
-      )
+      match
+        self.expand_plan_selected_term_into_view(
+          vs.view,
+          arm_pid,
+          vs.participant,
+          plan_encoded_key([path_prefix, "sel"]),
+          under_closed,
+          Some(scope),
+          vs.boundary,
+        ) {
+        Err(v) => Err(v)
+        Ok(flag) => Ok(EmbedExpanded(flag, ContributionNoContribution))
+      }
   }
   match expanded {
     Err(v) => Err(v)
-    Ok(flag) => Ok(PlanEmbedChoiceExpanded(flag))
+    Ok(exp) => Ok(PlanEmbedChoiceExpanded(exp))
   }
 }
 
@@ -17379,6 +23578,8 @@ fn Evaluator::materialize_plan_struct_choice_fork_result(
   self : Evaluator,
   root_ids : Array[Int32],
   req : PlanChoiceRequest,
+  host~ : HostBinding? = None,
+  replay_ids~ : Array[Int32]? = None,
 ) -> PlanEvalResult {
   let plan = self.plan_unwrap_bindings(req.plan)
   match self.plan_nodes[plan] {
@@ -17431,7 +23632,11 @@ fn Evaluator::materialize_plan_struct_choice_fork_result(
         self.plan_choice_selection = next_sel
         self.plan_pending = false
         let (arm_result, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-          self.materialize_struct_result(root_ids)
+          match replay_ids {
+            Some(ids) =>
+              self.materialize_plan_mixed_conjunction_result(ids, host~)
+            None => self.materialize_struct_result(root_ids, host~)
+          }
         })
         let selection_path = plan_selection_pairs(next_sel)
         let hit_pending = self.plan_pending
@@ -17636,7 +23841,8 @@ fn Evaluator::plan_decls_may_choice_source(
           Some(sc) => {
             let cache : Map[String, Int32] = Map([])
             match self.resolve_choice_source_plan(sc, expr, cache) {
-              Ok(Some(_)) => return true
+              Ok(ChoiceSourcePlanFound(_)) | Ok(ChoiceSourcePlanPending) =>
+                return true
               _ => ()
             }
           }
@@ -17690,7 +23896,7 @@ fn Evaluator::plan_closed_boundary_names(
                 let cache : Map[String, Int32] = Map([])
                 match self.resolve_choice_source_plan(sc, expr, cache) {
                   Err(v) => return Err(v)
-                  Ok(Some(_)) =>
+                  Ok(ChoiceSourcePlanFound(_)) =>
                     match
                       self.collect_plan_embed_regular_names(
                         sc,
@@ -17701,7 +23907,11 @@ fn Evaluator::plan_closed_boundary_names(
                       Err(v) => return Err(v)
                       Ok(_) => ()
                     }
-                  Ok(None) => ()
+                  Ok(ChoiceSourcePlanPending) =>
+                    return Err(
+                      bottom_err(Incomplete, "incomplete host projection head"),
+                    )
+                  Ok(ChoiceSourcePlanNone) => ()
                 }
               }
               None => ()
@@ -17834,6 +24044,7 @@ fn Evaluator::materialize_selected_host_roots(
   self : Evaluator,
   roots : Array[Int32],
   selection : Array[(String, Int32)],
+  host~ : HostBinding? = None,
 ) -> PlanEvalResult {
   let saved_sel = self.plan_choice_selection
   let saved_req = self.plan_choice_request
@@ -17844,7 +24055,7 @@ fn Evaluator::materialize_selected_host_roots(
       saved_sel, selection,
     )
   }
-  let result = self.materialize_struct_result(roots)
+  let result = self.materialize_struct_result(roots, host~)
   self.plan_choice_selection = saved_sel
   self.plan_choice_request = saved_req
   self.plan_pending = saved_pending
@@ -18015,6 +24226,17 @@ fn Evaluator::plan_term_may_fork(
     PSelectedHost(_, _) => Ok(true)
     PProjection(_, _) => Ok(true)
     PCloseArg(_) => Ok(true)
+    PHostSlot(_) =>
+      match self.resolve_constraint_head(cur) {
+        ConstraintHeadReady(pid) =>
+          if pid == cur {
+            Ok(true)
+          } else {
+            self.plan_term_may_fork(pid, visited, depth + 1)
+          }
+        ConstraintHeadWaiting => Ok(true)
+        ConstraintHeadFailed(v) => Err(v)
+      }
     PConjunction(ids) => {
       let mut may = false
       let mut failure : Value? = None
@@ -18204,6 +24426,24 @@ fn Evaluator::resolve_structural_target_inner(
             }
           }
         }
+      PHostSlot(_) =>
+        match
+          self.resolve_constraint_head_at(
+            cur,
+            structural_target_purpose_tag(purpose),
+          ) {
+          ConstraintHeadReady(pid) =>
+            if pid == cur {
+              return StructuralTargetFailed(
+                bottom_err(Incomplete, "incomplete host projection head"),
+              )
+            } else {
+              cur_term = pid
+              continue
+            }
+          ConstraintHeadWaiting => return StructuralTargetWaiting
+          ConstraintHeadFailed(v) => return StructuralTargetFailed(v)
+        }
       PChoice(_, _) =>
         match self.resolve_effective_candidates(cur) {
           EffectiveChoiceWaiting => return StructuralTargetWaiting
@@ -18363,6 +24603,17 @@ fn Evaluator::resolve_structural_plan_origin_inner(
 ) -> StructuralOriginOutcome {
   let cur = self.plan_unwrap_bindings(pid)
   match self.plan_nodes[cur] {
+    PHostSlot(_) =>
+      match self.resolve_constraint_head_at(pid, "structural_origin") {
+        ConstraintHeadReady(pid2) =>
+          if pid2 == cur {
+            StructuralOriginWaiting
+          } else {
+            self.resolve_structural_plan_origin(pid2)
+          }
+        ConstraintHeadWaiting => StructuralOriginWaiting
+        ConstraintHeadFailed(v) => StructuralOriginFailed(v)
+      }
     PProjection(target, path) =>
       match self.resolve_projection(target, path) {
         ProjectionTerms(pid2) =>
@@ -18528,6 +24779,22 @@ priv enum StructuralProjectionOutcome {
 priv enum ProjectionTargetStage {
   TargetUnchecked
   TargetResolved(Int32)
+}
+
+///|
+fn projection_stage_after_resolve(
+  stage : ProjectionTargetStage,
+  next_id : Int32,
+) -> ProjectionTargetStage {
+  match stage {
+    TargetResolved(id) =>
+      if id == next_id {
+        TargetResolved(next_id)
+      } else {
+        TargetUnchecked
+      }
+    TargetUnchecked => TargetUnchecked
+  }
 }
 
 ///|
@@ -18753,6 +25020,29 @@ fn Evaluator::project_resolved_plan_path_depth(
     }
   }
   match self.plan_nodes[cur] {
+    PHostSlot(_) =>
+      match
+        self.resolve_constraint_head_at(
+          cur,
+          plan_projection_position_key(path, offset),
+        ) {
+        ConstraintHeadReady(pid) =>
+          if pid == cur {
+            StructuralProjFailed(
+              bottom_err(CycleError, "cyclic projected structural source"),
+            )
+          } else {
+            self.project_resolved_plan_path_depth(
+              pid,
+              path,
+              offset,
+              depth + 1,
+              projection_stage_after_resolve(stage, pid),
+            )
+          }
+        ConstraintHeadWaiting => StructuralProjWaiting
+        ConstraintHeadFailed(v) => StructuralProjFailed(v)
+      }
     PProjection(target, inner_path) =>
       match self.resolve_projection(target, inner_path) {
         ProjectionTerms(pid) =>
@@ -18766,7 +25056,7 @@ fn Evaluator::project_resolved_plan_path_depth(
               path,
               offset,
               depth + 1,
-              TargetUnchecked,
+              projection_stage_after_resolve(stage, pid),
             )
           }
         ProjectionSlot(prep, si) =>
@@ -18782,7 +25072,7 @@ fn Evaluator::project_resolved_plan_path_depth(
                   path,
                   offset,
                   depth + 1,
-                  TargetUnchecked,
+                  projection_stage_after_resolve(stage, pid),
                 )
               }
             ProjectionPending => StructuralProjWaiting
@@ -18821,7 +25111,7 @@ fn Evaluator::project_resolved_plan_path_depth(
                 path,
                 offset,
                 depth + 1,
-                TargetUnchecked,
+                projection_stage_after_resolve(stage, pid),
               )
             }
         }
@@ -18893,13 +25183,13 @@ fn Evaluator::project_resolved_plan_path_depth(
           }
           let saved_req = self.plan_choice_request
           self.plan_choice_request = None
-          let prep_res = self.prepare_plan_instance_roots([cur])
+          let prep_res = self.prepare_plan_instance_roots_typed([cur])
           let request = self.plan_choice_request
           self.plan_choice_request = saved_req
           match request {
             Some(_) => {
               match prep_res {
-                PreparedErr(v, _) =>
+                PreparedCheckErr(v, _) =>
                   match v {
                     Bottom(errs) if has_resource_limit_error(errs) =>
                       return StructuralProjFailed(v)
@@ -18914,8 +25204,9 @@ fn Evaluator::project_resolved_plan_path_depth(
             None => ()
           }
           let prep = match prep_res {
-            PreparedErr(v, _) => return StructuralProjFailed(v)
-            PreparedReady(p) => p
+            PreparedCheckPending => return StructuralProjWaiting
+            PreparedCheckErr(v, _) => return StructuralProjFailed(v)
+            PreparedCheckReady(p) => p
           }
           let key_text = field_key_cache_key(key)
           match prep.slot_index.get(key_text) {
@@ -18945,8 +25236,12 @@ fn Evaluator::project_resolved_plan_path_depth(
           }
         }
         PlanPathIndex(idx) =>
-          match self.prepare_list(cur) {
-            ListShape(shape) => {
+          match
+            self.resolve_effective_list(
+              cur,
+              demand=EffectiveListDemandProjectionTarget,
+            ) {
+            EffectiveListReady(shape) => {
               let elems = shape.positions
               if idx >= elems.length() && shape.open_list {
                 StructuralProjAbsent
@@ -18969,9 +25264,19 @@ fn Evaluator::project_resolved_plan_path_depth(
                 }
               }
             }
-            ListFailure(v) => StructuralProjFailed(v)
-            ListWaiting => StructuralProjWaiting
-            NotAListPlan =>
+            EffectiveListChoice(choice_pid)
+            | EffectiveListEquivalent(choice_pid) =>
+              self.project_resolved_plan_path_depth(
+                choice_pid,
+                path,
+                offset,
+                depth + 1,
+                TargetUnchecked,
+              )
+            EffectiveListNeedChoice(v) => StructuralProjFailed(v)
+            EffectiveListFailed(v) => StructuralProjFailed(v)
+            EffectiveListWaiting => StructuralProjWaiting
+            EffectiveListNotList =>
               StructuralProjFailed(
                 bottom_err(InvalidOp, "cannot index non-list target"),
               )
@@ -19039,11 +25344,19 @@ fn Evaluator::project_resolved_plan_path_depth(
           }
       }
     }
-    PList(_) | PListTemplate(_, _, _) | PListSources(_) | PListClosed(_) =>
+    PList(_)
+    | PListTemplate(_, _, _)
+    | PListSources(_)
+    | PListClosed(_)
+    | PListSlice(_, _, _) =>
       match path[offset] {
         PlanPathIndex(idx) =>
-          match self.prepare_list(cur) {
-            ListShape(shape) => {
+          match
+            self.resolve_effective_list(
+              cur,
+              demand=EffectiveListDemandProjectionTarget,
+            ) {
+            EffectiveListReady(shape) => {
               let elems = shape.positions
               if idx >= elems.length() && shape.open_list {
                 StructuralProjAbsent
@@ -19066,9 +25379,19 @@ fn Evaluator::project_resolved_plan_path_depth(
                 }
               }
             }
-            ListFailure(v) => StructuralProjFailed(v)
-            ListWaiting => StructuralProjWaiting
-            NotAListPlan =>
+            EffectiveListChoice(choice_pid)
+            | EffectiveListEquivalent(choice_pid) =>
+              self.project_resolved_plan_path_depth(
+                choice_pid,
+                path,
+                offset,
+                depth + 1,
+                TargetUnchecked,
+              )
+            EffectiveListNeedChoice(v) => StructuralProjFailed(v)
+            EffectiveListFailed(v) => StructuralProjFailed(v)
+            EffectiveListWaiting => StructuralProjWaiting
+            EffectiveListNotList =>
               StructuralProjFailed(
                 bottom_err(InvalidOp, "cannot index non-list target"),
               )
@@ -19183,5 +25506,3582 @@ fn Evaluator::project_structural_target_plan_depth(
           }
       }
     }
+  }
+}
+
+///|
+fn Evaluator::plan_slice_expr_supported(
+  self : Evaluator,
+  plan_id : Int32,
+) -> Result[Bool, Value] {
+  match
+    self.resolve_effective_list(plan_id, demand=EffectiveListDemandSliceOperand) {
+    EffectiveListReady(_)
+    | EffectiveListChoice(_)
+    | EffectiveListEquivalent(_)
+    | EffectiveListNeedChoice(_)
+    | EffectiveListWaiting => Ok(true)
+    EffectiveListFailed(v) => Err(v)
+    EffectiveListNotList => Ok(false)
+  }
+}
+
+///|
+priv struct BodyBindingId {
+  scope_identity : String
+  declaration_index : Int32
+  binding_kind : Int32
+}
+
+///|
+priv enum BodyBindingOrigin {
+  BodyLocalLet(BodyBindingId)
+  BodyLocalField(BodyBindingId)
+  IterationBinding(BodyBindingId)
+  LexicalParentBinding
+  OrdinaryFieldBinding
+  UnknownBinding
+}
+
+///|
+#derive(Eq)
+priv enum BindingDependency {
+  Independent
+  IterationDependent
+  DependencyWaiting
+  DependencyUnknown
+}
+
+///|
+#derive(Eq)
+priv enum OptionalPresenceEvidence {
+  OptionalAbsent
+  OptionalPresent
+  OptionalRequiredPresent
+  OptionalPresenceWaiting
+  OptionalPresenceUnknown
+}
+
+///|
+priv struct BodyBindingDecl {
+  id : BodyBindingId
+  name : String
+  alias_name : String?
+  kind : @syntax.IdentKind
+  is_let : Bool
+  constraint : @syntax.FieldConstraint
+  expr : @syntax.Expr
+  lexical : Bool
+}
+
+///|
+priv struct BodyBindingContext {
+  body_key : String
+  is_yield_body : Bool
+  decls : Array[BodyBindingDecl]
+}
+
+///|
+priv struct BodyFieldDecision {
+  declared_constraint : @syntax.FieldConstraint
+  effective_constraint : @syntax.FieldConstraint
+  presence : OptionalPresenceEvidence
+}
+
+///|
+priv struct BodyBindingAnalysis {
+  current : BodyBindingContext
+  parent_scope : Scope
+  dep_cache : Map[String, BindingDependency]
+  dep_visiting : Map[String, Bool]
+  presence_cache : Map[String, OptionalPresenceEvidence]
+  presence_visiting : Map[String, Bool]
+  mut evidence_scope : Scope?
+  evidence_cache : Map[String, BodyEvidenceCacheEntry]
+  evidence_visiting : Map[String, Bool]
+}
+
+///|
+priv struct BodyExprDeps {
+  mut has_iteration : Bool
+  lets : Array[BodyBindingId]
+}
+
+///|
+fn body_binding_kind_code(kind : @syntax.IdentKind) -> Int32 {
+  match kind {
+    Regular => 1
+    Def => 2
+    Hidden => 3
+    HiddenDef => 4
+  }
+}
+
+///|
+fn body_binding_id_key(id : BodyBindingId) -> String {
+  plan_encoded_key([
+    id.scope_identity,
+    id.declaration_index.to_string(),
+    id.binding_kind.to_string(),
+  ])
+}
+
+///|
+fn body_make_binding_id(
+  scope_identity : String,
+  declaration_index : Int32,
+  binding_kind : Int32,
+) -> BodyBindingId {
+  { scope_identity, declaration_index, binding_kind, }
+}
+
+///|
+fn body_iteration_binding_id(scope_identity : String) -> BodyBindingId {
+  body_make_binding_id(scope_identity, 0, 6)
+}
+
+///|
+fn build_body_binding_context(
+  decls : Array[@syntax.Decl],
+  body_key : String,
+  is_yield_body : Bool,
+) -> BodyBindingContext {
+  let out : Array[BodyBindingDecl] = []
+  for di, decl in decls {
+    match decl {
+      Let(name, expr, _) =>
+        out.push({
+          id: body_make_binding_id(body_key, di, 1),
+          name,
+          alias_name: None,
+          kind: Regular,
+          is_let: true,
+          constraint: Normal,
+          expr,
+          lexical: true,
+        })
+      Field(labels, value, attrs, span) =>
+        if !labels.is_empty() {
+          let (first, rhs) = desugar_chained_field(labels, value, attrs, span)
+          match first.label {
+            Ident(name, kind, _) =>
+              out.push({
+                id: body_make_binding_id(
+                  body_key,
+                  di,
+                  body_binding_kind_code(kind),
+                ),
+                name,
+                alias_name: first.alias_name,
+                kind,
+                is_let: false,
+                constraint: first.constraint,
+                expr: rhs,
+                lexical: true,
+              })
+            StringLit(name, _) =>
+              if first.alias_name is Some(_) {
+                out.push({
+                  id: body_make_binding_id(
+                    body_key,
+                    di,
+                    body_binding_kind_code(Regular),
+                  ),
+                  name,
+                  alias_name: first.alias_name,
+                  kind: Regular,
+                  is_let: false,
+                  constraint: first.constraint,
+                  expr: rhs,
+                  lexical: false,
+                })
+              }
+            DynamicExpr(_, _) | DynamicInterp(_, _) | Pattern(_, _, _) => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  { body_key, is_yield_body, decls: out, }
+}
+
+///|
+fn find_body_decl_by_name(
+  ctx : BodyBindingContext,
+  name : String,
+  kind : @syntax.IdentKind,
+) -> BodyBindingDecl? {
+  if kind == Regular {
+    for d in ctx.decls {
+      if d.alias_name is Some(alias_name) && alias_name == name {
+        return Some(d)
+      }
+    }
+    for d in ctx.decls {
+      if d.is_let && d.name == name {
+        return Some(d)
+      }
+    }
+  }
+  for d in ctx.decls {
+    if !d.is_let && d.lexical && d.kind == kind && d.name == name {
+      return Some(d)
+    }
+  }
+  None
+}
+
+///|
+fn find_body_decl_by_id(
+  ctx : BodyBindingContext,
+  key : String,
+) -> BodyBindingDecl? {
+  for d in ctx.decls {
+    if body_binding_id_key(d.id) == key {
+      return Some(d)
+    }
+  }
+  None
+}
+
+///|
+fn Evaluator::resolve_body_binding_identity(
+  self : Evaluator,
+  ctx : BodyBindingContext,
+  scope : Scope,
+  name : String,
+  kind : @syntax.IdentKind,
+) -> Result[BodyBindingOrigin, Value] {
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match find_body_decl_by_name(ctx, name, kind) {
+    Some(d) =>
+      return Ok(
+        if d.is_let {
+          BodyLocalLet(d.id)
+        } else {
+          BodyLocalField(d.id)
+        },
+      )
+    None => ()
+  }
+  let mut cur : Scope? = Some(scope)
+  while cur is Some(sc) {
+    for pair in sc.iteration_bindings {
+      if pair.0 == name && kind == Regular {
+        return Ok(IterationBinding(body_iteration_binding_id(pair.1)))
+      }
+    }
+    match sc.body_binding_context {
+      Some(pctx) =>
+        match find_body_decl_by_name(pctx, name, kind) {
+          Some(d) =>
+            return Ok(
+              if d.is_let {
+                BodyLocalLet(d.id)
+              } else {
+                BodyLocalField(d.id)
+              },
+            )
+          None => ()
+        }
+      None => ()
+    }
+    if kind == Regular && sc.element_terms.get(name) is Some(_) {
+      return Ok(OrdinaryFieldBinding)
+    }
+    if kind == Regular {
+      let mut alias_done = false
+      for ab in sc.aliases {
+        if !alias_done && ab.name == name {
+          alias_done = true
+          match ab.target {
+            FieldAlias(fscope, tkind, tname) =>
+              match fscope.body_binding_context {
+                Some(fctx) =>
+                  match find_body_decl_by_name(fctx, tname, tkind) {
+                    Some(d) =>
+                      return Ok(
+                        if d.is_let {
+                          BodyLocalLet(d.id)
+                        } else {
+                          BodyLocalField(d.id)
+                        },
+                      )
+                    None => return Ok(OrdinaryFieldBinding)
+                  }
+                None => return Ok(OrdinaryFieldBinding)
+              }
+            ExprAlias(_, _) => return Ok(LexicalParentBinding)
+            SelfStructAlias(_) | ValueAlias(_) =>
+              return Ok(LexicalParentBinding)
+          }
+        }
+      }
+      let mut let_found = false
+      for lb in sc.lets {
+        if !let_found && lb.name == name {
+          let_found = true
+          return Ok(LexicalParentBinding)
+        }
+      }
+    }
+    if scope_has_lexical_field(sc, kind, name) {
+      return Ok(OrdinaryFieldBinding)
+    }
+    if kind == Regular && find_scope_import(sc, name) is Some(_) {
+      return Ok(LexicalParentBinding)
+    }
+    cur = sc.parent
+  }
+  Ok(UnknownBinding)
+}
+
+///|
+fn Evaluator::find_body_binding_decl(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  id : BodyBindingId,
+) -> (BodyBindingContext, Scope, BodyBindingDecl)? {
+  let key = body_binding_id_key(id)
+  match find_body_decl_by_id(analysis.current, key) {
+    Some(d) => return Some((analysis.current, analysis.parent_scope, d))
+    None => ()
+  }
+  let mut cur : Scope? = Some(analysis.parent_scope)
+  while cur is Some(sc) {
+    match sc.body_binding_context {
+      Some(ctx) =>
+        match find_body_decl_by_id(ctx, key) {
+          Some(d) => return Some((ctx, sc, d))
+          None => ()
+        }
+      None => ()
+    }
+    cur = sc.parent
+  }
+  let _ = self
+  None
+}
+
+///|
+fn body_context_in_yield_context(
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+) -> Bool {
+  if ctx.is_yield_body {
+    return true
+  }
+  let mut cur : Scope? = Some(base_scope)
+  while cur is Some(sc) {
+    match sc.body_binding_context {
+      Some(c) => if c.is_yield_body { return true }
+      None => ()
+    }
+    cur = sc.parent
+  }
+  false
+}
+
+///|
+fn body_shadow_contains(shadow : Array[String], name : String) -> Bool {
+  for s in shadow {
+    if s == name {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn body_push_regular_label_name(
+  labels : Array[@syntax.FieldLabel],
+  shadow : Array[String],
+) -> Unit {
+  for lab in labels {
+    match lab.label {
+      Ident(name, Regular, _) => shadow.push(name)
+      _ => ()
+    }
+  }
+}
+
+///|
+fn body_push_decl_names(
+  decls : Array[@syntax.Decl],
+  shadow : Array[String],
+) -> Unit {
+  for decl in decls {
+    match decl {
+      Let(name, _, _) => shadow.push(name)
+      Field(labels, _, _, _) => body_push_regular_label_name(labels, shadow)
+      _ => ()
+    }
+  }
+}
+
+///|
+fn body_deps_push_let(deps : BodyExprDeps, id : BodyBindingId) -> Unit {
+  let key = body_binding_id_key(id)
+  for existing in deps.lets {
+    if body_binding_id_key(existing) == key {
+      return
+    }
+  }
+  deps.lets.push(id)
+}
+
+///|
+fn Evaluator::collect_body_clauses_deps(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  clauses : Array[@syntax.Clause],
+  shadow : Array[String],
+  deps : BodyExprDeps,
+  depth : Int32,
+) -> Result[Unit, Value] {
+  for clause in clauses {
+    match clause {
+      For(key_opt, val_name, source, _) => {
+        match
+          self.collect_body_expr_deps(
+            analysis,
+            ctx,
+            base_scope,
+            source,
+            shadow,
+            deps,
+            depth + 1,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
+        }
+        match key_opt {
+          Some(k) => if k != "_" { shadow.push(k) }
+          None => ()
+        }
+        if val_name != "_" {
+          shadow.push(val_name)
+        }
+      }
+      If(cond, _) =>
+        match
+          self.collect_body_expr_deps(
+            analysis,
+            ctx,
+            base_scope,
+            cond,
+            shadow,
+            deps,
+            depth + 1,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
+        }
+      Let(name, expr, _) => {
+        match
+          self.collect_body_expr_deps(
+            analysis,
+            ctx,
+            base_scope,
+            expr,
+            shadow,
+            deps,
+            depth + 1,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
+        }
+        shadow.push(name)
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+fn Evaluator::collect_body_decls_deps(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  decls : Array[@syntax.Decl],
+  shadow : Array[String],
+  deps : BodyExprDeps,
+  depth : Int32,
+) -> Result[Unit, Value] {
+  let old_len = shadow.length()
+  body_push_decl_names(decls, shadow)
+  for decl in decls {
+    match decl {
+      Field(labels, value, attrs, span) => {
+        let _ = (attrs, span)
+        for lab in labels {
+          match lab.label {
+            DynamicExpr(e, _) | Pattern(_, e, _) =>
+              match
+                self.collect_body_expr_deps(
+                  analysis,
+                  ctx,
+                  base_scope,
+                  e,
+                  shadow,
+                  deps,
+                  depth + 1,
+                ) {
+                Err(v) => return Err(v)
+                Ok(_) => ()
+              }
+            DynamicInterp(parts, _) =>
+              for part in parts {
+                match part {
+                  Text(_) => ()
+                  Expr(e) =>
+                    match
+                      self.collect_body_expr_deps(
+                        analysis,
+                        ctx,
+                        base_scope,
+                        e,
+                        shadow,
+                        deps,
+                        depth + 1,
+                      ) {
+                      Err(v) => return Err(v)
+                      Ok(_) => ()
+                    }
+                }
+              }
+            Ident(_, _, _) | StringLit(_, _) => ()
+          }
+        }
+        match
+          self.collect_body_expr_deps(
+            analysis,
+            ctx,
+            base_scope,
+            value,
+            shadow,
+            deps,
+            depth + 1,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
+        }
+      }
+      Let(_, expr, _) =>
+        match
+          self.collect_body_expr_deps(
+            analysis,
+            ctx,
+            base_scope,
+            expr,
+            shadow,
+            deps,
+            depth + 1,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
+        }
+      Embed(expr, _, _) =>
+        match
+          self.collect_body_expr_deps(
+            analysis,
+            ctx,
+            base_scope,
+            expr,
+            shadow,
+            deps,
+            depth + 1,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
+        }
+      Comprehension(clauses, body, _) => {
+        let clause_len = shadow.length()
+        match
+          self.collect_body_clauses_deps(
+            analysis,
+            ctx,
+            base_scope,
+            clauses,
+            shadow,
+            deps,
+            depth + 1,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
+        }
+        match
+          self.collect_body_decls_deps(
+            analysis,
+            ctx,
+            base_scope,
+            body,
+            shadow,
+            deps,
+            depth + 1,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
+        }
+        while shadow.length() > clause_len {
+          ignore(shadow.pop())
+        }
+      }
+      Ellipsis(_) | Attribute(_) => ()
+    }
+  }
+  while shadow.length() > old_len {
+    ignore(shadow.pop())
+  }
+  Ok(())
+}
+
+///|
+fn Evaluator::collect_body_expr_deps(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  expr : @syntax.Expr,
+  shadow : Array[String],
+  deps : BodyExprDeps,
+  depth : Int32,
+) -> Result[Unit, Value] {
+  let max_depth = self.budget.limits().max_depth
+  if depth > max_depth {
+    return Err(
+      bottom_err(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+  }
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match expr {
+    Paren(inner, _) =>
+      self.collect_body_expr_deps(
+        analysis,
+        ctx,
+        base_scope,
+        inner,
+        shadow,
+        deps,
+        depth + 1,
+      )
+    Ident(name, kind, _) => {
+      if kind == Regular && body_shadow_contains(shadow, name) {
+        return Ok(())
+      }
+      match self.resolve_body_binding_identity(ctx, base_scope, name, kind) {
+        Err(v) => Err(v)
+        Ok(origin) =>
+          match origin {
+            IterationBinding(id) => {
+              let _ = body_binding_id_key(id)
+              deps.has_iteration = true
+              Ok(())
+            }
+            BodyLocalLet(id) => {
+              body_deps_push_let(deps, id)
+              Ok(())
+            }
+            BodyLocalField(_)
+            | LexicalParentBinding
+            | OrdinaryFieldBinding
+            | UnknownBinding => Ok(())
+          }
+      }
+    }
+    Unary(_, inner, _) =>
+      self.collect_body_expr_deps(
+        analysis,
+        ctx,
+        base_scope,
+        inner,
+        shadow,
+        deps,
+        depth + 1,
+      )
+    Binary(_, left, right, _) => {
+      match
+        self.collect_body_expr_deps(
+          analysis,
+          ctx,
+          base_scope,
+          left,
+          shadow,
+          deps,
+          depth + 1,
+        ) {
+        Err(v) => return Err(v)
+        Ok(_) => ()
+      }
+      self.collect_body_expr_deps(
+        analysis,
+        ctx,
+        base_scope,
+        right,
+        shadow,
+        deps,
+        depth + 1,
+      )
+    }
+    Struct(decls, _) =>
+      self.collect_body_decls_deps(
+        analysis,
+        ctx,
+        base_scope,
+        decls,
+        shadow,
+        deps,
+        depth + 1,
+      )
+    List(elems, tail, _, _) => {
+      for elem in elems {
+        match elem {
+          Expr(e) =>
+            match
+              self.collect_body_expr_deps(
+                analysis,
+                ctx,
+                base_scope,
+                e,
+                shadow,
+                deps,
+                depth + 1,
+              ) {
+              Err(v) => return Err(v)
+              Ok(_) => ()
+            }
+          Comprehension(clauses, body_expr, _) => {
+            let old_len = shadow.length()
+            match
+              self.collect_body_clauses_deps(
+                analysis,
+                ctx,
+                base_scope,
+                clauses,
+                shadow,
+                deps,
+                depth + 1,
+              ) {
+              Err(v) => return Err(v)
+              Ok(_) => ()
+            }
+            match
+              self.collect_body_expr_deps(
+                analysis,
+                ctx,
+                base_scope,
+                body_expr,
+                shadow,
+                deps,
+                depth + 1,
+              ) {
+              Err(v) => return Err(v)
+              Ok(_) => ()
+            }
+            while shadow.length() > old_len {
+              ignore(shadow.pop())
+            }
+          }
+        }
+      }
+      match tail {
+        Some(t) =>
+          self.collect_body_expr_deps(
+            analysis,
+            ctx,
+            base_scope,
+            t,
+            shadow,
+            deps,
+            depth + 1,
+          )
+        None => Ok(())
+      }
+    }
+    Selector(target, _, _) =>
+      self.collect_body_expr_deps(
+        analysis,
+        ctx,
+        base_scope,
+        target,
+        shadow,
+        deps,
+        depth + 1,
+      )
+    Index(target, index, _) => {
+      match
+        self.collect_body_expr_deps(
+          analysis,
+          ctx,
+          base_scope,
+          target,
+          shadow,
+          deps,
+          depth + 1,
+        ) {
+        Err(v) => return Err(v)
+        Ok(_) => ()
+      }
+      self.collect_body_expr_deps(
+        analysis,
+        ctx,
+        base_scope,
+        index,
+        shadow,
+        deps,
+        depth + 1,
+      )
+    }
+    Slice(target, low, high, _) => {
+      match
+        self.collect_body_expr_deps(
+          analysis,
+          ctx,
+          base_scope,
+          target,
+          shadow,
+          deps,
+          depth + 1,
+        ) {
+        Err(v) => return Err(v)
+        Ok(_) => ()
+      }
+      match low {
+        Some(e) =>
+          match
+            self.collect_body_expr_deps(
+              analysis,
+              ctx,
+              base_scope,
+              e,
+              shadow,
+              deps,
+              depth + 1,
+            ) {
+            Err(v) => return Err(v)
+            Ok(_) => ()
+          }
+        None => ()
+      }
+      match high {
+        Some(e) =>
+          self.collect_body_expr_deps(
+            analysis,
+            ctx,
+            base_scope,
+            e,
+            shadow,
+            deps,
+            depth + 1,
+          )
+        None => Ok(())
+      }
+    }
+    Call(callee, args, _) => {
+      match
+        self.collect_body_expr_deps(
+          analysis,
+          ctx,
+          base_scope,
+          callee,
+          shadow,
+          deps,
+          depth + 1,
+        ) {
+        Err(v) => return Err(v)
+        Ok(_) => ()
+      }
+      for arg in args {
+        match
+          self.collect_body_expr_deps(
+            analysis,
+            ctx,
+            base_scope,
+            arg,
+            shadow,
+            deps,
+            depth + 1,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
+        }
+      }
+      Ok(())
+    }
+    StringInterp(parts, _) => {
+      for part in parts {
+        match part {
+          Text(_) => ()
+          Expr(e) =>
+            match
+              self.collect_body_expr_deps(
+                analysis,
+                ctx,
+                base_scope,
+                e,
+                shadow,
+                deps,
+                depth + 1,
+              ) {
+              Err(v) => return Err(v)
+              Ok(_) => ()
+            }
+        }
+      }
+      Ok(())
+    }
+    BytesInterp(parts, _) => {
+      for part in parts {
+        match part {
+          BytesChunk(_) => ()
+          Expr(e) =>
+            match
+              self.collect_body_expr_deps(
+                analysis,
+                ctx,
+                base_scope,
+                e,
+                shadow,
+                deps,
+                depth + 1,
+              ) {
+              Err(v) => return Err(v)
+              Ok(_) => ()
+            }
+        }
+      }
+      Ok(())
+    }
+    Alias(_, inner, _) =>
+      self.collect_body_expr_deps(
+        analysis,
+        ctx,
+        base_scope,
+        inner,
+        shadow,
+        deps,
+        depth + 1,
+      )
+    Null(_)
+    | Bool(_, _)
+    | Int(_, _)
+    | Float(_, _)
+    | String(_, _)
+    | Bytes(_, _)
+    | Bottom(_) => Ok(())
+  }
+}
+
+///|
+fn Evaluator::classify_body_binding_dependency(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  id : BodyBindingId,
+  depth : Int32,
+) -> Result[BindingDependency, Value] {
+  let max_depth = self.budget.limits().max_depth
+  if depth > max_depth {
+    return Err(
+      bottom_err(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+  }
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  if id.binding_kind == 6 {
+    return Ok(IterationDependent)
+  }
+  let key = body_binding_id_key(id)
+  match analysis.dep_cache.get(key) {
+    Some(cached) => return Ok(cached)
+    None => ()
+  }
+  if analysis.dep_visiting.get(key) is Some(true) {
+    return Ok(DependencyUnknown)
+  }
+  let found = match self.find_body_binding_decl(analysis, id) {
+    Some(x) => x
+    None => return Ok(DependencyUnknown)
+  }
+  let (ctx, base_scope, decl) = found
+  if !decl.is_let {
+    return Ok(Independent)
+  }
+  analysis.dep_visiting.set(key, true)
+  let deps : BodyExprDeps = { has_iteration: false, lets: [], }
+  let shadow : Array[String] = []
+  match
+    self.collect_body_expr_deps(
+      analysis,
+      ctx,
+      base_scope,
+      decl.expr,
+      shadow,
+      deps,
+      depth + 1,
+    ) {
+    Err(v) => {
+      analysis.dep_visiting.set(key, false)
+      return Err(v)
+    }
+    Ok(_) => ()
+  }
+  let mut result : BindingDependency = if deps.has_iteration {
+    IterationDependent
+  } else {
+    Independent
+  }
+  if result != IterationDependent {
+    for dep_id in deps.lets {
+      if body_binding_id_key(dep_id) == key {
+        analysis.dep_visiting.set(key, false)
+        return Err(
+          self.eval_bottom_failure(
+            StaticReferenceError,
+            UndefinedRef,
+            "undefined reference `\{decl.name}`",
+            span=decl.expr.span(),
+          ),
+        )
+      }
+      let dep = match
+        self.classify_body_binding_dependency(analysis, dep_id, depth + 1) {
+        Err(v) => {
+          analysis.dep_visiting.set(key, false)
+          return Err(v)
+        }
+        Ok(d) => d
+      }
+      match dep {
+        IterationDependent => {
+          result = IterationDependent
+          break
+        }
+        DependencyWaiting =>
+          if result == Independent {
+            result = DependencyWaiting
+          }
+        DependencyUnknown =>
+          if result == Independent {
+            result = DependencyUnknown
+          }
+        Independent => ()
+      }
+    }
+  }
+  analysis.dep_visiting.set(key, false)
+  if result == Independent || result == IterationDependent {
+    analysis.dep_cache.set(key, result)
+  }
+  Ok(result)
+}
+
+///|
+#cfg(false)
+fn body_presence_any(
+  a : OptionalPresenceEvidence,
+  b : OptionalPresenceEvidence,
+) -> OptionalPresenceEvidence {
+  match (a, b) {
+    (OptionalPresent, _)
+    | (OptionalRequiredPresent, _)
+    | (_, OptionalPresent)
+    | (_, OptionalRequiredPresent) => OptionalPresent
+    (OptionalPresenceWaiting, _) | (_, OptionalPresenceWaiting) =>
+      OptionalPresenceWaiting
+    (OptionalPresenceUnknown, _) | (_, OptionalPresenceUnknown) =>
+      OptionalPresenceUnknown
+    (OptionalAbsent, OptionalAbsent) => OptionalAbsent
+  }
+}
+
+///|
+fn Evaluator::analyze_body_binding_presence(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  id : BodyBindingId,
+  depth : Int32,
+) -> Result[OptionalPresenceEvidence, Value] {
+  let max_depth = self.budget.limits().max_depth
+  if depth > max_depth {
+    return Err(
+      bottom_err(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+  }
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  if id.binding_kind == 6 {
+    return Ok(OptionalAbsent)
+  }
+  let key = body_binding_id_key(id)
+  match analysis.presence_cache.get(key) {
+    Some(cached) => return Ok(cached)
+    None => ()
+  }
+  if analysis.presence_visiting.get(key) is Some(true) {
+    return Ok(OptionalPresenceUnknown)
+  }
+  let found = match self.find_body_binding_decl(analysis, id) {
+    Some(x) => x
+    None => return Ok(OptionalAbsent)
+  }
+  let (ctx, base_scope, decl) = found
+  analysis.presence_visiting.set(key, true)
+  let res = if decl.is_let {
+    if ctx.is_yield_body {
+      match self.classify_body_binding_dependency(analysis, id, depth + 1) {
+        Err(v) => {
+          analysis.presence_visiting.set(key, false)
+          return Err(v)
+        }
+        Ok(dep) =>
+          match dep {
+            Independent => OptionalPresent
+            IterationDependent => OptionalAbsent
+            DependencyWaiting => OptionalPresenceWaiting
+            DependencyUnknown => OptionalPresenceUnknown
+          }
+      }
+    } else {
+      match
+        self.analyze_body_expr_presence(
+          analysis,
+          ctx,
+          base_scope,
+          decl.expr,
+          depth + 1,
+        ) {
+        Err(v) => {
+          analysis.presence_visiting.set(key, false)
+          return Err(v)
+        }
+        Ok(ev) => ev
+      }
+    }
+  } else if decl.constraint == Optional {
+    if !body_context_in_yield_context(ctx, base_scope) {
+      OptionalAbsent
+    } else {
+      match
+        self.analyze_body_expr_presence(
+          analysis,
+          ctx,
+          base_scope,
+          decl.expr,
+          depth + 1,
+        ) {
+        Err(v) => {
+          analysis.presence_visiting.set(key, false)
+          return Err(v)
+        }
+        Ok(ev) => ev
+      }
+    }
+  } else if ctx.is_yield_body {
+    OptionalPresent
+  } else {
+    match
+      self.analyze_body_expr_presence(
+        analysis,
+        ctx,
+        base_scope,
+        decl.expr,
+        depth + 1,
+      ) {
+      Err(v) => {
+        analysis.presence_visiting.set(key, false)
+        return Err(v)
+      }
+      Ok(ev) => ev
+    }
+  }
+  analysis.presence_visiting.set(key, false)
+  if res == OptionalPresent ||
+    res == OptionalRequiredPresent ||
+    res == OptionalAbsent {
+    analysis.presence_cache.set(key, res)
+  }
+  Ok(res)
+}
+
+///|
+fn Evaluator::collect_body_or_branches(
+  self : Evaluator,
+  expr : @syntax.Expr,
+  out : Array[@syntax.Expr],
+) -> Unit {
+  match expr {
+    Paren(inner, _) => self.collect_body_or_branches(inner, out)
+    Binary(Or, left, right, _) => {
+      self.collect_body_or_branches(left, out)
+      self.collect_body_or_branches(right, out)
+    }
+    _ => out.push(expr)
+  }
+}
+
+///|
+#cfg(false)
+fn Evaluator::analyze_body_expr_presence_legacy(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  expr : @syntax.Expr,
+  depth : Int32,
+) -> Result[OptionalPresenceEvidence, Value] {
+  let max_depth = self.budget.limits().max_depth
+  if depth > max_depth {
+    return Err(
+      bottom_err(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+  }
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match expr {
+    Paren(inner, _) =>
+      self.analyze_body_expr_presence(
+        analysis,
+        ctx,
+        base_scope,
+        inner,
+        depth + 1,
+      )
+    Ident(name, kind, _) =>
+      match self.resolve_body_binding_identity(ctx, base_scope, name, kind) {
+        Err(v) => Err(v)
+        Ok(origin) =>
+          match origin {
+            BodyLocalLet(id) | BodyLocalField(id) =>
+              self.analyze_body_binding_presence(analysis, id, depth + 1)
+            IterationBinding(id) => {
+              let _ = body_binding_id_key(id)
+              Ok(OptionalAbsent)
+            }
+            LexicalParentBinding | OrdinaryFieldBinding | UnknownBinding =>
+              Ok(OptionalAbsent)
+          }
+      }
+    Selector(target, _, _) =>
+      match
+        self.analyze_body_expr_presence(
+          analysis,
+          ctx,
+          base_scope,
+          target,
+          depth + 1,
+        ) {
+        Err(v) => Err(v)
+        Ok(OptionalPresent) | Ok(OptionalRequiredPresent) => Ok(OptionalPresent)
+        Ok(other) =>
+          match other {
+            OptionalPresenceWaiting => Ok(OptionalPresenceWaiting)
+            OptionalPresenceUnknown => Ok(OptionalPresenceUnknown)
+            OptionalAbsent | OptionalPresent | OptionalRequiredPresent =>
+              Ok(OptionalAbsent)
+          }
+      }
+    Index(target, index, _) =>
+      match unwrap_plan_parens(index) {
+        String(_, _) =>
+          match
+            self.analyze_body_expr_presence(
+              analysis,
+              ctx,
+              base_scope,
+              target,
+              depth + 1,
+            ) {
+            Err(v) => Err(v)
+            Ok(OptionalPresent) | Ok(OptionalRequiredPresent) =>
+              Ok(OptionalPresent)
+            Ok(other) =>
+              match other {
+                OptionalPresenceWaiting => Ok(OptionalPresenceWaiting)
+                OptionalPresenceUnknown => Ok(OptionalPresenceUnknown)
+                OptionalAbsent | OptionalPresent | OptionalRequiredPresent =>
+                  Ok(OptionalAbsent)
+              }
+          }
+        _ => Ok(OptionalAbsent)
+      }
+    Binary(And, left, right, _) => {
+      let l = match
+        self.analyze_body_expr_presence(
+          analysis,
+          ctx,
+          base_scope,
+          left,
+          depth + 1,
+        ) {
+        Err(v) => return Err(v)
+        Ok(e) => e
+      }
+      let r = match
+        self.analyze_body_expr_presence(
+          analysis,
+          ctx,
+          base_scope,
+          right,
+          depth + 1,
+        ) {
+        Err(v) => return Err(v)
+        Ok(e) => e
+      }
+      Ok(body_presence_any(l, r))
+    }
+    Binary(Or, _, _, _) => {
+      let branches : Array[@syntax.Expr] = []
+      self.collect_body_or_branches(expr, branches)
+      let mut any_present = false
+      let mut waiting = false
+      let mut unknown = false
+      let mut count = 0
+      for branch in branches {
+        if unwrap_plan_parens(branch) is Bottom(_) {
+          continue
+        }
+        count += 1
+        let ev = match
+          self.analyze_body_expr_presence(
+            analysis,
+            ctx,
+            base_scope,
+            branch,
+            depth + 1,
+          ) {
+          Err(v) => return Err(v)
+          Ok(e) => e
+        }
+        match ev {
+          OptionalPresent | OptionalRequiredPresent => any_present = true
+          OptionalAbsent => return Ok(OptionalAbsent)
+          OptionalPresenceWaiting => waiting = true
+          OptionalPresenceUnknown => unknown = true
+        }
+      }
+      if count == 0 {
+        Ok(OptionalAbsent)
+      } else if waiting {
+        Ok(OptionalPresenceWaiting)
+      } else if unknown {
+        Ok(OptionalPresenceUnknown)
+      } else if any_present {
+        Ok(OptionalPresent)
+      } else {
+        Ok(OptionalAbsent)
+      }
+    }
+    Alias(_, inner, _) =>
+      self.analyze_body_expr_presence(
+        analysis,
+        ctx,
+        base_scope,
+        inner,
+        depth + 1,
+      )
+    Unary(_, _, _)
+    | Null(_)
+    | Bool(_, _)
+    | Int(_, _)
+    | Float(_, _)
+    | String(_, _)
+    | Bytes(_, _)
+    | Bottom(_)
+    | StringInterp(_, _)
+    | BytesInterp(_, _)
+    | Binary(_, _, _, _)
+    | Struct(_, _)
+    | List(_, _, _, _)
+    | Slice(_, _, _, _)
+    | Call(_, _, _) => Ok(OptionalAbsent)
+  }
+}
+
+///|
+fn Evaluator::resolve_body_field_presence(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  label : @syntax.FieldLabel,
+  rhs : @syntax.Expr,
+  decl_index : Int32,
+) -> Result[OptionalPresenceEvidence, Value] {
+  if label.constraint != Optional {
+    return Ok(OptionalPresent)
+  }
+  if !body_context_in_yield_context(ctx, base_scope) {
+    return Ok(OptionalAbsent)
+  }
+  match label.label {
+    Ident(_, kind, _) if kind != Regular => Ok(OptionalAbsent)
+    Ident(_, _, _) | StringLit(_, _) => {
+      let id = body_make_binding_id(
+        ctx.body_key,
+        decl_index,
+        body_binding_kind_code(Regular),
+      )
+      let key = body_binding_id_key(id)
+      if find_body_decl_by_id(ctx, key) is Some(_) {
+        return self.analyze_body_binding_presence(analysis, id, 0)
+      }
+      self.analyze_body_expr_presence(analysis, ctx, base_scope, rhs, 0)
+    }
+    DynamicExpr(_, _) | DynamicInterp(_, _) | Pattern(_, _, _) =>
+      self.analyze_body_expr_presence(analysis, ctx, base_scope, rhs, 0)
+  }
+}
+
+///|
+fn Evaluator::compute_body_field_decisions(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  decls : Array[@syntax.Decl],
+) -> Result[Map[Int32, BodyFieldDecision], Value] {
+  let out : Map[Int32, BodyFieldDecision] = Map([])
+  let in_yield = body_context_in_yield_context(ctx, base_scope)
+  if in_yield {
+    let sc = self.new_scope(Some(base_scope))
+    sc.owner_pkg_id = base_scope.owner_pkg_id
+    sc.body_binding_context = Some(ctx)
+    let scoped : Array[ScopedDecl] = []
+    let cursor : Ref[Int32] = { val: 0, }
+    register_decls_scoped(sc, sc, decls, scoped, true, cursor)
+    analysis.evidence_scope = Some(sc)
+  }
+  for di, decl in decls {
+    match decl {
+      Field(labels, value, attrs, span) =>
+        if !labels.is_empty() {
+          let (first, rhs) = desugar_chained_field(labels, value, attrs, span)
+          let presence = match
+            self.resolve_body_field_presence(
+              analysis, ctx, base_scope, first, rhs, di,
+            ) {
+            Err(v) => return Err(v)
+            Ok(p) => p
+          }
+          let effective : @syntax.FieldConstraint = if first.constraint ==
+            Optional &&
+            in_yield {
+            match presence {
+              OptionalPresent => Normal
+              OptionalRequiredPresent => Required
+              _ => first.constraint
+            }
+          } else {
+            first.constraint
+          }
+          out.set(di, {
+            declared_constraint: first.constraint,
+            effective_constraint: effective,
+            presence,
+          })
+        }
+      _ => ()
+    }
+  }
+  Ok(out)
+}
+
+///|
+fn embed_make_recipe(
+  scope : Scope,
+  target : @syntax.Expr,
+  demand : OperandDemand,
+) -> EmbedOperandRecipe {
+  {
+    original_operand: target,
+    boundary: plan_expr_result_boundary(scope, target),
+    demand,
+    span: Some(target.span()),
+  }
+}
+
+///|
+fn embed_parsed_push_seg(
+  parsed : PlanEmbedParsed,
+  seg : PlanEmbedPathSeg,
+  recipe : EmbedOperandRecipe?,
+) -> Unit {
+  parsed.path.push(seg)
+  parsed.recipes.push(recipe)
+}
+
+///|
+fn plan_result_boundary_tag(boundary : PlanResultBoundary) -> String {
+  match boundary {
+    BoundaryOrdinary => "ordinary"
+    BoundaryBuiltinAnd => "builtin_and"
+  }
+}
+
+///|
+fn plan_operand_demand_tag(demand : OperandDemand) -> String {
+  match demand {
+    OperandConstraint => "constraint"
+    OperandFinalValue => "final"
+    OperandEmbed => "embed"
+    OperandFieldBinding => "field"
+    OperandLetBinding => "let"
+    OperandSelector => "selector"
+    OperandIndex => "index"
+    OperandSlice => "slice"
+    OperandIteration => "iteration"
+    OperandBuiltinListArgument => "listarg"
+  }
+}
+
+///|
+fn plan_embed_recipe_signature(r : EmbedOperandRecipe) -> String {
+  let span_key = match r.span {
+    Some(sp) =>
+      sp.start.offset.to_string() +
+      ":" +
+      sp.end.offset.to_string() +
+      ":" +
+      sp.start.line.to_string() +
+      ":" +
+      sp.start.column.to_string()
+    None => ""
+  }
+  plan_encoded_key([
+    plan_result_boundary_tag(r.boundary),
+    plan_operand_demand_tag(r.demand),
+    span_key,
+    @syntax.format_expr(r.original_operand),
+  ])
+}
+
+///|
+fn plan_embed_recipes_signature(recipes : Array[EmbedOperandRecipe?]) -> String {
+  let parts : Array[String] = ["R", recipes.length().to_string()]
+  for item in recipes {
+    match item {
+      Some(r) => parts.push(plan_embed_recipe_signature(r))
+      None => parts.push("-")
+    }
+  }
+  plan_encoded_key(parts)
+}
+
+///|
+fn embed_desc_recipe_at(
+  desc : PlanEmbedSourceDesc,
+  path_idx : Int32,
+) -> EmbedOperandRecipe? {
+  if path_idx >= 0 && path_idx < desc.recipes.length() {
+    desc.recipes[path_idx]
+  } else {
+    None
+  }
+}
+
+///|
+fn body_field_decision_is_promoted(d : BodyFieldDecision) -> Bool {
+  d.declared_constraint == Optional &&
+  (d.presence == OptionalPresent || d.presence == OptionalRequiredPresent) &&
+  d.effective_constraint != Optional
+}
+
+///|
+priv enum BodyReferenceEvidence {
+  ReferencePresent
+  ReferenceAbsent
+  ReferenceUnknown
+}
+
+///|
+priv struct BodyEvidenceCacheEntry {
+  reference : BodyReferenceEvidence
+  required : Bool
+}
+
+///|
+priv enum BodyConstraintState {
+  ConstraintLive
+  ConstraintDead(Value)
+  ConstraintUndetermined
+}
+
+///|
+priv enum CandidateDisposition {
+  CandidateLive
+  CandidateDead(Value)
+  CandidateWaiting
+  CandidateReject(Value)
+  CandidateFatal(Value)
+}
+
+///|
+priv struct BodyConstraintEvidence {
+  reference : BodyReferenceEvidence
+  liveness : BodyConstraintState
+  required : Bool
+}
+
+///|
+priv enum BodyEvidenceOutcome {
+  EvidenceReady(BodyConstraintEvidence)
+  EvidenceWaiting
+  EvidenceFailed(Value)
+}
+
+///|
+priv enum BodyEvidencePurpose {
+  PresenceRoot
+  ProjectionTarget
+  ProjectionSegment
+  DisjunctionCandidate
+  ConjunctionMember
+}
+
+///|
+priv enum BodyProjectionSegment {
+  BodyField(@syntax.IdentKind, String)
+  BodyStringIndex(String)
+  BodyDynamicIndex(@syntax.Expr)
+  BodyNumericIndex(Int32)
+}
+
+///|
+priv enum BodyProjectionSourceOutcome {
+  BodySourcePresent(Bool)
+  BodySourceAbsent
+  BodySourceWaiting
+  BodySourceUnknown
+}
+
+///|
+priv enum BodyProjectionKeyOutcome {
+  BodyKeyField(FieldKey)
+  BodyKeyAbsent
+  BodyKeyWaiting
+}
+
+///|
+priv enum BodyEvidenceEvalResult {
+  BodyEvalReady(Value)
+  BodyEvalWaiting
+  BodyEvalFailed(Value)
+}
+
+///|
+fn body_evidence_purpose_tag(purpose : BodyEvidencePurpose) -> String {
+  match purpose {
+    PresenceRoot => "root"
+    ProjectionTarget => "ptarget"
+    ProjectionSegment => "pseg"
+    DisjunctionCandidate => "or"
+    ConjunctionMember => "and"
+  }
+}
+
+///|
+fn body_evidence_ready_with(
+  reference : BodyReferenceEvidence,
+  required : Bool,
+) -> BodyEvidenceOutcome {
+  EvidenceReady({ reference, liveness: ConstraintLive, required, })
+}
+
+///|
+fn body_evidence_ready(
+  reference : BodyReferenceEvidence,
+) -> BodyEvidenceOutcome {
+  body_evidence_ready_with(reference, false)
+}
+
+///|
+fn body_evidence_expr_key(
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  expr : @syntax.Expr,
+  purpose : BodyEvidencePurpose,
+) -> String {
+  plan_encoded_key([
+    ctx.body_key,
+    base_scope.id.to_string(),
+    body_evidence_purpose_tag(purpose),
+    @syntax.format_expr(expr),
+  ])
+}
+
+///|
+fn body_evidence_strip_default(expr : @syntax.Expr) -> @syntax.Expr {
+  match unwrap_plan_parens(expr) {
+    Unary(Default, inner, _) => body_evidence_strip_default(inner)
+    Alias(_, inner, _) => body_evidence_strip_default(inner)
+    other => other
+  }
+}
+
+///|
+fn body_evidence_always_live(expr : @syntax.Expr) -> Bool {
+  match body_evidence_strip_default(expr) {
+    Null(_)
+    | Bool(_, _)
+    | Int(_, _)
+    | Float(_, _)
+    | String(_, _)
+    | Bytes(_, _) => true
+    _ => false
+  }
+}
+
+///|
+fn Evaluator::classify_candidate_failures(
+  self : Evaluator,
+  failures : Array[EvalFailure],
+  original : Value,
+) -> CandidateDisposition {
+  let _ = self
+  let mut dead = false
+  let mut waiting = false
+  for f in failures {
+    let _ = (f.origin_span, f.origin_binding, f.origin_slot)
+    match f.cause {
+      ResourceFailure | MatcherFatal => return CandidateFatal(original)
+      StaticReferenceError => return CandidateReject(original)
+      InvalidOperand =>
+        if failure_requires_global_rejection(f) {
+          return CandidateReject(original)
+        } else {
+          dead = true
+        }
+      NonConcreteOperation =>
+        if failure_requires_global_rejection(f) {
+          return CandidateReject(original)
+        } else if f.container_depth <= 1 {
+          dead = true
+        }
+      NonConcreteInterpolation | MissingProjection | AbsentOptionalRead =>
+        if f.container_depth <= 1 {
+          dead = true
+        }
+      ConstraintConflict | AmbiguousChoice => dead = true
+      UnresolvedDependency => waiting = true
+      OtherFailure => if f.container_depth <= 1 { dead = true }
+    }
+  }
+  if dead {
+    CandidateDead(original)
+  } else if waiting {
+    CandidateWaiting
+  } else {
+    CandidateLive
+  }
+}
+
+///|
+fn body_evidence_combine_and(
+  l : BodyEvidenceOutcome,
+  r : BodyEvidenceOutcome,
+) -> BodyEvidenceOutcome {
+  match (l, r) {
+    (EvidenceFailed(v), _) | (_, EvidenceFailed(v)) => EvidenceFailed(v)
+    (EvidenceReady(a), EvidenceReady(b)) => {
+      let required = a.required || b.required
+      match (a.reference, b.reference) {
+        (ReferencePresent, _) | (_, ReferencePresent) =>
+          body_evidence_ready_with(ReferencePresent, required)
+        (ReferenceUnknown, _) | (_, ReferenceUnknown) =>
+          body_evidence_ready_with(ReferenceUnknown, required)
+        _ => body_evidence_ready_with(ReferenceAbsent, required)
+      }
+    }
+    (EvidenceWaiting, EvidenceReady(b)) =>
+      match b.reference {
+        ReferencePresent =>
+          body_evidence_ready_with(ReferencePresent, b.required)
+        _ => EvidenceWaiting
+      }
+    (EvidenceReady(a), EvidenceWaiting) =>
+      match a.reference {
+        ReferencePresent =>
+          body_evidence_ready_with(ReferencePresent, a.required)
+        _ => EvidenceWaiting
+      }
+    (EvidenceWaiting, EvidenceWaiting) => EvidenceWaiting
+  }
+}
+
+///|
+fn Evaluator::body_evidence_eval_outcome(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+) -> EvalOutcome {
+  let saved_pending = self.plan_pending
+  let saved_req = self.plan_choice_request
+  let saved_sel = self.plan_choice_selection
+  let saved_active = self.plan_active_instance_id
+  let saved_eval_depth = self.plan_eval_depth
+  let saved_pkg = self.current_pkg_id
+  let saved_host_len = self.host_frames.length()
+  self.plan_pending = false
+  self.plan_choice_request = None
+  let (outcome, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+    self.eval_expr_outcome(scope, expr, Ordinary, CandidateViability)
+  })
+  let hit_pending = self.plan_pending
+  self.plan_pending = saved_pending
+  self.plan_choice_request = saved_req
+  self.plan_choice_selection = saved_sel
+  self.plan_active_instance_id = saved_active
+  self.plan_eval_depth = saved_eval_depth
+  self.current_pkg_id = saved_pkg
+  while self.host_frames.length() > saved_host_len {
+    ignore(self.host_frames.pop())
+  }
+  if !trapped.is_empty() {
+    let fatal = Bottom(pick_trapped_fatal(trapped))
+    self.record_value_failures(fatal, MatcherFatal)
+    return EvalFatal(fatal)
+  }
+  if hit_pending {
+    return EvalWaiting
+  }
+  outcome
+}
+
+///|
+fn Evaluator::body_evidence_eval_expr(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+) -> BodyEvidenceEvalResult {
+  match self.body_evidence_eval_outcome(scope, expr) {
+    EvalReady(v) => BodyEvalReady(v)
+    EvalWaiting => BodyEvalWaiting
+    EvalFailed(failures) =>
+      BodyEvalFailed(self.eval_outcome_to_value(EvalFailed(failures)))
+    EvalFatal(v) => BodyEvalFailed(v)
+  }
+}
+
+///|
+fn Evaluator::body_evidence_branch_liveness(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  expr : @syntax.Expr,
+) -> Result[BodyConstraintState, Value] {
+  let stripped = body_evidence_strip_default(expr)
+  match stripped {
+    Bottom(_) =>
+      return Ok(ConstraintDead(bottom_err(ValueConflict, "explicit bottom")))
+    _ => ()
+  }
+  if body_evidence_always_live(stripped) {
+    return Ok(ConstraintLive)
+  }
+  let scope = match analysis.evidence_scope {
+    Some(s) => s
+    None => analysis.parent_scope
+  }
+  match self.body_evidence_eval_outcome(scope, stripped) {
+    EvalWaiting => Ok(ConstraintUndetermined)
+    EvalFatal(v) => Err(v)
+    EvalReady(_) => Ok(ConstraintLive)
+    EvalFailed(failures) => {
+      let original = self.eval_outcome_to_value(EvalFailed(failures))
+      match self.classify_candidate_failures(failures, original) {
+        CandidateLive => Ok(ConstraintLive)
+        CandidateDead(v) => Ok(ConstraintDead(v))
+        CandidateWaiting => Ok(ConstraintUndetermined)
+        CandidateReject(v) | CandidateFatal(v) => Err(v)
+      }
+    }
+  }
+}
+
+///|
+fn body_collect_projection_segments(
+  expr : @syntax.Expr,
+  out : Array[BodyProjectionSegment],
+) -> @syntax.Expr {
+  match expr {
+    Paren(inner, _) => body_collect_projection_segments(inner, out)
+    Alias(_, inner, _) => body_collect_projection_segments(inner, out)
+    Selector(target, label, _) => {
+      let root = body_collect_projection_segments(target, out)
+      match label {
+        Ident(name, kind) => out.push(BodyField(kind, name))
+        StringLit(name) => out.push(BodyStringIndex(name))
+      }
+      root
+    }
+    Index(target, index, _) => {
+      let root = body_collect_projection_segments(target, out)
+      let seg = match unwrap_plan_parens(index) {
+        String(name, _) => BodyStringIndex(name)
+        Int(raw, _) => {
+          let idx : Int32 = @string.from_str(raw) catch { _ => -1 }
+          if idx >= 0 {
+            BodyNumericIndex(idx)
+          } else {
+            BodyDynamicIndex(index)
+          }
+        }
+        _ => BodyDynamicIndex(index)
+      }
+      out.push(seg)
+      root
+    }
+    _ => expr
+  }
+}
+
+///|
+fn Evaluator::body_collect_source_value_errors(
+  self : Evaluator,
+  value : Value,
+  out : Array[CueError],
+  depth : Int32,
+  max_depth : Int32,
+) -> Unit {
+  if depth > max_depth {
+    out.push(
+      CueError::new(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+    return
+  }
+  match value {
+    Bottom(errs) =>
+      for err in errs {
+        out.push(err)
+      }
+    Struct(s) => {
+      match check_struct_closedness(s, self.budget) {
+        Bottom(errs) =>
+          for err in errs {
+            out.push(err)
+          }
+        _ => ()
+      }
+      for f in s.fields {
+        if f.constraint != Optional {
+          self.body_collect_source_value_errors(
+            f.value,
+            out,
+            depth + 1,
+            max_depth,
+          )
+        }
+      }
+    }
+    List(l) => {
+      for elem in l.elems {
+        self.body_collect_source_value_errors(elem, out, depth + 1, max_depth)
+      }
+      match l.tail {
+        Some(tail) =>
+          self.body_collect_source_value_errors(tail, out, depth + 1, max_depth)
+        None => ()
+      }
+    }
+    Constrained(inner, _) =>
+      self.body_collect_source_value_errors(inner, out, depth + 1, max_depth)
+    Disjunction(_) => ()
+    _ => ()
+  }
+}
+
+///|
+fn Evaluator::body_projection_expr_eligible(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+  visited : Array[String],
+  depth : Int32,
+) -> Result[Bool, Value] {
+  let max_depth = self.budget.limits().max_depth
+  if depth > max_depth {
+    return Err(
+      bottom_err(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+  }
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match expr {
+    Paren(inner, _) | Alias(_, inner, _) | Unary(Default, inner, _) =>
+      self.body_projection_expr_eligible(scope, inner, visited, depth + 1)
+    Struct(_, _) => Ok(true)
+    Ident(name, kind, _) => {
+      if kind == Regular && name == "_" && !is_bound_in_scope(scope, name, kind) {
+        return Ok(true)
+      }
+      let mut cur : Scope? = Some(scope)
+      while cur is Some(sc) {
+        if kind == Regular {
+          for ab in sc.aliases {
+            if ab.name == name {
+              match ab.target {
+                ExprAlias(target_scope, texpr) => {
+                  let key = "E:" + plan_encoded_key([sc.id.to_string(), name])
+                  if visited.contains(key) {
+                    return Ok(false)
+                  }
+                  let next_visited = visited.copy()
+                  next_visited.push(key)
+                  return self.body_projection_expr_eligible(
+                    target_scope,
+                    texpr,
+                    next_visited,
+                    depth + 1,
+                  )
+                }
+                _ => return Ok(false)
+              }
+            }
+          }
+          for lb in sc.lets {
+            if lb.name == name {
+              let key = "L:" + plan_encoded_key([sc.id.to_string(), name])
+              if visited.contains(key) {
+                return Ok(false)
+              }
+              let next_visited = visited.copy()
+              next_visited.push(key)
+              return self.body_projection_expr_eligible(
+                lb.decl_scope,
+                lb.expr,
+                next_visited,
+                depth + 1,
+              )
+            }
+          }
+          match sc.body_binding_context {
+            Some(bctx) =>
+              match find_body_decl_by_name(bctx, name, kind) {
+                Some(d) => {
+                  if !d.is_let && d.constraint == Optional {
+                    return Ok(false)
+                  }
+                  let key = "B:" +
+                    plan_encoded_key([
+                      sc.id.to_string(),
+                      body_binding_id_key(d.id),
+                    ])
+                  if visited.contains(key) {
+                    return Ok(false)
+                  }
+                  let next_visited = visited.copy()
+                  next_visited.push(key)
+                  return self.body_projection_expr_eligible(
+                    sc,
+                    d.expr,
+                    next_visited,
+                    depth + 1,
+                  )
+                }
+                None => ()
+              }
+            None => ()
+          }
+        }
+        if scope_has_lexical_field(sc, kind, name) {
+          match find_field_group(sc, kind, name) {
+            Some(fg) =>
+              if fg.constraint == Optional {
+                return Ok(false)
+              } else {
+                let key = "F:" +
+                  plan_encoded_key([
+                    sc.id.to_string(),
+                    field_key_cache_key(
+                      FieldKey::new(kind, name, sc.owner_pkg_id),
+                    ),
+                  ])
+                if visited.contains(key) {
+                  return Ok(false)
+                }
+                let next_visited = visited.copy()
+                next_visited.push(key)
+                for entry in fg.entries {
+                  match entry.payload {
+                    FieldExpr(e) =>
+                      match
+                        self.body_projection_expr_eligible(
+                          entry.scope,
+                          e,
+                          next_visited,
+                          depth + 1,
+                        ) {
+                        Err(v) => return Err(v)
+                        Ok(true) => ()
+                        Ok(false) => return Ok(false)
+                      }
+                    FieldValue(v, _, _) =>
+                      match v {
+                        Struct(_) | Top => ()
+                        _ => return Ok(false)
+                      }
+                  }
+                }
+                return Ok(true)
+              }
+            None => return Ok(false)
+          }
+        }
+        cur = sc.parent
+      }
+      Ok(false)
+    }
+    _ => Ok(false)
+  }
+}
+
+///|
+fn Evaluator::body_projection_entry_eligible(
+  self : Evaluator,
+  entry : FieldEntry,
+  depth : Int32,
+) -> Result[Bool, Value] {
+  match entry.payload {
+    FieldExpr(expr) =>
+      self.body_projection_expr_eligible(entry.scope, expr, [], depth + 1)
+    FieldValue(value, _, _) =>
+      match value {
+        Struct(_) | Top => Ok(true)
+        _ => Ok(false)
+      }
+  }
+}
+
+///|
+fn Evaluator::body_projection_eligible_entries(
+  self : Evaluator,
+  group : FieldGroup,
+  depth : Int32,
+) -> Result[Array[FieldEntry]?, Value] {
+  let out : Array[FieldEntry] = []
+  for entry in group.entries {
+    match self.body_projection_entry_eligible(entry, depth + 1) {
+      Err(v) => return Err(v)
+      Ok(true) => out.push(entry)
+      Ok(false) => ()
+    }
+  }
+  if out.is_empty() {
+    Ok(None)
+  } else {
+    Ok(Some(out))
+  }
+}
+
+///|
+fn Evaluator::body_projection_filtered_slot_term(
+  self : Evaluator,
+  prep : PreparedInstance,
+  group : FieldGroup,
+  entries : Array[FieldEntry],
+) -> ProjectionResult {
+  let filtered : FieldGroup = {
+    name: group.name,
+    kind: group.kind,
+    constraint: group.constraint,
+    entries,
+    state: Unstarted,
+    plan_ctx_id: 0,
+    plan_slot_idx: -1,
+  }
+  self.plan_slot_group_entries_terms(filtered, Some(prep.id), false)
+}
+
+///|
+priv enum PreparedTargetOutcome {
+  PreparedTargetPresent(Bool)
+  PreparedTargetAbsent
+  PreparedTargetWaiting
+  PreparedTargetFailed(Value)
+}
+
+///|
+priv enum SourceErrorVerdict {
+  SourceErrorFatal(Value)
+  SourceErrorConflict
+  SourceErrorDeferred
+}
+
+///|
+priv struct SourceConsistencyFacts {
+  conflicts : Array[EvalFailure]
+  deferred_reads : Array[EvalFailure]
+  pending : Bool
+  fatal : Value?
+}
+
+///|
+priv enum TargetPresenceOrigin {
+  NoTarget
+  OptionalOnly
+  StaticTarget
+  ActiveRegularTarget
+  ActiveRequiredTarget
+  UndeterminedTarget
+}
+
+///|
+priv enum TargetEvidenceOutcome {
+  TargetEvidencePresent(Bool)
+  TargetEvidenceAbsent
+  TargetEvidenceWaiting
+  TargetEvidenceFailed(Value)
+}
+
+///|
+fn Evaluator::classify_source_error_verdict(
+  self : Evaluator,
+  errs : Array[CueError],
+) -> SourceErrorVerdict {
+  if errs.is_empty() {
+    return SourceErrorDeferred
+  }
+  let mut conflict = false
+  let mut fatal = false
+  let failures = self.eval_failures_of_errors(errs)
+  for f in failures {
+    match f.cause {
+      ResourceFailure | MatcherFatal | StaticReferenceError => fatal = true
+      InvalidOperand =>
+        if failure_requires_global_rejection(f) {
+          fatal = true
+        } else {
+          conflict = true
+        }
+      NonConcreteOperation =>
+        if failure_requires_global_rejection(f) {
+          fatal = true
+        }
+      ConstraintConflict => conflict = true
+      MissingProjection
+      | AbsentOptionalRead
+      | NonConcreteInterpolation
+      | UnresolvedDependency
+      | AmbiguousChoice
+      | OtherFailure => ()
+    }
+  }
+  if fatal {
+    SourceErrorFatal(Bottom(dedup_sorted_errors(errs)))
+  } else if conflict {
+    SourceErrorConflict
+  } else {
+    SourceErrorDeferred
+  }
+}
+
+///|
+fn Evaluator::collect_source_consistency(
+  self : Evaluator,
+  prep : PreparedInstance,
+  demand~ : EvalDemand = SourceConsistency,
+) -> SourceConsistencyFacts {
+  let conflicts : Array[EvalFailure] = []
+  let deferred : Array[EvalFailure] = []
+  let mut pending = false
+  let mut fatal_found = false
+  let mut collected : Array[CueError] = []
+  if demand == SourceConsistency {
+    match self.force_prepared_instance(prep) {
+      PlanPending => pending = true
+      PlanReady(v, _) => {
+        let errs : Array[CueError] = []
+        let max_depth = self.budget.limits().max_depth
+        self.body_collect_source_value_errors(v, errs, 0, max_depth)
+        collected = errs
+        let failures = self.eval_failures_of_errors(errs)
+        for f in failures {
+          match f.cause {
+            ResourceFailure | MatcherFatal | StaticReferenceError =>
+              fatal_found = true
+            InvalidOperand =>
+              if failure_requires_global_rejection(f) {
+                fatal_found = true
+              } else {
+                conflicts.push(f)
+              }
+            NonConcreteOperation =>
+              if failure_requires_global_rejection(f) {
+                fatal_found = true
+              } else {
+                deferred.push(f)
+              }
+            ConstraintConflict => conflicts.push(f)
+            MissingProjection
+            | AbsentOptionalRead
+            | NonConcreteInterpolation
+            | UnresolvedDependency
+            | AmbiguousChoice
+            | OtherFailure => deferred.push(f)
+          }
+        }
+      }
+    }
+  }
+  let fatal = if fatal_found {
+    Some(Bottom(dedup_sorted_errors(collected)))
+  } else {
+    None
+  }
+  { conflicts, deferred_reads: deferred, pending, fatal, }
+}
+
+///|
+fn target_presence_origin_from(
+  slot_groups : Array[FieldGroup],
+  slot_index : Map[String, Int32],
+  slot_evidence : Array[SlotEvidence],
+  field_key : FieldKey,
+) -> TargetPresenceOrigin {
+  let key_text = field_key_cache_key(field_key)
+  let si = match slot_index.get(key_text) {
+    Some(si) => si
+    None => return NoTarget
+  }
+  if si < 0 || si >= slot_groups.length() {
+    return NoTarget
+  }
+  let group = slot_groups[si]
+  let mut has_static = false
+  let mut has_active_regular = false
+  let mut has_active_required = false
+  let mut has_any = false
+  if si < slot_evidence.length() {
+    let slot = slot_evidence[si]
+    for c in slot.contributions {
+      if c.field_key.kind != field_key.kind ||
+        c.field_key.name != field_key.name {
+        continue
+      }
+      has_any = true
+      match c.origin {
+        StaticDeclaration | ExternalContribution | EmbeddedContribution =>
+          if !c.dynamic_key &&
+            !c.pattern_generated &&
+            (
+              c.effective_constraint != Optional ||
+              c.declared_constraint != Optional
+            ) {
+            has_static = true
+          }
+        ActiveYield =>
+          if !c.dynamic_key && !c.pattern_generated {
+            match c.effective_constraint {
+              Required => has_active_required = true
+              Normal => has_active_regular = true
+              Optional => ()
+            }
+          }
+        DynamicLabel | PatternContribution => ()
+      }
+    }
+  }
+  if has_active_required {
+    return ActiveRequiredTarget
+  }
+  if has_active_regular {
+    return ActiveRegularTarget
+  }
+  if group.constraint == Optional {
+    return OptionalOnly
+  }
+  if has_static {
+    return StaticTarget
+  }
+  if has_any {
+    return NoTarget
+  }
+  if group.entries.is_empty() {
+    NoTarget
+  } else {
+    UndeterminedTarget
+  }
+}
+
+///|
+fn Evaluator::resolve_target_presence_origin(
+  self : Evaluator,
+  prep : PreparedInstance,
+  field_key : FieldKey,
+) -> TargetPresenceOrigin {
+  let _ = self
+  target_presence_origin_from(
+    prep.slot_groups,
+    prep.slot_index,
+    prep.slot_evidence,
+    field_key,
+  )
+}
+
+///|
+fn Evaluator::query_static_target_evidence(
+  self : Evaluator,
+  prep : PreparedInstance,
+  target : FieldKey,
+  demand : EvalDemand,
+  facts : SourceConsistencyFacts,
+) -> TargetEvidenceOutcome {
+  let has_deferred_reads = !facts.deferred_reads.is_empty()
+  let outcome = self.query_prepared_target(prep, target, demand)
+  if has_deferred_reads {
+    match outcome {
+      PreparedTargetAbsent => TargetEvidenceAbsent
+      PreparedTargetWaiting => TargetEvidenceWaiting
+      PreparedTargetFailed(v) =>
+        match self.body_projection_failure_outcome(v) {
+          Err(e) => TargetEvidenceFailed(e)
+          Ok(_) => TargetEvidenceAbsent
+        }
+      PreparedTargetPresent(required) => TargetEvidencePresent(required)
+    }
+  } else {
+    match outcome {
+      PreparedTargetAbsent => TargetEvidenceAbsent
+      PreparedTargetWaiting => TargetEvidenceWaiting
+      PreparedTargetFailed(v) =>
+        match self.body_projection_failure_outcome(v) {
+          Err(e) => TargetEvidenceFailed(e)
+          Ok(_) => TargetEvidenceAbsent
+        }
+      PreparedTargetPresent(required) => TargetEvidencePresent(required)
+    }
+  }
+}
+
+///|
+fn Evaluator::query_active_target_evidence(
+  self : Evaluator,
+  prep : PreparedInstance,
+  target : FieldKey,
+  demand : EvalDemand,
+) -> TargetEvidenceOutcome {
+  let key_text = field_key_cache_key(target)
+  let si = match prep.slot_index.get(key_text) {
+    Some(si) => si
+    None => return TargetEvidenceAbsent
+  }
+  let group = prep.slot_groups[si]
+  let origin_required = group.constraint == Required
+  if demand == ProjectionAvailability {
+    return TargetEvidencePresent(origin_required)
+  }
+  match self.query_prepared_target(prep, target, ProjectionRead) {
+    PreparedTargetAbsent => TargetEvidenceAbsent
+    PreparedTargetWaiting => TargetEvidenceWaiting
+    PreparedTargetFailed(v) => TargetEvidenceFailed(v)
+    PreparedTargetPresent(required) =>
+      TargetEvidencePresent(required || origin_required)
+  }
+}
+
+///|
+fn Evaluator::resolve_target_evidence(
+  self : Evaluator,
+  prep : PreparedInstance,
+  target : FieldKey,
+  demand : EvalDemand,
+) -> TargetEvidenceOutcome {
+  self.resolve_target_evidence_with_override(prep, target, demand, false)
+}
+
+///|
+fn Evaluator::resolve_target_evidence_with_override(
+  self : Evaluator,
+  prep : PreparedInstance,
+  target : FieldKey,
+  demand : EvalDemand,
+  active_override : Bool,
+) -> TargetEvidenceOutcome {
+  let facts = self.collect_source_consistency(prep)
+  if facts.pending {
+    return TargetEvidenceWaiting
+  }
+  match facts.fatal {
+    Some(v) => return TargetEvidenceFailed(v)
+    None => ()
+  }
+  let origin = self.resolve_target_presence_origin(prep, target)
+  match origin {
+    NoTarget | OptionalOnly => TargetEvidenceAbsent
+    UndeterminedTarget => TargetEvidenceWaiting
+    StaticTarget =>
+      if active_override {
+        self.query_active_target_evidence(prep, target, demand)
+      } else if !facts.conflicts.is_empty() {
+        TargetEvidenceAbsent
+      } else {
+        self.query_static_target_evidence(prep, target, demand, facts)
+      }
+    ActiveRegularTarget | ActiveRequiredTarget =>
+      self.query_active_target_evidence(prep, target, demand)
+  }
+}
+
+///|
+fn Evaluator::collect_prepared_slot_deps(
+  self : Evaluator,
+  prep : PreparedInstance,
+  group : FieldGroup,
+  owner_slot : Int32,
+  out : Map[Int32, Bool],
+) -> Result[Unit, Value] {
+  for entry in group.entries {
+    match entry.payload {
+      FieldExpr(expr) =>
+        match
+          self.collect_plan_dep_slots(
+            entry.scope,
+            expr,
+            prep.slot_index,
+            prep.plan_scope_ids,
+            out,
+            owner_slot~,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) => ()
+        }
+      FieldValue(_, _, _) => ()
+    }
+  }
+  Ok(())
+}
+
+///|
+fn Evaluator::query_prepared_target(
+  self : Evaluator,
+  prep : PreparedInstance,
+  field_key : FieldKey,
+  demand : EvalDemand,
+) -> PreparedTargetOutcome {
+  let key_text = field_key_cache_key(field_key)
+  let si = match prep.slot_index.get(key_text) {
+    Some(si) => si
+    None => return PreparedTargetAbsent
+  }
+  let group = prep.slot_groups[si]
+  if group.constraint == Optional {
+    return PreparedTargetAbsent
+  }
+  if demand == ProjectionAvailability {
+    return PreparedTargetPresent(group.constraint == Required)
+  }
+  let seen : Map[Int32, Bool] = Map([])
+  let postorder : Array[Int32] = []
+  let stack : Array[(Int32, Bool)] = [(si, false)]
+  seen.set(si, true)
+  while stack.length() > 0 {
+    let (s, expanded) = stack.pop().unwrap()
+    if expanded {
+      postorder.push(s)
+      continue
+    }
+    stack.push((s, true))
+    let deps : Map[Int32, Bool] = Map([])
+    match self.collect_prepared_slot_deps(prep, prep.slot_groups[s], s, deps) {
+      Err(v) => return PreparedTargetFailed(v)
+      Ok(_) => ()
+    }
+    for dep in deps.keys() {
+      if dep != s &&
+        dep >= 0 &&
+        dep < prep.slot_groups.length() &&
+        !seen.contains(dep) {
+        seen.set(dep, true)
+        stack.push((dep, false))
+      }
+    }
+  }
+  let mut target_value : Value? = None
+  for s in postorder {
+    match self.force_prepared_slot(prep, s) {
+      PlanPending => return PreparedTargetWaiting
+      PlanReady(v, _) =>
+        if s == si {
+          target_value = Some(v)
+        } else if v is Bottom(errs) {
+          if has_resource_limit_error(errs) {
+            return PreparedTargetFailed(v)
+          }
+        }
+    }
+  }
+  match target_value {
+    Some(v) =>
+      match v {
+        Bottom(_) => PreparedTargetFailed(v)
+        _ => PreparedTargetPresent(group.constraint == Required)
+      }
+    None => PreparedTargetAbsent
+  }
+}
+
+///|
+fn Evaluator::body_projection_failure_outcome(
+  self : Evaluator,
+  v : Value,
+) -> Result[BodyProjectionSourceOutcome, Value] {
+  match v {
+    Bottom(errs) => {
+      for err in errs {
+        let f = self.ensure_eval_failure(err)
+        match f.cause {
+          ResourceFailure
+          | MatcherFatal
+          | StaticReferenceError
+          | MissingProjection
+          | NonConcreteInterpolation => return Err(v)
+          InvalidOperand | NonConcreteOperation =>
+            if failure_requires_global_rejection(f) {
+              return Err(v)
+            }
+          AbsentOptionalRead
+          | ConstraintConflict
+          | UnresolvedDependency
+          | AmbiguousChoice
+          | OtherFailure => ()
+        }
+      }
+      Ok(BodySourceAbsent)
+    }
+    _ => Ok(BodySourceAbsent)
+  }
+}
+
+///|
+fn Evaluator::body_projection_resolve_key(
+  self : Evaluator,
+  scope : Scope,
+  owner_pkg : Int32,
+  seg : BodyProjectionSegment,
+) -> Result[BodyProjectionKeyOutcome, Value] {
+  match seg {
+    BodyField(kind, name) =>
+      Ok(BodyKeyField(FieldKey::new(kind, name, owner_pkg)))
+    BodyStringIndex(name) =>
+      Ok(BodyKeyField(FieldKey::new(Regular, name, owner_pkg)))
+    BodyNumericIndex(idx) => {
+      let _ = idx
+      Ok(BodyKeyAbsent)
+    }
+    BodyDynamicIndex(index_expr) =>
+      match self.body_evidence_eval_expr(scope, index_expr) {
+        BodyEvalWaiting => Ok(BodyKeyWaiting)
+        BodyEvalFailed(v) => Err(v)
+        BodyEvalReady(kv) =>
+          match kv {
+            Bottom(errs) =>
+              if has_resource_limit_error(errs) {
+                Err(kv)
+              } else {
+                Ok(BodyKeyAbsent)
+              }
+            String(name) =>
+              Ok(BodyKeyField(FieldKey::new(Regular, name, owner_pkg)))
+            _ => Ok(BodyKeyAbsent)
+          }
+      }
+  }
+}
+
+///|
+fn Evaluator::resolve_body_projection_chain(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  expr : @syntax.Expr,
+  segments : Array[BodyProjectionSegment],
+  visited : Array[String],
+  depth : Int32,
+) -> Result[BodyProjectionSourceOutcome, Value] {
+  let max_depth = self.budget.limits().max_depth
+  if depth > max_depth {
+    return Err(
+      bottom_err(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+  }
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match expr {
+    Paren(inner, _) | Alias(_, inner, _) =>
+      self.resolve_body_projection_chain(
+        analysis,
+        ctx,
+        base_scope,
+        inner,
+        segments,
+        visited,
+        depth + 1,
+      )
+    Selector(_, _, _) | Index(_, _, _) => {
+      let inner_segments : Array[BodyProjectionSegment] = []
+      let root = body_collect_projection_segments(expr, inner_segments)
+      let combined : Array[BodyProjectionSegment] = []
+      for seg in inner_segments {
+        combined.push(seg)
+      }
+      for seg in segments {
+        combined.push(seg)
+      }
+      self.resolve_body_projection_chain(
+        analysis,
+        ctx,
+        base_scope,
+        root,
+        combined,
+        visited,
+        depth + 1,
+      )
+    }
+    Ident(name, kind, _) =>
+      match self.resolve_body_binding_identity(ctx, base_scope, name, kind) {
+        Err(v) => Err(v)
+        Ok(origin) =>
+          match origin {
+            BodyLocalLet(id) | BodyLocalField(id) => {
+              let key = body_binding_id_key(id)
+              if visited.contains(key) {
+                return Ok(BodySourceUnknown)
+              }
+              match
+                self.classify_body_binding_dependency(analysis, id, depth + 1) {
+                Err(v) => return Err(v)
+                Ok(dep) =>
+                  match dep {
+                    IterationDependent => return Ok(BodySourceAbsent)
+                    DependencyWaiting => return Ok(BodySourceWaiting)
+                    DependencyUnknown => return Ok(BodySourceUnknown)
+                    Independent => ()
+                  }
+              }
+              let found = match self.find_body_binding_decl(analysis, id) {
+                Some(x) => x
+                None => return Ok(BodySourceUnknown)
+              }
+              let (dctx, dbase, decl) = found
+              if !decl.is_let && decl.constraint == Optional {
+                match
+                  self.analyze_body_binding_presence(analysis, id, depth + 1) {
+                  Err(v) => return Err(v)
+                  Ok(OptionalPresent) | Ok(OptionalRequiredPresent) => ()
+                  Ok(OptionalAbsent) => return Ok(BodySourceAbsent)
+                  Ok(OptionalPresenceWaiting) => return Ok(BodySourceWaiting)
+                  Ok(OptionalPresenceUnknown) => return Ok(BodySourceUnknown)
+                }
+              }
+              let next_visited = visited.copy()
+              next_visited.push(key)
+              self.resolve_body_projection_chain(
+                analysis,
+                dctx,
+                dbase,
+                decl.expr,
+                segments,
+                next_visited,
+                depth + 1,
+              )
+            }
+            IterationBinding(id) => {
+              let _ = body_binding_id_key(id)
+              Ok(BodySourceAbsent)
+            }
+            LexicalParentBinding | OrdinaryFieldBinding | UnknownBinding =>
+              Ok(BodySourceAbsent)
+          }
+      }
+    Binary(And, _, _, _) =>
+      self.resolve_body_projection_struct_path(
+        analysis,
+        ctx,
+        base_scope,
+        expr,
+        segments,
+        depth + 1,
+      )
+    Struct(_, _) =>
+      self.resolve_body_projection_struct_path(
+        analysis,
+        ctx,
+        base_scope,
+        expr,
+        segments,
+        depth + 1,
+      )
+    _ => Ok(BodySourceAbsent)
+  }
+}
+
+///|
+fn Evaluator::resolve_body_projection_struct_path(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  expr : @syntax.Expr,
+  segments : Array[BodyProjectionSegment],
+  depth : Int32,
+) -> Result[BodyProjectionSourceOutcome, Value] {
+  if segments.is_empty() {
+    return Ok(BodySourceAbsent)
+  }
+  let eval_scope = match analysis.evidence_scope {
+    Some(sc) =>
+      if ctx.body_key == analysis.current.body_key {
+        sc
+      } else {
+        base_scope
+      }
+    None => base_scope
+  }
+  let owner_pkg = eval_scope.owner_pkg_id
+  let first_key = match
+    self.body_projection_resolve_key(eval_scope, owner_pkg, segments[0]) {
+    Err(v) => return Err(v)
+    Ok(BodyKeyField(key)) => key
+    Ok(BodyKeyAbsent) => return Ok(BodySourceAbsent)
+    Ok(BodyKeyWaiting) => return Ok(BodySourceWaiting)
+  }
+  let rest_segments : Array[BodyProjectionSegment] = []
+  for i in 1..<segments.length() {
+    rest_segments.push(segments[i])
+  }
+  let saved_pending = self.plan_pending
+  let saved_req = self.plan_choice_request
+  let saved_sel = self.plan_choice_selection
+  let saved_selected_fields = self.plan_choice_selected_fields
+  let saved_active = self.plan_active_instance_id
+  let saved_eval_depth = self.plan_eval_depth
+  let saved_pkg = self.current_pkg_id
+  let saved_host_len = self.host_frames.length()
+  self.plan_pending = false
+  self.plan_choice_request = None
+  self.current_pkg_id = owner_pkg
+  let (res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
+    self.resolve_body_projection_struct_query(
+      expr, eval_scope, owner_pkg, first_key, rest_segments, depth,
+    )
+  })
+  let hit_pending = self.plan_pending
+  self.plan_pending = saved_pending
+  self.plan_choice_request = saved_req
+  self.plan_choice_selection = saved_sel
+  self.plan_choice_selected_fields = saved_selected_fields
+  self.plan_active_instance_id = saved_active
+  self.plan_eval_depth = saved_eval_depth
+  self.current_pkg_id = saved_pkg
+  while self.host_frames.length() > saved_host_len {
+    ignore(self.host_frames.pop())
+  }
+  if !trapped.is_empty() {
+    return Err(Bottom(pick_trapped_fatal(trapped)))
+  }
+  match res {
+    Err(v) => Err(v)
+    Ok(out) =>
+      match out {
+        BodySourcePresent(_) | BodySourceAbsent | BodySourceUnknown =>
+          if hit_pending {
+            Ok(BodySourceWaiting)
+          } else {
+            Ok(out)
+          }
+        BodySourceWaiting => Ok(BodySourceWaiting)
+      }
+  }
+}
+
+///|
+fn Evaluator::query_struct_target_fallback(
+  self : Evaluator,
+  expr : @syntax.Expr,
+  eval_scope : Scope,
+  owner_pkg : Int32,
+  first_key : FieldKey,
+  rest_segments : Array[BodyProjectionSegment],
+) -> Result[BodyProjectionSourceOutcome, Value] {
+  let decls = match expr {
+    Struct(ds, _) => ds
+    _ => return Ok(BodySourceAbsent)
+  }
+  let saved_pkg = self.current_pkg_id
+  let saved_pending = self.plan_pending
+  self.current_pkg_id = owner_pkg
+  self.plan_pending = false
+  let sc = self.new_scope(Some(eval_scope))
+  let scoped : Array[ScopedDecl] = []
+  let cursor : Ref[Int32] = { val: 0, }
+  register_decls_scoped(sc, sc, decls, scoped, true, cursor)
+  let group = match find_field_group(sc, first_key.kind, first_key.name) {
+    Some(g) => g
+    None => {
+      self.current_pkg_id = saved_pkg
+      self.plan_pending = saved_pending
+      return Ok(BodySourceAbsent)
+    }
+  }
+  if group.constraint == Optional {
+    self.current_pkg_id = saved_pkg
+    self.plan_pending = saved_pending
+    return Ok(BodySourceAbsent)
+  }
+  let v = self.eval_field_group(sc, group, None)
+  let hit_pending = self.plan_pending
+  self.current_pkg_id = saved_pkg
+  self.plan_pending = saved_pending
+  if hit_pending {
+    return Ok(BodySourceWaiting)
+  }
+  if v is Bottom(_) {
+    return self.body_projection_failure_outcome(v)
+  }
+  let mut cur = v
+  let mut required = group.constraint == Required
+  for seg in rest_segments {
+    let key = match
+      self.body_projection_resolve_key(eval_scope, owner_pkg, seg) {
+      Err(e) => return Err(e)
+      Ok(BodyKeyField(key)) => key
+      Ok(BodyKeyAbsent) => return Ok(BodySourceAbsent)
+      Ok(BodyKeyWaiting) => return Ok(BodySourceWaiting)
+    }
+    if cur is Bottom(_) {
+      return self.body_projection_failure_outcome(cur)
+    }
+    match cur {
+      Struct(s) =>
+        match find_field_index(s.fields, key.kind, key.name) {
+          Some(idx) => {
+            let f = s.fields[idx]
+            if f.constraint == Optional {
+              return Ok(BodySourceAbsent)
+            }
+            required = f.constraint == Required
+            cur = f.value
+          }
+          None => return Ok(BodySourceAbsent)
+        }
+      _ => return Ok(BodySourceAbsent)
+    }
+  }
+  if cur is Bottom(_) {
+    return self.body_projection_failure_outcome(cur)
+  }
+  Ok(BodySourcePresent(required))
+}
+
+///|
+fn Evaluator::resolve_body_projection_struct_query(
+  self : Evaluator,
+  expr : @syntax.Expr,
+  eval_scope : Scope,
+  owner_pkg : Int32,
+  first_key : FieldKey,
+  rest_segments : Array[BodyProjectionSegment],
+  depth : Int32,
+) -> Result[BodyProjectionSourceOutcome, Value] {
+  let decls = match expr {
+    Struct(ds, _) => ds
+    _ => []
+  }
+  let is_conjunction_source = match expr {
+    Binary(And, _, _, _) => true
+    _ => false
+  }
+  let pid = match self.plan_term_for_expr(eval_scope, expr) {
+    Err(v) => return Err(v)
+    Ok(Some(id)) => id
+    Ok(None) =>
+      if self.plan_pending {
+        return Ok(BodySourceWaiting)
+      } else if decls.is_empty() {
+        return Ok(BodySourceAbsent)
+      } else {
+        match self.plan_from_struct_decls(decls, Some(eval_scope), owner_pkg) {
+          Err(v) => return Err(v)
+          Ok(id) => id
+        }
+      }
+  }
+  let view_out : Ref[PlanSourceView?] = { val: None, }
+  let prep = match self.prepare_plan_instance_roots_typed([pid], view_out~) {
+    PreparedCheckPending => return Ok(BodySourceWaiting)
+    PreparedCheckErr(v, _) =>
+      match v {
+        Bottom(errs) =>
+          match self.classify_source_error_verdict(errs) {
+            SourceErrorFatal(v) => return Err(v)
+            SourceErrorConflict => {
+              let active_target = match view_out.val {
+                Some(view) =>
+                  match
+                    target_presence_origin_from(
+                      view.slot_groups,
+                      view.slot_index,
+                      view.slot_evidence,
+                      first_key,
+                    ) {
+                    ActiveRegularTarget | ActiveRequiredTarget => true
+                    _ => false
+                  }
+                None => false
+              }
+              if active_target {
+                return Err(Bottom(dedup_sorted_errors(errs)))
+              }
+              return Ok(BodySourceAbsent)
+            }
+            SourceErrorDeferred =>
+              return self.query_struct_target_fallback(
+                expr, eval_scope, owner_pkg, first_key, rest_segments,
+              )
+          }
+        _ => return Ok(BodySourceWaiting)
+      }
+    PreparedCheckReady(p) => p
+  }
+  let first_demand : EvalDemand = if rest_segments.is_empty() {
+    ProjectionRead
+  } else {
+    ProjectionAvailability
+  }
+  let first_origin = self.resolve_target_presence_origin(prep, first_key)
+  if is_conjunction_source &&
+    (match first_origin {
+      StaticTarget | NoTarget | OptionalOnly => true
+      _ => false
+    }) {
+    let facts = self.collect_source_consistency(prep)
+    if facts.pending {
+      return Ok(BodySourceWaiting)
+    }
+    match facts.fatal {
+      Some(v) => return Err(v)
+      None => ()
+    }
+    return Ok(BodySourceAbsent)
+  }
+  match self.resolve_target_evidence(prep, first_key, first_demand) {
+    TargetEvidenceAbsent => return Ok(BodySourceAbsent)
+    TargetEvidenceWaiting => return Ok(BodySourceWaiting)
+    TargetEvidenceFailed(v) => return Err(v)
+    TargetEvidencePresent(required) =>
+      if rest_segments.is_empty() {
+        return Ok(BodySourcePresent(required))
+      }
+  }
+  let mut active_override = match first_origin {
+    ActiveRegularTarget | ActiveRequiredTarget => true
+    _ => false
+  }
+  let key_text = field_key_cache_key(first_key)
+  let si = match prep.slot_index.get(key_text) {
+    Some(si) => si
+    None => return Ok(BodySourceAbsent)
+  }
+  let group = prep.slot_groups[si]
+  if group.constraint == Optional {
+    return Ok(BodySourceAbsent)
+  }
+  let eligible_entries = match
+    self.body_projection_eligible_entries(group, depth + 1) {
+    Err(v) => return Err(v)
+    Ok(Some(es)) => es
+    Ok(None) => return Ok(BodySourceAbsent)
+  }
+  let mut term = match
+    self.body_projection_filtered_slot_term(prep, group, eligible_entries) {
+    ProjectionTerms(id) => id
+    ProjectionPending => return Ok(BodySourceWaiting)
+    ProjectionFailed(v) => return self.body_projection_failure_outcome(v)
+    ProjectionAbsent => return Ok(BodySourceAbsent)
+    ProjectionUnsupported => return Ok(BodySourceAbsent)
+    ProjectionSlot(_, _) => return Ok(BodySourceWaiting)
+  }
+  let mut idx = 0
+  while idx < rest_segments.length() {
+    let seg = rest_segments[idx]
+    let max_depth = self.budget.limits().max_depth
+    if depth > max_depth {
+      return Err(
+        bottom_err(
+          ResourceLimit,
+          LimitError::MaxDepthExceeded(depth, max_depth).message(),
+        ),
+      )
+    }
+    match self.budget.consume_step() {
+      Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let key = match
+      self.body_projection_resolve_key(eval_scope, owner_pkg, seg) {
+      Err(v) => return Err(v)
+      Ok(BodyKeyField(key)) => key
+      Ok(BodyKeyAbsent) => return Ok(BodySourceAbsent)
+      Ok(BodyKeyWaiting) => return Ok(BodySourceWaiting)
+    }
+    let nview_out : Ref[PlanSourceView?] = { val: None, }
+    let nprep = match
+      self.prepare_plan_instance_roots_typed([term], view_out=nview_out) {
+      PreparedCheckPending => return Ok(BodySourceWaiting)
+      PreparedCheckErr(v, _) =>
+        match v {
+          Bottom(errs) =>
+            match self.classify_source_error_verdict(errs) {
+              SourceErrorFatal(v) => return Err(v)
+              SourceErrorConflict => {
+                let origin_is_active = match nview_out.val {
+                  Some(view) =>
+                    match
+                      target_presence_origin_from(
+                        view.slot_groups,
+                        view.slot_index,
+                        view.slot_evidence,
+                        key,
+                      ) {
+                      ActiveRegularTarget | ActiveRequiredTarget => true
+                      _ => false
+                    }
+                  None => false
+                }
+                if active_override || origin_is_active {
+                  return Err(Bottom(dedup_sorted_errors(errs)))
+                }
+                return Ok(BodySourceAbsent)
+              }
+              SourceErrorDeferred => return Ok(BodySourceWaiting)
+            }
+          _ => return Ok(BodySourceWaiting)
+        }
+      PreparedCheckReady(p) => p
+    }
+    match
+      self.resolve_target_evidence_with_override(
+        nprep,
+        key,
+        ProjectionRead,
+        active_override,
+      ) {
+      TargetEvidenceAbsent => return Ok(BodySourceAbsent)
+      TargetEvidenceWaiting => return Ok(BodySourceWaiting)
+      TargetEvidenceFailed(v) => return Err(v)
+      TargetEvidencePresent(required) =>
+        if idx + 1 >= rest_segments.length() {
+          return Ok(BodySourcePresent(required))
+        }
+    }
+    match self.resolve_target_presence_origin(nprep, key) {
+      ActiveRegularTarget | ActiveRequiredTarget => active_override = true
+      _ => ()
+    }
+    let nsi = match nprep.slot_index.get(field_key_cache_key(key)) {
+      Some(nsi) => nsi
+      None => return Ok(BodySourceAbsent)
+    }
+    let ng = nprep.slot_groups[nsi]
+    if ng.constraint == Optional {
+      return Ok(BodySourceAbsent)
+    }
+    let eligible_entries = match
+      self.body_projection_eligible_entries(ng, depth + 1) {
+      Err(v) => return Err(v)
+      Ok(Some(es)) => es
+      Ok(None) => return Ok(BodySourceAbsent)
+    }
+    term = match
+      self.body_projection_filtered_slot_term(nprep, ng, eligible_entries) {
+      ProjectionTerms(id) => id
+      ProjectionPending => return Ok(BodySourceWaiting)
+      ProjectionFailed(v) => return self.body_projection_failure_outcome(v)
+      ProjectionAbsent => return Ok(BodySourceAbsent)
+      ProjectionUnsupported => return Ok(BodySourceAbsent)
+      ProjectionSlot(_, _) => return Ok(BodySourceWaiting)
+    }
+    idx += 1
+  }
+  Ok(BodySourcePresent(false))
+}
+
+///|
+fn Evaluator::resolve_body_projection_path_source(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  root_expr : @syntax.Expr,
+  segments : Array[BodyProjectionSegment],
+  visited : Array[String],
+  depth : Int32,
+) -> Result[BodyProjectionSourceOutcome, Value] {
+  self.resolve_body_projection_chain(
+    analysis, ctx, base_scope, root_expr, segments, visited, depth,
+  )
+}
+
+///|
+fn Evaluator::resolve_body_projection_evidence(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  root_expr : @syntax.Expr,
+  segments : Array[BodyProjectionSegment],
+  purpose : BodyEvidencePurpose,
+  depth : Int32,
+) -> Result[BodyEvidenceOutcome, Value] {
+  let _ = purpose
+  match
+    self.resolve_body_projection_path_source(
+      analysis,
+      ctx,
+      base_scope,
+      root_expr,
+      segments,
+      [],
+      depth + 1,
+    ) {
+    Err(v) => Err(v)
+    Ok(BodySourcePresent(required)) =>
+      Ok(body_evidence_ready_with(ReferencePresent, required))
+    Ok(BodySourceAbsent) => Ok(body_evidence_ready(ReferenceAbsent))
+    Ok(BodySourceWaiting) => Ok(EvidenceWaiting)
+    Ok(BodySourceUnknown) => Ok(body_evidence_ready(ReferenceUnknown))
+  }
+}
+
+///|
+fn Evaluator::resolve_body_or_evidence(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  expr : @syntax.Expr,
+  depth : Int32,
+) -> Result[BodyEvidenceOutcome, Value] {
+  let branches : Array[@syntax.Expr] = []
+  self.collect_body_or_branches(expr, branches)
+  let mut live_seen = false
+  let mut last_waiting = false
+  let mut last_ref : BodyReferenceEvidence? = None
+  let mut last_required = false
+  for branch in branches {
+    match self.budget.consume_step() {
+      Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    match self.body_evidence_branch_liveness(analysis, branch) {
+      Err(v) => return Err(v)
+      Ok(ConstraintDead(v)) => {
+        let _ = v.is_bottom()
+        continue
+      }
+      Ok(ConstraintUndetermined) => {
+        live_seen = true
+        last_waiting = true
+        last_ref = None
+        last_required = false
+        continue
+      }
+      Ok(ConstraintLive) => live_seen = true
+    }
+    let ev = match
+      self.analyze_body_expr_evidence(
+        analysis,
+        ctx,
+        base_scope,
+        branch,
+        DisjunctionCandidate,
+        depth + 1,
+      ) {
+      Err(v) => return Err(v)
+      Ok(o) => o
+    }
+    match ev {
+      EvidenceFailed(v) => return Ok(EvidenceFailed(v))
+      EvidenceWaiting => {
+        last_waiting = true
+        last_ref = None
+        last_required = false
+      }
+      EvidenceReady(ce) => {
+        last_waiting = false
+        last_ref = Some(ce.reference)
+        last_required = ce.required
+      }
+    }
+  }
+  if !live_seen {
+    return Ok(body_evidence_ready(ReferenceAbsent))
+  }
+  if last_waiting {
+    return Ok(EvidenceWaiting)
+  }
+  match last_ref {
+    Some(reference) => Ok(body_evidence_ready_with(reference, last_required))
+    None => Ok(body_evidence_ready(ReferenceAbsent))
+  }
+}
+
+///|
+fn Evaluator::analyze_body_expr_evidence(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  expr : @syntax.Expr,
+  purpose : BodyEvidencePurpose,
+  depth : Int32,
+) -> Result[BodyEvidenceOutcome, Value] {
+  let max_depth = self.budget.limits().max_depth
+  if depth > max_depth {
+    return Err(
+      bottom_err(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+  }
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let key = body_evidence_expr_key(ctx, base_scope, expr, purpose)
+  match analysis.evidence_cache.get(key) {
+    Some(entry) =>
+      return Ok(body_evidence_ready_with(entry.reference, entry.required))
+    None => ()
+  }
+  if analysis.evidence_visiting.get(key) is Some(true) {
+    return Ok(
+      EvidenceReady({
+        reference: ReferenceUnknown,
+        liveness: ConstraintUndetermined,
+        required: false,
+      }),
+    )
+  }
+  analysis.evidence_visiting.set(key, true)
+  let res = match unwrap_plan_parens(expr) {
+    Paren(inner, _) =>
+      self.analyze_body_expr_evidence(
+        analysis,
+        ctx,
+        base_scope,
+        inner,
+        purpose,
+        depth + 1,
+      )
+    Alias(_, inner, _) =>
+      self.analyze_body_expr_evidence(
+        analysis,
+        ctx,
+        base_scope,
+        inner,
+        purpose,
+        depth + 1,
+      )
+    Unary(Default, inner, _) =>
+      self.analyze_body_expr_evidence(
+        analysis,
+        ctx,
+        base_scope,
+        inner,
+        purpose,
+        depth + 1,
+      )
+    Ident(name, kind, _) =>
+      match self.resolve_body_binding_identity(ctx, base_scope, name, kind) {
+        Err(v) => Err(v)
+        Ok(origin) =>
+          match origin {
+            BodyLocalLet(id) | BodyLocalField(id) =>
+              match
+                self.analyze_body_binding_presence(analysis, id, depth + 1) {
+                Err(v) => Err(v)
+                Ok(p) =>
+                  Ok(
+                    match p {
+                      OptionalPresent | OptionalRequiredPresent =>
+                        body_evidence_ready(ReferencePresent)
+                      OptionalAbsent => body_evidence_ready(ReferenceAbsent)
+                      OptionalPresenceWaiting => EvidenceWaiting
+                      OptionalPresenceUnknown =>
+                        body_evidence_ready(ReferenceUnknown)
+                    },
+                  )
+              }
+            IterationBinding(id) => {
+              let _ = body_binding_id_key(id)
+              Ok(body_evidence_ready(ReferenceAbsent))
+            }
+            LexicalParentBinding | OrdinaryFieldBinding | UnknownBinding =>
+              Ok(body_evidence_ready(ReferenceAbsent))
+          }
+      }
+    Selector(_, _, _) | Index(_, _, _) => {
+      let segments : Array[BodyProjectionSegment] = []
+      let root = body_collect_projection_segments(expr, segments)
+      let projection_purpose : BodyEvidencePurpose = match
+        unwrap_plan_parens(expr) {
+        Index(_, index, _) =>
+          match unwrap_plan_parens(index) {
+            String(_, _) => ProjectionSegment
+            _ => ProjectionTarget
+          }
+        _ => ProjectionTarget
+      }
+      if segments.is_empty() {
+        Ok(body_evidence_ready(ReferenceAbsent))
+      } else {
+        self.resolve_body_projection_evidence(
+          analysis,
+          ctx,
+          base_scope,
+          root,
+          segments,
+          projection_purpose,
+          depth + 1,
+        )
+      }
+    }
+    Binary(And, left, right, _) =>
+      match
+        self.analyze_body_expr_evidence(
+          analysis,
+          ctx,
+          base_scope,
+          left,
+          ConjunctionMember,
+          depth + 1,
+        ) {
+        Err(v) => Err(v)
+        Ok(l) =>
+          match
+            self.analyze_body_expr_evidence(
+              analysis,
+              ctx,
+              base_scope,
+              right,
+              ConjunctionMember,
+              depth + 1,
+            ) {
+            Err(v) => Err(v)
+            Ok(r) => Ok(body_evidence_combine_and(l, r))
+          }
+      }
+    Binary(Or, _, _, _) =>
+      self.resolve_body_or_evidence(analysis, ctx, base_scope, expr, depth + 1)
+    _ => Ok(body_evidence_ready(ReferenceAbsent))
+  }
+  analysis.evidence_visiting.set(key, false)
+  match res {
+    Ok(EvidenceReady(ev)) =>
+      match ev.liveness {
+        ConstraintLive =>
+          match ev.reference {
+            ReferencePresent | ReferenceAbsent =>
+              analysis.evidence_cache.set(key, {
+                reference: ev.reference,
+                required: ev.required,
+              })
+            ReferenceUnknown => ()
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  res
+}
+
+///|
+fn Evaluator::analyze_body_expr_presence(
+  self : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base_scope : Scope,
+  expr : @syntax.Expr,
+  depth : Int32,
+) -> Result[OptionalPresenceEvidence, Value] {
+  match
+    self.analyze_body_expr_evidence(
+      analysis,
+      ctx,
+      base_scope,
+      expr,
+      PresenceRoot,
+      depth,
+    ) {
+    Err(v) => Err(v)
+    Ok(EvidenceWaiting) => Ok(OptionalPresenceWaiting)
+    Ok(EvidenceFailed(v)) => Err(v)
+    Ok(EvidenceReady(ev)) =>
+      match ev.liveness {
+        ConstraintDead(_) => Ok(OptionalAbsent)
+        ConstraintLive =>
+          Ok(
+            match ev.reference {
+              ReferencePresent =>
+                if ev.required {
+                  OptionalRequiredPresent
+                } else {
+                  OptionalPresent
+                }
+              ReferenceAbsent => OptionalAbsent
+              ReferenceUnknown => OptionalPresenceUnknown
+            },
+          )
+        ConstraintUndetermined =>
+          Ok(
+            match ev.reference {
+              ReferencePresent => OptionalPresent
+              ReferenceAbsent => OptionalAbsent
+              ReferenceUnknown => OptionalPresenceUnknown
+            },
+          )
+      }
   }
 }

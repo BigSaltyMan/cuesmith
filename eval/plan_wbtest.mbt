@@ -7429,3 +7429,6140 @@ test "batch3b b46 condition reads preserve resource limit and recover" {
   assert_eq(good, Int(2N))
   assert_eq(ev.budget.current_depth(), 0)
 }
+
+///|
+test "batch4a n31 self projection reads sibling slots" {
+  plan_assert_u_fields("u: {\n  a: 1\n  b: u.a\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  a: 1\n  b: u[\"a\"]\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  a?: 1\n  \"a\": 1\n  b: u.a\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  a?: 1\n  \"a\": 1\n  b: u[\"a\"]\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  a?: 1\n  a: 1\n  b: u[\"a\"]\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  a?: 1\n  a: 1\n  k: \"a\"\n  b: u[k]\n}\n", [
+    ("a", Int(1N)),
+    ("k", String("a")),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  \"a\": 1\n  b: u[\"a\"]\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  \"a\"?: 1\n  \"a\": 1\n  b: u[\"a\"]\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  for
+    src in ["u: {\n  a?: 1\n  b: u.a\n}\n", "u: {\n  a?: 1\n  b: u[\"a\"]\n}\n"] {
+    let v = eval_source(src)
+    assert_true(v.is_bottom())
+    let errs = collect_errors(v)
+    assert_true(errs.length() > 0)
+    let mut found = false
+    for e in errs {
+      if e.kind == UndefinedRef &&
+        e.path == ["u", "b"] &&
+        e.message.contains("cannot reference optional field: a") {
+        found = true
+        match e.span {
+          Some(sp) => {
+            assert_eq(sp.start.line, 3)
+            assert_eq(sp.start.column, 8)
+          }
+          None => fail("expected source span for optional absence")
+        }
+      }
+    }
+    assert_true(found)
+  }
+}
+
+///|
+fn batch4a_find_error(
+  src : String,
+  kind : CueErrorKind,
+  path : Array[String],
+  needle : String,
+) -> CueError? {
+  let v = eval_source(src)
+  for e in collect_errors(v) {
+    if e.kind == kind && e.path == path && e.message.contains(needle) {
+      return Some(e)
+    }
+  }
+  None
+}
+
+///|
+fn batch4a_eval_toplevel(ev : Evaluator, src : String) -> Value raise {
+  let scope = b46_struct_scope(ev, "{\n\{src}\n}")
+  ev.eval_expr_in_scope(scope, @syntax.parse_expr("u").unwrap())
+}
+
+///|
+test "batch4a n31 nested host projections and choices" {
+  plan_assert_u_child_fields(
+    "u: {\n  s: {\n    b: u.a\n  }\n  a: 1\n}\n",
+    "s",
+    [("b", Int(1N))],
+  )
+  let parent_child = eval_source(
+    "u: {\n  a: 1\n  u: {\n    a: 2\n    b: u.a\n  }\n}\n",
+  )
+  assert_false(parent_child.is_bottom())
+  let pc_u = plan_test_field(parent_child, "u").unwrap()
+  assert_eq(plan_test_field(pc_u, "a"), Some(Int(1N)))
+  let pc_inner = plan_test_field(pc_u, "u").unwrap()
+  assert_eq(plan_test_field(pc_inner, "a"), Some(Int(2N)))
+  assert_eq(plan_test_field(pc_inner, "b"), Some(Int(2N)))
+  plan_assert_u_child_fields(
+    "u: {\n  s: {\n    a: 3\n    b: s.a\n  }\n  x: s.b\n}\n",
+    "s",
+    [("a", Int(3N)), ("b", Int(3N))],
+  )
+  plan_assert_u_fields("u: {\n  a: {x: 1}\n  b: u.a\n  c: u.a.x\n}\n", [
+    ("c", Int(1N)),
+  ])
+  plan_assert_u_child_fields("u: {\n  s: {a: {x: 3}, b: s.a.x}\n}\n", "s", [
+    ("b", Int(3N)),
+  ])
+  plan_assert_u_fields("u: {\n  a: {x: 1}\n  b: u.a\n  c: b.x\n}\n", [
+    ("c", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  a: 1\n  c: *{b: u.a} | {b: 2}\n}\n", [
+    ("a", Int(1N)),
+  ])
+  let branch = eval_source("u: {\n  a: 1\n  c: *{b: u.a} | {b: 2}\n}\n")
+  assert_false(branch.is_bottom())
+  let branch_c = plan_test_field(plan_test_field(branch, "u").unwrap(), "c").unwrap()
+  assert_eq(plan_test_field(branch_c, "b"), Some(Int(1N)))
+  let host_c = eval_source("u: {\n  c: *{a: 1, b: c.a} | {a: 2, b: c.a}\n}\n")
+  assert_false(host_c.is_bottom())
+  let hc = plan_test_field(plan_test_field(host_c, "u").unwrap(), "c").unwrap()
+  assert_eq(plan_test_field(hc, "a"), Some(Int(1N)))
+  assert_eq(plan_test_field(hc, "b"), Some(Int(1N)))
+  plan_assert_u_fields("u: {\n  a: 1\n  c: *{b: u.a} | {b: 2}\n  d: c.b\n}\n", [
+    ("d", Int(1N)),
+  ])
+  plan_assert_u_fields(
+    "u: {\n  a: 1\n  c: (*{b: u.a} | {b: 2}) & {b: 1}\n}\n",
+    [("a", Int(1N))],
+  )
+  plan_assert_u_fields("u: {\n  u: {a: 2, b: u.a}\n  a: 1\n  c: u.a\n}\n", [
+    ("a", Int(1N)),
+    ("c", Int(2N)),
+  ])
+}
+
+///|
+test "batch4a n31 cycles conflicts and optional diagnostics" {
+  for
+    src in [
+      "u: {\n  a: *1 | b\n  b: u.a\n}\n", "u: {\n  a: b\n  b: u.a & 1\n}\n", "u: {\n  a: b\n  b: u.a\n} & {a: 1}\n",
+    ] {
+    plan_assert_u_fields(src, [("a", Int(1N)), ("b", Int(1N))])
+  }
+  plan_assert_unresolved_u("u: {\n  a: b\n  b: u.a\n}\n")
+  plan_assert_u_fields("u: {\n  a?: 1\n  b: u.a\n} & {a: 1}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  match
+    batch4a_find_error(
+      "u: {\n  a?: 1\n  b: u.a\n} & {a: 2}\n",
+      ValueConflict,
+      ["u", "a"],
+      "conflicting values",
+    ) {
+    Some(_) => ()
+    None => fail("missing optional conjunction conflict at u.a")
+  }
+  match
+    batch4a_find_error(
+      "u: {\n  a: 1\n  b: u.a\n} & {a: 2}\n",
+      ValueConflict,
+      ["u", "a"],
+      "conflicting values",
+    ) {
+    Some(_) => ()
+    None => fail("missing required override conflict at u.a")
+  }
+  plan_assert_u_fields("u: {\n  a: 1\n  b: u.a\n} & {a: 1}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  b: u.a\n  a?: 1\n} & {a: 1}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  match
+    batch4a_find_error(
+      "u: {\n  b: u.a\n  if false {a: 1}\n}\n",
+      Incomplete,
+      ["u", "b"],
+      "incomplete value",
+    ) {
+    Some(_) => ()
+    None => fail("missing incomplete false-conditional projection")
+  }
+  match
+    batch4a_find_error(
+      "u: {\n  a?: 1\n  b: u.a\n  if false {a: 1}\n}\n",
+      UndefinedRef,
+      ["u", "b"],
+      "cannot reference optional field: a",
+    ) {
+    Some(e) =>
+      match e.span {
+        Some(sp) => {
+          assert_eq(sp.start.line, 3)
+          assert_eq(sp.start.column, 8)
+        }
+        None => fail("missing optional span")
+      }
+    None => fail("missing optional false-conditional error")
+  }
+  match
+    batch4a_find_error(
+      "u: {\n  s: {\n    b: u.a\n  }\n  a?: 1\n}\n",
+      UndefinedRef,
+      ["u", "s", "b"],
+      "cannot reference optional field: a",
+    ) {
+    Some(e) =>
+      match e.span {
+        Some(sp) => {
+          assert_eq(sp.start.line, 3)
+          assert_eq(sp.start.column, 10)
+        }
+        None => fail("missing nested optional span")
+      }
+    None => fail("missing nested optional error")
+  }
+  let nested_present = eval_source(
+    "u: {\n  s: {\n    b: u.a\n  }\n  a?: 1\n  a: 2\n}\n",
+  )
+  let mut saw_nested_conflict = false
+  for e in collect_errors(nested_present) {
+    if e.path == ["u", "s", "b"] && e.kind == ValueConflict {
+      saw_nested_conflict = true
+    }
+  }
+  assert_true(saw_nested_conflict)
+  plan_assert_u_fields("u: {\n  a?: 1\n  b: u.a\n  if true {a: 1}\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  a: 1 | _|_\n  b: u.a\n  if false {a: 1}\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  match
+    batch4a_find_error(
+      "u: {\n  b: u.a\n}\n",
+      UndefinedRef,
+      ["u", "b"],
+      "undefined field: a",
+    ) {
+    Some(e) =>
+      match e.span {
+        Some(sp) => {
+          assert_eq(sp.start.line, 2)
+          assert_eq(sp.start.column, 8)
+        }
+        None => fail("missing undefined field span")
+      }
+    None => fail("missing undefined field error")
+  }
+  match
+    batch4a_find_error(
+      "u: {\n  k: \"a\"\n  b: u[k]\n}\n",
+      UndefinedRef,
+      ["u", "b"],
+      "undefined field: a",
+    ) {
+    Some(e) =>
+      match e.span {
+        Some(sp) => {
+          assert_eq(sp.start.line, 3)
+          assert_eq(sp.start.column, 8)
+        }
+        None => fail("missing dynamic undefined field span")
+      }
+    None => fail("missing dynamic undefined field error")
+  }
+}
+
+///|
+test "batch4a n31 source generated and dynamic key projections" {
+  plan_assert_u_fields("u: {\n  a: 1\n  k: \"a\"\n  b: u[k]\n}\n", [
+    ("a", Int(1N)),
+    ("k", String("a")),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  b: u[k]\n  k: \"a\"\n  a: 1\n}\n", [
+    ("a", Int(1N)),
+    ("k", String("a")),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields(
+    "u: {\n  b: u[k]\n  k: \"a\"\n  a?: 1\n  \"a\": 1\n}\n",
+    [("a", Int(1N)), ("k", String("a")), ("b", Int(1N))],
+  )
+  plan_assert_u_fields("u: {\n  a: 1\n  k: \"a\" + \"\"\n  b: u[k]\n}\n", [
+    ("a", Int(1N)),
+    ("k", String("a")),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  k: \"a\"\n  \"\\(k)\": 1\n  b: u[k]\n}\n", [
+    ("k", String("a")),
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  b: u[k]\n  k: \"a\"\n  if true {a: 1}\n}\n", [
+    ("a", Int(1N)),
+    ("k", String("a")),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields(
+    "u: {\n  b: u[k]\n  k: \"a\"\n  for x in [1] {\"\\(k)\": x}\n}\n",
+    [("a", Int(1N)), ("k", String("a")), ("b", Int(1N))],
+  )
+  plan_assert_u_fields(
+    "u: {\n  k: \"a\"\n  for x in [1] {\"\\(k)\": x}\n  b: u[k]\n}\n",
+    [("a", Int(1N)), ("k", String("a")), ("b", Int(1N))],
+  )
+  plan_assert_u_fields(
+    "u: {\n  a: 1\n  for k in [\"b\"] {\"\\(k)\": u.a}\n}\n",
+    [("a", Int(1N)), ("b", Int(1N))],
+  )
+  plan_assert_u_fields("u: {\n  a: 1\n  b: u.a\n  if true {c: 2}\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+    ("c", Int(2N)),
+  ])
+  plan_assert_u_fields("u: {\n  a: 1\n  b: u.a\n  if a == 1 {c: 2}\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+    ("c", Int(2N)),
+  ])
+  plan_assert_u_fields("u: {\n  a: 1\n  if true {b: u.a}\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  a: 1\n  if a == 1 {b: u.a}\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields(
+    "u: {\n  a: 1\n  k: \"a\"\n  b: u[k]\n  if false {a: 2}\n}\n",
+    [("a", Int(1N)), ("k", String("a")), ("b", Int(1N))],
+  )
+  plan_assert_u_fields("u: {\n  a: 1\n  b: u.a\n  if b == 1 {c: 2}\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+    ("c", Int(2N)),
+  ])
+  let list_v = eval_source("u: {\n  a: 1\n  xs: [u.a, u.a]\n}\n")
+  assert_false(list_v.is_bottom())
+  let list_u = plan_test_field(list_v, "u").unwrap()
+  match plan_test_field(list_u, "xs") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N), Int(1N)])
+    _ => fail("expected host sibling list projection")
+  }
+}
+
+///|
+test "batch4a n31 aliases instances isolation budget recovery" {
+  plan_assert_u_fields("u: {\n  a: 1\n  let X = u\n  b: X.a\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(1N)),
+  ])
+  plan_assert_u_fields("u: {\n  a: 1\n  let X = {a: 9}\n  b: X.a\n}\n", [
+    ("a", Int(1N)),
+    ("b", Int(9N)),
+  ])
+  plan_assert_u_fields("u: {\n  a: 1\n  xs: [for u in [{a: 9}] {u.a}]\n}\n", [
+    ("a", Int(1N)),
+  ])
+  let instances = eval_source(
+    "x: {\n  a: 1\n  b: x.a\n}\ny: {\n  a: 2\n  b: y.a\n}\n",
+  )
+  assert_false(instances.is_bottom())
+  let xv = plan_test_field(instances, "x").unwrap()
+  let yv = plan_test_field(instances, "y").unwrap()
+  assert_eq(plan_test_field(xv, "b"), Some(Int(1N)))
+  assert_eq(plan_test_field(yv, "b"), Some(Int(2N)))
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let good = batch4a_eval_toplevel(ev, "u: {\n  a: 1\n  b: u.a\n}\n")
+  assert_false(good.is_bottom())
+  assert_eq(plan_test_field(good, "b"), Some(Int(1N)))
+  assert_true(ev.host_frames.is_empty())
+  assert_false(ev.plan_pending)
+  assert_eq(ev.budget.current_depth(), 0)
+  let bad = batch4a_eval_toplevel(ev, "u: {\n  a?: 1\n  b: u.a\n}\n")
+  assert_true(bad.is_bottom())
+  assert_true(ev.host_frames.is_empty())
+  assert_false(ev.plan_pending)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  let recovered = batch4a_eval_toplevel(ev, "u: {\n  a: 2\n  b: u.a\n}\n")
+  assert_false(recovered.is_bottom())
+  assert_eq(plan_test_field(recovered, "b"), Some(Int(2N)))
+  assert_true(ev.host_frames.is_empty())
+  let low_limits : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
+  let low = Evaluator::new_with_config(EvalConfig::new(limits=low_limits))
+  let limited = batch4a_eval_toplevel(low, "u: {\n  a: 1\n  b: u.a\n}\n")
+  assert_true(limited.is_bottom())
+  let mut saw_limit = false
+  for e in collect_errors(limited) {
+    if e.kind == ResourceLimit {
+      saw_limit = true
+    }
+  }
+  assert_true(saw_limit)
+  assert_true(low.host_frames.is_empty())
+  assert_false(low.plan_pending)
+  assert_eq(low.budget.current_depth(), 0)
+}
+
+///|
+fn batch4a_r2_part_fields(
+  value : Value,
+  part : String,
+  n : Int32,
+  rate : Int32,
+) -> Unit raise {
+  let node = plan_test_field(value, part).unwrap()
+  assert_eq(plan_test_field(node, "n"), Some(Int(BigInt::from_int(n))))
+  assert_eq(plan_test_field(node, "rate"), Some(Int(BigInt::from_int(rate))))
+}
+
+///|
+test "batch4a r2 n31a constraint head keeps original rhs plan" {
+  for
+    src in [
+      "v: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: close(v.part) & {n: 11}\n}\n",
+      "v: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: {n: 11} & close(v.part)\n}\n",
+      "v: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: v.part & {n: 11}\n}\n",
+      "v: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: {v.part, n: 11}\n}\n",
+    ] {
+    let value = eval_source(src)
+    assert_false(value.is_bottom())
+    let v = plan_test_field(value, "v").unwrap()
+    batch4a_r2_part_fields(v, "part", 3, 6)
+    batch4a_r2_part_fields(v, "copy", 11, 22)
+  }
+  let multiple = eval_source(
+    "v: {\n  part: {n: *3 | int, rate: n * 2}\n  c1: close(v.part) & {n: 11}\n  c2: close(v.part) & {n: 12}\n  c3: {v.part, n: 13}\n}\n",
+  )
+  assert_false(multiple.is_bottom())
+  let mv = plan_test_field(multiple, "v").unwrap()
+  batch4a_r2_part_fields(mv, "part", 3, 6)
+  batch4a_r2_part_fields(mv, "c1", 11, 22)
+  batch4a_r2_part_fields(mv, "c2", 12, 24)
+  batch4a_r2_part_fields(mv, "c3", 13, 26)
+  let rate6 = eval_source(
+    "v: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: close(v.part) & {n: 11, rate: 6}\n}\n",
+  )
+  assert_true(rate6.is_bottom())
+  let mut saw_rate_conflict = false
+  for e in collect_errors(rate6) {
+    if e.kind == ValueConflict &&
+      e.path == ["v", "copy", "rate"] &&
+      e.message.contains("conflicting values") {
+      saw_rate_conflict = true
+    }
+  }
+  assert_true(saw_rate_conflict)
+  let rate22 = eval_source(
+    "v: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: close(v.part) & {n: 11, rate: 22}\n}\n",
+  )
+  assert_false(rate22.is_bottom())
+  let rv = plan_test_field(rate22, "v").unwrap()
+  batch4a_r2_part_fields(rv, "part", 3, 6)
+  batch4a_r2_part_fields(rv, "copy", 11, 22)
+  let dot_proj = eval_source(
+    "v: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: (v[\"part\"] & {n: 11}).rate\n}\n",
+  )
+  assert_false(dot_proj.is_bottom())
+  assert_eq(
+    plan_test_field(plan_test_field(dot_proj, "v").unwrap(), "copy"),
+    Some(Int(22N)),
+  )
+  let list_proj = eval_source(
+    "v: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: [v.part & {n: 11}]\n}\n",
+  )
+  assert_false(list_proj.is_bottom())
+  match plan_test_field(plan_test_field(list_proj, "v").unwrap(), "copy") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "n"), Some(Int(11N)))
+          assert_eq(plan_test_field(item, "rate"), Some(Int(22N)))
+        }
+        _ => fail("expected one projected copy element")
+      }
+    _ => fail("expected projected copy list")
+  }
+  let override_src = eval_source("v: {x: *1 | int, y: x + 1} & {x: 5}\n")
+  assert_false(override_src.is_bottom())
+  let ov = plan_test_field(override_src, "v").unwrap()
+  assert_eq(plan_test_field(ov, "x"), Some(Int(5N)))
+  assert_eq(plan_test_field(ov, "y"), Some(Int(6N)))
+}
+
+///|
+test "batch4a r2 n31b host projection embed descriptor" {
+  for
+    src in [
+      "u: {\n  a: {x: 2}\n  b: {u.a}\n}\n", "u: {\n  a: {x: 2}\n  b: {u[\"a\"]}\n}\n",
+      "u: {\n  a: {x: 2}\n  b: {if true {u.a}}\n}\n", "u: {\n  a: {x: 2}\n  b: {let t = u.a, t}\n}\n",
+      "u: {\n  a: {x: 2}\n  b: {close(u.a)}\n}\n",
+    ] {
+    let value = eval_source(src)
+    assert_false(value.is_bottom())
+    let u = plan_test_field(value, "u").unwrap()
+    let b = plan_test_field(u, "b").unwrap()
+    assert_eq(plan_test_field(b, "x"), Some(Int(2N)))
+  }
+  let extra = eval_source("u: {\n  a: {x: 2}\n  b: {u.a, z: 4}\n}\n")
+  assert_false(extra.is_bottom())
+  let eu = plan_test_field(extra, "u").unwrap()
+  let eb = plan_test_field(eu, "b").unwrap()
+  assert_eq(plan_test_field(eb, "x"), Some(Int(2N)))
+  assert_eq(plan_test_field(eb, "z"), Some(Int(4N)))
+  let conflict = eval_source("u: {\n  a: {x: 2}\n  b: {u.a, x: 3}\n}\n")
+  assert_true(conflict.is_bottom())
+  let mut saw_conflict = false
+  for e in collect_errors(conflict) {
+    if e.kind == ValueConflict && e.path == ["u", "b", "x"] {
+      saw_conflict = true
+    }
+  }
+  assert_true(saw_conflict)
+  let vcopy = eval_source(
+    "v: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: {v.part, n: 11}\n}\n",
+  )
+  assert_false(vcopy.is_bottom())
+  let vv = plan_test_field(vcopy, "v").unwrap()
+  batch4a_r2_part_fields(vv, "part", 3, 6)
+  batch4a_r2_part_fields(vv, "copy", 11, 22)
+}
+
+///|
+test "batch4a r2 head resolver original terms merge before force" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = ev.new_scope(None)
+  let part_expr = @syntax.parse_expr("{n: *3 | int, rate: n * 2}").unwrap()
+  let part_group : FieldGroup = {
+    name: "part",
+    kind: Regular,
+    constraint: Normal,
+    entries: [{ scope, payload: FieldExpr(part_expr), }],
+    state: Unstarted,
+    plan_ctx_id: 0,
+    plan_slot_idx: -1,
+  }
+  let binding : HostBinding = {
+    host_id: 1,
+    owner_scope_id: scope.id,
+    key: FieldKey::new(Regular, "u", scope.owner_pkg_id),
+    owner_pkg: scope.owner_pkg_id,
+    parent_host_id: 0,
+  }
+  let slot_index : Map[String, Int32] = Map([])
+  slot_index.set(
+    field_key_cache_key(FieldKey::new(Regular, "part", scope.owner_pkg_id)),
+    0,
+  )
+  let env : HostSlotEnv = {
+    binding,
+    view_generation: 1,
+    slot_groups: [part_group],
+    slot_owner_scopes: [scope],
+    slot_index,
+    phase: HostBuildingContext,
+    selection_identity: "",
+    ctx_id: 0,
+    potential_fields: [],
+    dynamic_sources: false,
+    dynamic_keys: Map([]),
+  }
+  ev.host_frames.push({ binding, env: Some(env), prep: None, })
+  let slot_ref : HostSlotRef = {
+    host_binding: binding,
+    segment: HostSlotField(FieldKey::new(Regular, "part", scope.owner_pkg_id)),
+    access_span: None,
+    view_generation: 1,
+    selection_identity: "",
+  }
+  let slot_pid = match ev.alloc_plan(PHostSlot(slot_ref)) {
+    Ok(pid) => pid
+    Err(_) => fail("alloc host slot plan failed")
+  }
+  let term = match ev.resolve_constraint_head(slot_pid) {
+    ConstraintHeadReady(term) => term
+    ConstraintHeadWaiting => fail("head resolution unexpectedly pending")
+    ConstraintHeadFailed(_) => fail("head resolution unexpectedly failed")
+  }
+  assert_true(term != slot_pid)
+  let (participants, _, _, _) = match ev.collect_plan_instance_parts([term]) {
+    Ok(parts) => parts
+    Err(_) => fail("resolved head participants failed")
+  }
+  assert_true(participants.length() > 0)
+  let mut saw_part = false
+  for pid in participants {
+    match ev.plan_nodes[pid] {
+      PStruct(node) =>
+        if node.regular_fields.contains("n") &&
+          node.regular_fields.contains("rate") {
+          saw_part = true
+        }
+      _ => ()
+    }
+  }
+  assert_true(saw_part)
+  let override_pid = match
+    ev.plan_term_for_expr(scope, @syntax.parse_expr("{n: 11}").unwrap()) {
+    Ok(Some(pid)) => pid
+    Ok(None) => fail("override plan missing")
+    Err(_) => fail("override plan failed")
+  }
+  let merged = match ev.normalize_meet([slot_pid, override_pid]) {
+    Ok(pid) => pid
+    Err(_) => fail("normalize merge failed")
+  }
+  match ev.materialize_plan_outcome(merged) {
+    PlanReady(v, _) => {
+      assert_false(v.is_bottom())
+      assert_eq(plan_test_field(v, "n"), Some(Int(11N)))
+      assert_eq(plan_test_field(v, "rate"), Some(Int(22N)))
+    }
+    PlanPending => fail("merged host constraint pending")
+  }
+  let closed = match ev.demand_close_term(term) {
+    DemandCloseReady(pid) => pid
+    DemandCloseWaiting => fail("close head pending")
+    DemandCloseFailed(_) => fail("close head failed")
+  }
+  let closed_merged = match ev.normalize_meet([closed, override_pid]) {
+    Ok(pid) => pid
+    Err(_) => fail("close normalize merge failed")
+  }
+  match ev.materialize_plan_outcome(closed_merged) {
+    PlanReady(v, _) => {
+      assert_false(v.is_bottom())
+      assert_eq(plan_test_field(v, "n"), Some(Int(11N)))
+      assert_eq(plan_test_field(v, "rate"), Some(Int(22N)))
+    }
+    PlanPending => fail("closed host constraint pending")
+  }
+  assert_eq(ev.plan_constraint_head_active.length(), 0)
+  assert_eq(ev.host_frames.length(), 1)
+  assert_true(ev.host_frames[0].prep is None)
+  assert_eq(ev.budget.current_depth(), 0)
+  ignore(ev.host_frames.pop())
+}
+
+///|
+test "batch4a r2 head resolver dynamic key retry and view expand" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = ev.new_scope(None)
+  let struct_expr = @syntax.parse_expr("{x: 2}").unwrap()
+  let a_group : FieldGroup = {
+    name: "a",
+    kind: Regular,
+    constraint: Normal,
+    entries: [{ scope, payload: FieldExpr(struct_expr), }],
+    state: Unstarted,
+    plan_ctx_id: 0,
+    plan_slot_idx: -1,
+  }
+  let binding : HostBinding = {
+    host_id: 2,
+    owner_scope_id: scope.id,
+    key: FieldKey::new(Regular, "u", scope.owner_pkg_id),
+    owner_pkg: scope.owner_pkg_id,
+    parent_host_id: 0,
+  }
+  let slot_index : Map[String, Int32] = Map([])
+  slot_index.set(
+    field_key_cache_key(FieldKey::new(Regular, "a", scope.owner_pkg_id)),
+    0,
+  )
+  let env : HostSlotEnv = {
+    binding,
+    view_generation: 1,
+    slot_groups: [a_group],
+    slot_owner_scopes: [scope],
+    slot_index,
+    phase: HostBuildingContext,
+    selection_identity: "",
+    ctx_id: 0,
+    potential_fields: [],
+    dynamic_sources: false,
+    dynamic_keys: Map([]),
+  }
+  ev.host_frames.push({ binding, env: Some(env), prep: None, })
+  let key_pid = match
+    ev.plan_or_expr(scope, @syntax.parse_expr("\"a\"").unwrap(), Map([])) {
+    Ok(pid) => pid
+    Err(_) => fail("dynamic key plan failed")
+  }
+  let slot_ref : HostSlotRef = {
+    host_binding: binding,
+    segment: HostSlotDynamicKey(key_pid),
+    access_span: None,
+    view_generation: 1,
+    selection_identity: "",
+  }
+  let slot_pid = match ev.alloc_plan(PHostSlot(slot_ref)) {
+    Ok(pid) => pid
+    Err(_) => fail("alloc dynamic host slot failed")
+  }
+  let term = match ev.resolve_constraint_head(slot_pid) {
+    ConstraintHeadReady(term) => term
+    ConstraintHeadWaiting => fail("dynamic head unexpectedly pending")
+    ConstraintHeadFailed(_) => fail("dynamic head unexpectedly failed")
+  }
+  match ev.materialize_plan_outcome(term) {
+    PlanReady(v, _) => assert_eq(plan_test_field(v, "x"), Some(Int(2N)))
+    PlanPending => fail("dynamic head term pending")
+  }
+  assert_eq(env.dynamic_keys.length(), 1)
+  assert_true(env.dynamic_keys.contains(key_pid))
+  ev.plan_nodes[key_pid] = PConflict([
+    CueError::new(InvalidOp, "dynamic key must not be reevaluated"),
+  ])
+  let term2 = match ev.resolve_constraint_head(slot_pid) {
+    ConstraintHeadReady(term) => term
+    ConstraintHeadWaiting => fail("cached dynamic head pending")
+    ConstraintHeadFailed(_) => fail("cached dynamic head failed")
+  }
+  match ev.materialize_plan_outcome(term2) {
+    PlanReady(v, _) => assert_eq(plan_test_field(v, "x"), Some(Int(2N)))
+    PlanPending => fail("cached dynamic head term pending")
+  }
+  assert_eq(env.dynamic_keys.length(), 1)
+  let view = match ev.build_plan_source_view([], Map([]), []) {
+    Ok(v) => v
+    Err(_) => fail("empty source view creation failed")
+  }
+  let desc : PlanEmbedSourceDesc = {
+    source_key: "r2_src",
+    spec_key: "r2_spec",
+    steps: [],
+    steps_parent_depth: 0,
+    expr: @syntax.parse_expr("u.a").unwrap(),
+    path: [],
+    recipes: [],
+    closes: [],
+    owner_pkg: 0,
+    under_closed: false,
+    lexical: false,
+    identity: "r2_id",
+    fallback_value: None,
+    fallback_origin: FieldValueDerived,
+    resolved_fields: [],
+    closed: false,
+  }
+  match
+    ev.expand_plan_embed_term_into_view(view, term, desc, 0, "r2", false, -1) {
+    Err(_) => fail("view expansion of resolved head failed")
+    Ok(_) => ()
+  }
+  assert_false(view.pending)
+  assert_eq(view.slot_groups.length(), 1)
+  assert_eq(view.slot_groups[0].name, "x")
+  assert_eq(ev.plan_constraint_head_active.length(), 0)
+  assert_eq(ev.host_frames.length(), 1)
+  assert_eq(ev.budget.current_depth(), 0)
+  ignore(ev.host_frames.pop())
+  // Pending retry in HostCollecting: an empty view waits, then resolves the
+  // slot added to the current view generation without caching Waiting.
+  let ev2 = Evaluator::new_with_config(EvalConfig::default())
+  let scope2 = ev2.new_scope(None)
+  let binding2 : HostBinding = {
+    host_id: 3,
+    owner_scope_id: scope2.id,
+    key: FieldKey::new(Regular, "u", scope2.owner_pkg_id),
+    owner_pkg: scope2.owner_pkg_id,
+    parent_host_id: 0,
+  }
+  let env2 : HostSlotEnv = {
+    binding: binding2,
+    view_generation: 1,
+    slot_groups: [],
+    slot_owner_scopes: [],
+    slot_index: Map([]),
+    phase: HostCollecting,
+    selection_identity: "",
+    ctx_id: 0,
+    potential_fields: [],
+    dynamic_sources: false,
+    dynamic_keys: Map([]),
+  }
+  ev2.host_frames.push({ binding: binding2, env: Some(env2), prep: None, })
+  let slot_ref2 : HostSlotRef = {
+    host_binding: binding2,
+    segment: HostSlotField(FieldKey::new(Regular, "a", scope2.owner_pkg_id)),
+    access_span: None,
+    view_generation: 1,
+    selection_identity: "",
+  }
+  let slot_pid2 = match ev2.alloc_plan(PHostSlot(slot_ref2)) {
+    Ok(pid) => pid
+    Err(_) => fail("alloc pending host slot failed")
+  }
+  match ev2.resolve_constraint_head(slot_pid2) {
+    ConstraintHeadWaiting => ()
+    _ => fail("missing collecting slot must be waiting")
+  }
+  match ev2.materialize_plan_outcome(slot_pid2) {
+    PlanPending => ()
+    _ => fail("missing collecting slot must materialize pending")
+  }
+  let retry_group : FieldGroup = {
+    name: "a",
+    kind: Regular,
+    constraint: Normal,
+    entries: [
+      { scope: scope2, payload: FieldExpr(@syntax.parse_expr("3").unwrap()), },
+    ],
+    state: Unstarted,
+    plan_ctx_id: 0,
+    plan_slot_idx: -1,
+  }
+  env2.slot_groups.push(retry_group)
+  env2.slot_owner_scopes.push(scope2)
+  env2.slot_index.set(
+    field_key_cache_key(FieldKey::new(Regular, "a", scope2.owner_pkg_id)),
+    0,
+  )
+  let retry_term = match ev2.resolve_constraint_head(slot_pid2) {
+    ConstraintHeadReady(term) => term
+    ConstraintHeadWaiting => fail("retry head still pending")
+    ConstraintHeadFailed(_) => fail("retry head failed")
+  }
+  match ev2.materialize_plan_outcome(retry_term) {
+    PlanReady(v, _) => assert_eq(v, Int(3N))
+    PlanPending => fail("retry term pending")
+  }
+  match ev2.materialize_plan_outcome(slot_pid2) {
+    PlanReady(v, _) => assert_eq(v, Int(3N))
+    PlanPending => fail("retry slot pending")
+  }
+  assert_eq(ev2.plan_constraint_head_active.length(), 0)
+  assert_eq(ev2.host_frames.length(), 1)
+  assert_eq(ev2.budget.current_depth(), 0)
+  ignore(ev2.host_frames.pop())
+}
+
+///|
+test "batch4a r2 close embed budget and sibling recovery" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let base_src = "u: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: close(u.part) & {n: 11}\n}\n"
+  let good = batch4a_eval_toplevel(ev, base_src)
+  assert_false(good.is_bottom())
+  batch4a_r2_part_fields(good, "part", 3, 6)
+  batch4a_r2_part_fields(good, "copy", 11, 22)
+  assert_true(ev.host_frames.is_empty())
+  assert_false(ev.plan_pending)
+  assert_eq(ev.plan_constraint_head_active.length(), 0)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  let bad = batch4a_eval_toplevel(
+    ev, "u: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: close(u.part) & {n: 11, rate: 6}\n}\n",
+  )
+  assert_true(bad.is_bottom())
+  let mut saw_conflict = false
+  for e in collect_errors(bad) {
+    if e.kind == ValueConflict &&
+      e.path.length() > 0 &&
+      e.path[e.path.length() - 1] == "rate" {
+      saw_conflict = true
+    }
+  }
+  assert_true(saw_conflict)
+  assert_true(ev.host_frames.is_empty())
+  assert_false(ev.plan_pending)
+  assert_eq(ev.plan_constraint_head_active.length(), 0)
+  assert_eq(ev.budget.current_depth(), 0)
+  let recovered = batch4a_eval_toplevel(
+    ev, "u: {\n  part: {n: *3 | int, rate: n * 2}\n  copy: close(u.part) & {n: 12}\n}\n",
+  )
+  assert_false(recovered.is_bottom())
+  batch4a_r2_part_fields(recovered, "part", 3, 6)
+  batch4a_r2_part_fields(recovered, "copy", 12, 24)
+  let embed = batch4a_eval_toplevel(ev, "u: {\n  a: {x: 2}\n  b: {u.a}\n}\n")
+  assert_false(embed.is_bottom())
+  assert_eq(
+    plan_test_field(plan_test_field(embed, "b").unwrap(), "x"),
+    Some(Int(2N)),
+  )
+  assert_true(ev.host_frames.is_empty())
+  assert_false(ev.plan_pending)
+  assert_eq(ev.plan_constraint_head_active.length(), 0)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  let scalar_embed = batch4a_eval_toplevel(ev, "u: {\n  a: 2\n  b: {u.a}\n}\n")
+  assert_false(scalar_embed.is_bottom())
+  assert_eq(plan_test_field(scalar_embed, "b"), Some(Int(2N)))
+  let list_embed = batch4a_eval_toplevel(ev, "u: {\n  a: [1]\n  b: {u.a}\n}\n")
+  assert_false(list_embed.is_bottom())
+  match plan_test_field(list_embed, "b") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("expected scalar list host embed")
+  }
+  let choice_embed = batch4a_eval_toplevel(
+    ev, "u: {\n  a: *2 | 3\n  b: {u.a}\n}\n",
+  )
+  assert_false(choice_embed.is_bottom())
+  assert_eq(plan_test_field(choice_embed, "b"), Some(Int(2N)))
+  assert_true(ev.host_frames.is_empty())
+  assert_false(ev.plan_pending)
+  assert_eq(ev.plan_constraint_head_active.length(), 0)
+  assert_eq(ev.budget.current_depth(), 0)
+  let cycle_ev = Evaluator::new_with_config(EvalConfig::default())
+  let cyclic = batch4a_eval_toplevel(cycle_ev, "u: {\n  a: b\n  b: u.a\n}\n")
+  assert_false(cyclic.is_bottom())
+  assert_true(cycle_ev.host_frames.is_empty())
+  assert_false(cycle_ev.plan_pending)
+  assert_eq(cycle_ev.plan_constraint_head_active.length(), 0)
+  assert_eq(cycle_ev.budget.current_depth(), 0)
+  let solved = batch4a_eval_toplevel(
+    cycle_ev, "u: {\n  a: b\n  b: u.a\n} & {a: 1}\n",
+  )
+  assert_false(solved.is_bottom())
+  assert_eq(plan_test_field(solved, "a"), Some(Int(1N)))
+  assert_eq(plan_test_field(solved, "b"), Some(Int(1N)))
+  let low_limits : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
+  let low = Evaluator::new_with_config(EvalConfig::new(limits=low_limits))
+  let limited = batch4a_eval_toplevel(low, base_src)
+  assert_true(limited.is_bottom())
+  let mut saw_limit = false
+  for e in collect_errors(limited) {
+    if e.kind == ResourceLimit {
+      saw_limit = true
+    }
+  }
+  assert_true(saw_limit)
+  assert_true(low.host_frames.is_empty())
+  assert_false(low.plan_pending)
+  assert_eq(low.plan_constraint_head_active.length(), 0)
+  assert_eq(low.budget.current_depth(), 0)
+}
+
+///|
+fn batch4a_r3_single_item_named(
+  value : Value,
+  field : String,
+  n : Int32,
+  y : Int32,
+) -> Unit raise {
+  match plan_test_field(value, field) {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "n"), Some(Int(BigInt::from_int(n))))
+          assert_eq(plan_test_field(item, "y"), Some(Int(BigInt::from_int(y))))
+        }
+        _ => fail("expected one list item")
+      }
+    _ => fail("expected list field")
+  }
+}
+
+///|
+fn batch4a_r3_has_conflict_at(
+  value : Value,
+  path : Array[String],
+) -> Unit raise {
+  assert_true(value.is_bottom())
+  let mut saw = false
+  for e in collect_errors(value) {
+    if e.kind == ValueConflict && e.path == path {
+      saw = true
+    }
+  }
+  assert_true(saw)
+}
+
+///|
+test "batch4a r3 n31a list embed keeps original element constraints" {
+  let cases : Array[String] = [
+    "u: {\n  a: [{n: *2 | int, y: n + 3}]\n  b: {u.a} & [{n: 8}]\n}\n", "u: {\n  a: [{n: *2 | int, y: n + 3}]\n  b: [{n: 8}] & {u.a}\n}\n",
+    "u: {\n  a: [{n: *2 | int, y: n + 3}]\n  b: {if true {u.a}} & [{n: 8}]\n}\n",
+    "u: {\n  a: [for i in [1] {{n: *2 | int, y: n + 3}}]\n  b: {u.a} & [{n: 8}]\n}\n",
+    "u: {\n  a: [{n: *2 | int, y: n + 3}, ...]\n  b: {u.a} & [{n: 8}]\n}\n",
+  ]
+  for src in cases {
+    let value = eval_source(src)
+    assert_false(value.is_bottom())
+    let u = plan_test_field(value, "u").unwrap()
+    batch4a_r3_single_item_named(u, "a", 2, 5)
+    batch4a_r3_single_item_named(u, "b", 8, 11)
+  }
+  let conflict = eval_source(
+    "u: {\n  a: [{n: *2 | int, y: n + 3}]\n  b: {u.a} & [{n: 8, y: 5}]\n}\n",
+  )
+  batch4a_r3_has_conflict_at(conflict, ["u", "b", "0", "y"])
+  let explicit = eval_source(
+    "u: {\n  a: [{n: *2 | int, y: n + 3}]\n  b: {u.a} & [{n: 8, y: 11}]\n}\n",
+  )
+  assert_false(explicit.is_bottom())
+  let u = plan_test_field(explicit, "u").unwrap()
+  batch4a_r3_single_item_named(u, "a", 2, 5)
+  batch4a_r3_single_item_named(u, "b", 8, 11)
+}
+
+///|
+test "batch4a r3 n31b close choice embed replays selected arm" {
+  for
+    src in [
+      "u: {\n  a: {x: 2} | {x: 2}\n  b: {close(u.a)}\n}\n", "u: {\n  a: {x: 2} | {x: 2}\n  b: {close(u[\"a\"])}\n}\n",
+      "u: {\n  a: {x: 2} | {x: 2}\n  b: {close(u[\"a\"]), x: 2}\n}\n",
+    ] {
+    let value = eval_source(src)
+    assert_false(value.is_bottom())
+    let u = plan_test_field(value, "u").unwrap()
+    let b = plan_test_field(u, "b").unwrap()
+    assert_eq(plan_test_field(b, "x"), Some(Int(2N)))
+  }
+  let arith = eval_source(
+    "u: {\n  a: {n: *2 | int, y: n + 3} |\n     {n: *2 | int, y: n + 3}\n  b: {close(u.a), n: 8}\n}\n",
+  )
+  assert_false(arith.is_bottom())
+  let ab = plan_test_field(plan_test_field(arith, "u").unwrap(), "b").unwrap()
+  assert_eq(plan_test_field(ab, "n"), Some(Int(8N)))
+  assert_eq(plan_test_field(ab, "y"), Some(Int(11N)))
+  let nested = eval_source(
+    "u: {\n  a: {\n    n: *2 | int\n    y: n + 3\n    ({z: 4} | {z: 4})\n  }\n  b: {close(u.a), n: 8}\n}\n",
+  )
+  assert_false(nested.is_bottom())
+  let nb = plan_test_field(plan_test_field(nested, "u").unwrap(), "b").unwrap()
+  assert_eq(plan_test_field(nb, "n"), Some(Int(8N)))
+  assert_eq(plan_test_field(nb, "y"), Some(Int(11N)))
+  assert_eq(plan_test_field(nb, "z"), Some(Int(4N)))
+  let conflict = eval_source(
+    "u: {\n  a: {x: 2} | {x: 2}\n  b: {close(u.a), x: 3}\n}\n",
+  )
+  batch4a_r3_has_conflict_at(conflict, ["u", "b", "x"])
+}
+
+///|
+test "batch4a r3 close view keeps open fields and rejects list close" {
+  let extra = eval_source("u: {\n  a: {x: 2}\n  b: {close(u.a), z: 4}\n}\n")
+  assert_false(extra.is_bottom())
+  let eb = plan_test_field(plan_test_field(extra, "u").unwrap(), "b").unwrap()
+  assert_eq(plan_test_field(eb, "x"), Some(Int(2N)))
+  assert_eq(plan_test_field(eb, "z"), Some(Int(4N)))
+  let ambiguous = eval_source(
+    "u: {\n  a: {x: 2} | {x: 3}\n  b: {close(u.a)}\n}\n",
+  )
+  assert_true(ambiguous.is_bottom())
+  let list_close = eval_source(
+    "u: {\n  a: [{n: *2 | int, y: n + 3}]\n  b: {close(u.a)} & [{n: 8}]\n}\n",
+  )
+  assert_true(list_close.is_bottom())
+}
+
+///|
+test "batch4a r3 n31a broader list embed variants" {
+  let two = eval_source(
+    "u: {\n  a: [{n: *2 | int, y: n + 3}, {n: *3 | int, y: n + 4}]\n  b: {u.a} & [{n: 8}, {n: 9}]\n}\n",
+  )
+  assert_false(two.is_bottom())
+  let u = plan_test_field(two, "u").unwrap()
+  match plan_test_field(u, "b") {
+    Some(List(l)) =>
+      match l.elems {
+        [first, second] => {
+          assert_eq(plan_test_field(first, "y"), Some(Int(11N)))
+          assert_eq(plan_test_field(second, "y"), Some(Int(13N)))
+        }
+        _ => fail("expected two list elements")
+      }
+    _ => fail("expected two element list")
+  }
+  for
+    i, src in [
+      "u: {\n  let k = \"a\"\n  a: [{n: *2 | int, y: n + 3}]\n  b: {u[k]} & [{n: 8}]\n}\n",
+      "u: {\n  a: [{n: *2 | int, y: n + 3}, ...]\n  b: {u.a} & [{n: 8}, ...]\n}\n",
+      "u: {\n  a: [{n: *2 | int, y: n + 3} | {n: *2 | int, y: n + 3}]\n  b: {u.a} & [{n: 8}]\n}\n",
+      "u: {\n  a: [{n: *2 | int, y: n + 3}]\n  b: [{n: 8}] & {u.a}\n}\n",
+    ] {
+    let value = eval_source(src)
+    assert_false(value.is_bottom())
+    let ub = plan_test_field(value, "u").unwrap()
+    match plan_test_field(ub, "b") {
+      Some(List(_)) => batch4a_r3_single_item_named(ub, "b", 8, 11)
+      _ => fail("case failed: " + i.to_string() + " -> " + repr(ub))
+    }
+  }
+  let in_comp = eval_source(
+    "u: {\n  a: [{n: *2 | int, y: n + 3}]\n  b: [for i in [1] {{x: {u.a} & [{n: 8}]}}]\n}\n",
+  )
+  assert_false(in_comp.is_bottom())
+  match plan_test_field(plan_test_field(in_comp, "u").unwrap(), "b") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] =>
+          match plan_test_field(item, "x") {
+            Some(List(l2)) =>
+              match l2.elems {
+                [elem] => {
+                  assert_eq(plan_test_field(elem, "n"), Some(Int(8N)))
+                  assert_eq(plan_test_field(elem, "y"), Some(Int(11N)))
+                }
+                _ => fail("expected one nested list item")
+              }
+            _ => fail("expected x list field")
+          }
+        _ => fail("expected one comprehension item")
+      }
+    _ => fail("expected comprehension list")
+  }
+  let choice = eval_source(
+    "u: {\n  a: [{n: *2 | int, y: n + 3}] | [{n: *2 | int, y: n + 3}]\n  b: {u.a} & [{n: 8}]\n}\n",
+  )
+  if choice.is_bottom() {
+    fail("choice bottom: " + repr(choice))
+  }
+  let cu = plan_test_field(choice, "u").unwrap()
+  match plan_test_field(cu, "b") {
+    Some(List(_)) => batch4a_r3_single_item_named(cu, "b", 8, 11)
+    _ => fail("choice bad b: " + repr(cu))
+  }
+  let len_conflict = eval_source(
+    "u: {\n  a: [{n: *2 | int, y: n + 3}]\n  b: {u.a} & [{n: 8}, {n: 9}]\n}\n",
+  )
+  assert_true(len_conflict.is_bottom())
+  let list_choice_diff = eval_source(
+    "u: {\n  a: [{n: 1, y: 2}] | [{n: 3, y: 4}]\n  b: {u.a} & [{n: 8}]\n}\n",
+  )
+  assert_true(list_choice_diff.is_bottom())
+  let struct_close = eval_source(
+    "u: {\n  a: {L: [{n: *2 | int, y: n + 3}]}\n  b: close(u.a) & {L: [{n: 8}]}\n}\n",
+  )
+  assert_false(struct_close.is_bottom())
+  let sb = plan_test_field(plan_test_field(struct_close, "u").unwrap(), "b").unwrap()
+  match plan_test_field(sb, "L") {
+    Some(List(_)) => batch4a_r3_single_item_named(sb, "L", 8, 11)
+    _ => fail("struct_close bad b: " + repr(sb))
+  }
+}
+
+///|
+test "batch4a r3 n31b broader close choice variants" {
+  for
+    src in [
+      "u: {\n  a: {s: {x: 2} | {x: 2}}\n  b: {close(u.a.s)}\n}\n", "u: {\n  let k = \"a\"\n  a: {x: 2} | {x: 2}\n  b: {close(u[k])}\n}\n",
+    ] {
+    let value = eval_source(src)
+    assert_false(value.is_bottom())
+    let b = plan_test_field(plan_test_field(value, "u").unwrap(), "b").unwrap()
+    assert_eq(plan_test_field(b, "x"), Some(Int(2N)))
+  }
+  let extra = eval_source(
+    "u: {\n  a: {x: 2} | {x: 2}\n  b: {close(u.a), z: 4}\n}\n",
+  )
+  assert_false(extra.is_bottom())
+  let eb = plan_test_field(plan_test_field(extra, "u").unwrap(), "b").unwrap()
+  assert_eq(plan_test_field(eb, "z"), Some(Int(4N)))
+  let ambiguous = eval_source(
+    "u: {\n  a: {x: 2, p: 1} | {x: 2, q: 2}\n  b: {close(u.a), x: 2}\n}\n",
+  )
+  assert_true(ambiguous.is_bottom())
+  let optional = eval_source(
+    "u: {\n  a: {x: 2, y?: 1} | {x: 2, z?: 3}\n  b: {close(u.a), x: 2}\n}\n",
+  )
+  assert_true(optional.is_bottom())
+}
+
+///|
+test "batch4a r3 embed conjunction and choice forms" {
+  let and_list = eval_source(
+    "u: {\n  a: [{n: *2 | int, y: n + 3}]\n  b: {u.a & [{n: 8}]}\n}\n",
+  )
+  assert_false(and_list.is_bottom())
+  batch4a_r3_single_item_named(
+    plan_test_field(and_list, "u").unwrap(),
+    "b",
+    8,
+    11,
+  )
+  let and_struct = eval_source("u: {\n  a: {x: 2}\n  b: {u.a & {y: 3}}\n}\n")
+  assert_false(and_struct.is_bottom())
+  let ab = plan_test_field(plan_test_field(and_struct, "u").unwrap(), "b").unwrap()
+  assert_eq(plan_test_field(ab, "x"), Some(Int(2N)))
+  assert_eq(plan_test_field(ab, "y"), Some(Int(3N)))
+  let close_and = eval_source(
+    "u: {\n  a: {x: 2}\n  b: {close(u.a) & {x: 2}}\n}\n",
+  )
+  assert_false(close_and.is_bottom())
+  assert_eq(
+    plan_test_field(
+      plan_test_field(plan_test_field(close_and, "u").unwrap(), "b").unwrap(),
+      "x",
+    ),
+    Some(Int(2N)),
+  )
+  let choice_struct = eval_source("u: {\n  a: {x: 2} | {x: 2}\n  b: {u.a}\n}\n")
+  assert_false(choice_struct.is_bottom())
+  assert_eq(
+    plan_test_field(
+      plan_test_field(plan_test_field(choice_struct, "u").unwrap(), "b").unwrap(),
+      "x",
+    ),
+    Some(Int(2N)),
+  )
+  let choice_list = eval_source(
+    "u: {\n  a: [{n: *2 | int, y: n + 3}] | [{n: *2 | int, y: n + 3}]\n  b: {u.a}\n}\n",
+  )
+  assert_false(choice_list.is_bottom())
+  batch4a_r3_single_item_named(
+    plan_test_field(choice_list, "u").unwrap(),
+    "b",
+    2,
+    5,
+  )
+}
+
+///|
+test "batch4a r3 close choice boundary official variants" {
+  let conj = eval_source(
+    "u: {\n  a: {n: *2 | int, y: n + 3} | {n: *2 | int, y: n + 3}\n  b: close(u.a) & {n: 8}\n}\n",
+  )
+  assert_false(conj.is_bottom())
+  let cb = plan_test_field(plan_test_field(conj, "u").unwrap(), "b").unwrap()
+  assert_eq(plan_test_field(cb, "n"), Some(Int(8N)))
+  assert_eq(plan_test_field(cb, "y"), Some(Int(11N)))
+  let extra = eval_source(
+    "u: {\n  a: {n: *2 | int, y: n + 3} | {n: *2 | int, y: n + 3}\n  b: close(u.a) & {n: 8, z: 1}\n}\n",
+  )
+  assert_true(extra.is_bottom())
+  let mut saw_extra = false
+  for e in collect_errors(extra) {
+    if e.kind == FieldNotAllowed && e.path == ["u", "b", "z"] {
+      saw_extra = true
+    }
+  }
+  assert_true(saw_extra)
+  let optional_bad = eval_source(
+    "u: {\n  a: {x: 2, y?: 1} | {x: 2, y?: 1}\n  b: {close(u.a), y: 5}\n}\n",
+  )
+  assert_true(optional_bad.is_bottom())
+  let mut saw_y_conflict = false
+  for e in collect_errors(optional_bad) {
+    if e.kind == ValueConflict && e.path == ["u", "b", "y"] {
+      saw_y_conflict = true
+    }
+  }
+  assert_true(saw_y_conflict)
+  let pattern = eval_source(
+    "u: {\n  a: {[string]: int, x: 2}\n  b: close(u.a) & {z: 3}\n}\n",
+  )
+  assert_false(pattern.is_bottom())
+  let pb = plan_test_field(plan_test_field(pattern, "u").unwrap(), "b").unwrap()
+  assert_eq(plan_test_field(pb, "x"), Some(Int(2N)))
+  assert_eq(plan_test_field(pb, "z"), Some(Int(3N)))
+  let optional_braces = eval_source(
+    "u: {\n  a: {x: 2, y?: 1}\n  b: {close(u.a), y: 5}\n}\n",
+  )
+  assert_true(optional_braces.is_bottom())
+  let diff_rhs = eval_source(
+    "u: {\n  a: {n: *2 | int, y: n + 3} | {n: *2 | int, y: n + 4}\n  b: {close(u.a), n: 8}\n}\n",
+  )
+  assert_true(diff_rhs.is_bottom())
+  let mut saw_incomplete = false
+  for e in collect_errors(diff_rhs) {
+    if e.kind == Incomplete && e.path == ["u", "b"] {
+      saw_incomplete = true
+    }
+  }
+  assert_true(saw_incomplete)
+}
+
+///|
+test "batch4a r3cont u0 unified effective constraints" {
+  let one = eval_source("s: {\n  raw: [{x: 1, y: 2}]\n  z: {{s.raw}[0]}\n}\n")
+  assert_false(one.is_bottom())
+  let z1 = plan_test_field(plan_test_field(one, "s").unwrap(), "z").unwrap()
+  assert_eq(plan_test_field(z1, "x"), Some(Int(1N)))
+  assert_eq(plan_test_field(z1, "y"), Some(Int(2N)))
+  let conflict1 = eval_source(
+    "s: {\n  raw: [{x: 1, y: 2}]\n  z: {{s.raw}[0], x: 7}\n}\n",
+  )
+  batch4a_r3_has_conflict_at(conflict1, ["s", "z", "x"])
+  let nested = eval_source(
+    "s: {\n  raw: [{x: 1, y: 2}]\n  b: {s.raw}\n  c: {s.b[0]}\n}\n",
+  )
+  assert_false(nested.is_bottom())
+  let ns = plan_test_field(nested, "s").unwrap()
+  let nb = plan_test_field(ns, "b").unwrap()
+  match nb {
+    List(l) =>
+      match l.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "x"), Some(Int(1N)))
+          assert_eq(plan_test_field(item, "y"), Some(Int(2N)))
+        }
+        _ => fail("expected nested b element")
+      }
+    _ => fail("expected nested b list")
+  }
+  let nc = plan_test_field(ns, "c").unwrap()
+  assert_eq(plan_test_field(nc, "x"), Some(Int(1N)))
+  assert_eq(plan_test_field(nc, "y"), Some(Int(2N)))
+
+  let list_and = eval_source("z: [{x: *1 | int, y: x + 2}] & {[{x: 7}]}\n")
+  assert_false(list_and.is_bottom())
+  match plan_test_field(list_and, "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => assert_eq(plan_test_field(item, "y"), Some(Int(9N)))
+        _ => fail("expected list_and item")
+      }
+    _ => fail("expected list_and list")
+  }
+  let list_and_swap = eval_source("z: {[{x: 7}]} & [{x: *1 | int, y: x + 2}]\n")
+  assert_false(list_and_swap.is_bottom())
+  match plan_test_field(list_and_swap, "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => assert_eq(plan_test_field(item, "y"), Some(Int(9N)))
+        _ => fail("expected swapped list item")
+      }
+    _ => fail("expected swapped list")
+  }
+  for
+    src in [
+      "s: {\n  raw: [{qty: *4 | int, cost: qty * 7}]\n  z: {s.raw} & [{qty: 9}]\n}\n",
+      "s: {\n  raw: [{qty: *4 | int, cost: qty * 7}]\n  z: {s.raw, [{qty: 9}]}\n}\n",
+    ] {
+    let value = eval_source(src)
+    assert_false(value.is_bottom())
+    let s = plan_test_field(value, "s").unwrap()
+    let raw = plan_test_field(s, "raw").unwrap()
+    let z = plan_test_field(s, "z").unwrap()
+    match (raw, z) {
+      (List(rl), List(zl)) =>
+        match (rl.elems, zl.elems) {
+          ([ri], [zi]) => {
+            assert_eq(plan_test_field(ri, "cost"), Some(Int(28N)))
+            assert_eq(plan_test_field(zi, "cost"), Some(Int(63N)))
+          }
+          _ => fail("expected one raw and z item")
+        }
+      _ => fail("expected raw and z lists")
+    }
+  }
+  let reject28 = eval_source(
+    "s: {\n  raw: [{qty: *4 | int, cost: qty * 7}]\n  z: {s.raw} & [{qty: 9, cost: 28}]\n}\n",
+  )
+  batch4a_r3_has_conflict_at(reject28, ["s", "z", "0", "cost"])
+  let accept63 = eval_source(
+    "s: {\n  raw: [{qty: *4 | int, cost: qty * 7}]\n  z: {s.raw} & [{qty: 9, cost: 63}]\n}\n",
+  )
+  assert_false(accept63.is_bottom())
+
+  let required = eval_source(
+    "z: {x: *1 | int, y: x + 2, a!: int} & {a: 2, x: 7}\n",
+  )
+  assert_false(required.is_bottom())
+  let rz = plan_test_field(required, "z").unwrap()
+  assert_eq(plan_test_field(rz, "a"), Some(Int(2N)))
+  assert_eq(plan_test_field(rz, "y"), Some(Int(9N)))
+  let ellipsis = eval_source("z: {x: *1 | int, y: x + 2, ...} & {x: 7}\n")
+  assert_false(ellipsis.is_bottom())
+  assert_eq(
+    plan_test_field(plan_test_field(ellipsis, "z").unwrap(), "y"),
+    Some(Int(9N)),
+  )
+
+  let proj = eval_source(
+    "s: {\n  raw: [{x: *1 | int, y: x + 2}]\n  z: {s.raw}[0] & {x: 7}\n}\n",
+  )
+  assert_false(proj.is_bottom())
+  let ps = plan_test_field(proj, "s").unwrap()
+  match plan_test_field(ps, "raw") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => assert_eq(plan_test_field(item, "y"), Some(Int(3N)))
+        _ => fail("expected raw item")
+      }
+    _ => fail("expected raw list")
+  }
+  assert_eq(
+    plan_test_field(plan_test_field(ps, "z").unwrap(), "y"),
+    Some(Int(9N)),
+  )
+  let derived = eval_source(
+    "s: {\n  raw: [{x: *1 | int, y: x + 2}]\n  z: [for p in s.raw {p}] & [{x: 7}]\n}\n",
+  )
+  assert_false(derived.is_bottom())
+  match plan_test_field(plan_test_field(derived, "s").unwrap(), "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => assert_eq(plan_test_field(item, "y"), Some(Int(9N)))
+        _ => fail("expected derived item")
+      }
+    _ => fail("expected derived list")
+  }
+  let and_builtin = eval_source(
+    "s: {\n  raw: {x: *1 | int, y: x + 2}\n  z: and([s.raw, {x: 7}])\n}\n",
+  )
+  assert_false(and_builtin.is_bottom())
+  assert_eq(
+    plan_test_field(
+      plan_test_field(plan_test_field(and_builtin, "s").unwrap(), "z").unwrap(),
+      "y",
+    ),
+    Some(Int(9N)),
+  )
+  let or_builtin = eval_source(
+    "s: {\n  raw: {x: *1 | int, y: x + 2}\n  z: or([s.raw]) & {x: 7}\n}\n",
+  )
+  assert_false(or_builtin.is_bottom())
+  assert_eq(
+    plan_test_field(
+      plan_test_field(plan_test_field(or_builtin, "s").unwrap(), "z").unwrap(),
+      "y",
+    ),
+    Some(Int(9N)),
+  )
+  let slice = eval_source(
+    "s: {\n  raw: [{x: *1 | int, y: x + 2}]\n  z: s.raw[:1] & [{x: 7}]\n}\n",
+  )
+  assert_false(slice.is_bottom())
+  match plan_test_field(plan_test_field(slice, "s").unwrap(), "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => assert_eq(plan_test_field(item, "y"), Some(Int(9N)))
+        _ => fail("expected slice item")
+      }
+    _ => fail("expected slice list")
+  }
+  let if_false = eval_source("z: {if false {x: 1}} & [2]\n")
+  assert_false(if_false.is_bottom())
+  match plan_test_field(if_false, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N)])
+    _ => fail("expected conditional-false list")
+  }
+  let zero_for = eval_source("z: [for x in [] {x}] & []\n")
+  assert_false(zero_for.is_bottom())
+  match plan_test_field(zero_for, "z") {
+    Some(List(l)) => assert_eq(l.elems.length(), 0)
+    _ => fail("expected zero-for list")
+  }
+  let if_true_empty = eval_source("z: {if true {}} & [2]\n")
+  assert_true(if_true_empty.is_bottom())
+  let empty_struct = eval_source("z: {} & [2]\n")
+  assert_true(empty_struct.is_bottom())
+}
+
+///|
+test "batch4a r3cont u0 broad metadata list slice variants" {
+  let opt_absent = eval_source("z: {x: *1 | int, y: x + 2, a?: int} & {x: 7}\n")
+  assert_false(opt_absent.is_bottom())
+  let oa = plan_test_field(opt_absent, "z").unwrap()
+  assert_eq(plan_test_field(oa, "y"), Some(Int(9N)))
+  let opt_present = eval_source(
+    "z: {x: *1 | int, y: x + 2, a?: int} & {x: 7, a: 2}\n",
+  )
+  assert_false(opt_present.is_bottom())
+  let op = plan_test_field(opt_present, "z").unwrap()
+  assert_eq(plan_test_field(op, "a"), Some(Int(2N)))
+  assert_eq(plan_test_field(op, "y"), Some(Int(9N)))
+  let pattern = eval_source(
+    "z: {x: *1 | int, y: x + 2, [string]: int} & {x: 7, w: 3}\n",
+  )
+  assert_false(pattern.is_bottom())
+  let pt = plan_test_field(pattern, "z").unwrap()
+  assert_eq(plan_test_field(pt, "w"), Some(Int(3N)))
+  assert_eq(plan_test_field(pt, "y"), Some(Int(9N)))
+  let ellipsis_extra = eval_source(
+    "z: {x: *1 | int, y: x + 2, ...} & {x: 7, w: 3}\n",
+  )
+  assert_false(ellipsis_extra.is_bottom())
+  let ee = plan_test_field(ellipsis_extra, "z").unwrap()
+  assert_eq(plan_test_field(ee, "w"), Some(Int(3N)))
+  assert_eq(plan_test_field(ee, "y"), Some(Int(9N)))
+  let req_missing = eval_source(
+    "z: {x: *1 | int, y: x + 2, a!: int} & {x: 7}\n",
+  )
+  assert_false(req_missing.is_bottom())
+  let rmz = plan_test_field(req_missing, "z").unwrap()
+  assert_eq(plan_test_field(rmz, "y"), Some(Int(9N)))
+  match rmz {
+    Struct(s) =>
+      match find_field_index(s.fields, Regular, "a") {
+        Some(i) => assert_true(s.fields[i].constraint == Required)
+        None => fail("expected required field a preserved")
+      }
+    _ => fail("expected required struct")
+  }
+
+  let multi = eval_source(
+    "s: {\n  raw: [{qty: *4 | int, cost: qty * 7}, {qty: *5 | int, cost: qty * 3}]\n  z: {s.raw} & [{qty: 9}, {qty: 2}]\n}\n",
+  )
+  assert_false(multi.is_bottom())
+  let ms = plan_test_field(multi, "s").unwrap()
+  match plan_test_field(ms, "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [first, second] => {
+          assert_eq(plan_test_field(first, "cost"), Some(Int(63N)))
+          assert_eq(plan_test_field(second, "cost"), Some(Int(6N)))
+        }
+        _ => fail("expected two z items")
+      }
+    _ => fail("expected multi z list")
+  }
+  match plan_test_field(ms, "raw") {
+    Some(List(l)) =>
+      match l.elems {
+        [first, second] => {
+          assert_eq(plan_test_field(first, "cost"), Some(Int(28N)))
+          assert_eq(plan_test_field(second, "cost"), Some(Int(15N)))
+        }
+        _ => fail("expected two raw items")
+      }
+    _ => fail("expected multi raw list")
+  }
+  let nested_wrap = eval_source(
+    "s: {\n  raw: [{qty: *4 | int, cost: qty * 7}]\n  z: {{s.raw}} & [{qty: 9}]\n}\n",
+  )
+  assert_false(nested_wrap.is_bottom())
+  match plan_test_field(plan_test_field(nested_wrap, "s").unwrap(), "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => assert_eq(plan_test_field(item, "cost"), Some(Int(63N)))
+        _ => fail("expected nested wrapper item")
+      }
+    _ => fail("expected nested wrapper list")
+  }
+  let direct_index = eval_source(
+    "s: {\n  raw: [{x: *1 | int, y: x + 2}]\n  z: s.raw[0] & {x: 7}\n}\n",
+  )
+  assert_false(direct_index.is_bottom())
+  assert_eq(
+    plan_test_field(
+      plan_test_field(plan_test_field(direct_index, "s").unwrap(), "z").unwrap(),
+      "y",
+    ),
+    Some(Int(9N)),
+  )
+  let slice_dynamic = eval_source(
+    "s: {\n  raw: [{x: *1 | int, y: x + 2}, {x: 2, y: 4}]\n  n: 1\n  z: s.raw[:s.n] & [{x: 7}]\n}\n",
+  )
+  assert_false(slice_dynamic.is_bottom())
+  match plan_test_field(plan_test_field(slice_dynamic, "s").unwrap(), "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => assert_eq(plan_test_field(item, "y"), Some(Int(9N)))
+        _ => fail("expected dynamic slice item")
+      }
+    _ => fail("expected dynamic slice list")
+  }
+  let slice_nested = eval_source(
+    "s: {\n  raw: [{x: *1 | int, y: x + 2}, {x: 2, y: 4}]\n  z: s.raw[:2][0:1] & [{x: 7}]\n}\n",
+  )
+  assert_false(slice_nested.is_bottom())
+  match plan_test_field(plan_test_field(slice_nested, "s").unwrap(), "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => assert_eq(plan_test_field(item, "y"), Some(Int(9N)))
+        _ => fail("expected nested slice item")
+      }
+    _ => fail("expected nested slice list")
+  }
+  let slice_empty = eval_source(
+    "s: {\n  raw: [{x: *1 | int, y: x + 2}]\n  z: s.raw[:0] & []\n}\n",
+  )
+  assert_false(slice_empty.is_bottom())
+  match plan_test_field(plan_test_field(slice_empty, "s").unwrap(), "z") {
+    Some(List(l)) => assert_eq(l.elems.length(), 0)
+    _ => fail("expected empty slice list")
+  }
+  let or_two = eval_source(
+    "s: {\n  raw: {x: *1 | int, y: x + 2}\n  z: or([s.raw, {x: 9, y: 11}]) & {x: 7}\n}\n",
+  )
+  assert_false(or_two.is_bottom())
+  assert_eq(
+    plan_test_field(
+      plan_test_field(plan_test_field(or_two, "s").unwrap(), "z").unwrap(),
+      "y",
+    ),
+    Some(Int(9N)),
+  )
+  let and_two = eval_source(
+    "s: {\n  raw: {x: *1 | int, y: x + 2}\n  z: and([s.raw, {x: 7}, {y: 9}])\n}\n",
+  )
+  assert_false(and_two.is_bottom())
+  assert_eq(
+    plan_test_field(
+      plan_test_field(plan_test_field(and_two, "s").unwrap(), "z").unwrap(),
+      "y",
+    ),
+    Some(Int(9N)),
+  )
+}
+
+///|
+test "batch4a r3 round2 contribution witness and list choice variants" {
+  for
+    src in [
+      "z: {if false {x: 1}} & [2]\n", "z: {if false {x: 1}, ...} & [2]\n", "z: {if true {if false {x: 1}}} & [2]\n",
+      "z: {if true {if false {x: 1}}} & {[2]}\n", "z: {if true {if false {x: 1}}} & 2\n",
+    ] {
+    let v = eval_source(src)
+    assert_false(v.is_bottom())
+  }
+  for
+    src in [
+      "z: {} & [2]\n", "z: {} & 2\n", "z: {} & {[2]}\n", "z: {if true {}} & [2]\n",
+      "z: {if true {}} & 2\n", "z: {...} & 2\n",
+    ] {
+    let v = eval_source(src)
+    assert_true(v.is_bottom())
+    assert_eq(v.errors()[0].kind, ValueConflict)
+  }
+  let rec_bad = eval_source("#A: { next?: #A }\ny: #A & { next: 0 }\n")
+  assert_true(rec_bad.is_bottom())
+  assert_eq(rec_bad.errors()[0].kind, TypeConflict)
+  assert_eq(rec_bad.errors()[0].path, ["y", "next"])
+  let or_two = eval_source("z: or([[1], [2]]) & [2]\n")
+  assert_false(or_two.is_bottom())
+  match plan_test_field(or_two, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N)])
+    _ => fail("expected or-two list")
+  }
+  let or_same = eval_source("z: or([[1], [1]]) & [1]\n")
+  assert_false(or_same.is_bottom())
+  match plan_test_field(or_same, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("expected or-same list")
+  }
+  let slice_y24 = eval_source(
+    "s: {\n  raw: [{x: *2 | int, y: x * 3}]\n  z: {s.raw[:1]} & [{x: 8, y: 24}]\n}\n",
+  )
+  assert_false(slice_y24.is_bottom())
+  match plan_test_field(plan_test_field(slice_y24, "s").unwrap(), "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => assert_eq(plan_test_field(item, "y"), Some(Int(24N)))
+        _ => fail("expected slice y24 item")
+      }
+    _ => fail("expected slice y24 list")
+  }
+  let slice_y24_bad = eval_source(
+    "s: {\n  raw: [{x: *2 | int, y: x * 3}]\n  z: {s.raw[:1]} & [{x: 8, y: 6}]\n}\n",
+  )
+  assert_true(slice_y24_bad.is_bottom())
+  assert_eq(slice_y24_bad.errors()[0].kind, ValueConflict)
+  let and_slice = eval_source(
+    "s: {\n  raw: [{x: *2 | int, y: x * 3}]\n  z: and(s.raw[:1]) & {x: 8}\n}\n",
+  )
+  assert_false(and_slice.is_bottom())
+  assert_eq(
+    plan_test_field(
+      plan_test_field(plan_test_field(and_slice, "s").unwrap(), "z").unwrap(),
+      "y",
+    ),
+    Some(Int(24N)),
+  )
+  let union_for = eval_source(
+    "s: {\n  raw: [{x: *2 | int, y: x * 3}]\n  z: [for p in (s.raw | s.raw) {p}] & [{x: 8}]\n}\n",
+  )
+  assert_false(union_for.is_bottom())
+  match plan_test_field(plan_test_field(union_for, "s").unwrap(), "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => assert_eq(plan_test_field(item, "y"), Some(Int(24N)))
+        _ => fail("expected union-for item")
+      }
+    _ => fail("expected union-for list")
+  }
+}
+
+///|
+test "batch4a r3 round2 list slice and cycle compatibility" {
+  let slice_ok = eval_source(
+    "ls: [1, 2, 3] & matchN(1, [[...int]])\nsl: ls[1:3]\n",
+  )
+  assert_false(slice_ok.is_bottom())
+  match plan_test_field(slice_ok, "sl") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N), Int(3N)])
+    _ => fail("expected matchN slice list")
+  }
+  let list_self = eval_source("xs: [for i in [1] {xs[0]}] & [2]\n")
+  assert_false(list_self.is_bottom())
+  match plan_test_field(list_self, "xs") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N)])
+    _ => fail("expected self-support list")
+  }
+  let struct_cycle = eval_source("u: {x: y, y: x + 0} & {x: 2, y: 3}\n")
+  assert_true(struct_cycle.is_bottom())
+  assert_eq(struct_cycle.errors()[0].kind, ValueConflict)
+  let self_ext = eval_source("u: {x: x} & {x: 2}\n")
+  assert_false(self_ext.is_bottom())
+  assert_eq(
+    plan_test_field(plan_test_field(self_ext, "u").unwrap(), "x"),
+    Some(Int(2N)),
+  )
+}
+
+///|
+fn r3_f1_view(ev : Evaluator, key : String) -> PlanSourceView {
+  let scope = ev.new_scope(None)
+  let spec : SourceSpec = {
+    key,
+    participant: 0,
+    boundary: -1,
+    owner_pkg: 0,
+    under_closed: false,
+    scope,
+    kind: PlanSourceProjection(@syntax.parse_expr("z").unwrap()),
+  }
+  {
+    slot_groups: [],
+    slot_owner_scopes: [],
+    slot_index: Map([]),
+    slot_evidence: [],
+    plan_scope_ids: Map([]),
+    sources: [spec],
+    closed_flags: [],
+    ellipsis_flags: [],
+    static_entry_counts: [],
+    injected_entries: Map([]),
+    body_scopes: Map([]),
+    contribution_entries: Map([]),
+    scope_pkgs: Map([]),
+    value_patterns: [],
+    value_closed_rules: [],
+    value_deferred_ids: [],
+    plan_source_aliases: Map([]),
+    plan_alias_projections: Map([]),
+    list_roots: Map([]),
+    participant_selections: [[]],
+    struct_boundaries: [],
+    participant_shapes: [ContributionNoContribution],
+    participant_has_ellipsis: [false],
+    participant_list_terms: [[]],
+    current_allow_ellipsis: false,
+    pending: false,
+  }
+}
+
+///|
+fn r3_f1_result(expr_text : String) -> SourceResult {
+  {
+    contributions: [
+      {
+        source_key: "k",
+        spec_key: "k",
+        steps: [],
+        kind: Regular,
+        name: "x",
+        constraint: Normal,
+        expr: @syntax.parse_expr(expr_text).unwrap(),
+        owner_pkg: 0,
+        lexical: true,
+        dynamic_key: false,
+        pattern_generated: false,
+      },
+    ],
+    value_contributions: [],
+    embed_sources: [],
+    embed_lists: [],
+    patterns: [],
+    raw_patterns: [],
+    embed_values: [],
+    reads: [],
+    writes: [],
+    errors: [],
+    pending: false,
+    closed_any: false,
+    zero_yield: false,
+    yield_groups: [],
+    shape: ContributionTransparentList,
+  }
+}
+
+///|
+fn r3_f1_sig(
+  ev : Evaluator,
+  view : PlanSourceView,
+  results : Map[String, SourceResult],
+) -> String raise {
+  match ev.plan_source_results_signature(view, results) {
+    Ok(s) => s
+    Err(_) => fail("signature computation failed")
+  }
+}
+
+///|
+test "batch4a r3 round3 f1 fixed point signature and list embed convergence" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let view = r3_f1_view(ev, "k")
+  let results : Map[String, SourceResult] = Map([])
+  results.set("k", r3_f1_result("[1]"))
+  let sig_before = r3_f1_sig(ev, view, results)
+  let p1 = match ev.alloc_plan(PList([])) {
+    Ok(id) => id
+    Err(_) => fail("alloc p1 failed")
+  }
+  let p2 = match ev.alloc_plan(PList([])) {
+    Ok(id) => id
+    Err(_) => fail("alloc p2 failed")
+  }
+  assert_true(p1 != p2)
+  results.set("k", r3_f1_result("[1]"))
+  let sig_after = r3_f1_sig(ev, view, results)
+  assert_eq(sig_before, sig_after)
+  let results_diff : Map[String, SourceResult] = Map([])
+  results_diff.set("k", r3_f1_result("[2]"))
+  let sig_diff = r3_f1_sig(ev, view, results_diff)
+  assert_true(sig_before != sig_diff)
+  assert_eq(contribution_shape_tag(ContributionTransparentList), "list")
+  assert_eq(contribution_shape_tag(ContributionNoContribution), "none")
+
+  let s0 = ev.budget.steps_used()
+  let v_true = batch4a_eval_toplevel(ev, "u: {\n  z: {if true {[2]}}\n}\n")
+  assert_false(v_true.is_bottom())
+  match plan_test_field(v_true, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N)])
+    _ => fail("expected conditional list embed")
+  }
+  let delta_true = ev.budget.steps_used() - s0
+  assert_true(delta_true < 5000)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_false(ev.plan_pending)
+
+  let v_for = batch4a_eval_toplevel(ev, "u: {\n  z: {for x in [1] {[x]}}\n}\n")
+  assert_false(v_for.is_bottom())
+  match plan_test_field(v_for, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("expected for list embed")
+  }
+  let v_instances = batch4a_eval_toplevel(
+    ev, "u: {\n  a: {if true {[1]}}\n  b: {if true {[2]}}\n}\n",
+  )
+  assert_false(v_instances.is_bottom())
+  match plan_test_field(v_instances, "a") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("expected instance a list")
+  }
+  match plan_test_field(v_instances, "b") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N)])
+    _ => fail("expected instance b list")
+  }
+  let s1 = ev.budget.steps_used()
+  let v_again = batch4a_eval_toplevel(ev, "u: {\n  z: {if true {[2]}}\n}\n")
+  assert_false(v_again.is_bottom())
+  match plan_test_field(v_again, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N)])
+    _ => fail("expected repeated conditional list embed")
+  }
+  assert_true(ev.budget.steps_used() - s1 < 5000)
+  let v_withdraw = batch4a_eval_toplevel(ev, "u: {\n  z: {if false {[2]}}\n}\n")
+  assert_false(v_withdraw.is_bottom())
+  match plan_test_field(v_withdraw, "z") {
+    Some(Struct(s)) => assert_eq(s.fields.length(), 0)
+    _ => fail("expected withdrawn list embed to contribute no fields")
+  }
+
+  let low_limits : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
+  let low = eval_source("z: {if true {[2]}}\n", limits=low_limits)
+  assert_true(low.is_bottom())
+  assert_true(collect_errors(low).any(fn(e) { e.kind == ResourceLimit }))
+
+  let bad = batch4a_eval_toplevel(ev, "u: {\n  z: {if true {[1]}} & [2]\n}\n")
+  assert_true(bad.is_bottom())
+  assert_true(collect_errors(bad).any(fn(e) { e.kind == ValueConflict }))
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_false(ev.plan_pending)
+  let recovered = batch4a_eval_toplevel(ev, "u: {\n  z: {if true {[3]}}\n}\n")
+  assert_false(recovered.is_bottom())
+  match plan_test_field(recovered, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(3N)])
+    _ => fail("expected sibling recovery list")
+  }
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+}
+
+///|
+test "batch4a r3 round3 f2 empty struct optional embed boundaries" {
+  let failed = combine_contribution_shape(
+    ContributionExplicitStruct,
+    ContributionScalarContribution,
+  )
+  match failed {
+    ContributionFailed(v) =>
+      match v {
+        Bottom(errs) =>
+          assert_true(errs.length() > 0 && errs[0].kind == ValueConflict)
+        _ => fail("expected Bottom mismatch error")
+      }
+    _ => fail("expected explicit struct plus scalar to fail")
+  }
+  assert_eq(
+    contribution_shape_tag(
+      combine_contribution_shape(
+        ContributionNoContribution,
+        ContributionNoContribution,
+      ),
+    ),
+    "none",
+  )
+  assert_eq(
+    contribution_shape_tag(
+      combine_contribution_shape(
+        ContributionNoContribution,
+        ContributionTransparentList,
+      ),
+    ),
+    "list",
+  )
+  for
+    src in [
+      "z: {if true {}} & [2]\n", "z: {if true {}} & {[2]}\n", "z: {if true {}} & 2\n",
+      "z: {if true {2}} & {}\n", "z: {if true {{}}} & [2]\n",
+    ] {
+    let v = eval_source(src)
+    assert_true(v.is_bottom())
+    assert_eq(v.errors()[0].kind, ValueConflict)
+  }
+  let opt_list = eval_source("z: {if true {a?: int}} & [2]\n")
+  assert_false(opt_list.is_bottom())
+  match plan_test_field(opt_list, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N)])
+    _ => fail("expected optional struct list boundary")
+  }
+  let opt_emblist = eval_source("z: {if true {a?: int}} & {[2]}\n")
+  assert_false(opt_emblist.is_bottom())
+  match plan_test_field(opt_emblist, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N)])
+    _ => fail("expected optional struct emblist boundary")
+  }
+  let opt_scalar = eval_source("z: {if true {a?: int}} & 2\n")
+  assert_false(opt_scalar.is_bottom())
+  assert_eq(plan_test_field(opt_scalar, "z"), Some(Int(2N)))
+  let nested_list = eval_source("z: {if true {if true {[2]}}} & [2]\n")
+  assert_false(nested_list.is_bottom())
+  match plan_test_field(nested_list, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N)])
+    _ => fail("expected nested explicit list boundary")
+  }
+}
+
+///|
+test "batch4a r3 round3 f3 demand resolved list choice and unified for" {
+  let let_union = eval_source(
+    "let t = [{x: *3 | int, y: x + 5}] | [{x: *3 | int, y: x + 5}]\nz: [for v in t {v}] & [{x: 9}]\n",
+  )
+  assert_false(let_union.is_bottom())
+  match plan_test_field(let_union, "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "x"), Some(Int(9N)))
+          assert_eq(plan_test_field(item, "y"), Some(Int(14N)))
+        }
+        _ => fail("expected one let-union item")
+      }
+    _ => fail("expected let-union list")
+  }
+  let slice_union = eval_source(
+    "s: {\n  r: [{x: *3 | int, y: x + 5}]\n  z: [for p in ((s.r | s.r)[:]) {p}] & [{x: 9}]\n}\n",
+  )
+  assert_false(slice_union.is_bottom())
+  let su = plan_test_field(slice_union, "s").unwrap()
+  match plan_test_field(su, "r") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "x"), Some(Int(3N)))
+          assert_eq(plan_test_field(item, "y"), Some(Int(8N)))
+        }
+        _ => fail("expected one source r item")
+      }
+    _ => fail("expected source r list")
+  }
+  match plan_test_field(su, "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "x"), Some(Int(9N)))
+          assert_eq(plan_test_field(item, "y"), Some(Int(14N)))
+        }
+        _ => fail("expected one slice-union item")
+      }
+    _ => fail("expected slice-union list")
+  }
+  let struct_union = eval_source(
+    "s: {\n  r: [{x: *3 | int, y: x + 5}]\n  z: [for p in ({s.r | s.r})[:] {p}] & [{x: 9}]\n}\n",
+  )
+  assert_false(struct_union.is_bottom())
+  match plan_test_field(plan_test_field(struct_union, "s").unwrap(), "z") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "x"), Some(Int(9N)))
+          assert_eq(plan_test_field(item, "y"), Some(Int(14N)))
+        }
+        _ => fail("expected one struct-union item")
+      }
+    _ => fail("expected struct-union list")
+  }
+  let or_embed_2 = eval_source("z: {or([[1], [2]])} & [2]\n")
+  assert_false(or_embed_2.is_bottom())
+  match plan_test_field(or_embed_2, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N)])
+    _ => fail("expected or embed list 2")
+  }
+  let or_embed_1 = eval_source("z: {or([[1], [2]])} & [1]\n")
+  assert_false(or_embed_1.is_bottom())
+  match plan_test_field(or_embed_1, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("expected or embed list 1")
+  }
+  let or_embed_3 = eval_source("z: {or([[1], [2]])} & [3]\n")
+  assert_true(or_embed_3.is_bottom())
+  assert_eq(or_embed_3.errors()[0].kind, ValueConflict)
+  let for_amb = eval_source("z: [for v in ([1] | [2]) {v}] & [2]\n")
+  assert_true(for_amb.is_bottom())
+  assert_true(collect_errors(for_amb).any(fn(e) { e.kind == Incomplete }))
+  let for_default = eval_source("z: [for v in (*[1] | [2]) {v}] & [2]\n")
+  assert_true(for_default.is_bottom())
+  assert_eq(for_default.errors()[0].kind, ValueConflict)
+  let slice_amb = eval_source("z: ([1] | [2])[:] & [2]\n")
+  assert_true(slice_amb.is_bottom())
+  let mut saw_slice_subject = false
+  for e in collect_errors(slice_amb) {
+    if e.kind == Incomplete && e.message.contains("non-concrete slice subject") {
+      saw_slice_subject = true
+    }
+  }
+  assert_true(saw_slice_subject)
+  let slice_eq = eval_source("z: ([1] | [1])[:] & [1]\n")
+  assert_false(slice_eq.is_bottom())
+  match plan_test_field(slice_eq, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("expected equal slice list")
+  }
+
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = ev.new_scope(None)
+  let pid = round5_plan_expr(ev, scope, "([1] | [2])")
+  let unwrapped = ev.plan_unwrap_bindings(pid)
+  match ev.resolve_effective_list(pid, demand=EffectiveListDemandConstraint) {
+    EffectiveListChoice(c) => assert_eq(c, unwrapped)
+    _ => fail("expected constraint demand to preserve arms")
+  }
+  match ev.resolve_effective_list(pid, demand=EffectiveListDemandEmbed) {
+    EffectiveListChoice(c) => assert_eq(c, unwrapped)
+    _ => fail("expected embed demand to preserve arms")
+  }
+  match ev.resolve_effective_list(pid, demand=EffectiveListDemandFinalValue) {
+    EffectiveListChoice(c) => assert_eq(c, unwrapped)
+    _ => fail("expected final demand to preserve arms")
+  }
+  match ev.resolve_effective_list(pid, demand=EffectiveListDemandIteration) {
+    EffectiveListNeedChoice(_) => ()
+    _ => fail("expected iteration ambiguity to need a choice")
+  }
+  match ev.resolve_effective_list(pid, demand=EffectiveListDemandConstraint) {
+    EffectiveListChoice(c) => assert_eq(c, unwrapped)
+    _ => fail("expected demand cache separation")
+  }
+  let eq_pid = round5_plan_expr(ev, scope, "([1] | [1])")
+  match ev.resolve_effective_list(eq_pid, demand=EffectiveListDemandIteration) {
+    EffectiveListEquivalent(cid) => {
+      assert_true(cid != eq_pid)
+      match ev.plan_nodes[ev.plan_unwrap_bindings(cid)] {
+        PChoice(arms, _) => assert_eq(arms.length(), 2)
+        _ => fail("expected rebuilt equivalent choice")
+      }
+      match ev.plan_choice_meta.get(cid) {
+        Some(meta) => assert_eq(meta.arm_decisions.length(), 2)
+        None => fail("expected rebuilt choice metadata")
+      }
+      match ev.materialize_plan_outcome(cid) {
+        PlanReady(v, _) =>
+          match v {
+            List(l) => assert_eq(l.elems, [Int(1N)])
+            _ => fail("expected materialized equivalent list")
+          }
+        PlanPending => fail("unexpected pending equivalent choice")
+      }
+    }
+    _ => fail("expected equivalent iteration choice")
+  }
+  let def_pid = round5_plan_expr(ev, scope, "(*[1] | [2])")
+  match
+    ev.resolve_effective_list(def_pid, demand=EffectiveListDemandIteration) {
+    EffectiveListReady(shape) => assert_eq(shape.positions.length(), 1)
+    _ => fail("expected unique default iteration shape")
+  }
+  assert_eq(ev.budget.current_depth(), 0)
+}
+
+///|
+test "batch4a r3 round3 f3 future rhs isolation and bounded mapping" {
+  let two = eval_source(
+    "s: {\n  r: [{x: *3 | int, y: x + 5}]\n  z9: [for p in (s.r | s.r) {p}] & [{x: 9}]\n  z11: [for p in (s.r | s.r) {p}] & [{x: 11}]\n}\n",
+  )
+  assert_false(two.is_bottom())
+  let s = plan_test_field(two, "s").unwrap()
+  match plan_test_field(s, "r") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "x"), Some(Int(3N)))
+          assert_eq(plan_test_field(item, "y"), Some(Int(8N)))
+        }
+        _ => fail("expected one source item")
+      }
+    _ => fail("expected source list")
+  }
+  match plan_test_field(s, "z9") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "x"), Some(Int(9N)))
+          assert_eq(plan_test_field(item, "y"), Some(Int(14N)))
+        }
+        _ => fail("expected one z9 item")
+      }
+    _ => fail("expected z9 list")
+  }
+  match plan_test_field(s, "z11") {
+    Some(List(l)) =>
+      match l.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "x"), Some(Int(11N)))
+          assert_eq(plan_test_field(item, "y"), Some(Int(16N)))
+        }
+        _ => fail("expected one z11 item")
+      }
+    _ => fail("expected z11 list")
+  }
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let s0 = ev.budget.steps_used()
+  let nested = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {if true {[2]}}}\n}\n",
+  )
+  assert_false(nested.is_bottom())
+  match plan_test_field(nested, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(2N)])
+    _ => fail("expected nested list embed")
+  }
+  assert_true(ev.budget.steps_used() - s0 < 5000)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_false(ev.plan_pending)
+  let low_branch : EvalLimits = {
+    ..EvalLimits::default(),
+    max_disjunction_branches: 1,
+  }
+  let branch = eval_source(
+    "z: [for v in ([1] | [1]) {v}] & [1]\n",
+    limits=low_branch,
+  )
+  assert_true(branch.is_bottom())
+  assert_true(collect_errors(branch).any(fn(e) { e.kind == ResourceLimit }))
+}
+
+///|
+fn r3_f2_decls(src : String) -> Array[@syntax.Decl] raise {
+  match @syntax.parse_expr(src).unwrap() {
+    Struct(decls, _) => decls
+    _ => fail("expected struct expression")
+  }
+}
+
+///|
+fn r3_f2_finalize_tag(
+  src : String,
+  role : StructBoundaryRole,
+  produced : ContributionShape,
+) -> String raise {
+  contribution_shape_tag(
+    finalize_struct_boundary(
+      collect_struct_boundary_facts(r3_f2_decls(src), role),
+      produced,
+    ),
+  )
+}
+
+///|
+fn r3_operand_boundary_tag(b : PlanResultBoundary) -> String {
+  match b {
+    BoundaryOrdinary => "ordinary"
+    BoundaryBuiltinAnd => "builtin_and"
+  }
+}
+
+///|
+fn r3_f3_get_z(v : Value, uses_s : Bool) -> Value? {
+  if v.is_bottom() {
+    return None
+  }
+  let target = if uses_s {
+    match plan_test_field(v, "s") {
+      Some(s) => s
+      None => return None
+    }
+  } else {
+    v
+  }
+  plan_test_field(target, "z")
+}
+
+///|
+fn r3_f3_wrap(uses_s : Bool, body : String) -> String {
+  if uses_s {
+    "s: {\n  r: [5]\n" + body + "\n}\n"
+  } else {
+    body + "\n"
+  }
+}
+
+///|
+test "batch4a r3 remediation f2 w1 boundary roles and facts" {
+  assert_eq(
+    r3_f2_finalize_tag(
+      "{a?: int}",
+      ComprehensionYield,
+      ContributionNoContribution,
+    ),
+    "none",
+  )
+  assert_eq(
+    r3_f2_finalize_tag(
+      "{a?: int}",
+      StructExpression,
+      ContributionNoContribution,
+    ),
+    "struct",
+  )
+  assert_eq(
+    r3_f2_finalize_tag(
+      "{a?: int, [1]}",
+      StructExpression,
+      ContributionTransparentList,
+    ),
+    "list",
+  )
+  assert_eq(
+    r3_f2_finalize_tag(
+      "{a?: int, 2}",
+      StructExpression,
+      ContributionScalarContribution,
+    ),
+    "scalar",
+  )
+  assert_eq(
+    r3_f2_finalize_tag(
+      "{if false {x: 1}}",
+      StructExpression,
+      ContributionNoContribution,
+    ),
+    "none",
+  )
+  assert_eq(
+    r3_f2_finalize_tag("{}", StructExpression, ContributionNoContribution),
+    "struct",
+  )
+  assert_eq(
+    r3_f2_finalize_tag("{}", ComprehensionYield, ContributionNoContribution),
+    "struct",
+  )
+  let optional_embed = collect_struct_boundary_facts(
+    r3_f2_decls("{a?: int, 2}"),
+    StructExpression,
+  )
+  assert_true(
+    optional_embed.has_optional_field &&
+    optional_embed.has_embed_source &&
+    !optional_embed.has_regular_field &&
+    !optional_embed.syntactically_empty,
+  )
+  let zero_struct = collect_struct_boundary_facts(
+    r3_f2_decls("{if false {x: 1}}"),
+    StructExpression,
+  )
+  assert_true(
+    zero_struct.has_comprehension_source && !zero_struct.has_embed_source,
+  )
+  let not_executed = eval_source("z: {if false {{a?: int}}} & [1]\n")
+  assert_false(not_executed.is_bottom())
+  match plan_test_field(not_executed, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("expected list from unexecuted conditional body")
+  }
+  let zero_yield = eval_source("z: {for i in [] {{a?: i}}} & [1]\n")
+  assert_false(zero_yield.is_bottom())
+  match plan_test_field(zero_yield, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("expected list from zero-yield for")
+  }
+}
+
+///|
+test "batch4a r3 remediation f2 w2 optional constraints stay live" {
+  let present = eval_source("z: {if true {{a?: int}}} & {a: 7}\n")
+  assert_false(present.is_bottom())
+  match plan_test_field(present, "z") {
+    Some(z) => assert_eq(plan_test_field(z, "a"), Some(Int(7N)))
+    _ => fail("expected optional struct witness")
+  }
+  let bad = eval_source("z: {if true {{a?: int}}} & {a: \"bad\"}\n")
+  assert_true(bad.is_bottom())
+  let absent = eval_source("z: {if true {{a?: int}}}\n")
+  assert_false(absent.is_bottom())
+  match plan_test_field(absent, "z") {
+    Some(z) =>
+      match z {
+        Struct(s) =>
+          match find_field_index(s.fields, Regular, "a") {
+            Some(i) => assert_true(s.fields[i].constraint == Optional)
+            None => ()
+          }
+        _ => fail("expected struct result for optional-only witness")
+      }
+    None => fail("expected z field for optional-only witness")
+  }
+  match plan_test_field(absent, "z") {
+    Some(z) =>
+      match plan_test_field(z, "a") {
+        Some(Int(_)) =>
+          fail("optional absence must not export a concrete field")
+        _ => ()
+      }
+    None => ()
+  }
+}
+
+///|
+test "batch4a r3 remediation f2 w3 multi instance and boundary forms" {
+  let multi = eval_source(
+    "u: {\n  a: {if true {{x?: int}}} & {x: 1}\n  b: {if false {{x?: int}}} & 2\n}\n",
+  )
+  assert_false(multi.is_bottom())
+  match plan_test_field(multi, "u") {
+    Some(u) => {
+      match plan_test_field(u, "a") {
+        Some(a) => assert_eq(plan_test_field(a, "x"), Some(Int(1N)))
+        None => fail("expected instance a")
+      }
+      assert_eq(plan_test_field(u, "b"), Some(Int(2N)))
+    }
+    None => fail("expected multi instance struct")
+  }
+  for
+    src in [
+      "z: {if true {{a?: 1, b?: 2}}} & [7]\n", "z: {if true {{{a?: 1}}}} & [7]\n",
+      "let t = {a?: int}\nz: {if true {t}} & [7]\n", "z: {for i in [1] {{a?: i}}} & 3\n",
+      "z: {if true {{(\"a\")?: int}}} & [7]\n", "z: {a?: int} & [1]\n", "z: {if true {{a?: int}, [7]}}\n",
+      "z: {if true {{a?: int}}} & {[7]}\n", "z: {if true {{a?: int, ...}}} & [1]\n",
+      "z: {if true {{let t = int, a?: t}}} & [1]\n", "z: {if true {{a?: int}}} & 2\n",
+      "z: {if true {{(\"a\")?: 1}}} & [1]\n", "z: {if true {a: *1 | int}} & [1]\n",
+      "z: {if true {a!: 1}} & [1]\n", "z: {if true {a?: 1, ...}} & [1]\n", "z: {if true {[string]: int}} & [1]\n",
+      "z: [1] & {if true {{a?: int}}}\n", "z: {if true {{a?: int}}} & \"ok\"\n",
+      "z: {a?: int} & {[1]}\n",
+    ] {
+    let v = eval_source(src)
+    assert_true(v.is_bottom())
+  }
+  for
+    src in [
+      "z: {if true {a?: int}} & [1]\n", "z: {if true {a?: int}} & 2\n", "z: {if true {if true {a?: int}}} & [1]\n",
+      "z: {if true {{if false {x: 1}}}} & [1]\n", "z: {if true {{if true {a?: 1}}}} & [1]\n",
+      "z: {a?: int, [1]} & [1]\n", "z: {if true {{a?: int, [1]}}} & [1]\n", "z: {a?: int, 2} & 2\n",
+      "z: {a?: int, if false {b: 1}} & [1]\n", "z: {a?: int, if true {[1]}} & [1]\n",
+      "z: {a?: int, _} & [1]\n", "z: {if false {{a?: int}}} & [1]\n", "z: {..., [2]} & [2]\n",
+      "z: {..., 2} & 2\n", "z: {if true {_h: 1}} & [1]\n", "z: {if true {#D: 1}} & [1]\n",
+      "z: {if true {let x = 1, [x]}} & [1]\n", "z: {if true {[string]: int, [1]}} & [1]\n",
+      "z: {if true {[string]: int, if false {a: 1}}} & [1]\n", "z: {a?: int, if true {b?: 2}} & [2]\n",
+      "z: {if true {{a?: 1, 2}}} & 2\n", "z: {a?: 1, _} & 2\n",
+    ] {
+    let v = eval_source(src)
+    assert_false(v.is_bottom())
+  }
+  let promoted = eval_source("z: {if true {let x = 1, a?: x}}\n")
+  assert_false(promoted.is_bottom())
+  match plan_test_field(promoted, "z") {
+    Some(zv) => assert_eq(plan_test_field(zv, "a"), Some(Int(1N)))
+    None => fail("expected promoted optional field struct")
+  }
+}
+
+///|
+test "batch4a r3 remediation f2 w4 embed expansion state propagation" {
+  let failure = Bottom([CueError::new(ValueConflict, "embed failure witness")])
+  assert_eq(
+    contribution_shape_tag(
+      merge_embed_expansion(ContributionNoContribution, EmbedWaiting),
+    ),
+    "pending",
+  )
+  assert_eq(
+    contribution_shape_tag(
+      merge_embed_expansion(ContributionNoContribution, EmbedNeedChoice),
+    ),
+    "pending",
+  )
+  match
+    merge_embed_expansion(ContributionNoContribution, EmbedFailed(failure)) {
+    ContributionFailed(v) => assert_true(v.is_bottom())
+    _ => fail("failed embed must propagate")
+  }
+  assert_eq(
+    contribution_shape_tag(
+      merge_embed_expansion(
+        ContributionNoContribution,
+        EmbedExpanded(false, ContributionTransparentList),
+      ),
+    ),
+    "list",
+  )
+  assert_eq(
+    contribution_shape_tag(
+      merge_embed_expansion(ContributionScalarContribution, EmbedNoContribution),
+    ),
+    "scalar",
+  )
+  match
+    combine_embed_expansion(
+      EmbedWaiting,
+      EmbedExpanded(false, ContributionTransparentList),
+    ) {
+    EmbedWaiting => ()
+    _ => fail("combined waiting must remain waiting")
+  }
+  match
+    combine_embed_expansion(
+      EmbedNeedChoice,
+      EmbedExpanded(false, ContributionTransparentList),
+    ) {
+    EmbedNeedChoice => ()
+    _ => fail("combined need-choice must remain need-choice")
+  }
+  match
+    combine_embed_expansion(
+      EmbedFailed(failure),
+      EmbedExpanded(false, ContributionTransparentList),
+    ) {
+    EmbedFailed(_) => ()
+    _ => fail("combined failed must remain failed")
+  }
+  let facts = collect_struct_boundary_facts(
+    r3_f2_decls("{a?: int}"),
+    StructExpression,
+  )
+  assert_eq(
+    contribution_shape_tag(finalize_struct_boundary(facts, ContributionPending)),
+    "pending",
+  )
+  match finalize_struct_boundary(facts, ContributionFailed(failure)) {
+    ContributionFailed(_) => ()
+    _ => fail("finalize must preserve failure")
+  }
+}
+
+///|
+test "batch4a r3 remediation f3 w1 operand boundaries and admission" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = ev.new_scope(None)
+  let boundary_of = fn(src : String) {
+    plan_expr_result_boundary(scope, @syntax.parse_expr(src).unwrap())
+  }
+  assert_eq(r3_operand_boundary_tag(boundary_of("and([[5]])")), "builtin_and")
+  assert_eq(r3_operand_boundary_tag(boundary_of("(and([[5]]))")), "builtin_and")
+  assert_eq(
+    r3_operand_boundary_tag(boundary_of("((and([[5]])))")),
+    "builtin_and",
+  )
+  assert_eq(r3_operand_boundary_tag(boundary_of("or([[5]])")), "ordinary")
+  assert_eq(
+    r3_operand_boundary_tag(boundary_of("and([[5]]) & [5]")),
+    "ordinary",
+  )
+  assert_eq(r3_operand_boundary_tag(boundary_of("{and([[5]])}")), "ordinary")
+  assert_eq(r3_operand_boundary_tag(boundary_of("t")), "ordinary")
+  let shadow = ev.new_scope(None)
+  shadow.lets.push({
+    name: "and",
+    expr: @syntax.parse_expr("[5]").unwrap(),
+    decl_scope: shadow,
+    state: Unstarted,
+  })
+  assert_eq(
+    r3_operand_boundary_tag(
+      plan_expr_result_boundary(
+        shadow,
+        @syntax.parse_expr("and([[5]])").unwrap(),
+      ),
+    ),
+    "ordinary",
+  )
+  match
+    ev.plan_operand_with_boundary(
+      scope,
+      @syntax.parse_expr("and([[5]])").unwrap(),
+      [],
+      Map([]),
+    ) {
+    Ok(Some(op)) =>
+      assert_eq(r3_operand_boundary_tag(op.boundary), "builtin_and")
+    _ => fail("expected planned builtin and operand")
+  }
+  let let_scope = ev.new_scope(None)
+  let_scope.lets.push({
+    name: "t",
+    expr: @syntax.parse_expr("and([[5]])").unwrap(),
+    decl_scope: let_scope,
+    state: Unstarted,
+  })
+  match
+    ev.plan_operand_with_boundary(
+      let_scope,
+      @syntax.parse_expr("t").unwrap(),
+      [],
+      Map([]),
+    ) {
+    Ok(Some(op)) => assert_eq(r3_operand_boundary_tag(op.boundary), "ordinary")
+    _ => fail("expected planned let binding operand")
+  }
+  let field_scope = b46_struct_scope(ev, "{\n  t: and([[5]])\n}")
+  match
+    ev.plan_operand_with_boundary(
+      field_scope,
+      @syntax.parse_expr("t").unwrap(),
+      [],
+      Map([]),
+    ) {
+    Ok(Some(op)) => assert_eq(r3_operand_boundary_tag(op.boundary), "ordinary")
+    _ => fail("expected planned field binding operand")
+  }
+  let pid = round5_plan_expr(ev, scope, "[5]")
+  let builtin_op : PlannedOperand = {
+    term: pid,
+    boundary: BoundaryBuiltinAnd,
+    span: None,
+  }
+  for
+    demand in [
+      OperandConstraint,
+      OperandFinalValue,
+      OperandEmbed,
+      OperandFieldBinding,
+      OperandLetBinding,
+    ] {
+    match ev.admit_planned_operand(builtin_op, demand) {
+      OperandReady(id) => assert_eq(id, pid)
+      _ => fail("builtin and must be admitted for constraint-like demand")
+    }
+  }
+  for
+    demand in [
+      OperandSelector,
+      OperandIndex,
+      OperandSlice,
+      OperandIteration,
+      OperandBuiltinListArgument,
+    ] {
+    match ev.admit_planned_operand(builtin_op, demand) {
+      OperandFailed(v) => assert_true(v.is_bottom())
+      _ => fail("builtin and must be rejected for consumer demand")
+    }
+  }
+  let ordinary_op : PlannedOperand = {
+    term: pid,
+    boundary: BoundaryOrdinary,
+    span: None,
+  }
+  for
+    demand in [
+      OperandConstraint,
+      OperandFinalValue,
+      OperandEmbed,
+      OperandFieldBinding,
+      OperandLetBinding,
+      OperandSelector,
+      OperandIndex,
+      OperandSlice,
+      OperandIteration,
+      OperandBuiltinListArgument,
+    ] {
+    match ev.admit_planned_operand(ordinary_op, demand) {
+      OperandReady(id) => assert_eq(id, pid)
+      _ => fail("ordinary operand must be ready for every demand")
+    }
+  }
+}
+
+///|
+test "batch4a r3 remediation f3 w2 consumption matrix" {
+  let cases : Array[(String, String, Bool, Value)] = [
+    ("S1", "and([[5]])", false, Int(5N)),
+    ("S2", "and([[5], [5]])", false, Int(5N)),
+    ("S3", "and([[5], [int]])", false, Int(5N)),
+    ("S4", "and([[5], [...]])", false, Int(5N)),
+    ("S5", "and([[1,2], [int,int]])", false, Int(1N)),
+    ("S6", "and([s.r, s.r])", true, Int(5N)),
+    ("S7", "and([s.r, [...]])", true, Int(5N)),
+  ]
+  for item in cases {
+    let (_, src_expr, uses_s, first) = item
+    let final_cue = r3_f3_wrap(uses_s, "  z: \{src_expr}")
+    let final_v = eval_source(final_cue)
+    assert_false(final_v.is_bottom())
+    match r3_f3_get_z(final_v, uses_s) {
+      Some(List(l)) => {
+        assert_true(l.elems.length() > 0)
+        assert_eq(l.elems[0], first)
+      }
+      _ => fail("expected final export list")
+    }
+    for
+      body in [
+        "  z: \{src_expr}[0]",
+        "  z: (\{src_expr})[0]",
+        "  z: \{src_expr}[:]",
+        "  z: [for v in \{src_expr} {v}]",
+        "  z: and(\{src_expr})",
+        "  z: or(\{src_expr})",
+      ] {
+      let v = eval_source(r3_f3_wrap(uses_s, body))
+      assert_true(v.is_bottom())
+      assert_true(collect_errors(v).any(fn(e) { e.kind == Incomplete }))
+    }
+    let dyn_cue = if uses_s {
+      "s: {\n  r: [5]\n  i: 0\n  z: \{src_expr}[i]\n}\n"
+    } else {
+      "i: 0\nz: \{src_expr}[i]\n"
+    }
+    let dyn_v = eval_source(dyn_cue)
+    assert_true(dyn_v.is_bottom())
+    assert_true(collect_errors(dyn_v).any(fn(e) { e.kind == Incomplete }))
+    let embed_body = "  z: {" + "\{src_expr}" + "}[0]"
+    for
+      spec in [
+        ("  t: \{src_expr}\n  z: t[0]", first),
+        ("  z: (\{src_expr} & [...])[0]", first),
+        (embed_body, first),
+      ] {
+      let (body, expected) = spec
+      let v = eval_source(r3_f3_wrap(uses_s, body))
+      assert_false(v.is_bottom())
+      match r3_f3_get_z(v, uses_s) {
+        Some(got) => assert_eq(got, expected)
+        None => fail("expected bound or embedded consumer value")
+      }
+    }
+    if !uses_s {
+      let let_body = "let t = \{src_expr}\nz: t[0]"
+      let v = eval_source(let_body)
+      assert_false(v.is_bottom())
+      match plan_test_field(v, "z") {
+        Some(got) => assert_eq(got, first)
+        None => fail("expected let bound consumer value")
+      }
+    } else {
+      let let_cue = "let t = \{src_expr}\ns: {\n  r: [5]\n  z: t[0]\n}\n"
+      let v = eval_source(let_cue)
+      assert_false(v.is_bottom())
+      match r3_f3_get_z(v, true) {
+        Some(got) => assert_eq(got, first)
+        None => fail("expected nested let bound consumer value")
+      }
+    }
+  }
+  let err_top = collect_errors(eval_source("z: and([[5]])[0]\n"))
+  assert_true(err_top.length() > 0 && err_top[0].path == ["z"])
+  let err_nested = collect_errors(
+    eval_source("s: {\n  r: [5]\n  z: and([s.r, s.r])[0]\n}\n"),
+  )
+  assert_true(err_nested.length() > 0 && err_nested[0].path == ["s", "z"])
+  let outer_err = collect_errors(eval_source("z: and(and([[5]]))\n"))
+  assert_true(outer_err.length() > 0 && outer_err[0].path == ["z"])
+  let sel_err = collect_errors(eval_source("z: and([{x: 5}]).x\n"))
+  assert_true(sel_err.length() > 0 && sel_err[0].kind == Incomplete)
+  assert_true(sel_err[0].path == ["z"])
+  let sel_paren_err = collect_errors(eval_source("z: (and([{x: 5}])).x\n"))
+  assert_true(sel_paren_err.length() > 0 && sel_paren_err[0].kind == Incomplete)
+  assert_true(sel_paren_err[0].path == ["z"])
+  let sel_file = @syntax.parse_file("z: and([{x: 5}]).x\n").unwrap()
+  let sel_sess = SchemaSession::from_file(sel_file, EvalConfig::default())
+  let plan_errs = collect_errors(sel_sess.resolve_for_concrete())
+  assert_true(plan_errs.length() > 0 && plan_errs[0].kind == Incomplete)
+  assert_true(plan_errs[0].path == ["z"])
+}
+
+///|
+test "batch4a r3 remediation f3 w3 original plan fidelity" {
+  let src = "s: {\n  raw: {n: *4 | int, total: n * 7}\n  a: and([s.raw, {n: 9}])\n  b: and([s.raw, {n: 11}])\n}\n"
+  let v = eval_source(src)
+  assert_false(v.is_bottom())
+  match plan_test_field(v, "s") {
+    Some(s) => {
+      let raw = match plan_test_field(s, "raw") {
+        Some(x) => x
+        None => fail("expected raw")
+      }
+      assert_eq(plan_test_field(raw, "n"), Some(Int(4N)))
+      assert_eq(plan_test_field(raw, "total"), Some(Int(28N)))
+      let a = match plan_test_field(s, "a") {
+        Some(x) => x
+        None => fail("expected a")
+      }
+      assert_eq(plan_test_field(a, "n"), Some(Int(9N)))
+      assert_eq(plan_test_field(a, "total"), Some(Int(63N)))
+      let b = match plan_test_field(s, "b") {
+        Some(x) => x
+        None => fail("expected b")
+      }
+      assert_eq(plan_test_field(b, "n"), Some(Int(11N)))
+      assert_eq(plan_test_field(b, "total"), Some(Int(77N)))
+    }
+    None => fail("expected s")
+  }
+  let ok = eval_source(
+    "s: {\n  raw: {n: *4 | int, total: n * 7}\n  a: and([s.raw, {n: 9}])\n  c: a & {total: 63}\n}\n",
+  )
+  assert_false(ok.is_bottom())
+  let bad = eval_source(
+    "s: {\n  raw: {n: *4 | int, total: n * 7}\n  a: and([s.raw, {n: 9}])\n  c: a & {total: 64}\n}\n",
+  )
+  assert_true(bad.is_bottom())
+}
+
+///|
+test "batch4a r3 remediation f3 w4 cache isolation budget and recovery" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let direct = batch4a_eval_toplevel(ev, "u: {\n  z: and([[5]])[0]\n}\n")
+  assert_true(direct.is_bottom())
+  let direct_errs = collect_errors(direct)
+  if !direct_errs.any(fn(e) { e.kind == Incomplete }) {
+    let tag = if direct_errs.is_empty() {
+      "none"
+    } else {
+      plan_error_kind_tag(direct_errs[0].kind) +
+      ":" +
+      direct_errs[0].message +
+      ":" +
+      direct_errs[0].format_path()
+    }
+    fail("direct error kind: " + tag)
+  }
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  let field = batch4a_eval_toplevel(ev, "u: {\n  t: and([[5]])\n  z: t[0]\n}\n")
+  assert_false(field.is_bottom())
+  assert_eq(plan_test_field(field, "z"), Some(Int(5N)))
+  let direct_again = batch4a_eval_toplevel(ev, "u: {\n  z: and([[5]])[0]\n}\n")
+  assert_true(direct_again.is_bottom())
+  let conjunction = batch4a_eval_toplevel(
+    ev, "u: {\n  z: (and([[5]]) & [5])[0]\n}\n",
+  )
+  assert_false(conjunction.is_bottom())
+  assert_eq(plan_test_field(conjunction, "z"), Some(Int(5N)))
+  assert_eq(ev.budget.current_depth(), 0)
+  let ev_swap = Evaluator::new_with_config(EvalConfig::default())
+  let conj_first = batch4a_eval_toplevel(
+    ev_swap, "u: {\n  z: (and([[5]]) & [5])[0]\n}\n",
+  )
+  assert_false(conj_first.is_bottom())
+  let bad_second = batch4a_eval_toplevel(
+    ev_swap, "u: {\n  z: and([[5]])[0]\n}\n",
+  )
+  assert_true(bad_second.is_bottom())
+  let field_third = batch4a_eval_toplevel(
+    ev_swap, "u: {\n  t: and([[5]])\n  z: t[0]\n}\n",
+  )
+  assert_false(field_third.is_bottom())
+  let ev_cold = Evaluator::new_with_config(EvalConfig::default())
+  let first_final = batch4a_eval_toplevel(ev_cold, "u: {\n  z: and([[5]])\n}\n")
+  assert_false(first_final.is_bottom())
+  match plan_test_field(first_final, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(5N)])
+    _ => fail("expected cold final list")
+  }
+  let second_final = batch4a_eval_toplevel(
+    ev_cold, "u: {\n  z: and([[5]])\n}\n",
+  )
+  assert_false(second_final.is_bottom())
+  let cold_reject = batch4a_eval_toplevel(
+    ev_cold, "u: {\n  z: and([[5]])[0]\n}\n",
+  )
+  assert_true(cold_reject.is_bottom())
+  let low_steps : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
+  let low = eval_source("z: and([[5]])[0]\n", limits=low_steps)
+  assert_true(low.is_bottom())
+  assert_true(collect_errors(low).any(fn(e) { e.kind == ResourceLimit }))
+  let low_depth : EvalLimits = { ..EvalLimits::default(), max_depth: 2, }
+  let low_d = eval_source(
+    "s: {\n  raw: [{x: *3 | int, y: x + 5}]\n  z: [for p in (s.raw | s.raw) {p}] & [{x: 9}]\n}\n",
+    limits=low_depth,
+  )
+  assert_true(low_d.is_bottom())
+  let low_branch : EvalLimits = {
+    ..EvalLimits::default(),
+    max_disjunction_branches: 1,
+  }
+  let low_b = eval_source(
+    "s: {\n  raw: [{x: *3 | int, y: x + 5}]\n  z: [for p in (s.raw | s.raw) {p}] & [{x: 9}]\n}\n",
+    limits=low_branch,
+  )
+  assert_true(low_b.is_bottom())
+  let recovered = batch4a_eval_toplevel(ev_swap, "u: {\n  w: [1]\n}\n")
+  assert_false(recovered.is_bottom())
+  assert_eq(ev_swap.budget.current_depth(), 0)
+  assert_true(ev_swap.budget.matcher_fatal_trap is None)
+  let recompute = eval_source(
+    "s: {\n  raw: [{n: *4 | int, total: n * 7}]\n  a: [for p in (s.raw | s.raw) {p}] & [{n: 9}]\n  b: [for p in (s.raw | s.raw) {p}] & [{n: 11}]\n}\n",
+  )
+  assert_false(recompute.is_bottom())
+  match plan_test_field(recompute, "s") {
+    Some(s) => {
+      let raw = match plan_test_field(s, "raw") {
+        Some(x) => x
+        None => fail("expected recompute raw")
+      }
+      match raw {
+        List(l) =>
+          match l.elems {
+            [item] => {
+              assert_eq(plan_test_field(item, "n"), Some(Int(4N)))
+              assert_eq(plan_test_field(item, "total"), Some(Int(28N)))
+            }
+            _ => fail("expected one recompute raw item")
+          }
+        _ => fail("expected recompute raw list")
+      }
+      let a = match plan_test_field(s, "a") {
+        Some(x) => x
+        None => fail("expected recompute a")
+      }
+      match a {
+        List(l) =>
+          match l.elems {
+            [item] => {
+              assert_eq(plan_test_field(item, "n"), Some(Int(9N)))
+              assert_eq(plan_test_field(item, "total"), Some(Int(63N)))
+            }
+            _ => fail("expected one recompute a item")
+          }
+        _ => fail("expected recompute a list")
+      }
+      let b = match plan_test_field(s, "b") {
+        Some(x) => x
+        None => fail("expected recompute b")
+      }
+      match b {
+        List(l) =>
+          match l.elems {
+            [item] => {
+              assert_eq(plan_test_field(item, "n"), Some(Int(11N)))
+              assert_eq(plan_test_field(item, "total"), Some(Int(77N)))
+            }
+            _ => fail("expected one recompute b item")
+          }
+        _ => fail("expected recompute b list")
+      }
+    }
+    None => fail("expected recompute s")
+  }
+  let shadow = eval_source("let and = [5]\nz: and[0]\n")
+  assert_false(shadow.is_bottom())
+  assert_eq(plan_test_field(shadow, "z"), Some(Int(5N)))
+}
+
+///|
+fn r3_r2_body_decls(src : String) -> Array[@syntax.Decl] raise {
+  match @syntax.parse_expr(src).unwrap() {
+    Struct(decls, _) => decls
+    _ => fail("expected struct expression")
+  }
+}
+
+///|
+fn r3_r2_body_analysis(
+  ev : Evaluator,
+  src : String,
+  body_key : String,
+  is_yield_body : Bool,
+  iter_names : Array[String],
+) -> BodyBindingAnalysis raise {
+  let base = ev.new_scope(None)
+  for name in iter_names {
+    base.iteration_bindings.push((name, body_key + ":iter:" + name))
+  }
+  let decls = r3_r2_body_decls(src)
+  let ctx = build_body_binding_context(decls, body_key, is_yield_body)
+  {
+    current: ctx,
+    parent_scope: base,
+    dep_cache: Map([]),
+    dep_visiting: Map([]),
+    presence_cache: Map([]),
+    presence_visiting: Map([]),
+    evidence_scope: None,
+    evidence_cache: Map([]),
+    evidence_visiting: Map([]),
+  }
+}
+
+///|
+fn r3_r2_dep_tag(dep : BindingDependency) -> String {
+  match dep {
+    Independent => "indep"
+    IterationDependent => "iter"
+    DependencyWaiting => "wait"
+    DependencyUnknown => "unknown"
+  }
+}
+
+///|
+fn r3_r2_presence_tag(p : OptionalPresenceEvidence) -> String {
+  match p {
+    OptionalAbsent => "absent"
+    OptionalPresent => "present"
+    OptionalRequiredPresent => "required"
+    OptionalPresenceWaiting => "wait"
+    OptionalPresenceUnknown => "unknown"
+  }
+}
+
+///|
+fn r3_r2_body_dep(
+  ev : Evaluator,
+  analysis : BodyBindingAnalysis,
+  name : String,
+) -> String raise {
+  let decl = match find_body_decl_by_name(analysis.current, name, Regular) {
+    Some(d) => d
+    None => fail("missing body decl: " + name)
+  }
+  match ev.classify_body_binding_dependency(analysis, decl.id, 0) {
+    Ok(dep) => r3_r2_dep_tag(dep)
+    Err(_) => fail("classification failed for " + name)
+  }
+}
+
+///|
+fn r3_r2_body_decisions_with_scope(
+  ev : Evaluator,
+  base : Scope,
+  src : String,
+  body_key : String,
+  is_yield : Bool,
+) -> Map[String, (String, String, String)] raise {
+  let decls = r3_r2_body_decls(src)
+  let ctx = build_body_binding_context(decls, body_key, is_yield)
+  let analysis : BodyBindingAnalysis = {
+    current: ctx,
+    parent_scope: base,
+    dep_cache: Map([]),
+    dep_visiting: Map([]),
+    presence_cache: Map([]),
+    presence_visiting: Map([]),
+    evidence_scope: None,
+    evidence_cache: Map([]),
+    evidence_visiting: Map([]),
+  }
+  let decisions = match
+    ev.compute_body_field_decisions(analysis, ctx, base, decls) {
+    Ok(d) => d
+    Err(_) => fail("compute_body_field_decisions failed")
+  }
+  let out : Map[String, (String, String, String)] = Map([])
+  for di, decl in decls {
+    match decl {
+      Field(labels, value, attrs, span) =>
+        if !labels.is_empty() {
+          let (first, _rhs) = desugar_chained_field(labels, value, attrs, span)
+          let name = match first.label {
+            Ident(n, _, _) => n
+            StringLit(n, _) => n
+            DynamicExpr(e, _) =>
+              match unwrap_plan_parens(e) {
+                String(n, _) => n
+                _ => "?"
+              }
+            DynamicInterp(_, _) | Pattern(_, _, _) => "?"
+          }
+          match decisions.get(di) {
+            Some(d) =>
+              out.set(
+                name,
+                (
+                  plan_constraint_tag(d.declared_constraint),
+                  plan_constraint_tag(d.effective_constraint),
+                  r3_r2_presence_tag(d.presence),
+                ),
+              )
+            None => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+fn r3_r2_body_decisions(
+  ev : Evaluator,
+  src : String,
+  body_key : String,
+  is_yield : Bool,
+  iter_names : Array[String],
+) -> Map[String, (String, String, String)] raise {
+  let base = ev.new_scope(None)
+  for name in iter_names {
+    base.iteration_bindings.push((name, body_key + ":iter:" + name))
+  }
+  r3_r2_body_decisions_with_scope(ev, base, src, body_key, is_yield)
+}
+
+///|
+fn r3_r2_field_constraint(v : Value, name : String) -> String? {
+  match v {
+    Struct(s) =>
+      match find_field_index(s.fields, Regular, name) {
+        Some(i) => Some(plan_constraint_tag(s.fields[i].constraint))
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn r3_r2_expect_decision(
+  m : Map[String, (String, String, String)],
+  name : String,
+  declared : String,
+  effective : String,
+  presence : String,
+  src : String,
+) -> Unit raise {
+  match m.get(name) {
+    Some(entry) => {
+      let (dc, ec, pr) = entry
+      if dc != declared || ec != effective || pr != presence {
+        fail(
+          "decision mismatch for " +
+          src +
+          " field " +
+          name +
+          ": " +
+          dc +
+          "/" +
+          ec +
+          "/" +
+          pr,
+        )
+      }
+    }
+    None => fail("missing decision for " + src + " field " + name)
+  }
+}
+
+///|
+fn r3_r2_assert_absent_optional(v : Value, name : String) -> Unit raise {
+  match r3_r2_field_constraint(v, name) {
+    Some(c) => assert_eq(c, plan_constraint_tag(Optional))
+    None => ()
+  }
+}
+
+///|
+fn r3_r2_assert_z_a(v : Value, expected : BigInt, src : String) -> Unit raise {
+  assert_false(v.is_bottom())
+  let z = match plan_test_field(v, "z") {
+    Some(z) => z
+    None => fail("missing z for " + src)
+  }
+  match plan_test_field(z, "a") {
+    Some(Int(n)) => assert_eq(n, expected)
+    _ => fail("missing concrete a for " + src)
+  }
+}
+
+///|
+test "batch4a r3 r2 f2 w1 binding identity and iteration dependency" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let src =
+    #|{
+    #|  let x = 2
+    #|  let y = i
+    #|  let z = i + 1
+    #|  let w = i - i + 2
+    #|  let s = {k: i}
+    #|  let q = y
+    #|  let chain = q
+    #|  let c1 = 2
+    #|  let c2 = c1
+    #|  let c3 = c2
+    #|  let shadow = {for i in [1] {i}}
+    #|  b?: 2
+    #|  let ref_field = b
+    #|}
+  let analysis = r3_r2_body_analysis(ev, src, "w1", true, ["i"])
+  assert_eq(r3_r2_body_dep(ev, analysis, "x"), "indep")
+  assert_eq(r3_r2_body_dep(ev, analysis, "y"), "iter")
+  assert_eq(r3_r2_body_dep(ev, analysis, "z"), "iter")
+  assert_eq(r3_r2_body_dep(ev, analysis, "w"), "iter")
+  assert_eq(r3_r2_body_dep(ev, analysis, "s"), "iter")
+  assert_eq(r3_r2_body_dep(ev, analysis, "q"), "iter")
+  assert_eq(r3_r2_body_dep(ev, analysis, "chain"), "iter")
+  assert_eq(r3_r2_body_dep(ev, analysis, "c1"), "indep")
+  assert_eq(r3_r2_body_dep(ev, analysis, "c2"), "indep")
+  assert_eq(r3_r2_body_dep(ev, analysis, "c3"), "indep")
+  assert_eq(r3_r2_body_dep(ev, analysis, "shadow"), "indep")
+  assert_eq(r3_r2_body_dep(ev, analysis, "ref_field"), "indep")
+  let shadow_analysis = r3_r2_body_analysis(
+    ev,
+    "{let i = 2, let x = i}",
+    "w1s",
+    true,
+    ["i"],
+  )
+  assert_eq(r3_r2_body_dep(ev, shadow_analysis, "i"), "indep")
+  assert_eq(r3_r2_body_dep(ev, shadow_analysis, "x"), "indep")
+  let cycle_analysis = r3_r2_body_analysis(
+    ev,
+    "{let a = b, let b = a}",
+    "w1c",
+    true,
+    [],
+  )
+  let ca = r3_r2_body_dep(ev, cycle_analysis, "a")
+  assert_true(ca == "unknown" || ca == "wait")
+}
+
+///|
+test "batch4a r3 r2 f2 w2 optional presence cross forms" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let opt = plan_constraint_tag(Optional)
+  let norm = plan_constraint_tag(Normal)
+  let present_srcs : Array[String] = [
+    "{let x = 2, a?: x}", "{let x = 2, a?: (x)}", "{let s = {k: 2}, a?: s.k}", "{let s = {k: 2}, a?: s[\"k\"]}",
+    "{let x = 2, a?: x & int}", "{let x = 2, a?: int & x}", "{let x = 2, a?: x | _|_}",
+    "{let x = 2, a?: x | x}", "{let x = 2, let y = x, a?: y}", "{let x = 2, (\"a\")?: x}",
+    "{b: 2, a?: b}", "{let x = 2, a?: x, b: x}",
+  ]
+  let mut i = 0
+  for src in present_srcs {
+    i += 1
+    let m = r3_r2_body_decisions(ev, src, "w2p\{i}", true, [])
+    r3_r2_expect_decision(m, "a", opt, norm, "present", src)
+  }
+  let absent_srcs : Array[String] = [
+    "{let x = 2, a?: x + 1}", "{let x = 2, a?: x * 2}", "{let x = 2, a?: x | 2}",
+    "{let x = [2], a?: x[0]}", "{let x = 2, a?: [x]}", "{let x = 2, a?: {v: x}}",
+    "{let x = 2, a?: 2}", "{b: 2, a?: b + 0}", "{let x = i, a?: x}", "{let x = i, (\"a\")?: x}",
+    "{(\"a\")?: 1}",
+  ]
+  let mut j = 0
+  for src in absent_srcs {
+    j += 1
+    let m = r3_r2_body_decisions(ev, src, "w2a\{j}", true, ["i"])
+    r3_r2_expect_decision(m, "a", opt, opt, "absent", src)
+  }
+  let hidden_m = r3_r2_body_decisions(ev, "{let x = 2, _h?: x}", "w2h", true, [])
+  r3_r2_expect_decision(hidden_m, "_h", opt, opt, "absent", "hidden optional")
+  let def_m = r3_r2_body_decisions(ev, "{let x = 2, #D?: x}", "w2d", true, [])
+  r3_r2_expect_decision(def_m, "#D", opt, opt, "absent", "def optional")
+  let outer = b46_struct_scope(ev, "{\n  let x = 2\n}")
+  let outer_m = r3_r2_body_decisions_with_scope(
+    ev, outer, "{a?: x}", "w2o", true,
+  )
+  r3_r2_expect_decision(
+    outer_m, "a", opt, opt, "absent", "outer lexical let direct",
+  )
+  let non_opt = r3_r2_body_decisions(ev, "{b: 2}", "w2n", true, [])
+  r3_r2_expect_decision(non_opt, "b", norm, norm, "present", "{b: 2}")
+  let promoted = eval_source("z: {if true {let x = 2, a?: x}}\n")
+  r3_r2_assert_z_a(promoted, 2N, "promoted plain")
+  match plan_test_field(promoted, "z") {
+    Some(z) => assert_eq(r3_r2_field_constraint(z, "a"), Some(norm))
+    None => fail("missing promoted z")
+  }
+  let export_cases : Array[String] = [
+    "z: {if true {let x = 2, a?: (x)}}\n", "z: {if true {let s = {k: 2}, a?: s.k}}\n",
+    "z: {if true {let s = {k: 2}, a?: s[\"k\"]}}\n", "z: {if true {let x = 2, a?: x & int}}\n",
+    "z: {if true {let x = 2, a?: int & x}}\n", "z: {if true {let x = 2, a?: x | _|_}}\n",
+    "z: {if true {let x = 2, let y = x, a?: y}}\n", "z: {if true {let x = 2, (\"a\")?: x}}\n",
+    "z: {if true {let x = 2, a?: x, b: x}}\n",
+  ]
+  for src in export_cases {
+    let v = eval_source(src)
+    r3_r2_assert_z_a(v, 2N, src)
+  }
+  let absent_export_cases : Array[String] = [
+    "z: {if true {let x = 2, a?: x + 1}}\n", "z: {if true {let x = [2], a?: x[0]}}\n",
+    "z: {if true {let x = 2, a?: [x]}}\n", "z: {if true {let x = 2, a?: {v: x}}}\n",
+    "z: {if true {let x = 2, a?: x | 2}}\n", "let x = 2\nz: {if true {a?: x}}\n",
+    "z: {let x = 2, if true {a?: x}}\n",
+  ]
+  for src in absent_export_cases {
+    let v = eval_source(src)
+    assert_false(v.is_bottom())
+    let z = match plan_test_field(v, "z") {
+      Some(z) => z
+      None => fail("missing z for " + src)
+    }
+    r3_r2_assert_absent_optional(z, "a")
+  }
+  let conflict = eval_source("z: {if true {let x = 2, a?: x}} & [1]\n")
+  assert_true(conflict.is_bottom())
+  let transparent = eval_source("z: {if true {let x = 2, a?: x + 1}} & [1]\n")
+  assert_false(transparent.is_bottom())
+  match plan_test_field(transparent, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("expected transparent list contribution")
+  }
+  let active_ok = eval_source("z: {if true {let x = 2, a?: x + 1}} & {a: 3}\n")
+  r3_r2_assert_z_a(active_ok, 3N, "external activation ok")
+  let active_bad = eval_source("z: {if true {let x = 2, a?: x + 1}} & {a: 4}\n")
+  assert_true(active_bad.is_bottom())
+  let dyn_lit = eval_source("z: {if true {(\"a\")?: 1}} & [1]\n")
+  assert_true(dyn_lit.is_bottom())
+  let dyn_lit_embed = eval_source("z: {if true {{(\"a\")?: 1, [1]}}} & [1]\n")
+  assert_true(dyn_lit_embed.is_bottom())
+  let hidden_ok = eval_source("z: {if true {let x = 1, _h?: x}} & [1]\n")
+  assert_false(hidden_ok.is_bottom())
+  match plan_test_field(hidden_ok, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("hidden optional must stay transparent list")
+  }
+  let def_ok = eval_source("z: {if true {let x = 1, #D?: x}} & [1]\n")
+  assert_false(def_ok.is_bottom())
+  match plan_test_field(def_ok, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("def optional must stay transparent list")
+  }
+}
+
+///|
+test "batch4a r3 r2 f2 w3 multi iteration and external activation" {
+  let multi_abs = eval_source("z: {for i in [3, 4] {let x = i, a?: x}}\n")
+  assert_false(multi_abs.is_bottom())
+  match plan_test_field(multi_abs, "z") {
+    Some(z) => r3_r2_assert_absent_optional(z, "a")
+    None => fail("missing multi absent z")
+  }
+  let multi_const = eval_source("z: {for i in [3, 4] {let x = 2, a?: x}}\n")
+  r3_r2_assert_z_a(multi_const, 2N, "multi const")
+  let meet_const_ok = eval_source(
+    "z: {for i in [3] {let x = 2, a?: x}} & {a: 2}\n",
+  )
+  r3_r2_assert_z_a(meet_const_ok, 2N, "meet const ok")
+  let meet_const_bad = eval_source(
+    "z: {for i in [3] {let x = 2, a?: x}} & {a: 3}\n",
+  )
+  assert_true(meet_const_bad.is_bottom())
+  let meet_iter_ok = eval_source(
+    "z: {for i in [3] {let x = i, a?: x}} & {a: 3}\n",
+  )
+  r3_r2_assert_z_a(meet_iter_ok, 3N, "meet iter ok")
+  let meet_iter_bad = eval_source(
+    "z: {for i in [3] {let x = i, a?: x}} & {a: 4}\n",
+  )
+  assert_true(meet_iter_bad.is_bottom())
+  let meet_iter_list = eval_source(
+    "z: {for i in [3] {let x = i, a?: x}} & [1]\n",
+  )
+  assert_false(meet_iter_list.is_bottom())
+  match plan_test_field(meet_iter_list, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(1N)])
+    _ => fail("expected list for absent optional")
+  }
+  let meet_const_list = eval_source(
+    "z: {for i in [3] {let x = 2, a?: x}} & [1]\n",
+  )
+  assert_true(meet_const_list.is_bottom())
+  let two_if_same = eval_source(
+    "z: {if true {let x = 2, a?: x}, if true {let y = 2, a?: y}}\n",
+  )
+  r3_r2_assert_z_a(two_if_same, 2N, "two if same")
+  let two_if_diff = eval_source(
+    "z: {if true {let x = 2, a?: x}, if true {let y = 3, a?: y}}\n",
+  )
+  assert_true(two_if_diff.is_bottom())
+  let outer_let = eval_source("let i = 2\nz: {if true {let y = i, a?: y}}\n")
+  r3_r2_assert_z_a(outer_let, 2N, "inner local outer let")
+  let for_outer_let = eval_source(
+    "let k = 2\nz: {for i in [3] {let y = k, a?: y}}\n",
+  )
+  r3_r2_assert_z_a(for_outer_let, 2N, "for inner local outer let")
+  let nested_if = eval_source("z: {if true {let x = 2, if true {a?: x}}}\n")
+  r3_r2_assert_z_a(nested_if, 2N, "nested if")
+  let nested_embed = eval_source("z: {if true {let x = 2, {a?: x}}}\n")
+  r3_r2_assert_z_a(nested_embed, 2N, "nested embed")
+}
+
+///|
+test "batch4a r3 r2 f2 w4 phase consistency and sibling recovery" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let opt = plan_constraint_tag(Optional)
+  let norm = plan_constraint_tag(Normal)
+  let bad = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x = 2, a?: x}} & [1]\n}\n",
+  )
+  assert_true(bad.is_bottom())
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  let good = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x = 2, a?: x, b?: x + 1, (\"c\")?: x}}\n}\n",
+  )
+  assert_false(good.is_bottom())
+  let z = match plan_test_field(good, "z") {
+    Some(z) => z
+    None => fail("missing z sibling witness")
+  }
+  assert_eq(plan_test_field(z, "a"), Some(Int(2N)))
+  assert_eq(r3_r2_field_constraint(z, "a"), Some(norm))
+  assert_eq(r3_r2_field_constraint(z, "b"), Some(opt))
+  assert_eq(plan_test_field(z, "c"), Some(Int(2N)))
+  assert_eq(r3_r2_field_constraint(z, "c"), Some(norm))
+  let low_steps : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
+  let low = eval_source("z: {if true {let x = 2, a?: x}}\n", limits=low_steps)
+  assert_true(low.is_bottom())
+  assert_true(collect_errors(low).any(fn(e) { e.kind == ResourceLimit }))
+  let after = eval_source("z: {if true {let x = 2, a?: x}}\n")
+  r3_r2_assert_z_a(after, 2N, "after low resource failure")
+  let sibling_failure = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x = 2, a?: x + 1}} & {a: 4}\n}\n",
+  )
+  assert_true(sibling_failure.is_bottom())
+  let recovered = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let y = 3, d?: y}}\n}\n",
+  )
+  assert_false(recovered.is_bottom())
+  let rz = match plan_test_field(recovered, "z") {
+    Some(rz) => rz
+    None => fail("missing recovered z")
+  }
+  assert_eq(plan_test_field(rz, "d"), Some(Int(3N)))
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+fn r3_r2_embed_desc(
+  ev : Evaluator,
+  view : PlanSourceView,
+  scope : Scope,
+  expr_src : String,
+) -> PlanEmbedSourceDesc raise {
+  let expr = @syntax.parse_expr(expr_src).unwrap()
+  match
+    ev.build_plan_embed_descriptor(
+      view,
+      scope,
+      scope,
+      expr,
+      [],
+      0,
+      0,
+      false,
+      true,
+      "r3_r2_src",
+      "r3_r2_spec",
+      "r3_r2_id",
+      None,
+      FieldValueDerived,
+      false,
+    ) {
+    Ok(d) => d
+    Err(_) => fail("descriptor build failed: " + expr_src)
+  }
+}
+
+///|
+fn r3_r2_boundary_error(v : Value?) -> Bool {
+  match v {
+    Some(err) =>
+      err.is_bottom() && collect_errors(err).any(fn(e) { e.kind == Incomplete })
+    None => false
+  }
+}
+
+///|
+fn r3_r2_recipe_boundary(d : PlanEmbedSourceDesc, idx : Int32) -> String raise {
+  match embed_desc_recipe_at(d, idx) {
+    Some(r) => r3_operand_boundary_tag(r.boundary)
+    None => fail("missing recipe at " + idx.to_string())
+  }
+}
+
+///|
+test "batch4a r3 r2 f3 w1 descriptor recipes preserve operand boundaries" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let view = r3_f1_view(ev, "r3_r2_w1")
+  let scope = ev.new_scope(None)
+  let d_and = r3_r2_embed_desc(ev, view, scope, "and([[5]])[0]")
+  assert_eq(d_and.path.length(), 1)
+  match d_and.path[0] {
+    PlanEmbedPathIndex(0) => ()
+    _ => fail("and projection path must index zero")
+  }
+  assert_eq(d_and.recipes.length(), 1)
+  assert_eq(r3_r2_recipe_boundary(d_and, 0), "builtin_and")
+  match embed_desc_recipe_at(d_and, 0) {
+    Some(r) => {
+      assert_eq(plan_operand_demand_tag(r.demand), "index")
+      assert_true(
+        r3_r2_boundary_error(
+          plan_operand_boundary_error(r.boundary, r.demand, r.span),
+        ),
+      )
+      match r.original_operand {
+        Call(_, _, _) => ()
+        _ => fail("builtin and recipe must keep original call operand")
+      }
+    }
+    None => fail("missing and recipe")
+  }
+  let d_paren = r3_r2_embed_desc(ev, view, scope, "(and([[5]]))[0]")
+  assert_eq(r3_r2_recipe_boundary(d_paren, 0), "builtin_and")
+  match embed_desc_recipe_at(d_paren, 0) {
+    Some(r) =>
+      assert_true(
+        r3_r2_boundary_error(
+          plan_operand_boundary_error(r.boundary, r.demand, r.span),
+        ),
+      )
+    None => fail("missing parenthesized recipe")
+  }
+  let d_struct = r3_r2_embed_desc(ev, view, scope, "{and([[5]])}[0]")
+  assert_eq(d_struct.path.length(), 1)
+  assert_eq(r3_r2_recipe_boundary(d_struct, 0), "ordinary")
+  match embed_desc_recipe_at(d_struct, 0) {
+    Some(r) => {
+      assert_true(
+        !r3_r2_boundary_error(
+          plan_operand_boundary_error(r.boundary, r.demand, r.span),
+        ),
+      )
+      match r.original_operand {
+        Struct(_, _) => ()
+        _ => fail("struct projection recipe must keep struct operand")
+      }
+    }
+    None => fail("missing struct recipe")
+  }
+  let let_scope = b46_struct_scope(ev, "{\n  let t = and([[5]])\n}")
+  let d_let = r3_r2_embed_desc(ev, view, let_scope, "t[0]")
+  assert_eq(d_let.path.length(), 1)
+  assert_eq(r3_r2_recipe_boundary(d_let, 0), "ordinary")
+  match embed_desc_recipe_at(d_let, 0) {
+    Some(r) => {
+      assert_true(
+        !r3_r2_boundary_error(
+          plan_operand_boundary_error(r.boundary, r.demand, r.span),
+        ),
+      )
+      match r.original_operand {
+        Ident(_, _, _) => ()
+        _ => fail("let projection recipe must keep let reference operand")
+      }
+    }
+    None => fail("missing let recipe")
+  }
+  let d_multi = r3_r2_embed_desc(ev, view, scope, "and([[[5]]])[0][0]")
+  assert_eq(d_multi.path.length(), 2)
+  assert_eq(d_multi.recipes.length(), 2)
+  assert_eq(r3_r2_recipe_boundary(d_multi, 0), "builtin_and")
+  assert_eq(r3_r2_recipe_boundary(d_multi, 1), "ordinary")
+  match embed_desc_recipe_at(d_multi, 0) {
+    Some(r) =>
+      assert_true(
+        r3_r2_boundary_error(
+          plan_operand_boundary_error(r.boundary, r.demand, r.span),
+        ),
+      )
+    None => fail("missing first multi recipe")
+  }
+  match embed_desc_recipe_at(d_multi, 1) {
+    Some(r) =>
+      assert_true(
+        !r3_r2_boundary_error(
+          plan_operand_boundary_error(r.boundary, r.demand, r.span),
+        ),
+      )
+    None => fail("missing second multi recipe")
+  }
+  match d_multi.path[0] {
+    PlanEmbedPathIndex(0) => ()
+    _ => fail("first multi path must be index zero")
+  }
+  match d_multi.path[1] {
+    PlanEmbedPathIndex(0) => ()
+    _ => fail("second multi path must be index zero")
+  }
+  let shadow_scope = b46_struct_scope(ev, "{\n  let and = [[5]]\n}")
+  let d_shadow = r3_r2_embed_desc(ev, view, shadow_scope, "and([[5]])[0]")
+  assert_eq(r3_r2_recipe_boundary(d_shadow, 0), "ordinary")
+  assert_true(
+    plan_embed_source_signature_line(d_and) !=
+    plan_embed_source_signature_line(d_shadow),
+  )
+  assert_true(plan_embed_choice_key(d_and) != plan_embed_choice_key(d_shadow))
+  let operand = @syntax.parse_expr("and([[5]])").unwrap()
+  let recipe_builtin : EmbedOperandRecipe = {
+    original_operand: operand,
+    boundary: BoundaryBuiltinAnd,
+    demand: OperandIndex,
+    span: None,
+  }
+  let recipe_ordinary : EmbedOperandRecipe = {
+    original_operand: operand,
+    boundary: BoundaryOrdinary,
+    demand: OperandIndex,
+    span: None,
+  }
+  let proj_builtin : PlanListProjectionRef = {
+    root: operand,
+    steps: [],
+    parent_depth: 0,
+    path: [PlanEmbedPathIndex(0)],
+    recipes: [Some(recipe_builtin)],
+    elem_index: 0,
+    owner_pkg: 0,
+    under_closed: false,
+    identity: "r3_r2_id",
+  }
+  let proj_ordinary : PlanListProjectionRef = {
+    root: operand,
+    steps: [],
+    parent_depth: 0,
+    path: [PlanEmbedPathIndex(0)],
+    recipes: [Some(recipe_ordinary)],
+    elem_index: 0,
+    owner_pkg: 0,
+    under_closed: false,
+    identity: "r3_r2_id",
+  }
+  assert_true(
+    plan_list_projection_ref_key(proj_builtin) !=
+    plan_list_projection_ref_key(proj_ordinary),
+  )
+}
+
+///|
+fn r3_r2_assert_z_value(
+  v : Value,
+  expected : BigInt,
+  uses_s : Bool,
+  src : String,
+) -> Unit raise {
+  assert_false(v.is_bottom())
+  match r3_f3_get_z(v, uses_s) {
+    Some(got) => assert_eq(got, Int(expected))
+    None => fail("missing z value for " + src)
+  }
+}
+
+///|
+fn r3_r2_assert_incomplete(
+  v : Value,
+  path : Array[String],
+  src : String,
+) -> Unit raise {
+  assert_true(v.is_bottom())
+  let errs = collect_errors(v)
+  if !errs.any(fn(e) { e.kind == Incomplete }) {
+    fail("expected incomplete error for " + src)
+  }
+  if !path.is_empty() {
+    if !errs.any(fn(e) { e.kind == Incomplete && e.path == path }) {
+      fail("expected incomplete error path for " + src)
+    }
+  }
+}
+
+///|
+test "batch4a r3 r2 f3 w2 active view choice and fallback consistency" {
+  let accept_cases : Array[(String, Bool)] = [
+    ("z: {and([[5]])}[0]\n", false),
+    ("z: {let t = and([[5]]), t[0]}\n", false),
+    ("z: {if true {let t = and([[5]]), t[0]}}\n", false),
+    ("z: {(and([[5]]) & _)[0]}\n", false),
+    ("z: {or([[5]])[0]}\n", false),
+    ("z: {({and([[[5]]])}[0])[0]}\n", false),
+    ("let t = and([[5]])\nz: {t[0]}\n", false),
+    ("let t = and([[5]])\nz: {if true {t[0]}}\n", false),
+    ("z: {if true {if true {let t = and([[5]]), t[0]}}}\n", false),
+    ("z: (and([[5]])[0] | 5)\n", false),
+    ("s: {\n  r: [5]\n  t: and([s.r])\n  z: {t[0]}\n}\n", true),
+    ("s: {\n  r: [5]\n  z: {s.r[0]}\n}\n", true),
+    ("s: {\n  r: [5]\n  a: and([s.r])\n  z: a[0]\n}\n", true),
+  ]
+  for spec in accept_cases {
+    let (src, uses_s) = spec
+    let v = eval_source(src)
+    r3_r2_assert_z_value(v, 5N, uses_s, src)
+  }
+  let nested_and = eval_source("z: {and([[[5]]]) & _}\n")
+  assert_false(nested_and.is_bottom())
+  match plan_test_field(nested_and, "z") {
+    Some(List(outer)) =>
+      match outer.elems {
+        [List(inner)] => assert_eq(inner.elems, [Int(5N)])
+        _ => fail("expected nested final list")
+      }
+    _ => fail("expected nested final list value")
+  }
+  let empty_if = eval_source("z: {if false {and([[5]])[0]}}\n")
+  assert_false(empty_if.is_bottom())
+  match plan_test_field(empty_if, "z") {
+    Some(Struct(s)) => assert_eq(s.fields.length(), 0)
+    _ => fail("expected empty struct for false comprehension")
+  }
+  let false_let = eval_source("z: {if false {let t = and([[5]]), t[0]}}\n")
+  assert_false(false_let.is_bottom())
+  let choice_ok = eval_source("z: {and([[5]])[0]} | {x: 1}\n")
+  assert_false(choice_ok.is_bottom())
+  match plan_test_field(choice_ok, "z") {
+    Some(z) => assert_eq(plan_test_field(z, "x"), Some(Int(1N)))
+    None => fail("missing choice z")
+  }
+  let reject_cases : Array[(String, Array[String])] = [
+    ("z: {and([[5]])[0]}\n", ["z"]),
+    ("z: {if true {and([[5]])[0]}}\n", ["z"]),
+    ("z: {(and([[5]]))[0]}\n", ["z"]),
+    ("z: {and([[5],[5]])[0]}\n", ["z"]),
+    ("z: {and([{x:5}]).x}\n", ["z"]),
+    ("z: {if true {and([{x:5}]).x}}\n", ["z"]),
+    ("z: {and([{x:5}])[\"x\"]}\n", ["z"]),
+    ("z: {and([[{key:4}]])[0]}\n", ["z"]),
+    ("z: {and([[5]])[0]} & 5\n", ["z"]),
+    ("let t = and([[5]])[0]\nz: {t}\n", []),
+    ("z: {and([[[5]]])[0][0]}\n", ["z"]),
+    ("z: {if true {if true {and([[5]])[0]}}}\n", ["z"]),
+    ("z: (and([[5]])[0] | and([[5]])[0])\n", ["z"]),
+    ("s: {\n  r: [5]\n  z: and([s.r])[0]\n}\n", ["s", "z"]),
+    ("s: {\n  r: [5]\n  z: {and([s.r])[0]}\n}\n", ["s", "z"]),
+    ("i: 0\nz: {and([[5]])[i]}\n", ["z"]),
+  ]
+  for spec in reject_cases {
+    let (src, path) = spec
+    r3_r2_assert_incomplete(eval_source(src), path, src)
+  }
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let view = r3_f1_view(ev, "r3_r2_w2")
+  let scope = ev.new_scope(None)
+  let d_and = r3_r2_embed_desc(ev, view, scope, "and([[5]])[0]")
+  match ev.eval_embed_descriptor_fallback_value(view, scope, d_and) {
+    Ok(PlanEmbedResFailed(v)) =>
+      assert_true(collect_errors(v).any(fn(e) { e.kind == Incomplete }))
+    Ok(_) => fail("fallback builtin-and descriptor must fail")
+    Err(_) => fail("fallback builtin-and descriptor returned resource error")
+  }
+  let d_struct = r3_r2_embed_desc(ev, view, scope, "{and([[5]])}[0]")
+  match ev.eval_embed_descriptor_fallback_value(view, scope, d_struct) {
+    Ok(PlanEmbedResScalar(v)) => assert_eq(v, Int(5N))
+    Ok(_) => fail("fallback struct descriptor must resolve scalar")
+    Err(_) => fail("fallback struct descriptor returned resource error")
+  }
+  let let_scope = b46_struct_scope(ev, "{\n  let t = and([[5]])\n}")
+  let d_let = r3_r2_embed_desc(ev, view, let_scope, "t[0]")
+  match ev.eval_embed_descriptor_fallback_value(view, let_scope, d_let) {
+    Ok(PlanEmbedResScalar(v)) => assert_eq(v, Int(5N))
+    Ok(_) => fail("fallback let descriptor must resolve scalar")
+    Err(_) => fail("fallback let descriptor returned resource error")
+  }
+}
+
+///|
+test "batch4a r3 r2 f3 w3 original constraint fidelity" {
+  let src =
+    #|s: {
+    #|  raw: [{n: *4 | int, total: n * 7}]
+    #|  copy: {and([s.raw])} & [{n: 9}]
+    #|  other: {and([s.raw])} & [{n: 11}]
+    #|}
+  let v = eval_source(src)
+  assert_false(v.is_bottom())
+  let s = match plan_test_field(v, "s") {
+    Some(s) => s
+    None => fail("missing s constraint witness")
+  }
+  let raw = match plan_test_field(s, "raw") {
+    Some(List(l)) => l
+    _ => fail("expected raw list")
+  }
+  match raw.elems {
+    [item] => {
+      assert_eq(plan_test_field(item, "n"), Some(Int(4N)))
+      assert_eq(plan_test_field(item, "total"), Some(Int(28N)))
+    }
+    _ => fail("expected one raw item")
+  }
+  let copy = match plan_test_field(s, "copy") {
+    Some(List(l)) => l
+    _ => fail("expected copy list")
+  }
+  match copy.elems {
+    [item] => {
+      assert_eq(plan_test_field(item, "n"), Some(Int(9N)))
+      assert_eq(plan_test_field(item, "total"), Some(Int(63N)))
+    }
+    _ => fail("expected one copy item")
+  }
+  let other = match plan_test_field(s, "other") {
+    Some(List(l)) => l
+    _ => fail("expected other list")
+  }
+  match other.elems {
+    [item] => {
+      assert_eq(plan_test_field(item, "n"), Some(Int(11N)))
+      assert_eq(plan_test_field(item, "total"), Some(Int(77N)))
+    }
+    _ => fail("expected one other item")
+  }
+  let final_and = eval_source("z: {and([[5]])}\n")
+  assert_false(final_and.is_bottom())
+  match plan_test_field(final_and, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(5N)])
+    _ => fail("expected final and list")
+  }
+  let recompute = eval_source(
+    "s: {\n  raw: [{n: *4 | int, total: n * 7}]\n  a: [for p in (s.raw | s.raw) {p}] & [{n: 9}]\n  b: [for p in (s.raw | s.raw) {p}] & [{n: 11}]\n}\n",
+  )
+  assert_false(recompute.is_bottom())
+  match plan_test_field(recompute, "s") {
+    Some(rs) => {
+      let ra = match plan_test_field(rs, "a") {
+        Some(List(l)) => l
+        _ => fail("expected recompute a list")
+      }
+      match ra.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "n"), Some(Int(9N)))
+          assert_eq(plan_test_field(item, "total"), Some(Int(63N)))
+        }
+        _ => fail("expected one recompute a item")
+      }
+      let rb = match plan_test_field(rs, "b") {
+        Some(List(l)) => l
+        _ => fail("expected recompute b list")
+      }
+      match rb.elems {
+        [item] => {
+          assert_eq(plan_test_field(item, "n"), Some(Int(11N)))
+          assert_eq(plan_test_field(item, "total"), Some(Int(77N)))
+        }
+        _ => fail("expected one recompute b item")
+      }
+    }
+    None => fail("missing recompute s")
+  }
+}
+
+///|
+test "batch4a r3 r2 f3 w4 cache budget and recovery" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let cold_final = batch4a_eval_toplevel(ev, "u: {\n  z: {and([[5]])}\n}\n")
+  assert_false(cold_final.is_bottom())
+  match plan_test_field(cold_final, "z") {
+    Some(List(l)) => assert_eq(l.elems, [Int(5N)])
+    _ => fail("expected cold final list")
+  }
+  let hot_reject = batch4a_eval_toplevel(ev, "u: {\n  z: {and([[5]])[0]}\n}\n")
+  r3_r2_assert_incomplete(hot_reject, ["z"], "hot reject")
+  let hot_accept = batch4a_eval_toplevel(ev, "u: {\n  z: {and([[5]])}[0]\n}\n")
+  assert_false(hot_accept.is_bottom())
+  assert_eq(plan_test_field(hot_accept, "z"), Some(Int(5N)))
+  let hot_field = batch4a_eval_toplevel(
+    ev, "u: {\n  t: and([[5]])\n  z: t[0]\n}\n",
+  )
+  assert_false(hot_field.is_bottom())
+  assert_eq(plan_test_field(hot_field, "z"), Some(Int(5N)))
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_true(ev.host_frames.is_empty())
+  let switch_ev = Evaluator::new_with_config(EvalConfig::default())
+  let first_accept = batch4a_eval_toplevel(
+    switch_ev, "u: {\n  z: {and([[5]])}[0]\n}\n",
+  )
+  assert_false(first_accept.is_bottom())
+  let second_reject = batch4a_eval_toplevel(
+    switch_ev, "u: {\n  z: {and([[5]])[0]}\n}\n",
+  )
+  r3_r2_assert_incomplete(second_reject, ["z"], "switched reject")
+  let third_field = batch4a_eval_toplevel(
+    switch_ev, "u: {\n  t: and([[5]])\n  z: t[0]\n}\n",
+  )
+  assert_false(third_field.is_bottom())
+  assert_eq(plan_test_field(third_field, "z"), Some(Int(5N)))
+  let low_steps : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
+  let low = eval_source("z: {and([[5]])[0]}\n", limits=low_steps)
+  assert_true(low.is_bottom())
+  assert_true(collect_errors(low).any(fn(e) { e.kind == ResourceLimit }))
+  let low_depth : EvalLimits = { ..EvalLimits::default(), max_depth: 2, }
+  let low_d = eval_source(
+    "z: {if true {if true {and([[5]])[0]}}}\n",
+    limits=low_depth,
+  )
+  assert_true(low_d.is_bottom())
+  let low_branch : EvalLimits = {
+    ..EvalLimits::default(),
+    max_disjunction_branches: 1,
+  }
+  let low_b = eval_source(
+    "z: (and([[5]])[0] | and([[5]])[0])\n",
+    limits=low_branch,
+  )
+  assert_true(low_b.is_bottom())
+  assert_true(collect_errors(low_b).any(fn(e) { e.kind == ResourceLimit }))
+  let dyn_view = r3_f1_view(ev, "r3_r2_w4_dyn")
+  let dyn_scope = ev.new_scope(None)
+  let key_expr = @syntax.parse_expr("missing_key").unwrap()
+  let operand = @syntax.parse_expr("and([[5]])").unwrap()
+  let dyn_recipe : EmbedOperandRecipe = {
+    original_operand: operand,
+    boundary: BoundaryBuiltinAnd,
+    demand: OperandIndex,
+    span: None,
+  }
+  let dyn_desc : PlanEmbedSourceDesc = {
+    source_key: "r3_r2_dyn",
+    spec_key: "r3_r2_dyn",
+    steps: [],
+    steps_parent_depth: 0,
+    expr: @syntax.parse_expr("and([[5]])").unwrap(),
+    path: [PlanEmbedPathDynamic(key_expr, [], 0)],
+    recipes: [Some(dyn_recipe)],
+    closes: [],
+    owner_pkg: 0,
+    under_closed: false,
+    lexical: true,
+    identity: "r3_r2_dyn",
+    fallback_value: None,
+    fallback_origin: FieldValueDerived,
+    resolved_fields: [],
+    closed: false,
+  }
+  let dyn_steps0 = ev.budget.steps_used()
+  match ev.resolve_plan_embed_descriptor(dyn_view, dyn_scope, dyn_desc) {
+    Ok(PlanEmbedResFailed(v)) => {
+      let errs = collect_errors(v)
+      assert_true(errs.any(fn(e) { e.kind == Incomplete }))
+      assert_false(errs.any(fn(e) { e.kind == UndefinedRef }))
+    }
+    Ok(_) => fail("dynamic key recipe must be rejected before key eval")
+    Err(_) => fail("dynamic key recipe returned resource error")
+  }
+  assert_true(ev.budget.steps_used() - dyn_steps0 < 500)
+  let dyn_steps1 = ev.budget.steps_used()
+  match ev.resolve_plan_embed_descriptor(dyn_view, dyn_scope, dyn_desc) {
+    Ok(PlanEmbedResFailed(v)) =>
+      assert_true(collect_errors(v).any(fn(e) { e.kind == Incomplete }))
+    Ok(_) => fail("second dynamic key recipe must be rejected")
+    Err(_) => fail("second dynamic key recipe returned resource error")
+  }
+  assert_true(ev.budget.steps_used() - dyn_steps1 < 500)
+  assert_false(ev.plan_pending)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_true(ev.host_frames.is_empty())
+  let recovered = batch4a_eval_toplevel(
+    ev, "u: {\n  w: [1]\n  z: {and([[5]])}[0]\n}\n",
+  )
+  assert_false(recovered.is_bottom())
+  assert_eq(plan_test_field(recovered, "z"), Some(Int(5N)))
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_true(ev.host_frames.is_empty())
+  assert_true(switch_ev.budget.current_depth() == 0)
+  assert_false(switch_ev.plan_pending)
+  assert_true(switch_ev.host_frames.is_empty())
+}
+
+///|
+fn r3_evidence_analysis(
+  ev : Evaluator,
+  src : String,
+  body_key : String,
+  is_yield : Bool,
+  iter_names : Array[String],
+) -> (BodyBindingAnalysis, BodyBindingContext, Scope) raise {
+  let base = ev.new_scope(None)
+  for name in iter_names {
+    base.iteration_bindings.push((name, body_key + ":iter:" + name))
+  }
+  let decls = r3_r2_body_decls(src)
+  let ctx = build_body_binding_context(decls, body_key, is_yield)
+  let analysis : BodyBindingAnalysis = {
+    current: ctx,
+    parent_scope: base,
+    dep_cache: Map([]),
+    dep_visiting: Map([]),
+    presence_cache: Map([]),
+    presence_visiting: Map([]),
+    evidence_scope: None,
+    evidence_cache: Map([]),
+    evidence_visiting: Map([]),
+  }
+  match ev.compute_body_field_decisions(analysis, ctx, base, decls) {
+    Ok(_) => ()
+    Err(_) => fail("compute decisions failed for evidence analysis")
+  }
+  (analysis, ctx, base)
+}
+
+///|
+fn r3_evidence_ref_with_purpose(
+  ev : Evaluator,
+  analysis : BodyBindingAnalysis,
+  ctx : BodyBindingContext,
+  base : Scope,
+  expr_src : String,
+  purpose : BodyEvidencePurpose,
+) -> String raise {
+  let expr = @syntax.parse_expr(expr_src).unwrap()
+  match ev.analyze_body_expr_evidence(analysis, ctx, base, expr, purpose, 0) {
+    Ok(EvidenceReady(ce)) =>
+      match ce.reference {
+        ReferencePresent => "present"
+        ReferenceAbsent => "absent"
+        ReferenceUnknown => "unknown"
+      }
+    Ok(EvidenceWaiting) => "waiting"
+    Ok(EvidenceFailed(_)) => fail("evidence failed for " + expr_src)
+    Err(_) => fail("evidence error for " + expr_src)
+  }
+}
+
+///|
+fn r3_evidence_expect(
+  ev : Evaluator,
+  src : String,
+  body_key : String,
+  expr_src : String,
+  purpose : BodyEvidencePurpose,
+  expected : String,
+) -> Unit raise {
+  let (analysis, ctx, base) = r3_evidence_analysis(ev, src, body_key, true, [])
+  let got = r3_evidence_ref_with_purpose(
+    ev, analysis, ctx, base, expr_src, purpose,
+  )
+  if got != expected {
+    fail(
+      "evidence mismatch " +
+      src +
+      " :: " +
+      expr_src +
+      " => " +
+      got +
+      " expected " +
+      expected,
+    )
+  }
+}
+
+///|
+test "batch4a r3 r3 f2 w1 real projection presence evidence" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let dead_state : BodyConstraintState = ConstraintDead(Bottom([]))
+  match dead_state {
+    ConstraintDead(v) => assert_true(v.is_bottom())
+    _ => fail("expected dead state payload")
+  }
+  let undetermined : BodyConstraintState = ConstraintUndetermined
+  match undetermined {
+    ConstraintUndetermined => ()
+    _ => fail("expected undetermined state")
+  }
+  let p_target : BodyEvidencePurpose = ProjectionTarget
+  let p_seg : BodyEvidencePurpose = ProjectionSegment
+  match p_target {
+    ProjectionTarget => ()
+    ProjectionSegment => ()
+    _ => ()
+  }
+  match p_seg {
+    ProjectionSegment => ()
+    ProjectionTarget => ()
+    _ => ()
+  }
+  let cases : Array[(String, String, String)] = [
+    ("{let x = {k: 2}}", "x.k", "present"),
+    ("{let x = {k: 2}}", "x[\"k\"]", "present"),
+    ("{let x = {k: 2}}", "x.missing", "absent"),
+    ("{let x = {k: 2}}", "x.k.foo", "absent"),
+    ("{let x = {k?: 2}}", "x.k", "absent"),
+    ("{let x = {k?: 2}}", "x[\"k\"]", "absent"),
+    ("{let x = {k: {v: 2}}}", "x.k", "present"),
+    ("{let x = {k: {v: 2}}}", "x.k.v", "present"),
+    ("{let x = {k: {v?: 2}}}", "x.k.v", "absent"),
+    ("{let x = 2}", "x", "present"),
+    ("{let x = 2}", "x.foo", "absent"),
+    ("{let x = {k: 2}, let i = \"k\"}", "x[i]", "present"),
+    ("{let x = {k: 2}}", "x[\"k\" + \"\"]", "present"),
+    ("{let x = [2], let i = 0}", "x[i]", "absent"),
+    ("{let x = [2]}", "x[0]", "absent"),
+    ("{b: {k: 2}}", "b.k", "present"),
+    ("{b: 2}", "b.foo", "absent"),
+    ("{let x = {k: 2} & {}}", "x.k", "absent"),
+    ("{let x = close({k: 2})}", "x.k", "absent"),
+    ("{let x = {k: {v: 2}}, let y = x.k}", "y.v", "present"),
+    ("{let x = {k: {v: 2}}, let y = x.k}", "y", "present"),
+    ("{let x = {k: {v?: 2}}, let y = x.k}", "y.v", "absent"),
+  ]
+  let mut idx = 0
+  for spec in cases {
+    idx += 1
+    let (src, expr_src, expected) = spec
+    let key = "w1\{idx}"
+    r3_evidence_expect(ev, src, key, expr_src, PresenceRoot, expected)
+  }
+  r3_evidence_expect(
+    ev,
+    "{let x = {k: 2}}",
+    "w1pt",
+    "x.k",
+    ProjectionTarget,
+    "present",
+  )
+  r3_evidence_expect(
+    ev,
+    "{let x = {k: 2}}",
+    "w1ps",
+    "x.k",
+    ProjectionSegment,
+    "present",
+  )
+  let present = eval_source("z: {if true {let x = {k: 2}, a?: x.k}}\n")
+  r3_r2_assert_z_a(present, 2N, "projection present export")
+  match plan_test_field(present, "z") {
+    Some(z) =>
+      assert_eq(
+        r3_r2_field_constraint(z, "a"),
+        Some(plan_constraint_tag(Normal)),
+      )
+    None => fail("missing projected z")
+  }
+  let absent = eval_source("z: {if true {let x = {k?: 2}, a?: x.k}}\n")
+  assert_false(absent.is_bottom())
+  match plan_test_field(absent, "z") {
+    Some(z) => r3_r2_assert_absent_optional(z, "a")
+    None => fail("missing absent projected z")
+  }
+  let activated_present = eval_source(
+    "z: {if true {let x = {k: 2}, a?: x.k}} & {a: 2}\n",
+  )
+  r3_r2_assert_z_a(activated_present, 2N, "external meet on present projection")
+  let activated_conflict = eval_source(
+    "z: {if true {let x = {k: 2}, a?: x.k}} & {a: 3}\n",
+  )
+  assert_true(activated_conflict.is_bottom())
+  let activated_optional = eval_source(
+    "z: {if true {let x = {k?: 2}, a?: x.k}} & {a: 2}\n",
+  )
+  assert_true(activated_optional.is_bottom())
+  let scalar_missing = eval_source("z: {if true {a: 2, b?: a.foo}}\n")
+  assert_false(scalar_missing.is_bottom())
+  match plan_test_field(scalar_missing, "z") {
+    Some(z) => {
+      assert_eq(plan_test_field(z, "a"), Some(Int(2N)))
+      r3_r2_assert_absent_optional(z, "b")
+    }
+    None => fail("missing scalar projection z")
+  }
+}
+
+///|
+test "batch4a r3 r3 f2 w2 reference source boundaries" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let opt = plan_constraint_tag(Optional)
+  let norm = plan_constraint_tag(Normal)
+  let sources : Array[(String, Bool)] = [
+    ("{k:2}", true),
+    ("{k:2,k?:2}", true),
+    ("{k?:2,k:2}", true),
+    ("{k?:2}&{k:2}", false),
+    ("{k:2}&{k?:2}", false),
+    ("{k:2}&{}", false),
+    ("{}&{k:2}", false),
+    ("close({k:2})", false),
+    ("{k:2}|{k:2}", false),
+  ]
+  let mut idx = 0
+  for spec in sources {
+    idx += 1
+    let (source, proj_present) = spec
+    let direct_src = "{let x = " + source + ", a?: x}"
+    let proj_src = "{let x = " + source + ", a?: x.k}"
+    let dm = r3_r2_body_decisions(ev, direct_src, "w2d\{idx}", true, [])
+    r3_r2_expect_decision(dm, "a", opt, norm, "present", direct_src)
+    let pm = r3_r2_body_decisions(ev, proj_src, "w2p\{idx}", true, [])
+    if proj_present {
+      r3_r2_expect_decision(pm, "a", opt, norm, "present", proj_src)
+    } else {
+      r3_r2_expect_decision(pm, "a", opt, opt, "absent", proj_src)
+    }
+    let expr_expected = if proj_present { "present" } else { "absent" }
+    r3_evidence_expect(
+      ev,
+      "{let x = " + source + "}",
+      "w2e\{idx}",
+      "x.k",
+      PresenceRoot,
+      expr_expected,
+    )
+  }
+  let merged = eval_source(
+    "z: {if true {let x = {k:2}, a?: x}} & {a: {k: 2}}\n",
+  )
+  assert_false(merged.is_bottom())
+  let merged_bad = eval_source("z: {if true {let x = {k:2} & {}, a?: x.k}}\n")
+  assert_false(merged_bad.is_bottom())
+  r3_r2_assert_absent_optional(plan_test_field(merged_bad, "z").unwrap(), "a")
+}
+
+///|
+test "batch4a r3 r3 f2 w3 disjunction liveness and source identity" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let opt = plan_constraint_tag(Optional)
+  let norm = plan_constraint_tag(Normal)
+  let present_exprs : Array[String] = [
+    "x", "x | x", "*x | x", "x | *x", "*x | _|_", "x | (1 & 2)", "x | (3 & 4)", "x | (int & string)",
+    "x | (1 / 0)", "x | (_|_ & int)", "x | (x & 3)", "x | (x & \"a\")", "x | (x & 2)",
+    "x & int", "int & x", "(1 & 2) | x", "(x & 3) | x", "((x)) | ((1 & 2))", "2 | *x",
+    "*2 | x", "_|_ | x", "x | _|_",
+  ]
+  let absent_exprs : Array[String] = [
+    "x | 2", "*x | 2", "x | *2", "x | 3", "x | int", "x | string", "x | _", "x | (3 & int)",
+    "x | (2 & int)", "x | (x + 0)", "x + 0", "x * 2", "[x]", "{v:x}", "x | 2 | 3",
+    "2 | x | 3", "3 | x | 2", "x | x | 2",
+  ]
+  let mut idx = 0
+  for expr in present_exprs {
+    idx += 1
+    let src = "{let x = 2, a?: " + expr + "}"
+    let m = r3_r2_body_decisions(ev, src, "w3p\{idx}", true, [])
+    r3_r2_expect_decision(m, "a", opt, norm, "present", src)
+  }
+  for expr in absent_exprs {
+    idx += 1
+    let src = "{let x = 2, a?: " + expr + "}"
+    let m = r3_r2_body_decisions(ev, src, "w3a\{idx}", true, [])
+    r3_r2_expect_decision(m, "a", opt, opt, "absent", src)
+  }
+  let indirect_present = r3_r2_body_decisions(
+    ev,
+    "{let x = 2, let y = x, a?: y | (1 & 2)}",
+    "w3i",
+    true,
+    [],
+  )
+  r3_r2_expect_decision(
+    indirect_present, "a", opt, norm, "present", "indirect present",
+  )
+  let indirect_absent = r3_r2_body_decisions(
+    ev,
+    "{let x = 2, let y = x, a?: y | 2}",
+    "w3j",
+    true,
+    [],
+  )
+  r3_r2_expect_decision(
+    indirect_absent, "a", opt, opt, "absent", "indirect absent",
+  )
+  let dyn_present = r3_r2_body_decisions(
+    ev,
+    "{let x = {k:2}, let i = \"k\", a?: x[i] | (1 & 2)}",
+    "w3k",
+    true,
+    [],
+  )
+  r3_r2_expect_decision(
+    dyn_present, "a", opt, norm, "present", "dynamic projection present",
+  )
+  let dyn_absent = r3_r2_body_decisions(
+    ev,
+    "{let x = {k:2}, let i = \"k\", a?: x[i] | 2}",
+    "w3l",
+    true,
+    [],
+  )
+  r3_r2_expect_decision(
+    dyn_absent, "a", opt, opt, "absent", "dynamic projection absent",
+  )
+  let same_value_present = eval_source("z: {if true {let x = 2, a?: x | x}}\n")
+  r3_r2_assert_z_a(same_value_present, 2N, "same value present")
+  let same_value_absent = eval_source("z: {if true {let x = 2, a?: x | 2}}\n")
+  assert_false(same_value_absent.is_bottom())
+  match plan_test_field(same_value_absent, "z") {
+    Some(z) => r3_r2_assert_absent_optional(z, "a")
+    None => fail("missing same value absent z")
+  }
+  let meet_present = eval_source(
+    "z: {if true {let x = 2, a?: x | (1 & 2)}} & {a: 2}\n",
+  )
+  r3_r2_assert_z_a(meet_present, 2N, "meet present branch")
+  let meet_conflict = eval_source(
+    "z: {if true {let x = 2, a?: x | (1 & 2)}} & {a: 3}\n",
+  )
+  assert_true(meet_conflict.is_bottom())
+  let multi_absent = eval_source(
+    "z: {for i in [1,2] {let x = {k:i}, a?: x.k}}\n",
+  )
+  assert_false(multi_absent.is_bottom())
+  match plan_test_field(multi_absent, "z") {
+    Some(z) => r3_r2_assert_absent_optional(z, "a")
+    None => fail("missing multi projection z")
+  }
+  let multi_present = eval_source(
+    "z: {for i in [1,2] {let x = {k:2}, a?: x.k}}\n",
+  )
+  r3_r2_assert_z_a(multi_present, 2N, "multi projection present")
+}
+
+///|
+test "batch4a r3 r3 f2 w4 laziness budget and recovery" {
+  let lazy_self = eval_source("z: {a?: a + 1}\n")
+  assert_false(lazy_self.is_bottom())
+  let lazy_cycle = eval_source("z: {a?: b, b?: a}\n")
+  assert_false(lazy_cycle.is_bottom())
+  let lazy_false = eval_source("z: {if false {let x = 2, a?: x & 3}}\n")
+  assert_false(lazy_false.is_bottom())
+  let empty_loop = eval_source("z: {for i in [] {let x = 2, a?: x}}\n")
+  assert_false(empty_loop.is_bottom())
+  let active_conflict = eval_source("z: {if true {let x = 2, a?: x & 3}}\n")
+  assert_true(active_conflict.is_bottom())
+  let iter_absent = eval_source("z: {for i in [3] {let x = i, a?: x}}\n")
+  assert_false(iter_absent.is_bottom())
+  match plan_test_field(iter_absent, "z") {
+    Some(z) => r3_r2_assert_absent_optional(z, "a")
+    None => fail("missing iter absent z")
+  }
+  let iter_const = eval_source("z: {for i in [3] {let x = 2, a?: x}}\n")
+  r3_r2_assert_z_a(iter_const, 2N, "iter constant present")
+  let iter_multi = eval_source("z: {for i in [3,4] {let x = i, a?: x}}\n")
+  assert_false(iter_multi.is_bottom())
+  let json_iter_multi = plan_test_field(iter_multi, "z").unwrap()
+  r3_r2_assert_absent_optional(json_iter_multi, "a")
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let ok = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x = 2, a?: x | x}}\n}\n",
+  )
+  assert_false(ok.is_bottom())
+  let bad = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x = 2, a?: x & 3}}\n}\n",
+  )
+  assert_true(bad.is_bottom())
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_true(ev.host_frames.is_empty())
+  let sibling = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let y = 3, b?: y | (1 & 2)}}\n}\n",
+  )
+  assert_false(sibling.is_bottom())
+  match plan_test_field(sibling, "z") {
+    Some(z) => assert_eq(plan_test_field(z, "b"), Some(Int(3N)))
+    None => fail("missing sibling z")
+  }
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_true(ev.host_frames.is_empty())
+  let low_steps : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
+  let low = eval_source(
+    "z: {if true {let x = 2, a?: x | (1 & 2)}}\n",
+    limits=low_steps,
+  )
+  assert_true(low.is_bottom())
+  assert_true(collect_errors(low).any(fn(e) { e.kind == ResourceLimit }))
+  let low_depth : EvalLimits = { ..EvalLimits::default(), max_depth: 2, }
+  let low_d = eval_source(
+    "z: {if true {if true {let x = 2, a?: x | (1 & 2)}}}\n",
+    limits=low_depth,
+  )
+  assert_true(low_d.is_bottom())
+  let low_branch : EvalLimits = {
+    ..EvalLimits::default(),
+    max_disjunction_branches: 1,
+  }
+  let low_b = eval_source(
+    "z: {if true {let x = 2, a?: x | x}}\n",
+    limits=low_branch,
+  )
+  assert_true(low_b.is_bottom())
+  let after = eval_source("z: {if true {let x = 2, a?: x | (1 & 2)}}\n")
+  r3_r2_assert_z_a(after, 2N, "after low resource failure")
+}
+
+///|
+fn r4_assert_absent_optional_src(src : String) -> Unit raise {
+  let v = eval_source(src)
+  assert_false(v.is_bottom())
+  match plan_test_field(v, "z") {
+    Some(z) => r3_r2_assert_absent_optional(z, "a")
+    None => fail("missing z for " + src)
+  }
+}
+
+///|
+fn r4_assert_toplevel_a(
+  v : Value,
+  expected : BigInt,
+  src : String,
+) -> Unit raise {
+  assert_false(v.is_bottom())
+  match plan_test_field(v, "z") {
+    Some(z) =>
+      match plan_test_field(z, "a") {
+        Some(Int(n)) => assert_eq(n, expected)
+        _ => fail("missing concrete a for " + src)
+      }
+    None => fail("missing z for " + src)
+  }
+}
+
+///|
+fn r4_assert_toplevel_absent_a(v : Value, src : String) -> Unit raise {
+  assert_false(v.is_bottom())
+  match plan_test_field(v, "z") {
+    Some(z) => r3_r2_assert_absent_optional(z, "a")
+    None => fail("missing z for " + src)
+  }
+}
+
+///|
+fn r4_expect_missing_required(src : String) -> Unit raise {
+  let v = eval_source(src)
+  if v.is_bottom() {
+    assert_true(
+      collect_errors(v).any(fn(e) {
+        e.kind == MissingRequired || e.kind == Incomplete
+      }),
+    )
+  } else {
+    match plan_test_field(v, "z") {
+      Some(z) =>
+        assert_eq(
+          r3_r2_field_constraint(z, "a"),
+          Some(plan_constraint_tag(Required)),
+        )
+      None => fail("missing z for required source: " + src)
+    }
+  }
+}
+
+///|
+test "batch4a r4 f2 w1 merged slots ignore declaration order" {
+  let present_2 : Array[String] = [
+    "z: {if true {let x = {k:{v:2},k:{w:3}}, a?: x.k.v}}\n", "z: {if true {let x = {k:{w:3},k:{v:2}}, a?: x.k.v}}\n",
+    "z: {if true {let x = {k:{v:2},k:{}}, a?: x.k.v}}\n", "z: {if true {let x = {k:{v:2},k:_}, a?: x.k.v}}\n",
+    "z: {if true {let x = {k:{v:2},k:{v?:int}}, a?: x.k.v}}\n", "z: {if true {let x = {if true{k:2}}, a?: x.k}}\n",
+    "z: {if true {let x = {if true{k:{v:2}}, k:{w:3}}, a?: x.k.v}}\n", "z: {if true {let x = {q:{r:2}, q:{s:3}}, a?: x.q.r}}\n",
+    "z: {if true {let x = {k:{v:2}, k:{w:3}}, let y = x.k, a?: y.v}}\n", "z: {if true {let x = {k:{v:2}, k:{w:3}}, a?: x[\"k\"][\"v\"]}}\n",
+    "z: {if true {let x = {k:{v:2}, k:{w:3}}, let i = \"k\", a?: x[i].v}}\n",
+  ]
+  for src in present_2 {
+    r3_r2_assert_z_a(eval_source(src), 2N, src)
+  }
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let d1 = r3_r2_body_decisions(
+    ev,
+    "{let x = {k:{v:2},k:{w:3}}, a?: x.k.v}",
+    "r4w1a",
+    true,
+    [],
+  )
+  r3_r2_expect_decision(d1, "a", "O", "N", "present", "r4w1a")
+  let d2 = r3_r2_body_decisions(
+    ev,
+    "{let x = {k:{w:3},k:{v:2}}, a?: x.k.v}",
+    "r4w1b",
+    true,
+    [],
+  )
+  r3_r2_expect_decision(d2, "a", "O", "N", "present", "r4w1b")
+  let absent_sources : Array[String] = [
+    "z: {if true {let x = {k:1,k:2}, a?: x.k}}\n", "z: {if true {let x = {k:{v:2},k:{v:3}}, a?: x.k.v}}\n",
+    "z: {if true {let x = {k:2,other:1&2}, a?: x.k}}\n",
+  ]
+  for src in absent_sources {
+    r4_assert_absent_optional_src(src)
+  }
+  assert_true(
+    eval_source("z: {if true {let x = {k:2}, a?: x.k & 3}}\n").is_bottom(),
+  )
+  r4_expect_missing_required("z: {if true {let x = {k!:2}, a?: x.k}}\n")
+  let req_ok = eval_source("z: {if true {let x = {k!:2}, a?: x.k}} & {a: 2}\n")
+  r3_r2_assert_z_a(req_ok, 2N, "required meet ok")
+  assert_true(
+    eval_source("z: {if true {let x = {k!:2}, a?: x.k}} & {a: 3}\n").is_bottom(),
+  )
+}
+
+///|
+test "batch4a r4 f2 w2 real source eligibility boundaries" {
+  let present_2 : Array[String] = [
+    "z: {if true {let x = {k:2}, a?: x.k}}\n", "z: {if true {let x = {k:{v:2}, k:{w:3}&{}}, a?: x.k.v}}\n",
+    "z: {if true {let x = {k:{v:2}, k:{v:2}&{}}, a?: x.k.v}}\n", "z: {if true {let y={v:2}, let x={k:y}, a?: x.k.v}}\n",
+    "z: {if true {let x={a:{v:2}, k:a}, a?: x.k.v}}\n",
+  ]
+  for src in present_2 {
+    r3_r2_assert_z_a(eval_source(src), 2N, src)
+  }
+  let absent_sources : Array[String] = [
+    "z: {if true {let x = {k:2} & {}, a?: x.k}}\n", "z: {if true {let x = close({k:2}), a?: x.k}}\n",
+    "z: {if true {let x = {k:2} | {k:2}, a?: x.k}}\n", "z: {if true {let x = {k:{v:2}&{}}, a?: x.k.v}}\n",
+    "z: {if true {let x = {k:{v:2}, k:{w:3}&{}}, a?: x.k.w}}\n", "z: {if true {let x = {k:{m:{v:2}&{}}}, a?: x.k.m.v}}\n",
+    "z: {if true {let y={v:2}&{}, let x={k:y}, a?: x.k.v}}\n",
+  ]
+  for src in absent_sources {
+    r4_assert_absent_optional_src(src)
+  }
+  let actual = eval_source("z: {if true {let x={k:2}&{}, b: x.k, a?: x.k}}\n")
+  assert_false(actual.is_bottom())
+  match plan_test_field(actual, "z") {
+    Some(z) =>
+      match plan_test_field(z, "b") {
+        Some(Int(n)) => assert_eq(n, 2N)
+        _ => fail("actual projection b must remain 2")
+      }
+    None => fail("missing z for eligibility value check")
+  }
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let reqd = r3_r2_body_decisions(
+    ev,
+    "{let x = {k!:2}, a?: x.k}",
+    "r4w2req",
+    true,
+    [],
+  )
+  r3_r2_expect_decision(reqd, "a", "O", "R", "required", "r4w2req")
+  let norm = r3_r2_body_decisions(
+    ev,
+    "{let x = {k!:2}, let y = x.k, a?: y}",
+    "r4w2norm",
+    true,
+    [],
+  )
+  r3_r2_expect_decision(norm, "a", "O", "N", "present", "r4w2norm")
+  let absd = r3_r2_body_decisions(
+    ev,
+    "{let x = {k:2} & {}, a?: x.k}",
+    "r4w2abs",
+    true,
+    [],
+  )
+  r3_r2_expect_decision(absd, "a", "O", "O", "absent", "r4w2abs")
+}
+
+///|
+test "batch4a r4 f2 w3 real container branch liveness" {
+  let present_7 : Array[String] = [
+    "z: {if true {let x = 7\n a?: x | [3&4]}}\n", "z: {if true {let x = 7\n a?: x | {p:1,p:2}}}\n",
+    "z: {if true {let x = 7\n a?: x | {k:1&2}}}\n", "z: {if true {let x = 7\n a?: x | [{k:1&2}]}}\n",
+    "z: {if true {let x = 7\n a?: x | {k:[1&2]}}}\n", "z: {if true {let x = 7\n a?: x | [[1&2]]}}\n",
+    "z: {if true {let x = 7\n a?: x | {k:{v:1,v:2}}}}\n", "z: {if true {let x = 7\n a?: x | {if true {k:1,k:2}}}}\n",
+    "z: {if true {let x = 7\n a?: x | [1, 2&3]}}\n", "z: {if true {let x = 7\n a?: x | \"\\(1&2)\"}}\n",
+    "z: {if true {let x = 7\n a?: x | \"\\(int)\"}}\n", "z: {if true {let x = 7\n a?: [1&2] | x}}\n",
+    "z: {if true {let x = 7\n a?: x | ([1]&[2])}}\n",
+  ]
+  for src in present_7 {
+    r3_r2_assert_z_a(eval_source(src), 7N, src)
+  }
+  let absent_sources : Array[String] = [
+    "z: {if true {let x = 7\n a?: x | [4]}}\n", "z: {if true {let x = 7\n a?: x | {k:int}}}\n",
+    "z: {if true {let x = 7\n a?: x | {k?:1&2}}}\n", "z: {if true {let x = 7\n a?: x | [int]}}\n",
+    "z: {if true {let x = 7\n a?: x | [{k:int}]}}\n", "z: {if true {let x = 7\n a?: x | {if false {k:1,k:2}}}}\n",
+    "z: {if true {let x = 7\n a?: x | 3}}\n", "z: {if true {let x = 7\n a?: x | *3}}\n",
+    "z: {if true {let x = 7\n a?: x | \"\\(x)\"}}\n",
+  ]
+  for src in absent_sources {
+    r4_assert_absent_optional_src(src)
+  }
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let (analysis, _ctx, _base) = r3_evidence_analysis(
+    ev,
+    "{let x = 7}",
+    "r4w3live",
+    true,
+    [],
+  )
+  let live_exprs : Array[String] = [
+    "{k: int}", "[int]", "{k?: 1&2}", "[{k: int}]", "[{k: int, j: 2}]",
+  ]
+  for src in live_exprs {
+    let e = @syntax.parse_expr(src).unwrap()
+    match ev.body_evidence_branch_liveness(analysis, e) {
+      Ok(ConstraintLive) => ()
+      Ok(_) => fail("expected live branch: " + src)
+      Err(_) => fail("branch liveness error: " + src)
+    }
+  }
+  let dead_exprs : Array[String] = [
+    "[3&4]", "{p:1,p:2}", "{k:1&2}", "[{k:1&2}]", "{if true {k:1,k:2}}", "[1, 2&3]",
+    "\"\\(int)\"",
+  ]
+  for src in dead_exprs {
+    let e = @syntax.parse_expr(src).unwrap()
+    match ev.body_evidence_branch_liveness(analysis, e) {
+      Ok(ConstraintDead(_)) => ()
+      Ok(_) => fail("expected dead branch: " + src)
+      Err(_) => fail("branch liveness error: " + src)
+    }
+  }
+}
+
+///|
+test "batch4a r4 f2 w4 disjunction source order and identity" {
+  let present_7 : Array[String] = [
+    "z: {if true {let x = 7\n a?: x | [3&4]}}\n", "z: {if true {let x = 7\n a?: [3&4] | x}}\n",
+    "z: {if true {let x = 7\n a?: *x | [3&4]}}\n", "z: {if true {let x = 7\n a?: x | *[3&4]}}\n",
+    "z: {if true {let x = 7, let y = x, a?: y | [3&4]}}\n", "z: {for i in [1,2] {let x = 7, a?: x | [3&4]}}\n",
+  ]
+  for src in present_7 {
+    r3_r2_assert_z_a(eval_source(src), 7N, src)
+  }
+  let absent_sources : Array[String] = [
+    "z: {if true {let x = 7\n a?: x | [3&4] | 3}}\n", "z: {if true {let x = 7\n a?: x | 3}}\n",
+    "z: {if true {let x = 7\n a?: x | *3}}\n", "z: {if true {let x = 7\n a?: x | [4]}}\n",
+    "z: {if true {let x = 7\n a?: x | {k:int}}}\n", "z: {if true {let x = 7\n a?: x | [int]}}\n",
+    "z: {if true {let x = 7, let y = x, a?: y | 3}}\n", "z: {if true {let x = 2, a?: x | 2}}\n",
+    "z: {if true {let x = 2, a?: x | x | 2}}\n",
+  ]
+  for src in absent_sources {
+    r4_assert_absent_optional_src(src)
+  }
+  let present_2 : Array[String] = [
+    "z: {if true {let x = 2, a?: x | x}}\n", "z: {if true {let x = 2, a?: 2 | x}}\n",
+    "z: {if true {let x = 2, a?: x | 2 | x}}\n",
+  ]
+  for src in present_2 {
+    r3_r2_assert_z_a(eval_source(src), 2N, src)
+  }
+  let required_sources : Array[String] = [
+    "z: {if true {let x = {k!:2}, a?: x.k}}\n", "z: {if true {let x = {k!:2}, a?: 3 | x.k}}\n",
+    "z: {if true {let x = {k!:2}, a?: x.k | x.k}}\n", "z: {if true {let x = {k!:2}, a?: x.k & 2}}\n",
+    "z: {if true {let x = {k!:2}, a?: x.k | [3&4]}}\n", "z: {if true {let x = {k!:2}, a?: [3&4] | x.k}}\n",
+  ]
+  for src in required_sources {
+    r4_expect_missing_required(src)
+  }
+  let normal_2 : Array[String] = [
+    "z: {if true {let x = {k!:2}, let y = x.k, a?: y}}\n", "z: {if true {let x = {k!:{v:2}}, a?: x.k.v}}\n",
+    "z: {if true {let x = {k!:2}, a?: x.k}} & {a: 2}\n",
+  ]
+  for src in normal_2 {
+    r3_r2_assert_z_a(eval_source(src), 2N, src)
+  }
+  assert_true(
+    eval_source("z: {if true {let x = {k!:2}, a?: x.k}} & {a: 3}\n").is_bottom(),
+  )
+}
+
+///|
+test "batch4a r4 f2 w5 instance and cache isolation" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let first = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x = {k:{v:2},k:{w:3}}, a?: x.k.v}}\n}\n",
+  )
+  r4_assert_toplevel_a(first, 2N, "w5 first instance")
+  let second = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x = {k:{v:4},k:{w:5}}, a?: x.k.v}}\n}\n",
+  )
+  r4_assert_toplevel_a(second, 4N, "w5 second instance")
+  let dyn_ok = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x = {k:{v:2},k:{w:3}}, let i = \"k\", a?: x[i].v}}\n}\n",
+  )
+  r4_assert_toplevel_a(dyn_ok, 2N, "w5 dynamic key present")
+  let dyn_miss = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x = {k:{v:2},k:{w:3}}, let i = \"m\", a?: x[i].v}}\n}\n",
+  )
+  r4_assert_toplevel_absent_a(dyn_miss, "w5 dynamic key missing")
+  let d1 = r3_r2_body_decisions(ev, "{let x = {k:2}, a?: x.k}", "r4w5a", true, [])
+  r3_r2_expect_decision(d1, "a", "O", "N", "present", "r4w5a")
+  let d2 = r3_r2_body_decisions(ev, "{let x = {k:2}, a?: x.k}", "r4w5b", true, [])
+  r3_r2_expect_decision(d2, "a", "O", "N", "present", "r4w5b")
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_true(ev.host_frames.is_empty())
+  let scope = ev.new_scope(None)
+  let host_binding : HostBinding = {
+    host_id: 91,
+    owner_scope_id: scope.id,
+    key: FieldKey::new(Regular, "host", scope.owner_pkg_id),
+    owner_pkg: scope.owner_pkg_id,
+    parent_host_id: 0,
+  }
+  let host_env : HostSlotEnv = {
+    binding: host_binding,
+    view_generation: 7,
+    slot_groups: [],
+    slot_owner_scopes: [],
+    slot_index: Map([]),
+    phase: HostReady,
+    selection_identity: "r4w5",
+    ctx_id: 0,
+    potential_fields: [],
+    dynamic_sources: false,
+    dynamic_keys: Map([]),
+  }
+  ev.host_frames.push({
+    binding: host_binding,
+    env: Some(host_env),
+    prep: None,
+  })
+  let hosted = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x = {k:{v:2},k:{w:3}}, let i = \"k\", a?: x[i].v}}\n}\n",
+  )
+  r4_assert_toplevel_a(hosted, 2N, "w5 host generation")
+  assert_eq(ev.host_frames.length(), 1)
+  match ev.host_frames[0].env {
+    Some(env) => assert_eq(env.view_generation, 7)
+    None => fail("host env lost after evidence query")
+  }
+  assert_true(ev.host_frames[0].prep is None)
+  assert_eq(ev.current_host_view_generation(), 7)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  ignore(ev.host_frames.pop())
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r4 f2 w6 budget failure and recovery" {
+  let low_steps : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 1, }
+  let low = eval_source(
+    "z: {if true {let x = {k:{v:2},k:{w:3}}, a?: x.k.v}}\n",
+    limits=low_steps,
+  )
+  assert_true(low.is_bottom())
+  assert_true(collect_errors(low).any(fn(e) { e.kind == ResourceLimit }))
+  let low_depth : EvalLimits = { ..EvalLimits::default(), max_depth: 2, }
+  let low_d = eval_source(
+    "z: {if true {if true {let x = {k:{v:2},k:{w:3}}, a?: x.k.v}}}\n",
+    limits=low_depth,
+  )
+  assert_true(low_d.is_bottom())
+  assert_true(collect_errors(low_d).any(fn(e) { e.kind == ResourceLimit }))
+  let low_branch : EvalLimits = {
+    ..EvalLimits::default(),
+    max_disjunction_branches: 1,
+  }
+  let low_b = eval_source(
+    "z: {if true {let x = 7\n a?: x | [3&4]}}\n",
+    limits=low_branch,
+  )
+  assert_true(low_b.is_bottom())
+  assert_true(collect_errors(low_b).any(fn(e) { e.kind == ResourceLimit }))
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let good_scope = b46_struct_scope(
+    ev, "{\n u: {\n  z: {if true {let x = {k:{v:2},k:{w:3}}, a?: x.k.v}}\n }\n}",
+  )
+  let bad_scope = b46_struct_scope(
+    ev, "{\n u: {\n  z: {if true {let x = {k:2}, a?: x.k & 3}}\n }\n}",
+  )
+  let u_expr = @syntax.parse_expr("u").unwrap()
+  let saw_trap : Ref[Bool] = { val: false, }
+  let (results, trapped) = ev.budget.with_matcher_fatal_trap(fn() {
+    let bad = ev.eval_expr_in_scope(bad_scope, u_expr)
+    let after_bad : Bool = ev.budget.matcher_fatal_trap is Some(_)
+    let good = ev.eval_expr_in_scope(good_scope, u_expr)
+    let after_good : Bool = ev.budget.matcher_fatal_trap is Some(_)
+    saw_trap.val = after_bad && after_good
+    (bad, good)
+  })
+  assert_true(saw_trap.val)
+  assert_true(trapped.is_empty())
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  let (bad_u, good_u) = results
+  assert_true(bad_u.is_bottom())
+  assert_true(collect_errors(bad_u).any(fn(e) { e.kind == ValueConflict }))
+  r4_assert_toplevel_a(good_u, 2N, "w6 trap sibling")
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+  let rec_ev = Evaluator::new_with_config(EvalConfig::default())
+  let rec_bad = batch4a_eval_toplevel(
+    rec_ev, "u: {\n  z: {if true {let x = {k:2}, a?: x.k & 3}}\n}\n",
+  )
+  assert_true(rec_bad.is_bottom())
+  assert_eq(rec_ev.budget.current_depth(), 0)
+  assert_false(rec_ev.plan_pending)
+  assert_true(rec_ev.budget.matcher_fatal_trap is None)
+  assert_true(rec_ev.host_frames.is_empty())
+  let sibling = batch4a_eval_toplevel(
+    rec_ev, "u: {\n  z: {if true {let x = {k:{v:2},k:{w:3}}, a?: x.k.v}}\n}\n",
+  )
+  r4_assert_toplevel_a(sibling, 2N, "w6 sibling recovery")
+  assert_eq(rec_ev.budget.current_depth(), 0)
+  assert_false(rec_ev.plan_pending)
+  assert_true(rec_ev.budget.matcher_fatal_trap is None)
+  assert_true(rec_ev.host_frames.is_empty())
+  let visit_limits : EvalLimits = { ..EvalLimits::default(), max_depth: 1, }
+  let depth_ev = Evaluator::new_with_config({
+    ..EvalConfig::default(),
+    limits: visit_limits,
+  })
+  let visit_base = depth_ev.new_scope(None)
+  let visit_decls : Array[@syntax.Decl] = []
+  let visit_ctx = build_body_binding_context(visit_decls, "r4w6visit", true)
+  let visit_analysis : BodyBindingAnalysis = {
+    current: visit_ctx,
+    parent_scope: visit_base,
+    dep_cache: Map([]),
+    dep_visiting: Map([]),
+    presence_cache: Map([]),
+    presence_visiting: Map([]),
+    evidence_scope: None,
+    evidence_cache: Map([]),
+    evidence_visiting: Map([]),
+  }
+  let visit_expr = @syntax.parse_expr("1 & (2 & (3 & 4))").unwrap()
+  let visit_res = depth_ev.analyze_body_expr_evidence(
+    visit_analysis,
+    visit_ctx,
+    visit_base,
+    visit_expr,
+    PresenceRoot,
+    0,
+  )
+  assert_true(
+    match visit_res {
+      Err(_) => true
+      Ok(_) => false
+    },
+  )
+  let visit_key = body_evidence_expr_key(
+    visit_ctx,
+    visit_base,
+    visit_expr,
+    PresenceRoot,
+  )
+  assert_true(visit_analysis.evidence_visiting.get(visit_key) != Some(true))
+}
+
+///|
+test "batch4a r5 w2b fallback projection and self reference" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let msg = StringBuilder()
+  let dump_cause = fn(e : CueError, ev : Evaluator) -> String {
+    let f = ev.ensure_eval_failure(e)
+    let c = match f.cause {
+      ConstraintConflict => "constraint_conflict"
+      MissingProjection => "missing_projection"
+      AbsentOptionalRead => "absent_optional"
+      NonConcreteInterpolation => "nonconc_interp"
+      NonConcreteOperation => "nonconc_op"
+      InvalidOperand => "invalid_operand"
+      StaticReferenceError => "static_ref"
+      UnresolvedDependency => "unresolved"
+      AmbiguousChoice => "ambiguous"
+      ResourceFailure => "resource"
+      MatcherFatal => "matcher"
+      OtherFailure => "other"
+    }
+    let orig = match f.origin_operand {
+      Some(ConcreteOperand) => "concrete"
+      Some(PredeclaredConstraint) => "predeclared"
+      Some(BoundConstraint(_)) => "bound"
+      Some(DerivedConstraint) => "derived"
+      Some(PendingOperand) => "pending"
+      None => "none"
+    }
+    "(cause=\{c} depth=\{f.container_depth} orig=\{orig} msg=\{e.message})"
+  }
+  let describe = fn(
+    res : Result[BodyProjectionSourceOutcome, Value],
+    ev : Evaluator,
+    msg : StringBuilder,
+  ) {
+    match res {
+      Ok(BodySourcePresent(r)) => msg.write_string("Present(\{r})")
+      Ok(BodySourceAbsent) => msg.write_string("Absent")
+      Ok(BodySourceWaiting) => msg.write_string("Waiting")
+      Ok(BodySourceUnknown) => msg.write_string("Unknown")
+      Err(v) => {
+        msg.write_string("Err(")
+        for e in collect_errors(v) {
+          msg.write_string(dump_cause(e, ev))
+        }
+        msg.write_string(")")
+      }
+    }
+  }
+  let e14 = @syntax.parse_expr("{k:9,bad:{}.p & int}").unwrap()
+  let sc = ev.new_scope(None)
+  let r14 = ev.resolve_body_projection_struct_query(
+    e14,
+    sc,
+    0,
+    FieldKey::new(Regular, "k", 0),
+    [],
+    0,
+  )
+  describe(r14, ev, msg)
+  msg.write_string(" | raw=")
+  let rv = ev.eval_expr_in_scope(sc, e14)
+  for e in collect_errors(rv) {
+    msg.write_string(dump_cause(e, ev))
+  }
+  let e11 = @syntax.parse_expr("{k:9,bad:x}").unwrap()
+  let sc2 = ev.new_scope(None)
+  sc2.lets.push({ name: "x", expr: e11, decl_scope: sc2, state: Unstarted, })
+  let r11 = ev.resolve_body_projection_struct_query(
+    e11,
+    sc2,
+    0,
+    FieldKey::new(Regular, "k", 0),
+    [],
+    0,
+  )
+  msg.write_string(" || 11=")
+  describe(r11, ev, msg)
+  let _ = msg.to_string()
+  match r14 {
+    Ok(BodySourcePresent(false)) => ()
+    _ => fail("fallback projection must report availability")
+  }
+  match r11 {
+    Err(v) => {
+      let errs = collect_errors(v)
+      assert_true(errs.length() > 0)
+      match ev.ensure_eval_failure(errs[0]).cause {
+        StaticReferenceError => ()
+        _ => fail("self-reference must be a static reference failure")
+      }
+    }
+    _ => fail("self-reference in let rhs must fail")
+  }
+  match rv {
+    Bottom(errs) =>
+      match ev.ensure_eval_failure(errs[0]).cause {
+        MissingProjection => ()
+        _ => fail("read failure inside conjunction must remain projection")
+      }
+    _ => fail("projection conjunction in sibling must fail raw eval")
+  }
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+fn r5_cause_tag(c : EvalCause) -> String {
+  match c {
+    ConstraintConflict => "constraint_conflict"
+    MissingProjection => "missing_projection"
+    AbsentOptionalRead => "absent_optional"
+    NonConcreteInterpolation => "nonconc_interp"
+    NonConcreteOperation => "nonconc_op"
+    InvalidOperand => "invalid_operand"
+    StaticReferenceError => "static_ref"
+    UnresolvedDependency => "unresolved"
+    AmbiguousChoice => "ambiguous"
+    ResourceFailure => "resource"
+    MatcherFatal => "matcher"
+    OtherFailure => "other"
+  }
+}
+
+///|
+fn r5_origin_tag(o : OperandOrigin?) -> String {
+  match o {
+    Some(ConcreteOperand) => "concrete"
+    Some(PredeclaredConstraint) => "predeclared"
+    Some(BoundConstraint(_)) => "bound"
+    Some(DerivedConstraint) => "derived"
+    Some(PendingOperand) => "pending"
+    None => "none"
+  }
+}
+
+///|
+fn r5_first_failure(ev : Evaluator, v : Value) -> EvalFailure raise {
+  let errs = collect_errors(v)
+  if errs.is_empty() {
+    fail("expected an error payload")
+  }
+  ev.ensure_eval_failure(errs[0])
+}
+
+///|
+fn r5_outcome(ev : Evaluator, src : String) -> EvalOutcome {
+  let expr = @syntax.parse_expr(src).unwrap()
+  let sc = ev.new_scope(None)
+  ev.body_evidence_eval_outcome(sc, expr)
+}
+
+///|
+fn r5_failure_of_outcome(o : EvalOutcome) -> EvalFailure raise {
+  match o {
+    EvalFailed(fs) =>
+      if fs.is_empty() {
+        fail("empty EvalFailed payload")
+      } else {
+        fs[0]
+      }
+    _ => fail("expected EvalFailed outcome")
+  }
+}
+
+///|
+fn r5_disposition_tag(ev : Evaluator, src : String) -> String {
+  match r5_outcome(ev, src) {
+    EvalReady(_) => "ready"
+    EvalWaiting => "waiting"
+    EvalFatal(_) => "fatal"
+    EvalFailed(fs) => {
+      let original = ev.eval_outcome_to_value(EvalFailed(fs))
+      match ev.classify_candidate_failures(fs, original) {
+        CandidateLive => "live"
+        CandidateDead(_) => "dead"
+        CandidateWaiting => "waiting"
+        CandidateReject(_) => "reject"
+        CandidateFatal(_) => "fatal"
+      }
+    }
+  }
+}
+
+///|
+test "batch4a r5 w1 local projection demand and target reads" {
+  let ok_src = "z: {if true {let x={k:9,bad:{}.p}, a?: x.k}}\n"
+  r3_r2_assert_z_a(eval_source(ok_src), 9N, ok_src)
+  let bad_src = "z: {if true {let x={k:9,bad:{}.p}, a?: x.bad}}\n"
+  let bad_v = eval_source(bad_src)
+  assert_true(bad_v.is_bottom())
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let expr = @syntax.parse_expr("{k:9,bad:{}.p}").unwrap()
+  let sc = ev.new_scope(None)
+  match
+    ev.resolve_body_projection_struct_query(
+      expr,
+      sc,
+      0,
+      FieldKey::new(Regular, "k", 0),
+      [],
+      0,
+    ) {
+    Ok(BodySourcePresent(false)) => ()
+    _ => fail("target k must be present without evaluating sibling bad")
+  }
+  match
+    ev.resolve_body_projection_struct_query(
+      expr,
+      sc,
+      0,
+      FieldKey::new(Regular, "bad", 0),
+      [],
+      0,
+    ) {
+    Err(v) => {
+      let f = r5_first_failure(ev, v)
+      assert_eq(r5_cause_tag(f.cause), "missing_projection")
+    }
+    _ => fail("target bad read must propagate its failure")
+  }
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r5 w2 source consistency vs read failure causes" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let read_expr = @syntax.parse_expr("{k:9,bad:{}.p}").unwrap()
+  let read_v = ev.eval_expr_in_scope(ev.new_scope(None), read_expr)
+  let read_f = r5_first_failure(ev, read_v)
+  assert_eq(r5_cause_tag(read_f.cause), "missing_projection")
+  assert_eq(read_f.container_depth, 1)
+  let conf_expr = @syntax.parse_expr("{k:9,bad:1&2}").unwrap()
+  let conf_v = ev.eval_expr_in_scope(ev.new_scope(None), conf_expr)
+  let conf_f = r5_first_failure(ev, conf_v)
+  assert_eq(r5_cause_tag(conf_f.cause), "constraint_conflict")
+  assert_true(conf_f.container_depth >= 1)
+  match
+    ev.resolve_body_projection_struct_query(
+      read_expr,
+      ev.new_scope(None),
+      0,
+      FieldKey::new(Regular, "k", 0),
+      [],
+      0,
+    ) {
+    Ok(BodySourcePresent(false)) => ()
+    _ => fail("read error in sibling must keep source available")
+  }
+  match
+    ev.resolve_body_projection_struct_query(
+      conf_expr,
+      ev.new_scope(None),
+      0,
+      FieldKey::new(Regular, "k", 0),
+      [],
+      0,
+    ) {
+    Ok(BodySourceAbsent) => ()
+    _ => fail("source conflict must mark projection source absent")
+  }
+  assert_true(
+    eval_source("z: {if true {let x={k:9,bad:{}.p}, a?: x.bad}}\n").is_bottom(),
+  )
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r5 w3 abstract constraints vs failed computations" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  match r5_outcome(ev, "[int]") {
+    EvalReady(List(_)) => ()
+    _ => fail("abstract list constraint must stay ready")
+  }
+  let f_interp = r5_failure_of_outcome(r5_outcome(ev, "[\"\\(int)\"]"))
+  assert_eq(r5_cause_tag(f_interp.cause), "nonconc_interp")
+  assert_eq(f_interp.container_depth, 1)
+  let f_op = r5_failure_of_outcome(r5_outcome(ev, "[int+1]"))
+  assert_eq(r5_cause_tag(f_op.cause), "invalid_operand")
+  assert_eq(r5_origin_tag(f_op.origin_operand), "predeclared")
+  assert_eq(f_op.container_depth, 1)
+  let f_bound = r5_failure_of_outcome(r5_outcome(ev, "{p:int,q:p+1}"))
+  assert_eq(r5_cause_tag(f_bound.cause), "nonconc_op")
+  assert_eq(r5_origin_tag(f_bound.origin_operand), "bound")
+  assert_eq(f_bound.container_depth, 1)
+  let f_concrete = r5_failure_of_outcome(r5_outcome(ev, "[1+true]"))
+  assert_eq(r5_cause_tag(f_concrete.cause), "invalid_operand")
+  assert_eq(r5_origin_tag(f_concrete.origin_operand), "concrete")
+  let part = @syntax.BytesInterpPart::Expr(@syntax.parse_expr("int").unwrap())
+  let bspan = @syntax.parse_expr("1").unwrap().span()
+  let bv = ev.eval_bytes_interp(ev.new_scope(None), [part], bspan)
+  let bf = r5_first_failure(ev, bv)
+  assert_eq(r5_cause_tag(bf.cause), "nonconc_interp")
+  let (analysis, _ctx, _base) = r3_evidence_analysis(
+    ev,
+    "{let x = 7}",
+    "r5w3",
+    true,
+    [],
+  )
+  match
+    ev.body_evidence_branch_liveness(
+      analysis,
+      @syntax.parse_expr("[int]").unwrap(),
+    ) {
+    Ok(ConstraintLive) => ()
+    _ => fail("abstract list branch must be live")
+  }
+  match
+    ev.body_evidence_branch_liveness(
+      analysis,
+      @syntax.parse_expr("[\"\\(int)\"]").unwrap(),
+    ) {
+    Ok(ConstraintDead(_)) => ()
+    _ => fail("interpolation failure branch must be dead")
+  }
+  match
+    ev.body_evidence_branch_liveness(
+      analysis,
+      @syntax.parse_expr("[int+1]").unwrap(),
+    ) {
+    Err(_) => ()
+    _ => fail("non-concrete predeclared operand must reject")
+  }
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r5 w4 cause propagation across containers" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let depth0 = r5_failure_of_outcome(r5_outcome(ev, "\"\\(int)\""))
+  assert_eq(r5_cause_tag(depth0.cause), "nonconc_interp")
+  assert_eq(depth0.container_depth, 0)
+  let depth1 = r5_failure_of_outcome(r5_outcome(ev, "[\"\\(int)\"]"))
+  assert_eq(depth1.container_depth, 1)
+  let depth2a = r5_failure_of_outcome(r5_outcome(ev, "[[\"\\(int)\"]]"))
+  assert_eq(r5_cause_tag(depth2a.cause), "nonconc_interp")
+  assert_eq(depth2a.container_depth, 2)
+  let depth2b = r5_failure_of_outcome(r5_outcome(ev, "{k:{v:\"\\(int)\"}}"))
+  assert_eq(depth2b.container_depth, 2)
+  let depth2c = r5_failure_of_outcome(r5_outcome(ev, "[{k:\"\\(int)\"}]"))
+  assert_eq(depth2c.container_depth, 2)
+  let depth2d = r5_failure_of_outcome(r5_outcome(ev, "{k:[\"\\(int)\"]}"))
+  assert_eq(depth2d.container_depth, 2)
+  let conf2 = r5_failure_of_outcome(r5_outcome(ev, "[[1&2]]"))
+  assert_eq(r5_cause_tag(conf2.cause), "constraint_conflict")
+  assert_eq(conf2.container_depth, 2)
+  assert_eq(r5_disposition_tag(ev, "\"\\(int)\""), "dead")
+  assert_eq(r5_disposition_tag(ev, "[\"\\(int)\"]"), "dead")
+  assert_eq(r5_disposition_tag(ev, "[[\"\\(int)\"]]"), "live")
+  assert_eq(r5_disposition_tag(ev, "{k:{v:\"\\(int)\"}}"), "live")
+  assert_eq(r5_disposition_tag(ev, "{k:[\"\\(int)\"]}"), "live")
+  assert_eq(r5_disposition_tag(ev, "[[1&2]]"), "dead")
+  assert_eq(r5_disposition_tag(ev, "[int+1]"), "reject")
+  assert_eq(r5_disposition_tag(ev, "int+1"), "reject")
+}
+
+///|
+test "batch4a r5 w5 candidate isolation and inner resolution" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  match r5_outcome(ev, "1&2 | 3") {
+    EvalReady(Int(n)) => assert_eq(n, 3N)
+    _ => fail("resolved inner disjunction must yield concrete 3")
+  }
+  let (analysis, _ctx, _base) = r3_evidence_analysis(
+    ev,
+    "{let x = 7}",
+    "r5w5",
+    true,
+    [],
+  )
+  let parse = fn(src : String) -> @syntax.Expr {
+    @syntax.parse_expr(src).unwrap()
+  }
+  match ev.body_evidence_branch_liveness(analysis, parse("[1&2]")) {
+    Ok(ConstraintDead(_)) => ()
+    _ => fail("failed inner branch must remain dead")
+  }
+  match ev.body_evidence_branch_liveness(analysis, parse("3")) {
+    Ok(ConstraintLive) => ()
+    _ => fail("resolved inner value must stay live")
+  }
+  let interp_e = parse("\"\\(int)\"")
+  match ev.body_evidence_branch_liveness(analysis, interp_e) {
+    Ok(ConstraintDead(_)) => ()
+    _ => fail("interp branch must be dead after sibling resolution")
+  }
+  match ev.body_evidence_branch_liveness(analysis, parse("[int]")) {
+    Ok(ConstraintLive) => ()
+    _ => fail("abstract branch must stay live")
+  }
+  r4_assert_absent_optional_src("z: {if true {let x=7\n a?: x|(1&2 | 3)}}\n")
+  let dec_a = r3_r2_body_decisions(
+    ev,
+    "{let x=7, a?: x|[1&2]}",
+    "r5w5a",
+    true,
+    [],
+  )
+  r3_r2_expect_decision(dec_a, "a", "O", "N", "present", "r5w5a")
+  let dec_b = r3_r2_body_decisions(
+    ev,
+    "{let x=7, a?: x|[1&2]}",
+    "r5w5b",
+    true,
+    [],
+  )
+  r3_r2_expect_decision(dec_b, "a", "O", "N", "present", "r5w5b")
+  match r5_outcome(ev, "[int]") {
+    EvalReady(List(_)) => ()
+    _ => fail("next candidate must not inherit failure")
+  }
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r5 w6 cache cold hot consistency" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let sc = ev.new_scope(None)
+  let expr = @syntax.parse_expr("[1&2]").unwrap()
+  let v1 = ev.eval_expr_in_scope(sc, expr)
+  let errs1 = collect_errors(v1)
+  let f1 = r5_first_failure(ev, v1)
+  let path1 = errs1[0].path.copy()
+  let msg1 = errs1[0].message
+  let cause1 = r5_cause_tag(f1.cause)
+  let depth1 = f1.container_depth
+  let (analysis, _ctx, _base) = r3_evidence_analysis(
+    ev,
+    "{let x = 7}",
+    "r5w6",
+    true,
+    [],
+  )
+  match ev.body_evidence_branch_liveness(analysis, expr) {
+    Ok(ConstraintDead(_)) => ()
+    _ => fail("cached failure must stay dead after liveness query")
+  }
+  let v2 = ev.eval_expr_in_scope(sc, expr)
+  let errs2 = collect_errors(v2)
+  let f2 = r5_first_failure(ev, v2)
+  assert_eq(r5_cause_tag(f2.cause), cause1)
+  assert_eq(f2.container_depth, depth1)
+  assert_eq(errs2[0].path, path1)
+  assert_eq(errs2[0].message, msg1)
+  let good_src = "u: {\n  z: {if true {let x={k:9,bad:{}.p}, a?: x.k}}\n}\n"
+  let a1 = batch4a_eval_toplevel(ev, good_src)
+  r4_assert_toplevel_a(a1, 9N, "w6 good first")
+  let proj_expr = @syntax.parse_expr("{k:9,bad:{}.p}").unwrap()
+  match
+    ev.resolve_body_projection_struct_query(
+      proj_expr,
+      ev.new_scope(None),
+      0,
+      FieldKey::new(Regular, "k", 0),
+      [],
+      0,
+    ) {
+    Ok(BodySourcePresent(false)) => ()
+    _ => fail("projection presence must survive cache alternation")
+  }
+  let a2 = batch4a_eval_toplevel(ev, good_src)
+  r4_assert_toplevel_a(a2, 9N, "w6 good second")
+  let bad_src = "u: {\n  z: {if true {let x={k:9,bad:missingName}, a?: x.k}}\n}\n"
+  let b1 = batch4a_eval_toplevel(ev, bad_src)
+  let be1 = collect_errors(b1)
+  assert_true(be1.length() > 0)
+  let bf1 = ev.ensure_eval_failure(be1[0])
+  assert_eq(r5_cause_tag(bf1.cause), "static_ref")
+  let b2 = batch4a_eval_toplevel(ev, bad_src)
+  let be2 = collect_errors(b2)
+  assert_true(be2.length() > 0)
+  let bf2 = ev.ensure_eval_failure(be2[0])
+  assert_eq(r5_cause_tag(bf2.cause), "static_ref")
+  assert_eq(be2[0].path, be1[0].path)
+  let a3 = batch4a_eval_toplevel(ev, good_src)
+  r4_assert_toplevel_a(a3, 9N, "w6 good after failure")
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r5 w7 budget pending recovery and traps" {
+  let low_steps = eval_source(
+    "z: {if true {let x={k:9,bad:{}.p & int}, a?: x.k}}\n",
+    limits={ ..EvalLimits::default(), max_eval_steps: 1, },
+  )
+  assert_true(low_steps.is_bottom())
+  assert_true(collect_errors(low_steps).any(fn(e) { e.kind == ResourceLimit }))
+  let low_depth = eval_source(
+    "z: {if true {if true {let x={k:9,bad:{}.p}, a?: x.k}}}\n",
+    limits={ ..EvalLimits::default(), max_depth: 2, },
+  )
+  assert_true(low_depth.is_bottom())
+  assert_true(collect_errors(low_depth).any(fn(e) { e.kind == ResourceLimit }))
+  let low_branch = eval_source("z: {if true {let x=7\n a?: x|[3&4]}}\n", limits={
+    ..EvalLimits::default(),
+    max_disjunction_branches: 1,
+  })
+  assert_true(low_branch.is_bottom())
+  assert_true(collect_errors(low_branch).any(fn(e) { e.kind == ResourceLimit }))
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let bad = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x={k:9,bad:missingName}, a?: x.k}}\n}\n",
+  )
+  assert_true(collect_errors(bad).length() > 0)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  let good = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x={k:9,bad:{}.p & int}, a?: x.k}}\n}\n",
+  )
+  r4_assert_toplevel_a(good, 9N, "w7 failure sibling recovery")
+  let recursive = eval_source(
+    "#Node: {val: int, next?: #Node, bad?: next}\nu: #Node & {val: 1, next: {val: 2}}\n",
+  )
+  assert_false(recursive.is_bottom())
+  let hscope = ev.new_scope(None)
+  let hbind : HostBinding = {
+    host_id: 97,
+    owner_scope_id: hscope.id,
+    key: FieldKey::new(Regular, "host", hscope.owner_pkg_id),
+    owner_pkg: hscope.owner_pkg_id,
+    parent_host_id: 0,
+  }
+  let henv : HostSlotEnv = {
+    binding: hbind,
+    view_generation: 13,
+    slot_groups: [],
+    slot_owner_scopes: [],
+    slot_index: Map([]),
+    phase: HostReady,
+    selection_identity: "r5w7",
+    ctx_id: 0,
+    potential_fields: [],
+    dynamic_sources: false,
+    dynamic_keys: Map([]),
+  }
+  ev.host_frames.push({ binding: hbind, env: Some(henv), prep: None, })
+  let hosted = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x={k:9,bad:{}.p}, a?: x.k}}\n}\n",
+  )
+  r4_assert_toplevel_a(hosted, 9N, "w7 host generation")
+  assert_eq(ev.host_frames.length(), 1)
+  match ev.host_frames[0].env {
+    Some(env) => assert_eq(env.view_generation, 13)
+    None => fail("host env lost after r5 query")
+  }
+  assert_true(ev.host_frames[0].prep is None)
+  assert_eq(ev.current_host_view_generation(), 13)
+  ignore(ev.host_frames.pop())
+  let trap_scope = b46_struct_scope(
+    ev, "{\n z: {if true {let x={k:9,bad:1+true}, a?: x.k}}\n}",
+  )
+  let trap_expr = @syntax.parse_expr("z").unwrap()
+  let (trap_out, trapped) = ev.budget.with_matcher_fatal_trap(fn() {
+    ev.eval_expr_in_scope(trap_scope, trap_expr)
+  })
+  let _ = trap_out
+  assert_true(trapped.is_empty())
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r5 w8 declaration order and supplementation" {
+  let order_ok = [
+    "z: {if true {let x={k:9,bad:{}.p}, a?: x.k}}\n", "z: {if true {let x={bad:{}.p,k:9}, a?: x.k}}\n",
+  ]
+  for src in order_ok {
+    r3_r2_assert_z_a(eval_source(src), 9N, src)
+  }
+  let order_absent = [
+    "z: {if true {let x={k:9,bad:1&2}, a?: x.k}}\n", "z: {if true {let x={bad:1&2,k:9}, a?: x.k}}\n",
+  ]
+  for src in order_absent {
+    r4_assert_absent_optional_src(src)
+  }
+  let merged_order = [
+    "z: {if true {let x={k:{v:2},k:{w:3}}, a?: x.k.v}}\n", "z: {if true {let x={k:{w:3},k:{v:2}}, a?: x.k.v}}\n",
+  ]
+  for src in merged_order {
+    r3_r2_assert_z_a(eval_source(src), 2N, src)
+  }
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let dead1 = r5_failure_of_outcome(r5_outcome(ev, "{p:int,q:p+1}"))
+  assert_eq(r5_cause_tag(dead1.cause), "nonconc_op")
+  assert_eq(r5_origin_tag(dead1.origin_operand), "bound")
+  match r5_outcome(ev, "{p:int,q:p+1,p:2}") {
+    EvalReady(Struct(_)) => ()
+    _ => fail("later declaration must supplement unresolved operand")
+  }
+  let dead2 = r5_failure_of_outcome(r5_outcome(ev, "{p:int,q:p+1}"))
+  assert_eq(r5_cause_tag(dead2.cause), "nonconc_op")
+  match r5_outcome(ev, "({p:int,q:p+1}&{p:2})") {
+    EvalReady(_) => ()
+    _ => fail("external supplementation must resolve operand")
+  }
+  match r5_outcome(ev, "{p:int,q:p+1,p:2}") {
+    EvalReady(Struct(_)) => ()
+    _ => fail("repeated supplemented instance must stay ready")
+  }
+  r3_r2_assert_z_a(
+    eval_source("z: {if true {let x={p:int}, a?: x.p & 2}}\n"),
+    2N,
+    "w8 external p:int & 2",
+  )
+  r3_r2_assert_z_a(
+    eval_source("z: {if true {let x={p:2}, a?: x.p & 2}}\n"),
+    2N,
+    "w8 concrete p:2 & 2",
+  )
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+fn r6_slot_origin_tag(o : SlotContributionOrigin) -> String {
+  match o {
+    StaticDeclaration => "static"
+    ActiveYield => "active"
+    DynamicLabel => "dynamic"
+    PatternContribution => "pattern"
+    EmbeddedContribution => "embedded"
+    ExternalContribution => "external"
+  }
+}
+
+///|
+fn r6_target_presence_tag(o : TargetPresenceOrigin) -> String {
+  match o {
+    NoTarget => "none"
+    OptionalOnly => "optional_only"
+    StaticTarget => "static"
+    ActiveRegularTarget => "active_regular"
+    ActiveRequiredTarget => "active_required"
+    UndeterminedTarget => "undetermined"
+  }
+}
+
+///|
+fn r6_target_evidence_tag(o : TargetEvidenceOutcome) -> String {
+  match o {
+    TargetEvidencePresent(_) => "present"
+    TargetEvidenceAbsent => "absent"
+    TargetEvidenceWaiting => "waiting"
+    TargetEvidenceFailed(_) => "failed"
+  }
+}
+
+///|
+fn r6_requirement_tag(r : OperandRequirement) -> String {
+  match r {
+    Satisfied => "satisfied"
+    NeedsBoundValue => "bound"
+    InvalidConstraintOperand => "invalid"
+    OperandWaiting => "waiting"
+    ExistingFailure => "existing"
+  }
+}
+
+///|
+fn r6_disposition_tag(d : BinaryDisposition) -> String {
+  match d {
+    BinaryReject => "reject"
+    BinaryWaiting => "waiting"
+    BinaryNonConcrete => "nonconcrete"
+    BinaryFatal => "fatal"
+    BinaryOrdinary => "ordinary"
+  }
+}
+
+///|
+fn r6_prepare_struct_instance(
+  ev : Evaluator,
+  src : String,
+) -> PreparedInstance raise {
+  let expr = @syntax.parse_expr(src).unwrap()
+  let scope = ev.new_scope(None)
+  let pid = match ev.plan_term_for_expr(scope, expr) {
+    Err(_) => fail("r6 plan term error: " + src)
+    Ok(Some(id)) => id
+    Ok(None) =>
+      match expr {
+        Struct(ds, _) =>
+          match ev.plan_from_struct_decls(ds, Some(scope), 0) {
+            Ok(id) => id
+            Err(_) => fail("r6 fallback plan error: " + src)
+          }
+        _ => fail("r6 expected struct plan: " + src)
+      }
+  }
+  match ev.prepare_plan_instance_roots_typed([pid]) {
+    PreparedCheckReady(p) => p
+    PreparedCheckPending => fail("r6 preparation pending: " + src)
+    PreparedCheckErr(_, _) => fail("r6 preparation error: " + src)
+  }
+}
+
+///|
+fn r6_slot_for(
+  prep : PreparedInstance,
+  name : String,
+) -> (Int32, FieldGroup, SlotEvidence) raise {
+  let fk = FieldKey::new(Regular, name, 0)
+  let si = match prep.slot_index.get(field_key_cache_key(fk)) {
+    Some(si) => si
+    None => fail("r6 slot missing: " + name)
+  }
+  (si, prep.slot_groups[si], prep.slot_evidence[si])
+}
+
+///|
+fn r6_count_origin(slot : SlotEvidence, origin_tag : String) -> Int32 {
+  let mut n = 0
+  for c in slot.contributions {
+    if r6_slot_origin_tag(c.origin) == origin_tag {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+fn r6_resolve_target_outcome(
+  ev : Evaluator,
+  src : String,
+  name : String,
+) -> TargetEvidenceOutcome raise {
+  let prep = r6_prepare_struct_instance(ev, src)
+  ev.resolve_target_evidence(
+    prep,
+    FieldKey::new(Regular, name, 0),
+    ProjectionRead,
+  )
+}
+
+///|
+fn r6_binary_failure_of_outcome(
+  ev : Evaluator,
+  o : EvalOutcome,
+) -> EvalFailure raise {
+  let fs = match o {
+    EvalFailed(fs) => fs
+    EvalFatal(v) => ev.eval_failures_of_errors(collect_errors(v))
+    EvalWaiting => fail("r6 outcome waiting")
+    EvalReady(v) => ev.eval_failures_of_errors(collect_errors(v))
+  }
+  for f in fs {
+    if f.binary_evidence is Some(_) {
+      return f
+    }
+  }
+  fail("r6 no binary failure in outcome")
+}
+
+///|
+fn r6_binary_evidence(f : EvalFailure) -> BinaryFailureEvidence raise {
+  match f.binary_evidence {
+    Some(ev) => ev
+    None => fail("r6 failure lacks binary evidence")
+  }
+}
+
+///|
+test "batch4a r6 w1 slot contribution provenance identity" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let key = FieldKey::new(Regular, "k", 0)
+  let prep = r6_prepare_struct_instance(ev, "{k:11,if true{k:5}}")
+  let (_si, group, slot) = r6_slot_for(prep, "k")
+  assert_true(group.entries.length() >= 2)
+  assert_eq(slot.contributions.length(), group.entries.length())
+  let mut saw_static = false
+  let mut saw_active = false
+  for c in slot.contributions {
+    assert_eq(c.field_key.kind, Regular)
+    assert_eq(c.field_key.name, "k")
+    assert_true(!c.source_key.is_empty())
+    assert_true(!c.spec_key.is_empty())
+    assert_true(c.entry_index >= 0 && c.entry_index < group.entries.length())
+    assert_false(c.dynamic_key)
+    assert_false(c.pattern_generated)
+    match c.origin {
+      StaticDeclaration => {
+        saw_static = true
+        assert_true(c.declared_constraint == Normal)
+        assert_true(c.effective_constraint == Normal)
+      }
+      ActiveYield => {
+        saw_active = true
+        assert_true(c.declared_constraint == Normal)
+        assert_true(c.effective_constraint == Normal)
+      }
+      _ => fail("unexpected origin for static+active slot")
+    }
+  }
+  assert_true(saw_static && saw_active)
+  assert_eq(
+    r6_target_presence_tag(ev.resolve_target_presence_origin(prep, key)),
+    "active_regular",
+  )
+  let static_only = r6_prepare_struct_instance(ev, "{k:11}")
+  let (_, _, static_slot) = r6_slot_for(static_only, "k")
+  assert_eq(r6_count_origin(static_slot, "static"), 1)
+  assert_eq(r6_count_origin(static_slot, "active"), 0)
+  assert_eq(
+    r6_target_presence_tag(ev.resolve_target_presence_origin(static_only, key)),
+    "static",
+  )
+  let inactive = r6_prepare_struct_instance(ev, "{k:11,if false{k:5}}")
+  let (_, _, inactive_slot) = r6_slot_for(inactive, "k")
+  assert_eq(r6_count_origin(inactive_slot, "active"), 0)
+  assert_eq(
+    r6_target_presence_tag(ev.resolve_target_presence_origin(inactive, key)),
+    "static",
+  )
+  let active_only = r6_prepare_struct_instance(ev, "{if true{k:5}}")
+  let (_, _, active_slot) = r6_slot_for(active_only, "k")
+  assert_eq(r6_count_origin(active_slot, "active"), 1)
+  assert_eq(
+    r6_target_presence_tag(ev.resolve_target_presence_origin(active_only, key)),
+    "active_regular",
+  )
+  let optional_active = r6_prepare_struct_instance(ev, "{k:11,if true{k?:5}}")
+  let (_, _, opt_slot) = r6_slot_for(optional_active, "k")
+  let mut saw_optional_active = false
+  for c in opt_slot.contributions {
+    if c.origin is ActiveYield {
+      saw_optional_active = true
+      assert_true(c.effective_constraint == Optional)
+    }
+  }
+  assert_true(saw_optional_active)
+  assert_eq(
+    r6_target_presence_tag(
+      ev.resolve_target_presence_origin(optional_active, key),
+    ),
+    "static",
+  )
+  let required_active = r6_prepare_struct_instance(ev, "{k:11,if true{k!:5}}")
+  let (_, _, req_slot) = r6_slot_for(required_active, "k")
+  let mut saw_required_active = false
+  for c in req_slot.contributions {
+    if c.origin is ActiveYield {
+      saw_required_active = true
+      assert_true(c.effective_constraint == Required)
+    }
+  }
+  assert_true(saw_required_active)
+  assert_eq(
+    r6_target_presence_tag(
+      ev.resolve_target_presence_origin(required_active, key),
+    ),
+    "active_required",
+  )
+  let dynamic_mixed = r6_prepare_struct_instance(ev, "{k:11,(\"k\"):5}")
+  let (_, _, dyn_slot) = r6_slot_for(dynamic_mixed, "k")
+  assert_eq(r6_count_origin(dyn_slot, "dynamic"), 1)
+  let mut saw_dynamic = false
+  for c in dyn_slot.contributions {
+    if c.origin is DynamicLabel {
+      saw_dynamic = true
+      assert_true(c.dynamic_key)
+    }
+  }
+  assert_true(saw_dynamic)
+  assert_eq(
+    r6_target_presence_tag(
+      ev.resolve_target_presence_origin(dynamic_mixed, key),
+    ),
+    "static",
+  )
+  let dynamic_only = r6_prepare_struct_instance(ev, "{(\"k\"):5}")
+  let (_, _, dyn_only_slot) = r6_slot_for(dynamic_only, "k")
+  assert_eq(r6_count_origin(dyn_only_slot, "dynamic"), 1)
+  assert_eq(
+    r6_target_presence_tag(ev.resolve_target_presence_origin(dynamic_only, key)),
+    "none",
+  )
+  let optional_only = r6_prepare_struct_instance(ev, "{k?:11}")
+  let (_si_opt, opt_only_group, opt_only_slot) = r6_slot_for(optional_only, "k")
+  assert_true(opt_only_group.constraint == Optional)
+  let mut saw_optional_static = false
+  for c in opt_only_slot.contributions {
+    if c.origin is StaticDeclaration {
+      saw_optional_static = true
+      assert_true(c.declared_constraint == Optional)
+      assert_true(c.effective_constraint == Optional)
+    }
+  }
+  assert_true(saw_optional_static)
+  assert_eq(
+    r6_target_presence_tag(
+      ev.resolve_target_presence_origin(optional_only, key),
+    ),
+    "optional_only",
+  )
+  let req_static = r6_prepare_struct_instance(ev, "{k!:11}")
+  let (_, _, req_static_slot) = r6_slot_for(req_static, "k")
+  let mut saw_required_static = false
+  for c in req_static_slot.contributions {
+    if c.origin is StaticDeclaration {
+      saw_required_static = true
+      assert_true(c.declared_constraint == Required)
+    }
+  }
+  assert_true(saw_required_static)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r6 w2 fixed point withdrawal and instance isolation" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let key = FieldKey::new(Regular, "k", 0)
+  let prep_true = r6_prepare_struct_instance(ev, "{k:11,if true{k:5}}")
+  let (_, _, slot_true) = r6_slot_for(prep_true, "k")
+  assert_eq(r6_count_origin(slot_true, "active"), 1)
+  let prep_false = r6_prepare_struct_instance(ev, "{k:11,if false{k:5}}")
+  let (_, _, slot_false) = r6_slot_for(prep_false, "k")
+  assert_eq(r6_count_origin(slot_false, "active"), 0)
+  let (_, _, slot_true_again) = r6_slot_for(prep_true, "k")
+  assert_eq(r6_count_origin(slot_true_again, "active"), 1)
+  let prep_true2 = r6_prepare_struct_instance(ev, "{k:11,if true{k:5}}")
+  let (_, _, slot_true2) = r6_slot_for(prep_true2, "k")
+  assert_eq(r6_count_origin(slot_true2, "active"), 1)
+  assert_eq(
+    r6_target_presence_tag(ev.resolve_target_presence_origin(prep_true2, key)),
+    "active_regular",
+  )
+  let prep_nested_false = r6_prepare_struct_instance(
+    ev, "{k:11,if true{if false{k:5}}}",
+  )
+  let (_, _, slot_nested) = r6_slot_for(prep_nested_false, "k")
+  assert_eq(r6_count_origin(slot_nested, "active"), 0)
+  let prep_for_empty = r6_prepare_struct_instance(ev, "{k:11,for i in []{k:5}}")
+  let (_, _, slot_empty) = r6_slot_for(prep_for_empty, "k")
+  assert_eq(r6_count_origin(slot_empty, "active"), 0)
+  let prep_for_one = r6_prepare_struct_instance(ev, "{k:11,for i in [5]{k:i}}")
+  let (_, _, slot_one) = r6_slot_for(prep_for_one, "k")
+  assert_eq(r6_count_origin(slot_one, "active"), 1)
+  assert_eq(
+    r6_target_presence_tag(ev.resolve_target_presence_origin(prep_for_one, key)),
+    "active_regular",
+  )
+  let prep_conj = r6_prepare_struct_instance(ev, "{k:11,if false{k:5}} & {q:1}")
+  let (_, _, slot_conj) = r6_slot_for(prep_conj, "k")
+  assert_eq(r6_count_origin(slot_conj, "active"), 0)
+  assert_true(
+    eval_source("z: {if true {let x={k:11,if true{k:5}}, a?: x.k}}\n").is_bottom(),
+  )
+  let good = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x={k:11,if false{k:5}}, a?: x.k}}\n}\n",
+  )
+  r4_assert_toplevel_a(good, 11N, "r6 w2 fresh instance")
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r6 w3 target conflict versus source conflict" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let key = FieldKey::new(Regular, "k", 0)
+  let static_conflict = r6_prepare_struct_instance(ev, "{k:11,k:5}")
+  assert_eq(
+    r6_target_presence_tag(
+      ev.resolve_target_presence_origin(static_conflict, key),
+    ),
+    "static",
+  )
+  let facts_static = ev.collect_source_consistency(static_conflict)
+  assert_false(facts_static.pending)
+  assert_true(facts_static.fatal is None)
+  assert_true(facts_static.conflicts.length() > 0)
+  assert_eq(
+    r6_target_evidence_tag(
+      ev.resolve_target_evidence(static_conflict, key, ProjectionRead),
+    ),
+    "absent",
+  )
+  let active_conflict = r6_prepare_struct_instance(ev, "{k:11,if true{k:5}}")
+  assert_eq(
+    r6_target_presence_tag(
+      ev.resolve_target_presence_origin(active_conflict, key),
+    ),
+    "active_regular",
+  )
+  let facts_active = ev.collect_source_consistency(active_conflict)
+  assert_true(facts_active.conflicts.length() > 0)
+  match ev.resolve_target_evidence(active_conflict, key, ProjectionRead) {
+    TargetEvidenceFailed(v) => {
+      let f = r5_first_failure(ev, v)
+      assert_eq(r5_cause_tag(f.cause), "constraint_conflict")
+    }
+    _ => fail("active target conflict must propagate a real failure")
+  }
+  let active_with_sibling = r6_prepare_struct_instance(
+    ev, "{if true{k:11},q:1&2}",
+  )
+  let facts_sibling = ev.collect_source_consistency(active_with_sibling)
+  assert_true(facts_sibling.conflicts.length() > 0)
+  match ev.resolve_target_evidence(active_with_sibling, key, ProjectionRead) {
+    TargetEvidencePresent(required) => assert_false(required)
+    _ => fail("active target must stay present despite sibling conflict")
+  }
+  let active_with_read = r6_prepare_struct_instance(
+    ev, "{k:11,if true{k:5},bad:{}.p}",
+  )
+  let facts_read = ev.collect_source_consistency(active_with_read)
+  assert_true(facts_read.conflicts.length() > 0)
+  assert_true(facts_read.deferred_reads.length() >= 0)
+  match ev.resolve_target_evidence(active_with_read, key, ProjectionRead) {
+    TargetEvidenceFailed(v) => {
+      let f = r5_first_failure(ev, v)
+      assert_eq(r5_cause_tag(f.cause), "constraint_conflict")
+    }
+    _ => fail("active target conflict must survive sibling read failure")
+  }
+  let static_with_sibling = r6_prepare_struct_instance(
+    ev, "{k:11,if true{bad:5},bad:6}",
+  )
+  assert_eq(
+    r6_target_presence_tag(
+      ev.resolve_target_presence_origin(static_with_sibling, key),
+    ),
+    "static",
+  )
+  let facts_static_sib = ev.collect_source_consistency(static_with_sibling)
+  assert_true(facts_static_sib.conflicts.length() > 0)
+  assert_eq(
+    r6_target_evidence_tag(
+      ev.resolve_target_evidence(static_with_sibling, key, ProjectionRead),
+    ),
+    "absent",
+  )
+  let fatal_prep = r6_prepare_struct_instance(ev, "{k:11,if true{k:5},q:int+1}")
+  let facts_fatal = ev.collect_source_consistency(fatal_prep)
+  assert_true(facts_fatal.fatal is Some(_))
+  match ev.resolve_target_evidence(fatal_prep, key, ProjectionRead) {
+    TargetEvidenceFailed(v) => {
+      let errs = collect_errors(v)
+      assert_true(errs.length() > 0)
+      let mut saw_global = false
+      for e in errs {
+        let f = ev.ensure_eval_failure(e)
+        if failure_requires_global_rejection(f) {
+          saw_global = true
+          assert_eq(r5_cause_tag(f.cause), "invalid_operand")
+        }
+      }
+      assert_true(saw_global)
+    }
+    _ => fail("global invalid operand must take fatal precedence")
+  }
+  r4_assert_absent_optional_src("z: {if true {let x={k:11,k:5}, a?: x.k}}\n")
+  let active_v = eval_source(
+    "z: {if true {let x={k:11,if true{k:5}}, a?: x.k}}\n",
+  )
+  assert_true(active_v.is_bottom())
+  r3_r2_assert_z_a(
+    eval_source("z: {if true {let x={if true{k:11},q:1&2}, a?: x.k}}\n"),
+    11N,
+    "r6 w3 active target with sibling conflict",
+  )
+  assert_true(
+    eval_source("z: {if true {let x={k:11,if true{k:5},bad:{}.p}, a?: x.k}}\n").is_bottom(),
+  )
+  assert_eq(
+    r6_target_evidence_tag(
+      r6_resolve_target_outcome(ev, "{k:11,if false{k:5}}", "k"),
+    ),
+    "present",
+  )
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r6 w4 binary operand evidence fidelity" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let f_bound_pre = r6_binary_failure_of_outcome(
+    ev,
+    r5_outcome(ev, "{v:int, t: v+int}"),
+  )
+  let e_bound_pre = r6_binary_evidence(f_bound_pre)
+  assert_eq(r5_origin_tag(Some(e_bound_pre.lhs.origin)), "bound")
+  assert_eq(r5_origin_tag(Some(e_bound_pre.rhs.origin)), "predeclared")
+  assert_false(e_bound_pre.lhs.concrete)
+  assert_false(e_bound_pre.rhs.concrete)
+  assert_true(e_bound_pre.lhs.span is Some(_))
+  assert_true(e_bound_pre.rhs.span is Some(_))
+  assert_eq(r5_cause_tag(f_bound_pre.cause), "invalid_operand")
+  assert_true(failure_requires_global_rejection(f_bound_pre))
+  assert_eq(
+    r6_disposition_tag(
+      classify_binary_failure(e_bound_pre, f_bound_pre.errors[0]),
+    ),
+    "reject",
+  )
+  let ev2 = Evaluator::new_with_config(EvalConfig::default())
+  let f_pre_bound = r6_binary_failure_of_outcome(
+    ev2,
+    r5_outcome(ev2, "{v:int, t: int+v}"),
+  )
+  let e_pre_bound = r6_binary_evidence(f_pre_bound)
+  assert_eq(r5_origin_tag(Some(e_pre_bound.lhs.origin)), "predeclared")
+  assert_eq(r5_origin_tag(Some(e_pre_bound.rhs.origin)), "bound")
+  assert_true(failure_requires_global_rejection(f_pre_bound))
+  assert_eq(
+    r6_disposition_tag(
+      classify_binary_failure(e_pre_bound, f_pre_bound.errors[0]),
+    ),
+    "reject",
+  )
+  assert_eq(r5_disposition_tag(ev, "{v:int, t: v+int}"), "reject")
+  assert_eq(r5_disposition_tag(ev2, "{v:int, t: int+v}"), "reject")
+  let ev3 = Evaluator::new_with_config(EvalConfig::default())
+  let f_int1 = r6_binary_failure_of_outcome(ev3, r5_outcome(ev3, "int+1"))
+  let e_int1 = r6_binary_evidence(f_int1)
+  assert_eq(r5_origin_tag(Some(e_int1.lhs.origin)), "predeclared")
+  assert_eq(r5_origin_tag(Some(e_int1.rhs.origin)), "concrete")
+  assert_true(e_int1.rhs.concrete)
+  assert_eq(r5_cause_tag(f_int1.cause), "invalid_operand")
+  assert_eq(r5_origin_tag(f_int1.origin_operand), "predeclared")
+  assert_true(failure_requires_global_rejection(f_int1))
+  let ev4 = Evaluator::new_with_config(EvalConfig::default())
+  let f_bound = r6_binary_failure_of_outcome(
+    ev4,
+    r5_outcome(ev4, "{p:int,q:p+1}"),
+  )
+  let e_pbound = r6_binary_evidence(f_bound)
+  assert_eq(r5_origin_tag(Some(e_pbound.lhs.origin)), "bound")
+  assert_eq(r5_origin_tag(Some(e_pbound.rhs.origin)), "concrete")
+  assert_eq(r5_cause_tag(f_bound.cause), "nonconc_op")
+  assert_eq(r5_origin_tag(f_bound.origin_operand), "bound")
+  assert_false(failure_requires_global_rejection(f_bound))
+  assert_eq(
+    r6_disposition_tag(classify_binary_failure(e_pbound, f_bound.errors[0])),
+    "nonconcrete",
+  )
+  let ev5 = Evaluator::new_with_config(EvalConfig::default())
+  let f_concrete = r6_binary_failure_of_outcome(ev5, r5_outcome(ev5, "1+true"))
+  let e_concrete = r6_binary_evidence(f_concrete)
+  assert_true(e_concrete.lhs.concrete && e_concrete.rhs.concrete)
+  assert_eq(r5_cause_tag(f_concrete.cause), "invalid_operand")
+  assert_eq(r5_origin_tag(f_concrete.origin_operand), "concrete")
+  assert_false(failure_requires_global_rejection(f_concrete))
+  let pre : BinaryOperandEvidence = {
+    origin: PredeclaredConstraint,
+    concrete: false,
+    span: None,
+  }
+  let bound : BinaryOperandEvidence = {
+    origin: BoundConstraint("v"),
+    concrete: false,
+    span: None,
+  }
+  let derived : BinaryOperandEvidence = {
+    origin: DerivedConstraint,
+    concrete: false,
+    span: None,
+  }
+  let pending : BinaryOperandEvidence = {
+    origin: PendingOperand,
+    concrete: false,
+    span: None,
+  }
+  let existing : BinaryOperandEvidence = {
+    origin: ConcreteOperand,
+    concrete: false,
+    span: None,
+  }
+  let concrete : BinaryOperandEvidence = {
+    origin: ConcreteOperand,
+    concrete: true,
+    span: None,
+  }
+  assert_eq(
+    r6_requirement_tag(classify_operand_requirement(Add, LeftOperand, pre)),
+    "invalid",
+  )
+  assert_eq(
+    r6_requirement_tag(classify_operand_requirement(Add, RightOperand, bound)),
+    "bound",
+  )
+  assert_eq(
+    r6_requirement_tag(classify_operand_requirement(Add, LeftOperand, derived)),
+    "bound",
+  )
+  assert_eq(
+    r6_requirement_tag(classify_operand_requirement(Add, LeftOperand, pending)),
+    "waiting",
+  )
+  assert_eq(
+    r6_requirement_tag(classify_operand_requirement(Add, LeftOperand, existing)),
+    "existing",
+  )
+  assert_eq(
+    r6_requirement_tag(classify_operand_requirement(Add, LeftOperand, concrete)),
+    "satisfied",
+  )
+  let ev_reject : BinaryFailureEvidence = { op: Add, lhs: pre, rhs: bound, }
+  assert_eq(
+    r6_disposition_tag(
+      classify_binary_failure(ev_reject, CueError::new(Incomplete, "x")),
+    ),
+    "reject",
+  )
+  let ev_wait : BinaryFailureEvidence = { op: Add, lhs: pending, rhs: bound, }
+  assert_eq(
+    r6_disposition_tag(
+      classify_binary_failure(ev_wait, CueError::new(Incomplete, "x")),
+    ),
+    "waiting",
+  )
+  let ev_nonconc : BinaryFailureEvidence = {
+    op: Add,
+    lhs: bound,
+    rhs: concrete,
+  }
+  assert_eq(
+    r6_disposition_tag(
+      classify_binary_failure(ev_nonconc, CueError::new(Incomplete, "x")),
+    ),
+    "nonconcrete",
+  )
+  let ev_ordinary : BinaryFailureEvidence = {
+    op: Add,
+    lhs: concrete,
+    rhs: concrete,
+  }
+  assert_eq(
+    r6_disposition_tag(
+      classify_binary_failure(ev_ordinary, CueError::new(InvalidOp, "x")),
+    ),
+    "ordinary",
+  )
+  assert_eq(
+    r6_disposition_tag(
+      classify_binary_failure(ev_ordinary, CueError::new(ResourceLimit, "x")),
+    ),
+    "fatal",
+  )
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r6 w5 binary evidence through containers and caches" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let f_list = r6_binary_failure_of_outcome(
+    ev,
+    r5_outcome(ev, "{v:int, t: [v+int]}"),
+  )
+  let e_list = r6_binary_evidence(f_list)
+  assert_eq(r5_origin_tag(Some(e_list.lhs.origin)), "bound")
+  assert_eq(r5_origin_tag(Some(e_list.rhs.origin)), "predeclared")
+  assert_true(failure_requires_global_rejection(f_list))
+  let f_nested = r6_binary_failure_of_outcome(
+    ev,
+    r5_outcome(ev, "{v:int, t: {u: int+v}}"),
+  )
+  let e_nested = r6_binary_evidence(f_nested)
+  assert_eq(r5_origin_tag(Some(e_nested.lhs.origin)), "predeclared")
+  assert_eq(r5_origin_tag(Some(e_nested.rhs.origin)), "bound")
+  assert_true(failure_requires_global_rejection(f_nested))
+  let f_deep_list = r6_binary_failure_of_outcome(
+    ev,
+    r5_outcome(ev, "{v:int, t: [[v+int]]}"),
+  )
+  let e_deep_list = r6_binary_evidence(f_deep_list)
+  assert_eq(r5_origin_tag(Some(e_deep_list.lhs.origin)), "bound")
+  assert_eq(r5_origin_tag(Some(e_deep_list.rhs.origin)), "predeclared")
+  let prefix_err = ev.prefix_eval_failure_error(f_list.errors[0], "wrap")
+  let prefix_failure = ev.ensure_eval_failure(prefix_err)
+  let e_prefix = r6_binary_evidence(prefix_failure)
+  assert_eq(r5_origin_tag(Some(e_prefix.lhs.origin)), "bound")
+  assert_eq(r5_origin_tag(Some(e_prefix.rhs.origin)), "predeclared")
+  assert_true(failure_requires_global_rejection(prefix_failure))
+  let f_list_hot = r6_binary_failure_of_outcome(
+    ev,
+    r5_outcome(ev, "{v:int, t: [v+int]}"),
+  )
+  let e_list_hot = r6_binary_evidence(f_list_hot)
+  assert_eq(r5_origin_tag(Some(e_list_hot.lhs.origin)), "bound")
+  assert_eq(r5_origin_tag(Some(e_list_hot.rhs.origin)), "predeclared")
+  let f_swapped = r6_binary_failure_of_outcome(
+    ev,
+    r5_outcome(ev, "{v:int, t: {u: int+v}}"),
+  )
+  let e_swapped = r6_binary_evidence(f_swapped)
+  assert_eq(r5_origin_tag(Some(e_swapped.lhs.origin)), "predeclared")
+  assert_eq(r5_origin_tag(Some(e_swapped.rhs.origin)), "bound")
+  let re_list = ev.ensure_eval_failure(f_list.errors[0])
+  let e_re_list = r6_binary_evidence(re_list)
+  assert_eq(r5_origin_tag(Some(e_re_list.lhs.origin)), "bound")
+  assert_eq(r5_origin_tag(Some(e_re_list.rhs.origin)), "predeclared")
+  let re_swapped = ev.ensure_eval_failure(f_swapped.errors[0])
+  let e_re_swapped = r6_binary_evidence(re_swapped)
+  assert_eq(r5_origin_tag(Some(e_re_swapped.lhs.origin)), "predeclared")
+  assert_eq(r5_origin_tag(Some(e_re_swapped.rhs.origin)), "bound")
+  match r5_outcome(ev, "{p:int,q:p+1,p:2}") {
+    EvalReady(Struct(_)) => ()
+    _ => fail("valid supplemented struct must recover after failures")
+  }
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+test "batch4a r6 w6 budget and failure recovery" {
+  let low_steps = eval_source(
+    "z: {if true {let x={k:11,if true{k:5}}, a?: x.k}}\n",
+    limits={ ..EvalLimits::default(), max_eval_steps: 1, },
+  )
+  assert_true(low_steps.is_bottom())
+  assert_true(collect_errors(low_steps).any(fn(e) { e.kind == ResourceLimit }))
+  let low_depth = eval_source(
+    "z: {if true {let x={k:11,if true{k:5}}, a?: x.k}}\n",
+    limits={ ..EvalLimits::default(), max_depth: 2, },
+  )
+  assert_true(low_depth.is_bottom())
+  assert_true(collect_errors(low_depth).any(fn(e) { e.kind == ResourceLimit }))
+  let low_branch = eval_source("z: {if true {let x=7\n a?: x|[3&4]}}\n", limits={
+    ..EvalLimits::default(),
+    max_disjunction_branches: 1,
+  })
+  assert_true(low_branch.is_bottom())
+  assert_true(collect_errors(low_branch).any(fn(e) { e.kind == ResourceLimit }))
+  let fatal_f2b = eval_source(
+    "z: {if true {let n=31\n a?: n | {v:int, t: v+int}}}\n",
+  )
+  assert_true(fatal_f2b.is_bottom())
+  assert_true(collect_errors(fatal_f2b).length() > 0)
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let bad = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x={k:11,if true{k:5}}, a?: x.k}}\n}\n",
+  )
+  assert_true(bad.is_bottom())
+  assert_true(collect_errors(bad).length() > 0)
+  let good = batch4a_eval_toplevel(
+    ev, "u: {\n  z: {if true {let x={k:11,if false{k:5}}, a?: x.k}}\n}\n",
+  )
+  r4_assert_toplevel_a(good, 11N, "r6 w6 sibling recovery")
+  let cyc_pid = match ev.alloc_plan(PList([])) {
+    Ok(id) => id
+    Err(_) => fail("r6 cycle plan alloc failed")
+  }
+  ev.plan_nodes[cyc_pid] = PListSources([cyc_pid])
+  match ev.materialize_plan_outcome(cyc_pid) {
+    PlanPending => ()
+    _ => fail("r6 cyclic plan must stay pending")
+  }
+  match ev.materialize_plan_outcome(cyc_pid) {
+    PlanPending => ()
+    _ => fail("r6 pending must not be cached as final")
+  }
+  let trap_scope = b46_struct_scope(
+    ev, "{\n z: {if true {let x={k:11,if true{k:5},bad:missingName}, a?: x.k}}\n}",
+  )
+  let trap_expr = @syntax.parse_expr("z").unwrap()
+  let (trap_out, trapped) = ev.budget.with_matcher_fatal_trap(fn() {
+    ev.eval_expr_in_scope(trap_scope, trap_expr)
+  })
+  let _ = trap_out
+  assert_true(trapped.is_empty())
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}

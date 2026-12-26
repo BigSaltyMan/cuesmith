@@ -7,6 +7,100 @@ priv enum EvalState {
 
 ///|
 #derive(Eq)
+priv enum EvalDemand {
+  OrdinaryValue
+  ProjectionAvailability
+  ProjectionRead
+  SourceConsistency
+  CandidateViability
+}
+
+///|
+#derive(Eq)
+priv enum OperandOrigin {
+  ConcreteOperand
+  PredeclaredConstraint
+  BoundConstraint(String)
+  DerivedConstraint
+  PendingOperand
+}
+
+///|
+priv struct BinaryOperandEvidence {
+  origin : OperandOrigin
+  concrete : Bool
+  span : @syntax.Span?
+}
+
+///|
+priv struct BinaryFailureEvidence {
+  op : @syntax.BinaryOp
+  lhs : BinaryOperandEvidence
+  rhs : BinaryOperandEvidence
+}
+
+///|
+priv enum BinaryOperandSide {
+  LeftOperand
+  RightOperand
+}
+
+///|
+priv enum OperandRequirement {
+  Satisfied
+  NeedsBoundValue
+  InvalidConstraintOperand
+  OperandWaiting
+  ExistingFailure
+}
+
+///|
+priv enum BinaryDisposition {
+  BinaryReject
+  BinaryWaiting
+  BinaryNonConcrete
+  BinaryFatal
+  BinaryOrdinary
+}
+
+///|
+priv enum EvalCause {
+  ConstraintConflict
+  MissingProjection
+  AbsentOptionalRead
+  NonConcreteInterpolation
+  NonConcreteOperation
+  InvalidOperand
+  StaticReferenceError
+  UnresolvedDependency
+  AmbiguousChoice
+  ResourceFailure
+  MatcherFatal
+  OtherFailure
+}
+
+///|
+priv struct EvalFailure {
+  cause : EvalCause
+  errors : Array[CueError]
+  origin_span : @syntax.Span?
+  origin_binding : String?
+  origin_slot : String?
+  origin_operand : OperandOrigin?
+  binary_evidence : BinaryFailureEvidence?
+  container_depth : Int32
+}
+
+///|
+priv enum EvalOutcome {
+  EvalReady(Value)
+  EvalFailed(Array[EvalFailure])
+  EvalWaiting
+  EvalFatal(Value)
+}
+
+///|
+#derive(Eq)
 priv enum FieldValueOrigin {
   FieldValueIndependent
   FieldValueDerived
@@ -56,6 +150,45 @@ priv struct AliasBinding {
   name : String
   target : AliasTarget
   mut state : EvalState
+}
+
+///|
+#derive(Eq)
+priv enum HostPhase {
+  HostCollecting
+  HostBuildingContext
+  HostReady
+}
+
+///|
+priv struct HostBinding {
+  host_id : Int32
+  owner_scope_id : Int32
+  key : FieldKey
+  owner_pkg : Int32
+  parent_host_id : Int32
+}
+
+///|
+priv struct HostSlotEnv {
+  binding : HostBinding
+  view_generation : Int32
+  slot_groups : Array[FieldGroup]
+  slot_owner_scopes : Array[Scope]
+  slot_index : Map[String, Int32]
+  phase : HostPhase
+  selection_identity : String
+  ctx_id : Int32
+  potential_fields : Array[String]
+  dynamic_sources : Bool
+  dynamic_keys : Map[Int32, FieldKey]
+}
+
+///|
+priv struct HostFrame {
+  binding : HostBinding
+  mut env : HostSlotEnv?
+  mut prep : PreparedInstance?
 }
 
 ///|
@@ -182,6 +315,8 @@ priv struct Scope {
   mut static_checked : Bool
   mut static_errors : Array[CueError]
   mut close_field_values : Bool
+  mut body_binding_context : BodyBindingContext?
+  iteration_bindings : Array[(String, String)]
 }
 
 ///|
@@ -211,8 +346,8 @@ priv struct Evaluator {
   aliased_raw_patterns : Map[Int32, Array[RawPattern]]
   plan_nodes : Array[PlanNode]
   list_frames : Array[ListForceFrame]
-  list_shapes : Map[Int32, PreparedList]
-  list_building : Map[Int32, Bool]
+  effective_list_cache : Map[String, EffectiveListOutcome]
+  effective_list_building : Map[String, Bool]
   plan_node_class : Array[Int32]
   plan_contexts : Array[PlanInstanceCtx]
   mut plan_pending : Bool
@@ -220,6 +355,7 @@ priv struct Evaluator {
   mut next_plan_instance_id : Int32
   mut plan_active_instance_id : Int32
   plan_projection_active : Map[String, Bool]
+  plan_constraint_head_active : Map[String, Bool]
   plan_choice_meta : Map[Int32, PlanChoiceMeta]
   mut plan_choice_selection : Map[String, Int32]
   mut plan_choice_request : PlanChoiceRequest?
@@ -227,6 +363,10 @@ priv struct Evaluator {
   plan_structural_active : Map[String, Bool]
   plan_selected_hosts : Map[String, Int32]
   plan_support_stack : Array[PlanSupportFrame]
+  host_frames : Array[HostFrame]
+  mut next_host_id : Int32
+  mut next_host_view_generation : Int32
+  eval_failures : Map[String, EvalFailure]
 }
 
 ///|
@@ -257,8 +397,8 @@ fn Evaluator::new_with_config_and_budget(
     aliased_raw_patterns: Map([]),
     plan_nodes: [],
     list_frames: [],
-    list_shapes: Map([]),
-    list_building: Map([]),
+    effective_list_cache: Map([]),
+    effective_list_building: Map([]),
     plan_node_class: [],
     plan_contexts: [],
     plan_pending: false,
@@ -266,6 +406,7 @@ fn Evaluator::new_with_config_and_budget(
     next_plan_instance_id: 1,
     plan_active_instance_id: 0,
     plan_projection_active: Map([]),
+    plan_constraint_head_active: Map([]),
     plan_choice_meta: Map([]),
     plan_choice_selection: Map([]),
     plan_choice_request: None,
@@ -273,7 +414,331 @@ fn Evaluator::new_with_config_and_budget(
     plan_structural_active: Map([]),
     plan_selected_hosts: Map([]),
     plan_support_stack: [],
+    host_frames: [],
+    next_host_id: 1,
+    next_host_view_generation: 1,
+    eval_failures: Map([]),
   }
+}
+
+///|
+fn eval_error_kind_tag(kind : CueErrorKind) -> String {
+  match kind {
+    SyntaxError => "syntax"
+    TypeConflict => "type_conflict"
+    ValueConflict => "value_conflict"
+    BoundsConflict => "bounds_conflict"
+    RegexConflict => "regex_conflict"
+    FieldNotAllowed => "field_not_allowed"
+    MissingRequired => "missing_required"
+    Incomplete => "incomplete"
+    AmbiguousDefault => "ambiguous_default"
+    CycleError => "cycle"
+    UndefinedRef => "undefined_ref"
+    InvalidOp => "invalid_op"
+    ResourceLimit => "resource_limit"
+    InvalidArg => "invalid_arg"
+  }
+}
+
+///|
+fn eval_error_span_key(span : @syntax.Span?) -> String {
+  match span {
+    Some(sp) =>
+      "\{sp.start.offset}:\{sp.start.line}:\{sp.start.column}-\{sp.end.offset}:\{sp.end.line}:\{sp.end.column}"
+    None => ""
+  }
+}
+
+///|
+fn eval_error_key_with_path(err : CueError, path : Array[String]) -> String {
+  let parts : Array[String] = [eval_error_kind_tag(err.kind)]
+  for seg in path {
+    parts.push(seg)
+  }
+  parts.push(err.message)
+  parts.push(eval_error_span_key(err.span))
+  plan_encoded_key(parts)
+}
+
+///|
+fn eval_error_key(err : CueError) -> String {
+  eval_error_key_with_path(err, err.path)
+}
+
+///|
+fn Evaluator::record_error_failure(
+  self : Evaluator,
+  err : CueError,
+  cause : EvalCause,
+  origin_span? : @syntax.Span,
+  origin_binding? : String,
+  origin_slot? : String,
+  origin_operand? : OperandOrigin,
+  binary_evidence? : BinaryFailureEvidence,
+  depth~ : Int32 = 0,
+  overwrite~ : Bool = false,
+) -> EvalFailure {
+  let key = eval_error_key(err)
+  match self.eval_failures.get(key) {
+    Some(existing) if !overwrite => existing
+    _ => {
+      let failure : EvalFailure = {
+        cause,
+        errors: [err],
+        origin_span,
+        origin_binding,
+        origin_slot,
+        origin_operand,
+        binary_evidence,
+        container_depth: depth,
+      }
+      self.eval_failures.set(key, failure)
+      failure
+    }
+  }
+}
+
+///|
+fn Evaluator::record_value_failures(
+  self : Evaluator,
+  v : Value,
+  cause : EvalCause,
+  origin_span? : @syntax.Span,
+  origin_binding? : String,
+  origin_slot? : String,
+  origin_operand? : OperandOrigin,
+  depth~ : Int32 = 0,
+  overwrite~ : Bool = false,
+) -> Unit {
+  match v {
+    Bottom(errs) =>
+      for err in errs {
+        ignore(
+          self.record_error_failure(
+            err,
+            cause,
+            origin_span?,
+            origin_binding?,
+            origin_slot?,
+            origin_operand?,
+            depth~,
+            overwrite~,
+          ),
+        )
+      }
+    _ => ()
+  }
+}
+
+///|
+fn eval_fallback_cause(err : CueError) -> (EvalCause, OperandOrigin?) {
+  match err.kind {
+    ResourceLimit => (ResourceFailure, None)
+    SyntaxError => (StaticReferenceError, None)
+    UndefinedRef => (MissingProjection, None)
+    ValueConflict
+    | TypeConflict
+    | BoundsConflict
+    | RegexConflict
+    | FieldNotAllowed
+    | MissingRequired => (ConstraintConflict, None)
+    AmbiguousDefault => (AmbiguousChoice, None)
+    CycleError => (UnresolvedDependency, None)
+    Incomplete => (NonConcreteOperation, Some(DerivedConstraint))
+    InvalidOp | InvalidArg => (InvalidOperand, Some(ConcreteOperand))
+  }
+}
+
+///|
+fn Evaluator::lookup_eval_failure(
+  self : Evaluator,
+  err : CueError,
+) -> EvalFailure? {
+  let exact = eval_error_key(err)
+  match self.eval_failures.get(exact) {
+    Some(f) => Some({ ..f, errors: [err], })
+    None => {
+      let n = err.path.length()
+      let mut start = 1
+      while start <= n {
+        let path : Array[String] = []
+        for i in start..<n {
+          path.push(err.path[i])
+        }
+        let key = eval_error_key_with_path(err, path)
+        match self.eval_failures.get(key) {
+          Some(f) =>
+            return Some({
+              ..f,
+              errors: [err],
+              container_depth: f.container_depth + start,
+            })
+          None => ()
+        }
+        start += 1
+      }
+      None
+    }
+  }
+}
+
+///|
+fn Evaluator::ensure_eval_failure(
+  self : Evaluator,
+  err : CueError,
+) -> EvalFailure {
+  match self.lookup_eval_failure(err) {
+    Some(f) => f
+    None => {
+      let (cause, origin_operand) = eval_fallback_cause(err)
+      self.record_error_failure(err, cause, origin_operand?)
+    }
+  }
+}
+
+///|
+fn Evaluator::prefix_eval_failure_error(
+  self : Evaluator,
+  err : CueError,
+  seg : String,
+) -> CueError {
+  let base = self.ensure_eval_failure(err)
+  let new_err = err.with_prefix(seg)
+  let failure : EvalFailure = {
+    ..base,
+    errors: [new_err],
+    container_depth: base.container_depth + 1,
+  }
+  self.eval_failures.set(eval_error_key(new_err), failure)
+  new_err
+}
+
+///|
+fn Evaluator::eval_bottom_failure(
+  self : Evaluator,
+  cause : EvalCause,
+  kind : CueErrorKind,
+  message : String,
+  span? : @syntax.Span,
+  origin_binding? : String,
+  origin_slot? : String,
+  origin_operand? : OperandOrigin,
+) -> Value {
+  let err = CueError::new(kind, message, span?)
+  ignore(
+    self.record_error_failure(
+      err,
+      cause,
+      origin_span?=span,
+      origin_binding?,
+      origin_slot?,
+      origin_operand?,
+    ),
+  )
+  Bottom([err])
+}
+
+///|
+fn Evaluator::outcome_of_value(
+  self : Evaluator,
+  v : Value,
+  demand : EvalDemand,
+) -> EvalOutcome {
+  let _ = demand
+  match v {
+    Bottom(errs) => {
+      let failures : Array[EvalFailure] = []
+      let mut fatal = false
+      for err in errs {
+        let f = self.ensure_eval_failure(err)
+        match f.cause {
+          ResourceFailure | MatcherFatal => fatal = true
+          _ => ()
+        }
+        failures.push(f)
+      }
+      if errs.is_empty() {
+        failures.push({
+          cause: OtherFailure,
+          errors: [],
+          origin_span: None,
+          origin_binding: None,
+          origin_slot: None,
+          origin_operand: None,
+          binary_evidence: None,
+          container_depth: 0,
+        })
+      }
+      if fatal {
+        EvalFatal(v)
+      } else {
+        EvalFailed(failures)
+      }
+    }
+    _ => EvalReady(v)
+  }
+}
+
+///|
+fn Evaluator::eval_outcome_to_value(
+  self : Evaluator,
+  outcome : EvalOutcome,
+) -> Value {
+  let _ = self
+  match outcome {
+    EvalReady(v) | EvalFatal(v) => v
+    EvalFailed(failures) => {
+      let errs : Array[CueError] = []
+      for f in failures {
+        for err in f.errors {
+          errs.push(err)
+        }
+      }
+      if errs.is_empty() {
+        Bottom([CueError::new(ValueConflict, "bottom value")])
+      } else {
+        Bottom(errs)
+      }
+    }
+    EvalWaiting => Top
+  }
+}
+
+///|
+fn Evaluator::eval_failures_of_errors(
+  self : Evaluator,
+  errs : Array[CueError],
+) -> Array[EvalFailure] {
+  let out : Array[EvalFailure] = []
+  for err in errs {
+    out.push(self.ensure_eval_failure(err))
+  }
+  out
+}
+
+///|
+fn Evaluator::errors_are_absent_optional(
+  self : Evaluator,
+  errs : Array[CueError],
+) -> Bool {
+  if errs.is_empty() {
+    return false
+  }
+  for err in errs {
+    match self.lookup_eval_failure(err) {
+      Some(f) =>
+        match (f.cause, f.origin_binding) {
+          (AbsentOptionalRead, Some(_)) =>
+            if !err.path.is_empty() {
+              return false
+            }
+          _ => return false
+        }
+      None => return false
+    }
+  }
+  true
 }
 
 ///|
@@ -339,6 +804,8 @@ fn Evaluator::new_scope(
     static_checked: false,
     static_errors: [],
     close_field_values: false,
+    body_binding_context: None,
+    iteration_bindings: [],
   }
 }
 
@@ -812,7 +1279,9 @@ fn Evaluator::expand_deferred_on_struct(
               return Bottom(ferrs)
             }
             for err in ferrs {
-              errs = merge_errors(errs, [err.with_prefix(df.name)])
+              errs = merge_errors(errs, [
+                self.prefix_eval_failure_error(err, df.name),
+              ])
             }
             fields[fidx] = { ..fields[fidx], value: expanded, }
           }
@@ -851,9 +1320,25 @@ fn Evaluator::expand_deferred_on_struct(
 
 ///|
 fn Evaluator::unify_bare(self : Evaluator, a : Value, b : Value) -> Value {
-  self.with_eval_ctx(fn() {
+  let v = self.with_eval_ctx(fn() {
     unify(a, b, self.budget, validator?=self.validator_resolver)
   })
+  self.tag_unify_result(v)
+  v
+}
+
+///|
+fn Evaluator::tag_unify_result(self : Evaluator, v : Value) -> Unit {
+  match v {
+    Bottom(errs) =>
+      for err in errs {
+        if self.lookup_eval_failure(err) is None {
+          let (cause, origin_operand) = eval_fallback_cause(err)
+          ignore(self.record_error_failure(err, cause, origin_operand?))
+        }
+      }
+    _ => ()
+  }
 }
 
 ///|
@@ -1026,7 +1511,9 @@ fn Evaluator::unify_with_deferred(
                     }
                     if !is_def_incomplete_only(f.kind, ferrs) {
                       for err in ferrs {
-                        errs = merge_errors(errs, [err.with_prefix(f.name)])
+                        errs = merge_errors(errs, [
+                          self.prefix_eval_failure_error(err, f.name),
+                        ])
                       }
                     }
                   }
@@ -1147,7 +1634,9 @@ fn Evaluator::unify_with_deferred(
                   None => ()
                 }
                 for err in ferrs {
-                  errs = merge_errors(errs, [err.with_prefix(f.name)])
+                  errs = merge_errors(errs, [
+                    self.prefix_eval_failure_error(err, f.name),
+                  ])
                 }
               }
               fields[i] = { ..f, value: cur_val, }
@@ -1212,7 +1701,9 @@ fn Evaluator::unify_with_deferred(
                 None => ()
               }
               for err in eerrs {
-                errs = merge_errors(errs, [err.with_prefix(seg)])
+                errs = merge_errors(errs, [
+                  self.prefix_eval_failure_error(err, seg),
+                ])
               }
             }
             _ => elems[i] = uv
@@ -3186,6 +3677,30 @@ fn find_field_group(
 }
 
 ///|
+fn Evaluator::push_field_host_frame(
+  self : Evaluator,
+  scope : Scope,
+  fg : FieldGroup,
+) -> HostBinding {
+  let parent_host_id = if self.host_frames.is_empty() {
+    0
+  } else {
+    self.host_frames[self.host_frames.length() - 1].binding.host_id
+  }
+  let host_id = self.next_host_id
+  self.next_host_id += 1
+  let host_binding : HostBinding = {
+    host_id,
+    owner_scope_id: scope.id,
+    key: FieldKey::new(fg.kind, fg.name, scope.owner_pkg_id),
+    owner_pkg: scope.owner_pkg_id,
+    parent_host_id,
+  }
+  self.host_frames.push({ binding: host_binding, env: None, prep: None, })
+  host_binding
+}
+
+///|
 fn Evaluator::eval_field_group(
   self : Evaluator,
   scope : Scope,
@@ -3194,11 +3709,15 @@ fn Evaluator::eval_field_group(
 ) -> Value {
   if fg.plan_ctx_id > 0 &&
     self.plan_contexts[fg.plan_ctx_id - 1].intercept_slots[fg.plan_slot_idx] {
-    return self.eval_plan_direct_slot(
+    let host_binding = self.push_field_host_frame(scope, fg)
+    let value = self.eval_plan_direct_slot(
       fg.plan_ctx_id,
       fg.plan_slot_idx,
       ref_span,
+      host=Some(host_binding),
     )
+    ignore(self.host_frames.pop())
+    return value
   }
   let key = field_active_key(fg.kind, fg.name)
   match fg.state {
@@ -3224,11 +3743,12 @@ fn Evaluator::eval_field_group(
     Ok(_) => ()
   }
   let my_depth = self.active_keys.length() - 1
+  let host_binding = self.push_field_host_frame(scope, fg)
   let prev_min_cycle = self.min_cycle_depth
   self.min_cycle_depth = -1
   fg.state = Evaluating
   let (final_val, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-    match self.try_plan_field_group(fg) {
+    match self.try_plan_field_group(scope, fg, host=Some(host_binding)) {
       Some(v) => v
       None => {
         let mut acc : Value = Top
@@ -3267,6 +3787,7 @@ fn Evaluator::eval_field_group(
     fg.state = Unstarted
     self.min_cycle_depth = prev_min_cycle
     self.leave_active()
+    ignore(self.host_frames.pop())
     if self.plan_eval_depth > 0 {
       return Top
     }
@@ -3301,6 +3822,7 @@ fn Evaluator::eval_field_group(
     Some(fatal) => self.budget.record_matcher_fatal(fatal)
     None => ()
   }
+  ignore(self.host_frames.pop())
   final_val
 }
 
@@ -3322,10 +3844,12 @@ fn Evaluator::eval_let_binding(
     }
     Evaluating => {
       self.record_cycle_target(scope.id, key)
-      return bottom_err(
+      return self.eval_bottom_failure(
+        StaticReferenceError,
         CycleError,
         "cyclic reference involving `\{lb.name}`",
         span?=ref_span,
+        origin_binding=lb.name,
       )
     }
     Unstarted => ()
@@ -3449,10 +3973,12 @@ fn Evaluator::read_bound_field(
       if self.has_active_def() {
         Top
       } else {
-        bottom_err(
+        self.eval_bottom_failure(
+          AbsentOptionalRead,
           UndefinedRef,
           "cannot reference optional field: \{group.name}",
           span?,
+          origin_binding=group.name,
         )
       }
   }
@@ -3507,7 +4033,8 @@ fn Evaluator::eval_alias_binding(
         match find_field_group(field_scope, kind, fname) {
           Some(fg) => self.read_bound_field(field_scope, fg, ref_span)
           None =>
-            bottom_err(
+            self.eval_bottom_failure(
+              StaticReferenceError,
               UndefinedRef,
               "undefined reference `\{fname}`",
               span?=ref_span,
@@ -4257,7 +4784,12 @@ fn Evaluator::lookup_ident_with_origin(
           // A lexical declaration in this scope shadows any outer field even
           // if its shared slot is not ready yet.
           return (
-            bottom_err(UndefinedRef, "undefined reference `\{name}`", span~),
+            self.eval_bottom_failure(
+              StaticReferenceError,
+              UndefinedRef,
+              "undefined reference `\{name}`",
+              span~,
+            ),
             Other,
           )
         }
@@ -4269,10 +4801,12 @@ fn Evaluator::lookup_ident_with_origin(
             Some(pkg_val) => return (pkg_val, Other)
             None =>
               return (
-                bottom_err(
+                self.eval_bottom_failure(
+                  InvalidOperand,
                   InvalidOp,
                   "imported package `\{full_path}` cannot be used as a value",
                   span~,
+                  origin_operand=ConcreteOperand,
                 ),
                 Other,
               )
@@ -4290,11 +4824,24 @@ fn Evaluator::lookup_ident_with_origin(
   }
   if saw_optional_local {
     (
-      bottom_err(UndefinedRef, "optional field `\{name}` is not present", span~),
+      self.eval_bottom_failure(
+        AbsentOptionalRead,
+        UndefinedRef,
+        "optional field `\{name}` is not present",
+        span~,
+      ),
       DirectAbsent,
     )
   } else {
-    (bottom_err(UndefinedRef, "undefined reference `\{name}`", span~), Other)
+    (
+      self.eval_bottom_failure(
+        StaticReferenceError,
+        UndefinedRef,
+        "undefined reference `\{name}`",
+        span~,
+      ),
+      Other,
+    )
   }
 }
 
@@ -4308,7 +4855,7 @@ fn Evaluator::lookup_ident_with_use(
   read_use : ReadUse,
 ) -> Value {
   let (v, origin) = self.lookup_ident_with_origin(scope, name, kind, span)
-  annotate_read(read_use, origin, v)
+  self.annotate_read_cause(read_use, origin, v)
 }
 
 ///|
@@ -4416,28 +4963,13 @@ fn has_matching_raw_aliased_pattern(
 
 ///|
 fn is_root_optional_absent_error(err : CueError) -> Bool {
-  err.kind == UndefinedRef &&
-  err.path.is_empty() &&
-  err.message.has_prefix("cannot reference optional field:")
+  err.kind == UndefinedRef && err.path.is_empty()
 }
 
 ///|
-fn cue_errors_are_root_optional_absent(errs : Array[CueError]) -> Bool {
-  if errs.is_empty() {
-    return false
-  }
-  for err in errs {
-    if !is_root_optional_absent_error(err) {
-      return false
-    }
-  }
-  true
-}
-
-///|
-/// Pure diagnostic annotation for a condition operand read. The cached/raw
-/// value is never modified; only matching root optional-absence errors are
-/// copied with the actual binding-name prefix.
+/// Legacy direct-helper annotation kept for the existing b46 unit test.
+/// Engine reads use `annotate_read_cause`, which follows recorded causes.
+#warnings("-unused_value")
 fn annotate_read(read_use : ReadUse, origin : ReadOrigin, v : Value) -> Value {
   match (read_use, origin) {
     (ConditionOperand, Bound(name)) =>
@@ -4601,9 +5133,11 @@ fn merge_struct_fields_and_patterns(
         }
         if !is_def_incomplete_only(f.kind, ferrs) &&
           !(preserve_root_optional_errors &&
-          cue_errors_are_root_optional_absent(ferrs)) {
+          ev.errors_are_absent_optional(ferrs)) {
           for err in ferrs {
-            errs = merge_errors(errs, [err.with_prefix(f.name)])
+            errs = merge_errors(errs, [
+              ev.prefix_eval_failure_error(err, f.name),
+            ])
           }
         }
       }
@@ -4620,6 +5154,7 @@ fn merge_struct_fields_and_patterns(
       if has_resource_limit_error(cerrs) {
         return Bottom(cerrs)
       }
+      ev.record_value_failures(Bottom(cerrs), ConstraintConflict)
       errs = merge_errors(errs, cerrs)
     }
     _ => ()
@@ -5330,6 +5865,7 @@ fn Evaluator::eval_struct_decls_raw(
       )
       let static_errs = static_check_scope_for_decls(scope, decls, self.budget)
       if !static_errs.is_empty() {
+        self.tag_static_errors(static_errs)
         self.budget.leave_depth()
         if has_resource_limit_error(static_errs) {
           return Err(Bottom(static_errs))
@@ -5941,6 +6477,7 @@ fn Evaluator::eval_files_raw_with_expr(
     )
   }
   if !static_errs.is_empty() {
+    self.tag_static_errors(static_errs)
     self.budget.leave_depth()
     let sorted = dedup_sorted_errors(static_errs)
     if has_resource_limit_error(sorted) {
@@ -6461,6 +6998,7 @@ fn decode_utf8_bytes(bs : Bytes, span : @syntax.Span) -> Result[String, Value] {
 
 ///|
 fn format_interp_scalar(
+  ev : Evaluator,
   v : Value,
   span : @syntax.Span,
 ) -> Result[String, Value] {
@@ -6472,22 +7010,34 @@ fn format_interp_scalar(
     Bool(b) => Ok(if b { "true" } else { "false" })
     Null => Ok("null")
     Bytes(bs) => decode_utf8_bytes(bs, span)
-    Struct(_) | List(_) =>
-      Err(
-        bottom_err(
-          InvalidOp,
-          "cannot interpolate \{value_kind_name(v)} into string",
-          span~,
-        ),
+    Struct(_) | List(_) => {
+      let err_v = bottom_err(
+        InvalidOp,
+        "cannot interpolate \{value_kind_name(v)} into string",
+        span~,
       )
-    _ =>
-      Err(
-        bottom_err(
-          Incomplete,
-          "cannot interpolate non-concrete value (\{value_kind_name(v)})",
-          span~,
-        ),
+      ev.record_value_failures(
+        err_v,
+        InvalidOperand,
+        origin_span=span,
+        origin_operand=ConcreteOperand,
       )
+      Err(err_v)
+    }
+    _ => {
+      let err_v = bottom_err(
+        Incomplete,
+        "cannot interpolate non-concrete value (\{value_kind_name(v)})",
+        span~,
+      )
+      ev.record_value_failures(
+        err_v,
+        NonConcreteInterpolation,
+        origin_span=span,
+        origin_operand=DerivedConstraint,
+      )
+      Err(err_v)
+    }
   }
 }
 
@@ -6515,7 +7065,7 @@ fn Evaluator::eval_string_interp(
       Expr(expr) => {
         let raw = self.eval_expr_in_scope(scope, expr)
         let resolved = self.resolve_for_op(raw)
-        match format_interp_scalar(resolved, expr.span()) {
+        match format_interp_scalar(self, resolved, expr.span()) {
           Err(err_val) => return err_val
           Ok(text) => {
             total_bytes = add_utf8_bytes_bounded(total_bytes, text, max_out_i64)
@@ -6566,7 +7116,7 @@ fn Evaluator::eval_bytes_interp(
             }
           }
           _ =>
-            match format_interp_scalar(resolved, expr.span()) {
+            match format_interp_scalar(self, resolved, expr.span()) {
               Err(err_val) => return err_val
               Ok(text) => {
                 let max_out = self.budget.limits().max_output_bytes
@@ -6590,44 +7140,567 @@ fn Evaluator::eval_bytes_interp(
 }
 
 ///|
+priv struct ListCompVariant {
+  terms : Array[Int32]
+  is_default : Bool
+}
+
+///|
+fn combine_list_comp_variants(
+  prefixes : Array[ListCompVariant],
+  nexts : Array[ListCompVariant],
+) -> Array[ListCompVariant] {
+  let out : Array[ListCompVariant] = []
+  for prefix in prefixes {
+    for next in nexts {
+      let terms = prefix.terms.copy()
+      for term in next.terms {
+        terms.push(term)
+      }
+      out.push({ terms, is_default: prefix.is_default || next.is_default, })
+    }
+  }
+  out
+}
+
+///|
+fn Evaluator::list_choice_leaf_arms(
+  self : Evaluator,
+  choice_pid : Int32,
+) -> Array[(Int32, Bool)] {
+  let out : Array[(Int32, Bool)] = []
+  let stack : Array[(Int32, Bool)] = [(choice_pid, false)]
+  let max_steps = self.budget.limits().max_depth * 8 + 1024
+  let mut steps = 0
+  while stack.length() > 0 && steps < max_steps {
+    steps += 1
+    let pair = stack.pop().unwrap()
+    let (pid, inherited) = pair
+    let cur = self.plan_unwrap_bindings(pid)
+    match self.plan_nodes[cur] {
+      PChoice(arms, _) => {
+        let n = arms.length()
+        for i in 0..<n {
+          let arm = arms[n - 1 - i]
+          stack.push((arm.plan, inherited || arm.is_default))
+        }
+      }
+      _ => out.push((cur, inherited))
+    }
+  }
+  out
+}
+
+///|
+fn Evaluator::expand_list_for_positions(
+  self : Evaluator,
+  cur_scope : Scope,
+  clauses : Array[@syntax.Clause],
+  idx : Int32,
+  body_expr : @syntax.Expr,
+  key_opt : String?,
+  val_name : String,
+  positions : Array[Int32],
+  self_field_depth~ : Int32 = -1,
+) -> Result[Array[ListCompVariant], Value] {
+  let mut acc : Array[ListCompVariant] = [{ terms: [], is_default: false, }]
+  for i, pos in positions {
+    match self.budget.consume_step() {
+      Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let child = self.new_scope(Some(cur_scope))
+    match key_opt {
+      Some(kname) if kname != "_" => {
+        let kv = Value::Int(BigInt::from_int(i))
+        child.aliases.push({
+          name: kname,
+          target: ValueAlias(kv),
+          state: Evaluated(kv, None),
+        })
+      }
+      _ => ()
+    }
+    if val_name != "_" {
+      let elem_val = Top
+      child.aliases.push({
+        name: val_name,
+        target: ValueAlias(elem_val),
+        state: Evaluated(elem_val, None),
+      })
+      child.element_terms.set(val_name, pos)
+    }
+    let mut rest_has_for = false
+    for j in (idx + 1)..<clauses.length() {
+      if clauses[j] is For(_, _, _, _) {
+        rest_has_for = true
+      }
+    }
+    let step = if rest_has_for {
+      match
+        self.expand_list_comp_variants(
+          child,
+          clauses,
+          idx + 1,
+          body_expr,
+          self_field_depth~,
+        ) {
+        Err(v) => return Err(v)
+        Ok(vs) => vs
+      }
+    } else {
+      let fast_positions : Array[Int32] = []
+      let fast_errs : Array[CueError] = []
+      match
+        self.eval_list_comp_clauses(
+          child,
+          clauses,
+          idx + 1,
+          body_expr,
+          fast_positions,
+          fast_errs,
+          self_field_depth~,
+        ) {
+        Err(v) => return Err(v)
+        Ok(_) =>
+          if !fast_errs.is_empty() {
+            return Err(Bottom(dedup_sorted_errors(fast_errs)))
+          }
+      }
+      [{ terms: fast_positions, is_default: false, }]
+    }
+    acc = combine_list_comp_variants(acc, step)
+    match self.budget.check_branches(acc.length()) {
+      Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+  }
+  Ok(acc)
+}
+
+///|
+fn Evaluator::expand_list_for_choice(
+  self : Evaluator,
+  cur_scope : Scope,
+  clauses : Array[@syntax.Clause],
+  idx : Int32,
+  body_expr : @syntax.Expr,
+  key_opt : String?,
+  val_name : String,
+  choice_pid : Int32,
+  inherited : Bool,
+  self_field_depth~ : Int32 = -1,
+) -> Result[Array[ListCompVariant], Value] {
+  let arms = self.list_choice_leaf_arms(choice_pid)
+  let out : Array[ListCompVariant] = []
+  for pair in arms {
+    let (arm_pid, arm_def) = pair
+    let effective_def = inherited || arm_def
+    match
+      self.resolve_effective_list(arm_pid, demand=EffectiveListDemandIteration) {
+      EffectiveListReady(shape) => {
+        let vs = match
+          self.expand_list_for_positions(
+            cur_scope,
+            clauses,
+            idx,
+            body_expr,
+            key_opt,
+            val_name,
+            shape.positions,
+            self_field_depth~,
+          ) {
+          Err(v) => return Err(v)
+          Ok(vs) => vs
+        }
+        for v in vs {
+          out.push({
+            terms: v.terms,
+            is_default: v.is_default || effective_def,
+          })
+        }
+      }
+      EffectiveListChoice(inner) | EffectiveListEquivalent(inner) => {
+        let vs = match
+          self.expand_list_for_choice(
+            cur_scope,
+            clauses,
+            idx,
+            body_expr,
+            key_opt,
+            val_name,
+            inner,
+            effective_def,
+            self_field_depth~,
+          ) {
+          Err(v) => return Err(v)
+          Ok(vs) => vs
+        }
+        for v in vs {
+          out.push(v)
+        }
+      }
+      EffectiveListNeedChoice(v) => return Err(v)
+      EffectiveListWaiting =>
+        return Err(
+          bottom_err(Incomplete, "incomplete list source in comprehension"),
+        )
+      EffectiveListFailed(v) => return Err(v)
+      EffectiveListNotList =>
+        return Err(
+          bottom_err(TypeConflict, "cannot iterate over non-list source"),
+        )
+    }
+  }
+  Ok(out)
+}
+
+///|
+fn Evaluator::expand_list_comp_variants(
+  self : Evaluator,
+  cur_scope : Scope,
+  clauses : Array[@syntax.Clause],
+  idx : Int32,
+  body_expr : @syntax.Expr,
+  self_field_depth~ : Int32 = -1,
+) -> Result[Array[ListCompVariant], Value] {
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  if idx >= clauses.length() {
+    match self.budget.check_output_bytes(1) {
+      Err(e) =>
+        return Err(
+          bottom_err(ResourceLimit, e.message(), span=body_expr.span()),
+        )
+      Ok(_) => ()
+    }
+    let term = match self.plan_or_expr(cur_scope, body_expr, Map([])) {
+      Err(v) => return Err(v)
+      Ok(term) => term
+    }
+    return Ok([{ terms: [term], is_default: false, }])
+  }
+  match clauses[idx] {
+    If(cond_expr, span) => {
+      let cond_val = self.resolve_for_op(
+        self.eval_expr_in_scope(cur_scope, cond_expr),
+      )
+      match cond_val {
+        Bottom(cerrs) if has_resource_limit_error(cerrs) => Err(Bottom(cerrs))
+        Bottom(cerrs) => Err(Bottom(cerrs))
+        Bool(true) =>
+          self.expand_list_comp_variants(
+            cur_scope,
+            clauses,
+            idx + 1,
+            body_expr,
+            self_field_depth~,
+          )
+        Bool(false) => Ok([{ terms: [], is_default: false, }])
+        _ => {
+          let kind = if is_concrete_value(cond_val) {
+            TypeConflict
+          } else {
+            Incomplete
+          }
+          Err(
+            Bottom([
+              CueError::new(
+                kind,
+                "`if` condition must be bool, got \{value_kind_name(cond_val)}",
+                span~,
+              ),
+            ]),
+          )
+        }
+      }
+    }
+    Let(name, expr, _) => {
+      let child = self.new_scope(Some(cur_scope))
+      child.lets.push({ name, expr, decl_scope: cur_scope, state: Unstarted, })
+      self.expand_list_comp_variants(
+        child,
+        clauses,
+        idx + 1,
+        body_expr,
+        self_field_depth~,
+      )
+    }
+    For(key_opt, val_name, source_expr, cspan) => {
+      let planned = match
+        self.plan_operand_with_boundary(cur_scope, source_expr, [], Map([])) {
+        Err(v) => return Err(v)
+        Ok(None) => EffectiveListNotList
+        Ok(Some(op)) =>
+          match self.admit_planned_operand(op, OperandIteration) {
+            OperandReady(id) =>
+              self.resolve_effective_list(
+                id,
+                demand=EffectiveListDemandIteration,
+              )
+            OperandWaiting => EffectiveListWaiting
+            OperandFailed(v) => EffectiveListFailed(v)
+          }
+      }
+      match planned {
+        EffectiveListReady(shape) =>
+          self.expand_list_for_positions(
+            cur_scope,
+            clauses,
+            idx,
+            body_expr,
+            key_opt,
+            val_name,
+            shape.positions,
+            self_field_depth~,
+          )
+        EffectiveListChoice(choice_pid) | EffectiveListEquivalent(choice_pid) =>
+          self.expand_list_for_choice(
+            cur_scope,
+            clauses,
+            idx,
+            body_expr,
+            key_opt,
+            val_name,
+            choice_pid,
+            false,
+            self_field_depth~,
+          )
+        EffectiveListNeedChoice(v) => Err(v)
+        EffectiveListWaiting =>
+          Err(bottom_err(Incomplete, "incomplete list source in comprehension"))
+        EffectiveListFailed(v) => Err(v)
+        EffectiveListNotList => {
+          let prev_min_cycle = self.min_cycle_depth
+          self.min_cycle_depth = -1
+          let src = self.resolve_for_op(
+            self.eval_expr_in_scope(cur_scope, source_expr),
+          )
+          let hit_min_cycle = self.min_cycle_depth
+          if self_field_depth >= 0 &&
+            eval_comp_source_direct_self(self, source_expr) &&
+            hit_min_cycle == self_field_depth {
+            match src {
+              Bottom(serrs) if all_direct_ref_cycle_errors(serrs) => {
+                self.min_cycle_depth = prev_min_cycle
+                return Ok([{ terms: [], is_default: false, }])
+              }
+              _ =>
+                self.min_cycle_depth = merge_min_cycle_depth(
+                  prev_min_cycle, hit_min_cycle,
+                )
+            }
+          } else {
+            self.min_cycle_depth = merge_min_cycle_depth(
+              prev_min_cycle, hit_min_cycle,
+            )
+          }
+          match src {
+            Bottom(errs) if has_resource_limit_error(errs) => Err(Bottom(errs))
+            Bottom(errs) =>
+              if all_cycle_errors(errs) {
+                Err(
+                  Bottom([
+                    CueError::new(
+                      CycleError,
+                      "comprehension source references itself",
+                      span=cspan,
+                    ),
+                  ]),
+                )
+              } else {
+                Err(Bottom(errs))
+              }
+            Struct(s) => {
+              let mut acc : Array[ListCompVariant] = [
+                { terms: [], is_default: false, },
+              ]
+              for f in s.fields {
+                if f.kind != Regular || f.constraint != Normal {
+                  continue
+                }
+                match self.budget.consume_step() {
+                  Err(e) =>
+                    return Err(
+                      bottom_err(ResourceLimit, e.message(), span=cspan),
+                    )
+                  Ok(_) => ()
+                }
+                let bindings : Array[(String, Value)] = []
+                match key_opt {
+                  Some(kname) if kname != "_" =>
+                    bindings.push((kname, String(f.name)))
+                  _ => ()
+                }
+                if val_name != "_" {
+                  bindings.push((val_name, f.value))
+                }
+                let child = self.new_scope(Some(cur_scope))
+                for pair in bindings {
+                  let (bname, bval) = pair
+                  child.aliases.push({
+                    name: bname,
+                    target: ValueAlias(bval),
+                    state: Evaluated(bval, None),
+                  })
+                }
+                let step = match
+                  self.expand_list_comp_variants(
+                    child,
+                    clauses,
+                    idx + 1,
+                    body_expr,
+                    self_field_depth~,
+                  ) {
+                  Err(v) => return Err(v)
+                  Ok(vs) => vs
+                }
+                acc = combine_list_comp_variants(acc, step)
+              }
+              Ok(acc)
+            }
+            List(l) => {
+              let mut acc : Array[ListCompVariant] = [
+                { terms: [], is_default: false, },
+              ]
+              for i, elem in l.elems {
+                match self.budget.consume_step() {
+                  Err(e) =>
+                    return Err(
+                      bottom_err(ResourceLimit, e.message(), span=cspan),
+                    )
+                  Ok(_) => ()
+                }
+                let bindings : Array[(String, Value)] = []
+                match key_opt {
+                  Some(kname) if kname != "_" => {
+                    let kv = Value::Int(BigInt::from_int(i))
+                    bindings.push((kname, kv))
+                  }
+                  _ => ()
+                }
+                if val_name != "_" {
+                  bindings.push((val_name, elem))
+                }
+                let child = self.new_scope(Some(cur_scope))
+                for pair in bindings {
+                  let (bname, bval) = pair
+                  child.aliases.push({
+                    name: bname,
+                    target: ValueAlias(bval),
+                    state: Evaluated(bval, None),
+                  })
+                }
+                let step = match
+                  self.expand_list_comp_variants(
+                    child,
+                    clauses,
+                    idx + 1,
+                    body_expr,
+                    self_field_depth~,
+                  ) {
+                  Err(v) => return Err(v)
+                  Ok(vs) => vs
+                }
+                acc = combine_list_comp_variants(acc, step)
+              }
+              Ok(acc)
+            }
+            other => {
+              let kind = if is_concrete_value(other) {
+                TypeConflict
+              } else {
+                Incomplete
+              }
+              Err(
+                Bottom([
+                  CueError::new(
+                    kind,
+                    "cannot iterate over \{value_kind_name(other)} in `for` clause",
+                    span=cspan,
+                  ),
+                ]),
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
 fn Evaluator::expand_list_template(
   self : Evaluator,
   scope : Scope,
   elems : Array[@syntax.ListElem],
   tail : @syntax.Expr?,
   open_list : Bool,
-) -> Result[PreparedList, Value] {
-  let positions : Array[Int32] = []
-  let errors : Array[CueError] = []
+) -> Result[EffectiveListOutcome, Value] {
+  let mut variants : Array[ListCompVariant] = [
+    { terms: [], is_default: false, },
+  ]
   for elem in elems {
     match self.budget.consume_step() {
       Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
       Ok(_) => ()
     }
     match elem {
-      Expr(e) =>
-        match self.plan_or_expr(scope, e, Map([])) {
+      Expr(e) => {
+        let id = match self.plan_or_expr(scope, e, Map([])) {
           Err(v) => return Err(v)
-          Ok(id) => positions.push(id)
+          Ok(id) => id
         }
-      Comprehension(clauses, body, _) =>
-        match
-          self.eval_list_comp_clauses(
+        for v in variants {
+          v.terms.push(id)
+        }
+      }
+      Comprehension(clauses, body, _) => {
+        let comp_variants = match
+          self.expand_list_comp_variants(
             scope,
             clauses,
             0,
             body,
-            positions,
-            errors,
             self_field_depth=current_field_active_depth(self),
           ) {
           Err(v) => return Err(v)
-          Ok(_) => ()
+          Ok(vs) => vs
         }
+        let limit = self.budget.limits().max_disjunction_branches
+        let limit64 = limit.to_int64()
+        let next : Array[ListCompVariant] = []
+        for prefix in variants {
+          for next_variant in comp_variants {
+            let terms = prefix.terms.copy()
+            for term in next_variant.terms {
+              terms.push(term)
+            }
+            let new_len = next.length().to_int64() + 1
+            if new_len > limit64 {
+              let actual : Int32 = if new_len > 2147483647L {
+                2147483647
+              } else {
+                new_len.to_int()
+              }
+              return Err(
+                bottom_err(
+                  ResourceLimit,
+                  LimitError::DisjunctionBranchesExceeded(actual, limit).message(),
+                ),
+              )
+            }
+            next.push({
+              terms,
+              is_default: prefix.is_default || next_variant.is_default,
+            })
+          }
+        }
+        variants = next
+      }
     }
-  }
-  if !errors.is_empty() {
-    return Err(Bottom(dedup_sorted_errors(errors)))
   }
   let tails : Array[Int32] = []
   if tail is Some(e) {
@@ -6636,7 +7709,28 @@ fn Evaluator::expand_list_template(
       Ok(id) => tails.push(id)
     }
   }
-  Ok({ positions, tails, open_list, })
+  if variants.length() == 1 {
+    return Ok(
+      EffectiveListReady({ positions: variants[0].terms, tails, open_list, }),
+    )
+  }
+  let arms : Array[PlanChoiceArm] = []
+  let mut had_default = false
+  for v in variants {
+    let pid = match self.alloc_plan(PList(v.terms)) {
+      Err(v) => return Err(v)
+      Ok(id) => id
+    }
+    if v.is_default {
+      had_default = true
+    }
+    arms.push({ plan: pid, is_default: v.is_default, })
+  }
+  let choice_pid = match self.alloc_plan(PChoice(arms, had_default)) {
+    Err(v) => return Err(v)
+    Ok(id) => id
+  }
+  Ok(EffectiveListChoice(choice_pid))
 }
 
 ///|
@@ -6675,30 +7769,43 @@ fn Evaluator::select_from_value(
         Some(idx) => {
           let f = s.fields[idx]
           if f.constraint == Optional {
-            bottom_err(
+            self.eval_bottom_failure(
+              AbsentOptionalRead,
               UndefinedRef,
               "optional field `\{name}` is not present",
               span~,
+              origin_slot=name,
             )
           } else {
             f.value
           }
         }
-        None => bottom_err(UndefinedRef, "field `\{name}` not found", span~)
+        None =>
+          self.eval_bottom_failure(
+            MissingProjection,
+            UndefinedRef,
+            "field `\{name}` not found",
+            span~,
+            origin_slot=name,
+          )
       }
     }
     _ =>
       if is_concrete_value(target) {
-        bottom_err(
+        self.eval_bottom_failure(
+          InvalidOperand,
           InvalidOp,
           "cannot select field on \{value_kind_name(target)}",
           span~,
+          origin_operand=ConcreteOperand,
         )
       } else {
-        bottom_err(
+        self.eval_bottom_failure(
+          NonConcreteOperation,
           Incomplete,
           "cannot select field on non-concrete \{value_kind_name(target)}",
           span~,
+          origin_operand=DerivedConstraint,
         )
       }
   }
@@ -6728,16 +7835,20 @@ fn Evaluator::eval_selector_with_use(
             Err(limit_v) => return limit_v
             Ok((true, _, acc)) => return acc
             Ok((false, true, _)) =>
-              return bottom_err(
+              return self.eval_bottom_failure(
+                AbsentOptionalRead,
                 UndefinedRef,
                 "optional field `\{name}` is not present",
                 span~,
+                origin_slot=name,
               )
             Ok((false, false, _)) =>
-              return bottom_err(
+              return self.eval_bottom_failure(
+                MissingProjection,
                 UndefinedRef,
                 "field `\{name}` not found",
                 span~,
+                origin_slot=name,
               )
           }
         }
@@ -6750,7 +7861,8 @@ fn Evaluator::eval_selector_with_use(
             Some(pkg_val) =>
               match label {
                 Ident(member_name, Hidden) | Ident(member_name, HiddenDef) =>
-                  return bottom_err(
+                  return self.eval_bottom_failure(
+                    StaticReferenceError,
                     UndefinedRef,
                     "cannot reference hidden identifier `\{member_name}` from imported package `\{full_path}`",
                     span~,
@@ -6765,10 +7877,12 @@ fn Evaluator::eval_selector_with_use(
                       match resolver(full_path, member_name, self.budget) {
                         Some(v) => return v
                         None =>
-                          return bottom_err(
+                          return self.eval_bottom_failure(
+                            InvalidOperand,
                             InvalidOp,
                             "unknown stdlib member `\{full_path}.\{member_name}`",
                             span~,
+                            origin_operand=ConcreteOperand,
                           )
                       }
                     None =>
@@ -6951,17 +8065,23 @@ fn Evaluator::eval_slice_with_use(
   span : @syntax.Span,
   read_use : ReadUse,
 ) -> Value {
+  let slice_expr = @syntax.Expr::Slice(target_expr, low_expr, high_expr, span)
+  match self.plan_term_for_expr(scope, slice_expr) {
+    Err(v) => return v
+    Ok(Some(pid)) =>
+      match self.plan_slice_expr_supported(pid) {
+        Err(v) => return v
+        Ok(true) => return self.materialize_plan(pid)
+        Ok(false) => ()
+      }
+    Ok(None) => ()
+  }
   let target = self.resolve_for_op(
     self.eval_expr_in_scope_with_use(scope, target_expr, read_use),
   )
   let elems = match target {
     Bottom(errs) => return Bottom(errs)
-    List(l) =>
-      match l.tail {
-        Some(_) =>
-          return bottom_err(Incomplete, "cannot slice open list", span~)
-        None => l.elems
-      }
+    List(l) => l.elems
     _ =>
       if is_concrete_value(target) {
         return bottom_err(
@@ -7130,6 +8250,16 @@ fn Evaluator::eval_builtin_call(
           span~,
         )
       }
+      let call_expr = @syntax.Expr::Call(
+        @syntax.Expr::Ident(name, @syntax.IdentKind::Regular, span),
+        args,
+        span,
+      )
+      match self.plan_term_for_expr(scope, call_expr) {
+        Err(v) => return v
+        Ok(Some(pid)) => return self.materialize_plan(pid)
+        Ok(None) => ()
+      }
       let (raw_or, trapped) = self.budget.with_matcher_fatal_trap(fn() {
         self.eval_expr_in_scope(scope, args[0])
       })
@@ -7141,23 +8271,18 @@ fn Evaluator::eval_builtin_call(
       let v = self.resolve_for_op(raw_or)
       match v {
         Bottom(errs) => Bottom(errs)
-        List(l) =>
-          match l.tail {
-            Some(_) =>
-              bottom_err(Incomplete, "and() requires a closed list", span~)
-            None => {
-              let mut acc : Value = Top
-              for elem in l.elems {
-                acc = self.unify_with_deferred(acc, elem)
-                match acc {
-                  Bottom(errs) if has_resource_limit_error(errs) =>
-                    return Bottom(errs)
-                  _ => ()
-                }
-              }
-              acc
+        List(l) => {
+          let mut acc : Value = Top
+          for elem in l.elems {
+            acc = self.unify_with_deferred(acc, elem)
+            match acc {
+              Bottom(errs) if has_resource_limit_error(errs) =>
+                return Bottom(errs)
+              _ => ()
             }
           }
+          acc
+        }
         _ =>
           bottom_err(
             if is_concrete_value(v) {
@@ -7178,6 +8303,16 @@ fn Evaluator::eval_builtin_call(
           span~,
         )
       }
+      let call_expr = @syntax.Expr::Call(
+        @syntax.Expr::Ident(name, @syntax.IdentKind::Regular, span),
+        args,
+        span,
+      )
+      match self.plan_term_for_expr(scope, call_expr) {
+        Err(v) => return v
+        Ok(Some(pid)) => return self.materialize_plan(pid)
+        Ok(None) => ()
+      }
       let (raw_or, trapped) = self.budget.with_matcher_fatal_trap(fn() {
         self.eval_expr_in_scope(scope, args[0])
       })
@@ -7189,21 +8324,16 @@ fn Evaluator::eval_builtin_call(
       let v = self.resolve_for_op(raw_or)
       match v {
         Bottom(errs) => Bottom(errs)
-        List(l) =>
-          match l.tail {
-            Some(_) =>
-              bottom_err(Incomplete, "or() requires a closed list", span~)
-            None => {
-              if l.elems.is_empty() {
-                return bottom_err(ValueConflict, "empty disjunction", span~)
-              }
-              let items : Array[Disjunct] = []
-              for elem in l.elems {
-                items.push({ value: elem, is_default: false, })
-              }
-              make_disjunction(items, self.budget)
-            }
+        List(l) => {
+          if l.elems.is_empty() {
+            return bottom_err(ValueConflict, "empty list in call to or", span~)
           }
+          let items : Array[Disjunct] = []
+          for elem in l.elems {
+            items.push({ value: elem, is_default: false, })
+          }
+          make_disjunction(items, self.budget)
+        }
         _ =>
           bottom_err(
             if is_concrete_value(v) {
@@ -7273,7 +8403,10 @@ fn Evaluator::eval_builtin_call(
                           | RegexConflict
                           | FieldNotAllowed
                           | MissingRequired => ()
-                          _ => pat_errs.push(err.with_prefix(i.to_string()))
+                          _ =>
+                            pat_errs.push(
+                              self.prefix_eval_failure_error(err, i.to_string()),
+                            )
                         }
                       }
                       pat_vals.push(pv)
@@ -9490,7 +10623,9 @@ fn Evaluator::eval_binary_with_use(
     (Bottom(e), _) | (_, Bottom(e)) => return Bottom(e)
     _ => ()
   }
-  match op {
+  let lhs_origin = self.operand_origin_for(scope, left_expr, lhs)
+  let rhs_origin = self.operand_origin_for(scope, right_expr, rhs)
+  let op_result = match op {
     Eq =>
       match self.eval_values_equal(lhs, rhs, span) {
         Ok(b) => Bool(b)
@@ -9806,6 +10941,17 @@ fn Evaluator::eval_binary_with_use(
     Or | And | Lor | Land =>
       bottom_err(InvalidOp, "unreachable binary op", span~)
   }
+  self.tag_binary_failure(
+    op_result,
+    op,
+    lhs,
+    rhs,
+    lhs_origin,
+    rhs_origin,
+    span,
+    Some(left_expr.span()),
+    Some(right_expr.span()),
+  )
 }
 
 ///|
@@ -9818,20 +10964,22 @@ fn Evaluator::eval_expr_in_scope(
 }
 
 ///|
-fn Evaluator::eval_expr_in_scope_with_use(
+fn Evaluator::eval_expr_outcome(
   self : Evaluator,
   scope : Scope,
   expr : @syntax.Expr,
   read_use : ReadUse,
-) -> Value {
+  demand : EvalDemand,
+) -> EvalOutcome {
   match self.budget.consume_step() {
-    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Err(e) => return EvalFatal(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
   match self.budget.enter_depth() {
-    Err(e) => return bottom_err(ResourceLimit, e.message())
+    Err(e) => return EvalFatal(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
+  let was_pending = self.plan_pending
   let res = match expr {
     Null(_) => Null
     Bool(b, _) => Bool(b)
@@ -9847,7 +10995,13 @@ fn Evaluator::eval_expr_in_scope_with_use(
       }
     String(s, _) => String(s)
     Bytes(bs, _) => Bytes(bs)
-    Bottom(span) => bottom_err(ValueConflict, "explicit bottom `_|_`", span~)
+    Bottom(span) =>
+      self.eval_bottom_failure(
+        ConstraintConflict,
+        ValueConflict,
+        "explicit bottom `_|_`",
+        span~,
+      )
     StringInterp(parts, span) => self.eval_string_interp(scope, parts, span)
     BytesInterp(parts, span) => self.eval_bytes_interp(scope, parts, span)
     Ident(name, kind, span) =>
@@ -9918,5 +11072,509 @@ fn Evaluator::eval_expr_in_scope_with_use(
       }
   }
   self.budget.leave_depth()
-  res
+  let hit_pending = self.plan_pending && !was_pending
+  if hit_pending && res.is_top() {
+    EvalWaiting
+  } else {
+    self.outcome_of_value(res, demand)
+  }
+}
+
+///|
+fn Evaluator::eval_expr_in_scope_with_use(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+  read_use : ReadUse,
+) -> Value {
+  let outcome = self.eval_expr_outcome(scope, expr, read_use, OrdinaryValue)
+  self.eval_outcome_to_value(outcome)
+}
+
+///|
+fn eval_comp_source_direct_self(ev : Evaluator, expr : @syntax.Expr) -> Bool {
+  let name_opt : String? = match unwrap_plan_parens(expr) {
+    Ident(name, Regular, _) => Some(name)
+    Selector(Ident(name, Regular, _), _, _) => Some(name)
+    _ => None
+  }
+  match name_opt {
+    Some(name) =>
+      if ev.active_keys.is_empty() {
+        false
+      } else {
+        let top = ev.active_keys[ev.active_keys.length() - 1]
+        top.1 == field_active_key(Regular, name)
+      }
+    None => false
+  }
+}
+
+///|
+fn Evaluator::operand_origin_expr(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+  depth : Int32,
+) -> OperandOrigin {
+  if depth > 64 {
+    return DerivedConstraint
+  }
+  match expr {
+    Paren(inner, _) | Alias(_, inner, _) | Unary(Default, inner, _) =>
+      self.operand_origin_expr(scope, inner, depth + 1)
+    Ident(name, kind, _) => {
+      let mut cur : Scope? = Some(scope)
+      while cur is Some(sc) {
+        if kind == Regular && sc.element_terms.get(name) is Some(_) {
+          return DerivedConstraint
+        }
+        if kind == Regular {
+          for ab in sc.aliases {
+            if ab.name == name {
+              return match ab.target {
+                ValueAlias(v) =>
+                  if is_concrete_value(v) {
+                    ConcreteOperand
+                  } else {
+                    DerivedConstraint
+                  }
+                ExprAlias(target_scope, texpr) =>
+                  self.operand_origin_expr(target_scope, texpr, depth + 1)
+                FieldAlias(field_scope, fkind, fname) =>
+                  BoundConstraint(
+                    "field:\{field_scope.id}:\{plan_ident_kind_tag(fkind)}:\{fname}",
+                  )
+                SelfStructAlias(target_scope) =>
+                  BoundConstraint("self:\{target_scope.id}")
+              }
+            }
+          }
+          for lb in sc.lets {
+            if lb.name == name {
+              return BoundConstraint("let:\{sc.id}:\{name}")
+            }
+          }
+        }
+        if scope_has_lexical_field(sc, kind, name) {
+          if find_lexical_field_group_owner(sc, kind, name) is Some(_) {
+            return BoundConstraint(
+              "field:\{sc.id}:\{plan_ident_kind_tag(kind)}:\{name}",
+            )
+          }
+        }
+        cur = sc.parent
+      }
+      if kind == Regular && lookup_predeclared(name) is Some(_) {
+        PredeclaredConstraint
+      } else {
+        DerivedConstraint
+      }
+    }
+    _ => DerivedConstraint
+  }
+}
+
+///|
+fn Evaluator::operand_origin_for(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+  v : Value,
+) -> OperandOrigin {
+  if is_concrete_value(v) {
+    ConcreteOperand
+  } else if v.is_bottom() {
+    DerivedConstraint
+  } else if v is Top {
+    PendingOperand
+  } else {
+    self.operand_origin_expr(scope, expr, 0)
+  }
+}
+
+///|
+fn classify_predeclared_requirement(
+  op : @syntax.BinaryOp,
+  side : BinaryOperandSide,
+  ev : BinaryOperandEvidence,
+) -> OperandRequirement {
+  let _ = ev
+  match op {
+    Eq
+    | Neq
+    | Lt
+    | Le
+    | Gt
+    | Ge
+    | Add
+    | Sub
+    | Mul
+    | QuoSlash
+    | Div
+    | Mod
+    | Quo
+    | Rem
+    | Match
+    | NotMatch =>
+      match side {
+        LeftOperand | RightOperand => InvalidConstraintOperand
+      }
+    Or | And | Lor | Land => Satisfied
+  }
+}
+
+///|
+fn classify_derived_requirement(
+  op : @syntax.BinaryOp,
+  side : BinaryOperandSide,
+  ev : BinaryOperandEvidence,
+) -> OperandRequirement {
+  let _ = op
+  if ev.concrete {
+    return Satisfied
+  }
+  match side {
+    LeftOperand | RightOperand =>
+      if ev.origin == DerivedConstraint {
+        NeedsBoundValue
+      } else {
+        ExistingFailure
+      }
+  }
+}
+
+///|
+fn classify_operand_requirement(
+  op : @syntax.BinaryOp,
+  side : BinaryOperandSide,
+  ev : BinaryOperandEvidence,
+) -> OperandRequirement {
+  if ev.concrete {
+    return Satisfied
+  }
+  match ev.origin {
+    ConcreteOperand => ExistingFailure
+    PredeclaredConstraint => classify_predeclared_requirement(op, side, ev)
+    BoundConstraint(_) => NeedsBoundValue
+    DerivedConstraint => classify_derived_requirement(op, side, ev)
+    PendingOperand => OperandWaiting
+  }
+}
+
+///|
+fn classify_binary_failure(
+  evidence : BinaryFailureEvidence,
+  err : CueError,
+) -> BinaryDisposition {
+  if err.kind == ResourceLimit {
+    return BinaryFatal
+  }
+  let lreq = classify_operand_requirement(
+    evidence.op,
+    LeftOperand,
+    evidence.lhs,
+  )
+  let rreq = classify_operand_requirement(
+    evidence.op,
+    RightOperand,
+    evidence.rhs,
+  )
+  let mut invalid = false
+  let mut waiting = false
+  let mut bound = false
+  let mut existing = false
+  match lreq {
+    InvalidConstraintOperand => invalid = true
+    OperandWaiting => waiting = true
+    NeedsBoundValue => bound = true
+    ExistingFailure => existing = true
+    Satisfied => ()
+  }
+  match rreq {
+    InvalidConstraintOperand => invalid = true
+    OperandWaiting => waiting = true
+    NeedsBoundValue => bound = true
+    ExistingFailure => existing = true
+    Satisfied => ()
+  }
+  if invalid {
+    return BinaryReject
+  }
+  if waiting {
+    return BinaryWaiting
+  }
+  if bound || existing {
+    return BinaryNonConcrete
+  }
+  BinaryOrdinary
+}
+
+///|
+fn binary_evidence_primary_origin(
+  evidence : BinaryFailureEvidence,
+  disposition : BinaryDisposition,
+  err : CueError,
+) -> OperandOrigin? {
+  match disposition {
+    BinaryReject => Some(PredeclaredConstraint)
+    BinaryWaiting => Some(PendingOperand)
+    BinaryFatal => None
+    BinaryNonConcrete =>
+      if !evidence.lhs.concrete && evidence.lhs.origin != ConcreteOperand {
+        Some(evidence.lhs.origin)
+      } else if !evidence.rhs.concrete && evidence.rhs.origin != ConcreteOperand {
+        Some(evidence.rhs.origin)
+      } else {
+        Some(DerivedConstraint)
+      }
+    BinaryOrdinary =>
+      if evidence.lhs.concrete && evidence.rhs.concrete {
+        match err.kind {
+          Incomplete => Some(DerivedConstraint)
+          InvalidOp | InvalidArg => Some(ConcreteOperand)
+          _ => None
+        }
+      } else if !evidence.lhs.concrete && evidence.lhs.origin != ConcreteOperand {
+        Some(evidence.lhs.origin)
+      } else if !evidence.rhs.concrete && evidence.rhs.origin != ConcreteOperand {
+        Some(evidence.rhs.origin)
+      } else {
+        None
+      }
+  }
+}
+
+///|
+fn binary_failure_cause(
+  evidence : BinaryFailureEvidence,
+  disposition : BinaryDisposition,
+  err : CueError,
+) -> EvalCause {
+  if err.kind == ResourceLimit {
+    return ResourceFailure
+  }
+  match disposition {
+    BinaryReject => InvalidOperand
+    BinaryWaiting => UnresolvedDependency
+    BinaryFatal => ResourceFailure
+    BinaryNonConcrete => NonConcreteOperation
+    BinaryOrdinary =>
+      match err.kind {
+        Incomplete => NonConcreteOperation
+        InvalidOp | InvalidArg =>
+          if evidence.lhs.concrete && evidence.rhs.concrete {
+            InvalidOperand
+          } else {
+            NonConcreteOperation
+          }
+        ValueConflict
+        | TypeConflict
+        | BoundsConflict
+        | RegexConflict
+        | FieldNotAllowed
+        | MissingRequired => ConstraintConflict
+        _ => {
+          let (cause, _) = eval_fallback_cause(err)
+          cause
+        }
+      }
+  }
+}
+
+///|
+fn failure_requires_global_rejection(f : EvalFailure) -> Bool {
+  match f.binary_evidence {
+    Some(ev) =>
+      if f.errors.is_empty() {
+        false
+      } else {
+        classify_binary_failure(ev, f.errors[0]) is BinaryReject
+      }
+    None =>
+      match f.cause {
+        InvalidOperand | NonConcreteOperation =>
+          match f.origin_operand {
+            Some(PredeclaredConstraint) => true
+            _ => false
+          }
+        _ => false
+      }
+  }
+}
+
+///|
+fn Evaluator::tag_binary_failure(
+  self : Evaluator,
+  result : Value,
+  op : @syntax.BinaryOp,
+  lhs : Value,
+  rhs : Value,
+  lhs_origin : OperandOrigin,
+  rhs_origin : OperandOrigin,
+  span : @syntax.Span,
+  lhs_span : @syntax.Span?,
+  rhs_span : @syntax.Span?,
+) -> Value {
+  match result {
+    Bottom(errs) => {
+      let evidence : BinaryFailureEvidence = {
+        op,
+        lhs: {
+          origin: lhs_origin,
+          concrete: is_concrete_value(lhs),
+          span: lhs_span,
+        },
+        rhs: {
+          origin: rhs_origin,
+          concrete: is_concrete_value(rhs),
+          span: rhs_span,
+        },
+      }
+      for err in errs {
+        let existing = self.lookup_eval_failure(err)
+        let already = match existing {
+          Some(f) => f.binary_evidence is Some(_)
+          None => false
+        }
+        if already {
+          continue
+        }
+        let disposition = classify_binary_failure(evidence, err)
+        let cause = binary_failure_cause(evidence, disposition, err)
+        let origin_operand = binary_evidence_primary_origin(
+          evidence, disposition, err,
+        )
+        let record_span = match disposition {
+          BinaryReject =>
+            if !evidence.lhs.concrete &&
+              evidence.lhs.origin == PredeclaredConstraint {
+              match evidence.lhs.span {
+                Some(sp) => sp
+                None => span
+              }
+            } else {
+              match evidence.rhs.span {
+                Some(sp) => sp
+                None => span
+              }
+            }
+          _ =>
+            match evidence.lhs.span {
+              Some(sp) => sp
+              None => span
+            }
+        }
+        match existing {
+          Some(base) => {
+            let keep_cause = match base.cause {
+              ResourceFailure | MatcherFatal | StaticReferenceError => true
+              _ => false
+            }
+            let failure : EvalFailure = {
+              ..base,
+              cause: if keep_cause {
+                base.cause
+              } else {
+                cause
+              },
+              errors: [err],
+              origin_span: Some(record_span),
+              origin_operand: if keep_cause {
+                base.origin_operand
+              } else {
+                origin_operand
+              },
+              binary_evidence: Some(evidence),
+            }
+            self.eval_failures.set(eval_error_key(err), failure)
+          }
+          None =>
+            ignore(
+              self.record_error_failure(
+                err,
+                cause,
+                origin_span=record_span,
+                origin_operand?,
+                binary_evidence=evidence,
+              ),
+            )
+        }
+      }
+    }
+    _ => ()
+  }
+  result
+}
+
+///|
+fn Evaluator::tag_static_errors(
+  self : Evaluator,
+  errs : Array[CueError],
+) -> Unit {
+  for err in errs {
+    if self.lookup_eval_failure(err) is None {
+      let cause = match err.kind {
+        ResourceLimit => ResourceFailure
+        _ => StaticReferenceError
+      }
+      ignore(self.record_error_failure(err, cause))
+    }
+  }
+}
+
+///|
+fn Evaluator::is_root_optional_absent_failure(
+  self : Evaluator,
+  err : CueError,
+) -> Bool {
+  match self.lookup_eval_failure(err) {
+    Some(f) =>
+      match (f.cause, f.origin_binding) {
+        (AbsentOptionalRead, Some(_)) => err.path.is_empty()
+        _ => false
+      }
+    None => false
+  }
+}
+
+///|
+fn Evaluator::annotate_read_cause(
+  self : Evaluator,
+  read_use : ReadUse,
+  origin : ReadOrigin,
+  v : Value,
+) -> Value {
+  match (read_use, origin) {
+    (ConditionOperand, Bound(name)) =>
+      match v {
+        Bottom(errs) => {
+          if has_resource_limit_error(errs) {
+            return Bottom(errs)
+          }
+          let out : Array[CueError] = []
+          for e in errs {
+            if self.is_root_optional_absent_failure(e) {
+              let next = e.with_prefix(name)
+              match self.lookup_eval_failure(e) {
+                Some(f) =>
+                  self.eval_failures.set(eval_error_key(next), {
+                    ..f,
+                    errors: [next],
+                  })
+                None => ()
+              }
+              out.push(next)
+            } else {
+              out.push(e)
+            }
+          }
+          Bottom(out)
+        }
+        _ => v
+      }
+    (ConditionOperand, DirectAbsent)
+    | (ConditionOperand, Other)
+    | (Ordinary, _) => v
+  }
 }
