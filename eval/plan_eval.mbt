@@ -5001,31 +5001,66 @@ fn Evaluator::resolve_effective_list(
   self : Evaluator,
   pid : Int32,
   demand~ : EffectiveListDemand = EffectiveListDemandFinalValue,
+  owner~ : ListOwnerContext? = None,
+  preparation~ : ListPreparationContext? = None,
 ) -> EffectiveListOutcome {
   let id = self.plan_unwrap_bindings(pid)
   match self.budget.consume_step() {
     Err(e) => return EffectiveListFailed(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  let key = self.effective_list_cache_key(id, demand)
-  match self.effective_list_cache.get(key) {
-    Some(outcome) => return outcome
-    None => ()
+  let base_key = self.effective_list_cache_key(id, demand)
+  let guard_key = match preparation {
+    Some(prep) => "LP:" + prep.preparation_id.to_string() + ":" + base_key
+    None =>
+      match owner {
+        Some(ow) => "LO:" + list_owner_cache_tag(ow) + ":" + base_key
+        None => base_key
+      }
   }
-  if self.effective_list_building.contains(key) {
-    return EffectiveListWaiting
+  match preparation {
+    Some(prep) =>
+      match prep.cache.get(base_key) {
+        Some(outcome) => return outcome
+        None => ()
+      }
+    None =>
+      if owner is None {
+        match self.effective_list_cache.get(base_key) {
+          Some(outcome) => return outcome
+          None => ()
+        }
+      } else {
+        ()
+      }
+  }
+  match preparation {
+    Some(prep) =>
+      if prep.building.contains(base_key) {
+        return EffectiveListWaiting
+      }
+    None =>
+      if self.effective_list_building.contains(guard_key) {
+        return EffectiveListWaiting
+      }
   }
   match self.budget.enter_depth() {
     Err(e) => return EffectiveListFailed(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  self.effective_list_building.set(key, true)
+  match preparation {
+    Some(prep) => prep.building.set(base_key, true)
+    None => self.effective_list_building.set(guard_key, true)
+  }
   let saved_pending = self.plan_pending
   self.plan_pending = false
-  let raw = self.resolve_effective_list_inner(id, demand)
+  let raw = self.resolve_effective_list_inner(id, demand, owner, preparation)
   let hit_pending = self.plan_pending
   self.plan_pending = saved_pending
-  self.effective_list_building.remove(key)
+  match preparation {
+    Some(prep) => prep.building.remove(base_key)
+    None => self.effective_list_building.remove(guard_key)
+  }
   self.budget.leave_depth()
   let outcome = match raw {
     EffectiveListFailed(v) =>
@@ -5041,7 +5076,14 @@ fn Evaluator::resolve_effective_list(
   match outcome {
     EffectiveListReady(_)
     | EffectiveListChoice(_)
-    | EffectiveListEquivalent(_) => self.effective_list_cache.set(key, outcome)
+    | EffectiveListEquivalent(_) =>
+      match preparation {
+        Some(prep) => prep.cache.set(base_key, outcome)
+        None =>
+          if owner is None {
+            self.effective_list_cache.set(base_key, outcome)
+          }
+      }
     _ => ()
   }
   outcome
@@ -5314,11 +5356,13 @@ fn Evaluator::adjudicate_effective_list_choice(
   self : Evaluator,
   choice_id : Int32,
   demand : EffectiveListDemand,
+  owner~ : ListOwnerContext? = None,
+  preparation~ : ListPreparationContext? = None,
 ) -> EffectiveListOutcome {
   let cur = self.plan_unwrap_bindings(choice_id)
   match self.plan_nodes[cur] {
     PChoice(_, _) => ()
-    _ => return self.resolve_effective_list(cur, demand~)
+    _ => return self.resolve_effective_list(cur, demand~, owner~, preparation~)
   }
   let list_like = match self.plan_is_list_like(cur) {
     Err(v) => return EffectiveListFailed(v)
@@ -5330,12 +5374,12 @@ fn Evaluator::adjudicate_effective_list_choice(
   if effective_list_demand_preserves_arms(demand) {
     return EffectiveListChoice(cur)
   }
-  match self.resolve_selector_target(cur, PlanSelectForListOperand) {
+  match self.resolve_selector_target(cur, PlanSelectForListOperand, owner~) {
     SelectorTargetSelected(pid) =>
       if self.plan_unwrap_bindings(pid) == cur {
         EffectiveListWaiting
       } else {
-        self.resolve_effective_list(pid, demand~)
+        self.resolve_effective_list(pid, demand~, owner~, preparation~)
       }
     SelectorTargetEquivalent(candidates, had_default) =>
       match self.rebuild_equivalent_choice(cur, candidates, had_default) {
@@ -5556,6 +5600,8 @@ fn Evaluator::resolve_conjunction_effective_list(
   self : Evaluator,
   ids : Array[Int32],
   demand : EffectiveListDemand,
+  owner : ListOwnerContext?,
+  preparation : ListPreparationContext?,
 ) -> EffectiveListOutcome {
   let flat : Array[Int32] = []
   match self.flatten_plan_conjunction_ids(ids, flat) {
@@ -5591,11 +5637,27 @@ fn Evaluator::resolve_conjunction_effective_list(
       | PListClosed(_)
       | PListSlice(_, _, _)
       | PValue(List(_), _, _) => list_ids.push(cur)
-      PChoice(_, _)
-      | PProjection(_, _)
-      | PHostSlot(_)
-      | PCloseArg(_)
-      | PListAndOr(_, _) =>
+      PChoice(_, _) =>
+        match
+          self.resolve_effective_list(
+            cur,
+            demand=EffectiveListDemandConstraint,
+            owner~,
+            preparation~,
+          ) {
+          EffectiveListReady(_)
+          | EffectiveListChoice(_)
+          | EffectiveListEquivalent(_) => list_ids.push(cur)
+          EffectiveListNeedChoice(_) => list_ids.push(cur)
+          EffectiveListWaiting => return EffectiveListWaiting
+          EffectiveListFailed(v) => return EffectiveListFailed(v)
+          EffectiveListNotList =>
+            shape = combine_contribution_shape(
+              shape,
+              ContributionOtherConstraint,
+            )
+        }
+      PProjection(_, _) | PHostSlot(_) | PCloseArg(_) | PListAndOr(_, _) =>
         match
           self.resolve_effective_list(cur, demand=EffectiveListDemandConstraint) {
           EffectiveListReady(_)
@@ -5662,7 +5724,11 @@ fn Evaluator::resolve_conjunction_effective_list(
       ContributionFailed(v) => EffectiveListFailed(v)
       ContributionPending => EffectiveListWaiting
       ContributionTransparentList =>
-        self.meet_effective_list_ids(list_ids, demand)
+        match owner {
+          Some(ow) =>
+            self.resolve_owned_list_sources(list_ids, demand, ow, preparation)
+          None => self.meet_effective_list_ids(list_ids, demand)
+        }
       _ => EffectiveListNotList
     }
   } else {
@@ -5687,6 +5753,8 @@ fn Evaluator::resolve_effective_list_inner(
   self : Evaluator,
   id : Int32,
   demand : EffectiveListDemand,
+  owner : ListOwnerContext?,
+  preparation : ListPreparationContext?,
 ) -> EffectiveListOutcome {
   let head = match self.resolve_constraint_head_at(id, "effective_list") {
     ConstraintHeadWaiting => return EffectiveListWaiting
@@ -5694,7 +5762,7 @@ fn Evaluator::resolve_effective_list_inner(
     ConstraintHeadReady(pid) => pid
   }
   if self.plan_unwrap_bindings(head) != id {
-    return self.resolve_effective_list(head, demand~)
+    return self.resolve_effective_list(head, demand~, owner~, preparation~)
   }
   match self.plan_nodes[id] {
     PList(positions) =>
@@ -5703,9 +5771,34 @@ fn Evaluator::resolve_effective_list_inner(
       guard expr is List(elems, tail, open_list, _) else {
         return EffectiveListNotList
       }
+      let owned_self = match owner {
+        Some(ow) =>
+          match preparation {
+            Some(_) => false
+            None =>
+              match self.classify_template_list_role(scope, expr, ow) {
+                Err(v) => return EffectiveListFailed(v)
+                Ok(role) => role is DirectSelfTemplate
+              }
+          }
+        None => false
+      }
+      if owned_self {
+        match owner {
+          Some(ow) =>
+            return self.resolve_owned_list_sources([id], demand, ow, None)
+          None => ()
+        }
+      }
       let saved = self.current_pkg_id
       self.current_pkg_id = pkg
-      let res = self.expand_list_template(scope, elems, tail, open_list)
+      let res = self.expand_list_template(
+        scope,
+        elems,
+        tail,
+        open_list,
+        preparation~,
+      )
       self.current_pkg_id = saved
       match res {
         Ok(outcome) =>
@@ -5714,7 +5807,12 @@ fn Evaluator::resolve_effective_list_inner(
               if effective_list_demand_preserves_arms(demand) {
                 outcome
               } else {
-                self.adjudicate_effective_list_choice(choice_pid, demand)
+                self.adjudicate_effective_list_choice(
+                  choice_pid,
+                  demand,
+                  owner~,
+                  preparation~,
+                )
               }
             EffectiveListEquivalent(choice_pid) =>
               if effective_list_demand_preserves_arms(demand) {
@@ -5727,12 +5825,19 @@ fn Evaluator::resolve_effective_list_inner(
         Err(v) => EffectiveListFailed(v)
       }
     }
-    PListSources(ids) => self.meet_effective_list_ids(ids, demand)
+    PListSources(ids) =>
+      match owner {
+        Some(ow) =>
+          self.resolve_owned_list_sources(ids, demand, ow, preparation)
+        None => self.meet_effective_list_ids(ids, demand)
+      }
     PListSlice(target, low_opt, high_opt) =>
       match
         self.resolve_effective_list(
           target,
           demand=EffectiveListDemandSliceOperand,
+          owner~,
+          preparation~,
         ) {
         EffectiveListReady(shape) =>
           self.slice_effective_list_shape(shape, low_opt, high_opt)
@@ -5754,6 +5859,8 @@ fn Evaluator::resolve_effective_list_inner(
         self.resolve_effective_list(
           inner,
           demand=EffectiveListDemandSliceOperand,
+          owner~,
+          preparation~,
         ) {
         EffectiveListReady(shape) => {
           let positions : Array[Int32] = []
@@ -5815,7 +5922,8 @@ fn Evaluator::resolve_effective_list_inner(
       EffectiveListReady({ positions, tails, open_list: l.tail is Some(_), })
     }
     PConflict(errs) => EffectiveListFailed(Bottom(errs))
-    PChoice(_, _) => self.adjudicate_effective_list_choice(id, demand)
+    PChoice(_, _) =>
+      self.adjudicate_effective_list_choice(id, demand, owner~, preparation~)
     PHostSlot(_) =>
       match self.resolve_constraint_head_at(id, "prepare_list") {
         ConstraintHeadReady(pid) =>
@@ -5853,7 +5961,8 @@ fn Evaluator::resolve_effective_list_inner(
             EffectiveListNotList
           }
       }
-    PConjunction(ids) => self.resolve_conjunction_effective_list(ids, demand)
+    PConjunction(ids) =>
+      self.resolve_conjunction_effective_list(ids, demand, owner, preparation)
     PListAndOr(is_and, arg_pid) =>
       match self.plan_and_or_list_term(is_and, arg_pid) {
         PlanListOpReady(pid) =>
@@ -6148,7 +6257,36 @@ fn Evaluator::list_control_source(
   self : Evaluator,
   scope : Scope,
   expr : @syntax.Expr,
+  preparation~ : ListPreparationContext? = None,
 ) -> (Value, Array[Int32]?) {
+  match preparation {
+    Some(prep) =>
+      match self.classify_list_source_binding(scope, expr, prep.owner) {
+        Err(v) => return (v, None)
+        Ok(ListIterationOwner) =>
+          match prep.basis {
+            ReadyBasis(shape) =>
+              return (
+                List({
+                  elems: Array::make(shape.positions.length(), Top),
+                  tail: None,
+                }),
+                Some(shape.positions),
+              )
+            NoIndependentBasis =>
+              return (List({ elems: [], tail: None, }), Some([]))
+            WaitingBasis => {
+              self.plan_pending = true
+              return (bottom_err(CycleError, "list shape pending"), None)
+            }
+            FailedBasis(v) => return (v, None)
+            ChoiceBasis(_) =>
+              return (bottom_err(Incomplete, "unresolved disjunction"), None)
+          }
+        Ok(_) => ()
+      }
+    None => ()
+  }
   match self.plan_operand_with_boundary(scope, expr, [], Map([])) {
     Err(v) => return (v, None)
     Ok(Some(op)) =>
@@ -7527,6 +7665,7 @@ fn Evaluator::plan_attempt_component(
   root : Int32,
   ref_span : @syntax.Span?,
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> Bool {
   let _ = ref_span
   let ctx = self.plan_contexts[ctx_id - 1]
@@ -7543,7 +7682,7 @@ fn Evaluator::plan_attempt_component(
   self.plan_support_stack.push(frame)
   let pid = ctx.comp_plan[root]
   let outcome = if pid >= 0 {
-    self.materialize_plan_outcome(pid, host~)
+    self.materialize_plan_outcome(pid, host~, owner~)
   } else {
     PlanReady(Top, self.new_scope(None))
   }
@@ -7572,6 +7711,7 @@ fn Evaluator::eval_plan_scc(
   scc_idx : Int32,
   ref_span : @syntax.Span?,
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> Unit {
   let ctx = self.plan_contexts[ctx_id - 1]
   if ctx.scc_status[scc_idx] != 0 {
@@ -7583,7 +7723,7 @@ fn Evaluator::eval_plan_scc(
     if roots.length() == 1 {
       let root = roots[0]
       if ctx.comp_status[root] != 2 &&
-        !self.plan_attempt_component(ctx_id, root, ref_span, host~) {
+        !self.plan_attempt_component(ctx_id, root, ref_span, host~, owner~) {
         let name = ctx.groups[ctx.comp_members[root][0]].name
         let err = bottom_err(
           CycleError,
@@ -7637,7 +7777,7 @@ fn Evaluator::eval_plan_scc(
         Ok(id) => id
       }
       if pid >= 0 {
-        match self.materialize_plan_outcome(pid, host~) {
+        match self.materialize_plan_outcome(pid, host~, owner~) {
           PlanPending => ()
           PlanReady(v, _) => {
             match v {
@@ -7681,7 +7821,7 @@ fn Evaluator::eval_plan_scc(
         }
         Ok(_) => ()
       }
-      if self.plan_attempt_component(ctx_id, r, ref_span, host~) {
+      if self.plan_attempt_component(ctx_id, r, ref_span, host~, owner~) {
         progress = true
         match ctx.comp_val[r] {
           Bottom(errs) if has_resource_limit_error(errs) => {
@@ -7732,6 +7872,7 @@ fn Evaluator::resolve_plan_component_body(
   root : Int32,
   ref_span : @syntax.Span?,
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> PlanOutcome {
   let ctx = self.plan_contexts[ctx_id - 1]
   if ctx.comp_status[root] == 2 {
@@ -7750,7 +7891,7 @@ fn Evaluator::resolve_plan_component_body(
   let scc = ctx.scc_of_root[root]
   if scc >= 0 {
     if ctx.scc_status[scc] == 0 {
-      self.eval_plan_scc(ctx_id, scc, ref_span, host~)
+      self.eval_plan_scc(ctx_id, scc, ref_span, host~, owner~)
     }
     let ctx2 = self.plan_contexts[ctx_id - 1]
     if ctx2.comp_status[root] == 2 {
@@ -7761,7 +7902,7 @@ fn Evaluator::resolve_plan_component_body(
     }
     return PlanPending
   }
-  if self.plan_attempt_component(ctx_id, root, ref_span, host~) {
+  if self.plan_attempt_component(ctx_id, root, ref_span, host~, owner~) {
     let ctx2 = self.plan_contexts[ctx_id - 1]
     return PlanReady(ctx2.comp_val[root], self.new_scope(None))
   }
@@ -7775,6 +7916,7 @@ fn Evaluator::eval_plan_direct_slot(
   si : Int32,
   ref_span : @syntax.Span?,
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> Value {
   let ctx = self.plan_contexts[ctx_id - 1]
   let root = ctx.comp_root[si]
@@ -7797,7 +7939,8 @@ fn Evaluator::eval_plan_direct_slot(
     self.plan_pending = true
     return Top
   }
-  match self.resolve_plan_component_body(ctx_id, root, ref_span, host~) {
+  match
+    self.resolve_plan_component_body(ctx_id, root, ref_span, host~, owner~) {
     PlanReady(v, _) => v
     PlanPending => {
       self.plan_pending = true
@@ -8099,8 +8242,9 @@ fn Evaluator::materialize_plan_outcome(
   self : Evaluator,
   plan_id : Int32,
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> PlanOutcome {
-  self.materialize_candidate_result(plan_id, host~).outcome
+  self.materialize_candidate_result(plan_id, host~, owner~).outcome
 }
 
 ///|
@@ -8108,6 +8252,7 @@ fn Evaluator::materialize_candidate_result(
   self : Evaluator,
   plan_id : Int32,
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> PlanEvalResult {
   match self.budget.consume_step() {
     Err(e) =>
@@ -8124,7 +8269,7 @@ fn Evaluator::materialize_candidate_result(
     Ok(_) => ()
   }
   self.plan_eval_depth += 1
-  let res = self.materialize_plan_inner_result(plan_id, host~)
+  let res = self.materialize_plan_inner_result(plan_id, host~, owner~)
   self.plan_eval_depth -= 1
   self.budget.leave_depth()
   res
@@ -8158,6 +8303,7 @@ fn Evaluator::materialize_plan_inner_result(
   self : Evaluator,
   plan_id : Int32,
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> PlanEvalResult {
   match self.plan_nodes[plan_id] {
     PTop => return plan_eval_plain(PlanReady(Top, self.new_scope(None)))
@@ -8174,7 +8320,13 @@ fn Evaluator::materialize_plan_inner_result(
       return plan_eval_plain(PlanReady(v, self.new_scope(None)))
     PChoice(arms, had_default) =>
       return plan_eval_plain(
-        self.materialize_plan_choice_node(plan_id, arms, had_default, host~),
+        self.materialize_plan_choice_node(
+          plan_id,
+          arms,
+          had_default,
+          host~,
+          owner~,
+        ),
       )
     PCloseArg(arg_plan) =>
       return plan_eval_plain(
@@ -8200,7 +8352,8 @@ fn Evaluator::materialize_plan_inner_result(
       )
     PSelectedHost(roots, path) =>
       return self.materialize_selected_host_roots(roots, path, host~)
-    PBinding(inner, _) => return self.materialize_candidate_result(inner, host~)
+    PBinding(inner, _) =>
+      return self.materialize_candidate_result(inner, host~, owner~)
     PProjection(target, path) =>
       return plan_eval_plain(self.materialize_projection(target, path, host~))
     PHostSlot(slot_ref) =>
@@ -8245,11 +8398,12 @@ fn Evaluator::materialize_plan_inner_result(
           self.resolve_effective_list(
             plan_id,
             demand=EffectiveListDemandFinalValue,
+            owner~,
           ) {
           EffectiveListReady(shape) => self.materialize_plan_list(shape, host~)
           EffectiveListChoice(choice_pid)
           | EffectiveListEquivalent(choice_pid) =>
-            self.materialize_plan_outcome(choice_pid, host~)
+            self.materialize_plan_outcome(choice_pid, host~, owner~)
           EffectiveListNeedChoice(v) => PlanReady(v, self.new_scope(None))
           EffectiveListWaiting => PlanPending
           EffectiveListFailed(v) => PlanReady(v, self.new_scope(None))
@@ -8261,7 +8415,7 @@ fn Evaluator::materialize_plan_inner_result(
         },
       )
     PConjunction(ids) =>
-      return self.materialize_plan_mixed_conjunction_result(ids, host~)
+      return self.materialize_plan_mixed_conjunction_result(ids, host~, owner~)
     _ => ()
   }
   self.materialize_struct_result([plan_id], host~)
@@ -8349,6 +8503,7 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
   self : Evaluator,
   ids : Array[Int32],
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> PlanEvalResult {
   let mut flat_ids : Array[Int32] = []
   match self.flatten_plan_conjunction_ids(ids, flat_ids) {
@@ -8397,7 +8552,9 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
       match self.normalize_meet(next_ids) {
         Err(v) => return plan_eval_plain(PlanReady(v, self.new_scope(None)))
         Ok(npid) =>
-          return plan_eval_plain(self.materialize_plan_outcome(npid, host~))
+          return plan_eval_plain(
+            self.materialize_plan_outcome(npid, host~, owner~),
+          )
       }
     }
   }
@@ -8420,7 +8577,9 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
     match self.normalize_meet(resolved_flat) {
       Err(v) => return plan_eval_plain(PlanReady(v, self.new_scope(None)))
       Ok(npid) =>
-        return plan_eval_plain(self.materialize_plan_outcome(npid, host~))
+        return plan_eval_plain(
+          self.materialize_plan_outcome(npid, host~, owner~),
+        )
     }
   }
   flat_ids = resolved_flat
@@ -8475,7 +8634,9 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
     match self.normalize_meet(projection_flat) {
       Err(v) => return plan_eval_plain(PlanReady(v, self.new_scope(None)))
       Ok(npid) =>
-        return plan_eval_plain(self.materialize_plan_outcome(npid, host~))
+        return plan_eval_plain(
+          self.materialize_plan_outcome(npid, host~, owner~),
+        )
     }
   }
   flat_ids = projection_flat
@@ -8492,7 +8653,9 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
     match self.normalize_meet(flat_ids) {
       Err(v) => return plan_eval_plain(PlanReady(v, self.new_scope(None)))
       Ok(npid) =>
-        return plan_eval_plain(self.materialize_plan_outcome(npid, host~))
+        return plan_eval_plain(
+          self.materialize_plan_outcome(npid, host~, owner~),
+        )
     }
   }
   let structural_ids : Array[Int32] = []
@@ -8687,10 +8850,10 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
         Some(lp) => {
           let list_outcome = if prep.effective_lists_only {
             self.with_prep_host_env(prep, fn() {
-              self.materialize_plan_outcome(lp, host~)
+              self.materialize_plan_outcome(lp, host~, owner~)
             })
           } else {
-            self.materialize_plan_outcome(lp, host~)
+            self.materialize_plan_outcome(lp, host~, owner~)
           }
           match self.plan_choice_request {
             Some(r) => {
@@ -8746,7 +8909,11 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
     }
     for i in 0..<other_terms.length() {
       if other_pending[i] {
-        let outcome = self.materialize_plan_outcome(other_terms[i], host~)
+        let outcome = self.materialize_plan_outcome(
+          other_terms[i],
+          host~,
+          owner~,
+        )
         match self.plan_choice_request {
           Some(r) => {
             self.plan_choice_request = None
@@ -9477,15 +9644,37 @@ fn Evaluator::force_prepared_instance_inner(
     for scc_idx in 0..<scc_count {
       let ctx0 = self.plan_contexts[prep.ctx_id - 1]
       let mut needed = false
+      let mut owner_si = -1
+      let mut owner_ok = true
       for r in ctx0.scc_roots[scc_idx] {
         for m in ctx0.comp_members[r] {
           if ctx0.intercept_slots[m] {
             needed = true
+            if owner_si < 0 {
+              owner_si = m
+            } else if prep.slot_groups[m].kind !=
+              prep.slot_groups[owner_si].kind ||
+              prep.slot_groups[m].name != prep.slot_groups[owner_si].name {
+              owner_ok = false
+            }
           }
         }
       }
       if needed {
-        self.eval_plan_scc(prep.ctx_id, scc_idx, None)
+        let owner_opt = if owner_ok &&
+          owner_si >= 0 &&
+          prep.slot_groups[owner_si].constraint == Normal {
+          Some(
+            self.make_list_owner_context(
+              prep.slot_owner_scopes[owner_si],
+              prep.slot_groups[owner_si],
+              prep.host_binding,
+            ),
+          )
+        } else {
+          None
+        }
+        self.eval_plan_scc(prep.ctx_id, scc_idx, None, owner=owner_opt)
       }
     }
   }
@@ -9961,10 +10150,10 @@ fn Evaluator::try_plan_field_group(
   fg : FieldGroup,
   host~ : HostBinding? = None,
 ) -> Value? {
-  let _ = owner_scope
   if fg.entries.is_empty() || fg.constraint != Normal {
     return None
   }
+  let list_owner = self.make_list_owner_context(owner_scope, fg, host)
   if fg.entries.length() == 1 {
     if fg.entries[0].payload is FieldExpr(expr) {
       match unwrap_plan_parens(expr) {
@@ -10036,17 +10225,25 @@ fn Evaluator::try_plan_field_group(
     | PListClosed(_)
     | PListSlice(_, _, _) =>
       match
-        self.resolve_effective_list(root, demand=EffectiveListDemandFinalValue) {
+        self.resolve_effective_list(
+          root,
+          demand=EffectiveListDemandFinalValue,
+          owner=Some(list_owner),
+        ) {
         EffectiveListReady(shape) =>
           self.materialize_plan_list(shape, owner=Some(fg), host~)
         EffectiveListChoice(choice_pid) | EffectiveListEquivalent(choice_pid) =>
-          self.materialize_plan_outcome(choice_pid, host~)
+          self.materialize_plan_outcome(
+            choice_pid,
+            host~,
+            owner=Some(list_owner),
+          )
         EffectiveListNeedChoice(v) => return Some(v)
         EffectiveListFailed(v) => return Some(v)
         EffectiveListWaiting => PlanPending
         EffectiveListNotList => return None
       }
-    _ => self.materialize_plan_outcome(root, host~)
+    _ => self.materialize_plan_outcome(root, host~, owner=Some(list_owner))
   }
   match outcome {
     PlanReady(value, _) => Some(value)
@@ -21515,6 +21712,7 @@ fn Evaluator::build_plan_preference_tree(
   self : Evaluator,
   pid : Int32,
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> Result[PlanPreferenceBuild, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
@@ -21524,7 +21722,7 @@ fn Evaluator::build_plan_preference_tree(
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  let res = self.build_plan_preference_tree_inner(pid, host~)
+  let res = self.build_plan_preference_tree_inner(pid, host~, owner~)
   self.budget.leave_depth()
   res
 }
@@ -21602,6 +21800,7 @@ fn Evaluator::build_plan_preference_tree_inner(
   self : Evaluator,
   pid : Int32,
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> Result[PlanPreferenceBuild, Value] {
   let cur = self.plan_unwrap_bindings(pid)
   match self.plan_nodes[cur] {
@@ -21632,7 +21831,7 @@ fn Evaluator::build_plan_preference_tree_inner(
           let prev_active = self.plan_active_instance_id
           self.plan_pending = false
           let (res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-            self.build_plan_preference_tree(arm_unwrapped, host~)
+            self.build_plan_preference_tree(arm_unwrapped, host~, owner~)
           })
           let hit_pending = self.plan_pending
           self.plan_pending = prev_pending
@@ -21688,7 +21887,7 @@ fn Evaluator::build_plan_preference_tree_inner(
           let prev_active = self.plan_active_instance_id
           self.plan_pending = false
           let (eval_res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-            self.materialize_candidate_result(arm.plan, host~)
+            self.materialize_candidate_result(arm.plan, host~, owner~)
           })
           let hit_pending = self.plan_pending
           self.plan_pending = prev_pending
@@ -21775,7 +21974,7 @@ fn Evaluator::build_plan_preference_tree_inner(
       let prev_active = self.plan_active_instance_id
       self.plan_pending = false
       let (eval_res, trapped) = self.budget.with_matcher_fatal_trap(fn() {
-        self.materialize_candidate_result(pid, host~)
+        self.materialize_candidate_result(pid, host~, owner~)
       })
       let hit_pending = self.plan_pending
       self.plan_pending = prev_pending
@@ -21932,8 +22131,9 @@ fn Evaluator::resolve_effective_candidates(
   self : Evaluator,
   pid : Int32,
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> EffectiveChoiceResult {
-  match self.build_plan_preference_tree(pid, host~) {
+  match self.build_plan_preference_tree(pid, host~, owner~) {
     Err(v) => EffectiveChoiceFailed(v)
     Ok(build) =>
       match build {
@@ -21979,9 +22179,10 @@ fn Evaluator::materialize_plan_choice_node(
   arms : Array[PlanChoiceArm],
   had_default : Bool,
   host~ : HostBinding? = None,
+  owner~ : ListOwnerContext? = None,
 ) -> PlanOutcome {
   let _ = (arms, had_default)
-  match self.resolve_effective_candidates(pid, host~) {
+  match self.resolve_effective_candidates(pid, host~, owner~) {
     EffectiveChoiceWaiting => PlanPending
     EffectiveChoiceFailed(v) => PlanReady(v, self.new_scope(None))
     EffectiveChoiceReady(ready) =>
@@ -22070,6 +22271,7 @@ fn Evaluator::resolve_selector_target(
   self : Evaluator,
   pid : Int32,
   purpose : PlanSelectorPurpose,
+  owner~ : ListOwnerContext? = None,
 ) -> SelectorTargetOutcome {
   match purpose {
     PlanSelectForListOperand => ()
@@ -22077,7 +22279,7 @@ fn Evaluator::resolve_selector_target(
   let cur = self.plan_unwrap_bindings(pid)
   match self.plan_nodes[cur] {
     PChoice(_, _) =>
-      match self.resolve_effective_candidates(cur) {
+      match self.resolve_effective_candidates(cur, owner~) {
         EffectiveChoiceWaiting => SelectorTargetPending
         EffectiveChoiceFailed(v) => SelectorTargetFailed(v)
         EffectiveChoiceReady(ready) => {
@@ -29083,5 +29285,917 @@ fn Evaluator::analyze_body_expr_presence(
             },
           )
       }
+  }
+}
+
+///|
+priv struct ListOwnerContext {
+  owner_scope : Scope
+  owner_group : FieldGroup
+  key : FieldKey
+  host : HostBinding?
+  instance_id : Int32
+  view_generation : Int32
+  selection_identity : String
+}
+
+///|
+priv enum ListSourceRole {
+  IndependentSource
+  DirectSelfTemplate
+  DeferredDependency
+  UnsupportedDependency
+}
+
+///|
+priv struct ClassifiedListSource {
+  pid : Int32
+  role : ListSourceRole
+}
+
+///|
+priv enum ListBasis {
+  NoIndependentBasis
+  ReadyBasis(PreparedList)
+  ChoiceBasis(Int32)
+  WaitingBasis
+  FailedBasis(Value)
+}
+
+///|
+priv struct ListPreparationContext {
+  owner : ListOwnerContext
+  basis : ListBasis
+  preparation_id : Int32
+  cache : Map[String, EffectiveListOutcome]
+  building : Map[String, Bool]
+}
+
+///|
+priv enum ListIterationBinding {
+  ListIterationOwner
+  ListIterationOther
+  ListIterationUnknown
+}
+
+///|
+priv enum ListIndependentPrep {
+  ListIndependentReady(PreparedList)
+  ListIndependentEmpty
+  ListIndependentChoice(Int32, Int32)
+  ListIndependentStop(EffectiveListOutcome)
+}
+
+///|
+fn Evaluator::make_list_owner_context(
+  self : Evaluator,
+  owner_scope : Scope,
+  fg : FieldGroup,
+  host : HostBinding?,
+) -> ListOwnerContext {
+  {
+    owner_scope,
+    owner_group: fg,
+    key: FieldKey::new(fg.kind, fg.name, owner_scope.owner_pkg_id),
+    host,
+    instance_id: self.plan_active_instance_id,
+    view_generation: self.current_host_view_generation(),
+    selection_identity: self.host_selection_identity(),
+  }
+}
+
+///|
+fn list_owner_cache_tag(owner : ListOwnerContext) -> String {
+  let host_tag = match owner.host {
+    Some(h) => h.host_id.to_string()
+    None => "-"
+  }
+  plan_encoded_key([
+    owner.owner_scope.id.to_string(),
+    field_key_cache_key(owner.key),
+    owner.owner_group.plan_ctx_id.to_string(),
+    owner.owner_group.plan_slot_idx.to_string(),
+    owner.instance_id.to_string(),
+    owner.view_generation.to_string(),
+    owner.selection_identity,
+    host_tag,
+  ])
+}
+
+///|
+fn same_list_owner(
+  actual_scope : Scope,
+  actual_fg : FieldGroup,
+  owner : ListOwnerContext,
+) -> Bool {
+  if actual_fg.kind == owner.owner_group.kind &&
+    actual_fg.name == owner.owner_group.name &&
+    actual_fg.plan_ctx_id > 0 &&
+    owner.owner_group.plan_ctx_id > 0 &&
+    actual_fg.plan_ctx_id == owner.owner_group.plan_ctx_id &&
+    actual_fg.plan_slot_idx == owner.owner_group.plan_slot_idx {
+    return true
+  }
+  let key = FieldKey::new(
+    actual_fg.kind,
+    actual_fg.name,
+    actual_scope.owner_pkg_id,
+  )
+  if !host_field_key_eq(key, owner.key) {
+    return false
+  }
+  actual_scope.id == owner.owner_scope.id
+}
+
+///|
+fn Evaluator::classify_ident_list_binding(
+  self : Evaluator,
+  scope : Scope,
+  name : String,
+  kind : @syntax.IdentKind,
+  owner : ListOwnerContext,
+) -> Result[ListIterationBinding, Value] {
+  match self.resolve_binding_identity(scope, name, kind) {
+    Err(v) => Err(v)
+    Ok(PureFieldBinding(actual_scope, fg)) =>
+      if same_list_owner(actual_scope, fg, owner) {
+        Ok(ListIterationOwner)
+      } else {
+        Ok(ListIterationOther)
+      }
+    Ok(PureOtherBinding) => Ok(ListIterationOther)
+    Ok(PureMissingBinding) => Ok(ListIterationUnknown)
+  }
+}
+
+///|
+fn Evaluator::classify_list_source_binding(
+  self : Evaluator,
+  scope : Scope,
+  source_expr : @syntax.Expr,
+  owner : ListOwnerContext,
+) -> Result[ListIterationBinding, Value] {
+  match unwrap_plan_parens(source_expr) {
+    Ident(name, kind, _) =>
+      self.classify_ident_list_binding(scope, name, kind, owner)
+    _ => Ok(ListIterationUnknown)
+  }
+}
+
+///|
+fn Evaluator::classify_local_list_source(
+  self : Evaluator,
+  scope : Scope,
+  source_expr : @syntax.Expr,
+  locals : Map[String, Int32],
+  owner : ListOwnerContext,
+) -> Result[ListIterationBinding, Value] {
+  match unwrap_plan_parens(source_expr) {
+    Ident(name, kind, _) =>
+      match locals.get(name) {
+        Some(mark) =>
+          if mark == 1 {
+            Ok(ListIterationOwner)
+          } else {
+            Ok(ListIterationOther)
+          }
+        None => self.classify_ident_list_binding(scope, name, kind, owner)
+      }
+    _ => Ok(ListIterationUnknown)
+  }
+}
+
+///|
+fn Evaluator::classify_local_let_alias(
+  self : Evaluator,
+  scope : Scope,
+  let_expr : @syntax.Expr,
+  locals : Map[String, Int32],
+  owner : ListOwnerContext,
+) -> Result[ListIterationBinding, Value] {
+  match unwrap_plan_parens(let_expr) {
+    Ident(name, kind, _) =>
+      match locals.get(name) {
+        Some(mark) =>
+          if mark == 1 {
+            Ok(ListIterationOwner)
+          } else {
+            Ok(ListIterationOther)
+          }
+        None => self.classify_ident_list_binding(scope, name, kind, owner)
+      }
+    _ => Ok(ListIterationUnknown)
+  }
+}
+
+///|
+fn Evaluator::classify_template_list_role(
+  self : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+  owner : ListOwnerContext,
+) -> Result[ListSourceRole, Value] {
+  guard expr is List(elems, _, _, _) else { return Ok(IndependentSource) }
+  let mut deferred = false
+  let mut unsupported = false
+  for elem in elems {
+    match elem {
+      Comprehension(clauses, _, _) => {
+        let locals : Map[String, Int32] = Map([])
+        for clause in clauses {
+          match self.budget.consume_step() {
+            Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+            Ok(_) => ()
+          }
+          match clause {
+            For(key_opt, val_name, source_expr, _) => {
+              let cls = match
+                self.classify_local_list_source(
+                  scope, source_expr, locals, owner,
+                ) {
+                Err(v) => return Err(v)
+                Ok(cls) => cls
+              }
+              match cls {
+                ListIterationOwner => return Ok(DirectSelfTemplate)
+                ListIterationOther => ()
+                ListIterationUnknown =>
+                  match unwrap_plan_parens(source_expr) {
+                    Ident(_, _, _) => unsupported = true
+                    List(_, _, _, _)
+                    | Struct(_, _)
+                    | Null(_)
+                    | Bool(_, _)
+                    | Int(_, _)
+                    | Float(_, _)
+                    | String(_, _)
+                    | Bytes(_, _)
+                    | StringInterp(_, _)
+                    | BytesInterp(_, _) => ()
+                    _ => deferred = true
+                  }
+              }
+              match key_opt {
+                Some(k) => if k != "_" { locals.set(k, 0) }
+                None => ()
+              }
+              if val_name != "_" {
+                locals.set(val_name, 0)
+              }
+            }
+            Let(name, let_expr, _) => {
+              let mark = match
+                self.classify_local_let_alias(scope, let_expr, locals, owner) {
+                Err(v) => return Err(v)
+                Ok(ListIterationOwner) => 1
+                Ok(ListIterationOther) => 0
+                Ok(ListIterationUnknown) => {
+                  deferred = true
+                  0
+                }
+              }
+              locals.set(name, mark)
+            }
+            If(_, _) => ()
+          }
+        }
+      }
+      Expr(_) => ()
+    }
+  }
+  if unsupported {
+    Ok(UnsupportedDependency)
+  } else if deferred {
+    Ok(DeferredDependency)
+  } else {
+    Ok(IndependentSource)
+  }
+}
+
+///|
+fn Evaluator::classify_list_term_role(
+  self : Evaluator,
+  pid : Int32,
+  owner : ListOwnerContext,
+  depth : Int32,
+) -> Result[ListSourceRole, Value] {
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let max_depth = self.budget.limits().max_depth
+  if depth > max_depth {
+    return Err(
+      bottom_err(
+        ResourceLimit,
+        LimitError::MaxDepthExceeded(depth, max_depth).message(),
+      ),
+    )
+  }
+  let cur = self.plan_unwrap_bindings(pid)
+  match self.plan_nodes[cur] {
+    PListTemplate(scope, expr, _) =>
+      self.classify_template_list_role(scope, expr, owner)
+    PListClosed(inner) => self.classify_list_term_role(inner, owner, depth + 1)
+    PListSlice(inner, _, _) =>
+      self.classify_list_term_role(inner, owner, depth + 1)
+    _ => Ok(IndependentSource)
+  }
+}
+
+///|
+fn Evaluator::flatten_owned_list_source_ids(
+  self : Evaluator,
+  ids : Array[Int32],
+  out : Array[Int32],
+  depth : Int32,
+) -> Result[Unit, Value] {
+  let max_depth = self.budget.limits().max_depth
+  for pid in ids {
+    match self.budget.consume_step() {
+      Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let cur = self.plan_unwrap_bindings(pid)
+    match self.plan_nodes[cur] {
+      PListSources(inner) =>
+        if depth < max_depth {
+          match self.flatten_owned_list_source_ids(inner, out, depth + 1) {
+            Err(v) => return Err(v)
+            Ok(_) => ()
+          }
+        } else {
+          out.push(pid)
+        }
+      _ => out.push(pid)
+    }
+  }
+  Ok(())
+}
+
+///|
+fn Evaluator::new_list_preparation_context(
+  self : Evaluator,
+  owner : ListOwnerContext,
+  basis : ListBasis,
+) -> ListPreparationContext {
+  let id = self.next_list_preparation_id
+  self.next_list_preparation_id += 1
+  { owner, basis, preparation_id: id, cache: Map([]), building: Map([]), }
+}
+
+///|
+fn Evaluator::prepare_independent_list_basis(
+  self : Evaluator,
+  source_ids : Array[Int32],
+) -> ListIndependentPrep {
+  if source_ids.is_empty() {
+    return ListIndependentEmpty
+  }
+  let shapes : Array[PreparedList] = []
+  for pid in source_ids {
+    match self.budget.consume_step() {
+      Err(e) =>
+        return ListIndependentStop(
+          EffectiveListFailed(bottom_err(ResourceLimit, e.message())),
+        )
+      Ok(_) => ()
+    }
+    match
+      self.resolve_effective_list(
+        pid,
+        demand=EffectiveListDemandConstraint,
+        owner=None,
+        preparation=None,
+      ) {
+      EffectiveListReady(shape) => shapes.push(shape)
+      EffectiveListChoice(cpid) => return ListIndependentChoice(pid, cpid)
+      EffectiveListEquivalent(cpid) => return ListIndependentChoice(pid, cpid)
+      EffectiveListNeedChoice(v) =>
+        return ListIndependentStop(EffectiveListNeedChoice(v))
+      EffectiveListWaiting => return ListIndependentStop(EffectiveListWaiting)
+      EffectiveListFailed(v) =>
+        return ListIndependentStop(EffectiveListFailed(v))
+      EffectiveListNotList => return ListIndependentStop(EffectiveListNotList)
+    }
+  }
+  match self.meet_prepared_list_shapes(shapes) {
+    EffectiveListReady(shape) => ListIndependentReady(shape)
+    other => ListIndependentStop(other)
+  }
+}
+
+///|
+fn Evaluator::distribute_owned_list_choice(
+  self : Evaluator,
+  choice_pid : Int32,
+  choice_source : Int32,
+  flat_ids : Array[Int32],
+  demand : EffectiveListDemand,
+  owner : ListOwnerContext,
+  preparation : ListPreparationContext?,
+) -> EffectiveListOutcome {
+  let others : Array[Int32] = []
+  for id in flat_ids {
+    if id != choice_source {
+      others.push(id)
+    }
+  }
+  match
+    self.map_choice_tree_plans(
+      choice_pid,
+      fn(arm) {
+        let terms : Array[Int32] = [arm]
+        for id in others {
+          terms.push(id)
+        }
+        match self.combine_plan_ids(terms) {
+          Err(v) => ChoiceMapLeafFailed(v)
+          Ok(id) => ChoiceMapLeafReady(id)
+        }
+      },
+      0,
+    ) {
+    ChoiceMapWaiting => EffectiveListWaiting
+    ChoiceMapFailed(v) => EffectiveListFailed(v)
+    ChoiceMapReady(cpid) =>
+      self.resolve_effective_list(
+        cpid,
+        demand~,
+        owner=Some(owner),
+        preparation~,
+      )
+  }
+}
+
+///|
+fn Evaluator::meet_owned_list_choice_outcome(
+  self : Evaluator,
+  choice_pid : Int32,
+  prefix_terms : Array[Int32],
+  remaining_dependent : Array[Int32],
+  demand : EffectiveListDemand,
+  owner : ListOwnerContext,
+) -> EffectiveListOutcome {
+  match
+    self.map_choice_tree_plans(
+      choice_pid,
+      fn(arm) {
+        let terms : Array[Int32] = []
+        for id in prefix_terms {
+          terms.push(id)
+        }
+        terms.push(arm)
+        for id in remaining_dependent {
+          terms.push(id)
+        }
+        match self.combine_plan_ids(terms) {
+          Err(v) => ChoiceMapLeafFailed(v)
+          Ok(id) => ChoiceMapLeafReady(id)
+        }
+      },
+      0,
+    ) {
+    ChoiceMapWaiting => EffectiveListWaiting
+    ChoiceMapFailed(v) => EffectiveListFailed(v)
+    ChoiceMapReady(cpid) =>
+      self.resolve_effective_list(cpid, demand~, owner=Some(owner))
+  }
+}
+
+///|
+fn Evaluator::resolve_owned_list_sources(
+  self : Evaluator,
+  ids : Array[Int32],
+  demand : EffectiveListDemand,
+  owner : ListOwnerContext,
+  preparation : ListPreparationContext?,
+) -> EffectiveListOutcome {
+  let flat : Array[Int32] = []
+  match self.flatten_owned_list_source_ids(ids, flat, 0) {
+    Err(v) => return EffectiveListFailed(v)
+    Ok(_) => ()
+  }
+  let classified : Array[ClassifiedListSource] = []
+  for pid in flat {
+    match self.budget.consume_step() {
+      Err(e) =>
+        return EffectiveListFailed(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let role = match self.classify_list_term_role(pid, owner, 0) {
+      Err(v) => return EffectiveListFailed(v)
+      Ok(role) => role
+    }
+    classified.push({ pid, role, })
+  }
+  let independent : Array[Int32] = []
+  let dependent : Array[Int32] = []
+  for entry in classified {
+    match entry.role {
+      DirectSelfTemplate => dependent.push(entry.pid)
+      IndependentSource | DeferredDependency | UnsupportedDependency =>
+        independent.push(entry.pid)
+    }
+  }
+  if dependent.is_empty() && preparation is None {
+    return self.meet_effective_list_ids(ids, demand)
+  }
+  let prepared = self.prepare_independent_list_basis(independent)
+  let local_basis_shape : PreparedList? = match prepared {
+    ListIndependentReady(shape) => Some(shape)
+    ListIndependentEmpty => None
+    ListIndependentChoice(source_pid, choice_pid) =>
+      return self.distribute_owned_list_choice(
+        choice_pid, source_pid, flat, demand, owner, preparation,
+      )
+    ListIndependentStop(outcome) => {
+      let basis : ListBasis = match outcome {
+        EffectiveListWaiting => WaitingBasis
+        EffectiveListFailed(v) => FailedBasis(v)
+        EffectiveListChoice(pid) | EffectiveListEquivalent(pid) =>
+          ChoiceBasis(pid)
+        _ => NoIndependentBasis
+      }
+      match basis {
+        WaitingBasis => return EffectiveListWaiting
+        FailedBasis(v) => return EffectiveListFailed(v)
+        ChoiceBasis(pid) =>
+          return self.resolve_effective_list(
+            pid,
+            demand~,
+            owner=Some(owner),
+            preparation~,
+          )
+        ReadyBasis(_) | NoIndependentBasis => return outcome
+      }
+    }
+  }
+  if dependent.is_empty() {
+    match local_basis_shape {
+      Some(shape) => return EffectiveListReady(shape)
+      None =>
+        return EffectiveListReady({ positions: [], tails: [], open_list: true, })
+    }
+  }
+  let expansion_basis : ListBasis = match preparation {
+    Some(prep) => prep.basis
+    None =>
+      match local_basis_shape {
+        Some(shape) => ReadyBasis(shape)
+        None => NoIndependentBasis
+      }
+  }
+  match expansion_basis {
+    WaitingBasis => return EffectiveListWaiting
+    FailedBasis(v) => return EffectiveListFailed(v)
+    ChoiceBasis(cpid) =>
+      return self.distribute_owned_list_choice(
+        cpid, -1, flat, demand, owner, preparation,
+      )
+    _ => ()
+  }
+  let prep = match preparation {
+    Some(p) => p
+    None => self.new_list_preparation_context(owner, expansion_basis)
+  }
+  let expanded_shapes : Array[PreparedList] = []
+  let dep_count = dependent.length()
+  for i in 0..<dep_count {
+    let pid = dependent[i]
+    match
+      self.resolve_effective_list(
+        pid,
+        demand=EffectiveListDemandConstraint,
+        owner=Some(owner),
+        preparation=Some(prep),
+      ) {
+      EffectiveListReady(shape) => expanded_shapes.push(shape)
+      EffectiveListChoice(cpid) | EffectiveListEquivalent(cpid) => {
+        let prefix : Array[Int32] = []
+        if !independent.is_empty() {
+          let basis_plan = if independent.length() == 1 {
+            independent[0]
+          } else {
+            match self.combine_plan_ids(independent) {
+              Err(v) => return EffectiveListFailed(v)
+              Ok(id) => id
+            }
+          }
+          prefix.push(basis_plan)
+        }
+        for shape in expanded_shapes {
+          if !shape.tails.is_empty() {
+            return EffectiveListChoice(cpid)
+          }
+          match self.alloc_plan(PList(shape.positions)) {
+            Err(v) => return EffectiveListFailed(v)
+            Ok(id) => prefix.push(id)
+          }
+        }
+        let remaining : Array[Int32] = []
+        for j in (i + 1)..<dep_count {
+          remaining.push(dependent[j])
+        }
+        return self.meet_owned_list_choice_outcome(
+          cpid, prefix, remaining, demand, owner,
+        )
+      }
+      EffectiveListNeedChoice(v) => return EffectiveListNeedChoice(v)
+      EffectiveListWaiting => return EffectiveListWaiting
+      EffectiveListFailed(v) => return EffectiveListFailed(v)
+      EffectiveListNotList => return EffectiveListNotList
+    }
+  }
+  let final_shapes : Array[PreparedList] = []
+  for shape in expanded_shapes {
+    final_shapes.push(shape)
+  }
+  match local_basis_shape {
+    Some(shape) => final_shapes.push(shape)
+    None => ()
+  }
+  self.meet_prepared_list_shapes(final_shapes)
+}
+
+///|
+priv struct ListPositionSupport {
+  independent : PreparedList?
+  grounded_prefix : Array[Int32]
+}
+
+///|
+priv struct ListIterationSnapshot {
+  positions : Array[Int32]
+  tails : Array[Int32]
+  open_list : Bool
+  supported_count : Int32
+}
+
+///|
+priv enum ListSnapshotOutcome {
+  ListSnapshotReady(ListIterationSnapshot)
+  ListSnapshotFailed(Value)
+}
+
+///|
+priv enum OwnedIterationOutcome {
+  NotOwnedIteration
+  OwnedPositions(ListIterationSnapshot)
+  OwnedChoice(Int32)
+  OwnedWaiting
+  OwnedFailed(Value)
+}
+
+///|
+priv struct ListExpansionState {
+  support : ListPositionSupport?
+  terms : Array[Int32]
+  self_iteration_seen : Bool
+  first_self_output_index : Int32?
+  is_default : Bool
+}
+
+///|
+fn supported_position_count(support : ListPositionSupport) -> Int32 {
+  let independent_count = match support.independent {
+    Some(shape) => shape.positions.length()
+    None => 0
+  }
+  let prefix_count = support.grounded_prefix.length()
+  if independent_count > prefix_count {
+    independent_count
+  } else {
+    prefix_count
+  }
+}
+
+///|
+fn list_expansion_with_default(
+  state : ListExpansionState,
+  is_default : Bool,
+) -> ListExpansionState {
+  {
+    support: state.support,
+    terms: state.terms,
+    self_iteration_seen: state.self_iteration_seen,
+    first_self_output_index: state.first_self_output_index,
+    is_default: state.is_default || is_default,
+  }
+}
+
+///|
+fn list_expansion_mark_self_iteration(
+  state : ListExpansionState,
+) -> ListExpansionState {
+  {
+    support: state.support,
+    terms: state.terms,
+    self_iteration_seen: true,
+    first_self_output_index: state.first_self_output_index,
+    is_default: state.is_default,
+  }
+}
+
+///|
+fn Evaluator::initialize_list_expansion_state(
+  self : Evaluator,
+  preparation : ListPreparationContext?,
+) -> Result[ListExpansionState, Value] {
+  match preparation {
+    None =>
+      Ok({
+        support: None,
+        terms: [],
+        self_iteration_seen: false,
+        first_self_output_index: None,
+        is_default: false,
+      })
+    Some(prep) =>
+      match prep.basis {
+        ReadyBasis(shape) =>
+          Ok({
+            support: Some({ independent: Some(shape), grounded_prefix: [], }),
+            terms: [],
+            self_iteration_seen: false,
+            first_self_output_index: None,
+            is_default: false,
+          })
+        NoIndependentBasis =>
+          Ok({
+            support: Some({ independent: None, grounded_prefix: [], }),
+            terms: [],
+            self_iteration_seen: false,
+            first_self_output_index: None,
+            is_default: false,
+          })
+        WaitingBasis => {
+          self.plan_pending = true
+          Err(bottom_err(Incomplete, "incomplete list source in comprehension"))
+        }
+        FailedBasis(v) => Err(v)
+        ChoiceBasis(_) =>
+          Ok({
+            support: Some({ independent: None, grounded_prefix: [], }),
+            terms: [],
+            self_iteration_seen: false,
+            first_self_output_index: None,
+            is_default: false,
+          })
+      }
+  }
+}
+
+///|
+fn Evaluator::build_supported_iteration_snapshot(
+  self : Evaluator,
+  state : ListExpansionState,
+) -> ListSnapshotOutcome {
+  let support = match state.support {
+    Some(s) => s
+    None =>
+      return ListSnapshotReady({
+        positions: [],
+        tails: [],
+        open_list: true,
+        supported_count: 0,
+      })
+  }
+  let count = supported_position_count(support)
+  let positions : Array[Int32] = []
+  for i in 0..<count {
+    match self.budget.consume_step() {
+      Err(e) =>
+        return ListSnapshotFailed(bottom_err(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    let members : Array[Int32] = []
+    match support.independent {
+      Some(shape) =>
+        if i < shape.positions.length() {
+          members.push(shape.positions[i])
+        } else if shape.open_list {
+          for tail in shape.tails {
+            members.push(tail)
+          }
+        } else {
+          let exact = shape.positions.length()
+          return ListSnapshotFailed(
+            bottom_err(
+              ValueConflict,
+              "incompatible list lengths: \{exact} and \{count}",
+            ),
+          )
+        }
+      None => ()
+    }
+    if i < support.grounded_prefix.length() {
+      members.push(support.grounded_prefix[i])
+    }
+    match self.combine_plan_ids(members) {
+      Err(v) => return ListSnapshotFailed(v)
+      Ok(pid) => positions.push(pid)
+    }
+  }
+  let (tails, open_list) = match support.independent {
+    Some(shape) => (shape.tails.copy(), shape.open_list)
+    None => ([], false)
+  }
+  ListSnapshotReady({ positions, tails, open_list, supported_count: count, })
+}
+
+///|
+fn Evaluator::append_supported_list_term(
+  self : Evaluator,
+  state : ListExpansionState,
+  term : Int32,
+) -> Result[ListExpansionState, Value] {
+  match self.budget.consume_step() {
+    Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  let index = state.terms.length()
+  let terms = state.terms.copy()
+  terms.push(term)
+  match state.support {
+    None =>
+      Ok({
+        support: None,
+        terms,
+        self_iteration_seen: state.self_iteration_seen,
+        first_self_output_index: state.first_self_output_index,
+        is_default: state.is_default,
+      })
+    Some(support) =>
+      if !state.self_iteration_seen {
+        let grounded = support.grounded_prefix.copy()
+        grounded.push(term)
+        Ok({
+          support: Some({
+            independent: support.independent,
+            grounded_prefix: grounded,
+          }),
+          terms,
+          self_iteration_seen: false,
+          first_self_output_index: state.first_self_output_index,
+          is_default: state.is_default,
+        })
+      } else if index >= supported_position_count(support) {
+        Err(
+          bottom_err(
+            CycleError,
+            "element at index \{index} not allowed by earlier comprehension or reference cycle",
+          ),
+        )
+      } else {
+        let first = match state.first_self_output_index {
+          None => Some(index)
+          Some(_) => state.first_self_output_index
+        }
+        Ok({
+          support: Some(support),
+          terms,
+          self_iteration_seen: true,
+          first_self_output_index: first,
+          is_default: state.is_default,
+        })
+      }
+  }
+}
+
+///|
+fn Evaluator::resolve_owned_iteration_input(
+  self : Evaluator,
+  scope : Scope,
+  source_expr : @syntax.Expr,
+  prep : ListPreparationContext,
+  state : ListExpansionState,
+) -> Result[OwnedIterationOutcome, Value] {
+  match self.classify_list_source_binding(scope, source_expr, prep.owner) {
+    Err(v) => Err(v)
+    Ok(ListIterationOwner) =>
+      match prep.basis {
+        WaitingBasis => Ok(OwnedWaiting)
+        FailedBasis(v) => Ok(OwnedFailed(v))
+        ChoiceBasis(pid) => Ok(OwnedChoice(pid))
+        ReadyBasis(_) | NoIndependentBasis =>
+          match self.build_supported_iteration_snapshot(state) {
+            ListSnapshotReady(snapshot) =>
+              if snapshot.supported_count != snapshot.positions.length() {
+                Ok(
+                  OwnedFailed(
+                    bottom_err(
+                      Incomplete,
+                      "list iteration snapshot mismatch: positions=\{snapshot.positions.length()} supported=\{snapshot.supported_count} tails=\{snapshot.tails.length()} open=\{snapshot.open_list}",
+                    ),
+                  ),
+                )
+              } else {
+                Ok(OwnedPositions(snapshot))
+              }
+            ListSnapshotFailed(v) => Ok(OwnedFailed(v))
+          }
+      }
+    Ok(_) => Ok(NotOwnedIteration)
   }
 }

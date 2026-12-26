@@ -13566,3 +13566,888 @@ test "batch4a r6 w6 budget and failure recovery" {
   assert_false(ev.plan_pending)
   assert_true(ev.host_frames.is_empty())
 }
+
+///|
+fn b4b_u_xs_value(src : String) -> Value? raise {
+  let r = eval_source(src)
+  assert_false(r.is_bottom())
+  let u = plan_test_field(r, "u").unwrap()
+  plan_test_field(u, "xs")
+}
+
+///|
+fn b4b_assert_list_ints(
+  v : Value?,
+  expected : Array[BigInt],
+  src : String,
+) -> Unit raise {
+  match v {
+    Some(List(l)) => {
+      assert_true(l.tail is None)
+      assert_eq(l.elems.length(), expected.length())
+      for i, want in expected {
+        match l.elems[i] {
+          Int(got) => assert_eq(got, want)
+          _ => fail("non-integer list element: " + src)
+        }
+      }
+    }
+    _ => fail("missing integer list value: " + src)
+  }
+}
+
+///|
+fn b4b_assert_u_xs_ints(src : String, expected : Array[BigInt]) -> Unit raise {
+  b4b_assert_list_ints(b4b_u_xs_value(src), expected, src)
+}
+
+///|
+fn b4b_assert_conflict(src : String) -> Unit raise {
+  let r = eval_source(src)
+  assert_true(r.is_bottom())
+  assert_true(collect_errors(r).any(fn(e) { e.kind == ValueConflict }))
+}
+
+///|
+fn b4b_classify_binding(
+  ev : Evaluator,
+  scope : Scope,
+  expr : @syntax.Expr,
+  owner : ListOwnerContext,
+) -> ListIterationBinding raise {
+  match ev.classify_list_source_binding(scope, expr, owner) {
+    Ok(v) => v
+    Err(_) => fail("list binding classification failed")
+  }
+}
+
+///|
+test "batch4b w1 list owner identity and binding classification" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let sc1 = b46_struct_scope(ev, "{\n  xs: [1]\n}")
+  let fg1 = find_field_group(sc1, Regular, "xs").unwrap()
+  let owner1 = ev.make_list_owner_context(sc1, fg1, None)
+  assert_true(same_list_owner(sc1, fg1, owner1))
+  let sc2 = b46_struct_scope(ev, "{\n  xs: [2]\n}")
+  let fg2 = find_field_group(sc2, Regular, "xs").unwrap()
+  let owner2 = ev.make_list_owner_context(sc2, fg2, None)
+  assert_false(same_list_owner(sc2, fg2, owner1))
+  assert_true(list_owner_cache_tag(owner1) != list_owner_cache_tag(owner2))
+  let child = ev.new_scope(Some(sc1))
+  let child_decls = match @syntax.parse_expr("{\n  xs: [3]\n}").unwrap() {
+    Struct(ds, _) => ds
+    _ => fail("expected child struct")
+  }
+  let child_scoped : Array[ScopedDecl] = []
+  let cursor : Ref[Int32] = { val: 0, }
+  register_decls_scoped(child, child, child_decls, child_scoped, true, cursor)
+  let child_fg = find_field_group(child, Regular, "xs").unwrap()
+  assert_false(same_list_owner(child, child_fg, owner1))
+  let ident_xs = @syntax.parse_expr("xs").unwrap()
+  let paren_xs = @syntax.parse_expr("(xs)").unwrap()
+  assert_true(
+    b4b_classify_binding(ev, sc1, ident_xs, owner1) is ListIterationOwner,
+  )
+  assert_true(
+    b4b_classify_binding(ev, sc1, paren_xs, owner1) is ListIterationOwner,
+  )
+  assert_true(
+    b4b_classify_binding(ev, child, ident_xs, owner1) is ListIterationOther,
+  )
+  let let_alias = ev.new_scope(Some(sc1))
+  let_alias.lets.push({
+    name: "a",
+    expr: ident_xs,
+    decl_scope: sc1,
+    state: Unstarted,
+  })
+  let ident_a = @syntax.parse_expr("a").unwrap()
+  assert_true(
+    b4b_classify_binding(ev, let_alias, ident_a, owner1) is ListIterationOwner,
+  )
+  let loop_scope = ev.new_scope(Some(sc1))
+  loop_scope.element_terms.set("xs", 0)
+  assert_true(
+    b4b_classify_binding(ev, loop_scope, ident_xs, owner1) is ListIterationOther,
+  )
+  let shadow = ev.new_scope(Some(sc1))
+  shadow.lets.push({
+    name: "xs",
+    expr: @syntax.parse_expr("[2]").unwrap(),
+    decl_scope: sc1,
+    state: Unstarted,
+  })
+  assert_true(
+    b4b_classify_binding(ev, shadow, ident_xs, owner1) is ListIterationOther,
+  )
+  let pkg_scope = ev.new_scope(None)
+  pkg_scope.owner_pkg_id = 7
+  let pkg_fg : FieldGroup = {
+    name: "_xs",
+    kind: Hidden,
+    constraint: Normal,
+    entries: [],
+    state: Unstarted,
+    plan_ctx_id: 0,
+    plan_slot_idx: -1,
+  }
+  let pkg_owner = ev.make_list_owner_context(pkg_scope, pkg_fg, None)
+  let other_pkg_scope = ev.new_scope(None)
+  other_pkg_scope.owner_pkg_id = 8
+  let other_pkg_fg : FieldGroup = {
+    name: "_xs",
+    kind: Hidden,
+    constraint: Normal,
+    entries: [],
+    state: Unstarted,
+    plan_ctx_id: 0,
+    plan_slot_idx: -1,
+  }
+  let other_pkg_owner = ev.make_list_owner_context(
+    other_pkg_scope,
+    other_pkg_fg,
+    None,
+  )
+  assert_true(pkg_owner.key.owner_pkg == 7)
+  assert_true(other_pkg_owner.key.owner_pkg == 8)
+  assert_false(same_list_owner(other_pkg_scope, other_pkg_fg, pkg_owner))
+  let inst_owner = { ..owner1, instance_id: owner1.instance_id + 1, }
+  assert_true(list_owner_cache_tag(inst_owner) != list_owner_cache_tag(owner1))
+  let view_owner = { ..owner1, view_generation: owner1.view_generation + 1, }
+  assert_true(list_owner_cache_tag(view_owner) != list_owner_cache_tag(owner1))
+  let sel_owner = {
+    ..owner1,
+    selection_identity: owner1.selection_identity + "/alt",
+  }
+  assert_true(list_owner_cache_tag(sel_owner) != list_owner_cache_tag(owner1))
+  let hb = ev.push_field_host_frame(sc1, fg1)
+  let host_owner = ev.make_list_owner_context(sc1, fg1, Some(hb))
+  ignore(ev.host_frames.pop())
+  assert_true(list_owner_cache_tag(host_owner) != list_owner_cache_tag(owner1))
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_true(ev.effective_list_building.is_empty())
+}
+
+///|
+test "batch4b w2 independent basis keeps original position plans" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = b46_struct_scope(ev, "{\n  xs?: [1]\n  xs: [for x in xs {x}]\n}")
+  let fg = find_field_group(scope, Regular, "xs").unwrap()
+  assert_true(fg.constraint == Normal)
+  let owner = ev.make_list_owner_context(scope, fg, None)
+  let indep_id = match
+    ev.plan_or_expr(scope, @syntax.parse_expr("[1]").unwrap(), Map([])) {
+    Ok(id) => id
+    Err(_) => fail("plan independent list failed")
+  }
+  let elem_pid = match ev.plan_nodes[indep_id] {
+    PList(ids) => {
+      assert_eq(ids.length(), 1)
+      ids[0]
+    }
+    _ => fail("independent plan must be PList")
+  }
+  match ev.prepare_independent_list_basis([indep_id]) {
+    ListIndependentReady(shape) => {
+      assert_eq(shape.positions.length(), 1)
+      assert_eq(shape.positions[0], elem_pid)
+      assert_true(shape.tails.is_empty())
+      assert_false(shape.open_list)
+    }
+    _ => fail("independent basis must keep raw positions")
+  }
+  let tpl_id = match
+    ev.plan_or_expr(
+      scope,
+      @syntax.parse_expr("[for x in xs {x}]").unwrap(),
+      Map([]),
+    ) {
+    Ok(id) => id
+    Err(_) => fail("plan template failed")
+  }
+  match ev.classify_list_term_role(tpl_id, owner, 0) {
+    Ok(DirectSelfTemplate) => ()
+    _ => fail("template source must classify as direct self")
+  }
+  match ev.classify_list_term_role(indep_id, owner, 0) {
+    Ok(IndependentSource) => ()
+    _ => fail("literal list source must classify as independent")
+  }
+  let combined = match ev.combine_plan_ids([indep_id, tpl_id]) {
+    Ok(id) => id
+    Err(_) => fail("combine list plans failed")
+  }
+  match
+    ev.resolve_effective_list(
+      combined,
+      demand=EffectiveListDemandFinalValue,
+      owner=Some(owner),
+    ) {
+    EffectiveListReady(shape) => {
+      assert_eq(shape.positions.length(), 1)
+      match ev.plan_nodes[indep_id] {
+        PList(ids) => assert_eq(ids[0], elem_pid)
+        _ => fail("independent plan changed shape")
+      }
+      match ev.materialize_plan_outcome(shape.positions[0]) {
+        PlanReady(v, _) => assert_eq(v, Int(1N))
+        PlanPending => fail("position plan stayed pending")
+      }
+    }
+    _ => fail("expected ready owned list outcome")
+  }
+  match
+    ev.resolve_effective_list(
+      combined,
+      demand=EffectiveListDemandFinalValue,
+      owner=Some(owner),
+    ) {
+    EffectiveListReady(shape) => assert_eq(shape.positions.length(), 1)
+    _ => fail("repeated owned list resolution failed")
+  }
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.effective_list_building.is_empty())
+}
+
+///|
+test "batch4b w3 declaration order independence" {
+  let ok_cases : Array[(Array[String], Array[BigInt])] = [
+    (
+      [
+        "u: {\n  xs?: [1]\n  xs: [for x in xs {x}]\n}\n", "u: {\n  xs: [for x in xs {x}]\n  xs?: [1]\n}\n",
+      ],
+      [1N],
+    ),
+    (
+      [
+        "u: {\n  xs: [1,2]\n  xs?: [for x in xs {x}]\n}\n", "u: {\n  xs?: [for x in xs {x}]\n  xs: [1,2]\n}\n",
+      ],
+      [1N, 2N],
+    ),
+    (
+      [
+        "u: {\n  xs: [1]\n  xs: [for x in xs {x}]\n}\n", "u: {\n  xs: [for x in xs {x}]\n  xs: [1]\n}\n",
+      ],
+      [1N],
+    ),
+    (
+      [
+        "u: {\n  xs?: [1,...int]\n  xs: [for x in xs {x}]\n}\n", "u: {\n  xs: [for x in xs {x}]\n  xs?: [1,...int]\n}\n",
+      ],
+      [1N],
+    ),
+    (
+      [
+        "u: {\n  xs: [1]\n  xs: [for x in xs {x}]\n  xs: [for x in xs {x}]\n}\n",
+        "u: {\n  xs: [for x in xs {x}]\n  xs: [for x in xs {x}]\n  xs: [1]\n}\n",
+      ],
+      [1N],
+    ),
+  ]
+  for pair in ok_cases {
+    let (srcs, expected) = pair
+    for src in srcs {
+      b4b_assert_u_xs_ints(src, expected)
+    }
+    assert_eq(b4b_u_xs_value(srcs[0]), b4b_u_xs_value(srcs[1]))
+  }
+  let bad_srcs = [
+    "u: {\n  xs: [1]\n  xs: [2]\n  xs: [for x in xs {x}]\n}\n", "u: {\n  xs: [for x in xs {x}]\n  xs: [1]\n  xs: [2]\n}\n",
+  ]
+  for src in bad_srcs {
+    b4b_assert_conflict(src)
+  }
+}
+
+///|
+test "batch4b w4 optional activation and constraint retention" {
+  let only = eval_source("u: {\n  xs?: [1]\n  xs?: [for x in xs {x}]\n}\n")
+  assert_false(only.is_bottom())
+  r3_r2_assert_absent_optional(plan_test_field(only, "u").unwrap(), "xs")
+  let only_r = eval_source("u: {\n  xs?: [for x in xs {x}]\n  xs?: [1]\n}\n")
+  assert_false(only_r.is_bottom())
+  r3_r2_assert_absent_optional(plan_test_field(only_r, "u").unwrap(), "xs")
+  b4b_assert_u_xs_ints("u: {\n  xs?: [1]\n  xs: [for x in xs {x}]\n}\n", [1N])
+  b4b_assert_u_xs_ints("u: {\n  xs: [for x in xs {x}]\n  xs?: [1]\n}\n", [1N])
+  b4b_assert_u_xs_ints("u: {\n  xs: [1]\n  xs?: [for x in xs {x}]\n}\n", [1N])
+  b4b_assert_u_xs_ints("u: {\n  xs?: [for x in xs {x}]\n  xs: [1]\n}\n", [1N])
+  b4b_assert_u_xs_ints(
+    "u: {\n  xs?: [for x in xs {x}]\n} & {\n  xs: [1,2]\n}\n",
+    [1N, 2N],
+  )
+  b4b_assert_u_xs_ints(
+    "u: {\n  xs?: [1,2]\n} & {\n  xs: [for x in xs {x}]\n}\n",
+    [1N, 2N],
+  )
+  b4b_assert_u_xs_ints(
+    "u: {\n  base: [1,2]\n  xs?: base\n  xs: [for x in xs {x}]\n}\n",
+    [1N, 2N],
+  )
+  b4b_assert_u_xs_ints(
+    "u: {\n  base: [1,2]\n  xs: base\n  xs: [for x in xs {x}]\n}\n",
+    [1N, 2N],
+  )
+  b4b_assert_u_xs_ints(
+    "u: {\n  xs?: and([[1]])\n  xs: [for x in xs {x}]\n}\n",
+    [1N],
+  )
+  b4b_assert_u_xs_ints("u: {\n  xs?: or([[1]])\n  xs: [for x in xs {x}]\n}\n", [
+    1N,
+  ])
+}
+
+///|
+test "batch4b w5 comprehension bodies execute against basis" {
+  b4b_assert_u_xs_ints("u: {\n  xs?: [1]\n  xs: [for x in xs {x}]\n}\n", [1N])
+  b4b_assert_u_xs_ints(
+    "u: {\n  xs?: [1,2]\n  xs: [for x in xs {x & int}]\n}\n",
+    [1N, 2N],
+  )
+  b4b_assert_u_xs_ints("u: {\n  xs?: [1]\n  xs: [for i, x in xs {x+i}]\n}\n", [
+    1N,
+  ])
+  let add = eval_source("u: {\n  xs?: [1]\n  xs: [for x in xs {x+1}]\n}\n")
+  assert_true(add.is_bottom())
+  assert_true(
+    collect_errors(add).any(fn(e) {
+      e.kind == ValueConflict && e.path == ["u", "xs", "0"]
+    }),
+  )
+  let idx = eval_source("u: {\n  xs?: [1,2]\n  xs: [for i, x in xs {x+i}]\n}\n")
+  assert_true(idx.is_bottom())
+  assert_true(
+    collect_errors(idx).any(fn(e) {
+      e.kind == ValueConflict && e.path == ["u", "xs", "1"]
+    }),
+  )
+  let filter = eval_source(
+    "u: {\n  xs?: [1]\n  xs: [for x in xs if x > 1 {x}]\n}\n",
+  )
+  assert_true(filter.is_bottom())
+  assert_true(collect_errors(filter).any(fn(e) { e.kind == ValueConflict }))
+  let pure = eval_source("xs: [for x in xs {x+1}]\n")
+  assert_false(pure.is_bottom())
+  assert_eq(plan_test_field(pure, "xs"), Some(List({ elems: [], tail: None, })))
+}
+
+///|
+test "batch4b w6 original element plans stay live through struct elements" {
+  let r = eval_source(
+    "u: {\n  xs?: [{x: *1 | int, y: x + 2}]\n  xs: [for p in xs {p}]\n}\n",
+  )
+  assert_false(r.is_bottom())
+  let xs = plan_test_field(plan_test_field(r, "u").unwrap(), "xs").unwrap()
+  match xs {
+    List(l) => {
+      assert_eq(l.elems.length(), 1)
+      let elem = l.elems[0]
+      assert_eq(plan_test_field(elem, "x"), Some(Int(1N)))
+      assert_eq(plan_test_field(elem, "y"), Some(Int(3N)))
+    }
+    _ => fail("expected struct element list")
+  }
+  let ext = eval_source(
+    "u: {\n  xs?: [{x: *1 | int, y: x + 2}]\n  xs: [for p in xs {p}]\n} & {\n  xs: [{x: 7}]\n}\n",
+  )
+  assert_false(ext.is_bottom())
+  let exts = plan_test_field(plan_test_field(ext, "u").unwrap(), "xs").unwrap()
+  match exts {
+    List(l) => {
+      assert_eq(l.elems.length(), 1)
+      let elem = l.elems[0]
+      assert_eq(plan_test_field(elem, "x"), Some(Int(7N)))
+      assert_eq(plan_test_field(elem, "y"), Some(Int(9N)))
+    }
+    _ => fail("expected external struct element list")
+  }
+  let conflict = eval_source(
+    "u: {\n  xs?: [{x: *1 | int, y: x + 2}]\n  xs: [for p in xs {p}]\n} & {\n  xs: [{x: 7, y: 8}]\n}\n",
+  )
+  assert_true(conflict.is_bottom())
+  assert_true(collect_errors(conflict).any(fn(e) { e.kind == ValueConflict }))
+}
+
+///|
+test "batch4b w7 instance and cache isolation" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let src = "u: {\n  #D: {\n    xs?: [for x in xs {x}]\n  }\n  a: #D & {xs: [1]}\n  b: #D & {xs: [2,3]}\n}\n"
+  let first = batch4a_eval_toplevel(ev, src)
+  let a = plan_test_field(first, "a").unwrap()
+  let b = plan_test_field(first, "b").unwrap()
+  b4b_assert_list_ints(plan_test_field(a, "xs"), [1N], "instance a first")
+  b4b_assert_list_ints(plan_test_field(b, "xs"), [2N, 3N], "instance b first")
+  let second = batch4a_eval_toplevel(ev, src)
+  b4b_assert_list_ints(
+    plan_test_field(plan_test_field(second, "a").unwrap(), "xs"),
+    [1N],
+    "instance a hot",
+  )
+  b4b_assert_list_ints(
+    plan_test_field(plan_test_field(second, "b").unwrap(), "xs"),
+    [2N, 3N],
+    "instance b hot",
+  )
+  let swapped = "u: {\n  #D: {\n    xs?: [for x in xs {x}]\n  }\n  b: #D & {xs: [2,3]}\n  a: #D & {xs: [1]}\n}\n"
+  let s = batch4a_eval_toplevel(ev, swapped)
+  b4b_assert_list_ints(
+    plan_test_field(plan_test_field(s, "a").unwrap(), "xs"),
+    [1N],
+    "instance a swapped",
+  )
+  b4b_assert_list_ints(
+    plan_test_field(plan_test_field(s, "b").unwrap(), "xs"),
+    [2N, 3N],
+    "instance b swapped",
+  )
+  let c1 = batch4a_eval_toplevel(
+    ev, "u: {\n  xs?: *[1] | [2]\n  xs: [for x in xs {x}]\n}\n",
+  )
+  b4b_assert_list_ints(plan_test_field(c1, "xs"), [1N], "choice first")
+  let c2 = batch4a_eval_toplevel(
+    ev, "u: {\n  xs?: *[3] | [4]\n  xs: [for x in xs {x}]\n}\n",
+  )
+  b4b_assert_list_ints(plan_test_field(c2, "xs"), [3N], "choice second")
+  let c3 = batch4a_eval_toplevel(
+    ev, "u: {\n  xs?: [4] | *[3]\n  xs: [for x in xs {x}]\n}\n",
+  )
+  b4b_assert_list_ints(plan_test_field(c3, "xs"), [3N], "choice swapped")
+  assert_true(ev.effective_list_building.is_empty())
+}
+
+///|
+test "batch4b w8 budget cycle and failure recovery" {
+  let src = "u: {\n  xs?: [1]\n  xs: [for x in xs {x}]\n}\n"
+  let low_steps = eval_source(src, limits={
+    ..EvalLimits::default(),
+    max_eval_steps: 1,
+  })
+  assert_true(low_steps.is_bottom())
+  assert_true(collect_errors(low_steps).any(fn(e) { e.kind == ResourceLimit }))
+  let low_depth = eval_source(src, limits={
+    ..EvalLimits::default(),
+    max_depth: 2,
+  })
+  assert_true(low_depth.is_bottom())
+  assert_true(collect_errors(low_depth).any(fn(e) { e.kind == ResourceLimit }))
+  let low_branch = eval_source(
+    "u: {\n  xs?: *[1] | [2]\n  xs: [for x in xs {x}]\n}\n",
+    limits={ ..EvalLimits::default(), max_disjunction_branches: 1, },
+  )
+  assert_true(low_branch.is_bottom())
+  assert_true(collect_errors(low_branch).any(fn(e) { e.kind == ResourceLimit }))
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let bad = batch4a_eval_toplevel(
+    ev, "u: {\n  xs?: [1]\n  xs: [for x in xs {x+1}]\n}\n",
+  )
+  assert_true(bad.is_bottom())
+  assert_true(collect_errors(bad).any(fn(e) { e.kind == ValueConflict }))
+  assert_eq(ev.effective_list_building.length(), 0)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+  let good = batch4a_eval_toplevel(
+    ev, "u: {\n  xs?: [1,2]\n  xs: [for x in xs {x}]\n}\n",
+  )
+  assert_false(good.is_bottom())
+  b4b_assert_list_ints(plan_test_field(good, "xs"), [1N, 2N], "sibling")
+  let cyc = match ev.alloc_plan(PList([])) {
+    Ok(id) => id
+    Err(_) => fail("cycle plan allocation failed")
+  }
+  ev.plan_nodes[cyc] = PListSources([cyc])
+  match ev.materialize_plan_outcome(cyc) {
+    PlanPending => ()
+    _ => fail("cyclic list plan must remain pending")
+  }
+  match ev.materialize_plan_outcome(cyc) {
+    PlanPending => ()
+    _ => fail("pending list plan must not be cached")
+  }
+  let pure = eval_source("xs: [for x in xs {x}]\n")
+  assert_eq(plan_test_field(pure, "xs"), Some(List({ elems: [], tail: None, })))
+  let pos = eval_source("u: {\n  xs: [for i in [1] {xs[0]}] & [2]\n}\n")
+  assert_false(pos.is_bottom())
+  b4b_assert_list_ints(
+    plan_test_field(plan_test_field(pos, "u").unwrap(), "xs"),
+    [2N],
+    "position cycle",
+  )
+  let mutual = eval_source("x: [for v in y {v}]\ny: [for v in x {v}]\n")
+  assert_true(mutual.is_bottom())
+  assert_true(collect_errors(mutual).any(fn(e) { e.kind == CycleError }))
+  let sel_self = eval_source("x: [for v in x.other {v}]\n")
+  assert_true(sel_self.is_bottom())
+  assert_true(collect_errors(sel_self).any(fn(e) { e.kind == CycleError }))
+  let prefix = eval_source("xs: [1, for x in xs {x}]\n")
+  assert_true(prefix.is_bottom())
+  assert_true(collect_errors(prefix).any(fn(e) { e.kind == CycleError }))
+  let suffix = eval_source("xs: [for x in xs {x}, 1]\n")
+  assert_true(suffix.is_bottom())
+  assert_true(collect_errors(suffix).any(fn(e) { e.kind == CycleError }))
+  let nested = eval_source("u: {\n  xs: [[for y in xs {y}]]\n}\n")
+  assert_true(nested.is_bottom())
+  assert_true(collect_errors(nested).any(fn(e) { e.kind == CycleError }))
+  let box = eval_source(
+    "u: {\n  box: {\n    xs?: [1]\n    xs: [for x in xs {x}]\n  }\n}\n",
+  )
+  assert_false(box.is_bottom())
+  let bu = plan_test_field(box, "u").unwrap()
+  let boxv = plan_test_field(bu, "box").unwrap()
+  b4b_assert_list_ints(plan_test_field(boxv, "xs"), [1N], "box xs")
+  assert_eq(ev.effective_list_building.length(), 0)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}
+
+///|
+fn b4b_plan_expr_id(ev : Evaluator, scope : Scope, src : String) -> Int32 raise {
+  match ev.plan_or_expr(scope, @syntax.parse_expr(src).unwrap(), Map([])) {
+    Ok(pid) => pid
+    Err(_) => fail("plan expr failed: " + src)
+  }
+}
+
+///|
+fn b4b_independent_shape(
+  ev : Evaluator,
+  scope : Scope,
+  src : String,
+) -> PreparedList raise {
+  let pid = b4b_plan_expr_id(ev, scope, src)
+  match ev.prepare_independent_list_basis([pid]) {
+    ListIndependentReady(shape) => shape
+    _ => fail("expected independent ready shape: " + src)
+  }
+}
+
+///|
+fn b4b_iteration_snapshot(
+  ev : Evaluator,
+  state : ListExpansionState,
+) -> ListIterationSnapshot raise {
+  match ev.build_supported_iteration_snapshot(state) {
+    ListSnapshotReady(snapshot) => snapshot
+    ListSnapshotFailed(_) => fail("expected ready iteration snapshot")
+  }
+}
+
+///|
+fn b4b_assert_xs_ints(src : String, expected : Array[BigInt]) -> Unit raise {
+  let r = eval_source(src)
+  assert_false(r.is_bottom())
+  b4b_assert_list_ints(plan_test_field(r, "xs"), expected, src)
+}
+
+///|
+test "batch4b r2 w9 position support sources" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = b46_struct_scope(ev, "{\n  xs: [1]\n}")
+  let p1 = b4b_plan_expr_id(ev, scope, "1")
+  let none_support : ListPositionSupport = {
+    independent: None,
+    grounded_prefix: [p1],
+  }
+  assert_eq(supported_position_count(none_support), 1)
+  let shape2 = b4b_independent_shape(ev, scope, "[1,2]")
+  let original_positions = shape2.positions.copy()
+  let support2 : ListPositionSupport = {
+    independent: Some(shape2),
+    grounded_prefix: [p1],
+  }
+  assert_eq(supported_position_count(support2), 2)
+  assert_eq(shape2.positions.length(), original_positions.length())
+  for i, pid in original_positions {
+    assert_eq(shape2.positions[i], pid)
+  }
+  let shape_open : PreparedList = b4b_independent_shape(ev, scope, "[...int]")
+  let support_open : ListPositionSupport = {
+    independent: Some(shape_open),
+    grounded_prefix: [p1],
+  }
+  assert_eq(supported_position_count(support_open), 1)
+  let shape_open1 = b4b_independent_shape(ev, scope, "[1,...int]")
+  let support_open1 : ListPositionSupport = {
+    independent: Some(shape_open1),
+    grounded_prefix: [p1],
+  }
+  assert_eq(supported_position_count(support_open1), 1)
+  let state : ListExpansionState = {
+    support: Some(none_support),
+    terms: [],
+    self_iteration_seen: false,
+    first_self_output_index: None,
+    is_default: false,
+  }
+  let snap = b4b_iteration_snapshot(ev, state)
+  assert_eq(snap.supported_count, 1)
+  assert_eq(snap.positions.length(), 1)
+  assert_false(snap.open_list)
+  assert_true(snap.tails.is_empty())
+  let open_state : ListExpansionState = {
+    support: Some(support_open),
+    terms: [],
+    self_iteration_seen: false,
+    first_self_output_index: None,
+    is_default: false,
+  }
+  let open_snap = b4b_iteration_snapshot(ev, open_state)
+  assert_eq(open_snap.supported_count, 1)
+  assert_true(open_snap.open_list)
+  assert_eq(open_snap.tails.length(), 1)
+  assert_eq(ev.budget.current_depth(), 0)
+}
+
+///|
+test "batch4b r2 w10 prefix snapshot unifies constraints" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = b46_struct_scope(ev, "{\n  xs: [1]\n}")
+  let p1 = b4b_plan_expr_id(ev, scope, "1")
+  let shape = b4b_independent_shape(ev, scope, "[int,2]")
+  let second_pid = shape.positions[1]
+  let support : ListPositionSupport = {
+    independent: Some(shape),
+    grounded_prefix: [p1],
+  }
+  let state : ListExpansionState = {
+    support: Some(support),
+    terms: [],
+    self_iteration_seen: false,
+    first_self_output_index: None,
+    is_default: false,
+  }
+  let snap = b4b_iteration_snapshot(ev, state)
+  assert_eq(snap.supported_count, 2)
+  assert_eq(snap.positions.length(), 2)
+  match ev.materialize_plan_outcome(snap.positions[0]) {
+    PlanReady(v, _) => assert_eq(v, Int(1N))
+    PlanPending => fail("first unified position stayed pending")
+  }
+  assert_eq(snap.positions[1], second_pid)
+  assert_eq(shape.positions[1], second_pid)
+  let ok = eval_source("xs: [1, for x in xs if x == 1 {2}] & [int,2]\n")
+  assert_false(ok.is_bottom())
+  match plan_test_field(ok, "xs") {
+    Some(List(l)) => {
+      assert_eq(l.elems.length(), 2)
+      assert_eq(l.elems[0], Int(1N))
+      assert_eq(l.elems[1], Int(2N))
+    }
+    _ => fail("expected [1,2]")
+  }
+  let conflict = eval_source("xs: [1, for x in xs if x == 1 {2}] & [1,3]\n")
+  assert_true(conflict.is_bottom())
+  assert_true(
+    collect_errors(conflict).any(fn(e) {
+      e.kind == ValueConflict && e.path == ["xs", "1"]
+    }),
+  )
+  assert_eq(ev.budget.current_depth(), 0)
+}
+
+///|
+test "batch4b r2 w11 zero output and owner consumption" {
+  b4b_assert_xs_ints("xs: [1, for x in xs if false {x}]\n", [1N])
+  b4b_assert_xs_ints("xs: [for y in [1] if false for x in xs {x}, 1]\n", [1N])
+  b4b_assert_xs_ints("xs: [for x in xs if false {x}, 1] & [1]\n", [1N])
+  let consumed = eval_source("xs: [for x in xs if false {x}, 1]\n")
+  assert_true(consumed.is_bottom())
+  assert_true(
+    collect_errors(consumed).any(fn(e) {
+      e.kind == CycleError && e.message.contains("index 0")
+    }),
+  )
+  let no_basis = eval_source("xs: [1, for x in xs if false {x}, 2]\n")
+  assert_true(no_basis.is_bottom())
+  assert_true(
+    collect_errors(no_basis).any(fn(e) {
+      e.kind == CycleError && e.message.contains("index 1")
+    }),
+  )
+}
+
+///|
+test "batch4b r2 w12 output position admission" {
+  b4b_assert_xs_ints("xs: [1, for x in xs if x == 1 {2}] & [1,2]\n", [1N, 2N])
+  b4b_assert_xs_ints("xs: [1, 2, for x in xs if x > 2 {x}] & [1,2]\n", [1N, 2N])
+  b4b_assert_xs_ints("xs: [1, for x in xs if false {x}, 2] & [1,2]\n", [1N, 2N])
+  let first_unsupported = eval_source("xs: [1, for x in xs if x == 1 {2}]\n")
+  assert_true(first_unsupported.is_bottom())
+  assert_true(
+    collect_errors(first_unsupported).any(fn(e) {
+      e.kind == CycleError && e.message.contains("index 1")
+    }),
+  )
+  let shifted = eval_source("xs: [for x in xs if true {x}, 1] & [1,...int]\n")
+  assert_true(shifted.is_bottom())
+  assert_true(
+    collect_errors(shifted).any(fn(e) {
+      e.kind == CycleError && e.message.contains("index 1")
+    }),
+  )
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = b46_struct_scope(ev, "{\n  xs: [1]\n}")
+  let p1 = b4b_plan_expr_id(ev, scope, "1")
+  let support : ListPositionSupport = {
+    independent: None,
+    grounded_prefix: [p1],
+  }
+  let state : ListExpansionState = {
+    support: Some(support),
+    terms: [p1],
+    self_iteration_seen: true,
+    first_self_output_index: None,
+    is_default: false,
+  }
+  assert_eq(supported_position_count(support), 1)
+  match ev.append_supported_list_term(state, p1) {
+    Err(v) =>
+      assert_true(
+        collect_errors(v).any(fn(e) {
+          e.kind == CycleError && e.message.contains("index 1")
+        }),
+      )
+    Ok(_) => fail("unsupported dependent output must be rejected")
+  }
+  assert_eq(state.terms.length(), 1)
+  assert_eq(ev.budget.current_depth(), 0)
+}
+
+///|
+test "batch4b r2 w13 choice instance cache isolation" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = b46_struct_scope(ev, "{\n  xs: [1]\n}")
+  let p1 = b4b_plan_expr_id(ev, scope, "1")
+  let p2 = b4b_plan_expr_id(ev, scope, "2")
+  let base : ListExpansionState = {
+    support: Some({ independent: None, grounded_prefix: [], }),
+    terms: [],
+    self_iteration_seen: false,
+    first_self_output_index: None,
+    is_default: false,
+  }
+  let s1 = match ev.append_supported_list_term(base, p1) {
+    Ok(s) => s
+    Err(_) => fail("append p1 failed")
+  }
+  let s2 = match ev.append_supported_list_term(base, p2) {
+    Ok(s) => s
+    Err(_) => fail("append p2 failed")
+  }
+  assert_eq(base.terms.length(), 0)
+  assert_eq(s1.terms.length(), 1)
+  assert_eq(s2.terms.length(), 1)
+  assert_eq(s1.terms[0], p1)
+  assert_eq(s2.terms[0], p2)
+  b4b_assert_u_xs_ints(
+    "u: {\n  xs?: *[1,2] | [9]\n  xs: [1, for x in xs if x == 1 {2}]\n}\n",
+    [1N, 2N],
+  )
+  b4b_assert_u_xs_ints(
+    "u: {\n  xs?: [1] | [2]\n  xs: [1, for x in xs if false {x}]\n}\n",
+    [1N],
+  )
+  let src =
+    #|u: {
+    #|  #D: {
+    #|    xs?: [1, for x in xs if x > 1 {x}]
+    #|  }
+    #|  a: #D & {xs: [1]}
+    #|  b: #D & {xs: [1,2]}
+    #|}
+  let first = batch4a_eval_toplevel(ev, src)
+  assert_false(first.is_bottom())
+  let u1 = first
+  b4b_assert_list_ints(
+    plan_test_field(plan_test_field(u1, "a").unwrap(), "xs"),
+    [1N],
+    "r2 instance a first",
+  )
+  b4b_assert_list_ints(
+    plan_test_field(plan_test_field(u1, "b").unwrap(), "xs"),
+    [1N, 2N],
+    "r2 instance b first",
+  )
+  let second = batch4a_eval_toplevel(ev, src)
+  let u2 = second
+  b4b_assert_list_ints(
+    plan_test_field(plan_test_field(u2, "a").unwrap(), "xs"),
+    [1N],
+    "r2 instance a hot",
+  )
+  b4b_assert_list_ints(
+    plan_test_field(plan_test_field(u2, "b").unwrap(), "xs"),
+    [1N, 2N],
+    "r2 instance b hot",
+  )
+  let swapped =
+    #|u: {
+    #|  #D: {
+    #|    xs?: [1, for x in xs if x > 1 {x}]
+    #|  }
+    #|  b: #D & {xs: [1,2]}
+    #|  a: #D & {xs: [1]}
+    #|}
+  let s = batch4a_eval_toplevel(ev, swapped)
+  let us = s
+  b4b_assert_list_ints(
+    plan_test_field(plan_test_field(us, "a").unwrap(), "xs"),
+    [1N],
+    "r2 instance a swapped",
+  )
+  b4b_assert_list_ints(
+    plan_test_field(plan_test_field(us, "b").unwrap(), "xs"),
+    [1N, 2N],
+    "r2 instance b swapped",
+  )
+  assert_eq(ev.effective_list_building.length(), 0)
+  assert_eq(ev.budget.current_depth(), 0)
+}
+
+///|
+test "batch4b r2 w14 budget and failure recovery" {
+  let src = "u: {\n  xs?: [1]\n  xs: [1, for x in xs if x > 1 {x}]\n}\n"
+  let low_steps = eval_source(src, limits={
+    ..EvalLimits::default(),
+    max_eval_steps: 1,
+  })
+  assert_true(low_steps.is_bottom())
+  assert_true(collect_errors(low_steps).any(fn(e) { e.kind == ResourceLimit }))
+  let low_depth = eval_source(src, limits={
+    ..EvalLimits::default(),
+    max_depth: 2,
+  })
+  assert_true(low_depth.is_bottom())
+  assert_true(collect_errors(low_depth).any(fn(e) { e.kind == ResourceLimit }))
+  let low_branch = eval_source(
+    "u: {\n  xs?: *[1] | [2]\n  xs: [1, for x in xs if false {x}]\n}\n",
+    limits={ ..EvalLimits::default(), max_disjunction_branches: 1, },
+  )
+  assert_true(low_branch.is_bottom())
+  assert_true(collect_errors(low_branch).any(fn(e) { e.kind == ResourceLimit }))
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let bad = batch4a_eval_toplevel(
+    ev, "u: {\n  xs: [1, for x in xs if x == 1 {2}] & [1,3]\n}\n",
+  )
+  assert_true(bad.is_bottom())
+  assert_true(
+    collect_errors(bad).any(fn(e) {
+      e.kind == ValueConflict && e.path == ["xs", "1"]
+    }),
+  )
+  assert_eq(ev.effective_list_building.length(), 0)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+  assert_true(ev.budget.matcher_fatal_trap is None)
+  let good = batch4a_eval_toplevel(
+    ev, "u: {\n  xs?: [1]\n  xs: [1, for x in xs if x > 1 {x}]\n}\n",
+  )
+  assert_false(good.is_bottom())
+  b4b_assert_list_ints(plan_test_field(good, "xs"), [1N], "r2 sibling recovery")
+  assert_eq(ev.effective_list_building.length(), 0)
+  assert_eq(ev.budget.current_depth(), 0)
+  assert_false(ev.plan_pending)
+  assert_true(ev.host_frames.is_empty())
+}

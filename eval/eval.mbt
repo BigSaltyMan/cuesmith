@@ -348,6 +348,7 @@ priv struct Evaluator {
   list_frames : Array[ListForceFrame]
   effective_list_cache : Map[String, EffectiveListOutcome]
   effective_list_building : Map[String, Bool]
+  mut next_list_preparation_id : Int32
   plan_node_class : Array[Int32]
   plan_contexts : Array[PlanInstanceCtx]
   mut plan_pending : Bool
@@ -399,6 +400,7 @@ fn Evaluator::new_with_config_and_budget(
     list_frames: [],
     effective_list_cache: Map([]),
     effective_list_building: Map([]),
+    next_list_preparation_id: 1,
     plan_node_class: [],
     plan_contexts: [],
     plan_pending: false,
@@ -3710,11 +3712,17 @@ fn Evaluator::eval_field_group(
   if fg.plan_ctx_id > 0 &&
     self.plan_contexts[fg.plan_ctx_id - 1].intercept_slots[fg.plan_slot_idx] {
     let host_binding = self.push_field_host_frame(scope, fg)
+    let list_owner = if fg.constraint == Normal {
+      Some(self.make_list_owner_context(scope, fg, Some(host_binding)))
+    } else {
+      None
+    }
     let value = self.eval_plan_direct_slot(
       fg.plan_ctx_id,
       fg.plan_slot_idx,
       ref_span,
       host=Some(host_binding),
+      owner=list_owner,
     )
     ignore(self.host_frames.pop())
     return value
@@ -7140,30 +7148,6 @@ fn Evaluator::eval_bytes_interp(
 }
 
 ///|
-priv struct ListCompVariant {
-  terms : Array[Int32]
-  is_default : Bool
-}
-
-///|
-fn combine_list_comp_variants(
-  prefixes : Array[ListCompVariant],
-  nexts : Array[ListCompVariant],
-) -> Array[ListCompVariant] {
-  let out : Array[ListCompVariant] = []
-  for prefix in prefixes {
-    for next in nexts {
-      let terms = prefix.terms.copy()
-      for term in next.terms {
-        terms.push(term)
-      }
-      out.push({ terms, is_default: prefix.is_default || next.is_default, })
-    }
-  }
-  out
-}
-
-///|
 fn Evaluator::list_choice_leaf_arms(
   self : Evaluator,
   choice_pid : Int32,
@@ -7201,34 +7185,16 @@ fn Evaluator::expand_list_for_positions(
   key_opt : String?,
   val_name : String,
   positions : Array[Int32],
+  start : ListExpansionState,
   self_field_depth~ : Int32 = -1,
-) -> Result[Array[ListCompVariant], Value] {
-  let mut acc : Array[ListCompVariant] = [{ terms: [], is_default: false, }]
+  preparation~ : ListPreparationContext? = None,
+  owner_iteration~ : Bool = false,
+) -> Result[Array[ListExpansionState], Value] {
+  let mut acc : Array[ListExpansionState] = [start]
   for i, pos in positions {
     match self.budget.consume_step() {
       Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
       Ok(_) => ()
-    }
-    let child = self.new_scope(Some(cur_scope))
-    match key_opt {
-      Some(kname) if kname != "_" => {
-        let kv = Value::Int(BigInt::from_int(i))
-        child.aliases.push({
-          name: kname,
-          target: ValueAlias(kv),
-          state: Evaluated(kv, None),
-        })
-      }
-      _ => ()
-    }
-    if val_name != "_" {
-      let elem_val = Top
-      child.aliases.push({
-        name: val_name,
-        target: ValueAlias(elem_val),
-        state: Evaluated(elem_val, None),
-      })
-      child.element_terms.set(val_name, pos)
     }
     let mut rest_has_for = false
     for j in (idx + 1)..<clauses.length() {
@@ -7236,44 +7202,98 @@ fn Evaluator::expand_list_for_positions(
         rest_has_for = true
       }
     }
-    let step = if rest_has_for {
-      match
-        self.expand_list_comp_variants(
-          child,
-          clauses,
-          idx + 1,
-          body_expr,
-          self_field_depth~,
-        ) {
-        Err(v) => return Err(v)
-        Ok(vs) => vs
+    let next : Array[ListExpansionState] = []
+    for prefix in acc {
+      let child = self.new_scope(Some(cur_scope))
+      match key_opt {
+        Some(kname) if kname != "_" => {
+          let kv = Value::Int(BigInt::from_int(i))
+          child.aliases.push({
+            name: kname,
+            target: ValueAlias(kv),
+            state: Evaluated(kv, None),
+          })
+        }
+        _ => ()
       }
-    } else {
-      let fast_positions : Array[Int32] = []
-      let fast_errs : Array[CueError] = []
-      match
-        self.eval_list_comp_clauses(
-          child,
-          clauses,
-          idx + 1,
-          body_expr,
-          fast_positions,
-          fast_errs,
-          self_field_depth~,
-        ) {
-        Err(v) => return Err(v)
-        Ok(_) =>
-          if !fast_errs.is_empty() {
-            return Err(Bottom(dedup_sorted_errors(fast_errs)))
+      if val_name != "_" {
+        let elem_val = Top
+        child.aliases.push({
+          name: val_name,
+          target: ValueAlias(elem_val),
+          state: Evaluated(elem_val, None),
+        })
+        child.element_terms.set(val_name, pos)
+      }
+      let step = if rest_has_for || prefix.support is Some(_) {
+        match
+          self.expand_list_comp_variants(
+            child,
+            clauses,
+            idx + 1,
+            body_expr,
+            prefix,
+            self_field_depth~,
+            preparation~,
+          ) {
+          Err(Bottom(errs)) if owner_iteration => {
+            let wrapped : Array[CueError] = []
+            let seg = i.to_string()
+            for err in errs {
+              if err.kind == ValueConflict && err.path.is_empty() {
+                wrapped.push(err.with_prefix(seg))
+              } else {
+                wrapped.push(err)
+              }
+            }
+            return Err(Bottom(wrapped))
           }
+          Err(v) => return Err(v)
+          Ok(vs) => vs
+        }
+      } else {
+        let fast_positions : Array[Int32] = []
+        let fast_errs : Array[CueError] = []
+        match
+          self.eval_list_comp_clauses(
+            child,
+            clauses,
+            idx + 1,
+            body_expr,
+            fast_positions,
+            fast_errs,
+            self_field_depth~,
+            preparation~,
+          ) {
+          Err(v) => return Err(v)
+          Ok(_) =>
+            if !fast_errs.is_empty() {
+              return Err(Bottom(dedup_sorted_errors(fast_errs)))
+            }
+        }
+        let terms = prefix.terms.copy()
+        for term in fast_positions {
+          terms.push(term)
+        }
+        [
+          {
+            support: prefix.support,
+            terms,
+            self_iteration_seen: prefix.self_iteration_seen,
+            first_self_output_index: prefix.first_self_output_index,
+            is_default: prefix.is_default,
+          },
+        ]
       }
-      [{ terms: fast_positions, is_default: false, }]
+      for state in step {
+        next.push(state)
+      }
     }
-    acc = combine_list_comp_variants(acc, step)
-    match self.budget.check_branches(acc.length()) {
+    match self.budget.check_branches(next.length()) {
       Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
       Ok(_) => ()
     }
+    acc = next
   }
   Ok(acc)
 }
@@ -7289,10 +7309,13 @@ fn Evaluator::expand_list_for_choice(
   val_name : String,
   choice_pid : Int32,
   inherited : Bool,
+  start : ListExpansionState,
   self_field_depth~ : Int32 = -1,
-) -> Result[Array[ListCompVariant], Value] {
+  preparation~ : ListPreparationContext? = None,
+  owner_iteration~ : Bool = false,
+) -> Result[Array[ListExpansionState], Value] {
   let arms = self.list_choice_leaf_arms(choice_pid)
-  let out : Array[ListCompVariant] = []
+  let out : Array[ListExpansionState] = []
   for pair in arms {
     let (arm_pid, arm_def) = pair
     let effective_def = inherited || arm_def
@@ -7308,16 +7331,16 @@ fn Evaluator::expand_list_for_choice(
             key_opt,
             val_name,
             shape.positions,
+            start,
             self_field_depth~,
+            preparation~,
+            owner_iteration~,
           ) {
           Err(v) => return Err(v)
           Ok(vs) => vs
         }
         for v in vs {
-          out.push({
-            terms: v.terms,
-            is_default: v.is_default || effective_def,
-          })
+          out.push(list_expansion_with_default(v, effective_def))
         }
       }
       EffectiveListChoice(inner) | EffectiveListEquivalent(inner) => {
@@ -7331,7 +7354,10 @@ fn Evaluator::expand_list_for_choice(
             val_name,
             inner,
             effective_def,
+            start,
             self_field_depth~,
+            preparation~,
+            owner_iteration~,
           ) {
           Err(v) => return Err(v)
           Ok(vs) => vs
@@ -7362,8 +7388,10 @@ fn Evaluator::expand_list_comp_variants(
   clauses : Array[@syntax.Clause],
   idx : Int32,
   body_expr : @syntax.Expr,
+  start : ListExpansionState,
   self_field_depth~ : Int32 = -1,
-) -> Result[Array[ListCompVariant], Value] {
+  preparation~ : ListPreparationContext? = None,
+) -> Result[Array[ListExpansionState], Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
@@ -7380,7 +7408,10 @@ fn Evaluator::expand_list_comp_variants(
       Err(v) => return Err(v)
       Ok(term) => term
     }
-    return Ok([{ terms: [term], is_default: false, }])
+    match self.append_supported_list_term(start, term) {
+      Err(v) => return Err(v)
+      Ok(state) => return Ok([state])
+    }
   }
   match clauses[idx] {
     If(cond_expr, span) => {
@@ -7396,9 +7427,11 @@ fn Evaluator::expand_list_comp_variants(
             clauses,
             idx + 1,
             body_expr,
+            start,
             self_field_depth~,
+            preparation~,
           )
-        Bool(false) => Ok([{ terms: [], is_default: false, }])
+        Bool(false) => Ok([start])
         _ => {
           let kind = if is_concrete_value(cond_val) {
             TypeConflict
@@ -7425,10 +7458,64 @@ fn Evaluator::expand_list_comp_variants(
         clauses,
         idx + 1,
         body_expr,
+        start,
         self_field_depth~,
+        preparation~,
       )
     }
     For(key_opt, val_name, source_expr, cspan) => {
+      match preparation {
+        Some(prep) =>
+          match
+            self.resolve_owned_iteration_input(
+              cur_scope, source_expr, prep, start,
+            ) {
+            Err(v) => return Err(v)
+            Ok(NotOwnedIteration) => ()
+            Ok(OwnedPositions(snapshot)) => {
+              let next_state = list_expansion_mark_self_iteration(start)
+              return self.expand_list_for_positions(
+                cur_scope,
+                clauses,
+                idx,
+                body_expr,
+                key_opt,
+                val_name,
+                snapshot.positions,
+                next_state,
+                self_field_depth~,
+                preparation~,
+                owner_iteration=true,
+              )
+            }
+            Ok(OwnedChoice(choice_pid)) =>
+              return self.expand_list_for_choice(
+                cur_scope,
+                clauses,
+                idx,
+                body_expr,
+                key_opt,
+                val_name,
+                choice_pid,
+                false,
+                start,
+                self_field_depth~,
+                preparation~,
+                owner_iteration=true,
+              )
+            Ok(OwnedWaiting) => {
+              self.plan_pending = true
+              return Err(
+                bottom_err(
+                  Incomplete,
+                  "incomplete list source in comprehension",
+                ),
+              )
+            }
+            Ok(OwnedFailed(v)) => return Err(v)
+          }
+        None => ()
+      }
       let planned = match
         self.plan_operand_with_boundary(cur_scope, source_expr, [], Map([])) {
         Err(v) => return Err(v)
@@ -7439,6 +7526,8 @@ fn Evaluator::expand_list_comp_variants(
               self.resolve_effective_list(
                 id,
                 demand=EffectiveListDemandIteration,
+                owner=None,
+                preparation=None,
               )
             OperandWaiting => EffectiveListWaiting
             OperandFailed(v) => EffectiveListFailed(v)
@@ -7454,7 +7543,9 @@ fn Evaluator::expand_list_comp_variants(
             key_opt,
             val_name,
             shape.positions,
+            start,
             self_field_depth~,
+            preparation~,
           )
         EffectiveListChoice(choice_pid) | EffectiveListEquivalent(choice_pid) =>
           self.expand_list_for_choice(
@@ -7466,7 +7557,9 @@ fn Evaluator::expand_list_comp_variants(
             val_name,
             choice_pid,
             false,
+            start,
             self_field_depth~,
+            preparation~,
           )
         EffectiveListNeedChoice(v) => Err(v)
         EffectiveListWaiting =>
@@ -7479,24 +7572,9 @@ fn Evaluator::expand_list_comp_variants(
             self.eval_expr_in_scope(cur_scope, source_expr),
           )
           let hit_min_cycle = self.min_cycle_depth
-          if self_field_depth >= 0 &&
-            eval_comp_source_direct_self(self, source_expr) &&
-            hit_min_cycle == self_field_depth {
-            match src {
-              Bottom(serrs) if all_direct_ref_cycle_errors(serrs) => {
-                self.min_cycle_depth = prev_min_cycle
-                return Ok([{ terms: [], is_default: false, }])
-              }
-              _ =>
-                self.min_cycle_depth = merge_min_cycle_depth(
-                  prev_min_cycle, hit_min_cycle,
-                )
-            }
-          } else {
-            self.min_cycle_depth = merge_min_cycle_depth(
-              prev_min_cycle, hit_min_cycle,
-            )
-          }
+          self.min_cycle_depth = merge_min_cycle_depth(
+            prev_min_cycle, hit_min_cycle,
+          )
           match src {
             Bottom(errs) if has_resource_limit_error(errs) => Err(Bottom(errs))
             Bottom(errs) =>
@@ -7514,9 +7592,7 @@ fn Evaluator::expand_list_comp_variants(
                 Err(Bottom(errs))
               }
             Struct(s) => {
-              let mut acc : Array[ListCompVariant] = [
-                { terms: [], is_default: false, },
-              ]
+              let mut acc : Array[ListExpansionState] = [start]
               for f in s.fields {
                 if f.kind != Regular || f.constraint != Normal {
                   continue
@@ -7537,34 +7613,40 @@ fn Evaluator::expand_list_comp_variants(
                 if val_name != "_" {
                   bindings.push((val_name, f.value))
                 }
-                let child = self.new_scope(Some(cur_scope))
-                for pair in bindings {
-                  let (bname, bval) = pair
-                  child.aliases.push({
-                    name: bname,
-                    target: ValueAlias(bval),
-                    state: Evaluated(bval, None),
-                  })
+                let next : Array[ListExpansionState] = []
+                for prefix in acc {
+                  let child = self.new_scope(Some(cur_scope))
+                  for pair in bindings {
+                    let (bname, bval) = pair
+                    child.aliases.push({
+                      name: bname,
+                      target: ValueAlias(bval),
+                      state: Evaluated(bval, None),
+                    })
+                  }
+                  let step = match
+                    self.expand_list_comp_variants(
+                      child,
+                      clauses,
+                      idx + 1,
+                      body_expr,
+                      prefix,
+                      self_field_depth~,
+                      preparation~,
+                    ) {
+                    Err(v) => return Err(v)
+                    Ok(vs) => vs
+                  }
+                  for state in step {
+                    next.push(state)
+                  }
                 }
-                let step = match
-                  self.expand_list_comp_variants(
-                    child,
-                    clauses,
-                    idx + 1,
-                    body_expr,
-                    self_field_depth~,
-                  ) {
-                  Err(v) => return Err(v)
-                  Ok(vs) => vs
-                }
-                acc = combine_list_comp_variants(acc, step)
+                acc = next
               }
               Ok(acc)
             }
             List(l) => {
-              let mut acc : Array[ListCompVariant] = [
-                { terms: [], is_default: false, },
-              ]
+              let mut acc : Array[ListExpansionState] = [start]
               for i, elem in l.elems {
                 match self.budget.consume_step() {
                   Err(e) =>
@@ -7584,27 +7666,35 @@ fn Evaluator::expand_list_comp_variants(
                 if val_name != "_" {
                   bindings.push((val_name, elem))
                 }
-                let child = self.new_scope(Some(cur_scope))
-                for pair in bindings {
-                  let (bname, bval) = pair
-                  child.aliases.push({
-                    name: bname,
-                    target: ValueAlias(bval),
-                    state: Evaluated(bval, None),
-                  })
+                let next : Array[ListExpansionState] = []
+                for prefix in acc {
+                  let child = self.new_scope(Some(cur_scope))
+                  for pair in bindings {
+                    let (bname, bval) = pair
+                    child.aliases.push({
+                      name: bname,
+                      target: ValueAlias(bval),
+                      state: Evaluated(bval, None),
+                    })
+                  }
+                  let step = match
+                    self.expand_list_comp_variants(
+                      child,
+                      clauses,
+                      idx + 1,
+                      body_expr,
+                      prefix,
+                      self_field_depth~,
+                      preparation~,
+                    ) {
+                    Err(v) => return Err(v)
+                    Ok(vs) => vs
+                  }
+                  for state in step {
+                    next.push(state)
+                  }
                 }
-                let step = match
-                  self.expand_list_comp_variants(
-                    child,
-                    clauses,
-                    idx + 1,
-                    body_expr,
-                    self_field_depth~,
-                  ) {
-                  Err(v) => return Err(v)
-                  Ok(vs) => vs
-                }
-                acc = combine_list_comp_variants(acc, step)
+                acc = next
               }
               Ok(acc)
             }
@@ -7638,10 +7728,13 @@ fn Evaluator::expand_list_template(
   elems : Array[@syntax.ListElem],
   tail : @syntax.Expr?,
   open_list : Bool,
+  preparation~ : ListPreparationContext? = None,
 ) -> Result[EffectiveListOutcome, Value] {
-  let mut variants : Array[ListCompVariant] = [
-    { terms: [], is_default: false, },
-  ]
+  let initial = match self.initialize_list_expansion_state(preparation) {
+    Err(v) => return Err(v)
+    Ok(state) => state
+  }
+  let mut variants : Array[ListExpansionState] = [initial]
   for elem in elems {
     match self.budget.consume_step() {
       Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
@@ -7653,31 +7746,34 @@ fn Evaluator::expand_list_template(
           Err(v) => return Err(v)
           Ok(id) => id
         }
-        for v in variants {
-          v.terms.push(id)
+        let next : Array[ListExpansionState] = []
+        for prefix in variants {
+          match self.append_supported_list_term(prefix, id) {
+            Err(v) => return Err(v)
+            Ok(state) => next.push(state)
+          }
         }
+        variants = next
       }
       Comprehension(clauses, body, _) => {
-        let comp_variants = match
-          self.expand_list_comp_variants(
-            scope,
-            clauses,
-            0,
-            body,
-            self_field_depth=current_field_active_depth(self),
-          ) {
-          Err(v) => return Err(v)
-          Ok(vs) => vs
-        }
         let limit = self.budget.limits().max_disjunction_branches
         let limit64 = limit.to_int64()
-        let next : Array[ListCompVariant] = []
+        let next : Array[ListExpansionState] = []
         for prefix in variants {
+          let comp_variants = match
+            self.expand_list_comp_variants(
+              scope,
+              clauses,
+              0,
+              body,
+              prefix,
+              self_field_depth=current_field_active_depth(self),
+              preparation~,
+            ) {
+            Err(v) => return Err(v)
+            Ok(vs) => vs
+          }
           for next_variant in comp_variants {
-            let terms = prefix.terms.copy()
-            for term in next_variant.terms {
-              terms.push(term)
-            }
             let new_len = next.length().to_int64() + 1
             if new_len > limit64 {
               let actual : Int32 = if new_len > 2147483647L {
@@ -7692,10 +7788,7 @@ fn Evaluator::expand_list_template(
                 ),
               )
             }
-            next.push({
-              terms,
-              is_default: prefix.is_default || next_variant.is_default,
-            })
+            next.push(next_variant)
           }
         }
         variants = next
@@ -11089,25 +11182,6 @@ fn Evaluator::eval_expr_in_scope_with_use(
 ) -> Value {
   let outcome = self.eval_expr_outcome(scope, expr, read_use, OrdinaryValue)
   self.eval_outcome_to_value(outcome)
-}
-
-///|
-fn eval_comp_source_direct_self(ev : Evaluator, expr : @syntax.Expr) -> Bool {
-  let name_opt : String? = match unwrap_plan_parens(expr) {
-    Ident(name, Regular, _) => Some(name)
-    Selector(Ident(name, Regular, _), _, _) => Some(name)
-    _ => None
-  }
-  match name_opt {
-    Some(name) =>
-      if ev.active_keys.is_empty() {
-        false
-      } else {
-        let top = ev.active_keys[ev.active_keys.length() - 1]
-        top.1 == field_active_key(Regular, name)
-      }
-    None => false
-  }
 }
 
 ///|

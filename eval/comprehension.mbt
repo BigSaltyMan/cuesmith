@@ -1532,6 +1532,7 @@ fn Evaluator::eval_list_comp_clauses(
   values : Array[Int32],
   errs : Array[CueError],
   self_field_depth~ : Int32 = -1,
+  preparation~ : ListPreparationContext? = None,
 ) -> Result[Unit, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
@@ -1561,10 +1562,13 @@ fn Evaluator::eval_list_comp_clauses(
         let prev_min_cycle = self.min_cycle_depth
         self.min_cycle_depth = -1
         let (src_val, positions) = self.list_control_source(
-          cur_scope, source_expr,
+          cur_scope,
+          source_expr,
+          preparation~,
         )
         let hit_min_cycle = self.min_cycle_depth
-        let resolved_src_val = if self_field_depth >= 0 &&
+        let resolved_src_val = if preparation is None &&
+          self_field_depth >= 0 &&
           is_self_comp_source_expr(source_expr) &&
           hit_min_cycle == self_field_depth {
           match src_val {
@@ -1644,6 +1648,7 @@ fn Evaluator::eval_list_comp_clauses(
                   body_expr,
                   values,
                   errs,
+                  preparation~,
                 ) {
                 Err(limit_v) => {
                   res_loop = Err(limit_v)
@@ -1694,6 +1699,7 @@ fn Evaluator::eval_list_comp_clauses(
                   body_expr,
                   values,
                   errs,
+                  preparation~,
                 ) {
                 Err(limit_v) => {
                   res_loop = Err(limit_v)
@@ -1743,6 +1749,7 @@ fn Evaluator::eval_list_comp_clauses(
               body_expr,
               values,
               errs,
+              preparation~,
             )
           Bool(false) => Ok(())
           _ => {
@@ -1772,6 +1779,7 @@ fn Evaluator::eval_list_comp_clauses(
           body_expr,
           values,
           errs,
+          preparation~,
         )
       }
     }
