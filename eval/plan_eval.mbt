@@ -2927,7 +2927,12 @@ fn Evaluator::plan_term_for_expr_body(
                       return match
                         self.plan_bind_ref(sc.id, bind_key, pid, cache) {
                         Err(v) => Err(v)
-                        Ok(bid) => Ok(Some(bid))
+                        Ok(bid) => {
+                          if find_field_group(field_scope, tkind, tname) is Some(group) {
+                            self.plan_list_bindings.set(bid, (field_scope, group))
+                          }
+                          Ok(Some(bid))
+                        }
                       }
                     }
                   }
@@ -2993,7 +2998,12 @@ fn Evaluator::plan_term_for_expr_body(
               let bind_key = "F:\{sc.id}:\{field_key}"
               return match self.plan_bind_ref(sc.id, bind_key, pid, cache) {
                 Err(v) => Err(v)
-                Ok(bid) => Ok(Some(bid))
+                Ok(bid) => {
+                  if find_field_group(sc, kind, name) is Some(group) {
+                    self.plan_list_bindings.set(bid, (sc, group))
+                  }
+                  Ok(Some(bid))
+                }
               }
             }
           }
@@ -3496,6 +3506,7 @@ fn Evaluator::resolve_projection_from(
   target : Int32,
   path : Array[PlanPathSeg],
   offset : Int32,
+  source~ : ListOwnerContext? = None,
 ) -> ProjectionResult {
   match self.budget.consume_step() {
     Err(e) => return ProjectionFailed(bottom_err(ResourceLimit, e.message()))
@@ -3505,7 +3516,7 @@ fn Evaluator::resolve_projection_from(
     Err(e) => return ProjectionFailed(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  let res = self.resolve_projection_at(target, path, offset)
+  let res = self.resolve_projection_at(target, path, offset, source~)
   self.budget.leave_depth()
   res
 }
@@ -3516,6 +3527,7 @@ fn Evaluator::resolve_projection_at(
   target : Int32,
   path : Array[PlanPathSeg],
   offset : Int32,
+  source~ : ListOwnerContext? = None,
 ) -> ProjectionResult {
   match self.budget.consume_step() {
     Err(e) => return ProjectionFailed(bottom_err(ResourceLimit, e.message()))
@@ -3526,7 +3538,17 @@ fn Evaluator::resolve_projection_at(
   }
   let seg = path[offset]
   let rest_empty = offset + 1 >= path.length()
+  // Unwrap lexical bindings without losing the field that owns a list
+  // comprehension. A let may forward a binding but does not own its basis.
+  let mut owner = source
   let mut term = self.plan_unwrap_bindings(target)
+  let mut binding = target
+  while binding != term && self.plan_nodes[binding] is PBinding(inner, _) {
+    if self.plan_list_bindings.get(binding) is Some((scope, group)) {
+      owner = Some(self.make_list_owner_context(scope, group, None))
+    }
+    binding = inner
+  }
   let mut target_choice = false
   let max_steps = self.budget.limits().max_depth
   let mut resolution_steps = 0
@@ -3545,7 +3567,10 @@ fn Evaluator::resolve_projection_at(
             term = pid
             continue
           }
-          ProjectionSlot(prep, si) =>
+          ProjectionSlot(prep, si) => {
+            owner = Some(self.make_list_owner_context(
+              prep.slot_owner_scopes[si], prep.slot_groups[si], prep.host_binding,
+            ))
             match self.projection_slot_term(prep, si) {
               ProjectionTerms(pid) => {
                 term = pid
@@ -3553,6 +3578,7 @@ fn Evaluator::resolve_projection_at(
               }
               other => return other
             }
+          }
           other => return other
         }
       PHostSlot(_) =>
@@ -3640,7 +3666,12 @@ fn Evaluator::resolve_projection_at(
           } else {
             match self.projection_slot_term(prep, si) {
               ProjectionTerms(pid) =>
-                self.resolve_projection_from(pid, path, offset + 1)
+                self.resolve_projection_from(
+                  pid, path, offset + 1,
+                  source=Some(self.make_list_owner_context(
+                    prep.slot_owner_scopes[si], prep.slot_groups[si], prep.host_binding,
+                  )),
+                )
               other => other
             }
           }
@@ -3651,6 +3682,7 @@ fn Evaluator::resolve_projection_at(
         self.resolve_effective_list(
           term,
           demand=EffectiveListDemandProjectionTarget,
+          owner~,
         ) {
         EffectiveListReady(shape) => {
           let elems = shape.positions

@@ -345,6 +345,7 @@ priv struct Evaluator {
   deferred_opt_templates : Map[Int32, Array[DeferredOptField]]
   aliased_raw_patterns : Map[Int32, Array[RawPattern]]
   plan_nodes : Array[PlanNode]
+  plan_list_bindings : Map[Int32, (Scope, FieldGroup)]
   list_frames : Array[ListForceFrame]
   effective_list_cache : Map[String, EffectiveListOutcome]
   effective_list_building : Map[String, Bool]
@@ -397,6 +398,7 @@ fn Evaluator::new_with_config_and_budget(
     deferred_opt_templates: Map([]),
     aliased_raw_patterns: Map([]),
     plan_nodes: [],
+    plan_list_bindings: Map([]),
     list_frames: [],
     effective_list_cache: Map([]),
     effective_list_building: Map([]),

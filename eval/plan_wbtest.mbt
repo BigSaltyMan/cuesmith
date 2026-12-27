@@ -14823,3 +14823,75 @@ test "batch4c n34 w8 budget and failure recovery" {
   let good = batch4a_eval_toplevel(ev, "u: {\n    let x = 1\n    a: x\n}\n")
   assert_false(good.is_bottom())
 }
+
+///|
+test "5A list projection keeps the source through a binding and a slot" {
+  let body = "{xs?: [1], xs: [for x in xs {x}], first: xs[0]}"
+  plan_assert_u_fields("u: \{body}\n", [("first", Int(1N))])
+  plan_assert_u_fields("#B: \{body}\nu: #B\n", [("first", Int(1N))])
+  plan_assert_u_fields(
+    "u: {a: {xs?: [2], xs: [for x in xs {x}]}, v: a.xs[0]}\n",
+    [("v", Int(2N))],
+  )
+  plan_assert_u_fields(
+    "u: {let base = [1,3], xs?: base, xs: [1, for x in xs if x < 2 let y = x+2 {y}], first: xs[1], a: b, b: a, a: first}\n",
+    [("first", Int(3N)), ("b", Int(3N))],
+  )
+}
+
+///|
+test "5A projected elements use the right instance and nested owner" {
+  let src =
+    #|#I: {qty: *1 | int, cost: qty * 3}
+    #|#B: {
+    #|  xs?: [#I]
+    #|  xs: [for x in xs {x}]
+    #|  wrap: {xs?: [8], xs: [for x in xs {x}], v: xs[0]}
+    #|  total: xs[0].cost + wrap.v
+    #|}
+    #|u: {a: #B & {xs: [{qty: 4}]}, b: #B & {xs: [{qty: 9}]}}
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  for _ in 0..<2 {
+    let v = batch4a_eval_toplevel(ev, src)
+    assert_false(v.is_bottom())
+    assert_eq(plan_test_field(plan_test_field(v, "a").unwrap(), "total"), Some(Int(20N)))
+    assert_eq(plan_test_field(plan_test_field(v, "b").unwrap(), "total"), Some(Int(35N)))
+    assert_true(ev.effective_list_building.length() == 0)
+    assert_false(ev.plan_pending)
+    assert_eq(ev.budget.current_depth(), 0)
+  }
+}
+
+///|
+test "5A failed projection does not publish optional or poison retries" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  for src in ["u: {xs?: [1], v: xs[0]}", "u: {a: b + 1, b: a + 1}"] {
+    let bad = batch4a_eval_toplevel(ev, src)
+    assert_true(bad.is_bottom())
+    assert_false(collect_errors(bad).any(fn(e) { e.kind == ResourceLimit }))
+    assert_true(ev.plan_projection_active.values().to_array().all(fn(v) { !v }))
+    assert_true(ev.list_frames.is_empty())
+    assert_false(ev.plan_pending)
+  }
+  let ok = "u: {xs?: [1], xs: [for x in xs {x}], v: xs[0]}"
+  assert_eq(plan_test_field(batch4a_eval_toplevel(ev, ok), "v"), Some(Int(1N)))
+  let limits = { ..EvalLimits::default(), max_eval_steps: 5 }
+  let low = Evaluator::new_with_config(EvalConfig::new(limits~))
+  let failed = batch4a_eval_toplevel(low, ok)
+  assert_true(collect_errors(failed).any(fn(e) { e.kind == ResourceLimit }))
+  assert_eq(low.budget.current_depth(), 0)
+  assert_true(low.effective_list_building.length() == 0)
+}
+
+///|
+test "5A waiting list guard remains owned by the active evaluation" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let pid = ev.alloc_plan(PList([])).unwrap()
+  let key = ev.effective_list_cache_key(pid, EffectiveListDemandProjectionTarget)
+  ev.effective_list_building.set(key, true)
+  assert_true(ev.resolve_effective_list(pid, demand=EffectiveListDemandProjectionTarget) is EffectiveListWaiting)
+  assert_true(ev.effective_list_building.contains(key))
+  ev.effective_list_building.remove(key)
+  assert_true(ev.resolve_effective_list(pid, demand=EffectiveListDemandProjectionTarget) is EffectiveListReady(_))
+  assert_eq(ev.budget.current_depth(), 0)
+}
