@@ -4,6 +4,17 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - Unreleased
+
+### Constraint evaluation, reproducible verification, and release preparation
+
+- Preserve structure constraint unification and contribution origins, recompute derived values after default overrides, and isolate shared plan instances and scope-local reads. Retain optional presence, resolved projections, and list constraints across meets.
+- Support self-referential list comprehensions with position-local contributions and independent grounding; detect field-use conflicts without leaking read provenance between occurrences. Preserve declaration identity, unused lexical declaration checks, and the approved bare-field collision with an outer/current `let` declaration. Existing custom resolver shadowing contracts remain supported.
+- Preserve official CUE v0.12.1 differential fixtures and the Deep30K framework. The frozen pre-version-bump native candidate `04f4ff2fc8d182023afd92a8157e624841f6bb94cf4de5eb5c3337b8bad2a8eb` matched acceptance/rejection and successful JSON values on the fixed 30,000-case corpus (seed `2026122601`). Diagnostic categories remain non-identical and 46 generator relations were invalid under the official oracle; this is not universal language compatibility or strict campaign success.
+- Close the clean-checkout Deep30K execution-fingerprint dependency with the original canonical UTF-8 SHA-256 protocol, without incorporating unrelated random-harness changes.
+- Pin the official MoonBit host/core toolchain to `1.0.0-rc3+59b6157b9`; regenerate interface declarations according to rc3 and update the corresponding documented version and legal notices.
+- Prepare version-consistent local examples and prospective release metadata. Public GitHub and Mooncakes release actions are pending.
+
 ## [0.3.4] - 2026-12-16
 
 ### Hardening, Performance, Examples, Registry Verification & Docs Polish

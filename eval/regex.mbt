@@ -132,13 +132,13 @@ priv enum ClassAtom {
 ///
 /// Matching executes in linear `O(states * chars)` time with zero backtracking.
 #derive(Eq, Debug)
-pub struct CompiledRegex {
-  priv pattern : String
-  priv start : Int32
-  priv states : Array[NfaState]
-  priv classes : Array[CompiledClass]
-  priv num_groups : Int32
-  priv group_names : Array[String?]
+struct CompiledRegex {
+  pattern : String
+  start : Int32
+  states : Array[NfaState]
+  classes : Array[CompiledClass]
+  num_groups : Int32
+  group_names : Array[String?]
 }
 
 ///|

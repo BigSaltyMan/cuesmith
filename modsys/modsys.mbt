@@ -441,11 +441,11 @@ fn path_starts_with_dotdot(norm_path : String) -> Bool {
 
 ///|
 /// In-memory filesystem for deterministic, sandboxed module resolution tests.
-pub struct MemoryFs {
-  priv files : Map[String, String]
-  priv bytes_files : Map[String, Bytes]
-  priv dirs : Map[String, Bool]
-  priv symlinks : Map[String, Bool]
+struct MemoryFs {
+  files : Map[String, String]
+  bytes_files : Map[String, Bytes]
+  dirs : Map[String, Bool]
+  symlinks : Map[String, Bool]
 }
 
 ///|

@@ -36,7 +36,7 @@ from legal_manifest import (  # noqa: E402
     validate_pinned_moonc_version,
 )
 
-PINNED_MOON_CLI_VERSION = "0.1.20261126"
+PINNED_MOON_CLI_VERSION = "0.1.20261218"
 
 
 def _normalize_reported_tool_path(
@@ -482,9 +482,9 @@ def run_self_tests() -> None:
                 Path("/home/runner/work/_temp/cuesmith-pinned-moon"),
                 False,
                 [
-                    f"moon {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moon",
-                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonc",
-                    f"moonrun {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonrun",
+                    f"moon {PINNED_MOON_CLI_VERSION} (6ec65ea 2026-12-18) ~/work/_temp/cuesmith-pinned-moon/bin/moon",
+                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-12-22) ~/work/_temp/cuesmith-pinned-moon/bin/moonc",
+                    f"moonrun {PINNED_MOON_CLI_VERSION} (6ec65ea 2026-12-18) ~/work/_temp/cuesmith-pinned-moon/bin/moonrun",
                 ],
             ),
             (
@@ -493,9 +493,9 @@ def run_self_tests() -> None:
                 Path("/home/runner/work/_temp/cuesmith-pinned-moon"),
                 False,
                 [
-                    f"moon {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moon",
-                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonc",
-                    f"moonrun {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonrun",
+                    f"moon {PINNED_MOON_CLI_VERSION} (6ec65ea 2026-12-18) ~/work/_temp/cuesmith-pinned-moon/bin/moon",
+                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-12-22) ~/work/_temp/cuesmith-pinned-moon/bin/moonc",
+                    f"moonrun {PINNED_MOON_CLI_VERSION} (6ec65ea 2026-12-18) ~/work/_temp/cuesmith-pinned-moon/bin/moonrun",
                 ],
             ),
             (
@@ -504,9 +504,9 @@ def run_self_tests() -> None:
                 Path("/Users/runner/work/_temp/cuesmith-pinned-moon"),
                 False,
                 [
-                    f"moon {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moon",
-                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonc",
-                    f"moonrun {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) ~/work/_temp/cuesmith-pinned-moon/bin/moonrun",
+                    f"moon {PINNED_MOON_CLI_VERSION} (6ec65ea 2026-12-18) ~/work/_temp/cuesmith-pinned-moon/bin/moon",
+                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-12-22) ~/work/_temp/cuesmith-pinned-moon/bin/moonc",
+                    f"moonrun {PINNED_MOON_CLI_VERSION} (6ec65ea 2026-12-18) ~/work/_temp/cuesmith-pinned-moon/bin/moonrun",
                 ],
             ),
             (
@@ -515,9 +515,9 @@ def run_self_tests() -> None:
                 Path(r"D:\a\_temp\cuesmith-pinned-moon"),
                 True,
                 [
-                    f"moon {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) D:\\a\\_temp\\cuesmith-pinned-moon\\bin\\moon.exe",
-                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-11-26) D:\\a\\_temp\\cuesmith-pinned-moon\\bin\\moonc.exe",
-                    f"moonrun {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) D:\\a\\_temp\\cuesmith-pinned-moon\\bin\\moonrun.exe",
+                    f"moon {PINNED_MOON_CLI_VERSION} (6ec65ea 2026-12-18) D:\\a\\_temp\\cuesmith-pinned-moon\\bin\\moon.exe",
+                    f"moonc v{PINNED_MOONBIT_VERSION} (2026-12-22) D:\\a\\_temp\\cuesmith-pinned-moon\\bin\\moonc.exe",
+                    f"moonrun {PINNED_MOON_CLI_VERSION} (6ec65ea 2026-12-18) D:\\a\\_temp\\cuesmith-pinned-moon\\bin\\moonrun.exe",
                 ],
             ),
         )
@@ -548,11 +548,11 @@ def run_self_tests() -> None:
             ),
             (
                 "wrong moon path",
-                [f"moon {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) /usr/local/bin/moon", *valid_posix_lines[1:]],
+                [f"moon {PINNED_MOON_CLI_VERSION} (6ec65ea 2026-12-18) /usr/local/bin/moon", *valid_posix_lines[1:]],
             ),
             (
                 "wrong moonrun path",
-                [*valid_posix_lines[:2], f"moonrun {PINNED_MOON_CLI_VERSION} (ccd306a 2026-11-26) /usr/local/bin/moonrun"],
+                [*valid_posix_lines[:2], f"moonrun {PINNED_MOON_CLI_VERSION} (6ec65ea 2026-12-18) /usr/local/bin/moonrun"],
             ),
         ):
             try:

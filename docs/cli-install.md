@@ -184,7 +184,7 @@ Add `$env:LOCALAPPDATA\cuesmith\bin` to your user `Path` environment variable if
 ## 5. Building from Source (Any Supported Host)
 
 Requires:
-- The MoonBit toolchain (`moonc >= 1.0.0-rc1`; CI pins `1.0.0-rc1+3c0520448` via `scripts/install_moonbit_pinned.py`).
+- The MoonBit toolchain (`moonc >= 1.0.0-rc3`; CI pins `1.0.0-rc3+59b6157b9` via `scripts/install_moonbit_pinned.py`).
 - Python 3 (standard library only).
 - A host C11 toolchain for compiling `cmd/cuesmith/io_native.c`: `cc` (`gcc` or `clang`) on Linux/macOS (including Intel macOS `x86_64`), or Visual Studio / Build Tools for Visual Studio (`cl.exe` / MSVC C++ toolchain) on Windows.
 

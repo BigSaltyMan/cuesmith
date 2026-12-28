@@ -13,6 +13,7 @@ priv struct StaticBindingRef {
 /// imports, and comprehension variables create bare-identifier bindings.
 priv struct StaticEnv {
   parent : StaticEnv?
+  collision : StaticCollisionFrame
   frame_id : Int32
   declaration_path : Array[String]
   bindings : Array[StaticBindingRef]
@@ -21,6 +22,31 @@ priv struct StaticEnv {
   imports : Array[StaticBindingRef]
   vars : Array[StaticBindingRef]
   declaration_ids : Array[Int32]
+}
+
+///|
+/// Source-only lexical declaration namespace. Runtime scope reconstruction may
+/// include fields from other package files or materialized contributors; those
+/// must not participate in the source declaration conflict check.
+priv struct StaticCollisionFrame {
+  parent : StaticCollisionFrame?
+  names : Map[String, StaticCollisionKind]
+}
+
+///|
+#derive(Eq)
+priv enum StaticCollisionKind {
+  CollisionDeclLet
+  CollisionBareField
+  CollisionOtherAlias
+  CollisionOtherName
+}
+
+///|
+fn new_static_collision_frame(
+  parent : StaticCollisionFrame?,
+) -> StaticCollisionFrame {
+  { parent, names: Map([]), }
 }
 
 ///|
@@ -71,6 +97,7 @@ priv enum StaticResolution {
 priv struct StaticCheckCtx {
   budget : EvalBudget
   errors : Array[CueError]
+  declaration_conflicts : Array[CueError]
   mut aborted : Bool
   mut depth : Int32
   mut next_frame_id : Int32
@@ -84,6 +111,7 @@ fn StaticCheckCtx::new(budget : EvalBudget) -> StaticCheckCtx {
   {
     budget,
     errors: [],
+    declaration_conflicts: [],
     aborted: false,
     depth: 0,
     next_frame_id: 0,
@@ -142,6 +170,7 @@ fn new_static_frame(
   ctx.next_frame_id += 1
   {
     parent,
+    collision: new_static_collision_frame(parent.map(fn(p) { p.collision })),
     frame_id,
     declaration_path: path.copy(),
     bindings: [],
@@ -151,6 +180,53 @@ fn new_static_frame(
     vars: [],
     declaration_ids: [],
   }
+}
+
+///|
+/// C08: a declaration let cannot be hidden by a bare identifier field in
+/// a descendant lexical scope. The reverse in the same block is the same
+/// mixed declaration conflict. Preserve existing lexical alias shadowing of
+/// outer fields/imports; that is a distinct compatibility contract in CueSmith.
+/// Other actual lexical names remain in the table to honor nearest binding.
+fn register_static_collision(
+  ctx : StaticCheckCtx,
+  frame : StaticCollisionFrame,
+  name : String,
+  kind : StaticCollisionKind,
+  span : @syntax.Span?,
+  prefix : Array[String],
+) -> Unit {
+  if ctx.aborted || name == "_" {
+    return
+  }
+  let mut cur : StaticCollisionFrame? = Some(frame)
+  let mut same_block = true
+  while cur is Some(sc) {
+    match sc.names.get(name) {
+      Some(existing) => {
+        if (existing == CollisionDeclLet && kind == CollisionBareField) ||
+          (
+            same_block &&
+            existing == CollisionBareField &&
+            kind == CollisionDeclLet
+          ) {
+          ctx.declaration_conflicts.push({
+            path: prefix.copy(),
+            kind: SyntaxError,
+            message: "cannot have both alias and field with name \"\{name}\" in same scope",
+            span,
+          })
+          return
+        }
+        break
+      }
+      None => {
+        cur = sc.parent
+        same_block = false
+      }
+    }
+  }
+  frame.names[name] = kind
 }
 
 ///|
@@ -231,6 +307,14 @@ fn add_external_static_imports(
   imports : Array[(String, String)],
 ) -> Unit {
   for pair in imports {
+    register_static_collision(
+      ctx,
+      frame.collision,
+      pair.0,
+      CollisionOtherName,
+      None,
+      frame.declaration_path,
+    )
     let id = new_static_binding(
       ctx,
       pair.0,
@@ -526,6 +610,14 @@ fn static_check_expr(
       if !ctx.aborted {
         let parent_path = env.declaration_path.copy()
         let child = new_static_frame(ctx, Some(env), prefix)
+        register_static_collision(
+          ctx,
+          child.collision,
+          name,
+          CollisionOtherAlias,
+          Some(span),
+          parent_path,
+        )
         let id = new_static_binding(
           ctx,
           name,
@@ -538,16 +630,18 @@ fn static_check_expr(
         child.declaration_ids.push(id)
         match inner {
           Struct(decls, _) => {
+            let body = {
+              ..child,
+              collision: new_static_collision_frame(Some(child.collision)),
+            }
             let primary_ids = register_static_decls_into_frame(
               ctx,
-              child,
+              body,
               decls,
               prefix,
               [],
             )
-            static_check_registered_decls(
-              ctx, child, decls, prefix, primary_ids,
-            )
+            static_check_registered_decls(ctx, body, decls, prefix, primary_ids)
           }
           _ => static_check_expr(ctx, child, inner, prefix)
         }
@@ -583,6 +677,14 @@ fn static_check_clauses(
         let child = new_static_frame(ctx, Some(cur), prefix)
         match key_name {
           Some(k) => {
+            register_static_collision(
+              ctx,
+              child.collision,
+              k,
+              CollisionOtherName,
+              Some(span),
+              prefix,
+            )
             let id = new_static_binding(
               ctx,
               k,
@@ -596,6 +698,14 @@ fn static_check_clauses(
           }
           None => ()
         }
+        register_static_collision(
+          ctx,
+          child.collision,
+          value_name,
+          CollisionOtherName,
+          Some(span),
+          prefix,
+        )
         let value_id = new_static_binding(
           ctx,
           value_name,
@@ -619,6 +729,14 @@ fn static_check_clauses(
           break
         }
         let child = new_static_frame(ctx, Some(cur), prefix)
+        register_static_collision(
+          ctx,
+          child.collision,
+          name,
+          CollisionOtherName,
+          Some(span),
+          prefix,
+        )
         let id = new_static_binding(
           ctx,
           name,
@@ -667,9 +785,39 @@ fn register_static_decls_into_frame(
         if labels.is_empty() {
           continue
         }
-        let (first, _rhs) = desugar_chained_field(labels, value, attrs, span)
+        let (first, rhs) = desugar_chained_field(labels, value, attrs, span)
         if first.alias_name is Some(_) && !consume_static_step(ctx) {
           break
+        }
+        match (first.alias_name, first.label) {
+          (Some(alias_name), Pattern(_, _, _)) => ignore(alias_name)
+          (Some(alias_name), _) =>
+            register_static_collision(
+              ctx,
+              frame.collision,
+              alias_name,
+              CollisionOtherAlias,
+              Some(first.span),
+              prefix,
+            )
+          (None, _) => ()
+        }
+        match first.label {
+          Ident(name, _, _) => {
+            let rhs_span = match rhs {
+              Alias(_, inner, _) => inner.span()
+              _ => rhs.span()
+            }
+            register_static_collision(
+              ctx,
+              frame.collision,
+              name,
+              CollisionBareField,
+              Some(rhs_span),
+              prefix,
+            )
+          }
+          _ => ()
         }
         match first.label {
           Ident(name, kind, label_span) => {
@@ -716,6 +864,14 @@ fn register_static_decls_into_frame(
         if !consume_static_step(ctx) {
           break
         }
+        register_static_collision(
+          ctx,
+          frame.collision,
+          name,
+          CollisionDeclLet,
+          Some(span),
+          prefix,
+        )
         let id = new_static_binding(
           ctx,
           name,
@@ -799,7 +955,33 @@ fn static_check_registered_decls(
             }
           }
           Pattern(alias_opt, key_expr, label_span) => {
-            static_check_expr(ctx, env, key_expr, prefix)
+            let pattern_scope = new_static_collision_frame(Some(env.collision))
+            match first.alias_name {
+              Some(name) =>
+                register_static_collision(
+                  ctx,
+                  pattern_scope,
+                  name,
+                  CollisionOtherAlias,
+                  Some(first.span),
+                  prefix,
+                )
+              None => ()
+            }
+            match alias_opt {
+              Some(name) =>
+                register_static_collision(
+                  ctx,
+                  pattern_scope,
+                  name,
+                  CollisionOtherAlias,
+                  Some(key_expr.span()),
+                  prefix,
+                )
+              None => ()
+            }
+            let pattern_env = { ..env, collision: pattern_scope, }
+            static_check_expr(ctx, pattern_env, key_expr, prefix)
             if !ctx.aborted {
               match alias_opt {
                 Some(alias_name) => {
@@ -808,6 +990,7 @@ fn static_check_registered_decls(
                     Some(env),
                     env.declaration_path,
                   )
+                  let child = { ..child, collision: pattern_scope, }
                   let aid = new_static_binding(
                     ctx,
                     alias_name,
@@ -827,20 +1010,26 @@ fn static_check_registered_decls(
                     finalize_static_frame(ctx, child)
                   }
                 }
-                None => static_check_expr(ctx, env, rhs, prefix)
+                None => static_check_expr(ctx, pattern_env, rhs, prefix)
               }
             }
           }
         }
       }
-      Let(_, value, _) => {
+      Let(name, value, _) => {
         let id = if di < primary_ids.length() { primary_ids[di] } else { -1 }
         if id >= 0 {
           ctx.active_initializers.push(id)
         }
         let path = prefix.copy()
         path.push("let[]")
+        let saved_collision = env.collision.names.get(name)
+        env.collision.names.remove(name)
         static_check_expr(ctx, env, value, path)
+        match saved_collision {
+          Some(kind) => env.collision.names[name] = kind
+          None => ()
+        }
         if id >= 0 {
           ignore(ctx.active_initializers.pop())
         }
@@ -988,7 +1177,12 @@ fn run_static_declaration_check_with_ctx(
   if !ctx.aborted {
     finalize_static_frame(ctx, frame)
   }
-  { errors: ctx.errors.copy(), completed: !ctx.aborted, }
+  let errors = if !ctx.aborted && !ctx.declaration_conflicts.is_empty() {
+    ctx.declaration_conflicts.copy()
+  } else {
+    ctx.errors.copy()
+  }
+  { errors, completed: !ctx.aborted, }
 }
 
 ///|

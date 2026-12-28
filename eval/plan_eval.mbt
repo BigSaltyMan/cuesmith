@@ -589,7 +589,15 @@ fn Evaluator::plan_decls_embeds_supported(
   let lookup = self.new_scope(scope_parent)
   let scoped : Array[ScopedDecl] = []
   let cursor : Ref[Int32] = { val: 0, }
-  register_decls_scoped(lookup, lookup, decls, scoped, true, cursor)
+  register_decls_scoped(
+    ev=Some(self),
+    lookup,
+    lookup,
+    decls,
+    scoped,
+    true,
+    cursor,
+  )
   for decl in decls {
     match decl {
       Embed(expr, _, _) =>
@@ -743,7 +751,15 @@ fn Evaluator::collect_plan_regular_names(
   let lookup = self.new_scope(parent_scope)
   let scoped : Array[ScopedDecl] = []
   let cursor : Ref[Int32] = { val: 0, }
-  register_decls_scoped(lookup, lookup, decls, scoped, true, cursor)
+  register_decls_scoped(
+    ev=Some(self),
+    lookup,
+    lookup,
+    decls,
+    scoped,
+    true,
+    cursor,
+  )
   for decl in decls {
     match decl {
       Field(labels, value, attrs, span) =>
@@ -882,7 +898,11 @@ fn Evaluator::plan_entry_term_closed(
         Ok(Some(pid)) =>
           match self.plan_close_entry_expr(entry.scope, pid) {
             Err(v) => Err(v)
-            Ok(eff) => Ok(Some(eff))
+            Ok(eff) =>
+              match self.list_link_rhs_term(eff, entry.scope) {
+                Err(v) => Err(v)
+                Ok(id) => Ok(Some(id))
+              }
           }
       }
     FieldValue(value, origin, owner_pkg) =>
@@ -1675,7 +1695,11 @@ fn Evaluator::resolve_binding_identity_inner(
   }
   let mut cur : Scope? = Some(scope)
   while cur is Some(sc) {
-    if kind == Regular && sc.element_terms.get(name) is Some(_) {
+    if kind == Regular &&
+      (
+        sc.element_terms.contains(name) ||
+        sc.list_consumed_bindings.contains(name)
+      ) {
       return Ok(PureOtherBinding)
     }
     if kind == Regular {
@@ -2899,6 +2923,12 @@ fn Evaluator::plan_term_for_expr_body(
       )
       while cur is Some(sc) {
         if kind == Regular {
+          if sc.list_consumed_bindings.get(name) is Some(path) {
+            return match self.list_consumed_plan(sc, path) {
+              Ok(pid) => Ok(Some(pid))
+              Err(v) => Err(v)
+            }
+          }
           if sc.element_terms.get(name) is Some(pid) {
             return Ok(Some(pid))
           }
@@ -2928,8 +2958,12 @@ fn Evaluator::plan_term_for_expr_body(
                         self.plan_bind_ref(sc.id, bind_key, pid, cache) {
                         Err(v) => Err(v)
                         Ok(bid) => {
-                          if find_field_group(field_scope, tkind, tname) is Some(group) {
-                            self.plan_list_bindings.set(bid, (field_scope, group))
+                          if find_field_group(field_scope, tkind, tname)
+                            is Some(group) {
+                            self.plan_list_bindings.set(
+                              bid,
+                              (field_scope, group),
+                            )
                           }
                           Ok(Some(bid))
                         }
@@ -3108,6 +3142,7 @@ fn Evaluator::flatten_plan_conjunction_ids(
   self : Evaluator,
   ids : Array[Int32],
   out : Array[Int32],
+  preserve_elements~ : Bool = false,
 ) -> Result[Unit, Value] {
   let stack : Array[Int32] = []
   let n = ids.length()
@@ -3127,7 +3162,22 @@ fn Evaluator::flatten_plan_conjunction_ids(
           stack.push(children[m - 1 - j])
         }
       }
-      PBinding(inner, _) => stack.push(inner)
+      PBinding(inner, _) =>
+        if preserve_elements &&
+          (
+            self.list_origin_projection_ids.contains(id) ||
+            self.list_read_frames.any(fn(f) { f.origin_parts.contains(id) })
+          ) {
+          match self.plan_nodes[self.plan_unwrap_bindings(inner)] {
+            PStruct(_)
+            | PClosed(_, _)
+            | PShallowClosed(_, _)
+            | PConjunction(_) => out.push(id)
+            _ => stack.push(inner)
+          }
+        } else {
+          stack.push(inner)
+        }
       _ => out.push(id)
     }
   }
@@ -3488,6 +3538,9 @@ fn Evaluator::resolve_projection(
   self : Evaluator,
   target : Int32,
   path : Array[PlanPathSeg],
+  read_frame~ : ListReadFrame? = None,
+  read_prefix~ : Array[String] = [],
+  capture~ : Array[String]? = None,
 ) -> ProjectionResult {
   let key = self.projection_active_key(target, path)
   match self.plan_projection_active.get(key) {
@@ -3495,7 +3548,14 @@ fn Evaluator::resolve_projection(
     _ => ()
   }
   self.plan_projection_active.set(key, true)
-  let res = self.resolve_projection_from(target, path, 0)
+  let res = self.resolve_projection_from(
+    target,
+    path,
+    0,
+    read_frame~,
+    read_prefix~,
+    capture~,
+  )
   self.plan_projection_active.set(key, false)
   res
 }
@@ -3507,6 +3567,9 @@ fn Evaluator::resolve_projection_from(
   path : Array[PlanPathSeg],
   offset : Int32,
   source~ : ListOwnerContext? = None,
+  read_frame~ : ListReadFrame? = None,
+  read_prefix~ : Array[String] = [],
+  capture~ : Array[String]? = None,
 ) -> ProjectionResult {
   match self.budget.consume_step() {
     Err(e) => return ProjectionFailed(bottom_err(ResourceLimit, e.message()))
@@ -3516,7 +3579,15 @@ fn Evaluator::resolve_projection_from(
     Err(e) => return ProjectionFailed(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  let res = self.resolve_projection_at(target, path, offset, source~)
+  let res = self.resolve_projection_at(
+    target,
+    path,
+    offset,
+    source~,
+    read_frame~,
+    read_prefix~,
+    capture~,
+  )
   self.budget.leave_depth()
   res
 }
@@ -3528,6 +3599,9 @@ fn Evaluator::resolve_projection_at(
   path : Array[PlanPathSeg],
   offset : Int32,
   source~ : ListOwnerContext? = None,
+  read_frame~ : ListReadFrame? = None,
+  read_prefix~ : Array[String] = [],
+  capture~ : Array[String]? = None,
 ) -> ProjectionResult {
   match self.budget.consume_step() {
     Err(e) => return ProjectionFailed(bottom_err(ResourceLimit, e.message()))
@@ -3537,6 +3611,11 @@ fn Evaluator::resolve_projection_at(
     return ProjectionUnsupported
   }
   let seg = path[offset]
+  let mut read_frame = read_frame
+  let read_prefix = read_prefix
+  if read_frame is None {
+    read_frame = self.list_find_origin_frame(target)
+  }
   let rest_empty = offset + 1 >= path.length()
   // Unwrap lexical bindings without losing the field that owns a list
   // comprehension. A let may forward a binding but does not own its basis.
@@ -3562,15 +3641,25 @@ fn Evaluator::resolve_projection_at(
     term = self.plan_unwrap_bindings(term)
     match self.plan_nodes[term] {
       PProjection(inner_target, inner_path) =>
-        match self.resolve_projection(inner_target, inner_path) {
+        match
+          self.resolve_projection(
+            inner_target,
+            inner_path,
+            read_frame~,
+            read_prefix~,
+          ) {
           ProjectionTerms(pid) => {
             term = pid
             continue
           }
           ProjectionSlot(prep, si) => {
-            owner = Some(self.make_list_owner_context(
-              prep.slot_owner_scopes[si], prep.slot_groups[si], prep.host_binding,
-            ))
+            owner = Some(
+              self.make_list_owner_context(
+                prep.slot_owner_scopes[si],
+                prep.slot_groups[si],
+                prep.host_binding,
+              ),
+            )
             match self.projection_slot_term(prep, si) {
               ProjectionTerms(pid) => {
                 term = pid
@@ -3630,6 +3719,9 @@ fn Evaluator::resolve_projection_at(
   }
   match seg {
     PlanPathField(key) => {
+      if capture is Some(xs) {
+        xs.push(key.name)
+      }
       match self.plan_struct_like_typed(term) {
         PlanStructLikeWaiting => return ProjectionPending
         PlanStructLikeFailed(v) => return ProjectionFailed(v)
@@ -3662,22 +3754,43 @@ fn Evaluator::resolve_projection_at(
               ),
             )
           } else if rest_empty {
+            match read_frame {
+              Some(frame) => {
+                let path_names = list_path_add(read_prefix, key.name)
+                self.list_read_record(frame, path_names)
+                let skey = list_slot_key(prep.id, si)
+                frame.slot_prefixes.set(skey, read_prefix.copy())
+              }
+              None => ()
+            }
             ProjectionSlot(prep, si)
           } else {
             match self.projection_slot_term(prep, si) {
               ProjectionTerms(pid) =>
                 self.resolve_projection_from(
-                  pid, path, offset + 1,
-                  source=Some(self.make_list_owner_context(
-                    prep.slot_owner_scopes[si], prep.slot_groups[si], prep.host_binding,
-                  )),
+                  pid,
+                  path,
+                  offset + 1,
+                  source=Some(
+                    self.make_list_owner_context(
+                      prep.slot_owner_scopes[si],
+                      prep.slot_groups[si],
+                      prep.host_binding,
+                    ),
+                  ),
+                  read_frame~,
+                  read_prefix=list_path_add(read_prefix, key.name),
+                  capture~,
                 )
               other => other
             }
           }
       }
     }
-    PlanPathIndex(idx) =>
+    PlanPathIndex(idx) => {
+      if capture is Some(xs) {
+        xs.push(idx.to_string())
+      }
       match
         self.resolve_effective_list(
           term,
@@ -3697,7 +3810,14 @@ fn Evaluator::resolve_projection_at(
             if rest_empty {
               ProjectionTerms(elem)
             } else {
-              self.resolve_projection_from(elem, path, offset + 1)
+              self.resolve_projection_from(
+                elem,
+                path,
+                offset + 1,
+                read_frame~,
+                read_prefix~,
+                capture~,
+              )
             }
           }
         }
@@ -3715,6 +3835,7 @@ fn Evaluator::resolve_projection_at(
             ProjectionUnsupported
           }
       }
+    }
     PlanPathDynamic(key_plan) =>
       match self.materialize_plan_outcome(key_plan) {
         PlanPending => ProjectionPending
@@ -3730,14 +3851,28 @@ fn Evaluator::resolve_projection_at(
                   next_path[offset] = PlanPathField(
                     FieldKey::new(Regular, field_name, self.current_pkg_id),
                   )
-                  self.resolve_projection_at(term, next_path, offset)
+                  self.resolve_projection_at(
+                    term,
+                    next_path,
+                    offset,
+                    read_frame~,
+                    read_prefix~,
+                    capture~,
+                  )
                 }
                 Int(big) =>
                   match bigint_to_nonneg_int(big, 2147483647) {
                     Some(idx) => {
                       let next_path = path.copy()
                       next_path[offset] = PlanPathIndex(idx)
-                      self.resolve_projection_at(term, next_path, offset)
+                      self.resolve_projection_at(
+                        term,
+                        next_path,
+                        offset,
+                        read_frame~,
+                        read_prefix~,
+                        capture~,
+                      )
                     }
                     None =>
                       ProjectionFailed(
@@ -4037,14 +4172,26 @@ fn Evaluator::materialize_projection(
   path : Array[PlanPathSeg],
   host~ : HostBinding? = None,
 ) -> PlanOutcome {
+  let original_target = target
+  let captured = []
+  let capture = if self.list_projection_origin(target) is Some(_) {
+    Some(captured)
+  } else {
+    None
+  }
   let target = match self.resolve_constraint_head(target) {
     ConstraintHeadWaiting => return PlanPending
     ConstraintHeadFailed(v) => return PlanReady(v, self.new_scope(None))
     ConstraintHeadReady(pid) => pid
   }
-  match self.resolve_projection(target, path) {
+  let outcome = match self.resolve_projection(target, path, capture~) {
     ProjectionSlot(prep, si) => self.force_prepared_slot(prep, si)
-    ProjectionTerms(pid) => self.materialize_plan_outcome(pid, host~)
+    ProjectionTerms(pid) =>
+      match
+        self.list_resolved_projection_contrib(original_target, pid, captured) {
+        Err(v) => PlanReady(v, self.new_scope(None))
+        Ok(id) => self.materialize_plan_outcome(id, host~)
+      }
     ProjectionAbsent =>
       PlanReady(
         self.eval_bottom_failure(
@@ -4063,6 +4210,7 @@ fn Evaluator::materialize_projection(
           PlanReady(self.project_value_path(v, path), self.new_scope(None))
       }
   }
+  self.list_check_materialized_projection(original_target, captured, outcome)
 }
 
 ///|
@@ -4074,7 +4222,8 @@ fn Evaluator::normalize_meet_inner(
     return Ok(-1)
   }
   let raw_flat : Array[Int32] = []
-  match self.flatten_plan_conjunction_ids(terms, raw_flat) {
+  match
+    self.flatten_plan_conjunction_ids(terms, raw_flat, preserve_elements=true) {
     Err(v) => return Err(v)
     Ok(_) => ()
   }
@@ -4176,9 +4325,25 @@ fn Evaluator::normalize_meet_inner(
         Ok(_) => ()
       }
       match self.plan_nodes[id] {
-        PProjection(target, path) =>
-          match self.resolve_projection(target, path) {
+        PProjection(target, path) => {
+          let captured = []
+          let capture = if self.list_projection_origin(target) is Some(_) {
+            Some(captured)
+          } else {
+            None
+          }
+          match self.resolve_projection(target, path, capture~) {
             ProjectionTerms(pid) => {
+              let pid = match
+                self.list_resolved_projection_contrib(target, pid, captured) {
+                Ok(id) => id
+                Err(v) => return Err(v)
+              }
+              let pid = match
+                self.list_wrap_origin_projection(target, pid, captured) {
+                Ok(p) => p
+                Err(v) => return Err(v)
+              }
               expanded.push(pid)
               if pid != id {
                 changed = true
@@ -4187,6 +4352,16 @@ fn Evaluator::normalize_meet_inner(
             ProjectionSlot(prep, si) =>
               match self.projection_slot_term(prep, si) {
                 ProjectionTerms(pid) => {
+                  let pid = match
+                    self.list_resolved_projection_contrib(target, pid, captured) {
+                    Ok(id) => id
+                    Err(v) => return Err(v)
+                  }
+                  let pid = match
+                    self.list_wrap_origin_projection(target, pid, captured) {
+                    Ok(p) => p
+                    Err(v) => return Err(v)
+                  }
                   expanded.push(pid)
                   if pid != id {
                     changed = true
@@ -4243,6 +4418,7 @@ fn Evaluator::normalize_meet_inner(
             }
             ProjectionPending | ProjectionUnsupported => expanded.push(id)
           }
+        }
         _ => expanded.push(id)
       }
     }
@@ -6368,6 +6544,7 @@ fn Evaluator::materialize_plan_list(
     shape,
     active: Map([]),
     ready: Map([]),
+    owner_diagnostics: Map([]),
   }
   self.list_frames.push(frame)
   let result = self.force_list_contents(frame)
@@ -6382,6 +6559,97 @@ priv struct ListForceFrame {
   shape : PreparedList
   active : Map[Int32, PlanSupportFrame]
   ready : Map[Int32, Value]
+  owner_diagnostics : Map[Int32, Array[String]]
+}
+
+///|
+fn list_grounded_path(
+  paths : Array[(Int32, Array[String])],
+  occurrence : Int32,
+  path : Array[String],
+) -> Bool {
+  paths.any(fn(p) { p.0 == occurrence && list_path_eq(p.1, path) })
+}
+
+///|
+fn list_ungrounded_use(
+  groups : Array[Array[ListSourceUse]],
+  supports : Array[ListSourceUse],
+) -> ListSourceUse? {
+  let obligations : Array[ListSourceUse] = []
+  for group in groups {
+    for p in group {
+      if p.blocked {
+        obligations.push(p)
+      }
+    }
+  }
+  if obligations.is_empty() {
+    return None
+  }
+  // Every actually contributed leaf that is read by a proof is a graph node,
+  // even if its own source did not read that leaf. Otherwise x <- y <- x
+  // becomes spuriously grounded when only x initially records a blocked use.
+  let active = []
+  for group in groups {
+    for p in group {
+      active.push(p)
+    }
+  }
+  for p in supports {
+    if p.source.has_prefix("ordinary:") ||
+      active.any(fn(a) {
+        a.occurrence == p.occurrence &&
+        a.source == p.source &&
+        a.contribution == p.contribution
+      }) {
+      active.push(p)
+    }
+  }
+  let candidates = supports.filter(fn(p) {
+    !p.blocked &&
+    p.concrete &&
+    (
+      p.source.has_prefix("ordinary:") ||
+      groups.any(fn(g) {
+        g.any(fn(a) {
+          a.occurrence == p.occurrence &&
+          a.source == p.source &&
+          a.contribution == p.contribution
+        })
+      })
+    ) &&
+    !obligations.any(fn(a) {
+      a.occurrence == p.occurrence &&
+      a.source == p.source &&
+      list_path_eq(a.path, p.path)
+    })
+  })
+  let grounded : Array[(Int32, Array[String])] = []
+  let mut changed = true
+  while changed {
+    changed = false
+    for other in candidates {
+      if list_grounded_path(grounded, other.occurrence, other.path) {
+        continue
+      }
+      if other.source_reads.all(fn(dep) {
+          !active.any(fn(p) {
+            p.occurrence == other.occurrence && list_path_eq(p.path, dep)
+          }) ||
+          list_grounded_path(grounded, other.occurrence, dep)
+        }) {
+        grounded.push((other.occurrence, other.path))
+        changed = true
+      }
+    }
+  }
+  for need in obligations {
+    if !list_grounded_path(grounded, need.occurrence, need.path) {
+      return Some(need)
+    }
+  }
+  None
 }
 
 ///|
@@ -6403,10 +6671,26 @@ fn Evaluator::force_list_position(
   let support : PlanSupportFrame = { ctx_id: 0, root: i, value: [Top], }
   frame.active.set(i, support)
   self.plan_support_stack.push(support)
-  let result = self.materialize_plan_outcome(
-    frame.shape.positions[i],
-    host=frame.host,
-  )
+  let term_id = frame.shape.positions[i]
+  let uses = []
+  let supports = []
+  self.list_actual_supports.push(supports)
+  self.list_use_checks.push(uses)
+  let direct = []
+  self.list_direct_dynamic_checks.push(direct)
+  let mut result = self.materialize_plan_outcome(term_id, host=frame.host)
+  ignore(self.list_use_checks.pop())
+  ignore(self.list_actual_supports.pop())
+  ignore(self.list_direct_dynamic_checks.pop())
+  frame.owner_diagnostics.set(i, direct)
+  if result is PlanReady(v, scope) && !v.is_bottom() {
+    if list_ungrounded_use(uses, supports) is Some(need) {
+      if list_check_field_use([need.path], [need.path], span=need.rhs.span())
+        is Some(e) {
+        result = PlanReady(Bottom([e]), scope)
+      }
+    }
+  }
   ignore(self.plan_support_stack.pop())
   frame.active.remove(i)
   if result is PlanReady(v, _) && !v.is_bottom() {
@@ -6443,7 +6727,12 @@ fn Evaluator::force_list_contents(
             }
             let seg = i.to_string()
             for err in verrs {
-              errs.push(self.prefix_eval_failure_error(err, seg))
+              if frame.owner_diagnostics.get(i) is Some(keys) &&
+                keys.contains(eval_error_key(err)) {
+                errs.push(err)
+              } else {
+                errs.push(self.prefix_eval_failure_error(err, seg))
+              }
             }
           }
           _ => ()
@@ -8218,7 +8507,16 @@ fn Evaluator::expand_plan_struct_scope(
   }
   let scoped : Array[ScopedDecl] = []
   let cursor : Ref[Int32] = { val: 0, }
-  register_decls_scoped(pscope, pscope, decls, scoped, true, cursor)
+  register_decls_scoped(
+    ev=Some(self),
+    grounding=true,
+    pscope,
+    pscope,
+    decls,
+    scoped,
+    true,
+    cursor,
+  )
   while pscope.embeds.length() > 0 {
     ignore(pscope.embeds.pop())
   }
@@ -8228,6 +8526,9 @@ fn Evaluator::expand_plan_struct_scope(
       Ok(_) => ()
     }
     let fg = pscope.fields[fi]
+    if list_explicit_slot_error(pscope, fg) is Some(e) {
+      return Err(Bottom([e]))
+    }
     let key = FieldKey::new(fg.kind, fg.name, owner_pkg_id)
     let key_text = field_key_cache_key(key)
     let found = match slot_index.get(key_text) {
@@ -9644,9 +9945,25 @@ fn Evaluator::force_prepared_slot_inner(
       prep.result_scope,
     )
   }
+  let slot_key = list_slot_key(prep.id, si)
+  let dep_target = self.list_find_slot_context(slot_key)
+  match dep_target {
+    Some((frame, prefix)) => {
+      let scopes : Map[Int32, Bool] = Map([])
+      for owner_scope in prep.slot_owner_scopes {
+        scopes.set(owner_scope.id, true)
+      }
+      frame.dep_stack.push({ prefix, scopes, })
+    }
+    None => ()
+  }
   let prev_pending = self.plan_pending
   self.plan_pending = false
   let value = self.eval_field_group(prep.slot_owner_scopes[si], group, None)
+  match dep_target {
+    Some((frame, _)) => ignore(frame.dep_stack.pop())
+    None => ()
+  }
   let hit_pending = self.plan_pending
   self.plan_pending = prev_pending
   if hit_pending {
@@ -9730,6 +10047,7 @@ fn Evaluator::force_prepared_instance_inner(
       slot_pkg != self.current_pkg_id
     let prev_pending = self.plan_pending
     self.plan_pending = false
+    self.list_register_actual_group(group)
     let raw_value = if group.constraint == Optional {
       self.eval_field_rhs_for_constraint(Optional, group.name, fn() {
         self.eval_field_group(owner_scope, group, None)
@@ -10396,6 +10714,7 @@ priv struct PlanBodyScope {
   static_fields : Array[PlanBodyField]
   lets : Array[(String, @syntax.Expr)]
   binding_context : BodyBindingContext?
+  list_link : ListOccurrence?
 }
 
 ///|
@@ -10417,6 +10736,7 @@ priv struct PlanYieldGroup {
 
 ///|
 priv struct PlanActiveClosed {
+  list_uses : Array[ListSourceUse]
   mut any : Bool
   mut pending : Bool
   mut yielded : Bool
@@ -10744,6 +11064,7 @@ fn combine_contribution_shape(
 
 ///|
 priv struct SourceResult {
+  list_uses : Array[ListSourceUse]
   contributions : Array[PlanContribution]
   value_contributions : Array[PlanValueContribution]
   embed_sources : Array[PlanEmbedSourceDesc]
@@ -10764,6 +11085,7 @@ priv struct SourceResult {
 ///|
 fn pending_source_result() -> SourceResult {
   {
+    list_uses: [],
     contributions: [],
     value_contributions: [],
     embed_sources: [],
@@ -11148,11 +11470,42 @@ fn plan_body_cache_identity(desc : PlanBodyScope) -> String {
       None => parts.push("")
     }
   }
+  if desc.list_link is Some(l) {
+    parts.push(list_body_route_key(l))
+  }
   parts.push(desc.lets.length().to_string())
   for pair in desc.lets {
     parts.push(pair.0)
   }
   plan_encoded_key(parts)
+}
+
+///|
+fn list_body_route_key(link : ListOccurrence) -> String {
+  let paths = link.reads.map(fn(path) { plan_encoded_key(path) })
+  paths.sort()
+  let route = match link.route {
+    Some(r) => {
+      let deps = r.reads.map(fn(path) { plan_encoded_key(path) })
+      deps.sort()
+      plan_encoded_key([
+        r.source,
+        r.contribution,
+        r.mask_inherited.to_string(),
+        plan_encoded_key(deps),
+      ])
+    }
+    None => ""
+  }
+  plan_encoded_key([
+    "list-body",
+    link.occurrence.to_string(),
+    link.origin.to_string(),
+    plan_encoded_key(link.prefix),
+    link.track_ordinary.to_string(),
+    plan_encoded_key(paths),
+    route,
+  ])
 }
 
 ///|
@@ -11186,6 +11539,9 @@ fn plan_body_signature(desc : PlanBodyScope) -> String {
       None => plan_sig_push(buf, "")
     }
     plan_sig_push(buf, @syntax.format_expr(f.expr))
+  }
+  if desc.list_link is Some(l) {
+    plan_sig_push(buf, list_body_route_key(l))
   }
   plan_sig_push(buf, desc.lets.length().to_string())
   for pair in desc.lets {
@@ -11457,7 +11813,11 @@ fn Evaluator::get_or_create_plan_body_scope(
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
-  let sc = self.new_scope(Some(parent_scope))
+  let sc = match desc.list_link {
+    Some(link) =>
+      { ..self.new_scope(Some(parent_scope)), list_occurrence: Some(link), }
+    None => self.new_scope(Some(parent_scope))
+  }
   sc.owner_pkg_id = desc.owner_pkg
   sc.body_binding_context = desc.binding_context
   view.plan_scope_ids.set(sc.id, true)
@@ -11470,6 +11830,12 @@ fn Evaluator::get_or_create_plan_body_scope(
     sc.lets.push({ name, expr, decl_scope: sc, state: Unstarted, })
   }
   for f in desc.static_fields {
+    if desc.binding_context is Some(ctx) &&
+      ctx.is_yield_body &&
+      list_owner_consumed_field(sc, f.kind, f.name) {
+      list_bind_consumed_reference(sc, f.name, f.alias_name, f.lexical)
+      continue
+    }
     let fkey = FieldKey::new(f.kind, f.name, desc.owner_pkg)
     let (_si, group) = match
       self.ensure_plan_source_slot(view, fkey, f.constraint, sc) {
@@ -11527,6 +11893,7 @@ fn Evaluator::attach_plan_source_entry(
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
+  let entry_scope = self.list_rhs_scope(entry_scope, field_key.name, expr)
   let map_key = plan_contribution_entry_key(spec_key, contrib_key)
   match view.contribution_entries.get(map_key) {
     Some((old_si, old_ei)) =>
@@ -12592,8 +12959,14 @@ fn Evaluator::select_plan_embed_term_choices(
           }
       }
     }
-    PProjection(target, path) =>
-      match self.resolve_projection(target, path) {
+    PProjection(target, path) => {
+      let captured = []
+      let capture = if self.list_projection_origin(target) is Some(_) {
+        Some(captured)
+      } else {
+        None
+      }
+      match self.resolve_projection(target, path, capture~) {
         ProjectionTerms(pid) => {
           let picked = match
             self.select_plan_embed_term_choices(
@@ -12607,7 +12980,7 @@ fn Evaluator::select_plan_embed_term_choices(
           if picked == cur {
             Ok(cur)
           } else {
-            Ok(picked)
+            self.list_wrap_origin_projection(target, picked, captured)
           }
         }
         ProjectionSlot(prep, si) =>
@@ -12625,7 +12998,7 @@ fn Evaluator::select_plan_embed_term_choices(
               if picked == cur {
                 Ok(cur)
               } else {
-                Ok(picked)
+                self.list_wrap_origin_projection(target, picked, captured)
               }
             }
             ProjectionPending =>
@@ -12642,6 +13015,7 @@ fn Evaluator::select_plan_embed_term_choices(
           Err(bottom_err(UndefinedRef, "projected field not found"))
         ProjectionUnsupported => Ok(term)
       }
+    }
     PCloseArg(_) =>
       match self.demand_close_term(cur) {
         DemandCloseReady(pid) =>
@@ -12781,6 +13155,13 @@ fn Evaluator::resolve_plan_embed_descriptor(
   match planned_root {
     None => self.eval_embed_descriptor_fallback_value(view, base_scope, desc)
     Some(pid) => {
+      let origin = self.list_projection_origin(pid)
+      let captured = []
+      let capture = if origin is Some(_) && desc.closes.is_empty() {
+        Some(captured)
+      } else {
+        None
+      }
       let mut cur = pid
       match self.resolve_constraint_head(cur) {
         ConstraintHeadWaiting => return Ok(PlanEmbedResPending)
@@ -12840,6 +13221,9 @@ fn Evaluator::resolve_plan_embed_descriptor(
                   ),
                 )
               }
+              if capture is Some(xs) {
+                xs.push(pos.to_string())
+              }
               cur = shape.positions[pos]
               continue
             }
@@ -12886,7 +13270,7 @@ fn Evaluator::resolve_plan_embed_descriptor(
             PlanPathDynamic(kpid)
           }
         }
-        let res = self.resolve_projection(cur, [pseg])
+        let res = self.resolve_projection(cur, [pseg], capture~)
         match res {
           ProjectionTerms(pid) => cur = pid
           ProjectionSlot(prep, si) =>
@@ -12948,6 +13332,12 @@ fn Evaluator::resolve_plan_embed_descriptor(
             Ok(PlanEmbedResFailed(v))
           }
         ConstraintHeadReady(pid2) => cur = pid2
+      }
+      if capture is Some(_) && !captured.is_empty() {
+        cur = match self.list_wrap_origin_projection(pid, cur, captured) {
+          Err(v) => return Err(v)
+          Ok(id) => id
+        }
       }
       Ok(PlanEmbedResTerm(cur))
     }
@@ -14350,6 +14740,15 @@ fn Evaluator::expand_plan_source_embed_expr(
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
+  let source_link = match list_source_occurrence(pscope) {
+    Some(l) => Some(l)
+    None =>
+      match sink {
+        PlanEmbedActive(act) => list_source_occurrence(act.spec.scope)
+        _ => None
+      }
+  }
+  let pscope = self.list_explicit_scope(pscope, source_link)
   let expr_span = expr.span()
   if plan_direct_list_expr_candidate(expr) {
     match
@@ -14858,7 +15257,16 @@ fn Evaluator::expand_plan_source_struct_scope(
         Err(v) => return Err(v)
         Ok(d) => d
       }
-      register_decls_scoped(pscope, pscope, decls, scoped, true, cursor)
+      register_decls_scoped(
+        ev=Some(self),
+        grounding=true,
+        pscope,
+        pscope,
+        decls,
+        scoped,
+        true,
+        cursor,
+      )
       for di, decl in decls {
         match decl {
           Field(labels, value, attrs, span) =>
@@ -14941,6 +15349,9 @@ fn Evaluator::expand_plan_source_struct_scope(
           Ok(_) => ()
         }
         let fg = pscope.fields[fi]
+        if list_explicit_slot_error(pscope, fg) is Some(e) {
+          return Err(Bottom([e]))
+        }
         let field_key = FieldKey::new(fg.kind, fg.name, owner_pkg_id)
         let infos : Array[(Int32, @syntax.FieldConstraint)] = match
           decl_infos.get(plan_ident_kind_tag(fg.kind) + ":" + fg.name) {
@@ -15265,6 +15676,7 @@ fn Evaluator::eval_plan_source_active_body(
     static_fields,
     lets,
     binding_context: Some(body_ctx),
+    list_link: list_source_occurrence(parent_scope),
   }
   let steps = st.steps_prefix.copy()
   steps.push(PlanScopeBody(desc))
@@ -15277,6 +15689,10 @@ fn Evaluator::eval_plan_source_active_body(
   }
   body_scope.body_binding_context = Some(body_ctx)
   for f in static_fields {
+    if is_comprehension_body &&
+      list_owner_consumed_field(body_scope, f.kind, f.name) {
+      continue
+    }
     match self.budget.consume_step() {
       Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
       Ok(_) => ()
@@ -15343,6 +15759,10 @@ fn Evaluator::eval_plan_source_active_body(
               produced,
               ContributionExplicitStruct,
             )
+          }
+          if is_comprehension_body &&
+            list_skip_consumed_plain(parent_scope, first) {
+            continue
           }
           match first.label {
             Ident(name, kind, _) =>
@@ -15755,13 +16175,32 @@ fn Evaluator::eval_plan_source_active_body(
       Attribute(_) => ()
     }
     match decl {
-      Field(_, _, _, _) =>
+      Field(_, _, _, _) => {
         plan_collect_active_decl_fields(
           st.out_contribs,
           direct_c0,
           direct_fields,
         )
+        if is_comprehension_body {
+          for ci in direct_c0..<st.out_contribs.length() {
+            self.list_check_active_field_contribution(
+              body_scope,
+              st.out_contribs[ci],
+              st.closed.list_uses,
+            )
+          }
+        }
+      }
       Embed(_, _, _) => {
+        if is_comprehension_body {
+          for ci in direct_c0..<st.out_contribs.length() {
+            self.list_check_active_field_contribution(
+              body_scope,
+              st.out_contribs[ci],
+              st.closed.list_uses,
+            )
+          }
+        }
         plan_collect_active_closed_embed_fields(
           st.out_embed_sources,
           direct_e0,
@@ -15788,7 +16227,9 @@ fn Evaluator::eval_plan_source_active_body(
   if is_comprehension_body && !own_rule_indices.is_empty() {
     let rejected : Map[String, Bool] = Map([])
     for f in static_fields {
-      if f.kind != Regular || f.constraint == Optional {
+      if f.kind != Regular ||
+        f.constraint == Optional ||
+        list_owner_consumed_field(body_scope, f.kind, f.name) {
         continue
       }
       let mut allowed = false
@@ -16398,7 +16839,14 @@ fn Evaluator::expand_plan_embed_term_into_view(
   path_prefix : String,
   under_closed : Bool,
   boundary : Int32,
+  origin_passthrough~ : Bool = false,
 ) -> Result[Bool, Value] {
+  let source_link = match self.find_plan_source_spec(view, desc.spec_key) {
+    Some(spec) => list_source_occurrence(spec.scope)
+    None => None
+  }
+  let origin_passthrough = origin_passthrough ||
+    (source_link is Some(link) && self.list_exact_origin_projection(term, link))
   if view.pending {
     return Ok(false)
   }
@@ -16415,7 +16863,14 @@ fn Evaluator::expand_plan_embed_term_into_view(
     ConstraintHeadReady(pid) =>
       if pid != term {
         return self.expand_plan_embed_term_into_view(
-          view, pid, desc, participant, path_prefix, under_closed, boundary,
+          view,
+          pid,
+          desc,
+          participant,
+          path_prefix,
+          under_closed,
+          boundary,
+          origin_passthrough~,
         )
       } else {
         self.plan_unwrap_bindings(term)
@@ -16424,10 +16879,20 @@ fn Evaluator::expand_plan_embed_term_into_view(
   match self.plan_nodes[t] {
     PStruct(node) => {
       let sink = PlanEmbedView({ view, participant, boundary, })
+      let parent_scope = match source_link {
+        Some(link) if !link.prefix.is_empty() && !origin_passthrough => {
+          let parent = match node.parent_scope {
+            Some(sc) => sc
+            None => self.new_scope(None)
+          }
+          Some(self.list_explicit_scope(parent, source_link))
+        }
+        _ => node.parent_scope
+      }
       match
         self.expand_plan_source_struct_scope(
           sink,
-          node.parent_scope,
+          parent_scope,
           node.decls,
           node.owner_pkg_id,
           under_closed,
@@ -16459,6 +16924,7 @@ fn Evaluator::expand_plan_embed_term_into_view(
             plan_encoded_key([path_prefix, "c", i.to_string()]),
             under_closed,
             boundary,
+            origin_passthrough~,
           ) {
           Err(v) => return Err(v)
           Ok(flag) => if flag { closed_any = true }
@@ -16485,6 +16951,7 @@ fn Evaluator::expand_plan_embed_term_into_view(
           plan_encoded_key([path_prefix, "cl"]),
           true,
           boundary,
+          origin_passthrough~,
         ) {
         Err(v) => Err(v)
         Ok(_) => Ok(true)
@@ -16509,6 +16976,7 @@ fn Evaluator::expand_plan_embed_term_into_view(
           plan_encoded_key([path_prefix, "scl"]),
           under_closed,
           boundary,
+          origin_passthrough~,
         ) {
         Err(v) => Err(v)
         Ok(_) => Ok(true)
@@ -16533,20 +17001,59 @@ fn Evaluator::expand_plan_embed_term_into_view(
       }
     PBinding(inner, _) =>
       self.expand_plan_embed_term_into_view(
-        view, inner, desc, participant, path_prefix, under_closed, boundary,
+        view,
+        inner,
+        desc,
+        participant,
+        path_prefix,
+        under_closed,
+        boundary,
+        origin_passthrough~,
       )
-    PProjection(target, path) =>
-      match self.resolve_projection(target, path) {
-        ProjectionTerms(pid) =>
+    PProjection(target, path) => {
+      let captured = []
+      let capture = if self.list_projection_origin(target) is Some(_) {
+        Some(captured)
+      } else {
+        None
+      }
+      match self.resolve_projection(target, path, capture~) {
+        ProjectionTerms(pid) => {
+          let pid = match
+            self.list_wrap_origin_projection(target, pid, captured) {
+            Ok(p) => p
+            Err(v) => return Err(v)
+          }
           self.expand_plan_embed_term_into_view(
-            view, pid, desc, participant, path_prefix, under_closed, boundary,
+            view,
+            pid,
+            desc,
+            participant,
+            path_prefix,
+            under_closed,
+            boundary,
+            origin_passthrough~,
           )
+        }
         ProjectionSlot(prep, si) =>
           match self.projection_slot_term(prep, si) {
-            ProjectionTerms(pid) =>
+            ProjectionTerms(pid) => {
+              let pid = match
+                self.list_wrap_origin_projection(target, pid, captured) {
+                Ok(p) => p
+                Err(v) => return Err(v)
+              }
               self.expand_plan_embed_term_into_view(
-                view, pid, desc, participant, path_prefix, under_closed, boundary,
+                view,
+                pid,
+                desc,
+                participant,
+                path_prefix,
+                under_closed,
+                boundary,
+                origin_passthrough~,
               )
+            }
             ProjectionPending => {
               view.pending = true
               Ok(false)
@@ -16565,11 +17072,19 @@ fn Evaluator::expand_plan_embed_term_into_view(
           Err(bottom_err(UndefinedRef, "projected field not found"))
         ProjectionUnsupported => Ok(false)
       }
+    }
     PCloseArg(_) =>
       match self.demand_close_term(t) {
         DemandCloseReady(pid) =>
           self.expand_plan_embed_term_into_view(
-            view, pid, desc, participant, path_prefix, under_closed, boundary,
+            view,
+            pid,
+            desc,
+            participant,
+            path_prefix,
+            under_closed,
+            boundary,
+            origin_passthrough~,
           )
         DemandCloseWaiting => {
           view.pending = true
@@ -16596,6 +17111,7 @@ fn Evaluator::expand_plan_embed_term_into_view(
             plan_encoded_key([path_prefix, "h", i.to_string()]),
             under_closed,
             boundary,
+            origin_passthrough~,
           ) {
           Err(v) => {
             failure = Some(v)
@@ -16698,6 +17214,8 @@ fn Evaluator::inject_plan_embed_descriptor(
         Err(v) => Err(v)
         Ok(PlanEmbedAnalyzeStruct(_)) => {
           let expand_term = self.strip_plan_embed_final_close(term, desc)
+          let passthrough = list_source_occurrence(spec.scope) is Some(link) &&
+            self.list_exact_origin_projection(term, link)
           match
             self.expand_plan_embed_term_into_view(
               view,
@@ -16707,6 +17225,7 @@ fn Evaluator::inject_plan_embed_descriptor(
               path_prefix,
               desc.under_closed,
               spec.boundary,
+              origin_passthrough=passthrough,
             ) {
             Err(v) => Err(v)
             Ok(_) => Ok(EmbedInjected)
@@ -16814,6 +17333,24 @@ fn Evaluator::inject_plan_previous_results(
               self.rebuild_plan_contribution_scope(view, base_scope, c.steps) {
               Err(v) => return Err(v)
               Ok(sc) => sc
+            }
+            let mut entry_scope = entry_scope
+            if list_source_occurrence(entry_scope) is Some(link) {
+              for proof in res.list_uses {
+                if c.source_key == proof.contribution {
+                  let route : ListContributionRoute = {
+                    source: c.spec_key,
+                    contribution: c.source_key,
+                    reads: proof.source_reads,
+                    mask_inherited: !c.dynamic_key,
+                  }
+                  entry_scope = {
+                    ..self.new_scope(Some(entry_scope)),
+                    list_occurrence: Some({ ..link, route: Some(route), }),
+                  }
+                  break
+                }
+              }
             }
             let field_key = FieldKey::new(c.kind, c.name, c.owner_pkg)
             let contrib_origin : SlotContributionOrigin = if c.dynamic_key {
@@ -17113,6 +17650,7 @@ fn Evaluator::eval_plan_source_spec_inner(
   spec : SourceSpec,
 ) -> Result[SourceResult, Value] {
   let res : SourceResult = {
+    list_uses: [],
     contributions: [],
     value_contributions: [],
     embed_sources: [],
@@ -17167,6 +17705,27 @@ fn Evaluator::eval_plan_source_spec_inner(
             dynamic_key: true,
             pattern_generated: false,
           })
+          if list_source_occurrence(spec.scope) is Some(link) {
+            let additions = []
+            list_expr_additions(
+              Some(spec.scope),
+              rhs,
+              list_path_add(link.prefix, dyn_name),
+              additions,
+              0,
+            )
+            if list_check_field_use(link.reads, additions, span~) is Some(err) {
+              // Existing direct-label diagnostics are rooted at the owning
+              // list; a nested resolved path belongs to the element.
+              if link.prefix.is_empty() &&
+                list_path_contains(link.reads, [dyn_name]) &&
+                list_path_contains(additions, [dyn_name]) &&
+                self.list_direct_dynamic_checks.last() is Some(keys) {
+                keys.push(eval_error_key(err))
+              }
+              return Err(Bottom([err]))
+            }
+          }
           res.writes.push(dyn_name)
           res.shape = ContributionExplicitStruct
           Ok(res)
@@ -17218,6 +17777,7 @@ fn Evaluator::eval_plan_source_spec_inner(
     }
     PlanSourceProjection(expr) => {
       let closed : PlanActiveClosed = {
+        list_uses: res.list_uses,
         any: false,
         pending: false,
         yielded: false,
@@ -17284,6 +17844,7 @@ fn Evaluator::eval_plan_source_spec_inner(
       plan_comp_clause_reads(clauses, res.reads)
       plan_comp_potential_writes(body, res.writes)
       let closed : PlanActiveClosed = {
+        list_uses: res.list_uses,
         any: false,
         pending: false,
         yielded: false,
@@ -17355,6 +17916,77 @@ fn Evaluator::eval_plan_source_comp_clauses(
   group_id~ : String = "",
   parent_yield~ : String? = None,
 ) -> Result[ContributionShape, Value] {
+  let read_source = self.list_enter_source(cur_scope, idx)
+  let result = self.eval_list_source_clauses_inner(
+    view,
+    spec,
+    cur_scope,
+    clauses,
+    idx,
+    body,
+    path_key,
+    steps,
+    out_contribs,
+    out_value_contribs,
+    out_embed_sources,
+    out_embed_lists,
+    out_patterns,
+    out_raw,
+    out_errors,
+    out_writes,
+    out_embed_values,
+    closed,
+    self_allowed~,
+    group_id~,
+    parent_yield~,
+  )
+  if read_source is Some(frame) {
+    ignore(self.list_read_frames.pop())
+    // A source's own dependency can be observed after an earlier yield
+    // (e.g. a later iteration produced no fields). Preserve every actual
+    // yield and make its source-level dependency order-independent.
+    if result is Ok(_) {
+      for item in closed.list_uses {
+        if item.source == spec.key {
+          item.source_reads = frame.reads.copy()
+          if list_path_contains(frame.reads, item.path) {
+            item.blocked = true
+          }
+        }
+      }
+    }
+    if result is Ok(_) && frame.violation is Some(err) {
+      return Err(Bottom([err]))
+    }
+  }
+  result
+}
+
+///|
+fn Evaluator::eval_list_source_clauses_inner(
+  self : Evaluator,
+  view : PlanSourceView,
+  spec : SourceSpec,
+  cur_scope : Scope,
+  clauses : Array[@syntax.Clause],
+  idx : Int32,
+  body : Array[@syntax.Decl],
+  path_key : String,
+  steps : Array[PlanScopeStep],
+  out_contribs : Array[PlanContribution],
+  out_value_contribs : Array[PlanValueContribution],
+  out_embed_sources : Array[PlanEmbedSourceDesc],
+  out_embed_lists : Array[PlanEmbedListDesc],
+  out_patterns : Array[PatternConstraint],
+  out_raw : Array[RawPattern],
+  out_errors : Array[CueError],
+  out_writes : Array[String],
+  out_embed_values : Array[Value],
+  closed : PlanActiveClosed,
+  self_allowed~ : Map[String, Bool]? = None,
+  group_id~ : String = "",
+  parent_yield~ : String? = None,
+) -> Result[ContributionShape, Value] {
   match self.budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
@@ -17362,9 +17994,23 @@ fn Evaluator::eval_plan_source_comp_clauses(
   if idx < clauses.length() {
     match clauses[idx] {
       If(cond, span) => {
+        let frame_opt = if self.list_read_frames.length() > 0 {
+          Some(self.list_read_frames[self.list_read_frames.length() - 1])
+        } else {
+          None
+        }
+        let previous = frame_opt is Some(active) && active.recording
+        match frame_opt {
+          Some(f) => f.recording = true
+          None => ()
+        }
         let cv = self.resolve_for_op(
           self.eval_expr_in_scope_with_use(cur_scope, cond, ConditionOperand),
         )
+        match frame_opt {
+          Some(f) => f.recording = previous
+          None => ()
+        }
         match cv {
           Bottom(errs) if has_resource_limit_error(errs) =>
             return Err(Bottom(errs))
@@ -17977,8 +18623,9 @@ fn Evaluator::eval_plan_source_comp_clauses(
       }
     }
   } else {
-    closed.yielded = true
     let body_key = plan_encoded_key([path_key, "body"])
+    self.list_check_struct_comp_body_decls(cur_scope, body, planned_fields=true)
+    closed.yielded = true
     let active_state : PlanEmbedActiveState = {
       view,
       spec,
@@ -20846,6 +21493,21 @@ fn Evaluator::solve_plan_sources(
             "cyclic reference: conditional embeds remained pending",
           ),
         )
+      }
+      if self.list_use_checks.last() is Some(checks) {
+        let settled = []
+        for spec in final_view.sources {
+          if state_results.get(spec.key) is Some(r) &&
+            !r.pending &&
+            !r.zero_yield {
+            for item in r.list_uses {
+              settled.push(item)
+            }
+          }
+        }
+        if !settled.is_empty() {
+          checks.push(settled)
+        }
       }
       let pats : Array[PatternConstraint] = []
       let raws : Array[RawPattern] = []
@@ -26023,7 +26685,11 @@ fn Evaluator::resolve_body_binding_identity(
         }
       None => ()
     }
-    if kind == Regular && sc.element_terms.get(name) is Some(_) {
+    if kind == Regular &&
+      (
+        sc.element_terms.contains(name) ||
+        sc.list_consumed_bindings.contains(name)
+      ) {
       return Ok(OrdinaryFieldBinding)
     }
     if kind == Regular {
@@ -27209,7 +27875,7 @@ fn Evaluator::compute_body_field_decisions(
     sc.body_binding_context = Some(ctx)
     let scoped : Array[ScopedDecl] = []
     let cursor : Ref[Int32] = { val: 0, }
-    register_decls_scoped(sc, sc, decls, scoped, true, cursor)
+    register_decls_scoped(ev=Some(self), sc, sc, decls, scoped, true, cursor)
     analysis.evidence_scope = Some(sc)
   }
   for di, decl in decls {
@@ -28688,7 +29354,7 @@ fn Evaluator::query_struct_target_fallback(
   let sc = self.new_scope(Some(eval_scope))
   let scoped : Array[ScopedDecl] = []
   let cursor : Ref[Int32] = { val: 0, }
-  register_decls_scoped(sc, sc, decls, scoped, true, cursor)
+  register_decls_scoped(ev=Some(self), sc, sc, decls, scoped, true, cursor)
   let group = match find_field_group(sc, first_key.kind, first_key.name) {
     Some(g) => g
     None => {
@@ -30230,4 +30896,933 @@ fn Evaluator::resolve_owned_iteration_input(
       }
     Ok(_) => Ok(NotOwnedIteration)
   }
+}
+
+///|
+fn list_check_field_use(
+  reads : Array[Array[String]],
+  additions : Array[Array[String]],
+  span? : @syntax.Span,
+) -> CueError? {
+  for path in additions {
+    if !path.is_empty() && list_path_contains(reads, path) {
+      let leaf = path[path.length() - 1]
+      return Some(
+        CueError::new(
+          ValueConflict,
+          "cannot add field " + leaf + ": was already used",
+          span?,
+        ),
+      )
+    }
+  }
+  None
+}
+
+///|
+/// Traverse occurrences, not a table indexed by label. A conjunction or
+/// embedded struct can supply several independent RHSs at the same path.
+fn list_expr_additions(
+  scope : Scope?,
+  expr : @syntax.Expr,
+  prefix : Array[String],
+  out : Array[Array[String]],
+  depth : Int32,
+) -> Unit {
+  if depth > 64 {
+    return
+  }
+  match unwrap_plan_parens(expr) {
+    Struct(decls, _) =>
+      list_decl_additions(scope, decls, prefix, out, depth + 1)
+    Binary(And, a, b, _) => {
+      list_expr_additions(scope, a, prefix, out, depth + 1)
+      list_expr_additions(scope, b, prefix, out, depth + 1)
+    }
+    Selector(base, Ident(key, Regular), _)
+    | Selector(base, StringLit(key), _)
+    | Index(base, String(key, _), _) => {
+      // Take only the selected subtree of the contributed occurrence.
+      // An element alias yields no added paths; never convert a pass-through
+      // projection on that alias to a write on the containing field.
+      let parts = []
+      list_expr_additions(scope, base, [], parts, depth + 1)
+      let mut found = false
+      for path in parts {
+        if path.length() > 0 && path[0] == key {
+          let sub = prefix.copy()
+          for i in 1..<path.length() {
+            sub.push(path[i])
+          }
+          out.push(sub)
+          found = true
+        }
+      }
+      if !found && !prefix.is_empty() {
+        out.push(prefix)
+      }
+    }
+    Ident(name, kind, _) => {
+      let mut cur = scope
+      while cur is Some(sc) {
+        if sc.element_terms.contains(name) {
+          return
+        }
+        if kind == Regular {
+          for binding in sc.lets {
+            if binding.name == name {
+              list_expr_additions(
+                Some(binding.decl_scope),
+                binding.expr,
+                prefix,
+                out,
+                depth + 1,
+              )
+              return
+            }
+          }
+        }
+        if find_field_group(sc, kind, name) is Some(group) {
+          for entry in group.entries {
+            match entry.payload {
+              FieldExpr(rhs) =>
+                list_expr_additions(
+                  Some(entry.scope),
+                  rhs,
+                  prefix,
+                  out,
+                  depth + 1,
+                )
+              FieldValue(Struct(v), _, _) =>
+                list_value_struct_contribs(v, prefix, out, depth + 1)
+              _ => out.push(prefix)
+            }
+          }
+          return
+        }
+        cur = sc.parent
+      }
+      out.push(prefix)
+    }
+    _ => out.push(prefix)
+  }
+}
+
+///|
+fn list_decl_additions(
+  scope : Scope?,
+  decls : Array[@syntax.Decl],
+  prefix : Array[String],
+  out : Array[Array[String]],
+  depth : Int32,
+) -> Unit {
+  for decl in decls {
+    match decl {
+      Field(labels, value, attrs, span) if !labels.is_empty() => {
+        let (label, rhs) = desugar_chained_field(labels, value, attrs, span)
+        match label.label {
+          Ident(name, Regular, _) | StringLit(name, _) =>
+            list_expr_additions(
+              scope,
+              rhs,
+              list_path_add(prefix, name),
+              out,
+              depth,
+            )
+          _ => () // Dynamic keys are checked at their resolved contribution.
+        }
+      }
+      Embed(expr, _, _) => list_expr_additions(scope, expr, prefix, out, depth)
+      _ => () // A comprehension contributes only on an actual yield.
+    }
+  }
+}
+
+///|
+fn list_value_struct_contribs(
+  sv : StructValue,
+  prefix : Array[String],
+  out : Array[Array[String]],
+  depth : Int32,
+) -> Unit {
+  if depth > 64 {
+    return
+  }
+  for f in sv.fields {
+    if f.kind == Regular {
+      let np = list_path_add(prefix, f.name)
+      match f.value {
+        Struct(s2) => {
+          let nested : Array[Array[String]] = []
+          list_value_struct_contribs(s2, np, nested, depth + 1)
+          if nested.is_empty() {
+            out.push(np)
+          } else {
+            for p in nested {
+              out.push(p)
+            }
+          }
+        }
+        _ => out.push(np)
+      }
+    }
+  }
+}
+
+///|
+fn Evaluator::collect_list_term_contribs(
+  self : Evaluator,
+  pid : Int32,
+  skip : Map[Int32, Bool],
+  prefix : Array[String],
+  out : Array[Array[String]],
+  depth : Int32,
+) -> Unit {
+  if depth > 64 {
+    return
+  }
+  if skip.contains(pid) {
+    return
+  }
+  match self.plan_nodes[pid] {
+    PConjunction(ids) =>
+      for id in ids {
+        self.collect_list_term_contribs(id, skip, prefix, out, depth + 1)
+      }
+    PBinding(inner, _) | PClosed(inner, _) | PShallowClosed(inner, _) =>
+      self.collect_list_term_contribs(inner, skip, prefix, out, depth + 1)
+    PStruct(node) =>
+      list_decl_additions(node.parent_scope, node.decls, prefix, out, depth + 1)
+    PValue(Struct(sv), _, _) =>
+      list_value_struct_contribs(sv, prefix, out, depth + 1)
+    PValue(_, _, _) => ()
+    _ => ()
+  }
+}
+
+///|
+fn Evaluator::list_check_body_contribs(
+  self : Evaluator,
+  term : Int32,
+  body_expr : @syntax.Expr,
+) -> Unit {
+  let n = self.list_read_frames.length()
+  if n == 0 {
+    return
+  }
+  let frame = self.list_read_frames[n - 1]
+  if frame.reads.is_empty() {
+    return
+  }
+  let contribs : Array[Array[String]] = []
+  self.collect_list_term_contribs(term, frame.origin_parts, [], contribs, 0)
+  if frame.violation is None {
+    frame.violation = list_check_field_use(
+      frame.reads,
+      contribs,
+      span=body_expr.span(),
+    )
+  }
+}
+
+///|
+fn list_source_occurrence(scope : Scope) -> ListOccurrence? {
+  let mut current = Some(scope)
+  while current is Some(sc) {
+    if sc.list_occurrence is Some(link) {
+      return Some(link)
+    }
+    current = sc.parent
+  }
+  None
+}
+
+///|
+/// Each actual source evaluation gets its own mutable read set. No reads
+/// are stored on a shared plan or on an evaluated list position.
+fn Evaluator::list_enter_source(
+  self : Evaluator,
+  scope : Scope,
+  idx : Int32,
+) -> ListReadFrame? {
+  guard idx == 0 && list_source_occurrence(scope) is Some(link) else {
+    return None
+  }
+  let frame : ListReadFrame = {
+    origin_plan: link.origin,
+    origin_parts: link.parts,
+    reads: [],
+    slot_prefixes: Map([]),
+    recording: false,
+    dep_stack: [],
+    violation: None,
+  }
+  self.list_read_frames.push(frame)
+  Some(frame)
+}
+
+///|
+fn list_expr_nested_dynamic(expr : @syntax.Expr) -> Bool {
+  match unwrap_plan_parens(expr) {
+    Struct(ds, _) =>
+      ds.any(fn(d) {
+        match d {
+          Field(ls, rhs, _, _) =>
+            ls.any(fn(l) {
+              l.label is DynamicExpr(_, _) || l.label is DynamicInterp(_, _)
+            }) ||
+            list_expr_nested_dynamic(rhs)
+          Embed(e, _, _) => list_expr_nested_dynamic(e)
+          Comprehension(_, _, _) => true
+          _ => false
+        }
+      })
+    Binary(And, a, b, _) =>
+      list_expr_nested_dynamic(a) || list_expr_nested_dynamic(b)
+    Ident(_, _, _) | Selector(_, _, _) | Index(_, _, _) => true
+    _ => false
+  }
+}
+
+///|
+fn list_decls_deferred(ds : Array[@syntax.Decl]) -> Bool {
+  ds.any(fn(d) {
+    match d {
+      Comprehension(_, _, _) => true
+      Field(ls, rhs, _, _) =>
+        ls.any(fn(l) {
+          l.label is DynamicExpr(_, _) || l.label is DynamicInterp(_, _)
+        }) ||
+        list_expr_nested_dynamic(rhs)
+      Embed(e, _, _) => list_expr_nested_dynamic(e)
+      _ => false
+    }
+  })
+}
+
+///|
+fn list_mask_plain_field(scope : Scope, name : String) -> Bool {
+  guard scope.list_occurrence is Some(link) &&
+    link.route is Some(route) &&
+    route.mask_inherited else {
+    return false
+  }
+  list_path_contains(link.reads, list_path_add(link.prefix, name))
+}
+
+///|
+fn Evaluator::list_register_actual_group(
+  self : Evaluator,
+  group : FieldGroup,
+) -> Unit {
+  guard self.list_actual_supports.last() is Some(actual) else { return }
+  if self.host_frames.last() is Some(host) &&
+    host.env is Some(env) &&
+    env.phase == HostCollecting {
+    return
+  }
+  for entry in group.entries {
+    if entry.scope.list_support_use is Some(proof) {
+      actual.push(proof)
+    }
+  }
+}
+
+///|
+fn Evaluator::list_rhs_scope(
+  self : Evaluator,
+  scope : Scope,
+  name : String,
+  rhs : @syntax.Expr,
+  grounding~ : Bool = false,
+) -> Scope {
+  guard scope.list_occurrence is Some(link) else { return scope }
+  let prefix = list_path_add(link.prefix, name)
+  let route = match link.route {
+    Some(r) =>
+      // Only the current actual RHS's direct literal carries the lexical
+      // plain-declaration chain. Parentheses unwrap without introducing a
+      // participant. A referenced/composed structural RHS enters explicit
+      // mode; a later actual comprehension can establish its own admission.
+      Some({
+        ..r,
+        mask_inherited: r.mask_inherited &&
+        unwrap_plan_parens(rhs) is Struct(_, _),
+      })
+    None =>
+      if grounding &&
+        link.track_ordinary &&
+        !self.list_actual_supports.is_empty() {
+        let key = "ordinary:" +
+          plan_encoded_key([
+            scope.id.to_string(),
+            name,
+            rhs.span().start.offset.to_string(),
+          ])
+        Some({
+          source: key,
+          contribution: key,
+          reads: link.reads,
+          mask_inherited: false,
+        })
+      } else {
+        None
+      }
+  }
+  let proof = match route {
+    Some(r) =>
+      Some({
+        occurrence: link.occurrence,
+        source: r.source,
+        contribution: r.contribution,
+        path: prefix,
+        rhs,
+        blocked: list_path_contains(r.reads, prefix),
+        concrete: false,
+        source_reads: r.reads,
+      })
+    None => None
+  }
+  if route is None &&
+    !(list_expr_nested_dynamic(rhs) &&
+    link.reads.any(fn(path) { list_path_strict_prefix(prefix, path) })) {
+    return scope
+  }
+  {
+    ..self.new_scope(Some(scope)),
+    list_occurrence: Some({ ..link, prefix, route, }),
+    list_support_use: proof,
+  }
+}
+
+///|
+fn list_has_nested_grounding_expr(expr : @syntax.Expr, depth : Int32) -> Bool {
+  if depth > 64 {
+    return false
+  }
+  match unwrap_plan_parens(expr) {
+    Struct(ds, _) => list_has_nested_grounding_decls(ds, depth + 1)
+    Binary(And, a, b, _) =>
+      list_has_nested_grounding_expr(a, depth + 1) ||
+      list_has_nested_grounding_expr(b, depth + 1)
+    _ => false
+  }
+}
+
+///|
+fn list_has_nested_grounding_decls(
+  ds : Array[@syntax.Decl],
+  depth : Int32,
+) -> Bool {
+  if depth > 64 {
+    return false
+  }
+  ds.any(fn(d) {
+    match d {
+      Comprehension(_, _, _) => true
+      Field(_, rhs, _, _) | Embed(rhs, _, _) =>
+        list_has_nested_grounding_expr(rhs, depth + 1)
+      _ => false
+    }
+  })
+}
+
+///|
+fn Evaluator::list_has_grounding_source(
+  self : Evaluator,
+  term : Int32,
+  skip : Map[Int32, Bool],
+  depth~ : Int32 = 0,
+) -> Bool {
+  if depth > 64 || skip.contains(term) {
+    return false
+  }
+  match self.plan_nodes[term] {
+    PStruct(node) => list_has_nested_grounding_decls(node.decls, depth)
+    PConjunction(ids) =>
+      ids.any(fn(id) {
+        self.list_has_grounding_source(id, skip, depth=depth + 1)
+      })
+    PBinding(id, _) | PClosed(id, _) | PShallowClosed(id, _) =>
+      self.list_has_grounding_source(id, skip, depth=depth + 1)
+    _ => false
+  }
+}
+
+///|
+/// A distinct lexical parent per yielded source travels with the struct
+/// through conjunction flattening, index selection, slices and caching.
+fn list_path_strict_prefix(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() >= b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn Evaluator::list_link_rhs_term(
+  self : Evaluator,
+  term : Int32,
+  scope : Scope,
+) -> Result[Int32, Value] {
+  guard scope.list_occurrence is Some(link) &&
+    !link.prefix.is_empty() &&
+    (
+      link.route is Some(_) ||
+      link.reads.any(fn(path) { list_path_strict_prefix(link.prefix, path) })
+    ) else {
+    return Ok(term)
+  }
+  self.list_link_term(term, link)
+}
+
+///|
+fn Evaluator::list_check_materialized_projection(
+  self : Evaluator,
+  target : Int32,
+  captured : Array[String],
+  outcome : PlanOutcome,
+) -> PlanOutcome {
+  guard self.list_projection_contribs.get(target) is Some(link) &&
+    !self.list_projection_same_origin_path(target, captured, link) else {
+    return outcome
+  }
+  if outcome is PlanReady(Struct(sv), scope) {
+    let paths = []
+    list_value_struct_contribs(sv, link.prefix, paths, 0)
+    if list_check_field_use(link.reads, paths) is Some(err) {
+      return PlanReady(Bottom([err]), scope)
+    }
+  }
+  outcome
+}
+
+///|
+fn Evaluator::list_projection_same_origin_path(
+  self : Evaluator,
+  target : Int32,
+  suffix : Array[String],
+  link : ListOccurrence,
+) -> Bool {
+  guard self.list_projection_origin(target) is Some((binding, prefix)) &&
+    link.parts.contains(binding) &&
+    !suffix.is_empty() else {
+    return false
+  }
+  let selected = prefix.copy()
+  for seg in suffix {
+    selected.push(seg)
+  }
+  list_path_eq(link.prefix, selected)
+}
+
+///|
+fn Evaluator::list_resolved_projection_contrib(
+  self : Evaluator,
+  target : Int32,
+  pid : Int32,
+  captured : Array[String],
+) -> Result[Int32, Value] {
+  guard self.list_projection_contribs.get(target) is Some(link) else {
+    return Ok(pid)
+  }
+  if self.list_projection_same_origin_path(target, captured, link) {
+    return Ok(pid)
+  }
+  let additions = []
+  self.collect_list_term_contribs(pid, link.parts, link.prefix, additions, 0)
+  if list_check_field_use(link.reads, additions) is Some(e) {
+    return Err(Bottom([e]))
+  }
+  self.list_link_term(pid, link)
+}
+
+///|
+fn Evaluator::list_yield_term(
+  self : Evaluator,
+  term : Int32,
+) -> Result[Int32, Value] {
+  guard self.list_read_frames.last() is Some(frame) else { return Ok(term) }
+  let occurrence = self.next_list_occurrence
+  self.next_list_occurrence += 1
+  let link : ListOccurrence = {
+    occurrence,
+    prefix: [],
+    route: None,
+    track_ordinary: self.list_has_grounding_source(term, frame.origin_parts),
+    origin: frame.origin_plan,
+    parts: frame.origin_parts,
+    reads: frame.reads.copy(),
+  }
+  self.list_link_term(term, link)
+}
+
+///|
+fn Evaluator::list_projection_origin(
+  self : Evaluator,
+  target : Int32,
+) -> (Int32, Array[String])? {
+  let mut cur = target
+  for _ in 0..<self.budget.limits().max_depth {
+    if self.list_origin_projection_ids.get(cur) is Some(mark) {
+      return Some(mark)
+    }
+    if self.list_element_binding_ids.contains(cur) {
+      return Some((cur, []))
+    }
+    match self.plan_nodes[cur] {
+      PBinding(inner, _) => cur = inner
+      _ => break
+    }
+  }
+  None
+}
+
+///|
+fn Evaluator::list_wrap_origin_projection(
+  self : Evaluator,
+  target : Int32,
+  pid : Int32,
+  suffix : Array[String],
+) -> Result[Int32, Value] {
+  guard !suffix.is_empty() &&
+    self.list_projection_origin(target) is Some((origin, prefix)) else {
+    return Ok(pid)
+  }
+  let path = prefix.copy()
+  for seg in suffix {
+    path.push(seg)
+  }
+  let key = "list-origin-projection:" + self.plan_nodes.length().to_string()
+  match self.alloc_plan(PBinding(pid, key)) {
+    Err(v) => Err(v)
+    Ok(id) => {
+      self.list_origin_projection_ids.set(id, (origin, path))
+      Ok(id)
+    }
+  }
+}
+
+///|
+fn Evaluator::list_exact_origin_projection(
+  self : Evaluator,
+  term : Int32,
+  link : ListOccurrence,
+) -> Bool {
+  self.list_projection_origin(term) is Some((binding, path)) &&
+  link.parts.contains(binding) &&
+  list_path_eq(path, link.prefix)
+}
+
+///|
+fn list_explicit_occurrence(link : ListOccurrence) -> ListOccurrence {
+  match link.route {
+    Some(r) => { ..link, route: Some({ ..r, mask_inherited: false, }), }
+    None =>
+      if link.prefix.is_empty() {
+        link
+      } else {
+        let key = "explicit:" + link.occurrence.to_string()
+        {
+          ..link,
+          route: Some({
+            source: key,
+            contribution: key,
+            reads: link.reads,
+            mask_inherited: false,
+          }),
+        }
+      }
+  }
+}
+
+///|
+fn Evaluator::list_explicit_scope(
+  self : Evaluator,
+  scope : Scope,
+  link : ListOccurrence?,
+) -> Scope {
+  guard link is Some(l) else { return scope }
+  guard !l.prefix.is_empty() else { return scope }
+  let next = list_explicit_occurrence(l)
+  if scope.list_occurrence is Some(existing) &&
+    list_body_route_key(existing) == list_body_route_key(next) {
+    return scope
+  }
+  { ..self.new_scope(Some(scope)), list_occurrence: Some(next), }
+}
+
+///|
+fn list_explicit_slot_error(scope : Scope, group : FieldGroup) -> CueError? {
+  guard scope.list_occurrence is Some(link) &&
+    link.route is Some(r) &&
+    !r.mask_inherited &&
+    group.kind == Regular &&
+    !group.entries.is_empty() else {
+    return None
+  }
+  let path = list_path_add(link.prefix, group.name)
+  let span = match group.entries[0].payload {
+    FieldExpr(e) => Some(e.span())
+    _ => None
+  }
+  list_check_field_use(link.reads, [path], span?)
+}
+
+///|
+fn Evaluator::list_link_term(
+  self : Evaluator,
+  term : Int32,
+  link : ListOccurrence,
+) -> Result[Int32, Value] {
+  if link.parts.contains(term) || self.list_exact_origin_projection(term, link) {
+    return Ok(term)
+  }
+  match self.plan_nodes[term] {
+    PProjection(target, path) => {
+      // The projection's own target binding gives its new RHS occurrence a
+      // unique, immutable identity even if the referenced plan is shared.
+      guard !link.prefix.is_empty() else { return Ok(term) }
+      // An origin binding is not enough to identify a passthrough: v.other
+      // projected into meta is a distinct addition even if equal-valued.
+      // Resolve the actual full path before the exclusion decision.
+      let key = "list-contribution:" + self.plan_nodes.length().to_string()
+      let binding = match self.alloc_plan(PBinding(target, key)) {
+        Ok(id) => id
+        Err(v) => return Err(v)
+      }
+      self.list_projection_contribs.set(binding, link)
+      self.alloc_plan(PProjection(binding, path))
+    }
+    PStruct(node) => {
+      let deferred = list_decls_deferred(node.decls)
+      guard deferred || link.track_ordinary || link.route is Some(_) else {
+        return Ok(term)
+      }
+      let parent : Scope = {
+        ..self.new_scope(node.parent_scope),
+        list_occurrence: Some(link),
+      }
+      self.alloc_plan(PStruct({ ..node, parent_scope: Some(parent), }))
+    }
+    PConjunction(ids) => {
+      let next = ids.copy()
+      let mut changed = false
+      let link = if link.route is Some(_) && !link.prefix.is_empty() {
+        list_explicit_occurrence(link)
+      } else {
+        link
+      }
+      for i, id in ids {
+        match self.list_link_term(id, link) {
+          Err(v) => return Err(v)
+          Ok(child) => {
+            next[i] = child
+            if child != id {
+              changed = true
+            }
+          }
+        }
+      }
+      if changed {
+        self.alloc_conjunction(next)
+      } else {
+        Ok(term)
+      }
+    }
+    PBinding(inner, _) | PClosed(inner, _) | PShallowClosed(inner, _) =>
+      match
+        self.list_link_term(
+          inner,
+          if link.route is Some(_) && !link.prefix.is_empty() {
+            list_explicit_occurrence(link)
+          } else {
+            link
+          },
+        ) {
+        Err(v) => Err(v)
+        Ok(child) if child == inner => Ok(term)
+        Ok(child) =>
+          match self.plan_nodes[term] {
+            PBinding(_, key) => self.alloc_plan(PBinding(child, key))
+            PClosed(_, names) => self.alloc_closed(child, names)
+            PShallowClosed(_, names) =>
+              self.alloc_plan(PShallowClosed(child, names))
+            _ => Ok(term)
+          }
+      }
+    PValue(Struct(sv), _, _) if link.route is Some(r) && !r.mask_inherited => {
+      let paths = []
+      list_value_struct_contribs(sv, link.prefix, paths, 0)
+      if list_check_field_use(link.reads, paths) is Some(e) {
+        Err(Bottom([e]))
+      } else {
+        Ok(term)
+      }
+    }
+    _ => Ok(term)
+  }
+}
+
+///|
+fn Evaluator::list_check_struct_comp_body_decls(
+  self : Evaluator,
+  scope : Scope,
+  body_decls : Array[@syntax.Decl],
+  span? : @syntax.Span,
+  planned_fields~ : Bool = false,
+) -> Unit {
+  let n = self.list_read_frames.length()
+  if n == 0 {
+    return
+  }
+  let frame = self.list_read_frames[n - 1]
+  if frame.violation is Some(_) {
+    return
+  }
+  let contribs : Array[Array[String]] = []
+  let link = list_source_occurrence(scope)
+  let prefix = match link {
+    Some(l) => l.prefix
+    None => []
+  }
+  for decl in body_decls {
+    // For planned yields, actual active field contributions are checked at
+    // registration. Embedding the origin remains its own explicit operation.
+    if planned_fields && link is Some(_) && decl is Field(_, _, _, _) {
+      continue
+    }
+    list_decl_additions(Some(scope), [decl], prefix, contribs, 0)
+  }
+  let all_reads = frame.reads.copy()
+  if link is Some(l) {
+    for path in l.reads {
+      list_path_add_unique(all_reads, path)
+    }
+  }
+  frame.violation = list_check_field_use(all_reads, contribs, span?)
+}
+
+///|
+fn list_owner_consumed_field(
+  scope : Scope,
+  kind : @syntax.IdentKind,
+  name : String,
+) -> Bool {
+  guard kind == Regular && list_source_occurrence(scope) is Some(link) else {
+    return false
+  }
+  list_path_contains(link.reads, list_path_add(link.prefix, name))
+}
+
+///|
+fn list_bind_consumed_reference(
+  scope : Scope,
+  name : String,
+  alias_name : String?,
+  lexical : Bool,
+) -> Unit {
+  guard list_source_occurrence(scope) is Some(link) else { return }
+  let path = list_path_add(link.prefix, name)
+  if lexical {
+    scope.list_consumed_bindings.set(name, path)
+  }
+  if alias_name is Some(aname) {
+    scope.list_consumed_bindings.set(aname, path)
+  }
+}
+
+///|
+fn Evaluator::list_consumed_plan(
+  self : Evaluator,
+  scope : Scope,
+  path : Array[String],
+) -> Result[Int32, Value] {
+  guard list_source_occurrence(scope) is Some(link) else {
+    return Err(bottom_err(Incomplete, "missing consumed binding origin"))
+  }
+  let segs = path.map(fn(name) {
+    PlanPathField(FieldKey::new(Regular, name, scope.owner_pkg_id))
+  })
+  self.alloc_plan(PProjection(link.origin, segs))
+}
+
+///|
+fn list_skip_consumed_plain(scope : Scope, label : @syntax.FieldLabel) -> Bool {
+  guard list_source_occurrence(scope) is Some(link) else { return false }
+  match label.label {
+    Ident(name, Regular, _) | StringLit(name, _) =>
+      list_path_contains(link.reads, list_path_add(link.prefix, name))
+    _ => false
+  }
+}
+
+///|
+fn Evaluator::list_check_active_field_contribution(
+  self : Evaluator,
+  scope : Scope,
+  contribution : PlanContribution,
+  uses : Array[ListSourceUse],
+) -> Unit {
+  guard self.list_read_frames.last() is Some(frame) &&
+    list_source_occurrence(scope) is Some(link) &&
+    contribution.kind == Regular &&
+    frame.violation is None else {
+    return
+  }
+  let path = list_path_add(link.prefix, contribution.name)
+  let additions = []
+  list_expr_additions(Some(scope), contribution.expr, path, additions, 0)
+  let check = []
+  let start = uses.length()
+  let inherited_reads = link.reads
+  for p in additions {
+    if contribution.dynamic_key &&
+      (
+        list_path_contains(inherited_reads, p) ||
+        list_path_contains(frame.reads, p)
+      ) {
+      check.push(p)
+    } else if !self.list_use_checks.is_empty() &&
+      !list_path_contains(inherited_reads, p) {
+      uses.push({
+        occurrence: link.occurrence,
+        source: contribution.spec_key,
+        contribution: contribution.source_key,
+        path: p,
+        rhs: contribution.expr,
+        blocked: list_path_contains(frame.reads, p),
+        concrete: false,
+        source_reads: frame.reads.copy(),
+      })
+    } else if !list_path_contains(inherited_reads, p) {
+      check.push(p)
+    }
+  }
+  if start == uses.length() && !self.list_use_checks.is_empty() {
+    uses.push({
+      occurrence: link.occurrence,
+      source: contribution.spec_key,
+      contribution: contribution.source_key,
+      path,
+      rhs: contribution.expr,
+      blocked: false,
+      concrete: false,
+      source_reads: frame.reads.copy(),
+    })
+  }
+  let all_reads = frame.reads.copy()
+  for read in inherited_reads {
+    list_path_add_unique(all_reads, read)
+  }
+  frame.violation = list_check_field_use(
+    all_reads,
+    check,
+    span=contribution.expr.span(),
+  )
 }

@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "BigSaltyMan/cuesmith/modsys"
 
 import {
@@ -92,9 +92,7 @@ pub(all) struct LoadedPackage {
   files : Array[LoadedFile]
 }
 
-pub struct MemoryFs {
-  // private fields
-}
+type MemoryFs
 pub fn MemoryFs::add_bytes_file(Self, String, Bytes) -> Unit
 pub fn MemoryFs::add_dir(Self, String) -> Unit
 pub fn MemoryFs::add_file(Self, String, String) -> Unit

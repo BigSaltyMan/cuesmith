@@ -18,13 +18,13 @@ APACHE_LICENSE_SHA256 = (
 )
 
 # Pinned MoonBit toolchain used for reproducible release CLI and Web IDE builds.
-PINNED_MOONBIT_VERSION = "1.0.0-rc1+3c0520448"
+PINNED_MOONBIT_VERSION = "1.0.0-rc3+59b6157b9"
 PINNED_MOONBIT_ARCHIVE_SHA256: dict[str, str] = {
-    "linux-x86_64": "113527a9037fe12e463e6ac1e7698116bf703730243096328e4ac7e2774307c0",
-    "linux-aarch64": "258cbac118ab59c45fc3b419b6984d2b25cdeab43dd821f3d4cb1d2f671c16d2",
-    "darwin-aarch64": "c0d96efba88ba40f59c0e08fb97dd4a8a44e09c17591536817aea4873351394a",
-    "windows-x86_64": "6f2d0b32a2327decbcee14b39bd037c831ab055b6faf5bb9d1afe5db28fda0ab",
-    "core": "a3f7d82f1195e28ad9aad7b9b8b4cbca490cbf8146b306a376ea3beba4173751",
+    "linux-x86_64": "578dae6dfa7abb5d2a3e7c5072457daeacfeb0ae025623a987a576d43cc10e74",
+    "linux-aarch64": "239f401389abe4130bae7c5c9f354e2282ec5de938823ffaecc6bd3d9bec4dfc",
+    "darwin-aarch64": "a9cd546ac6b2580eb84a897d47e4796089521678b9ff52c2a1f753619238bcda",
+    "windows-x86_64": "185e2d51d0e8f64fbd08b78927f5f3ef10c88b7207adcb3771ecd3222edae1b2",
+    "core": "29b5deb23d0deee17dfac59f71a68e74df41d5c6fc3a94a8029a50404c88c5e8",
 }
 
 # Exhaustive, exact inventory of LF-only third-party license/notice files in LICENSES/.
@@ -72,7 +72,7 @@ REQUIRED_LICENSE_FILES: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "LICENSES/MoonBit-Core-NOTICE.txt",
-        "a20a618afc132a32e340f567fc2fb4296cfbefda7284422b6085afcd394e478d",
+        "463e73022973b5209cbcd260b9b593abc7f326a39f05dd25f6adbef2e45b3956",
         "MoonBit Core NOTICE",
     ),
     (

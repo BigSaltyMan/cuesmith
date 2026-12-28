@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "BigSaltyMan/cuesmith/eval"
 
 import {
@@ -176,9 +176,7 @@ pub fn BytesBounds::matches(Self, Bytes) -> Result[Unit, String]
 pub fn BytesBounds::unify(Self, Self) -> Result[Self, String]
 
 #derive(Eq, @debug.Debug)
-pub struct CompiledRegex {
-  // private fields
-}
+type CompiledRegex
 pub fn CompiledRegex::find(Self, String) -> String?
 pub fn CompiledRegex::find_all_submatch_indices_with_budget(Self, String, Int32, EvalBudget) -> Result[Array[Array[(Int32, Int32)?]], CueError]
 pub fn CompiledRegex::find_submatch_indices_with_budget(Self, String, EvalBudget) -> Result[Array[(Int32, Int32)?]?, CueError]
@@ -264,9 +262,7 @@ pub(all) struct DisjunctionValue {
 }
 pub fn DisjunctionValue::new(Array[Disjunct], default_eliminated? : Bool) -> Self
 
-pub struct EvalBudget {
-  // private fields
-}
+type EvalBudget
 pub fn EvalBudget::check_branches(Self, Int32) -> Result[Unit, LimitError]
 pub fn EvalBudget::check_output_bytes(Self, Int32) -> Result[Unit, LimitError]
 pub fn EvalBudget::check_source_bytes(Self, Int32) -> Result[Unit, LimitError]
@@ -396,9 +392,7 @@ pub(all) enum ResourceScanResult {
   Exhausted
 }
 
-pub struct SchemaSession {
-  // private fields
-}
+type SchemaSession
 pub fn SchemaSession::budget(Self) -> EvalBudget
 pub fn SchemaSession::from_file(@syntax.File, EvalConfig, budget? : EvalBudget) -> Self
 pub fn SchemaSession::from_files(Array[@syntax.File], EvalConfig, budget? : EvalBudget) -> Self

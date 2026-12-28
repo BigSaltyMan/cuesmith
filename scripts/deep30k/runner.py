@@ -255,7 +255,7 @@ def _execute_authorized_case(case: dict[str, Any], config: RunnerConfig, *, allo
     if not config.cue_bin or not config.cuesmith_bin:
         return _harness_record(case, "missing tool binary configuration", 0.0)
     try:
-        recomputed = rd.case_execution_fingerprint(case)
+        recomputed = fp_mod.execution_fingerprint(case)
         if recomputed != case.get("execution_fingerprint"):
             return _harness_record(case, "case execution fingerprint mismatch before run", time.monotonic() - t0)
         mode, inputs = rd._case_input_spec(case)

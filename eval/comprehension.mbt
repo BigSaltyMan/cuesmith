@@ -16,6 +16,8 @@ priv enum ScopedDecl {
 
 ///|
 fn add_field_entry_checked(
+  ev~ : Evaluator? = None,
+  grounding~ : Bool = false,
   field_scope : Scope,
   decl_scope : Scope,
   kind : @syntax.IdentKind,
@@ -23,7 +25,12 @@ fn add_field_entry_checked(
   constraint : @syntax.FieldConstraint,
   expr : @syntax.Expr,
 ) -> Bool {
-  let entry : FieldEntry = { scope: decl_scope, payload: FieldExpr(expr), }
+  let entry_scope = match ev {
+    Some(ev) if kind == Regular =>
+      ev.list_rhs_scope(decl_scope, name, expr, grounding~)
+    _ => decl_scope
+  }
+  let entry : FieldEntry = { scope: entry_scope, payload: FieldExpr(expr), }
   match find_field_group(field_scope, kind, name) {
     Some(fg) => {
       fg.constraint = merge_field_constraint(fg.constraint, constraint)
@@ -85,6 +92,8 @@ fn reset_evaluated_scope_states(scope : Scope) -> Unit {
 
 ///|
 fn register_decls_scoped(
+  ev~ : Evaluator? = None,
+  grounding~ : Bool = false,
   field_scope : Scope,
   decl_scope : Scope,
   decls : Array[@syntax.Decl],
@@ -101,11 +110,22 @@ fn register_decls_scoped(
         let (first, rhs) = desugar_chained_field(labels, value, attrs, span)
         match first.label {
           Ident(name, kind, _) => {
+            if kind == Regular && list_mask_plain_field(decl_scope, name) {
+              list_bind_consumed_reference(
+                decl_scope,
+                name,
+                first.alias_name,
+                true,
+              )
+              continue
+            }
             if register_into_scope {
               // Package-level fields participate in lexical lookup across all
               // files of the package, while `let`/aliases stay file-local.
               add_lexical_field(field_scope, kind, name)
               let _ = add_field_entry_checked(
+                ev~,
+                grounding~,
                 field_scope,
                 decl_scope,
                 kind,
@@ -128,8 +148,19 @@ fn register_decls_scoped(
             )
           }
           StringLit(name, _) => {
+            if list_mask_plain_field(decl_scope, name) {
+              list_bind_consumed_reference(
+                decl_scope,
+                name,
+                first.alias_name,
+                false,
+              )
+              continue
+            }
             if register_into_scope {
               let _ = add_field_entry_checked(
+                ev~,
+                grounding~,
                 field_scope,
                 decl_scope,
                 Regular,
@@ -351,6 +382,7 @@ fn Evaluator::expand_comp_body_decls(
               if !is_field_forbidden_by_self_comp(self_allowed_keys, kind, name) {
                 add_lexical_field(body_scope, kind, name)
                 if add_field_entry_checked(
+                    ev=Some(self),
                     field_scope,
                     body_scope,
                     kind,
@@ -377,6 +409,7 @@ fn Evaluator::expand_comp_body_decls(
                   name,
                 ) {
                 if add_field_entry_checked(
+                    ev=Some(self),
                     field_scope,
                     body_scope,
                     Regular,
@@ -495,6 +528,7 @@ fn Evaluator::expand_comp_body_decls(
                   continue
                 }
                 if add_field_entry_checked(
+                    ev=Some(self),
                     field_scope,
                     body_scope,
                     Regular,
@@ -596,6 +630,7 @@ fn Evaluator::expand_comp_body_decls(
                   continue
                 }
                 if add_field_entry_checked(
+                    ev=Some(self),
                     field_scope,
                     body_scope,
                     Regular,
@@ -761,7 +796,9 @@ fn Evaluator::eval_struct_comp_clauses(
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
+  let read_source = self.list_enter_source(decl_scope, clause_idx)
   let res : Result[Unit, Value] = if clause_idx >= clauses.length() {
+    self.list_check_struct_comp_body_decls(cur_scope, body_decls, span~)
     self.expand_comp_body_decls(
       field_scope,
       decl_scope,
@@ -1273,9 +1310,23 @@ fn Evaluator::eval_struct_comp_clauses(
         }
       }
       If(cond_expr, cspan) => {
+        let frame_opt = if self.list_read_frames.length() > 0 {
+          Some(self.list_read_frames[self.list_read_frames.length() - 1])
+        } else {
+          None
+        }
+        let previous = frame_opt is Some(active) && active.recording
+        match frame_opt {
+          Some(f) => f.recording = true
+          None => ()
+        }
         let cond_val = self.resolve_for_op(
           self.eval_expr_in_scope(cur_scope, cond_expr),
         )
+        match frame_opt {
+          Some(f) => f.recording = previous
+          None => ()
+        }
         match cond_val {
           Bottom(cerrs) =>
             if has_resource_limit_error(cerrs) {
@@ -1378,6 +1429,12 @@ fn Evaluator::eval_struct_comp_clauses(
     }
   }
   self.budget.leave_depth()
+  if read_source is Some(frame) {
+    ignore(self.list_read_frames.pop())
+    if res is Ok(_) && frame.violation is Some(err) {
+      return Err(Bottom([err]))
+    }
+  }
   res
 }
 

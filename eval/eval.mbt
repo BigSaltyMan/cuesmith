@@ -300,7 +300,41 @@ priv struct EmbedEntry {
 }
 
 ///|
+priv struct ListSourceUse {
+  occurrence : Int32
+  source : String
+  contribution : String
+  path : Array[String]
+  rhs : @syntax.Expr
+  mut blocked : Bool
+  mut concrete : Bool
+  mut source_reads : Array[Array[String]]
+}
+
+///|
+priv struct ListContributionRoute {
+  source : String
+  contribution : String
+  reads : Array[Array[String]]
+  mask_inherited : Bool
+}
+
+///|
+priv struct ListOccurrence {
+  occurrence : Int32
+  prefix : Array[String]
+  route : ListContributionRoute?
+  track_ordinary : Bool
+  origin : Int32
+  parts : Map[Int32, Bool]
+  reads : Array[Array[String]]
+}
+
+///|
 priv struct Scope {
+  list_occurrence : ListOccurrence?
+  list_support_use : ListSourceUse?
+  list_consumed_bindings : Map[String, Array[String]]
   element_terms : Map[String, Int32]
   id : Int32
   parent : Scope?
@@ -369,6 +403,14 @@ priv struct Evaluator {
   mut next_host_id : Int32
   mut next_host_view_generation : Int32
   eval_failures : Map[String, EvalFailure]
+  list_read_frames : Array[ListReadFrame]
+  list_use_checks : Array[Array[Array[ListSourceUse]]]
+  list_actual_supports : Array[Array[ListSourceUse]]
+  list_direct_dynamic_checks : Array[Array[String]]
+  mut next_list_occurrence : Int32
+  list_projection_contribs : Map[Int32, ListOccurrence]
+  list_element_binding_ids : Map[Int32, Bool]
+  list_origin_projection_ids : Map[Int32, (Int32, Array[String])]
 }
 
 ///|
@@ -422,6 +464,14 @@ fn Evaluator::new_with_config_and_budget(
     next_host_id: 1,
     next_host_view_generation: 1,
     eval_failures: Map([]),
+    list_read_frames: [],
+    list_use_checks: [],
+    list_actual_supports: [],
+    list_direct_dynamic_checks: [],
+    next_list_occurrence: 1,
+    list_projection_contribs: Map([]),
+    list_element_binding_ids: Map([]),
+    list_origin_projection_ids: Map([]),
   }
 }
 
@@ -795,6 +845,12 @@ fn Evaluator::new_scope(
   }
   {
     id,
+    list_support_use: None,
+    list_consumed_bindings: Map([]),
+    list_occurrence: match parent {
+      Some(p) => p.list_occurrence
+      None => None
+    },
     element_terms: Map([]),
     parent,
     fields: [],
@@ -2285,6 +2341,7 @@ fn Evaluator::preload_package_deps(
       let scoped : Array[ScopedDecl] = []
       let cursor : Ref[Int32] = { val: 0, }
       register_decls_scoped(
+        ev=Some(self),
         tscope,
         tscope,
         plan_source_files[0].decls,
@@ -2335,12 +2392,12 @@ fn Evaluator::preload_package_deps(
 /// Stateful schema evaluation session retaining the originating `Evaluator`
 /// context (deferred recursive optional-field templates and aliased pattern
 /// bindings), cumulative AST node count, and shared `EvalBudget`.
-pub struct SchemaSession {
-  priv ev : Evaluator
-  priv schema : Value
-  priv ast_nodes_used : Int32
-  priv schema_plan : Int32?
-  priv schema_scope : Scope?
+struct SchemaSession {
+  ev : Evaluator
+  schema : Value
+  ast_nodes_used : Int32
+  schema_plan : Int32?
+  schema_scope : Scope?
 }
 
 ///|
@@ -3729,6 +3786,7 @@ fn Evaluator::eval_field_group(
     ignore(self.host_frames.pop())
     return value
   }
+  self.list_register_actual_group(fg)
   let key = field_active_key(fg.kind, fg.name)
   match fg.state {
     Evaluated(v, fatal_opt) => {
@@ -4426,6 +4484,9 @@ fn is_bound_in_scope(
   let mut cur : Scope? = Some(scope)
   while cur is Some(sc) {
     if kind == Regular {
+      if sc.list_consumed_bindings.contains(name) {
+        return true
+      }
       for ab in sc.aliases {
         if ab.name == name {
           return true
@@ -4635,6 +4696,7 @@ fn Evaluator::lookup_lexical_field_with_origin(
   if scope_has_lexical_field(sc, kind, name) {
     match find_lexical_field_group_owner(sc, kind, name) {
       Some((owner, fg)) => {
+        self.list_record_lexical_read(sc.id, owner.id, name)
         let mut optional_without_local_presence = false
         if skip_optional_local && fg.constraint == Optional {
           saw_optional_local = true
@@ -4749,8 +4811,16 @@ fn Evaluator::lookup_ident_with_origin(
   let mut cur : Scope? = Some(scope)
   let mut saw_optional_local = false
   while cur is Some(sc) {
-    if kind == Regular && sc.element_terms.get(name) is Some(pid) {
-      return (self.force_list_term(pid), Other)
+    if kind == Regular {
+      if sc.list_consumed_bindings.get(name) is Some(path) {
+        match self.list_consumed_plan(sc, path) {
+          Ok(pid) => return (self.force_list_term(pid), Other)
+          Err(v) => return (v, Other)
+        }
+      }
+      if sc.element_terms.get(name) is Some(pid) {
+        return (self.force_list_term(pid), Other)
+      }
     }
     if kind == Regular {
       for ab in sc.aliases {
@@ -5866,6 +5936,7 @@ fn Evaluator::eval_struct_decls_raw(
     None => {
       let emb_cursor : Ref[Int32] = { val: 0, }
       register_decls_scoped(
+        ev=Some(self),
         lookup_field_scope,
         scope,
         decls,
@@ -6475,7 +6546,15 @@ fn Evaluator::eval_files_raw_with_expr(
       Ok(_) => ()
     }
     let sd : Array[ScopedDecl] = []
-    register_decls_scoped(pkg_scope, fscope, file.decls, sd, true, emb_cursor)
+    register_decls_scoped(
+      ev=Some(self),
+      pkg_scope,
+      fscope,
+      file.decls,
+      sd,
+      true,
+      emb_cursor,
+    )
     file_scopes.push(fscope)
     file_scoped_decls.push(sd)
   }
@@ -7218,6 +7297,19 @@ fn Evaluator::expand_list_for_positions(
         }
         _ => ()
       }
+      // Use a genuine per-binding plan token. Shared raw positions may denote
+      // different elements/owners. Never route a read by the raw id alone.
+      let position_binding = if owner_iteration {
+        match self.plan_bind_ref(child.id, val_name, pos, Map([])) {
+          Ok(id) => id
+          Err(v) => return Err(v)
+        }
+      } else {
+        pos
+      }
+      if owner_iteration {
+        self.list_element_binding_ids.set(position_binding, true)
+      }
       if val_name != "_" {
         let elem_val = Top
         child.aliases.push({
@@ -7225,34 +7317,36 @@ fn Evaluator::expand_list_for_positions(
           target: ValueAlias(elem_val),
           state: Evaluated(elem_val, None),
         })
-        child.element_terms.set(val_name, pos)
+        child.element_terms.set(val_name, position_binding)
       }
-      let step = if rest_has_for || prefix.support is Some(_) {
-        match
-          self.expand_list_comp_variants(
-            child,
-            clauses,
-            idx + 1,
-            body_expr,
-            prefix,
-            self_field_depth~,
-            preparation~,
-          ) {
-          Err(Bottom(errs)) if owner_iteration => {
-            let wrapped : Array[CueError] = []
-            let seg = i.to_string()
-            for err in errs {
-              if err.kind == ValueConflict && err.path.is_empty() {
-                wrapped.push(err.with_prefix(seg))
-              } else {
-                wrapped.push(err)
-              }
-            }
-            return Err(Bottom(wrapped))
-          }
-          Err(v) => return Err(v)
-          Ok(vs) => vs
+      let frame_opt : ListReadFrame? = if owner_iteration {
+        let origin_plan = position_binding
+        let origin_parts : Map[Int32, Bool] = Map([(position_binding, true)])
+        let frame : ListReadFrame = {
+          origin_plan,
+          origin_parts,
+          reads: [],
+          slot_prefixes: Map([]),
+          recording: false,
+          dep_stack: [],
+          violation: None,
         }
+        self.list_read_frames.push(frame)
+        Some(frame)
+      } else {
+        None
+      }
+      let step_res : Result[Array[ListExpansionState], Value] = if rest_has_for ||
+        prefix.support is Some(_) {
+        self.expand_list_comp_variants(
+          child,
+          clauses,
+          idx + 1,
+          body_expr,
+          prefix,
+          self_field_depth~,
+          preparation~,
+        )
       } else {
         let fast_positions : Array[Int32] = []
         let fast_errs : Array[CueError] = []
@@ -7267,25 +7361,55 @@ fn Evaluator::expand_list_for_positions(
             self_field_depth~,
             preparation~,
           ) {
-          Err(v) => return Err(v)
+          Err(v) => Err(v)
           Ok(_) =>
             if !fast_errs.is_empty() {
-              return Err(Bottom(dedup_sorted_errors(fast_errs)))
+              Err(Bottom(dedup_sorted_errors(fast_errs)))
+            } else {
+              let terms = prefix.terms.copy()
+              for term in fast_positions {
+                terms.push(term)
+              }
+              let state : ListExpansionState = {
+                support: prefix.support,
+                terms,
+                self_iteration_seen: prefix.self_iteration_seen,
+                first_self_output_index: prefix.first_self_output_index,
+                is_default: prefix.is_default,
+              }
+              Ok([state])
             }
         }
-        let terms = prefix.terms.copy()
-        for term in fast_positions {
-          terms.push(term)
+      }
+      match frame_opt {
+        Some(_) => ignore(self.list_read_frames.pop())
+        None => ()
+      }
+      let step = match step_res {
+        Ok(vs) => {
+          match frame_opt {
+            Some(f) =>
+              match f.violation {
+                Some(err) => return Err(Bottom([err]))
+                None => ()
+              }
+            None => ()
+          }
+          vs
         }
-        [
-          {
-            support: prefix.support,
-            terms,
-            self_iteration_seen: prefix.self_iteration_seen,
-            first_self_output_index: prefix.first_self_output_index,
-            is_default: prefix.is_default,
-          },
-        ]
+        Err(Bottom(errs)) if owner_iteration => {
+          let wrapped : Array[CueError] = []
+          let seg = i.to_string()
+          for err in errs {
+            if err.kind == ValueConflict && err.path.is_empty() {
+              wrapped.push(err.with_prefix(seg))
+            } else {
+              wrapped.push(err)
+            }
+          }
+          return Err(Bottom(wrapped))
+        }
+        Err(v) => return Err(v)
       }
       for state in step {
         next.push(state)
@@ -7410,6 +7534,11 @@ fn Evaluator::expand_list_comp_variants(
       Err(v) => return Err(v)
       Ok(term) => term
     }
+    self.list_check_body_contribs(term, body_expr)
+    let term = match self.list_yield_term(term) {
+      Err(v) => return Err(v)
+      Ok(id) => id
+    }
     match self.append_supported_list_term(start, term) {
       Err(v) => return Err(v)
       Ok(state) => return Ok([state])
@@ -7417,9 +7546,23 @@ fn Evaluator::expand_list_comp_variants(
   }
   match clauses[idx] {
     If(cond_expr, span) => {
+      let frame_opt = if self.list_read_frames.length() > 0 {
+        Some(self.list_read_frames[self.list_read_frames.length() - 1])
+      } else {
+        None
+      }
+      let previous = frame_opt is Some(active) && active.recording
+      match frame_opt {
+        Some(f) => f.recording = true
+        None => ()
+      }
       let cond_val = self.resolve_for_op(
         self.eval_expr_in_scope(cur_scope, cond_expr),
       )
+      match frame_opt {
+        Some(f) => f.recording = previous
+        None => ()
+      }
       match cond_val {
         Bottom(cerrs) if has_resource_limit_error(cerrs) => Err(Bottom(cerrs))
         Bottom(cerrs) => Err(Bottom(cerrs))
@@ -8851,6 +8994,7 @@ fn Evaluator::resolve_cmp_selector(
                           Ident(n2, k2, _) => {
                             add_lexical_field(rs, k2, n2)
                             let _ = add_field_entry_checked(
+                              ev=Some(self),
                               rs,
                               ds2,
                               k2,
@@ -8861,6 +9005,7 @@ fn Evaluator::resolve_cmp_selector(
                           }
                           StringLit(n2, _) => {
                             let _ = add_field_entry_checked(
+                              ev=Some(self),
                               rs,
                               ds2,
                               Regular,
@@ -9324,6 +9469,7 @@ fn Evaluator::eval_custom_cmp_less(
                 }
                 Ident(name, kind, _) => {
                   let _ = add_field_entry_checked(
+                    ev=Some(self),
                     cmp_scope,
                     eff_scope,
                     kind,
@@ -9343,6 +9489,7 @@ fn Evaluator::eval_custom_cmp_less(
                 }
                 StringLit(name, _) => {
                   let _ = add_field_entry_checked(
+                    ev=Some(self),
                     cmp_scope,
                     eff_scope,
                     Regular,
@@ -9586,6 +9733,7 @@ fn Evaluator::eval_custom_cmp_less(
       }
       String(dyn_name) => {
         let _ = add_field_entry_checked(
+          ev=Some(self),
           cmp_scope,
           dscope,
           Regular,
@@ -11074,6 +11222,28 @@ fn Evaluator::eval_expr_outcome(
     Err(e) => return EvalFatal(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
   }
+  let proof_frame : ListReadFrame? = if scope.list_support_use is Some(proof) &&
+    scope.list_occurrence is Some(link) &&
+    expr.span() == proof.rhs.span() {
+    proof.concrete = false
+    if link.route is Some(route) {
+      proof.source_reads = route.reads.copy()
+      proof.blocked = list_path_contains(route.reads, proof.path)
+    }
+    let frame : ListReadFrame = {
+      origin_plan: link.origin,
+      origin_parts: link.parts,
+      reads: [],
+      slot_prefixes: Map([]),
+      recording: true,
+      dep_stack: [],
+      violation: None,
+    }
+    self.list_read_frames.push(frame)
+    Some(frame)
+  } else {
+    None
+  }
   let was_pending = self.plan_pending
   let res = match expr {
     Null(_) => Null
@@ -11168,6 +11338,26 @@ fn Evaluator::eval_expr_outcome(
   }
   self.budget.leave_depth()
   let hit_pending = self.plan_pending && !was_pending
+  if proof_frame is Some(read_frame) {
+    ignore(self.list_read_frames.pop())
+    if !hit_pending && scope.list_support_use is Some(proof) {
+      let deps = proof.source_reads.copy()
+      for path in read_frame.reads {
+        list_path_add_unique(deps, path)
+      }
+      proof.source_reads = deps
+      if list_path_contains(deps, proof.path) {
+        proof.blocked = true
+      }
+    }
+  }
+  if !hit_pending &&
+    scope.list_support_use is Some(proof) &&
+    expr.span() == proof.rhs.span() &&
+    is_concrete_value(res) &&
+    !res.is_bottom() {
+    proof.concrete = true
+  }
   if hit_pending && res.is_top() {
     EvalWaiting
   } else {
@@ -11202,7 +11392,11 @@ fn Evaluator::operand_origin_expr(
     Ident(name, kind, _) => {
       let mut cur : Scope? = Some(scope)
       while cur is Some(sc) {
-        if kind == Regular && sc.element_terms.get(name) is Some(_) {
+        if kind == Regular &&
+          (
+            sc.element_terms.contains(name) ||
+            sc.list_consumed_bindings.contains(name)
+          ) {
           return DerivedConstraint
         }
         if kind == Regular {
@@ -11652,5 +11846,147 @@ fn Evaluator::annotate_read_cause(
     (ConditionOperand, DirectAbsent)
     | (ConditionOperand, Other)
     | (Ordinary, _) => v
+  }
+}
+
+///|
+priv struct ListDepContext {
+  prefix : Array[String]
+  scopes : Map[Int32, Bool]
+}
+
+///|
+priv struct ListReadFrame {
+  origin_plan : Int32
+  origin_parts : Map[Int32, Bool]
+  reads : Array[Array[String]]
+  slot_prefixes : Map[String, Array[String]]
+  mut recording : Bool
+  dep_stack : Array[ListDepContext]
+  mut violation : CueError?
+}
+
+///|
+fn list_path_eq(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn list_path_add(prefix : Array[String], name : String) -> Array[String] {
+  let out = prefix.copy()
+  out.push(name)
+  out
+}
+
+///|
+fn list_path_contains(
+  paths : Array[Array[String]],
+  path : Array[String],
+) -> Bool {
+  for p in paths {
+    if list_path_eq(p, path) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn list_path_add_unique(
+  paths : Array[Array[String]],
+  path : Array[String],
+) -> Unit {
+  if !list_path_contains(paths, path) {
+    paths.push(path)
+  }
+}
+
+///|
+fn list_slot_key(prep_id : Int32, si : Int32) -> String {
+  prep_id.to_string() + ":" + si.to_string()
+}
+
+///|
+fn Evaluator::list_read_record(
+  self : Evaluator,
+  frame : ListReadFrame,
+  path : Array[String],
+) -> Unit {
+  let _ = self
+  if frame.recording {
+    list_path_add_unique(frame.reads, path.copy())
+  }
+}
+
+///|
+fn Evaluator::list_find_origin_frame(
+  self : Evaluator,
+  target : Int32,
+) -> ListReadFrame? {
+  let mut t = target
+  while true {
+    for i = self.list_read_frames.length(); i > 0; i = i - 1 {
+      let frame = self.list_read_frames[i - 1]
+      if frame.recording && frame.origin_parts.contains(t) {
+        return Some(frame)
+      }
+    }
+    match self.plan_nodes[t] {
+      PBinding(inner, _) => t = inner
+      _ => break
+    }
+  }
+  None
+}
+
+///|
+fn Evaluator::list_find_slot_context(
+  self : Evaluator,
+  key : String,
+) -> (ListReadFrame, Array[String])? {
+  let mut i = self.list_read_frames.length()
+  while i > 0 {
+    i -= 1
+    let frame = self.list_read_frames[i]
+    if frame.recording {
+      if frame.slot_prefixes.get(key) is Some(prefix) {
+        return Some((frame, prefix))
+      }
+    }
+  }
+  None
+}
+
+///|
+fn Evaluator::list_record_lexical_read(
+  self : Evaluator,
+  sc_id : Int32,
+  owner_id : Int32,
+  name : String,
+) -> Unit {
+  let mut i = self.list_read_frames.length()
+  while i > 0 {
+    i -= 1
+    let frame = self.list_read_frames[i]
+    if !frame.recording {
+      continue
+    }
+    let mut j = frame.dep_stack.length()
+    while j > 0 {
+      j -= 1
+      let ctx = frame.dep_stack[j]
+      if ctx.scopes.contains(sc_id) || ctx.scopes.contains(owner_id) {
+        self.list_read_record(frame, list_path_add(ctx.prefix, name))
+        return
+      }
+    }
   }
 }

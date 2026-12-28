@@ -119,6 +119,24 @@ def run_selftest() -> dict[str, Any]:
         fp_mod.execution_fingerprint(ca) == fp_mod.execution_fingerprint(cb),
     )
 
+    # Preserve the exact historic execution identity independently of the dirty helper.
+    # Golden digests were produced by the previous published campaign implementation.
+    golden_single = {'files': {'main.cue': 'x: 1\n'}, 'mode': 'single', 'inputs': ['main.cue']}
+    golden_directory = {'files': {'p/a.cue': 'package p\n', 'p/b.cue': 'package p\nx: 1\n'}, 'mode': 'package_dir', 'inputs': ['p']}
+    golden_unicode = {'files': {'主.cue': 'x: "月"\r\n'}, 'mode': 'single', 'inputs': ['主.cue']}
+    golden_invalid = {'files': {'main.cue': 'x: 1\n'}, 'mode': 'single', 'inputs': ['../main.cue']}
+    check("legacy single execution digest", fp_mod.execution_fingerprint(golden_single) == "e1f1e84e0e1bdf01bf83308c62b97cb805e4f3911b5cc8366198e14a827ce2a5")
+    check("legacy directory execution digest", fp_mod.execution_fingerprint(golden_directory) == "8bbf56cd6444a2bdb848f24ac0ee5c75810ff6ac6f26384b325e88f3e59c7e03")
+    check("legacy unicode execution digest", fp_mod.execution_fingerprint(golden_unicode) == "1c830fd96fe619a157f9c3dff3f2607901a9da93a18a24c80430620ea69eee1f")
+    check("legacy invalid execution digest", fp_mod.execution_fingerprint(golden_invalid) == "3489c5e45bdb40da82f1b1593cb3aa57402ad046449d1d861949dc19ca26a209")
+    check("metadata ignored", fp_mod.execution_fingerprint({**golden_single, "id": "other", "features": ["new"]}) == fp_mod.execution_fingerprint(golden_single))
+    check("input order matters", fp_mod.execution_fingerprint({**ca, "inputs": ["b.cue", "a.cue"]}) != fp_mod.execution_fingerprint(ca))
+    check("file name matters", fp_mod.execution_fingerprint({"files": {"other.cue": "x: 1\n"}, "mode": "single", "inputs": ["other.cue"]}) != fp_mod.execution_fingerprint(golden_single))
+    check("mode matters", fp_mod.execution_fingerprint({**golden_single, "mode": "package_dir", "inputs": ["."]}) != fp_mod.execution_fingerprint(golden_single))
+    check("Unicode newline bytes matter", fp_mod.execution_fingerprint({**golden_unicode, "files": {"主.cue": 'x: "月"\n'}}) != fp_mod.execution_fingerprint(golden_unicode))
+    check("single implicit defaults canonicalize", fp_mod.execution_fingerprint({"files": golden_single["files"]}) == fp_mod.execution_fingerprint(golden_single))
+    check("private identity implementation is local", fp_mod.execution_fingerprint.__module__ == "deep30k.fingerprints")
+
     # --- JSON comparison negative tests ---
     def jc(a: str, b: str) -> dict[str, Any]:
         return classification.compare_json(

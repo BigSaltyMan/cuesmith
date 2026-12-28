@@ -326,4 +326,24 @@ def structural_fingerprint(case: dict[str, Any]) -> str:
 
 
 def execution_fingerprint(case: dict[str, Any]) -> str:
-    return rd.case_execution_fingerprint(case)
+    raw_files = case.get("files")
+    if not isinstance(raw_files, dict) or not raw_files:
+        raise ValueError("case has no files mapping for fingerprint")
+    files = {str(k): str(v) for k, v in raw_files.items()}
+    # Invalid input specs retain the historical raw payload; a missing dependency
+    # or unexpected programming error must not silently alter the fingerprint.
+    try:
+        mode, inputs = rd._case_input_spec(case)
+    except ValueError:
+        mode = case.get("mode")
+        raw_inputs = case.get("inputs")
+        inputs = list(raw_inputs) if isinstance(raw_inputs, list) else raw_inputs
+    payload = {
+        "files": files,
+        "mode": mode,
+        "inputs": list(inputs) if isinstance(inputs, (list, tuple)) else inputs,
+    }
+    raw = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()

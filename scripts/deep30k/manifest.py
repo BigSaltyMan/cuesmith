@@ -99,7 +99,7 @@ def load_old_manifest_data(path: Path | None = None) -> dict[str, Any]:
     core_unavailable: list[str] = []
     for c in cases:
         cid = str(c.get("id"))
-        exec_fps.add(rd.case_execution_fingerprint(c))
+        exec_fps.add(fp_mod.execution_fingerprint(c))
         nfp = fp_mod.normalized_source_fingerprint(c)
         if nfp is None:
             norm_unavailable.append(cid)
@@ -751,7 +751,7 @@ def verify_manifest(path: Path, *, check_old_exclusion: bool = True) -> dict[str
     # Recompute 4-level fingerprints from current source/recipe for all cases.
     for c in cases:
         if schema == "cuesmith-deep30k-manifest-v2":
-            if rd.case_execution_fingerprint(c) != c.get("execution_fingerprint"):
+            if fp_mod.execution_fingerprint(c) != c.get("execution_fingerprint"):
                 errors.append(f"recomputed execution fingerprint mismatch {c.get('id')}")
                 break
             if fp_mod.normalized_source_fingerprint(c) != c.get("normalized_fingerprint"):

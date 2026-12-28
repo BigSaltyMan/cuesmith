@@ -76,13 +76,13 @@ priv struct EvalBudgetDebugRepr {
 
 ///|
 /// Mutable runtime budget tracker enforcing `EvalLimits` during evaluation.
-pub struct EvalBudget {
-  priv limits : EvalLimits
-  priv mut steps : Int32
-  priv mut depth : Int32
-  priv mut active_ctx : ActiveEvalContext?
-  priv mut matcher_fatal_trap : Array[CueError]?
-  priv deferred_matcher_fatals : Array[(Array[CueError], Array[CueError])]
+struct EvalBudget {
+  limits : EvalLimits
+  mut steps : Int32
+  mut depth : Int32
+  mut active_ctx : ActiveEvalContext?
+  mut matcher_fatal_trap : Array[CueError]?
+  deferred_matcher_fatals : Array[(Array[CueError], Array[CueError])]
 }
 
 ///|

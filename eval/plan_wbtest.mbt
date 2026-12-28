@@ -9174,6 +9174,7 @@ fn r3_f1_view(ev : Evaluator, key : String) -> PlanSourceView {
 ///|
 fn r3_f1_result(expr_text : String) -> SourceResult {
   {
+    list_uses: [],
     contributions: [
       {
         source_key: "k",
@@ -14854,8 +14855,14 @@ test "5A projected elements use the right instance and nested owner" {
   for _ in 0..<2 {
     let v = batch4a_eval_toplevel(ev, src)
     assert_false(v.is_bottom())
-    assert_eq(plan_test_field(plan_test_field(v, "a").unwrap(), "total"), Some(Int(20N)))
-    assert_eq(plan_test_field(plan_test_field(v, "b").unwrap(), "total"), Some(Int(35N)))
+    assert_eq(
+      plan_test_field(plan_test_field(v, "a").unwrap(), "total"),
+      Some(Int(20N)),
+    )
+    assert_eq(
+      plan_test_field(plan_test_field(v, "b").unwrap(), "total"),
+      Some(Int(35N)),
+    )
     assert_true(ev.effective_list_building.length() == 0)
     assert_false(ev.plan_pending)
     assert_eq(ev.budget.current_depth(), 0)
@@ -14875,7 +14882,7 @@ test "5A failed projection does not publish optional or poison retries" {
   }
   let ok = "u: {xs?: [1], xs: [for x in xs {x}], v: xs[0]}"
   assert_eq(plan_test_field(batch4a_eval_toplevel(ev, ok), "v"), Some(Int(1N)))
-  let limits = { ..EvalLimits::default(), max_eval_steps: 5 }
+  let limits = { ..EvalLimits::default(), max_eval_steps: 5, }
   let low = Evaluator::new_with_config(EvalConfig::new(limits~))
   let failed = batch4a_eval_toplevel(low, ok)
   assert_true(collect_errors(failed).any(fn(e) { e.kind == ResourceLimit }))
@@ -14887,11 +14894,1236 @@ test "5A failed projection does not publish optional or poison retries" {
 test "5A waiting list guard remains owned by the active evaluation" {
   let ev = Evaluator::new_with_config(EvalConfig::default())
   let pid = ev.alloc_plan(PList([])).unwrap()
-  let key = ev.effective_list_cache_key(pid, EffectiveListDemandProjectionTarget)
+  let key = ev.effective_list_cache_key(
+    pid,
+    EffectiveListDemandProjectionTarget,
+  )
   ev.effective_list_building.set(key, true)
-  assert_true(ev.resolve_effective_list(pid, demand=EffectiveListDemandProjectionTarget) is EffectiveListWaiting)
+  assert_true(
+    ev.resolve_effective_list(pid, demand=EffectiveListDemandProjectionTarget)
+    is EffectiveListWaiting,
+  )
   assert_true(ev.effective_list_building.contains(key))
   ev.effective_list_building.remove(key)
-  assert_true(ev.resolve_effective_list(pid, demand=EffectiveListDemandProjectionTarget) is EffectiveListReady(_))
+  assert_true(
+    ev.resolve_effective_list(pid, demand=EffectiveListDemandProjectionTarget)
+    is EffectiveListReady(_),
+  )
   assert_eq(ev.budget.current_depth(), 0)
+}
+
+///|
+fn b5b_find_error(
+  src : String,
+  path : Array[String],
+  needle : String,
+) -> CueError? {
+  batch4a_find_error(src, ValueConflict, path, needle)
+}
+
+///|
+fn b5b_any_error_contains(src : String, needle : String) -> Bool {
+  let v = eval_source(src)
+  for e in collect_errors(v) {
+    if e.message.contains(needle) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn b5b_rejected(
+  src : String,
+  path : Array[String],
+  field : String,
+) -> Unit raise {
+  let needle = "cannot add field " + field + ": was already used"
+  assert_true(b5b_find_error(src, path, needle) is Some(_))
+}
+
+///|
+fn b5b_list_elem_field_from_u(u : Value, idx : Int32, field : String) -> Value? {
+  if u.is_bottom() {
+    return None
+  }
+  match plan_test_field(u, "xs") {
+    Some(v) =>
+      match v {
+        List(l) =>
+          if idx >= 0 && idx < l.elems.length() {
+            plan_test_field(l.elems[idx], field)
+          } else {
+            None
+          }
+        _ => None
+      }
+    None => None
+  }
+}
+
+///|
+fn b5b_u_list_elem_field(src : String, idx : Int32, field : String) -> Value? {
+  let r = eval_source(src)
+  if r.is_bottom() {
+    return None
+  }
+  match plan_test_field(r, "u") {
+    Some(u) => b5b_list_elem_field_from_u(u, idx, field)
+    None => None
+  }
+}
+
+///|
+test "5B list self-ref field use blocks same-field contribution" {
+  let a04 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: 7}}]}
+  b5b_rejected(a04, ["u", "xs"], "x")
+  let inner =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {inner: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: 7}}]}}
+  b5b_rejected(inner, ["u", "inner", "xs"], "x")
+  let a03 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs {v & {x: 7}}]}
+  assert_eq(b5b_u_list_elem_field(a03, 0, "x"), Some(Int(7N)))
+  let a02 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v}]}
+  assert_eq(b5b_u_list_elem_field(a02, 0, "x"), Some(Int(1N)))
+  let b01 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {y: 7}}]}
+  assert_eq(b5b_u_list_elem_field(b01, 0, "y"), Some(Int(7N)))
+  let b02 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.y > 0 {v & {x: 7}}]}
+  assert_eq(b5b_u_list_elem_field(b02, 0, "x"), Some(Int(7N)))
+  let b05 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if true {v & {x: 7}}]}
+  assert_eq(b5b_u_list_elem_field(b05, 0, "x"), Some(Int(7N)))
+  let g08 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v}]}
+  assert_eq(b5b_u_list_elem_field(g08, 0, "x"), Some(Int(1N)))
+  let b06 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if false {v & {x: 7}}]}
+  assert_true(b5b_any_error_contains(b06, "incompatible list lengths"))
+  assert_false(b5b_any_error_contains(b06, "cannot add field"))
+}
+
+///|
+test "5B list self-ref derived field dependency closure" {
+  let z_add_x =
+    #|#D: {x: *1 | int, y: *2 | int, z: x + y, k: *5 | int}
+    #|u: {xs?: [#D], xs: [for v in xs if v.z > 0 {v & {x: 7}}]}
+  b5b_rejected(z_add_x, ["u", "xs"], "x")
+  let z_add_y =
+    #|#D: {x: *1 | int, y: *2 | int, z: x + y, k: *5 | int}
+    #|u: {xs?: [#D], xs: [for v in xs if v.z > 0 {v & {y: 7}}]}
+  b5b_rejected(z_add_y, ["u", "xs"], "y")
+  let w_add_x =
+    #|#D: {x: *1 | int, y: *2 | int, z: x + y, w: z + 1, k: *5 | int}
+    #|u: {xs?: [#D], xs: [for v in xs if v.w > 0 {v & {x: 7}}]}
+  b5b_rejected(w_add_x, ["u", "xs"], "x")
+  let w_add_y =
+    #|#D: {x: *1 | int, y: *2 | int, z: x + y, w: z + 1, k: *5 | int}
+    #|u: {xs?: [#D], xs: [for v in xs if v.w > 0 {v & {y: 7}}]}
+  b5b_rejected(w_add_y, ["u", "xs"], "y")
+  let z_add_k =
+    #|#D: {x: *1 | int, y: *2 | int, z: x + y, k: *5 | int}
+    #|u: {xs?: [#D], xs: [for v in xs if v.z > 0 {v & {k: 7}}]}
+  assert_eq(b5b_u_list_elem_field(z_add_k, 0, "k"), Some(Int(7N)))
+}
+
+///|
+test "5B list self-ref read forms selector index dynamic let" {
+  let d01 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: 7}}]}
+  b5b_rejected(d01, ["u", "xs"], "x")
+  let d02 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v["x"] > 0 {v & {x: 7}}]}
+  b5b_rejected(d02, ["u", "xs"], "x")
+  let d03 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {
+    #|  let key = "x"
+    #|  xs?: [#I]
+    #|  xs: [for v in xs if v[key] > 0 {v & {x: 7}}]
+    #|}
+  b5b_rejected(d03, ["u", "xs"], "x")
+  let d04_clause =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs let n = v.x if n > 0 {v & {x: 7}}]}
+  b5b_rejected(d04_clause, ["u", "xs"], "x")
+  let d06 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if (v.x + 1) > 0 {v & {x: 7}}]}
+  b5b_rejected(d06, ["u", "xs"], "x")
+  let d07 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 && v.y > 0 {v & {x: 7}}]}
+  b5b_rejected(d07, ["u", "xs"], "x")
+  let d12 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if (v.x > 0) || (v.y > 0) {v & {x: 7}}]}
+  b5b_rejected(d12, ["u", "xs"], "x")
+  let d13 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 && v.x < 10 {v & {x: 7}}]}
+  b5b_rejected(d13, ["u", "xs"], "x")
+  let d14 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 || v.x < 0 {v & {x: 7}}]}
+  b5b_rejected(d14, ["u", "xs"], "x")
+}
+
+///|
+test "5B list self-ref contribution forms" {
+  let b01_base =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {BODY}]}
+  let bodies : Array[String] = [
+    "v & {x: 7}", "{x: 7} & v", "v & {x: 7, y: 8}", "{x: 7}", "v & {x?: 7}", "v & {x: 7, y: v.y}",
+    "v & {x: *1 | 7}", "v & {x: 1}", "v & {x: int}", "v & {x: >=0}", "v & {x: v.x}",
+    "v & {x: v.x + 1}", "v & {x: 2}",
+  ]
+  for body in bodies {
+    let src = b01_base.replace(old="BODY", new=body)
+    b5b_rejected(src, ["u", "xs"], "x")
+  }
+  let g04 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|#O: {x: 7}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & #O}]}
+  b5b_rejected(g04, ["u", "xs"], "x")
+  let g05 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|#O: {x: int}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & #O}]}
+  b5b_rejected(g05, ["u", "xs"], "x")
+  let g09 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|#O: {x: 7}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {#O}}]}
+  b5b_rejected(g09, ["u", "xs"], "x")
+  let g11 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {
+    #|  let k = "x"
+    #|  xs?: [#I]
+    #|  xs: [for v in xs if v.x > 0 {v & {"\(k)": 7}}]
+    #|}
+  b5b_rejected(g11, ["u", "xs"], "x")
+}
+
+///|
+test "5B list self-ref different field and nested path allowed" {
+  let b01 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {y: 7}}]}
+  assert_eq(b5b_u_list_elem_field(b01, 0, "y"), Some(Int(7N)))
+  let b02 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.y > 0 {v & {x: 7}}]}
+  assert_eq(b5b_u_list_elem_field(b02, 0, "x"), Some(Int(7N)))
+  let f06 =
+    #|#K: {a: {x: *1 | int}, b: {x: *2 | int}}
+    #|u: {xs?: [#K], xs: [for v in xs if v.a.x > 0 {v & {b: {x: 7}}}]}
+  match b5b_u_list_elem_field(f06, 0, "b") {
+    Some(bv) => assert_eq(plan_test_field(bv, "x"), Some(Int(7N)))
+    None => fail("expected b field")
+  }
+  let f07 =
+    #|#K: {a: {x: *1 | int, y: *2 | int}}
+    #|u: {xs?: [#K], xs: [for v in xs if v.a.x > 0 {v & {a: {y: 7}}}]}
+  match b5b_u_list_elem_field(f07, 0, "a") {
+    Some(av) => {
+      assert_eq(plan_test_field(av, "x"), Some(Int(1N)))
+      assert_eq(plan_test_field(av, "y"), Some(Int(7N)))
+    }
+    None => fail("expected a field")
+  }
+  let f05 =
+    #|#J: {meta: {x: *1 | int, y: *2 | int}}
+    #|u: {xs?: [#J], xs: [for v in xs if v.meta.x > 0 {v & {meta: {x: 7}}}]}
+  b5b_rejected(f05, ["u", "xs"], "x")
+  let f10 =
+    #|#J: {meta: {x: *1 | int}}
+    #|u: {xs?: [#J], xs: [for v in xs if v.meta.x > 0 {v & {meta: {x: 7}}}]}
+  b5b_rejected(f10, ["u", "xs"], "x")
+  let nested_allowed =
+    #|#J: {meta: {x: *1 | int, y: *2 | int}}
+    #|u: {xs?: [#J], xs: [for v in xs if v.meta.y > 0 {v & {meta: {x: 7}}}]}
+  match b5b_u_list_elem_field(nested_allowed, 0, "meta") {
+    Some(mv) => {
+      assert_eq(plan_test_field(mv, "x"), Some(Int(7N)))
+      assert_eq(plan_test_field(mv, "y"), Some(Int(2N)))
+    }
+    None => fail("expected meta field")
+  }
+}
+
+///|
+test "5B list self-ref external source and empty basis allowed" {
+  let e01 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|base: [#I]
+    #|u: {xs: [for v in base if v.x > 0 {v & {x: 7}}]}
+  assert_eq(b5b_u_list_elem_field(e01, 0, "x"), Some(Int(7N)))
+  let e11 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs: [for v in xs if v.x > 0 {v & {x: 7}}]}
+  let r = eval_source(e11)
+  assert_false(r.is_bottom())
+  match plan_test_field(plan_test_field(r, "u").unwrap(), "xs") {
+    Some(List(l)) => assert_eq(l.elems.length(), 0)
+    _ => fail("expected empty list for E11 self basis")
+  }
+  let e03 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {
+    #|  let base = [#I]
+    #|  xs?: base
+    #|  xs: [for v in xs if v.x > 0 {v & {x: 7}}]
+    #|}
+  b5b_rejected(e03, ["u", "xs"], "x")
+}
+
+///|
+test "5B list self-ref nested owner and multiple positions" {
+  let e06 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {
+    #|  inner: {
+    #|    xs?: [#I]
+    #|    xs: [for v in xs if v.x > 0 {v & {x: 7}}]
+    #|  }
+    #|  xs?: [#I]
+    #|  xs: [for v in xs {v}]
+    #|}
+  b5b_rejected(e06, ["u", "inner", "xs"], "x")
+  let f01 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I, #I], xs: [for v in xs if v.x > 0 {v & {x: 7}}]}
+  b5b_rejected(f01, ["u", "xs"], "x")
+  let e08 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|#J: {x: *3 | int, w: *4 | int}
+    #|u: {
+    #|  xs?: [#I]
+    #|  ys?: [#J]
+    #|  xs: [for v in xs if v.x > 0 {v & {x: 7}}]
+    #|  ys: [for v in ys if v.x > 0 {v & {x: 7}}]
+    #|}
+  assert_true(
+    b5b_any_error_contains(e08, "cannot add field x: was already used"),
+  )
+  let e10 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: 7}}]}
+    #|v: u.xs[0]
+  b5b_rejected(e10, ["u", "xs"], "x")
+  let f04 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {
+    #|  xs?: [#I, #I]
+    #|  xs: [
+    #|    for i, v in xs if i == 0 {v & {x: 7}},
+    #|    for i, v in xs if i == 1 {v},
+    #|  ]
+    #|}
+  assert_eq(b5b_u_list_elem_field(f04, 0, "x"), Some(Int(7N)))
+  assert_eq(b5b_u_list_elem_field(f04, 1, "x"), Some(Int(1N)))
+  let f02 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I, #I], xs: [for i, v in xs if i == 0 {v & {x: 7}}]}
+  assert_true(b5b_any_error_contains(f02, "incompatible list lengths"))
+}
+
+///|
+test "5B list self-ref same value and constraints still reject" {
+  let cases : Array[(String, String)] = [
+    (
+      "#I: {x: *1 | int, y: *2 | int, z: x + y}\nu: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: 7}}]}\n",
+      "v & {x: 7}",
+    ),
+    (
+      "#I: {x: *1 | int, y: *2 | int, z: x + y}\nu: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: 1}}]}\n",
+      "same value",
+    ),
+    (
+      "#I: {x: *1 | int, y: *2 | int, z: x + y}\nu: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: int}}]}\n",
+      "int constraint",
+    ),
+    (
+      "#I: {x: *1 | int, y: *2 | int, z: x + y}\nu: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: >=0}}]}\n",
+      "bound",
+    ),
+    (
+      "#I: {x: *1 | int, y: *2 | int, z: x + y}\nu: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: v.x}}]}\n",
+      "same selector",
+    ),
+    (
+      "#I: {x: *1 | int, y: *2 | int, z: x + y}\nu: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: v.x + 1}}]}\n",
+      "computed",
+    ),
+    (
+      "#I: {x: *1 | 2}\nu: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: 1}}]}\n",
+      "choice1",
+    ),
+    (
+      "#I: {x: *1 | int}\nu: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: 2}}]}\n",
+      "default2",
+    ),
+    (
+      "#I: {x: *1 | int}\nu: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x?: 7}}]}\n",
+      "optional",
+    ),
+    (
+      "#I: {x: *1 | int}\nu: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: *1 | 7}}]}\n",
+      "default disj",
+    ),
+    (
+      "#I: {x: *1 | int}\nu: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: 7, y: 8}}]}\n",
+      "two fields",
+    ),
+  ]
+  for pair in cases {
+    let (src, _label) = pair
+    b5b_rejected(src, ["u", "xs"], "x")
+  }
+}
+
+///|
+test "5B list self-ref false filter does not add-field reject" {
+  let false_literal =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if false {v & {x: 7}}]}
+  assert_true(
+    b5b_any_error_contains(false_literal, "incompatible list lengths"),
+  )
+  assert_false(b5b_any_error_contains(false_literal, "cannot add field"))
+  let false_value =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 10000 {v & {x: 7}}]}
+  assert_true(b5b_any_error_contains(false_value, "incompatible list lengths"))
+  assert_false(b5b_any_error_contains(false_value, "cannot add field"))
+  let false_and =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 && false {v & {x: 7}}]}
+  assert_true(b5b_any_error_contains(false_and, "incompatible list lengths"))
+  assert_false(b5b_any_error_contains(false_and, "cannot add field"))
+  let false_lhs =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if false && v.x > 0 {v & {x: 7}}]}
+  assert_true(b5b_any_error_contains(false_lhs, "incompatible list lengths"))
+  assert_false(b5b_any_error_contains(false_lhs, "cannot add field"))
+}
+
+///|
+test "5B list self-ref struct brace conditional forms" {
+  let d04 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs { let n = v.x, if n > 0 {v & {x: 7}} }]}
+  b5b_rejected(d04, ["u", "xs", "0"], "x")
+  let g06 =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs {let ov = {x: 7}, if v.x > 0 {v & ov}}]}
+  b5b_rejected(g06, ["u", "xs", "0"], "x")
+  let brace_allowed =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs { let n = v.x, if n > 0 {v & {y: 7}} }]}
+  assert_eq(b5b_u_list_elem_field(brace_allowed, 0, "y"), Some(Int(7N)))
+}
+
+///|
+test "5B list self-ref cleanup and retry state" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let bad =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: 7}}]}
+  let good =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {y: 7}}]}
+  for _ in 0..<2 {
+    let bad_v = batch4a_eval_toplevel(ev, bad)
+    assert_true(bad_v.is_bottom())
+    assert_true(
+      collect_errors(bad_v).any(fn(e) {
+        e.message.contains("cannot add field x: was already used")
+      }),
+    )
+    assert_eq(ev.budget.current_depth(), 0)
+    assert_eq(ev.effective_list_building.length(), 0)
+    assert_eq(ev.list_read_frames.length(), 0)
+    assert_true(ev.list_frames.is_empty())
+    assert_false(ev.plan_pending)
+    assert_true(ev.host_frames.is_empty())
+    assert_true(ev.budget.matcher_fatal_trap is None)
+    assert_true(ev.plan_projection_active.values().to_array().all(fn(v) { !v }))
+    let good_v = batch4a_eval_toplevel(ev, good)
+    assert_false(good_v.is_bottom())
+    assert_eq(b5b_list_elem_field_from_u(good_v, 0, "y"), Some(Int(7N)))
+    assert_eq(ev.list_read_frames.length(), 0)
+    assert_eq(ev.budget.current_depth(), 0)
+    assert_true(ev.effective_list_building.length() == 0)
+  }
+  let limits : EvalLimits = { ..EvalLimits::default(), max_eval_steps: 40, }
+  let low = Evaluator::new_with_config(EvalConfig::new(limits~))
+  let low_v = batch4a_eval_toplevel(low, bad)
+  assert_true(low_v.is_bottom())
+  assert_eq(low.budget.current_depth(), 0)
+  assert_eq(low.effective_list_building.length(), 0)
+  assert_eq(low.list_read_frames.length(), 0)
+  assert_false(low.plan_pending)
+}
+
+///|
+test "5B list self-ref choice default and cache consistency" {
+  let good =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {y: 7}}]}
+  let bad =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.x > 0 {v & {x: 7}}]}
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  for _ in 0..<2 {
+    let gv = batch4a_eval_toplevel(ev, good)
+    assert_false(gv.is_bottom())
+    assert_eq(b5b_list_elem_field_from_u(gv, 0, "y"), Some(Int(7N)))
+    let bv = batch4a_eval_toplevel(ev, bad)
+    assert_true(bv.is_bottom())
+    assert_true(
+      collect_errors(bv).any(fn(e) {
+        e.message.contains("cannot add field x: was already used")
+      }),
+    )
+    assert_eq(ev.list_read_frames.length(), 0)
+    assert_eq(ev.budget.current_depth(), 0)
+  }
+  let other_good =
+    #|#I: {x: *1 | int, y: *2 | int, z: x + y}
+    #|u: {xs?: [#I], xs: [for v in xs if v.y > 0 {v & {x: 7}}]}
+  assert_eq(b5b_u_list_elem_field(other_good, 0, "x"), Some(Int(7N)))
+}
+
+///|
+fn b5br2_force(
+  ev : Evaluator,
+  frame : ListForceFrame,
+  i : Int32,
+  reject : Bool,
+) -> Unit raise {
+  match ev.force_list_position(frame, i) {
+    PlanReady(v, _) =>
+      if reject {
+        assert_true(
+          collect_errors(v).any(fn(e) {
+            e.message.contains("cannot add field x: was already used")
+          }),
+        )
+        assert_false(frame.ready.contains(i))
+      } else {
+        assert_eq(plan_test_field(v, "x"), Some(Int(7N)))
+        assert_true(frame.ready.contains(i))
+      }
+    PlanPending => fail("unexpected pending occurrence")
+  }
+  assert_true(frame.active.is_empty())
+  assert_true(ev.list_read_frames.is_empty())
+  assert_eq(ev.budget.current_depth(), 0)
+}
+
+///|
+test "5B R2 same raw struct, private yields and normalized list meet" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = ev.new_scope(None)
+  // Dynamic declaration is a provably strict write; a plain deferred
+  // literal may be admitted as a no-op on an owner-consumed path.
+  let raw = b4b_plan_expr_id(ev, scope, "{if true {(\"x\"): 7}}")
+  let before_parent = match ev.plan_nodes[raw] {
+    PStruct(node) => node.parent_scope.unwrap().id
+    _ => fail("fixture did not construct one raw PStruct")
+  }
+  let create = fn(key : String, label : String) -> Int32 raise {
+    let owner_scope = ev.new_scope(None)
+    let group : FieldGroup = {
+      name: key,
+      kind: Regular,
+      constraint: Normal,
+      entries: [],
+      state: Unstarted,
+      plan_ctx_id: 0,
+      plan_slot_idx: -1,
+    }
+    let host = ev.push_field_host_frame(owner_scope, group)
+    let instance = match
+      ev.prepare_plan_instance_roots([raw], host=Some(host)) {
+      PreparedReady(p) => p.id
+      _ => fail("expected prepared instance")
+    }
+    let old = ev.plan_active_instance_id
+    ev.plan_active_instance_id = instance
+    let prep = ev.new_list_preparation_context(
+      ev.make_list_owner_context(owner_scope, group, Some(host)),
+      NoIndependentBasis,
+    )
+    ev.plan_active_instance_id = old
+    ignore(ev.host_frames.pop())
+    let origin = b4b_plan_expr_id(ev, owner_scope, "{x:1, y:2}")
+    let f : ListReadFrame = {
+      origin_plan: origin,
+      origin_parts: Map([(origin, true)]),
+      reads: [[label]],
+      recording: false,
+      slot_prefixes: Map([]),
+      dep_stack: [],
+      violation: None,
+    }
+    ev.list_read_frames.push(f)
+    let id = match ev.list_yield_term(raw) {
+      Ok(id) => id
+      Err(_) => fail("failed yield")
+    }
+    ignore(ev.list_read_frames.pop())
+    // Later writes to this execution frame must never alter the saved snapshot.
+    f.reads.push(["x"])
+    assert_true(prep.preparation_id > 0)
+    println(
+      "5BR2 yield owner=\{owner_scope.id} instance=\{prep.owner.instance_id} prep=\{prep.preparation_id} branch=\{key} origin=\{origin} raw=\{raw} contribution=\{id} read=\{label}",
+    )
+    id
+  }
+  for reversed in [false, true] {
+    let first = create("A", if reversed { "y" } else { "x" })
+    let second = create("B", if reversed { "x" } else { "y" })
+    assert_true(first != raw && second != raw && first != second)
+    let shape : PreparedList = {
+      positions: [first, second],
+      open_list: false,
+      tails: [],
+    }
+    let frame : ListForceFrame = {
+      shape,
+      owner: None,
+      host: None,
+      ready: Map([]),
+      active: Map([]),
+      owner_diagnostics: Map([]),
+    }
+    for _ in 0..<2 {
+      b5br2_force(ev, frame, 0, !reversed)
+      b5br2_force(ev, frame, 1, reversed)
+    }
+    // One output position, both contribution orders, only one source conflicts.
+    let a : PreparedList = { ..shape, positions: [first], }
+    let b : PreparedList = { ..shape, positions: [second], }
+    for pair in [[a, b], [b, a]] {
+      match ev.meet_prepared_list_shapes(pair) {
+        EffectiveListReady(merged) => {
+          let shared : ListForceFrame = {
+            shape: merged,
+            owner: None,
+            host: None,
+            ready: Map([]),
+            active: Map([]),
+            owner_diagnostics: Map([]),
+          }
+          println(
+            "5BR2 meet input=0,0 output=0 branch=\{reversed} participant=\{pair[0].positions[0]},\{pair[1].positions[0]} normalized=\{merged.positions[0]}",
+          )
+          b5br2_force(ev, shared, 0, true)
+        }
+        _ => fail("list meet did not preserve joint output")
+      }
+    }
+    match ev.plan_nodes[raw] {
+      PStruct(node) => {
+        assert_eq(node.parent_scope.unwrap().id, before_parent)
+        assert_true(list_source_occurrence(node.parent_scope.unwrap()) is None)
+      }
+      _ => fail("shared raw node changed")
+    }
+  }
+}
+
+///|
+test "5B R2 nested contributions and per-path negative controls" {
+  let head = "#J:{meta:{x:*1|int,y:*2|int}}\nov:{n:{x:7}}\nu:{xs?:[#J],xs:[for v in xs if v.meta.x>0 {v & {"
+  let tail = "}}]}\n"
+  for
+    rhs in [
+      "meta:{x:7},meta:{y:8}", "meta:{y:8},meta:{x:7}", "meta:{x:int},meta:{x:1}",
+      "meta:ov.n", "meta:ov[\"n\"]",
+    ] {
+    b5b_rejected(head + rhs + tail, ["u", "xs"], "x")
+  }
+  b5b_rejected(head + "meta:{(\"x\"):7}" + tail, ["u", "xs", "0", "meta"], "x")
+  for control in ["meta:{(\"y\"):8}", "meta:v.meta"] {
+    assert_false(
+      b5b_any_error_contains(head + control + tail, "cannot add field"),
+    )
+  }
+}
+
+///|
+test "5B R2 independent active support is concrete, occurrence-local and order independent" {
+  let head = "#J:{x:*1|int,y:*2|int}\nu:{xs?:[#J],xs:[for v in xs {v & {"
+  let tail = "}}]}\n"
+  for
+    body in [
+      "if v.x>0 {x:7}, if v.y>0 {x:7}", "if v.y>0 {x:7}, if v.x>0 {x:7}", "if v.x>0 {x:int}, if v.y>0 {x:7}",
+      "if v.x>0 {x:7}, if v.y>0 {x:v.y+5}",
+    ] {
+    assert_eq(b5b_u_list_elem_field(head + body + tail, 0, "x"), Some(Int(7N)))
+  }
+  for
+    body in [
+      "if v.x>0 {x:7}, if v.y>0 {x:int}", "if v.x>0 {x:7}, if false {x:7}", "if v.x>0 {v & {x:7}}, if v.y>0 {x:7}",
+    ] {
+    assert_true(
+      b5b_any_error_contains(head + body + tail, "cannot add field x"),
+    )
+  }
+}
+
+///|
+test "5B R2 same raw element aliases route separate read frames" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let sc = ev.new_scope(None)
+  let raw = b4b_plan_expr_id(ev, sc, "{x:1,y:2}")
+  let bind = fn(name : String) -> Int32 raise {
+    match ev.plan_bind_ref(sc.id, name, raw, Map([])) {
+      Ok(id) => id
+      Err(_) => fail("could not allocate test binding")
+    }
+  }
+  let a = bind("a")
+  let b = bind("b")
+  assert_true(
+    a != b &&
+    ev.plan_unwrap_bindings(a) == raw &&
+    ev.plan_unwrap_bindings(b) == raw,
+  )
+  let frame = fn(id : Int32) -> ListReadFrame {
+    {
+      origin_plan: id,
+      origin_parts: Map([(id, true)]),
+      reads: [],
+      recording: true,
+      slot_prefixes: Map([]),
+      dep_stack: [],
+      violation: None,
+    }
+  }
+  let fa = frame(a)
+  let fb = frame(b)
+  ev.list_read_frames.push(fa)
+  ev.list_read_frames.push(fb)
+  let x = [PlanPathField(FieldKey::new(Regular, "x", 0))]
+  let y = [PlanPathField(FieldKey::new(Regular, "y", 0))]
+  ignore(ev.resolve_projection(a, x))
+  ignore(ev.resolve_projection(b, y))
+  assert_true(list_path_contains(fa.reads, ["x"]))
+  assert_false(list_path_contains(fa.reads, ["y"]))
+  assert_true(list_path_contains(fb.reads, ["y"]))
+  assert_false(list_path_contains(fb.reads, ["x"]))
+  // The raw structural term is a distinct *new* contribution when passed
+  // explicitly, even if it equals the payload of the passthrough binding.
+  let additions = []
+  ev.collect_list_term_contribs(a, fa.origin_parts, [], additions, 0)
+  assert_true(additions.is_empty())
+  ev.collect_list_term_contribs(raw, fa.origin_parts, [], additions, 0)
+  assert_true(list_path_contains(additions, ["x"]))
+  ignore(ev.list_read_frames.pop())
+  ignore(ev.list_read_frames.pop())
+}
+
+///|
+test "5B R2 resolved dynamic projection and declaration contributions" {
+  let head = "#J:{meta:{x:*1|int,y:*2|int}}\n"
+  let tail = "u:{xs?:[#J],xs:[for v in xs if v.meta.x>0 {v & {meta:ov[key2]}}]}\n"
+  assert_true(
+    b5b_any_error_contains(
+      head + "ov:{n:{x:7}}\nkey2:\"n\"\n" + tail,
+      "cannot add field x",
+    ),
+  )
+  assert_false(
+    b5b_any_error_contains(
+      head + "ov:{n:{y:8}}\nkey2:\"n\"\n" + tail,
+      "cannot add field",
+    ),
+  )
+  let alias_tail = "u:{xs?:[#J],xs:[for v in xs if v.meta.x>0 {v & {meta:ov}}]}\n"
+  assert_true(
+    b5b_any_error_contains(
+      head + "ov:{(\"x\"):7}\n" + alias_tail,
+      "cannot add field x",
+    ),
+  )
+  assert_false(
+    b5b_any_error_contains(
+      head + "ov:{(\"y\"):8}\n" + alias_tail,
+      "cannot add field",
+    ),
+  )
+}
+
+///|
+test "5B R2 source-level dependency is independent of yield iteration order" {
+  let head = "#J:{x:*1|int,y:*2|int}\nu:{xs?:[#J],xs:[for v in xs {v & {for k in ["
+  let tail = "] if v[k] == 2 {x:7}}}]}\n"
+  for labels in ["\"x\",\"y\"", "\"y\",\"x\""] {
+    assert_true(
+      b5b_any_error_contains(head + labels + tail, "cannot add field x"),
+    )
+  }
+}
+
+///|
+test "5B R2 dynamic and embedded actual support uses resolved source contribution" {
+  let head = "#J:{x:*1|int,y:*2|int}\nu:{xs?:[#J],xs:[for v in xs {v & {"
+  let tail = "}}]}\n"
+  for
+    body in [
+      "if v.x>0 {x:7},if v.y>0 {(\"x\"):7}", "if v.y>0 {(\"x\"):7},if v.x>0 {x:7}",
+      "if v.x>0 {x:7},if v.y>0 {{x:7}}",
+    ] {
+    assert_eq(b5b_u_list_elem_field(head + body + tail, 0, "x"), Some(Int(7N)))
+  }
+  for
+    body in [
+      "if v.x>0 {(\"x\"):7},if v.y>0 {x:7}", "if v.x>0 {(\"x\"):7},if v.y>0 {(\"x\"):7}",
+      "if v.x>0 {x:7},if v.y>0 {(\"x\"):int}", "if v.x>0 {x:7},if false {(\"x\"):7}",
+    ] {
+    assert_true(
+      b5b_any_error_contains(head + body + tail, "cannot add field x"),
+    )
+  }
+}
+
+///|
+test "5B R2 actual pending list position recovers same frame and caches only ready" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = ev.new_scope(None)
+  let binding : HostBinding = {
+    host_id: 71,
+    owner_scope_id: scope.id,
+    key: FieldKey::new(Regular, "u", scope.owner_pkg_id),
+    owner_pkg: scope.owner_pkg_id,
+    parent_host_id: 0,
+  }
+  let env : HostSlotEnv = {
+    binding,
+    view_generation: 1,
+    slot_groups: [],
+    slot_owner_scopes: [],
+    slot_index: Map([]),
+    phase: HostCollecting,
+    selection_identity: "",
+    ctx_id: 0,
+    potential_fields: [],
+    dynamic_sources: false,
+    dynamic_keys: Map([]),
+  }
+  ev.host_frames.push({ binding, env: Some(env), prep: None, })
+  let key = FieldKey::new(Regular, "a", scope.owner_pkg_id)
+  let raw = ev
+    .alloc_plan(
+      PHostSlot({
+        host_binding: binding,
+        segment: HostSlotField(key),
+        access_span: None,
+        view_generation: 1,
+        selection_identity: "",
+      }),
+    )
+    .unwrap()
+  let shape : PreparedList = { positions: [raw], tails: [], open_list: false, }
+  let frame : ListForceFrame = {
+    owner: None,
+    host: Some(binding),
+    shape,
+    active: Map([]),
+    ready: Map([]),
+    owner_diagnostics: Map([]),
+  }
+  assert_true(ev.force_list_position(frame, 0) is PlanPending)
+  assert_true(frame.active.is_empty())
+  assert_true(frame.ready.is_empty())
+  assert_true(ev.list_use_checks.is_empty())
+  assert_true(ev.list_actual_supports.is_empty())
+  assert_true(ev.list_direct_dynamic_checks.is_empty())
+  assert_true(ev.list_read_frames.is_empty())
+  assert_eq(ev.budget.current_depth(), 0)
+  let group : FieldGroup = {
+    name: "a",
+    kind: Regular,
+    constraint: Normal,
+    entries: [{ scope, payload: FieldExpr(@syntax.parse_expr("7").unwrap()), }],
+    state: Unstarted,
+    plan_ctx_id: 0,
+    plan_slot_idx: -1,
+  }
+  env.slot_groups.push(group)
+  env.slot_owner_scopes.push(scope)
+  env.slot_index.set(field_key_cache_key(key), 0)
+  for _ in 0..<2 {
+    match ev.force_list_position(frame, 0) {
+      PlanReady(v, _) => assert_eq(v, Int(7N))
+      PlanPending => fail("ready slot never recovered")
+    }
+    assert_eq(frame.ready.get(0), Some(Int(7N)))
+    assert_true(frame.active.is_empty())
+    assert_true(ev.list_use_checks.is_empty())
+    assert_true(ev.list_actual_supports.is_empty())
+    assert_true(ev.list_direct_dynamic_checks.is_empty())
+  }
+  assert_true(ev.plan_nodes[raw] is PHostSlot(_))
+  assert_eq(ev.host_frames.length(), 1)
+  ignore(ev.host_frames.pop())
+}
+
+///|
+test "5B R2 ordinary and actual nested leaf source grounding" {
+  let head = "#J:{x:*1|int,y:*2|int}\nu:{xs?:[#J],xs:[for v in xs {v & {"
+  let tail = "}}]}\n"
+  for
+    body in ["if v.x>0 {x:7},x:7", "x:7,if v.x>0 {x:7}", "if v.x>0 {x:7},x?:7"] {
+    assert_eq(b5b_u_list_elem_field(head + body + tail, 0, "x"), Some(Int(7N)))
+  }
+  for
+    body in ["if v.x>0 {x:7},x:int", "if v.x>0 {x:7},x:_", "if v.x>0 {x:7},y:7"] {
+    assert_true(
+      b5b_any_error_contains(head + body + tail, "cannot add field x"),
+    )
+  }
+  let nh = "#J:{meta:{x:*1|int,y:*2|int}}\nsupport:{box:{x:7}}\npick:\"box\"\nu:{xs?:[#J],xs:[for v in xs {v & {"
+  for
+    body in [
+      "if v.meta.x>0 {meta:{x:7}},if v.meta.y>0 {meta:{x:7}}", "if v.meta.y>0 {meta:{x:7}},if v.meta.x>0 {meta:{x:7}}",
+      "if v.meta.x>0 {meta:{x:7}},if v.meta.y>0 {meta:support[pick]}", "if v.meta.x>0 {meta:{x:7}},meta:{x:7}",
+    ] {
+    match b5b_u_list_elem_field(nh + body + tail, 0, "meta") {
+      Some(v) => assert_eq(plan_test_field(v, "x"), Some(Int(7N)))
+      _ => fail("missing nested support")
+    }
+  }
+}
+
+///|
+test "5B R2 admitted deferred ordinary leaves and strict new writes" {
+  let head = "#J:{meta:{x:*1|int,y:*2|int}}\nu:{xs?:[#J],xs:[for v in xs if v.meta.x>0 {v & {"
+  let tail = "}}]}\n"
+  for
+    body in [
+      "if true {meta:{x:7,y:8}}", "if true {meta:{(\"y\"):8,x:7}}", "if true {meta:{x:7}},if true {meta:{x:9,y:8}}",
+    ] {
+    match b5b_u_list_elem_field(head + body + tail, 0, "meta") {
+      Some(v) => {
+        assert_eq(plan_test_field(v, "x"), Some(Int(1N)))
+        assert_eq(plan_test_field(v, "y"), Some(Int(8N)))
+      }
+      _ => fail("deferred body lacked meta")
+    }
+  }
+  for
+    body in [
+      "if true {meta:{(\"x\"):7,y:8}}", "if true {v & {meta:{x:7}}}", "meta:{x:7}",
+    ] {
+    assert_true(
+      b5b_any_error_contains(head + body + tail, "cannot add field x"),
+    )
+  }
+}
+
+///|
+test "5B R2 shared delayed source keeps owner-specific admitted leaves" {
+  for rev in [false, true] {
+    let (first, second) = if rev { ("y", "x") } else { ("x", "y") }
+    for both in [false, true] {
+      let shared = if both { "if true {x:7,y:8}" } else { "if true {x:7}" }
+      let src = "#J:{x:*1|int,y:*2|int}\nshare:{" +
+        shared +
+        "}\na:{xs?:[#J],xs:[for v in xs if v." +
+        first +
+        ">0 {v & share}]}\nb:{xs?:[#J],xs:[for v in xs if v." +
+        second +
+        ">0 {v & share}]}\n"
+      let ev = Evaluator::new_with_config(EvalConfig::default())
+      let scope = b46_struct_scope(ev, "{\n" + src + "\n}")
+      for _ in 0..<2 {
+        let a = ev.eval_expr_in_scope(scope, @syntax.parse_expr("a").unwrap())
+        let b = ev.eval_expr_in_scope(scope, @syntax.parse_expr("b").unwrap())
+        assert_false(a.is_bottom())
+        assert_false(b.is_bottom())
+        assert_eq(
+          b5b_list_elem_field_from_u(a, 0, "x"),
+          Some(Int(if rev { 7N } else { 1N })),
+        )
+        assert_eq(
+          b5b_list_elem_field_from_u(a, 0, "y"),
+          Some(Int(if both && !rev { 8N } else { 2N })),
+        )
+        assert_eq(
+          b5b_list_elem_field_from_u(b, 0, "x"),
+          Some(Int(if rev { 1N } else { 7N })),
+        )
+        assert_eq(
+          b5b_list_elem_field_from_u(b, 0, "y"),
+          Some(Int(if both && rev { 8N } else { 2N })),
+        )
+        assert_true(ev.list_actual_supports.is_empty())
+        assert_true(ev.list_read_frames.is_empty())
+        assert_eq(ev.budget.current_depth(), 0)
+      }
+    }
+  }
+}
+
+///|
+test "5B R2 actual RHS dependency and contributor path fixed point" {
+  let head = "#J:{x:*1|int,y:*2|int,z:*3|int}\nu:{xs?:[#J],xs:[for v in xs {v & {"
+  let tail = "}}]}\n"
+  for
+    body in [
+      "if v.x>0 {x:7},if v.y>0 {x:v.x+6}", "if v.x>0 {x:7},if v.y>0 {x:v.y+5},if v.x>0 {y:2}",
+      "if v.x>0 {x:7,y:8},if v.y>0 {x:7,y:8}",
+    ] {
+    assert_true(
+      b5b_any_error_contains(head + body + tail, "cannot add field x"),
+    )
+  }
+  for
+    body in [
+      "if v.x>0 {x:7},x:v.y+5", "if v.x>0 {x:7,y:8},if v.y>0 {x:7,y:8},x:7", "if v.x>0 {x:7},if v.y>0 {x:7},if v.y>0 {y:8},y:8",
+    ] {
+    assert_eq(b5b_u_list_elem_field(head + body + tail, 0, "x"), Some(Int(7N)))
+  }
+}
+
+///|
+test "5B R2 consumed declaration keeps origin lexical binding without a write" {
+  let head = "#J:{x:*1|int,y:*2|int}\nu:{xs?:[#J],xs:[for v in xs if v.x>0 {v & {"
+  let tail = "}}]}\n"
+  for
+    body in [
+      "if true {x:7,y:x+1}", "if true {x:7,y:v.x+1}", "if true {X=x:7,y:X+1}",
+    ] {
+    assert_eq(b5b_u_list_elem_field(head + body + tail, 0, "x"), Some(Int(1N)))
+    assert_eq(b5b_u_list_elem_field(head + body + tail, 0, "y"), Some(Int(2N)))
+  }
+  let nested = "#J:{meta:{x:*1|int,y:*2|int}}\nu:{xs?:[#J],xs:[for v in xs if v.meta.x>0 {v & {if true {meta:{x:7,y:x+1}}}}]}\n"
+  match b5b_u_list_elem_field(nested, 0, "meta") {
+    Some(v) => {
+      assert_eq(plan_test_field(v, "x"), Some(Int(1N)))
+      assert_eq(plan_test_field(v, "y"), Some(Int(2N)))
+    }
+    _ => fail("nested consumed binding not retained")
+  }
+  let external = "#J:{x:*1|int,y:*2|int}\nshare:{if true {x:7,y:x+1}}\nu:{xs?:[#J],xs:[for v in xs if v.x>0 {v & share}]}\n"
+  assert_eq(b5b_u_list_elem_field(external, 0, "x"), Some(Int(1N)))
+  assert_eq(b5b_u_list_elem_field(external, 0, "y"), Some(Int(2N)))
+}
+
+///|
+test "5B R2 mode is per actual leaf, not the parent field or whole structure" {
+  let head = "#J:{meta:{x:*1|int,y:*2|int}}\nextra:{x:7,y:8}\nother:{y:8}\ncond:{if true {x:7,y:8}}\nu:{xs?:[#J],xs:[for v in xs if v.meta.x>0 {v & {if true {meta:"
+  let tail = "}}}]}\n"
+  for
+    rhs in [
+      "({x:7,y:8})", "{x:7 & int,y:8}", "{x:extra.x,y:8}", "{x:7,{y:8}}", "{other,x:7}",
+      "{v.meta,x:7,y:8}", "v.meta & {y:8}", "({y:8}&v.meta)", "cond", "cond & {}",
+      "{cond,y:8}", "{if true {cond},y:8}",
+    ] {
+    match b5b_u_list_elem_field(head + rhs + tail, 0, "meta") {
+      Some(v) => {
+        assert_eq(plan_test_field(v, "x"), Some(Int(1N)))
+        assert_eq(plan_test_field(v, "y"), Some(Int(8N)))
+      }
+      _ => fail("missing admissible leaf")
+    }
+  }
+  for
+    rhs in [
+      "extra", "(extra)", "{extra}", "{x:7}&{y:8}", "extra&{y:8}", "{{x:7},y:8}",
+      "{x:7,y:8}&{}", "v.meta&{x:7,y:8}", "{extra,x:7}",
+    ] {
+    assert_true(b5b_any_error_contains(head + rhs + tail, "cannot add field x"))
+  }
+}
+
+///|
+test "5B R2 origin projection requires same binding and same resolved path" {
+  let ev = Evaluator::new_with_config(EvalConfig::default())
+  let scope = ev.new_scope(None)
+  let raw = b4b_plan_expr_id(ev, scope, "{meta:{x:1,y:2},other:{x:1,y:2}}")
+  let a = ev.plan_bind_ref(scope.id, "a", raw, Map([])).unwrap()
+  let b = ev.plan_bind_ref(scope.id, "b", raw, Map([])).unwrap()
+  ev.list_element_binding_ids.set(a, true)
+  ev.list_element_binding_ids.set(b, true)
+  assert_true(
+    a != b &&
+    ev.plan_unwrap_bindings(a) == raw &&
+    ev.plan_unwrap_bindings(b) == raw,
+  )
+  let link : ListOccurrence = {
+    occurrence: 1,
+    prefix: ["meta"],
+    route: None,
+    track_ordinary: true,
+    origin: a,
+    parts: Map([(a, true)]),
+    reads: [["meta", "x"]],
+  }
+  let key = b4b_plan_expr_id(ev, scope, "\"meta\"")
+  let choose = fn(
+    origin : Int32,
+    seg : PlanPathSeg,
+    expected : String,
+  ) -> Int32 raise {
+    let captured = []
+    let selected = match
+      ev.resolve_projection(origin, [seg], capture=Some(captured)) {
+      ProjectionTerms(pid) => pid
+      ProjectionSlot(prep, si) =>
+        match ev.projection_slot_term(prep, si) {
+          ProjectionTerms(pid) => pid
+          _ => fail("actual projection slot had no term")
+        }
+      _ => fail("actual projection failed")
+    }
+    assert_eq(captured, [expected])
+    ev.list_wrap_origin_projection(origin, selected, captured).unwrap()
+  }
+  let same = choose(a, PlanPathDynamic(key), "meta")
+  let wrong_path = choose(
+    a,
+    PlanPathField(FieldKey::new(Regular, "other", 0)),
+    "other",
+  )
+  let wrong_owner = choose(
+    b,
+    PlanPathField(FieldKey::new(Regular, "meta", 0)),
+    "meta",
+  )
+  assert_true(ev.list_exact_origin_projection(same, link))
+  assert_false(ev.list_exact_origin_projection(wrong_path, link))
+  assert_false(ev.list_exact_origin_projection(wrong_owner, link))
+  assert_true(ev.plan_nodes[raw] is PStruct(_))
+  assert_true(
+    list_body_route_key(link) !=
+    list_body_route_key({ ..link, reads: [["meta", "y"]], }),
+  )
+  assert_true(
+    list_body_route_key(link) !=
+    list_body_route_key({ ..link, track_ordinary: false, }),
+  )
+}
+
+///|
+test "5B R2 rendered dynamic same-origin passthrough and equal-value negatives" {
+  let head = "#J:{meta:{x:*1|int,y:*2|int},other:{x:*1|int,y:*2|int}}\npick:\"meta\"\ncopy:{x:1,y:2}\nu:{xs?:[#J],xs:[for v in xs if v.meta.x>0 {v & {if true {meta:"
+  let tail = "}}}]}\n"
+  for rhs in ["v[pick]&{y:8}", "{v[pick],y:8}", "v[\"meta\"]&{y:8}"] {
+    match b5b_u_list_elem_field(head + rhs + tail, 0, "meta") {
+      Some(v) => {
+        assert_eq(plan_test_field(v, "x"), Some(Int(1N)))
+        assert_eq(plan_test_field(v, "y"), Some(Int(8N)))
+      }
+      _ => fail("same resolved origin path should pass")
+    }
+  }
+  for
+    rhs in [
+      "v.other", "v.other&{y:8}", "{v.other,y:8}", "copy", "{copy}", "v.meta&{x:1}",
+    ] {
+    assert_true(b5b_any_error_contains(head + rhs + tail, "cannot add field x"))
+  }
+}
+
+///|
+fn c08_expected_conflict(src : String, name : String) -> Unit raise {
+  let v = eval_source(src)
+  assert_true(v.is_bottom())
+  let errors = collect_errors(v)
+  assert_eq(errors.length(), 1)
+  assert_eq(errors[0].kind, SyntaxError)
+  assert_eq(
+    errors[0].message,
+    "cannot have both alias and field with name \"\{name}\" in same scope",
+  )
+}
+
+///|
+test "C08 bare field declaration cannot capture a declaration let" {
+  for
+    src in [
+      "u: {\n let x = \"x\"\n a: {x: 2}\n b: a[x]\n}\n", "u: {\n let x = 1\n a: {x: 2}\n b: a.x\n}\n",
+      "u: {\n let x = 1\n a: {x: 2}\n b: x\n}\n", "u: {let x=1,a:x:2,b:x}\n", "u:{let x=1,a:{b:{x:2}},c:x}\n",
+      "u:{let x=1,a:{x?:int},b:x}\n", "u: {let x=1,x:2,b:x}\n", "u: {x:2,let x=1,b:x}\n",
+    ] {
+    c08_expected_conflict(src, "x")
+  }
+}
+
+///|
+test "C08 legitimate lexical boundaries and initializer visibility" {
+  for
+    src in [
+      "u:{let x=\"x\", a:{\"x\":2}, b:a[x]}\n", "u:{let x=\"x\", a:{(x):2}, b:a[x]}\n",
+      "u:{a:{let x=1,b:x}, d:{x:2}}\n", "u:{let x=1, a:{let x=2,b:x}, b:x}\n", "u:{x:1,a:{x:2,b:x}}\n",
+      "u:{let x={x:2}, b:x.x}\n", "u:{x:1,a:[for x in [2] {x}]}\n", "u:{x:1,a:{let x=2,b:x}}\n",
+      "u:{let x=1,a:{x=\"y\":2,b:x},b:x}\n",
+    ] {
+    assert_false(eval_source(src).is_bottom())
+  }
+  c08_expected_conflict("u:{let x=1,a:{let x={x:2},b:x.x},b:x}\n", "x")
+}
+
+///|
+test "C08 source lexical conflict is checked in inactive branches" {
+  for
+    src in [
+      "u:{let x=1,a:{if false {x:2}},b:x}\n", "u:{let x=1,a:[for v in [] {{x:v}}],b:x}\n",
+      "u:{let x=1,#D:{x:2},b:x}\n",
+    ] {
+    c08_expected_conflict(src, "x")
+  }
+}
+
+///|
+test "C08 file-local declarations are not a merged package collision scope" {
+  let multi = eval_sources(["package p\nx:2\n", "package p\nlet x=1\nb:x\n"])
+  assert_false(multi.is_bottom())
+  assert_eq(plan_test_field(multi, "b"), Some(Int(1N)))
+  let nested = eval_sources(["package p\nx:2\n", "package p\nu:{let x=1,b:x}\n"])
+  assert_false(nested.is_bottom())
+  let alias_other = eval_sources([
+    "package p\nlet x=1\nb:x\n", "package p\nu:{x:2}\n",
+  ])
+  assert_false(alias_other.is_bottom())
+}
+
+///|
+test "C08 conflict is independent of ordinary reference attribution" {
+  let decls = b4c_parse_struct_decls("{let x=\"x\", a:{x:2}, b:a[x]}")
+  let ctx = StaticCheckCtx::new(EvalBudget::new(EvalLimits::default()))
+  let outcome = run_static_declaration_check_with_ctx(ctx, None, [], decls, [
+    "u",
+  ])
+  assert_true(outcome.completed)
+  assert_eq(outcome.errors.length(), 1)
+  assert_eq(outcome.errors[0].path, ["u", "a"])
+  assert_eq(ctx.declaration_conflicts.length(), 1)
+  let ids = b4c_decl_let_ids(ctx, "x")
+  assert_eq(ids.length(), 1)
+  assert_true(ctx.usages[ids[0]].referenced)
 }
