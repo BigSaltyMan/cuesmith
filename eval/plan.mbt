@@ -371,6 +371,17 @@ fn resolve_static_binding(
   kind : @syntax.IdentKind,
   name : String,
 ) -> StaticResolution {
+  // Reserved absolute identifiers never participate in lexical resolution.
+  if kind == Regular && name.has_prefix("__") {
+    if absolute_builtin_function(name) is Some(_) {
+      return ResolvedBuiltin
+    }
+    return if lookup_predeclared(name) is Some(_) {
+      ResolvedPredeclared
+    } else {
+      UnresolvedName
+    }
+  }
   let mut cur : StaticEnv? = Some(env)
   while cur is Some(frame) {
     if kind == Regular {
@@ -821,6 +832,20 @@ fn register_static_decls_into_frame(
         }
         match first.label {
           Ident(name, kind, label_span) => {
+            if name == "_" || name.has_prefix("__") {
+              push_static_error(
+                ctx.errors,
+                SyntaxError,
+                if name == "_" {
+                  "cannot use _ as label"
+                } else {
+                  "identifiers starting with '__' are reserved"
+                },
+                label_span,
+                prefix,
+              )
+              continue
+            }
             let id = new_static_binding(
               ctx,
               name,

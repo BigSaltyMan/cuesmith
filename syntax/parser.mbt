@@ -719,6 +719,18 @@ fn Parser::try_parse_simple_field_label(
   if ident_label_from_token(self.current()) is Some((name, kind)) &&
     self.is_label_suffix_at(self.pos + 1) {
     let tok = self.advance()
+    if name == "_" || name.has_prefix("__") {
+      raise ParseFail({
+        kind: InvalidLabel(
+          if name == "_" {
+            "cannot use _ as label"
+          } else {
+            "identifiers starting with '__' are reserved"
+          },
+        ),
+        span: tok.span,
+      })
+    }
     let (constraint, constraint_end) = self.parse_label_constraint_and_colon()
     self.last_height = 0
     return Some(
@@ -1517,7 +1529,19 @@ fn Parser::parse_atom_primary(self : Parser) -> Expr raise ParseFail {
     BytesLit(data) => Expr::Bytes(data, self.advance().span)
     Ident(name) => Expr::Ident(name, Regular, self.advance().span)
     DefIdent(name) => Expr::Ident(name, Def, self.advance().span)
-    HiddenIdent(name) => Expr::Ident(name, Hidden, self.advance().span)
+    // CUE's double-underscore spellings refer to predeclared names in
+    // expression position. Keep the existing AST shape; only the evaluator
+    // decides which such names are implemented. Bare labels remain reserved.
+    HiddenIdent(name) =>
+      Expr::Ident(
+        name,
+        if name.has_prefix("__") {
+          Regular
+        } else {
+          Hidden
+        },
+        self.advance().span,
+      )
     HiddenDefIdent(name) => Expr::Ident(name, HiddenDef, self.advance().span)
     _ => {
       self.fail_unexpected("expression")

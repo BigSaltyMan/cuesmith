@@ -348,12 +348,22 @@ def test_def_stdlib_validators(binary: Path, tmp: Path) -> None:
         f"def_out:\n{def_out.decode('utf-8', 'replace')}\nstdout:\n{p_bad.stdout.decode('utf-8', 'replace')}"
     )
 
+    assert b"strings.MinRunes(6)" in p_bad.stderr, p_bad.stderr
+    assert b"fewer than minimum 6" in p_bad.stderr, p_bad.stderr
+    assert not any(x in p_bad.stderr.lower() for x in
+                   (b"undefined reference", b"resource limit", b"exceeds limit")), p_bad.stderr
+
     bad_long = tmp / "bad_long.cue"
     bad_long.write_bytes(b'app: #App & {name: "this-name-is-way-too-long"}\n')
     p_bad2 = run_cli(binary, ["eval", "-c", str(re_eval_file), str(bad_long)], cwd=tmp)
     assert p_bad2.returncode == 1, (
         f"expected MaxRunes validator from def to reject long name, got {p_bad2.returncode}"
     )
+
+    assert b"strings.MaxRunes(12)" in p_bad2.stderr, p_bad2.stderr
+    assert b"more than maximum 12" in p_bad2.stderr, p_bad2.stderr
+    assert not any(x in p_bad2.stderr.lower() for x in
+                   (b"undefined reference", b"resource limit", b"exceeds limit")), p_bad2.stderr
 
     good_inst = tmp / "good_inst.cue"
     good_inst.write_bytes(b'app: #App & {name: "app-core"}\n')
@@ -362,6 +372,185 @@ def test_def_stdlib_validators(binary: Path, tmp: Path) -> None:
     )
     assert p_good.returncode == 0, p_good.stderr
     assert "app-core" in p_good.stdout.decode("utf-8")
+
+
+def test_definition_imported_owners(binary: Path, tmp: Path) -> None:
+    """Move the actual CLI output outside its module. Verify both generations."""
+    cases = [
+        # A library sees its own hidden slot; its caller cannot replace it.
+        ("live", '#T:{R=x:{n:*3|int,_h:n,"_h":71},y:R._h,q:x["_h"]}',
+         [('out:#A & {x:{n:11,_h:99}}', {"out":{"x":{"n":11,"_h":71},"y":11,"q":71}}),
+          ("out:#A & {x:n:11,y:99}", "conflicting values"), ("out:#A.x._h", "field")]),
+        # A value-only import still retains its delayed concrete-key binder.
+        ("frozen", 'import "strings"\nmarker:strings.ToUpper("z")\n#T:{base:*2|int,mirror:base,[K= =~"^p"]:{name:K,n:base}}',
+         [('out:#A & {base:9,px:{}}', {"out":{"base":9,"mirror":2,"px":{"name":"px","n":2}}}),
+          ('out:#A & {base:9,px:{name:"py"}}', "conflicting values")]),
+        # An imported disjunction (as a Value rather than a live plan) must
+        # remain in the same state; selecting its default alone is not enough.
+        ("choice", 'import "strings"\nmarker:strings.ToUpper("z")\n#T:*{u:2}|{v:"q"}',
+         [('out:#A',{"out":{"u":2}}),('out:#A & {}',"mismatched types disjunction and struct"),
+          ('out:#A & {u:2}',"mismatched types disjunction and struct")]),
+    ]
+    for name, library, probes in cases:
+        area = tmp / ("def_owner_" + name)
+        module = area / "module"
+        standalone = area / "standalone"
+        for folder in (module/"cue.mod", module/"lib", module/"app", standalone):
+            folder.mkdir(parents=True,exist_ok=True)
+        (module/"cue.mod/module.cue").write_text('module: "example.org/ownership@v0"\nlanguage:{version:"v0.9.0"}\n', encoding="utf-8")
+        (module/"lib/types.cue").write_text("package lib\n" + library + "\n",encoding="utf-8")
+        (module/"app/schema.cue").write_text('package app\nimport lib "example.org/ownership/lib"\n#A:lib.#T\n',encoding="utf-8")
+        doc=run_cli(binary, ["def","./app"],cwd=module)
+        assert doc.returncode==0,doc.stderr
+        (standalone/"first.cue").write_bytes(doc.stdout)
+        doc2=run_cli(binary,["def","first.cue"],cwd=standalone)
+        assert doc2.returncode==0,doc2.stderr
+        (standalone/"second.cue").write_bytes(doc2.stdout)
+        for instance,expected in probes:
+            text="package app\n"+instance+"\n"
+            (module/"app/instance.cue").write_text(text,encoding="utf-8")
+            (standalone/"instance.cue").write_text(text,encoding="utf-8")
+            for label,args,wd in (("source",["export","./app"],module),("first",["export","first.cue","instance.cue"],standalone),("second",["export","second.cue","instance.cue"],standalone)):
+                got=run_cli(binary,args,cwd=wd)
+                if isinstance(expected,dict):
+                    assert got.returncode==0 and json.loads(got.stdout)==expected,(name,label,got.stdout,got.stderr)
+                else:
+                    assert got.returncode!=0 and expected in got.stderr.decode(errors="replace").lower(),(name,label,got.stdout,got.stderr)
+
+
+def test_definition_document_roundtrip(binary: Path, tmp: Path) -> None:
+    """Use the shipped process, two document generations, and external inputs."""
+    work = tmp / "def_document_roundtrip"
+    work.mkdir()
+    # The two optional declarations must stay inside the owning conjunction.
+    # Merely conjoining the two close() calls plus floating both optional
+    # fields to document level still incorrectly accepts j or k.
+    cases = [
+        (["port:*80|int\nmirror:port"], "port:443", {"port": 443, "mirror": 443}, None),
+        (["port:*80|int\nmirror:port"], "port:443\nmirror:80", None, b"conflicting"),
+        (["#T:{n:int,twice:n*2}"], "out:#T & {n:8}", {"out":{"n":8,"twice":16}}, None),
+        (["{#Private:int}"], "out:#Private & 2", None, b"undefined reference"),
+        (['"n":3'], "out:n", None, b"undefined reference"),
+        (["n:3"], "out:n", {"n":3,"out":3}, None),
+        (["close({x:int,a?:int})\nk?:int", "close({x:int,b?:int})\nj?:string"],
+         "x:1", {"x":1}, None),
+        (["close({x:int,a?:int})\nk?:int", "close({x:int,b?:int})\nj?:string"],
+         'x:1\nj:"q"', None, b"not allowed"),
+        (["close({x:int,a?:int})\nk?:int", "close({x:int,b?:int})\nj?:string"],
+         'x:1\na:7', None, b"not allowed"),
+        (["let A=1\nleft:A", "let A=2\nright:A"], 'sum:left+right',
+         {"left":1,"right":2,"sum":3}, None),
+    ]
+    for ci, (texts, data, value, reason) in enumerate(cases):
+        names = []
+        for fi, text in enumerate(texts):
+            name = f"s{ci}-{fi}.cue"
+            (work / name).write_text(text + "\n", encoding="utf-8")
+            names.append(name)
+        instance = f"i{ci}.cue"
+        (work / instance).write_text(data + "\n", encoding="utf-8")
+        for generation in range(3):
+            p = run_cli(binary, ["export", *names, instance], cwd=work)
+            if reason is None:
+                assert p.returncode == 0, (ci, generation, p.stderr)
+                assert json.loads(p.stdout) == value, (ci, generation, p.stdout)
+            else:
+                assert p.returncode == 1 and reason in p.stderr.lower(), (ci, generation, p.stderr)
+            if generation < 2:
+                doc = run_cli(binary, ["def", *names], cwd=work)
+                assert doc.returncode == 0 and not doc.stderr, (ci, generation, doc.stderr)
+                name = f"d{ci}-{generation}.cue"
+                (work / name).write_bytes(doc.stdout)
+                names = [name]
+
+
+def test_definition_absolute_predeclared(binary: Path, tmp: Path) -> None:
+    """Preserve original predeclared identity, not merely the shadow-free text."""
+    types = [
+        ("string", '"ok"', "1"), ("bytes", "'ok'", "1"), ("bool", "true", "1"),
+        ("number", "2.5", '"x"'), ("int", "5", "2.5"), ("float", "2.5", "5"),
+        ("uint", "5", "-1"), ("rune", "32", "1114112"),
+        ("int8", "3", "128"), ("uint8", "3", "256"),
+        ("int16", "3", "32768"), ("uint16", "3", "65536"),
+        ("int32", "3", "2147483648"), ("uint32", "3", "4294967296"),
+        ("int64", "3", "9223372036854775808"), ("uint64", "3", "18446744073709551616"),
+        ("int128", "3", "170141183460469231731687303715884105728"),
+        ("uint128", "3", "340282366920938463463374607431768211456"),
+        ("float32", "2.5", "1e40"), ("float64", "3.5", "1e320"),
+    ]
+    funcs = [
+        ("len", "len([1,2])", "2", "42"),
+        ("close", "close({a:1})", "{a:1}", "{a:1,z:2}"),
+        ("and", "and([>=0,<=5])", "2", "9"), ("or", "or([1,2])", "1", "8"),
+        ("div", "div(7,2)", "3", "8"), ("mod", "mod(7,2)", "1", "8"),
+        ("quo", "quo(7,2)", "3", "8"), ("rem", "rem(7,2)", "1", "8"),
+        ("matchN", "matchN(1,[1,2])", "1", "7"),
+    ]
+    cases = [(name, name, good, bad) for name, good, bad in types] + funcs
+    for name, expr, good, bad in cases:
+        for topology in ("live", "frozen", "transitive"):
+            area = tmp / f"def_prelude_{name}_{topology}"
+            module = area / "module"
+            stand = area / "stand"
+            for folder in (module/"cue.mod", module/"lib", module/"base", module/"app", stand):
+                folder.mkdir(parents=True, exist_ok=True)
+            (module/"cue.mod/module.cue").write_text(
+                'module: "example.org/prelude@v0"\nlanguage:{version:"v0.9.0"}\n',encoding="utf-8"
+            )
+            text = f"#T:{{s:{expr}}}\n"
+            if topology == "frozen":
+                text = 'import "math"\nmarker: math.Pi\n' + text
+            if topology == "transitive":
+                (module/"base/a.cue").write_text("package base\n"+text,encoding="utf-8")
+                text = 'import "example.org/prelude/base"\n#T:base.#T\n'
+            (module/"lib/a.cue").write_text("package lib\n"+text,encoding="utf-8")
+            (module/"app/a.cue").write_text(
+                'package app\nimport "example.org/prelude/lib"\n#A:lib.#T\n', encoding="utf-8"
+            )
+            first=run_cli(binary,["def","./app"],cwd=module)
+            assert first.returncode==0, (name,topology,first.stderr)
+            assert ("__"+name).encode() in first.stdout, (name,topology,first.stdout)
+            (stand/"d.cue").write_bytes(first.stdout)
+            second=run_cli(binary,["def","d.cue"],cwd=stand)
+            assert second.returncode==0 and ("__"+name).encode() in second.stdout, (name,topology,second.stderr,second.stdout)
+            (stand/"dd.cue").write_bytes(second.stdout)
+            for value,expected in ((good,0),(bad,1)):
+                inst=f"package app\n{name}: {bad if any(name == t[0] for t in types) else 7}\nout:#A & {{s:{value}}}\n"
+                for dest in (module/"app/i.cue",stand/"i.cue"):
+                    dest.write_text(inst,encoding="utf-8")
+                src=run_cli(binary,["export","./app","-e","out"],cwd=module)
+                assert src.returncode==expected,(name,topology,value,src.stderr)
+                for doc in ("d.cue","dd.cue"):
+                    got=run_cli(binary,["export",doc,"i.cue","-e","out"],cwd=stand)
+                    assert got.returncode==expected,(name,topology,value,doc,got.stderr)
+                    if expected==0:
+                        assert json.loads(src.stdout)==json.loads(got.stdout),(name,topology,value,doc,got.stdout)
+    # True builtin call vs same spelling as imported package selector: the
+    # source evaluator treats the former as a builtin, not the import itself.
+    area=tmp/"prelude_import_call"
+    area.mkdir()
+    root=area/"root.cue"
+    root.write_text('package p\nimport len "list"\n#T:{n:len([1,2]), x:len.MinItems(0)}\n',encoding="utf-8")
+    d=run_cli(binary,["def","root.cue"],cwd=area)
+    assert d.returncode==0 and b"len([1, 2])" in d.stdout and b"list.MinItems" in d.stdout,d.stderr
+    (area/"d.cue").write_bytes(d.stdout)
+    (area/"i.cue").write_text("package p\nout:#T & {x:[]}\n",encoding="utf-8")
+    for doc in ("root.cue","d.cue"):
+        got=run_cli(binary,["export",doc,"i.cue","-e","out"],cwd=area)
+        assert got.returncode==0 and json.loads(got.stdout)=={"n":2,"x":[]},got.stderr
+    # Ordinary root references remain late-bound, whereas explicit absolute
+    # references reject the poison type. Quoted labels remain ordinary data.
+    root.write_text('package p\n#T:{n:string, s:__string, "_":7, "__private":8}\n',encoding="utf-8")
+    d=run_cli(binary,["def","root.cue"],cwd=area)
+    assert d.returncode==0 and b"n: string" in d.stdout and b"s: __string" in d.stdout,d.stderr
+    (area/"d.cue").write_bytes(d.stdout)
+    (area/"i.cue").write_text('package p\nstring:1\nout:#T & {n:1,s:"ok"}\n',encoding="utf-8")
+    for doc in ("root.cue","d.cue"):
+        got=run_cli(binary,["export",doc,"i.cue","-e","out"],cwd=area)
+        assert got.returncode==0 and json.loads(got.stdout)=={"n":1,"s":"ok","_":7,"__private":8},got.stderr
+    for bad in ('_: 5', '__int: 5', '#T:{__unknown: 5}', 'x: __unknown'):
+        got=run_cli(binary,["eval","-"],stdin_bytes=bad.encode(),cwd=area)
+        assert got.returncode!=0,(bad,got.stdout)
 
 
 def test_fmt(binary: Path, tmp: Path) -> None:
@@ -4024,6 +4213,9 @@ def main() -> int:
         test_vet,
         test_export,
         test_def_stdlib_validators,
+        test_definition_document_roundtrip,
+        test_definition_imported_owners,
+        test_definition_absolute_predeclared,
         test_fmt,
         test_unicode_and_error_edges,
         test_schema_commands,

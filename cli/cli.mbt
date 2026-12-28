@@ -1357,6 +1357,1380 @@ fn collect_data_parse_errors(
 }
 
 ///|
+/// Whole-file serialization must keep lexical binding sites and constraints.
+/// An evaluated Value is not a document IR: it deliberately forgets, for
+/// example, whether a label was an identifier, a quoted label, or embedded.
+priv struct DefinitionDocument {
+  files : Array[@syntax.File]
+  deps : Array[@eval.PackageUnit]
+  tags : Map[String, String?]
+}
+
+///|
+priv enum DefBinding {
+  Local(String)
+  Imported(String)
+}
+
+///|
+priv struct DefScope {
+  parent : DefScope?
+  ghosts : Map[String, DefGhost]
+  ghost_order : Array[DefGhost]
+  bindings : Map[String, DefBinding]
+}
+
+///|
+fn DefScope::child(self : DefScope) -> DefScope {
+  { parent: Some(self), ghosts: Map([]), ghost_order: [], bindings: Map([]), }
+}
+
+///|
+fn DefScope::lookup(self : DefScope, name : String) -> DefBinding? {
+  let mut cur = Some(self)
+  while cur is Some(s) {
+    if s.bindings.get(name) is Some(b) {
+      return Some(b)
+    }
+    cur = s.parent
+  }
+  None
+}
+
+///|
+/// Bare builtin calls ignore an import alias in the current evaluator but
+/// still respect lexical fields, lets, aliases and comprehension variables.
+fn DefScope::has_lexical_binding(self : DefScope, name : String) -> Bool {
+  let mut cur = Some(self)
+  while cur is Some(s) {
+    if s.bindings.get(name) is Some(Local(_)) {
+      return true
+    }
+    cur = s.parent
+  }
+  false
+}
+
+///|
+priv suberror DefFailure {
+  DefFailure(@eval.CueError)
+}
+
+///|
+priv struct DefLinker {
+  budget : @eval.EvalBudget
+  reserved : Map[String, Bool]
+  references : Map[String, Bool]
+  names : Map[String, String]
+  tags : Map[String, String?]
+  import_live : Map[String, Map[String, Bool]]
+  live_symbols : Map[String, String]
+  live_used : Map[String, Bool]
+  frozen_used : Map[String, Bool]
+  ghost_names : Map[String, String]
+  private_used : Map[String, Bool]
+  mut raw_zone : Bool
+  mut materializing : Bool
+  mut owner : String
+  mut foreign : Bool
+  mut collecting : Bool
+  suffixes : Map[String, Int32]
+  mut serial : Int32
+}
+
+///|
+priv struct DefGhost {
+  name : String
+  target : @syntax.Expr
+  terms : Array[@syntax.Expr]
+  mut used : Bool
+  mut emitted : Bool
+}
+
+///|
+fn DefLinker::ghost_field_name(
+  self : DefLinker,
+  k : @syntax.IdentKind,
+  n : String,
+) -> String {
+  let key = self.owner + ":" + def_field_key(k, n)
+  match self.ghost_names.get(key) {
+    Some(name) => name
+    None => {
+      let name = self.fresh("cueDocOwner")
+      self.ghost_names[key] = name
+      name
+    }
+  }
+}
+
+///|
+fn DefScope::ghost_binding(self : DefScope, key : String) -> DefGhost? {
+  let mut pos = Some(self)
+  while pos is Some(s) {
+    if s.ghosts.get(key) is Some(g) {
+      return Some(g)
+    }
+    if s.bindings.contains(key) {
+      return None
+    }
+    pos = s.parent
+  }
+  None
+}
+
+///|
+fn DefLinker::ghost_register(
+  self : DefLinker,
+  s : DefScope,
+  n : String,
+  k : @syntax.IdentKind,
+  e : @syntax.Expr,
+  p : @syntax.Span,
+) -> Unit {
+  if !self.foreign || self.raw_zone {
+    return
+  }
+  let key = if k == Regular { n } else { def_field_key(k, n) }
+  match s.ghosts.get(key) {
+    Some(g) => g.terms.push(e)
+    None => {
+      let g : DefGhost = {
+        name: self.fresh("cueDocScope"),
+        target: Ident(n, k, p),
+        terms: [e],
+        used: false,
+        emitted: false,
+      }
+      s.ghosts[key] = g
+      s.ghost_order.push(g)
+    }
+  }
+}
+
+///|
+fn DefLinker::ghost_root(
+  self : DefLinker,
+  e : @syntax.Expr,
+  s : DefScope,
+) -> @syntax.Expr raise DefFailure {
+  self.enter()
+  defer self.budget.leave_depth()
+  match e {
+    Ident(n, k, p) => {
+      let key = if k == Regular { n } else { def_field_key(k, n) }
+      match s.ghost_binding(key) {
+        Some(g) => {
+          g.used = true
+          Ident(g.name, Regular, p)
+        }
+        None => self.expr(e, s)
+      }
+    }
+    Selector(x, Ident(n, Hidden | HiddenDef as k), p) =>
+      Selector(self.ghost_root(x, s), Ident(self.ghost_field_name(k, n), k), p)
+    Selector(x, l, p) => Selector(self.ghost_root(x, s), l, p)
+    Index(x, i, p) => Index(self.ghost_root(x, s), self.expr(i, s), p)
+    Paren(x, p) => Paren(self.ghost_root(x, s), p)
+    Binary(And | Or as op, l, r, p) =>
+      Binary(op, self.ghost_root(l, s), self.ghost_root(r, s), p)
+    _ => {
+      let old = self.raw_zone
+      self.raw_zone = true
+      defer {
+        self.raw_zone = old
+      }
+      self.expr(e, s)
+    }
+  }
+}
+
+///|
+fn DefLinker::public_input(
+  self : DefLinker,
+  anchor : @syntax.Expr,
+  term : @syntax.Expr,
+) -> @syntax.Expr raise DefFailure {
+  self.enter()
+  defer self.budget.leave_depth()
+  let p = anchor.span()
+  match term {
+    Paren(t, _) | Alias(_, t, _) | Unary(Default, t, _) =>
+      self.public_input(anchor, t)
+    Binary(And | Or, l, r, _) =>
+      if l is Struct(_, _) ||
+        l is List(_, _, _, _) ||
+        l is Unary(Default, _, _) ||
+        l is Paren(_, _) {
+        self.public_input(anchor, l)
+      } else {
+        self.public_input(anchor, r)
+      }
+    Struct(ds, _) => {
+      // An owner-local slot belongs to the companion, never to the caller.
+      // Copy only public members from the external value, including unknown
+      // members of open structs; recurse into declared structured members.
+      let key = self.fresh("cueDocKey")
+      let val = self.fresh("cueDocItem")
+      let k = @syntax.Expr::Ident(key, Regular, p)
+      let v = @syntax.Expr::Ident(val, Regular, p)
+      let clauses : Array[@syntax.Clause] = [For(Some(key), val, anchor, p)]
+      let bodies : Array[@syntax.Decl] = []
+      let matched : Array[@syntax.Decl] = []
+      let mut fallback : @syntax.Expr? = None
+      let seen : Map[String, Bool] = Map([])
+      for d in ds {
+        if d is Field(ls, e, _, _) && !ls.is_empty() {
+          let label = match ls[0].label {
+            Ident(n, Regular, _) | StringLit(n, _) => Some(n)
+            _ => None
+          }
+          if label is Some(n) && !seen.contains(n) {
+            let rest : Array[@syntax.FieldLabel] = []
+            for j = 1; j < ls.length(); j = j + 1 {
+              rest.push(ls[j])
+            }
+            let shape = if rest.is_empty() {
+              e
+            } else {
+              @syntax.Expr::Struct([Field(rest, e, [], p)], p)
+            }
+            if ls[0].constraint == Normal ||
+              shape is Struct(_, _) ||
+              shape is List(_, _, _, _) ||
+              shape is Binary(And | Or, _, _, _) ||
+              shape is Paren(_, _) ||
+              shape is Unary(Default, _, _) {
+              seen[n] = true
+              let iskey = @syntax.Expr::Binary(Eq, k, String(n, p), p)
+              let notkey = @syntax.Expr::Binary(Neq, k, String(n, p), p)
+              fallback = Some(
+                match fallback {
+                  Some(prev) => Binary(Land, prev, notkey, p)
+                  None => notkey
+                },
+              )
+              if ls[0].constraint == Normal {
+                // A direct selection preserves a defaulted disjunction. Iterating
+                // its value would select a default before downstream unification.
+                matched.push(
+                  def_field(
+                    StringLit(n, p),
+                    self.public_input(Index(anchor, String(n, p), p), shape),
+                    Normal,
+                    p,
+                  ),
+                )
+              } else {
+                bodies.push(
+                  Comprehension(
+                    [If(iskey, p)],
+                    [
+                      def_field(
+                        DynamicExpr(k, p),
+                        self.public_input(v, shape),
+                        Normal,
+                        p,
+                      ),
+                    ],
+                    p,
+                  ),
+                )
+              }
+            }
+          }
+        }
+      }
+      let keep = def_field(DynamicExpr(k, p), v, Normal, p)
+      match fallback {
+        Some(condition) =>
+          bodies.push(Comprehension([If(condition, p)], [keep], p))
+        None => bodies.push(keep)
+      }
+      matched.push(Comprehension(clauses, bodies, p))
+      Struct(matched, p)
+    }
+    List(xs, tail, _, _) => {
+      let elems : Array[@syntax.ListElem] = []
+      let mut count = 0
+      for x in xs {
+        if x is Expr(term) {
+          elems.push(
+            Expr(
+              self.public_input(
+                Index(anchor, Int(count.to_string(), p), p),
+                term,
+              ),
+            ),
+          )
+          count += 1
+        } else {
+          return anchor
+        }
+      }
+      if tail is Some(t) {
+        let i = self.fresh("cueDocIndex")
+        let v = self.fresh("cueDocItem")
+        elems.push(
+          Comprehension(
+            [
+              For(Some(i), v, anchor, p),
+              If(
+                Binary(Ge, Ident(i, Regular, p), Int(count.to_string(), p), p),
+                p,
+              ),
+            ],
+            self.public_input(Ident(v, Regular, p), t),
+            p,
+          ),
+        )
+      }
+      List(elems, None, false, p)
+    }
+    _ => anchor
+  }
+}
+
+///|
+fn DefLinker::emit_ghosts(
+  self : DefLinker,
+  s : DefScope,
+  out : Array[@syntax.Decl],
+) -> Unit raise DefFailure {
+  // Only lexical companions actually selected by a foreign private path are
+  // emitted. A second iteration handles e.g. let A = X; use = A._private.
+  let mut changed = true
+  while changed {
+    changed = false
+    for g in s.ghost_order {
+      if g.used && !g.emitted {
+        g.emitted = true
+        changed = true
+        let anchor = self.expr(g.target, s)
+        let mut rex : @syntax.Expr? = None
+        for term in g.terms {
+          let raw = self.ghost_root(term, s)
+          let mut shape = term
+          let followed : Map[String, Bool] = Map([])
+          while shape is Ident(n, k, _) {
+            self.step()
+            let key = if k == Regular { n } else { def_field_key(k, n) }
+            if followed.contains(key) {
+              break
+            }
+            followed[key] = true
+            match s.ghost_binding(key) {
+              Some(next) if !next.terms.is_empty() => shape = next.terms[0]
+              _ => break
+            }
+          }
+          // Before the value boundary there is no caller contribution. Taking
+          // a public comprehension here would force a default prematurely.
+          let input = if self.materializing {
+            anchor
+          } else {
+            self.public_input(anchor, shape)
+          }
+          let partial = @syntax.Expr::Binary(And, input, raw, anchor.span())
+          rex = Some(
+            match rex {
+              Some(a) => Binary(And, a, partial, anchor.span())
+              None => partial
+            },
+          )
+        }
+        if rex is Some(body) {
+          out.push(Let(g.name, body, anchor.span()))
+        }
+      }
+    }
+  }
+}
+
+///|
+fn DefLinker::step(self : DefLinker) -> Unit raise DefFailure {
+  if self.budget.consume_step() is Err(e) {
+    raise DefFailure(@eval.CueError::new(ResourceLimit, e.message()))
+  }
+}
+
+///|
+fn DefLinker::enter(self : DefLinker) -> Unit raise DefFailure {
+  self.step()
+  if self.budget.enter_depth() is Err(e) {
+    raise DefFailure(@eval.CueError::new(ResourceLimit, e.message()))
+  }
+}
+
+///|
+fn DefLinker::bind(
+  self : DefLinker,
+  scope : DefScope,
+  name : String,
+  private_name : Bool,
+) -> Unit {
+  if self.collecting {
+    self.reserved[name] = true
+  }
+  let bound = if private_name && !self.collecting {
+    let mut candidate = "cueDocLocal\{self.serial}"
+    while self.reserved.contains(candidate) {
+      self.serial += 1
+      candidate = "cueDocLocal\{self.serial}"
+    }
+    self.serial += 1
+    self.reserved[candidate] = true
+    candidate
+  } else {
+    name
+  }
+  scope.bindings[name] = Local(bound)
+}
+
+///|
+fn DefLinker::name(self : DefLinker, scope : DefScope, s : String) -> String {
+  match scope.lookup(s) {
+    Some(Local(n)) => n
+    Some(Imported(path)) => {
+      self.references[path] = true
+      self.frozen_used[path] = true
+      self.names.get(path).unwrap_or(s)
+    }
+    None => {
+      if self.collecting {
+        self.reserved[s] = true
+      }
+      if self.foreign && @eval.definition_document_predeclared(s, callee=false) {
+        "__" + s
+      } else {
+        s
+      }
+    }
+  }
+}
+
+///|
+/// Classify the bare callee using the same distinction as eval_call. A
+/// foreign free builtin crosses a package boundary; an ordinary root free
+/// builtin must remain late-bound to its original package. Selectors still
+/// resolve imports through the normal expression linker.
+fn DefLinker::callee(
+  self : DefLinker,
+  e : @syntax.Expr,
+  s : DefScope,
+) -> @syntax.Expr raise DefFailure {
+  match e {
+    Ident(n, Regular, p) if @eval.definition_document_predeclared(
+        n,
+        callee=true,
+      ) &&
+      !s.has_lexical_binding(n) => {
+      self.enter()
+      defer self.budget.leave_depth()
+      if self.collecting {
+        self.reserved[n] = true
+      }
+      Ident(if self.foreign { "__" + n } else { n }, Regular, p)
+    }
+    Paren(x, p) => {
+      self.enter()
+      defer self.budget.leave_depth()
+      Paren(self.callee(x, s), p)
+    }
+    _ => self.expr(e, s)
+  }
+}
+
+///|
+fn def_base(path : String) -> String {
+  let mut segment = StringBuilder()
+  for ch in path {
+    if ch == '/' || ch == ':' {
+      segment = StringBuilder()
+    } else {
+      segment.write_char(ch)
+    }
+  }
+  segment.to_string()
+}
+
+///|
+fn DefLinker::fresh(self : DefLinker, base : String) -> String {
+  let mut name = base
+  let mut suffix = self.suffixes.get(base).unwrap_or(1)
+  while self.reserved.contains(name) {
+    name = "\{base}_\{suffix}"
+    suffix += 1
+  }
+  self.reserved[name] = true
+  self.suffixes[base] = suffix
+  name
+}
+
+///|
+fn DefLinker::field_binders(
+  self : DefLinker,
+  scope : DefScope,
+  ds : Array[@syntax.Decl],
+) -> Unit {
+  for d in ds {
+    if self.foreign &&
+      !self.raw_zone &&
+      d is Field(ls, e, _, p) &&
+      !ls.is_empty() &&
+      ls[0].label is Ident(n, Regular | Def as kind, _) {
+      let tail : Array[@syntax.FieldLabel] = []
+      for j = 1; j < ls.length(); j = j + 1 {
+        tail.push(ls[j])
+      }
+      let body = if tail.is_empty() {
+        e
+      } else {
+        @syntax.Expr::Struct([Field(tail, e, [], p)], p)
+      }
+      self.ghost_register(scope, n, kind, body, p)
+    }
+    if self.foreign &&
+      !self.raw_zone &&
+      d is Field(ls, _, _, _) &&
+      !ls.is_empty() &&
+      ls[0].label is Ident(n, Hidden | HiddenDef as k, _) {
+      let id = def_field_key(k, n)
+      if !scope.bindings.contains(id) {
+        scope.bindings[id] = Local(
+          if self.collecting {
+            "cueDocPrivate"
+          } else {
+            self.fresh("cueDocPrivate")
+          },
+        )
+      }
+    }
+    if d is Field(ls, _, _, _) &&
+      !ls.is_empty() &&
+      ls[0].label is Ident(n, Regular, _) {
+      self.bind(scope, n, false)
+    }
+  }
+}
+
+///|
+fn DefLinker::private_binders(
+  self : DefLinker,
+  scope : DefScope,
+  ds : Array[@syntax.Decl],
+  rename : Bool,
+) -> Unit {
+  for d in ds {
+    match d {
+      Let(n, e, p) => {
+        self.bind(scope, n, rename)
+        self.ghost_register(scope, n, Regular, e, p)
+      }
+      Field(ls, e, _, p) if !ls.is_empty() =>
+        if ls[0].alias_name is Some(n) {
+          self.bind(scope, n, rename)
+          let tail : Array[@syntax.FieldLabel] = []
+          for j = 1; j < ls.length(); j = j + 1 {
+            tail.push(ls[j])
+          }
+          let term = if tail.is_empty() {
+            e
+          } else {
+            @syntax.Expr::Struct([Field(tail, e, [], p)], p)
+          }
+          self.ghost_register(scope, n, Regular, term, p)
+        }
+      _ => ()
+    }
+  }
+}
+
+///|
+fn def_trim(s : String) -> String {
+  s.trim().to_owned()
+}
+
+///|
+fn def_tag_literal(
+  raw : String,
+  typ : String,
+  sp : @syntax.Span,
+) -> @syntax.Expr {
+  match typ {
+    "bool" => Bool(raw == "true", sp)
+    "int" | "number" => {
+      let negative = raw.has_prefix("-")
+      let digits = if negative || raw.has_prefix("+") {
+        raw.clamped_view(start=1).to_owned()
+      } else {
+        raw
+      }
+      let lit : @syntax.Expr = if typ == "int" {
+        Int(digits, sp)
+      } else {
+        Float(digits, sp)
+      }
+      if negative {
+        Unary(Minus, lit, sp)
+      } else {
+        lit
+      }
+    }
+    _ => String(raw, sp)
+  }
+}
+
+///|
+/// Validation already resolved/checked all controls. Preserve their selected
+/// scalar constraints in the standalone document, never re-run the evaluator.
+fn DefLinker::inject(
+  self : DefLinker,
+  rhs : @syntax.Expr,
+  attr : @syntax.Attribute,
+) -> @syntax.Expr {
+  if self.tags.is_empty() || attr.name != "tag" {
+    return rhs
+  }
+  let parts = attr.body
+    .split(",")
+    .map(fn(p) { def_trim(p.to_owned()) })
+    .collect()
+  if parts.is_empty() {
+    return rhs
+  }
+  let name = parts[0]
+  let mut typ = "string"
+  let shorts : Array[String] = []
+  for opt in parts {
+    if opt.has_prefix("type=") {
+      typ = def_trim(opt.clamped_view(start=5).to_owned())
+    } else if opt.has_prefix("short=") {
+      for s in opt.clamped_view(start=6).to_owned().split("|") {
+        shorts.push(def_trim(s.to_owned()))
+      }
+    }
+  }
+  let mut out = rhs
+  match self.tags.get(name) {
+    Some(Some(raw)) =>
+      out = Binary(And, out, def_tag_literal(raw, typ, attr.span), attr.span)
+    Some(None) if typ == "bool" =>
+      out = Binary(And, out, Bool(true, attr.span), attr.span)
+    _ => ()
+  }
+  for key in shorts {
+    if self.tags.get(key) is Some(None) {
+      out = Binary(And, out, def_tag_literal(key, typ, attr.span), attr.span)
+    }
+  }
+  out
+}
+
+///|
+fn DefLinker::strings(
+  self : DefLinker,
+  ps : Array[@syntax.StringInterpPart],
+  s : DefScope,
+) -> Array[@syntax.StringInterpPart] raise DefFailure {
+  let out : Array[@syntax.StringInterpPart] = []
+  for part in ps {
+    match part {
+      Text(_) => out.push(part)
+      Expr(e) => out.push(Expr(self.expr(e, s)))
+    }
+  }
+  out
+}
+
+///|
+fn DefLinker::clauses(
+  self : DefLinker,
+  cs : Array[@syntax.Clause],
+  scope : DefScope,
+) -> (Array[@syntax.Clause], DefScope) raise DefFailure {
+  let out : Array[@syntax.Clause] = []
+  let mut cur = scope
+  for c in cs {
+    self.step()
+    match c {
+      For(k, v, e, sp) => {
+        out.push(For(k, v, self.expr(e, cur), sp))
+        cur = cur.child()
+        if k is Some(n) {
+          self.bind(cur, n, false)
+        }
+        self.bind(cur, v, false)
+      }
+      If(e, sp) => out.push(If(self.expr(e, cur), sp))
+      Let(n, e, sp) => {
+        out.push(Let(n, self.expr(e, cur), sp))
+        cur = cur.child()
+        self.bind(cur, n, false)
+      }
+    }
+  }
+  (out, cur)
+}
+
+///|
+fn DefLinker::expr(
+  self : DefLinker,
+  e : @syntax.Expr,
+  s : DefScope,
+) -> @syntax.Expr raise DefFailure {
+  self.enter()
+  defer self.budget.leave_depth()
+  match e {
+    Ident(n, Regular, sp) => Ident(self.name(s, n), Regular, sp)
+    Ident(n, Hidden | HiddenDef as k, sp) if self.foreign =>
+      if self.raw_zone {
+        Ident(self.ghost_field_name(k, n), k, sp)
+      } else {
+        match s.lookup(def_field_key(k, n)) {
+          Some(Local(b)) => {
+            self.private_used[b] = true
+            Ident(b, Regular, sp)
+          }
+          _ => e
+        }
+      }
+    Selector(root, Ident(n, Hidden | HiddenDef as k), p) if self.foreign => {
+      let base = if self.raw_zone {
+        self.expr(root, s)
+      } else {
+        self.ghost_root(root, s)
+      }
+      Selector(base, Ident(self.ghost_field_name(k, n), k), p)
+    }
+    Selector(Ident(pkg_ref, Regular, ap), Ident(n, k), p) if s.lookup(pkg_ref)
+      is Some(Imported(path)) &&
+      self.import_live.get(path) is Some(names) &&
+      names.contains(def_field_key(k, n)) => {
+      self.references[path] = true
+      self.live_used[path] = true
+      Selector(
+        Ident(self.live_symbols.get(path).unwrap_or(pkg_ref), Regular, ap),
+        Ident(n, k),
+        p,
+      )
+    }
+    Unary(op, x, p) => Unary(op, self.expr(x, s), p)
+    Binary(op, l, r, p) => Binary(op, self.expr(l, s), self.expr(r, s), p)
+    Struct(ds, p) => Struct(self.inner(ds, s), p)
+    StringInterp(parts, p) => StringInterp(self.strings(parts, s), p)
+    BytesInterp(parts, p) => {
+      let out : Array[@syntax.BytesInterpPart] = []
+      for part in parts {
+        match part {
+          BytesChunk(_) => out.push(part)
+          Expr(x) => out.push(Expr(self.expr(x, s)))
+        }
+      }
+      BytesInterp(out, p)
+    }
+    List(xs, tail, open_, p) => {
+      let out : Array[@syntax.ListElem] = []
+      for x in xs {
+        match x {
+          Expr(v) => out.push(Expr(self.expr(v, s)))
+          Comprehension(cs, v, sp) => {
+            let (cs, sc) = self.clauses(cs, s)
+            out.push(Comprehension(cs, self.expr(v, sc), sp))
+          }
+        }
+      }
+      let t = match tail {
+        Some(x) => Some(self.expr(x, s))
+        None => None
+      }
+      List(out, t, open_, p)
+    }
+    Selector(root, label, p) => Selector(self.expr(root, s), label, p)
+    Index(root, i, p) => Index(self.expr(root, s), self.expr(i, s), p)
+    Slice(root, lo, hi, p) => {
+      let lo = match lo {
+        Some(x) => Some(self.expr(x, s))
+        None => None
+      }
+      let hi = match hi {
+        Some(x) => Some(self.expr(x, s))
+        None => None
+      }
+      Slice(self.expr(root, s), lo, hi, p)
+    }
+    Call(f, args, p) => {
+      let xs : Array[@syntax.Expr] = []
+      for x in args {
+        xs.push(self.expr(x, s))
+      }
+      Call(self.callee(f, s), xs, p)
+    }
+    Paren(x, p) => Paren(self.expr(x, s), p)
+    Alias(n, x, p) => {
+      let sub = s.child()
+      self.bind(sub, n, false)
+      Alias(n, self.expr(x, sub), p)
+    }
+    _ => e
+  }
+}
+
+///|
+fn DefLinker::inner(
+  self : DefLinker,
+  ds : Array[@syntax.Decl],
+  outer : DefScope,
+) -> Array[@syntax.Decl] raise DefFailure {
+  let s = outer.child()
+  self.field_binders(s, ds)
+  self.private_binders(s, ds, false)
+  self.decls(ds, s, None)
+}
+
+///|
+fn DefLinker::decls(
+  self : DefLinker,
+  ds : Array[@syntax.Decl],
+  s : DefScope,
+  vals : Map[String, @eval.Value]?,
+) -> Array[@syntax.Decl] raise DefFailure {
+  let out : Array[@syntax.Decl] = []
+  let private_exprs : Map[String, @syntax.Expr] = Map([])
+  let private_order : Array[String] = []
+  for d in ds {
+    self.step()
+    match d {
+      Field(ls, e, _, p) if self.foreign &&
+        !self.raw_zone &&
+        !ls.is_empty() &&
+        ls[0].label is Ident(n, Hidden | HiddenDef as kind, _) &&
+        s.lookup(def_field_key(kind, n)) is Some(Local(name)) => {
+        let tail : Array[@syntax.FieldLabel] = []
+        for j = 1; j < ls.length(); j = j + 1 {
+          tail.push(ls[j])
+        }
+        let rhs = if tail.is_empty() {
+          e
+        } else {
+          @syntax.Expr::Struct([Field(tail, e, [], p)], p)
+        }
+        let rhs = if kind == HiddenDef {
+          let key = "CueDocPrivateValue"
+          @syntax.Expr::Selector(
+            Struct([def_field(Ident(key, Def, p), rhs, Normal, p)], p),
+            Ident(key, Def),
+            p,
+          )
+        } else {
+          rhs
+        }
+        if private_exprs.get(name) is Some(old) {
+          private_exprs[name] = Binary(And, old, rhs, p)
+        } else {
+          private_exprs[name] = rhs
+          private_order.push(name)
+        }
+      }
+      Field(labels, e, attrs, p) => {
+        let ls : Array[@syntax.FieldLabel] = []
+        let mut sc = s
+        for i, fl in labels {
+          if i > 0 {
+            sc = sc.child()
+          }
+          let name = match fl.alias_name {
+            Some(n) => {
+              if i > 0 {
+                self.bind(sc, n, false)
+              }
+              Some(self.name(sc, n))
+            }
+            None => None
+          }
+          let l : @syntax.Label = match fl.label {
+            DynamicExpr(x, sp) => DynamicExpr(self.expr(x, sc), sp)
+            DynamicInterp(parts, sp) =>
+              DynamicInterp(self.strings(parts, sc), sp)
+            Pattern(a, x, sp) => {
+              let key = self.expr(x, sc)
+              if a is Some(n) {
+                sc = sc.child()
+                self.bind(sc, n, false)
+              }
+              Pattern(a, key, sp)
+            }
+            Ident(n, Hidden | HiddenDef as k, sp) if self.foreign &&
+              self.raw_zone => Ident(self.ghost_field_name(k, n), k, sp)
+            other => other
+          }
+          ls.push({ ..fl, alias_name: name, label: l, })
+        }
+        let mut rhs = self.expr(e, sc)
+        if !self.collecting &&
+          labels.length() == 1 &&
+          e is Binary(_, _, _, _) &&
+          def_arithmetic(e) {
+          if ls[0].label is Ident(n, k, _) &&
+            vals is Some(table) &&
+            table.get(def_field_key(k, n)) is Some(v) {
+            rhs = self.fold(v, e)
+          }
+        }
+        let keep : Array[@syntax.Attribute] = []
+        for a in attrs {
+          if a.name == "tag" {
+            if !self.collecting {
+              rhs = self.inject(rhs, a)
+            }
+          } else {
+            keep.push(a)
+          }
+        }
+        out.push(Field(ls, rhs, keep, p))
+      }
+      Let(n, e, p) => out.push(Let(self.name(s, n), self.expr(e, s), p))
+      Embed(e, a, p) => out.push(Embed(self.expr(e, s), a, p))
+      Comprehension(cs, body, p) => {
+        let (cs, sc) = self.clauses(cs, s)
+        out.push(Comprehension(cs, self.inner(body, sc), p))
+      }
+      Attribute(a) if a.name == "if" || a.name == "ignore" => ()
+      _ => out.push(d)
+    }
+  }
+  self.emit_ghosts(s, out)
+  let emitted : Map[String, Bool] = Map([])
+  let mut more = true
+  while more {
+    more = false
+    for n in private_order {
+      if self.private_used.contains(n) &&
+        !emitted.contains(n) &&
+        private_exprs.get(n) is Some(expr) {
+        emitted[n] = true
+        more = true
+        out.push(Let(n, self.expr(expr, s), expr.span()))
+      }
+    }
+    self.emit_ghosts(s, out)
+  }
+  out
+}
+
+///|
+fn def_field_key(k : @syntax.IdentKind, n : String) -> String {
+  match k {
+    Regular => "f:" + n
+    Def => "d:" + n
+    Hidden => "h:" + n
+    HiddenDef => "hd:" + n
+  }
+}
+
+///|
+/// Only literal arithmetic has no dependencies on further unification. Never
+/// replace selectors, references, disjunctions, closed sets, or tagged fields
+/// with a materialized snapshot merely because that snapshot looks concrete.
+fn def_arithmetic(e : @syntax.Expr) -> Bool {
+  match e {
+    Int(_, _) | Float(_, _) => true
+    Paren(x, _) | Unary(Plus | Minus, x, _) => def_arithmetic(x)
+    Binary(Add | Sub | Mul | QuoSlash | Div | Mod | Quo | Rem, x, y, _) =>
+      def_arithmetic(x) && def_arithmetic(y)
+    _ => false
+  }
+}
+
+///|
+fn DefLinker::fold(
+  self : DefLinker,
+  v : @eval.Value,
+  old : @syntax.Expr,
+) -> @syntax.Expr raise DefFailure {
+  if !(v is Int(_) || v is Float(_)) {
+    return old
+  }
+  let txt = match @codec.format_value_with_budget(v, self.budget) {
+    Ok(t) => t
+    Err(es) => if es.is_empty() { return old } else { raise DefFailure(es[0]) }
+  }
+  let neg = txt.has_prefix("-")
+  let digits = if neg { txt.clamped_view(start=1).to_owned() } else { txt }
+  let p = old.span()
+  let lit : @syntax.Expr = match v {
+    Int(_) => Int(digits, p)
+    _ => Float(digits, p)
+  }
+  if neg {
+    Unary(Minus, lit, p)
+  } else {
+    lit
+  }
+}
+
+///|
+/// Per-file embedded permission sets are intersected by the evaluator; a list
+/// of sibling embeds in the *same* struct extends that struct instead.
+/// Keep conditional fields and pattern declarations in their owning operand.
+/// Direct bound fields/definitions and file-private names remain declarations.
+fn def_add_contributions(
+  output : Array[@syntax.Decl],
+  owners : Array[@syntax.Expr],
+  sp : @syntax.Span,
+) -> Unit {
+  let mut terms = owners
+  while terms.length() > 1 {
+    let joined : Array[@syntax.Expr] = []
+    for i = 0; i < terms.length(); i = i + 2 {
+      if i + 1 < terms.length() {
+        joined.push(Binary(And, terms[i], terms[i + 1], sp))
+      } else {
+        joined.push(terms[i])
+      }
+    }
+    terms = joined
+  }
+  if !terms.is_empty() {
+    output.push(Embed(terms[0], [], sp))
+  }
+}
+
+///|
+fn DefLinker::package_decls(
+  self : DefLinker,
+  files : Array[@syntax.File],
+  vals : Map[String, @eval.Value]?,
+) -> Array[@syntax.Decl] raise DefFailure {
+  let pkg_scope : DefScope = {
+    parent: None,
+    ghosts: Map([]),
+    ghost_order: [],
+    bindings: Map([]),
+  }
+  for f in files {
+    self.field_binders(pkg_scope, f.decls)
+  }
+  let out : Array[@syntax.Decl] = []
+  let group_contributions = files.length() > 1 &&
+    files.any(fn(f) { f.decls.any(fn(d) { d is Embed(_, _, _) }) })
+  let owners : Array[@syntax.Expr] = []
+  for f in files {
+    let sc = pkg_scope.child()
+    for imp in f.imports {
+      for spec in imp.specs {
+        sc.bindings[spec.alias_name.unwrap_or(def_base(spec.path))] = Imported(
+          spec.path,
+        )
+      }
+    }
+    if files.length() == 1 && !self.foreign {
+      self.field_binders(sc, f.decls)
+    }
+    self.private_binders(sc, f.decls, files.length() > 1)
+    let ds = self.decls(f.decls, sc, vals)
+    if group_contributions {
+      let members : Array[@syntax.Decl] = []
+      for d in ds {
+        match d {
+          Embed(_, _, _) => members.push(d)
+          Field(ls, _, _, _) if !ls.is_empty() &&
+            (ls[0].constraint != Normal || ls[0].label is Pattern(_, _, _)) =>
+            members.push(d)
+          _ => out.push(d)
+        }
+      }
+      if members.length() == 1 &&
+        members[0] is Embed(e, attrs, _) &&
+        attrs.is_empty() {
+        owners.push(e)
+      } else if !members.is_empty() {
+        owners.push(Struct(members, f.span))
+      }
+    } else {
+      out.append(ds)
+    }
+  }
+  self.emit_ghosts(pkg_scope, out)
+  if !owners.is_empty() {
+    def_add_contributions(out, owners, files[0].span)
+  }
+  out
+}
+
+///|
+fn def_active_files(
+  files : Array[@syntax.File],
+  tags : Map[String, String?],
+) -> Array[@syntax.File] raise DefFailure {
+  let out : Array[@syntax.File] = []
+  for f in files {
+    match @eval.should_include_file_for_tags(f, tags) {
+      Ok(true) => out.push(f)
+      Ok(false) => ()
+      Err(e) => raise DefFailure(e)
+    }
+  }
+  out
+}
+
+///|
+fn def_field(
+  label : @syntax.Label,
+  e : @syntax.Expr,
+  c : @syntax.FieldConstraint,
+  p : @syntax.Span,
+) -> @syntax.Decl {
+  Field([{ alias_name: None, label, constraint: c, span: p, }], e, [], p)
+}
+
+///|
+/// A standard CUE value boundary. The evaluator passes list.Concat its
+/// materialized input; placing the original member declarations *inside* the
+/// struct preserves their regular/definition kind, lazy pattern keys and
+/// optional templates. It intentionally does not select a default disjunct
+/// from a definition or turn a public open field into a closed definition.
+fn def_package_value(
+  template : @syntax.Expr,
+  list_pkg : String,
+  p : @syntax.Span,
+) -> @syntax.Expr {
+  let inner = @syntax.Expr::List([Expr(template)], None, false, p)
+  let args = @syntax.Expr::List([Expr(inner)], None, false, p)
+  Index(
+    Call(
+      Selector(Ident(list_pkg, Regular, p), Ident("Concat", Regular), p),
+      [args],
+      p,
+    ),
+    Int("0", p),
+    p,
+  )
+}
+
+///|
+fn render_definition_document(
+  doc : DefinitionDocument,
+  checked : @eval.SchemaSession,
+) -> Result[String, Array[@eval.CueError]] {
+  let budget = checked.budget()
+  let linker : DefLinker = {
+    budget,
+    reserved: Map([]),
+    references: Map([]),
+    names: Map([]),
+    tags: doc.tags,
+    import_live: Map([]),
+    live_symbols: Map([]),
+    live_used: Map([]),
+    frozen_used: Map([]),
+    ghost_names: Map([]),
+    private_used: Map([]),
+    raw_zone: false,
+    materializing: false,
+    owner: "",
+    foreign: false,
+    collecting: true,
+    suffixes: Map([]),
+    serial: 0,
+  }
+  try {
+    let roots = def_active_files(doc.files, doc.tags)
+    if roots.is_empty() {
+      return match budget.check_output_bytes(3) {
+        Ok(_) => Ok("{}\n")
+        Err(e) => Err([@eval.CueError::new(ResourceLimit, e.message())])
+      }
+    }
+    let root = roots[0]
+    let sp = root.span
+    let snapshot : Map[String, @eval.Value]? = match checked.value() {
+      Struct(st) => {
+        let table = Map([])
+        for field in st.fields {
+          linker.step()
+          table[def_field_key(field.kind, field.name)] = field.value
+        }
+        Some(table)
+      }
+      _ => None
+    }
+    let depfiles : Array[Array[@syntax.File]] = []
+    let dep_ids : Map[String, Int32] = Map([])
+    let snapshots : Map[Int32, @eval.Value] = Map([])
+    for j, dep in doc.deps {
+      depfiles.push(def_active_files(dep.files, doc.tags))
+      let path = dep.import_path + ":" + dep.pkg_name
+      dep_ids[path] = j
+      let state = match checked.definition_document_view(path) {
+        Ok(Some(x)) => x
+        Ok(None) =>
+          raise DefFailure(
+            @eval.CueError::new(
+              InvalidOp,
+              "loaded package has no definition view: " + path,
+            ),
+          )
+        Err(e) => raise DefFailure(e)
+      }
+      let (snap, live) = state
+      let names : Map[String, Bool] = Map([])
+      for pair in live {
+        let (k, n) = pair
+        names[def_field_key(k, n)] = true
+      }
+      linker.import_live[path] = names
+      snapshots[j] = snap
+      if !dep.import_path.contains(":") &&
+        def_base(dep.import_path) == dep.pkg_name {
+        dep_ids[dep.import_path] = j
+        linker.import_live[dep.import_path] = names
+      }
+    }
+    // First discover live import references with lexical shadowing, and reserve
+    // all user bindings before allocating collision-free canonical aliases.
+    let _ = linker.package_decls(roots, None)
+    for i = depfiles.length() - 1; i >= 0; i = i - 1 {
+      let dep = doc.deps[i]
+      let full = dep.import_path + ":" + dep.pkg_name
+      let short = dep_ids.get(dep.import_path) == Some(i)
+      let live = linker.live_used.contains(full) ||
+        (short && linker.live_used.contains(dep.import_path))
+      let frozen = linker.frozen_used.contains(full) ||
+        (short && linker.frozen_used.contains(dep.import_path))
+      if live || frozen {
+        linker.owner = i.to_string()
+        linker.foreign = true
+        let _ = linker.package_decls(depfiles[i], None)
+        linker.foreign = false
+      }
+      if frozen {
+        linker.references["list"] = true
+      }
+    }
+    let paths : Array[String] = []
+    for k, _ in linker.references {
+      paths.push(k)
+    }
+    paths.sort_by(@eval.compare_cue_string)
+    for
+      word in [
+        "null", "true", "false", "bool", "int", "float", "string", "bytes", "number",
+        "len", "close", "and", "or", "div", "mod", "quo", "rem", "matchN",
+      ] {
+      linker.reserved[word] = true
+    }
+    let depnames : Map[Int32, String] = Map([])
+    let dep_live_names : Map[Int32, String] = Map([])
+    let specs : Array[@syntax.ImportSpec] = []
+    for path in paths {
+      if dep_ids.get(path) is Some(idx) {
+        let n = match depnames.get(idx) {
+          Some(a) => a
+          None => {
+            let a = linker.fresh("cueDocPkg")
+            depnames[idx] = a
+            a
+          }
+        }
+        linker.names[path] = n
+        if linker.live_used.contains(path) {
+          let l = match dep_live_names.get(idx) {
+            Some(name) => name
+            None => {
+              let name = linker.fresh("cueDocTemplate")
+              dep_live_names[idx] = name
+              name
+            }
+          }
+          linker.live_symbols[path] = l
+        }
+      } else {
+        let base = def_base(path)
+        let local_name = linker.fresh(base)
+        linker.names[path] = local_name
+        specs.push({
+          path,
+          alias_name: if local_name == base {
+            None
+          } else {
+            Some(local_name)
+          },
+          span: sp,
+        })
+      }
+    }
+    linker.collecting = false
+    let decls : Array[@syntax.Decl] = []
+    for i, files in depfiles {
+      let dep = doc.deps[i]
+      let full = dep.import_path + ":" + dep.pkg_name
+      if depnames.get(i) is Some(n) {
+        let is_frozen = linker.frozen_used.contains(full) ||
+          (
+            dep_ids.get(dep.import_path) == Some(i) &&
+            linker.frozen_used.contains(dep.import_path)
+          )
+        let pure_values : Map[String, @eval.Value]? = match snapshots.get(i) {
+          Some(Struct(st)) => {
+            let table = Map([])
+            for field in st.fields {
+              linker.step()
+              table[def_field_key(field.kind, field.name)] = field.value
+            }
+            Some(table)
+          }
+          _ => None
+        }
+        linker.owner = i.to_string()
+        if dep_live_names.get(i) is Some(t) {
+          linker.foreign = true
+          let template = @syntax.Expr::Struct(
+            linker.package_decls(files, pure_values),
+            sp,
+          )
+          linker.foreign = false
+          decls.push(Let(t, template, sp))
+        }
+        if is_frozen {
+          linker.foreign = true
+          linker.materializing = true
+          let value_arg = @syntax.Expr::Struct(
+            linker.package_decls(files, pure_values),
+            sp,
+          )
+          linker.materializing = false
+          linker.foreign = false
+          let lp = linker.names.get("list").unwrap_or("list")
+          decls.push(Let(n, def_package_value(value_arg, lp, sp), sp))
+        }
+      }
+    }
+    decls.append(linker.package_decls(roots, snapshot))
+    let imports : Array[@syntax.ImportDecl] = if specs.is_empty() {
+      []
+    } else {
+      [{ specs, grouped: specs.length() > 1, span: sp, }]
+    }
+    if decls.is_empty() && root.package_clause is None {
+      decls.push(Embed(Struct([], sp), [], sp))
+    }
+    let file : @syntax.File = { ..root, pre_package_attrs: [], imports, decls, }
+    match
+      @syntax.format_file_with_comments_bounded(
+        file,
+        [],
+        budget.limits().max_output_bytes,
+      ) {
+      Ok(t) => Ok(t)
+      Err(msg) => Err([@eval.CueError::new(ResourceLimit, msg)])
+    }
+  } catch {
+    DefFailure(e) => Err([e])
+  }
+}
+
+///|
 fn emit_formatted_session(
   session : @eval.SchemaSession,
   out_fmt : OutputFormat,
@@ -1364,6 +2738,7 @@ fn emit_formatted_session(
   indent : Int32,
   io : CliIo,
   default_file : String,
+  document? : DefinitionDocument,
 ) -> Int32 {
   let rendered_res : Result[String, Array[@eval.CueError]] = match out_fmt {
     OutJson => @codec.export_json_session(session, indent~)
@@ -1385,11 +2760,15 @@ fn emit_formatted_session(
             match checked.value() {
               Bottom(errs) => Err(errs)
               snap =>
-                @codec.format_value_with_budget(
-                  snap,
-                  checked.budget(),
-                  include_imports=true,
-                )
+                match document {
+                  Some(doc) => render_definition_document(doc, checked)
+                  None =>
+                    @codec.format_value_with_budget(
+                      snap,
+                      checked.budget(),
+                      include_imports=true,
+                    )
+                }
             }
           Err(errs) => Err(errs)
         }
@@ -1397,7 +2776,16 @@ fn emit_formatted_session(
   }
   match rendered_res {
     Ok(text) =>
-      write_bounded_output(io, session.budget().limits(), None, text + "\n")
+      write_bounded_output(
+        io,
+        session.budget().limits(),
+        None,
+        if document is Some(_) {
+          text
+        } else {
+          text + "\n"
+        },
+      )
     Err(errs) => {
       let tagged : Array[TaggedError] = []
       for e in errs {
@@ -1750,7 +3138,20 @@ fn run_eval_or_def(
     Some(expr) => @eval.SchemaSession::from_files_expr(files, expr, cfg)
     None => @eval.SchemaSession::from_files(files, cfg)
   }
-  emit_formatted_session(session, out_fmt, concrete, indent, io, default_file)
+  let document : DefinitionDocument? = if is_def && parsed_expr is None {
+    Some({ files, deps, tags, })
+  } else {
+    None
+  }
+  emit_formatted_session(
+    session,
+    out_fmt,
+    concrete,
+    indent,
+    io,
+    default_file,
+    document?,
+  )
 }
 
 ///|

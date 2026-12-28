@@ -644,9 +644,7 @@ fn Evaluator::collect_plan_embed_target_names(
     Unary(_, inner, _) =>
       self.collect_plan_embed_target_names(scope, inner, out, visited)
     Call(callee, args, _) =>
-      if args.length() == 1 &&
-        plan_callee_is_close(callee) &&
-        !is_bound_in_scope(scope, "close", Regular) {
+      if args.length() == 1 && plan_prelude_call(scope, callee, "close") {
         self.collect_plan_embed_target_names(scope, args[0], out, visited)
       } else {
         Ok(())
@@ -680,9 +678,7 @@ fn Evaluator::collect_plan_embed_regular_names(
     Unary(_, inner, _) =>
       self.collect_plan_embed_regular_names(scope, inner, out, visited)
     Call(callee, args, _) =>
-      if args.length() == 1 &&
-        plan_callee_is_close(callee) &&
-        !is_bound_in_scope(scope, "close", Regular) {
+      if args.length() == 1 && plan_prelude_call(scope, callee, "close") {
         self.collect_plan_embed_target_names(scope, args[0], out, visited)
       } else {
         Ok(())
@@ -2366,9 +2362,7 @@ fn plan_expr_result_boundary(
   match expr {
     Paren(inner, _) => plan_expr_result_boundary(scope, inner)
     Call(callee, args, _) =>
-      if args.length() == 1 &&
-        plan_callee_is_and(callee) &&
-        !is_bound_in_scope(scope, "and", Regular) {
+      if args.length() == 1 && plan_prelude_call(scope, callee, "and") {
         BoundaryBuiltinAnd
       } else {
         BoundaryOrdinary
@@ -2911,6 +2905,9 @@ fn Evaluator::plan_term_for_expr_body(
       }
     }
     Ident(name, kind, _) => {
+      if kind == Regular && name.has_prefix("__") {
+        return Ok(None)
+      }
       if kind == Regular && name == "_" && !is_bound_in_scope(scope, name, kind) {
         return match self.alloc_plan(PTop) {
           Err(v) => Err(v)
@@ -3050,20 +3047,14 @@ fn Evaluator::plan_term_for_expr_body(
       Ok(None)
     }
     Call(callee, args, span) =>
-      if args.length() == 1 &&
-        plan_callee_is_close(callee) &&
-        !is_bound_in_scope(scope, "close", Regular) {
+      if args.length() == 1 && plan_prelude_call(scope, callee, "close") {
         match self.plan_builtin_close(scope, args[0], span, visited, cache) {
           Err(v) => Err(v)
           Ok(pid) => Ok(Some(pid))
         }
-      } else if args.length() == 1 &&
-        plan_callee_is_and(callee) &&
-        !is_bound_in_scope(scope, "and", Regular) {
+      } else if args.length() == 1 && plan_prelude_call(scope, callee, "and") {
         self.plan_builtin_and_or(scope, true, args[0], visited, cache)
-      } else if args.length() == 1 &&
-        plan_callee_is_or(callee) &&
-        !is_bound_in_scope(scope, "or", Regular) {
+      } else if args.length() == 1 && plan_prelude_call(scope, callee, "or") {
         self.plan_builtin_and_or(scope, false, args[0], visited, cache)
       } else {
         Ok(None)
@@ -10515,19 +10506,16 @@ fn Evaluator::try_plan_field_group(
         Slice(_, _, _, _) => ()
         Index(_, _, _) => ()
         Call(callee, args, _) if args.length() == 1 &&
-          plan_callee_is_and(callee) &&
-          !is_bound_in_scope(fg.entries[0].scope, "and", Regular) => ()
+          plan_prelude_call(fg.entries[0].scope, callee, "and") => ()
         Call(callee, args, _) if args.length() == 1 &&
-          plan_callee_is_or(callee) &&
-          !is_bound_in_scope(fg.entries[0].scope, "or", Regular) => ()
+          plan_prelude_call(fg.entries[0].scope, callee, "or") => ()
         Binary(And, _, _, _) if fg.kind == Regular &&
           !fg.entries[0].scope.close_field_values => ()
         Binary(Or, _, _, _) => ()
         Unary(Default, _, _) => ()
         Ident(_, Def, _) | Ident(_, HiddenDef, _) => ()
         Call(callee, args, _) if args.length() == 1 &&
-          plan_callee_is_close(callee) &&
-          !is_bound_in_scope(fg.entries[0].scope, "close", Regular) => ()
+          plan_prelude_call(fg.entries[0].scope, callee, "close") => ()
         _ => return None
       }
     }
@@ -12261,9 +12249,7 @@ fn Evaluator::parse_plan_embed_expr_inner(
       Ok(Some(parsed))
     }
     Call(callee, args, _) =>
-      if args.length() == 1 &&
-        plan_callee_is_close(callee) &&
-        !is_bound_in_scope(scope, "close", Regular) {
+      if args.length() == 1 && plan_prelude_call(scope, callee, "close") {
         let parsed = match
           self.parse_plan_embed_expr(
             view,
@@ -14145,8 +14131,7 @@ fn Evaluator::expand_plan_source_embed_value(
               )
             Call(callee, args, _) =>
               if args.length() == 1 &&
-                plan_callee_is_close(callee) &&
-                !is_bound_in_scope(parent_scope, "close", Regular) {
+                plan_prelude_call(parent_scope, callee, "close") {
                 self.expand_plan_source_active_close(
                   act,
                   parent_scope,
@@ -14192,9 +14177,26 @@ fn plan_view_scope_field_key(
 }
 
 ///|
+/// Shape-only callers use plan_callee_is_*; every scope-aware call admission
+/// uses this shared check so an absolute builtin reaches the same plan as
+/// an ordinary unshadowed builtin, even when the ordinary name is bound.
+fn plan_prelude_call(
+  scope : Scope,
+  callee : @syntax.Expr,
+  name : String,
+) -> Bool {
+  match unwrap_plan_parens(callee) {
+    Ident(spelling, Regular, _) =>
+      absolute_builtin_function(spelling) == Some(name) ||
+      (spelling == name && !is_bound_in_scope(scope, name, Regular))
+    _ => false
+  }
+}
+
+///|
 fn plan_callee_is_close(callee : @syntax.Expr) -> Bool {
   match unwrap_plan_parens(callee) {
-    Ident("close", Regular, _) => true
+    Ident("close" | "__close", Regular, _) => true
     _ => false
   }
 }
@@ -14202,7 +14204,7 @@ fn plan_callee_is_close(callee : @syntax.Expr) -> Bool {
 ///|
 fn plan_callee_is_and(callee : @syntax.Expr) -> Bool {
   match unwrap_plan_parens(callee) {
-    Ident("and", Regular, _) => true
+    Ident("and" | "__and", Regular, _) => true
     _ => false
   }
 }
@@ -14210,7 +14212,7 @@ fn plan_callee_is_and(callee : @syntax.Expr) -> Bool {
 ///|
 fn plan_callee_is_or(callee : @syntax.Expr) -> Bool {
   match unwrap_plan_parens(callee) {
-    Ident("or", Regular, _) => true
+    Ident("or" | "__or", Regular, _) => true
     _ => false
   }
 }
@@ -15078,8 +15080,7 @@ fn Evaluator::expand_plan_source_embed_expr(
               )
             Call(callee, args, _) =>
               if args.length() == 1 &&
-                plan_callee_is_close(callee) &&
-                !is_bound_in_scope(pscope, "close", Regular) {
+                plan_prelude_call(pscope, callee, "close") {
                 self.expand_plan_source_active_close(
                   act,
                   pscope,
@@ -15091,14 +15092,8 @@ fn Evaluator::expand_plan_source_embed_expr(
                 )
               } else if args.length() == 1 &&
                 (
-                  (
-                    plan_callee_is_and(callee) &&
-                    !is_bound_in_scope(pscope, "and", Regular)
-                  ) ||
-                  (
-                    plan_callee_is_or(callee) &&
-                    !is_bound_in_scope(pscope, "or", Regular)
-                  )
+                  plan_prelude_call(pscope, callee, "and") ||
+                  plan_prelude_call(pscope, callee, "or")
                 ) {
                 self.expand_plan_source_active_selector(
                   act, pscope, expr, owner_pkg_id, under_closed, path_prefix,
@@ -15113,8 +15108,7 @@ fn Evaluator::expand_plan_source_embed_expr(
             unwrap_plan_parens(expr) {
             Call(callee, args, _) =>
               if args.length() == 1 &&
-                plan_callee_is_close(callee) &&
-                !is_bound_in_scope(pscope, "close", Regular) {
+                plan_prelude_call(pscope, callee, "close") {
                 match plan_embed_expr_shape(args[0]) {
                   PlanShapeStruct(decls) => Some(decls)
                   _ => None
@@ -20855,6 +20849,19 @@ fn Evaluator::plan_eval_evidence_ident(
   name : String,
   original_expr : @syntax.Expr,
 ) -> Result[Value, Value] {
+  if name.has_prefix("__") {
+    return match lookup_predeclared(name) {
+      Some(v) => Ok(v)
+      None =>
+        Err(
+          bottom_err(
+            UndefinedRef,
+            "undefined reference " + name,
+            span=original_expr.span(),
+          ),
+        )
+    }
+  }
   let mut cur : Scope? = Some(scope)
   while cur is Some(sc) {
     for ab in sc.aliases {
@@ -20946,6 +20953,14 @@ fn Evaluator::plan_evidence_ident_independent(
   name : String,
   visited : Array[String],
 ) -> Result[Bool, Value] {
+  if name.has_prefix("__") {
+    return if lookup_predeclared(name) is Some(_) ||
+      absolute_builtin_function(name) is Some(_) {
+      Ok(true)
+    } else {
+      Err(bottom_err(UndefinedRef, "undefined reference " + name))
+    }
+  }
   let mut cur : Scope? = Some(scope)
   while cur is Some(sc) {
     for ab in sc.aliases {

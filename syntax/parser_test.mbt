@@ -2322,3 +2322,28 @@ test "negative: parse_expr rejects empty input with UnexpectedEof" {
   assert_eq(err.span.start.line, 2)
   assert_eq(err.span.start.column, 1)
 }
+
+///|
+test "absolute predeclared spelling is regular expression; reserved bare labels are not bindings" {
+  for n in ["__string", "__int", "__close", "__madeUp"] {
+    assert_true(
+      must_parse_expr(n)
+      is @syntax.Expr::Ident(_, @syntax.IdentKind::Regular, _),
+    )
+  }
+  assert_true(
+    must_parse_expr("_local")
+    is @syntax.Expr::Ident(_, @syntax.IdentKind::Hidden, _),
+  )
+  assert_true(
+    must_parse_expr("_")
+    is @syntax.Expr::Ident(_, @syntax.IdentKind::Regular, _),
+  )
+  for source in ["_: 5", "__int: 5", "__unknown: 5", "x: __close: 1"] {
+    assert_true(@syntax.parse_file(source) is Err(_))
+  }
+  for
+    source in ["\"_\": 5", "\"__int\": 5", "_#__foo: 1", "for _ in [1] {a: 1}"] {
+    assert_true(@syntax.parse_file(source) is Ok(_))
+  }
+}

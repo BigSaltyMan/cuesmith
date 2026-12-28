@@ -4461,6 +4461,17 @@ fn Evaluator::eval_embed_entry(
 
 ///|
 fn lookup_predeclared(name : String) -> Value? {
+  // The official absolute spelling is not a new type or value. Resolve it
+  // using exactly the existing predeclared value registry.
+  let name = if name.has_prefix("__") {
+    let bare = name.clamped_view(start=2).to_owned()
+    if bare.has_prefix("_") || bare == "null" {
+      return None
+    }
+    bare
+  } else {
+    name
+  }
   match name {
     "_" => Some(Top)
     "null" => Some(Null)
@@ -4472,6 +4483,35 @@ fn lookup_predeclared(name : String) -> Value? {
         Some(nb) => Some(NumKind(nb))
         None => None
       }
+  }
+}
+
+///|
+/// The definition-document linker must distinguish value-position predeclared
+/// names from function-position predeclared names (an import alias is not a
+/// lexical field/let for a bare builtin call). Only established registry
+/// entries can be emitted with their official absolute spelling.
+pub fn definition_document_predeclared(name : String, callee~ : Bool) -> Bool {
+  if name.has_prefix("_") || name == "null" {
+    false
+  } else if callee {
+    static_builtin_function_name(name)
+  } else {
+    lookup_predeclared(name) is Some(_)
+  }
+}
+
+///|
+fn absolute_builtin_function(name : String) -> String? {
+  if name.has_prefix("__") {
+    let bare = name.clamped_view(start=2).to_owned()
+    if !bare.has_prefix("_") && static_builtin_function_name(bare) {
+      Some(bare)
+    } else {
+      None
+    }
+  } else {
+    None
   }
 }
 
@@ -4808,6 +4848,20 @@ fn Evaluator::lookup_ident_with_origin(
   kind : @syntax.IdentKind,
   span : @syntax.Span,
 ) -> (Value, ReadOrigin) {
+  if kind == Regular && name.has_prefix("__") {
+    if lookup_predeclared(name) is Some(v) {
+      return (v, Other)
+    }
+    return (
+      self.eval_bottom_failure(
+        StaticReferenceError,
+        UndefinedRef,
+        "undefined reference `\{name}`",
+        span~,
+      ),
+      Other,
+    )
+  }
   let mut cur : Scope? = Some(scope)
   let mut saw_optional_local = false
   while cur is Some(sc) {
@@ -8413,6 +8467,7 @@ fn Evaluator::eval_builtin_call(
   self : Evaluator,
   scope : Scope,
   name : String,
+  spelling : String,
   args : Array[@syntax.Expr],
   span : @syntax.Span,
 ) -> Value {
@@ -8489,7 +8544,7 @@ fn Evaluator::eval_builtin_call(
         )
       }
       let call_expr = @syntax.Expr::Call(
-        @syntax.Expr::Ident(name, @syntax.IdentKind::Regular, span),
+        @syntax.Expr::Ident(spelling, @syntax.IdentKind::Regular, span),
         args,
         span,
       )
@@ -8542,7 +8597,7 @@ fn Evaluator::eval_builtin_call(
         )
       }
       let call_expr = @syntax.Expr::Call(
-        @syntax.Expr::Ident(name, @syntax.IdentKind::Regular, span),
+        @syntax.Expr::Ident(spelling, @syntax.IdentKind::Regular, span),
         args,
         span,
       )
@@ -10045,19 +10100,11 @@ fn Evaluator::eval_call(
 ) -> Value {
   match callee {
     Ident(name, Regular, _) =>
-      if !is_bound_in_scope(scope, name, Regular) {
-        match name {
-          "close"
-          | "len"
-          | "and"
-          | "or"
-          | "div"
-          | "mod"
-          | "quo"
-          | "rem"
-          | "matchN" => return self.eval_builtin_call(scope, name, args, span)
-          _ => ()
-        }
+      if absolute_builtin_function(name) is Some(builtin) {
+        return self.eval_builtin_call(scope, builtin, name, args, span)
+      } else if !is_bound_in_scope(scope, name, Regular) &&
+        static_builtin_function_name(name) {
+        return self.eval_builtin_call(scope, name, name, args, span)
       }
     Selector(Ident(alias_name, Regular, _), Ident(fn_name, Regular), _) =>
       match self.resolve_import_for_call(scope, alias_name, span) {
@@ -11390,6 +11437,13 @@ fn Evaluator::operand_origin_expr(
     Paren(inner, _) | Alias(_, inner, _) | Unary(Default, inner, _) =>
       self.operand_origin_expr(scope, inner, depth + 1)
     Ident(name, kind, _) => {
+      if kind == Regular && name.has_prefix("__") {
+        return if lookup_predeclared(name) is Some(_) {
+          PredeclaredConstraint
+        } else {
+          DerivedConstraint
+        }
+      }
       let mut cur : Scope? = Some(scope)
       while cur is Some(sc) {
         if kind == Regular &&
@@ -11988,5 +12042,175 @@ fn Evaluator::list_record_lexical_read(
         return
       }
     }
+  }
+}
+
+///|
+priv suberror DocumentProjectionFailure {
+  DocumentProjectionFailure(CueError)
+}
+
+///|
+fn document_projection_step(
+  b : EvalBudget,
+) -> Unit raise DocumentProjectionFailure {
+  if b.consume_step() is Err(e) {
+    raise DocumentProjectionFailure(CueError::new(ResourceLimit, e.message()))
+  }
+}
+
+///|
+fn document_projection_copy(
+  v : Value,
+  b : EvalBudget,
+) -> Value raise DocumentProjectionFailure {
+  document_projection_step(b)
+  if b.enter_depth() is Err(e) {
+    raise DocumentProjectionFailure(CueError::new(ResourceLimit, e.message()))
+  }
+  defer b.leave_depth()
+  match v {
+    Struct(s) => {
+      let fields : Array[StructField] = []
+      for f in s.fields {
+        if f.kind != Hidden && f.kind != HiddenDef {
+          fields.push({ ..f, value: document_projection_copy(f.value, b), })
+        }
+      }
+      let patterns : Array[PatternConstraint] = []
+      for pat in s.patterns {
+        patterns.push({
+          ..pat,
+          key_constraint: document_projection_copy(pat.key_constraint, b),
+          value_constraint: document_projection_copy(pat.value_constraint, b),
+        })
+      }
+      let closed_rules : Array[AllowedSet] = []
+      for rule in s.closed_rules {
+        let ps : Array[Value] = []
+        for x in rule.patterns {
+          ps.push(document_projection_copy(x, b))
+        }
+        let allowed : Array[String] = []
+        for n in rule.fields {
+          document_projection_step(b)
+          allowed.push(n)
+        }
+        closed_rules.push({ ..rule, fields: allowed, patterns: ps, })
+      }
+      Struct({
+        fields,
+        patterns,
+        closed_rules,
+        allow_ellipsis: s.allow_ellipsis,
+        deferred_ids: [],
+      })
+    }
+    List(l) => {
+      let elems : Array[Value] = []
+      for x in l.elems {
+        elems.push(document_projection_copy(x, b))
+      }
+      let tail = match l.tail {
+        Some(t) => Some(document_projection_copy(t, b))
+        None => None
+      }
+      List({ elems, tail, })
+    }
+    Disjunction(d) => {
+      let items : Array[Disjunct] = []
+      for arm in d.items {
+        items.push({ ..arm, value: document_projection_copy(arm.value, b), })
+      }
+      Disjunction({ ..d, items, })
+    }
+    Constrained(inner, cs) => {
+      let out : Array[ValidatorConstraint] = []
+      for c in cs {
+        match c {
+          Builtin(p, n, args) => {
+            let a = []
+            for x in args {
+              a.push(document_projection_copy(x, b))
+            }
+            out.push(Builtin(p, n, a))
+          }
+          MatchN(x, vs) => {
+            let arr = []
+            for a in vs {
+              arr.push(document_projection_copy(a, b))
+            }
+            out.push(MatchN(document_projection_copy(x, b), arr))
+          }
+        }
+      }
+      Constrained(document_projection_copy(inner, b), out)
+    }
+    _ => {
+      let used : Ref[Int32] = { val: b.steps_used(), }
+      let copy = clone_value_detached_rec(
+        v,
+        b.current_depth() - 1,
+        b.limits().max_depth,
+        used,
+        b.limits().max_eval_steps,
+      )
+      while b.steps_used() < used.val {
+        document_projection_step(b)
+      }
+      match copy {
+        Ok(value) => value
+        Err(e) => raise DocumentProjectionFailure(e)
+      }
+    }
+  }
+}
+
+///|
+/// A detached, public import snapshot and the names with a retained lexical
+/// field plan. Used only when exporting a standalone definition document;
+/// no owner id, evaluation scope, cache or mutable session storage escapes.
+/// A missing path is not an imported local package (e.g. a standard library).
+pub fn SchemaSession::definition_document_view(
+  self : SchemaSession,
+  path : String,
+) -> Result[(Value, Array[(@syntax.IdentKind, String)])?, CueError] {
+  let ev = self.ev
+  try {
+    document_projection_step(ev.budget)
+    let snap = match ev.imported_packages.get(path) {
+      Some(v) => v
+      None => return Ok(None)
+    }
+    let live : Array[(@syntax.IdentKind, String)] = []
+    if ev.imported_plan_scopes.get(path) is Some(scope) &&
+      ev.imported_plan_roots.get(path) is Some(pid) &&
+      ev.plan_nodes[pid] is PStruct(_) &&
+      snap is Struct(s) {
+      for f in s.fields {
+        document_projection_step(ev.budget)
+        if find_field_group(scope, f.kind, f.name) is Some(g) &&
+          g.constraint == Normal &&
+          !g.entries.is_empty() {
+          let mut is_live = true
+          if f.kind == Regular {
+            for entry in g.entries {
+              match entry.payload {
+                FieldExpr(e) if plan_expr_has_hidden(e) => is_live = false
+                FieldValue(v, _, _) if plan_value_has_hidden(v) =>
+                  is_live = false
+                _ => ()
+              }
+            }
+          }
+          if is_live {
+            live.push((f.kind, f.name))
+          }
+        }
+      }
+    }
+    Ok(Some((document_projection_copy(snap, ev.budget), live)))
+  } catch {
+    DocumentProjectionFailure(e) => Err(e)
   }
 }

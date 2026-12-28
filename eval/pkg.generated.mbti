@@ -42,6 +42,8 @@ pub fn count_file_ast_nodes(@syntax.File, Int32) -> Result[Int32, LimitError]
 
 pub fn dedup_sorted_errors(Array[CueError]) -> Array[CueError]
 
+pub fn definition_document_predeclared(String, callee~ : Bool) -> Bool
+
 pub fn eval_expr(@syntax.Expr, limits? : EvalLimits) -> Value
 
 pub fn eval_expr_with_config(@syntax.Expr, EvalConfig) -> Value
@@ -394,6 +396,7 @@ pub(all) enum ResourceScanResult {
 
 type SchemaSession
 pub fn SchemaSession::budget(Self) -> EvalBudget
+pub fn SchemaSession::definition_document_view(Self, String) -> Result[(Value, Array[(@syntax.IdentKind, String)])?, CueError]
 pub fn SchemaSession::from_file(@syntax.File, EvalConfig, budget? : EvalBudget) -> Self
 pub fn SchemaSession::from_files(Array[@syntax.File], EvalConfig, budget? : EvalBudget) -> Self
 pub fn SchemaSession::from_files_expr(Array[@syntax.File], @syntax.Expr, EvalConfig, budget? : EvalBudget) -> Self
