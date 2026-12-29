@@ -957,7 +957,24 @@ test "export_json_schema exports scalars, bounds, structs, tuples, enums, valida
     #|  nonNull: matchN(0, [null])
     #|  neither: matchN(0, [int, bool])
     #|}
+  // The exact original fixture now explicitly requires a rejection: its
+  // tags uniqueness claim cannot imply equivalence for sibling int values.
   match @codec.export_json_schema_with_config(src, cfg, def_name="#User") {
+    Ok(_) =>
+      fail("carried uniqueness must not mask the sibling integer-kind mismatch")
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].format_path(), "tags.uniqueItems")
+      assert_true(errs[0].message.contains("age"))
+    }
+  }
+  // Preserve all ordinary exporter assertions on precisely the same fixture
+  // with only the uniqueness predicate removed.
+  let parts = src.split(" & list.UniqueItems()").collect()
+  assert_eq(parts.length(), 2)
+  let ordinary_src = parts[0].to_owned() + parts[1].to_owned()
+  match
+    @codec.export_json_schema_with_config(ordinary_src, cfg, def_name="#User") {
     Ok(json) => {
       assert_true(
         json.contains(
@@ -980,7 +997,7 @@ test "export_json_schema exports scalars, bounds, structs, tuples, enums, valida
       assert_true(json.contains("\"multipleOf\":5"))
       assert_true(json.contains("\"minItems\":1"))
       assert_true(json.contains("\"maxItems\":5"))
-      assert_true(json.contains("\"uniqueItems\":true"))
+      assert_false(json.contains("\"uniqueItems\":true"))
       assert_true(
         json.contains(
           "\"pair\":{\"items\":false,\"maxItems\":2,\"minItems\":2,\"prefixItems\":[{\"type\":\"integer\"},{\"type\":\"string\"}],\"type\":\"array\"}",
@@ -1006,6 +1023,21 @@ test "export_json_schema exports scalars, bounds, structs, tuples, enums, valida
       )
     }
     Err(errs) => fail("unexpected export error: \{format_errs(errs)}")
+  }
+  // Original tags predicate, exported independently in its proven domain.
+  match
+    @codec.export_json_schema_with_config(
+      "import \"list\"\n#Tags: [...string] & list.MinItems(1) & list.MaxItems(5) & list.UniqueItems()",
+      cfg,
+      def_name="#Tags",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"uniqueItems\":true"))
+      assert_true(json.contains("\"minItems\":1"))
+      assert_true(json.contains("\"maxItems\":5"))
+    }
+    Err(errs) =>
+      fail("safe tags export obligation failed: \{format_errs(errs)}")
   }
   // Recursive #Node -> $defs + $ref
   match @codec.export_json_schema_with_config(src, cfg, def_name="#Node") {
@@ -1753,14 +1785,43 @@ test "Batch 1C fixes: bare stdlib validators, float fail-closed, deferred AST le
       bare_cfg,
       def_name="#S",
     ) {
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].format_path(), "uniqueItems")
+      assert_true(errs[0].message.contains("numeric kinds"))
+    }
+    Ok(_) =>
+      fail("unbounded bare UniqueItems must not widen or narrow JSON equality")
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "import \"list\"\n#S: list.MinItems(1)",
+      bare_cfg,
+      def_name="#S",
+    ) {
+    Ok(json) => {
+      assert_true(json.contains("\"type\":\"array\""))
+      assert_true(json.contains("\"minItems\":1"))
+      assert_imported_rejects(json, "42")
+    }
+    Err(errs) => fail("unexpected error on bare MinItems: \{format_errs(errs)}")
+  }
+  match
+    @codec.export_json_schema_with_config(
+      "import \"list\"\n#S: list.MinItems(1) & list.UniqueItems() & list.MaxItems(1)",
+      bare_cfg,
+      def_name="#S",
+    ) {
     Ok(json) => {
       assert_true(json.contains("\"type\":\"array\""))
       assert_true(json.contains("\"minItems\":1"))
       assert_true(json.contains("\"uniqueItems\":true"))
       assert_imported_rejects(json, "42")
+      assert_imported_accepts(json, "[1]")
+      assert_imported_rejects(json, "[1,2]")
     }
     Err(errs) =>
-      fail("unexpected error on bare list validator: \{format_errs(errs)}")
+      fail("vacuous uniqueness must remain exportable: \{format_errs(errs)}")
   }
   match
     @codec.export_json_schema_with_config(
@@ -5467,9 +5528,15 @@ test "Wave 4 offline built-in Draft-07 and Draft 2020-12 meta-schemas without ex
     #|}
   for s in [d7_http, d7_https] {
     match @codec.import_json_schema(s) {
-      Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
-      Err(errs) =>
-        fail("Draft-07 offline meta-schema import failed: \{errs[0].message}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].format_path(), "properties.enum.uniqueItems")
+        assert_true(errs[0].message.contains("numeric equality"))
+      }
+      Ok(_) =>
+        fail(
+          "Draft-07 meta-schema enum allows arbitrary numeric values; cannot port uniqueItems",
+        )
     }
     assert_true(
       @codec.vet_json_schema_with_config(
@@ -5516,9 +5583,14 @@ test "Wave 4 offline built-in Draft-07 and Draft 2020-12 meta-schemas without ex
     #|}
   for s in [d7_both_1, d7_both_2] {
     match @codec.import_json_schema(s) {
-      Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
-      Err(errs) =>
-        fail("Draft-07 http+https dual ref import failed: \{errs[0].message}")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].format_path(), "properties.enum.uniqueItems")
+      }
+      Ok(_) =>
+        fail(
+          "Draft-07 root meta-schema uniqueness is nonportable even with URI aliases",
+        )
     }
     assert_true(
       @codec.vet_json_schema_with_config(
@@ -5545,10 +5617,13 @@ test "Wave 4 offline built-in Draft-07 and Draft 2020-12 meta-schemas without ex
     #|  "$ref": "https://json-schema.org/draft/2020-12/schema"
     #|}
   match @codec.import_json_schema(d20_root) {
-    Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
-    Err(errs) =>
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].format_path(), "properties.type.anyOf.1.uniqueItems")
+    }
+    Ok(_) =>
       fail(
-        "Draft 2020-12 offline meta-schema import failed: \{errs[0].message}",
+        "Draft 2020-12 root meta-schema uniqueness needs a reference-domain proof",
       )
   }
   assert_true(
@@ -5608,11 +5683,17 @@ test "Wave 4 offline built-in Draft-07 and Draft 2020-12 meta-schemas without ex
     ] {
     let sub_schema = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"\{sub_uri}\"}"
     match @codec.import_json_schema(sub_schema) {
-      Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
-      Err(errs) =>
-        fail(
-          "Draft 2020-12 vocab meta-schema `\{sub_uri}` import failed: \{errs[0].message}",
-        )
+      Ok(cue_src) => {
+        assert_false(sub_uri.has_suffix("/validation"))
+        assert_true(@syntax.parse_file(cue_src) is Ok(_))
+      }
+      Err(errs) => {
+        // No change to offline lookup or direct validation. Only the
+        // validation vocabulary's unresolved uniqueness domain is rejected.
+        assert_true(sub_uri.has_suffix("/validation"))
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].format_path(), "properties.type.anyOf.1.uniqueItems")
+      }
     }
     assert_true(
       @codec.vet_json_schema_with_config(sub_schema, "{}", cfg) is Ok(_),
@@ -6948,6 +7029,358 @@ test "Wave 8 vocab/format-assertion, assert_format opt-in, Draft-07 vs 2020-12, 
         fail(
           "expected ValueConflict for `\{idna_fmt}` with vocab/format-assertion",
         )
+    }
+  }
+}
+
+///|
+test "BA02 uniqueItems portability forward, native equality unchanged" {
+  let cfg = js_test_eval_config()
+  for
+    schema in [
+      "{\"type\":\"array\",\"uniqueItems\":true}", "{\"type\":\"array\",\"uniqueItems\":true,\"items\":{\"type\":\"number\"}}",
+      "{\"type\":\"array\",\"uniqueItems\":true,\"items\":{\"type\":\"integer\"}}",
+      "{\"type\":\"array\",\"uniqueItems\":true,\"items\":{\"type\":\"array\",\"maxItems\":1}}",
+      "{\"type\":\"array\",\"uniqueItems\":true,\"items\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}}",
+      "{\"type\":\"array\",\"uniqueItems\":true,\"items\":{\"anyOf\":[{\"type\":\"number\"},{\"type\":\"string\"}]}}",
+      "{\"type\":\"array\",\"uniqueItems\":true,\"items\":{\"$ref\":\"#/$defs/e\"},\"$defs\":{\"e\":{\"type\":\"number\"}}}",
+    ] {
+    match @codec.import_json_schema(schema) {
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].format_path(), "uniqueItems")
+        assert_true(errs[0].message.contains("numeric equality"))
+        assert_true(errs[0].message.contains("vet_json_schema"))
+      }
+      Ok(_) => fail("unproven array uniqueness must fail closed")
+    }
+  }
+  let native =
+    #|{"type":"array","uniqueItems":true}
+  for
+    data in [
+      "[1,1.0]", "[1,10e-1]", "[-0,0.0]", "[[1],[1.0]]", "[{\"x\":1},{\"x\":1.0}]",
+      "[9007199254740993,9007199254740993.0]",
+    ] {
+    assert_true(@codec.vet_json_schema_with_config(native, data, cfg) is Err(_))
+  }
+  for
+    data in [
+      "[1,true]", "[0,false]", "[9007199254740992,9007199254740993.0]", "[1,2]",
+    ] {
+    assert_true(@codec.vet_json_schema_with_config(native, data, cfg) is Ok(_))
+  }
+  let safe =
+    #|{"type":"array","uniqueItems":true,"items":{"type":"string"}}
+  assert_imported_accepts(safe, "[\"x\",\"y\"]")
+  assert_imported_rejects(safe, "[\"x\",\"x\"]")
+  let vacuous =
+    #|{"type":"array","uniqueItems":true,"items":{"type":"number"},"maxItems":1}
+  assert_imported_accepts(vacuous, "[1.0]")
+  assert_imported_rejects(vacuous, "[1,2]")
+  let finite =
+    #|{"type":"array","uniqueItems":true,"items":{"enum":[1,1.0,2.5,false,"x",null]}}
+  match @codec.import_json_schema(finite) {
+    Ok(cue) => {
+      assert_true(cue.contains("list.MatchN(<=1,"))
+      assert_false(cue.contains("list.UniqueItems"))
+      assert_true(@syntax.parse_file(cue) is Ok(_))
+    }
+    Err(errs) =>
+      fail(
+        "finite scalar equality classes should be portable: \{format_errs(errs)}",
+      )
+  }
+  assert_imported_accepts(finite, "[1.0,2.5,false,\"x\",null]")
+  assert_imported_rejects(finite, "[1,1.0]")
+  assert_imported_rejects(finite, "[2.5,2.50]")
+  let tuple =
+    #|{"type":"array","uniqueItems":true,"prefixItems":[{"type":"string"},{"type":"string"}],"items":false}
+  match @codec.import_json_schema(tuple) {
+    Ok(cue) => {
+      assert_true(cue.contains("matchN(>=1,"))
+      assert_true(cue.contains("list.UniqueItems"))
+      assert_true(@syntax.parse_file(cue) is Ok(_))
+    }
+    Err(errs) =>
+      fail(
+        "number-free tuple should lower to portable length matcher: \{format_errs(errs)}",
+      )
+  }
+}
+
+///|
+test "BA02 uniqueItems portability reverse rejects numeric or open domains" {
+  let cfg = js_test_eval_config()
+  for
+    source in [
+      "import \"list\"\n#S: [...number] & list.UniqueItems()", "import \"list\"\n#S: [...int] & list.UniqueItems()",
+      "import \"list\"\n#S: [...] & list.UniqueItems()", "import \"list\"\n#S: [...[...number]] & list.UniqueItems()",
+      "import \"list\"\n#S: [...close({x:number})] & list.UniqueItems()",
+    ] {
+    match @codec.export_json_schema_with_config(source, cfg, def_name="#S") {
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].format_path(), "uniqueItems")
+        assert_true(errs[0].message.contains("numeric kinds"))
+        assert_true(errs[0].message.contains("cuesmith vet"))
+      }
+      Ok(_) => fail("numeric or open domain uniqueness must not be exported")
+    }
+  }
+  for
+    source in [
+      "import \"list\"\n#S: [...string] & list.UniqueItems()", "import \"list\"\n#S: [...bool] & list.UniqueItems()",
+      "import \"list\"\n#S: [...null] & list.UniqueItems()", "import \"list\"\n#S: [...number] & list.UniqueItems() & list.MaxItems(1)",
+    ] {
+    match @codec.export_json_schema_with_config(source, cfg, def_name="#S") {
+      Ok(js) => assert_true(js.contains("\"uniqueItems\":true"))
+      Err(errs) =>
+        fail("expected supported uniqueness schema: \{format_errs(errs)}")
+    }
+  }
+}
+
+///|
+test "BA02 complete UniqueItems context rejects intersecting providers, even primitives and finite values" {
+  let cfg = js_test_eval_config()
+  for
+    (schema, path) in [
+      (
+        "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true,\"allOf\":[{\"prefixItems\":[{\"type\":\"string\"},{\"type\":\"string\"}],\"items\":false}]}",
+        "uniqueItems",
+      ),
+      (
+        "{\"type\":\"array\",\"items\":{\"enum\":[1,2]},\"uniqueItems\":true,\"allOf\":[{\"prefixItems\":[{\"type\":\"number\"},{\"type\":\"number\"}],\"items\":false}]}",
+        "uniqueItems",
+      ),
+      (
+        "{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"uniqueItems\":true,\"allOf\":[{\"prefixItems\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}],\"items\":false}]}",
+        "uniqueItems",
+      ),
+      (
+        "{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true}},\"patternProperties\":{\"^p$\":{\"prefixItems\":[{\"type\":\"string\"},{\"type\":\"string\"}],\"items\":false}}}",
+        "properties.p.uniqueItems",
+      ),
+      (
+        "{\"allOf\":[{\"properties\":{\"p\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true}}},{\"properties\":{\"p\":{\"prefixItems\":[{\"type\":\"string\"},{\"type\":\"string\"}],\"items\":false}}}]}",
+        "allOf.0.properties.p.uniqueItems",
+      ),
+    ] {
+    match @codec.import_json_schema(schema) {
+      Ok(_) => fail("a local proof cannot justify a composed equality domain")
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].format_path(), path)
+        assert_true(errs[0].message.contains("whole constraint context"))
+      }
+    }
+  }
+  let pure =
+    #|{"allOf":[{"type":"array","items":{"type":"string"},"uniqueItems":true},{"maxItems":3}]}
+  assert_imported_accepts(pure, "[\"x\",\"y\"]")
+  assert_imported_rejects(pure, "[\"x\",\"x\"]")
+  let vacuous =
+    #|{"type":"array","items":{"type":"number"},"uniqueItems":true,"maxItems":1,"allOf":[{"prefixItems":[{"type":"number"},{"type":"number"}],"items":false}]}
+  match @codec.import_json_schema(vacuous) {
+    Ok(cue) => assert_false(cue.contains("list.UniqueItems"))
+    Err(errs) =>
+      fail("vacuous clause emits no equality predicate: \{format_errs(errs)}")
+  }
+  let ref_schema =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"#/$defs/U","$defs":{"U":{"type":"array","items":{"type":"string"},"uniqueItems":true}}}
+  assert_imported_accepts(ref_schema, "[\"x\",\"y\"]")
+  assert_imported_rejects(ref_schema, "[\"x\",\"x\"]")
+  // The clean call schedules A before B. B introduces a later tainted
+  // use of the same definition through another ref; no memo-cache bypass.
+  let late =
+    #|{"type":"object","properties":{"early":{"$ref":"#/$defs/A"},"late":{"$ref":"#/$defs/B"}},"$defs":{"A":{"$ref":"#/$defs/U"},"U":{"type":"array","items":{"type":"string"},"uniqueItems":true},"B":{"allOf":[{"$ref":"#/$defs/A"},{"prefixItems":[{"type":"string"},{"type":"string"}],"items":false}]}}}
+  match @codec.import_json_schema(late) {
+    Ok(_) =>
+      fail(
+        "a later transitive tainted reference cannot reuse a clean uniqueness proof",
+      )
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].format_path(), "$defs.U.uniqueItems")
+    }
+  }
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      late, "{\"early\":[\"q\"],\"late\":[\"q\",\"p\"]}", cfg,
+    )
+    is Ok(_),
+  )
+  assert_true(
+    @codec.vet_json_schema_with_config(late, "{\"late\":[\"q\",\"q\"]}", cfg)
+    is Err(_),
+  )
+}
+
+///|
+test "BA02 vacuous uniqueness cannot hide CUE integral-kind restrictions" {
+  let cfg = js_test_eval_config()
+  for
+    source in [
+      "import \"list\"\n#S: [...int] & list.MaxItems(1) & list.UniqueItems()", "import \"list\"\n#S: [1] & list.UniqueItems()",
+      "import \"list\"\n#S: [(1|2)] & list.UniqueItems()", "import \"list\"\n#S: [...close({x:int})] & list.MaxItems(1) & list.UniqueItems()",
+    ] {
+    match @codec.export_json_schema_with_config(source, cfg, def_name="#S") {
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].format_path(), "uniqueItems")
+      }
+      Ok(_) =>
+        fail(
+          "vacuity of equality does not prove kind-compatible instance validation",
+        )
+    }
+  }
+  for
+    source in [
+      "import \"list\"\n#S: [...number] & list.MaxItems(1) & list.UniqueItems()",
+      "import \"list\"\n#S: [...int] & list.MaxItems(0) & list.UniqueItems()", "#S: [...int]",
+    ] {
+    match @codec.export_json_schema_with_config(source, cfg, def_name="#S") {
+      Ok(js) => assert_true(js.contains("\"type\":\"array\""))
+      Err(errs) =>
+        fail("safe or unchanged conversion rejected: \{format_errs(errs)}")
+    }
+  }
+}
+
+///|
+test "BA02 uniqueItems static conversion requires an independently safe contains context" {
+  let cfg = js_test_eval_config()
+  // The official CUE engine counts the empty prefix of an open list before
+  // data is conjoined. Even a scalar or true pattern does not establish
+  // portability for a positive lower bound.
+  let rejects = [
+    (
+      "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true,\"contains\":true}",
+      "uniqueItems", "[\"x\",\"y\"]",
+    ),
+    (
+      "{\"type\":\"array\",\"items\":{\"enum\":[1,2]},\"uniqueItems\":true,\"contains\":{\"const\":1},\"maxContains\":1}",
+      "uniqueItems", "[1.0,2]",
+    ),
+    (
+      "{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"uniqueItems\":true,\"contains\":{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}],\"items\":false},\"minContains\":2}",
+      "uniqueItems", "[[\"x\"],[\"y\"]]",
+    ),
+    (
+      "{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true},\"q\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"contains\":{\"const\":\"x\"}}}}",
+      "properties.p.uniqueItems", "{\"p\":[\"y\"],\"q\":[\"x\"]}",
+    ),
+    (
+      "{\"type\":\"object\",\"properties\":{\"p\":{\"$ref\":\"#/$defs/U\"},\"q\":{\"$ref\":\"#/$defs/C\"}},\"$defs\":{\"U\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true},\"C\":{\"type\":\"array\",\"contains\":true}}}",
+      "$defs.U.uniqueItems", "{\"p\":[\"y\"],\"q\":[\"x\"]}",
+    ),
+  ]
+  for (schema, path, data) in rejects {
+    match @codec.import_json_schema(schema) {
+      Ok(_) =>
+        fail(
+          "unproven count matcher must be declined in a carried uniqueItems conversion",
+        )
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_eq(errs[0].format_path(), path)
+        assert_true(errs[0].message.contains("contains at"))
+        assert_true(errs[0].message.contains("vet_json_schema"))
+      }
+    }
+    assert_true(@codec.vet_json_schema_with_config(schema, data, cfg) is Ok(_))
+  }
+  // The contains provider is compiled from the first clean ref before a
+  // second, transitively tainted call site adds a refining tuple.
+  let late =
+    #|{"type":"object","properties":{"p":{"type":"array","items":{"type":"string"},"uniqueItems":true},"early":{"$ref":"#/$defs/A"},"late":{"allOf":[{"$ref":"#/$defs/A"},{"prefixItems":[{"type":"string"},{"type":"string"}],"items":false}]}},"$defs":{"A":{"$ref":"#/$defs/C"},"C":{"type":"array","items":{"type":"string"},"contains":{"const":"x"},"minContains":0,"maxContains":1}}}
+  match @codec.import_json_schema(late) {
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].format_path(), "properties.p.uniqueItems")
+      assert_true(errs[0].message.contains("$defs.C.contains"))
+    }
+    Ok(_) => fail("a late tainted count matcher may not reuse its clean proof")
+  }
+  assert_true(
+    @codec.vet_json_schema_with_config(
+      late, "{\"p\":[\"x\",\"y\"],\"early\":[\"x\"],\"late\":[\"y\",\"z\"]}", cfg,
+    )
+    is Ok(_),
+  )
+  let upper =
+    #|{"type":"array","items":{"type":"string"},"uniqueItems":true,"contains":{"const":"x"},"minContains":0,"maxContains":1}
+  assert_imported_accepts(upper, "[\"x\",\"y\"]")
+  assert_imported_rejects(upper, "[\"x\",\"x\"]")
+  let tuple =
+    #|{"type":"array","prefixItems":[{"type":"string"},{"type":"string"}],"items":false,"uniqueItems":true,"contains":{"const":"x"}}
+  assert_imported_accepts(tuple, "[\"x\",\"y\"]")
+  assert_imported_rejects(tuple, "[\"y\"]")
+  let unchanged =
+    #|{"type":"array","items":{"type":"string"},"uniqueItems":false,"contains":{"const":"x"}}
+  assert_imported_accepts(unchanged, "[\"x\"]")
+  let noop =
+    #|{"type":"array","items":{"type":"string"},"uniqueItems":true,"contains":{"type":"object"},"minContains":0}
+  assert_imported_accepts(noop, "[\"x\",\"y\"]")
+  let unused =
+    #|{"type":"array","items":{"type":"string"},"uniqueItems":true,"$defs":{"Unused":{"type":"array","contains":true}}}
+  assert_imported_accepts(unused, "[\"x\",\"y\"]")
+}
+
+///|
+test "BA02 carried UniqueItems export checks the selected whole value and reachable definitions" {
+  let cfg = js_test_eval_config()
+  let cases = [
+    (
+      "{a:[...string] & list.UniqueItems()} | {a:[...bool] & list.UniqueItems()}",
+      "{a:[...string]} | {a:[...bool]}",
+    ),
+    ("{p:[...string] & list.UniqueItems(), n:int}", "{p:[...string], n:int}"),
+    (
+      "[..._] & matchN(1,[[...string],[...bool]]) & list.UniqueItems()", "[..._] & matchN(1,[[...string],[...bool]])",
+    ),
+    (
+      "{p:#U,n:#N}\n#U:[...string] & list.UniqueItems()\n#N:int", "{p:#U,n:#N}\n#U:[...string]\n#N:int",
+    ),
+  ]
+  for (on, off) in cases {
+    match
+      @codec.export_json_schema_with_config(
+        "import \"list\"\n#S:" + on,
+        cfg,
+        def_name="#S",
+      ) {
+      Err(errs) => {
+        assert_eq(errs[0].kind, InvalidArg)
+        assert_true(errs[0].format_path().contains("uniqueItems"))
+        assert_true(errs[0].message.contains("whole-schema"))
+      }
+      Ok(_) =>
+        fail(
+          "whole carried uniqueness conversion must not hide a known representation/compound mismatch",
+        )
+    }
+    assert_true(
+      @codec.export_json_schema_with_config("#S:" + off, cfg, def_name="#S")
+      is Ok(_),
+    )
+  }
+  for
+    s in [
+      "{p:[...string] & list.UniqueItems(), n:number}", "{p:#U,n:#N}\n#U:[...string] & list.UniqueItems()\n#N:number",
+      "[..._] & matchN(>=1,[[...string],[...bool]]) & list.UniqueItems()", "{p:[...string] & list.UniqueItems()}\n#Unused:int",
+      "([...int] & list.MaxItems(0) & list.UniqueItems())",
+    ] {
+    match
+      @codec.export_json_schema_with_config(
+        "import \"list\"\n#S:" + s,
+        cfg,
+        def_name="#S",
+      ) {
+      Ok(js) => assert_true(js.contains("\"uniqueItems\":true"))
+      Err(errs) => fail("whole-schema control declined: \{format_errs(errs)}")
     }
   }
 }

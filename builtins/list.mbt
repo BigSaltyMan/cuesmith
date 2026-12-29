@@ -158,190 +158,14 @@ fn lst_parse_order(val : @eval.Value) -> Int32? {
 }
 
 ///|
-priv enum LstConcreteResult {
-  Concrete(@eval.Value)
-  IncompleteVal
-  ConcreteBottom(Array[@eval.CueError])
-}
-
-///|
-fn lst_all_incomplete(errs : Array[@eval.CueError]) -> Bool {
-  if errs.is_empty() {
-    return false
-  }
-  for e in errs {
-    if e.kind != Incomplete {
-      return false
-    }
-  }
-  true
-}
-
-///|
-fn lst_prepare_concrete(
-  raw : @eval.Value,
-  budget : @eval.EvalBudget,
-) -> LstConcreteResult {
-  match budget.consume_step() {
-    Err(e) =>
-      return ConcreteBottom([@eval.CueError::new(ResourceLimit, e.message())])
-    Ok(_) => ()
-  }
-  match budget.enter_depth() {
-    Err(e) =>
-      return ConcreteBottom([@eval.CueError::new(ResourceLimit, e.message())])
-    Ok(_) => ()
-  }
-  let v = @eval.resolve_default(raw, budget, validator=validate_builtin)
-  let res : LstConcreteResult = match v {
-    Bottom(errs) =>
-      match @eval.first_resource_limit_error(errs) {
-        Some(rl) => ConcreteBottom([rl])
-        None =>
-          if lst_all_incomplete(errs) {
-            IncompleteVal
-          } else {
-            ConcreteBottom(errs)
-          }
-      }
-    Null | Bool(_) | Int(_) | Float(_) | String(_) | Bytes(_) => Concrete(v)
-    Top
-    | BoolKind
-    | NumKind(_)
-    | StringKind(_, _)
-    | BytesKind(_)
-    | Disjunction(_) => IncompleteVal
-    Constrained(inner, cs) =>
-      match lst_prepare_concrete(inner, budget) {
-        ConcreteBottom(errs) => ConcreteBottom(errs)
-        Concrete(ci) =>
-          match
-            @eval.validate_constraints_value(
-              ci,
-              cs,
-              budget,
-              validator=validate_builtin,
-            ) {
-            Ok(validated) => Concrete(validated)
-            Err(errs) =>
-              match @eval.first_resource_limit_error(errs) {
-                Some(rl) => ConcreteBottom([rl])
-                None =>
-                  if lst_all_incomplete(errs) {
-                    IncompleteVal
-                  } else {
-                    ConcreteBottom(errs)
-                  }
-              }
-          }
-        IncompleteVal =>
-          match
-            @eval.validate_determined_constraints(
-              v,
-              budget,
-              validator=validate_builtin,
-            ) {
-            Bottom(errs) =>
-              match @eval.first_resource_limit_error(errs) {
-                Some(rl) => ConcreteBottom([rl])
-                None =>
-                  if lst_all_incomplete(errs) {
-                    IncompleteVal
-                  } else {
-                    ConcreteBottom(errs)
-                  }
-              }
-            _ => IncompleteVal
-          }
-      }
-    List(l) => {
-      let elems : Array[@eval.Value] = []
-      let mut saw_incomplete = l.tail is Some(_)
-      let mut err_opt : Array[@eval.CueError]? = None
-      for elem in l.elems {
-        match lst_prepare_concrete(elem, budget) {
-          Concrete(cv) => elems.push(cv)
-          IncompleteVal => saw_incomplete = true
-          ConcreteBottom(errs) => {
-            err_opt = Some(errs)
-            break
-          }
-        }
-      }
-      match err_opt {
-        Some(errs) => ConcreteBottom(errs)
-        None =>
-          if saw_incomplete {
-            IncompleteVal
-          } else {
-            Concrete(@eval.Value::List({ elems, tail: None, }))
-          }
-      }
-    }
-    Struct(s) => {
-      let fields : Array[@eval.StructField] = []
-      let mut saw_incomplete = false
-      let mut err_opt : Array[@eval.CueError]? = None
-      for f in s.fields {
-        if f.kind == @syntax.IdentKind::Regular {
-          match f.constraint {
-            Optional => fields.push(f)
-            Required => {
-              saw_incomplete = true
-              fields.push(f)
-            }
-            Normal =>
-              match lst_prepare_concrete(f.value, budget) {
-                Concrete(cv) => fields.push({ ..f, value: cv, })
-                IncompleteVal => {
-                  saw_incomplete = true
-                  fields.push(f)
-                }
-                ConcreteBottom(errs) => {
-                  err_opt = Some(errs)
-                  break
-                }
-              }
-          }
-        } else {
-          fields.push(f)
-        }
-      }
-      match err_opt {
-        Some(errs) => ConcreteBottom(errs)
-        None =>
-          if saw_incomplete {
-            IncompleteVal
-          } else {
-            Concrete(@eval.Value::Struct({ ..s, fields, }))
-          }
-      }
-    }
-  }
-  budget.leave_depth()
-  res
-}
-
-///|
-fn lst_resolve_for_eq(
-  raw : @eval.Value,
-  budget : @eval.EvalBudget,
-) -> LstConcreteResult {
-  let v = @eval.resolve_default(raw, budget, validator=validate_builtin)
-  match v {
-    Bottom(errs) =>
-      match @eval.first_resource_limit_error(errs) {
-        Some(rl) => ConcreteBottom([rl])
-        None =>
-          if lst_all_incomplete(errs) {
-            IncompleteVal
-          } else {
-            ConcreteBottom(errs)
-          }
-      }
-    Constrained(_, _) => lst_prepare_concrete(v, budget)
-    _ => Concrete(v)
-  }
+/// Comparison of the *evaluated CUE value* is not JSON instance equality.
+/// Contains compares all member arcs while UniqueItems compares regular arcs
+/// and also distinguishes open/closed containers. Never normalize number
+/// kinds or resolve defaults recursively while observing a list item.
+#derive(Eq)
+priv enum LstEqualityPolicy {
+  CmpMember
+  CmpUnique
 }
 
 ///|
@@ -353,9 +177,314 @@ priv enum LstEqResult {
 }
 
 ///|
+fn lst_bool_eq(x : Bool) -> LstEqResult {
+  if x {
+    EqTrue
+  } else {
+    EqFalse
+  }
+}
+
+///|
+/// Validate errors even outside the matching prefix (Contains([1, _|_],1)
+/// is an error). Do not project concrete JSON, copy field arrays, or select
+/// defaults here. Optional/required arcs are constraints, not member values.
+fn lst_check_item(
+  v : @eval.Value,
+  budget : @eval.EvalBudget,
+  limits_only~ : Bool = false,
+) -> Result[Unit, Array[@eval.CueError]] {
+  match budget.consume_step() {
+    Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => return Err([@eval.CueError::new(ResourceLimit, e.message())])
+    Ok(_) => ()
+  }
+  let r = lst_check_item_inner(v, budget, limits_only~)
+  budget.leave_depth()
+  r
+}
+
+///|
+fn lst_check_item_inner(
+  v : @eval.Value,
+  budget : @eval.EvalBudget,
+  limits_only~ : Bool = false,
+) -> Result[Unit, Array[@eval.CueError]] {
+  match v {
+    Bottom(errs) =>
+      if limits_only {
+        match @eval.first_resource_limit_error(errs) {
+          Some(fatal) => return Err([fatal])
+          None => ()
+        }
+      } else {
+        return Err(errs)
+      }
+    Struct(s) => {
+      for f in s.fields {
+        match
+          lst_check_item(
+            f.value,
+            budget,
+            limits_only=limits_only || f.constraint != Normal,
+          ) {
+          Err(errs) => return Err(errs)
+          Ok(_) => ()
+        }
+      }
+      for pat in s.patterns {
+        match lst_check_item(pat.key_constraint, budget, limits_only=true) {
+          Err(errs) => return Err(errs)
+          Ok(_) => ()
+        }
+        match lst_check_item(pat.value_constraint, budget, limits_only=true) {
+          Err(errs) => return Err(errs)
+          Ok(_) => ()
+        }
+      }
+      for rule in s.closed_rules {
+        for pat in rule.patterns {
+          match lst_check_item(pat, budget, limits_only=true) {
+            Err(errs) => return Err(errs)
+            Ok(_) => ()
+          }
+        }
+      }
+    }
+    List(l) => {
+      for item in l.elems {
+        match lst_check_item(item, budget, limits_only~) {
+          Err(errs) => return Err(errs)
+          Ok(_) => ()
+        }
+      }
+      if l.tail is Some(t) {
+        return lst_check_item(t, budget, limits_only=true)
+      }
+    }
+    Disjunction(d) =>
+      for item in d.items {
+        match lst_check_item(item.value, budget, limits_only=true) {
+          Err(errs) => return Err(errs)
+          Ok(_) => ()
+        }
+      }
+    Constrained(inner, cs) if limits_only => {
+      for c in cs {
+        match c {
+          MatchN(n, pats) => {
+            match lst_check_item(n, budget, limits_only=true) {
+              Err(errs) => return Err(errs)
+              Ok(_) => ()
+            }
+            for pat in pats {
+              match lst_check_item(pat, budget, limits_only=true) {
+                Err(errs) => return Err(errs)
+                Ok(_) => ()
+              }
+            }
+          }
+          Builtin(_, _, args) =>
+            for arg in args {
+              match lst_check_item(arg, budget, limits_only=true) {
+                Err(errs) => return Err(errs)
+                Ok(_) => ()
+              }
+            }
+        }
+      }
+      return lst_check_item(inner, budget, limits_only=true)
+    }
+    Constrained(inner, _) => {
+      match
+        @eval.validate_determined_constraints(
+          v,
+          budget,
+          validator=validate_builtin,
+        ) {
+        Bottom(errs) => return Err(errs)
+        _ => ()
+      }
+      return lst_check_item(inner, budget)
+    }
+    _ => ()
+  }
+  Ok(())
+}
+
+///|
+/// A default belongs to the outer *argument*. Defaults inside lists or fields
+/// are part of those values. In particular [*1|2] does not contain 1.
+fn lst_arg_head(v : @eval.Value, budget : @eval.EvalBudget) -> @eval.Value {
+  let mut current = v
+  while true {
+    match budget.consume_step() {
+      Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+      Ok(_) => ()
+    }
+    match current {
+      Constrained(inner, _) =>
+        match
+          @eval.validate_determined_constraints(
+            current,
+            budget,
+            validator=validate_builtin,
+          ) {
+          Bottom(errs) => return Bottom(errs)
+          _ => current = inner
+        }
+      Disjunction(d) => {
+        // Selecting the default may prune ordinary branch conflicts, never a
+        // resource failure already attached to one of those branches.
+        match lst_check_item(current, budget, limits_only=true) {
+          Err(errs) => return Bottom(errs)
+          Ok(_) => ()
+        }
+        if d.items.length() == 1 {
+          current = d.items[0].value
+          continue
+        }
+        let mut single : @eval.Value? = None
+        for item in d.items {
+          match budget.consume_step() {
+            Err(e) => return @eval.bottom_err(ResourceLimit, e.message())
+            Ok(_) => ()
+          }
+          if item.is_default {
+            if single is Some(_) {
+              return @eval.bottom_err(
+                Incomplete,
+                "ambiguous list builtin argument",
+              )
+            }
+            single = Some(item.value)
+          }
+        }
+        match single {
+          Some(x) => current = x
+          None => return current
+        }
+      }
+      _ => return current
+    }
+  }
+  current
+}
+
+///|
+fn lst_members(
+  v : @eval.Value,
+  name : String,
+  budget : @eval.EvalBudget,
+) -> Result[@eval.ListValue, @eval.Value] {
+  match lst_arg_head(v, budget) {
+    List(l) => {
+      if l.tail is Some(t) {
+        match lst_check_item(t, budget, limits_only=true) {
+          Err(errs) => return Err(Bottom(errs))
+          Ok(_) => ()
+        }
+      }
+      Ok(l)
+    }
+    Bottom(errs) => Err(Bottom(errs))
+    Top | Disjunction(_) =>
+      Err(
+        @eval.bottom_err(Incomplete, "list.\{name}: unresolved list argument"),
+      )
+    _ => Err(@eval.bottom_err(InvalidArg, "list.\{name}: expected a list"))
+  }
+}
+
+///|
+fn lst_eq_visible(f : @eval.StructField, policy : LstEqualityPolicy) -> Bool {
+  f.constraint == Normal && (policy == CmpMember || f.kind == Regular)
+}
+
+///|
+/// StructValue.fields is canonical (field identity order), *not* observation
+/// order. Walk that storage without sorting or materializing field values.
+fn lst_struct_eq(
+  sa : @eval.StructValue,
+  sb : @eval.StructValue,
+  policy : LstEqualityPolicy,
+  budget : @eval.EvalBudget,
+) -> LstEqResult {
+  if policy == CmpUnique &&
+    (
+      sa.closed_rules.is_empty() != sb.closed_rules.is_empty() ||
+      sa.patterns.length() != sb.patterns.length()
+    ) {
+    return EqFalse
+  }
+  let mut i = 0
+  let mut j = 0
+  let mut uncertain = false
+  while i < sa.fields.length() || j < sb.fields.length() {
+    match budget.consume_step() {
+      Err(e) =>
+        return EqBottom([@eval.CueError::new(ResourceLimit, e.message())])
+      Ok(_) => ()
+    }
+    if i < sa.fields.length() && !lst_eq_visible(sa.fields[i], policy) {
+      i += 1
+      continue
+    }
+    if j < sb.fields.length() && !lst_eq_visible(sb.fields[j], policy) {
+      j += 1
+      continue
+    }
+    if i == sa.fields.length() || j == sb.fields.length() {
+      return EqFalse
+    }
+    let a = sa.fields[i]
+    let b = sb.fields[j]
+    if a.kind != b.kind || a.name != b.name {
+      return EqFalse
+    }
+    match lst_value_eq(a.value, b.value, policy, budget) {
+      EqTrue => ()
+      EqIncomplete => uncertain = true
+      r => return r
+    }
+    i += 1
+    j += 1
+  }
+  if policy == CmpUnique {
+    // Preserve existing structural behavior for shared patterned values. CUE
+    // can additionally distinguish two independent equal-looking declarations;
+    // that source provenance is not present in a normalized StructValue.
+    for idx, lhs in sa.patterns {
+      let rhs = sb.patterns[idx]
+      match
+        lst_value_eq(lhs.key_constraint, rhs.key_constraint, policy, budget) {
+        EqTrue => ()
+        EqIncomplete => uncertain = true
+        r => return r
+      }
+      match
+        lst_value_eq(lhs.value_constraint, rhs.value_constraint, policy, budget) {
+        EqTrue => ()
+        EqIncomplete => uncertain = true
+        r => return r
+      }
+    }
+  }
+  if uncertain {
+    EqIncomplete
+  } else {
+    EqTrue
+  }
+}
+
+///|
 fn lst_value_eq(
-  raw_a : @eval.Value,
-  raw_b : @eval.Value,
+  a : @eval.Value,
+  b : @eval.Value,
+  policy : LstEqualityPolicy,
   budget : @eval.EvalBudget,
 ) -> LstEqResult {
   match budget.consume_step() {
@@ -366,179 +495,173 @@ fn lst_value_eq(
     Err(e) => return EqBottom([@eval.CueError::new(ResourceLimit, e.message())])
     Ok(_) => ()
   }
-  let res : LstEqResult = match
-    (lst_resolve_for_eq(raw_a, budget), lst_resolve_for_eq(raw_b, budget)) {
-    (ConcreteBottom(ea), ConcreteBottom(eb)) =>
-      match @eval.first_resource_limit_error(ea) {
-        Some(rl) => EqBottom([rl])
-        None =>
-          match @eval.first_resource_limit_error(eb) {
-            Some(rl) => EqBottom([rl])
-            None => EqBottom(@eval.merge_errors(ea, eb))
-          }
-      }
-    (ConcreteBottom(e), _) | (_, ConcreteBottom(e)) => EqBottom(e)
-    (IncompleteVal, _) | (_, IncompleteVal) => EqIncomplete
-    (Concrete(a), Concrete(b)) =>
-      match (a, b) {
-        (Top, _)
-        | (_, Top)
-        | (BoolKind, _)
-        | (_, BoolKind)
-        | (NumKind(_), _)
-        | (_, NumKind(_))
-        | (StringKind(_, _), _)
-        | (_, StringKind(_, _))
-        | (BytesKind(_), _)
-        | (_, BytesKind(_))
-        | (Disjunction(_), _)
-        | (_, Disjunction(_)) => EqIncomplete
-        (Null, Null) => EqTrue
-        (Bool(x), Bool(y)) => if x == y { EqTrue } else { EqFalse }
-        (Int(x), Int(y)) => if x == y { EqTrue } else { EqFalse }
-        (Float(x), Float(y)) => if x == y { EqTrue } else { EqFalse }
-        (Int(x), Float(y)) =>
-          if @eval.compare_num(@eval.NumValue::Int(x), @eval.NumValue::Float(y)) ==
-            0 {
-            EqTrue
-          } else {
-            EqFalse
-          }
-        (Float(x), Int(y)) =>
-          if @eval.compare_num(@eval.NumValue::Float(x), @eval.NumValue::Int(y)) ==
-            0 {
-            EqTrue
-          } else {
-            EqFalse
-          }
-        (String(x), String(y)) => if x == y { EqTrue } else { EqFalse }
-        (Bytes(x), Bytes(y)) => if x == y { EqTrue } else { EqFalse }
-        (List(la), List(lb)) =>
-          if la.tail is Some(_) || lb.tail is Some(_) {
-            EqIncomplete
-          } else if la.elems.length() != lb.elems.length() {
-            EqFalse
-          } else {
-            let mut saw_inc = false
-            let mut out : LstEqResult? = None
-            for i in 0..<la.elems.length() {
-              match lst_value_eq(la.elems[i], lb.elems[i], budget) {
-                EqTrue => ()
-                EqFalse => {
-                  out = Some(EqFalse)
-                  break
-                }
-                EqIncomplete => saw_inc = true
-                EqBottom(errs) => {
-                  out = Some(EqBottom(errs))
-                  break
-                }
-              }
-            }
-            match out {
-              Some(r) => r
-              None => if saw_inc { EqIncomplete } else { EqTrue }
-            }
-          }
-        (Struct(sa), Struct(sb)) => lst_struct_eq(sa, sb, budget)
-        _ => EqFalse
-      }
-  }
+  let r = lst_value_eq_inner(a, b, policy, budget)
   budget.leave_depth()
-  res
+  r
 }
 
 ///|
-fn lst_struct_eq(
-  sa : @eval.StructValue,
-  sb : @eval.StructValue,
+fn lst_value_eq_inner(
+  a : @eval.Value,
+  b : @eval.Value,
+  policy : LstEqualityPolicy,
   budget : @eval.EvalBudget,
 ) -> LstEqResult {
-  let fa : Array[@eval.StructField] = []
-  for f in sa.fields {
-    if f.kind == @syntax.IdentKind::Regular {
-      match f.constraint {
-        Normal => fa.push(f)
-        Required => return EqIncomplete
-        Optional => ()
+  match (a, b) {
+    (Bottom(errs), _) | (_, Bottom(errs)) => EqBottom(errs)
+    (Constrained(inner, cs), _) =>
+      match
+        @eval.validate_constraints_value(
+          inner,
+          cs,
+          budget,
+          validator=validate_builtin,
+        ) {
+        Err(errs) =>
+          if errs.iter().all(fn(e) { e.kind == Incomplete }) {
+            EqIncomplete
+          } else {
+            EqBottom(errs)
+          }
+        Ok(v) =>
+          if v is Constrained(_, _) {
+            EqIncomplete
+          } else {
+            lst_value_eq(v, b, policy, budget)
+          }
+      }
+    (_, Constrained(_, _)) => lst_value_eq(b, a, policy, budget)
+    (Null, Null) | (Top, Top) | (BoolKind, BoolKind) => EqTrue
+    (Bool(x), Bool(y)) => lst_bool_eq(x == y)
+    (Int(x), Int(y)) => lst_bool_eq(x == y)
+    (Float(x), Float(y)) => lst_bool_eq(x.compare(y) == 0)
+    (String(x), String(y)) => lst_bool_eq(x == y)
+    (Bytes(x), Bytes(y)) => lst_bool_eq(x == y)
+    (NumKind(x), NumKind(y)) => lst_bool_eq(x == y)
+    (StringKind(x, r), StringKind(y, s)) => lst_bool_eq(x == y && r == s)
+    (BytesKind(x), BytesKind(y)) => lst_bool_eq(x == y)
+    (Struct(x), Struct(y)) => lst_struct_eq(x, y, policy, budget)
+    (List(x), List(y)) => {
+      if x.elems.length() != y.elems.length() {
+        return EqFalse
+      }
+      let mut uncertain = false
+      if policy == CmpUnique {
+        match (x.tail, y.tail) {
+          (None, None) | (Some(Top), Some(Top)) => ()
+          (Some(u), Some(v)) =>
+            match lst_value_eq(u, v, policy, budget) {
+              EqTrue | EqIncomplete => uncertain = true // typed-tail origin was erased
+              r => return r
+            }
+          _ => return EqFalse
+        }
+      }
+      for i in 0..<x.elems.length() {
+        match lst_value_eq(x.elems[i], y.elems[i], policy, budget) {
+          EqTrue => ()
+          EqIncomplete => uncertain = true
+          r => return r
+        }
+      }
+      if uncertain {
+        EqIncomplete
+      } else {
+        EqTrue
       }
     }
-  }
-  let fb : Array[@eval.StructField] = []
-  for f in sb.fields {
-    if f.kind == @syntax.IdentKind::Regular {
-      match f.constraint {
-        Normal => fb.push(f)
-        Required => return EqIncomplete
-        Optional => ()
+    (Disjunction(x), Disjunction(y)) => {
+      if x.items.length() != y.items.length() {
+        return EqFalse
+      }
+      let mut marked = 0
+      let mut other_marked = false
+      let mut markings_differ = false
+      let mut unique_default : @eval.Value? = None
+      let mut uncertain = false
+      for i in 0..<x.items.length() {
+        if y.items[i].is_default {
+          other_marked = true
+        }
+        if x.items[i].is_default != y.items[i].is_default {
+          markings_differ = true
+        }
+        if x.items[i].is_default {
+          marked += 1
+          unique_default = Some(x.items[i].value)
+        }
+        match lst_value_eq(x.items[i].value, y.items[i].value, policy, budget) {
+          EqTrue => ()
+          EqIncomplete => uncertain = true
+          r => return r
+        }
+      }
+      if markings_differ {
+        // When just one side has a default, official equality can turn on
+        // the original order within the unmarked side, which is unavailable.
+        return if marked == 0 || !other_marked { EqIncomplete } else { EqFalse }
+      }
+      // After the full alternatives and markings agree, preserve the
+      // previously decidable identical concrete default. Without a unique
+      // concrete default, alternative order is not recoverable here.
+      match unique_default {
+        Some(v) if marked == 1 && !uncertain =>
+          match @eval.is_deeply_concrete(v, budget) {
+            Err(e) => EqBottom([e])
+            Ok(true) => EqTrue
+            Ok(false) => EqIncomplete
+          }
+        _ => EqIncomplete
       }
     }
-  }
-  if fa.length() != fb.length() {
-    return EqFalse
-  }
-  fa.sort_by(fn(x, y) { x.name.compare(y.name) })
-  fb.sort_by(fn(x, y) { x.name.compare(y.name) })
-  let mut saw_inc = false
-  for i in 0..<fa.length() {
-    if fa[i].name != fb[i].name {
-      return EqFalse
-    }
-    match lst_value_eq(fa[i].value, fb[i].value, budget) {
-      EqTrue => ()
-      EqFalse => return EqFalse
-      EqIncomplete => saw_inc = true
-      EqBottom(errs) => return EqBottom(errs)
-    }
-  }
-  if saw_inc {
-    EqIncomplete
-  } else {
-    EqTrue
+    _ => EqFalse
   }
 }
 
 ///|
 fn lst_contains(
   elems : Array[@eval.Value],
-  target : @eval.Value,
+  raw_target : @eval.Value,
   budget : @eval.EvalBudget,
 ) -> @eval.Value {
-  let prepared_target = match lst_prepare_concrete(target, budget) {
-    ConcreteBottom(errs) => return Bottom(errs)
-    IncompleteVal => None
-    Concrete(v) => Some(v)
+  let target = lst_arg_head(raw_target, budget)
+  match lst_check_item(target, budget) {
+    Err(errs) => return Bottom(errs)
+    Ok(_) => ()
   }
-  if elems.is_empty() {
-    match prepared_target {
-      None =>
-        return @eval.bottom_err(
-          Incomplete,
-          "list.Contains: incomplete target value",
-        )
-      Some(_) => return @eval.Value::Bool(false)
-    }
+  match target {
+    Top
+    | BoolKind
+    | NumKind(_)
+    | StringKind(_, _)
+    | BytesKind(_)
+    | Disjunction(_) =>
+      return @eval.bottom_err(
+        Incomplete,
+        "list.Contains: incomplete target value",
+      )
+    _ => ()
   }
-  let cmp_target = match prepared_target {
-    Some(v) => v
-    None => target
-  }
-  let mut saw_incomplete = false
+  let mut found = false
+  let mut unresolved = false
   for elem in elems {
-    match lst_value_eq(elem, cmp_target, budget) {
-      EqTrue => return @eval.Value::Bool(true)
-      EqFalse => ()
-      EqIncomplete => saw_incomplete = true
-      EqBottom(errs) => return Bottom(errs)
+    match lst_check_item(elem, budget) {
+      Err(errs) => return Bottom(errs)
+      Ok(_) => ()
+    }
+    if !found {
+      match lst_value_eq(elem, target, CmpMember, budget) {
+        EqTrue => found = true
+        EqFalse => ()
+        EqIncomplete => unresolved = true
+        EqBottom(errs) => return Bottom(errs)
+      }
     }
   }
-  if saw_incomplete {
-    @eval.bottom_err(
-      Incomplete,
-      "list.Contains: incomplete value in comparison",
-    )
+  if !found && unresolved {
+    @eval.bottom_err(Incomplete, "list.Contains: unresolved comparison")
   } else {
-    @eval.Value::Bool(false)
+    @eval.Value::Bool(found)
   }
 }
 
@@ -1114,33 +1237,39 @@ priv enum LstUniqueResult {
 fn lst_check_unique(
   elems : Array[@eval.Value],
   budget : @eval.EvalBudget,
+  validator~ : Bool,
 ) -> LstUniqueResult {
-  let concrete_items : Array[(Int32, @eval.Value)] = []
-  let mut saw_incomplete = false
-  for idx, raw in elems {
-    match budget.consume_step() {
-      Err(e) =>
-        return UniqueBottom([@eval.CueError::new(ResourceLimit, e.message())])
+  // Check every argument before returning a duplicate, without resolving
+  // defaults or duplicating the input. A later bottom must not disappear.
+  for x in elems {
+    match lst_check_item(x, budget) {
+      Err(errs) => return UniqueBottom(errs)
       Ok(_) => ()
     }
-    match lst_prepare_concrete(raw, budget) {
-      ConcreteBottom(errs) => return UniqueBottom(errs)
-      IncompleteVal => saw_incomplete = true
-      Concrete(v) => concrete_items.push((idx, v))
-    }
   }
-  let n = concrete_items.length()
-  for i in 0..<n {
-    for j in (i + 1)..<n {
-      match lst_value_eq(concrete_items[i].1, concrete_items[j].1, budget) {
-        EqTrue => return UniqueNo(concrete_items[i].0, concrete_items[j].0)
+  let mut uncertain = false
+  for i in 0..<elems.length() {
+    for j in (i + 1)..<elems.length() {
+      match lst_value_eq(elems[i], elems[j], CmpUnique, budget) {
+        EqTrue =>
+          if validator {
+            // A duplicate pair of constraints is not a contradiction:
+            // e.g. [int,int] can still refine to two distinct integers.
+            match @eval.is_deeply_concrete(elems[i], budget) {
+              Err(e) => return UniqueBottom([e])
+              Ok(false) => uncertain = true
+              Ok(true) => return UniqueNo(i, j)
+            }
+          } else {
+            return UniqueNo(i, j)
+          }
         EqFalse => ()
-        EqIncomplete => saw_incomplete = true
         EqBottom(errs) => return UniqueBottom(errs)
+        EqIncomplete => uncertain = true
       }
     }
   }
-  if saw_incomplete {
+  if uncertain {
     UniqueIncomplete
   } else {
     UniqueYes
@@ -1698,16 +1827,10 @@ pub fn eval_list_call(
         Some(err) => return Some(err)
         None => ()
       }
-      let xs = match
-        lst_expect_closed_list(
-          lst_resolve_arg(args[0], budget),
-          fn_name,
-          "list",
-        ) {
-        Ok(v) => v
-        Err(b) => return Some(b)
+      match lst_members(args[0], fn_name, budget) {
+        Ok(l) => Some(lst_contains(l.elems, args[1], budget))
+        Err(err) => Some(err)
       }
-      Some(lst_contains(xs, args[1], budget))
     }
     "Concat" => {
       match lst_expect_arity(fn_name, args, 1) {
@@ -1909,16 +2032,11 @@ pub fn eval_list_call(
       if args.is_empty() {
         Some(lst_unique_validator(budget))
       } else if args.length() == 1 {
-        let xs = match
-          lst_expect_closed_list(
-            lst_resolve_arg(args[0], budget),
-            fn_name,
-            "list",
-          ) {
-          Ok(v) => v
-          Err(b) => return Some(b)
+        let l = match lst_members(args[0], fn_name, budget) {
+          Ok(l) => l
+          Err(err) => return Some(err)
         }
-        match lst_check_unique(xs, budget) {
+        match lst_check_unique(l.elems, budget, validator=false) {
           UniqueYes => Some(@eval.Value::Bool(true))
           UniqueNo(_, _) => Some(@eval.Value::Bool(false))
           UniqueIncomplete =>
@@ -2035,8 +2153,14 @@ pub fn validate_list_builtin(
         ])
       }
       match cand {
-        List(l) =>
-          match lst_check_unique(l.elems, budget) {
+        List(l) => {
+          if l.tail is Some(t) {
+            match lst_check_item(t, budget, limits_only=true) {
+              Err(errs) => return Fail(errs)
+              Ok(_) => ()
+            }
+          }
+          match lst_check_unique(l.elems, budget, validator=true) {
             UniqueNo(i, j) =>
               Fail([
                 @eval.CueError::new(
@@ -2048,6 +2172,7 @@ pub fn validate_list_builtin(
             UniqueIncomplete => Pending
             UniqueYes => if l.tail is Some(_) { Pending } else { Pass }
           }
+        }
         Top | Disjunction(_) => Pending
         Bottom(errs) => Fail(errs)
         _ =>

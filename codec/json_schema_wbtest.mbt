@@ -321,11 +321,26 @@ test "Wave 4 built-in meta-schemas lookup, zero-byte-charge, budget limits, and 
     is Ok(_),
   )
   match import_json_schema(d7_probe, limits=tiny_source_limits) {
-    Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
-    Err(errs) =>
-      fail(
-        "expected import_json_schema with tight max_source_bytes to succeed: \{errs[0].message}",
-      )
+    Err(errs) => {
+      assert_eq(errs[0].kind, InvalidArg)
+      assert_eq(errs[0].format_path(), "properties.enum.uniqueItems")
+    }
+    Ok(_) => fail("unbounded meta-schema enum is not portable")
+  }
+  // Preserve the original zero-byte-charge contract on an actual supported
+  // fragment of the same large built-in resource, over both URI aliases.
+  for
+    uri in [
+      "http://json-schema.org/draft-07/schema#", "https://json-schema.org/draft-07/schema#",
+    ] {
+    let fragment = "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"\{uri}/definitions/nonNegativeInteger\"}"
+    match import_json_schema(fragment, limits=tiny_source_limits) {
+      Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
+      Err(errs) =>
+        fail(
+          "supported offline fragment with tight max_source_bytes: \{errs[0].message}",
+        )
+    }
   }
 
   // 3. Built-in meta-schemas still respect max_depth and max_eval_steps
@@ -360,11 +375,20 @@ test "Wave 4 built-in meta-schemas lookup, zero-byte-charge, budget limits, and 
       DRAFT2020_12_META_UNEVALUATED_JSON,
     ] {
     match import_json_schema(meta_src) {
-      Ok(cue_src) => assert_true(@syntax.parse_file(cue_src) is Ok(_))
-      Err(errs) =>
-        fail(
-          "expected import_json_schema on built-in meta-schema to succeed: \{errs[0].message}",
-        )
+      Ok(cue_src) => {
+        assert_eq(meta_src, DRAFT2020_12_META_UNEVALUATED_JSON)
+        assert_true(@syntax.parse_file(cue_src) is Ok(_))
+      }
+      Err(errs) => {
+        assert_true(meta_src != DRAFT2020_12_META_UNEVALUATED_JSON)
+        assert_eq(errs[0].kind, InvalidArg)
+        let expected_path = if meta_src == DRAFT07_METASCHEMA_JSON {
+          "properties.enum.uniqueItems"
+        } else {
+          "properties.type.anyOf.1.uniqueItems"
+        }
+        assert_eq(errs[0].format_path(), expected_path)
+      }
     }
     assert_true(
       vet_json_schema_with_config(
@@ -1466,5 +1490,65 @@ test "Wave 9 IDNA 2008 / UTS #46 / NFC / Punycode / Bidi / RFC 6531 suite" {
   match idn_b_res {
     Err(SchemaError(e)) => assert_eq(e.kind, ResourceLimit)
     _ => fail("expected ResourceLimit for idn-hostname under tiny EvalBudget")
+  }
+}
+
+///|
+test "BA02 proof distinguishes primitive values, shared item templates, and independent composite prefixes" {
+  let budget = @eval.EvalBudget::new(@eval.EvalLimits::default())
+  let composite = @eval.Value::List({
+    elems: [],
+    tail: Some(@eval.Value::BoolKind),
+  })
+  let shared = @eval.Value::List({ elems: [], tail: Some(composite), })
+  let independent = @eval.Value::List({
+    elems: [composite, composite],
+    tail: None,
+  })
+  let primitive = @eval.Value::List({
+    elems: [@eval.Value::BoolKind, @eval.Value::BoolKind],
+    tail: None,
+  })
+  let singleton = @eval.Value::List({ elems: [composite], tail: None, })
+  assert_true(unique_cue_list_portability(shared, None, budget) is Equivalent)
+  assert_true(
+    unique_cue_list_portability(independent, None, budget) is NotProven,
+  )
+  assert_true(
+    unique_cue_list_portability(primitive, None, budget) is Equivalent,
+  )
+  assert_true(unique_cue_list_portability(singleton, None, budget) is Vacuous)
+  let raw = @eval.Value::List({ elems: [], tail: Some(@eval.Value::Top), })
+  let matcher = @eval.ValidatorConstraint::MatchN(
+    @eval.Value::Int(BigInt::from_int(1)),
+    [independent],
+  )
+  assert_true(unique_raw_matchn_domain(raw, [matcher], budget))
+  assert_false(unique_raw_matchn_domain(independent, [matcher], budget))
+  let no_match = @eval.ValidatorConstraint::MatchN(
+    @eval.Value::Int(BigInt::from_int(0)),
+    [independent],
+  )
+  assert_false(unique_raw_matchn_domain(raw, [no_match], budget))
+  let numeric = @eval.Value::List({
+    elems: [],
+    tail: Some(
+      @eval.Value::NumKind(@eval.NumBounds::of_kind(@eval.NumKind::Number)),
+    ),
+  })
+  let numeric_match = @eval.ValidatorConstraint::MatchN(
+    @eval.Value::Int(BigInt::from_int(1)),
+    [numeric],
+  )
+  assert_false(unique_raw_matchn_domain(raw, [numeric_match], budget))
+  let shallow = @eval.EvalBudget::new({
+    ..@eval.EvalLimits::default(),
+    max_depth: 1,
+  })
+  try unique_cue_list_portability(shared, None, shallow) catch {
+    SchemaError(err) => assert_eq(err.kind, ResourceLimit)
+  } noraise {
+    _ =>
+      fail("recursive portability proof must respect the existing depth limit")
   }
 }

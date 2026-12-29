@@ -429,9 +429,14 @@ pub(all) struct StructField {
   value : Value
 }
 
-#derive(Eq, @debug.Debug)
+type StructIteration
+pub fn StructIteration::from_indices(Array[Int32]) -> Self
+pub fn StructIteration::indices(Self) -> Array[Int32]
+
+#derive(@debug.Debug)
 pub(all) struct StructValue {
   fields : Array[StructField]
+  iteration_order : StructIteration
   patterns : Array[PatternConstraint]
   closed_rules : Array[AllowedSet]
   allow_ellipsis : Bool
@@ -439,6 +444,7 @@ pub(all) struct StructValue {
 }
 pub fn StructValue::allowed_set_from_literal(Self) -> AllowedSet
 pub fn StructValue::normalized(Array[StructField], Array[PatternConstraint], Array[AllowedSet], Bool, deferred_ids? : Array[Int32]) -> Self
+pub impl Eq for StructValue
 
 #derive(Eq, @debug.Debug)
 pub(all) struct SubsumesOptions {

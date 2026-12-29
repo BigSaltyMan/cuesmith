@@ -152,7 +152,7 @@ raw:       strings.ByteSlice("hello", 1, 4)                // 'ell'
 
 | Symbol | Signature | Kind | Semantics & Notes |
 | --- | --- | --- | --- |
-| `list.Contains` | `(xs: [..._], v: _) -> bool` | Function | Deep structural equality check across elements of closed list `xs`. Numerically equal `int`/`float` values (such as `1` and `1.0`) compare equal. |
+| `list.Contains` | `(xs: [..._], v: _) -> bool` | Function | Deep structural equality check across elements of closed list `xs`. Uses CUE typed equality: an integer and a decimal (such as `1` and `1.0`) are distinct, including recursively within compound values. |
 | `list.Concat` | `(lists: [...[..._]]) -> [..._]` | Function | Concatenates a closed list of closed lists into a single closed list. |
 | `list.FlattenN` | `(xs: [..._], depth: int) -> [..._]` | Function | Flattens nested closed lists up to `depth` levels (`depth == 0` copies shallowly; `depth < 0` flattens fully within `max_depth`). |
 | `list.Drop` | `(x: [..._], n: int) -> [..._]` | Function | Returns `x` with the first `n` elements removed (`n >= 0`; returns `[]` if `n >= len(x)`). |
@@ -165,7 +165,7 @@ raw:       strings.ByteSlice("hello", 1, 4)                // 'ell'
 | `list.SortStrings` | `(xs: [...string]) -> [...string]` | Function | Stable merge sort over a closed list of concrete strings in ascending lexicographic order. |
 | `list.IsSorted` | `(xs: [...T], cmp: list.Ascending \| list.Descending \| list.Comparer) -> bool` | Function | Reports whether `xs` is sorted according to `cmp` (`list.Ascending`, `list.Descending`, or custom comparator struct `{x: ..., y: ..., less: ...}` / `list.Comparer & {...}`). |
 | `list.IsSortedStrings` | `validator([...string])` / `(xs: [...string]) -> bool` | Validator & Function | Bare validator or 1-arg predicate checking whether a list of strings is sorted in ascending lexicographic order. |
-| `list.UniqueItems` | `validator([..._])` / `() -> validator([..._])` / `(xs: [..._]) -> bool` | Validator & Function | Usable as a bare validator (`list.UniqueItems`), 0-arg call (`list.UniqueItems()`), or 1-arg predicate (`list.UniqueItems(xs)`). Rejects duplicate concrete elements using deep structural equality. |
+| `list.UniqueItems` | `validator([..._])` / `() -> validator([..._])` / `(xs: [..._]) -> bool` | Validator & Function | Usable as a bare validator (`list.UniqueItems`), 0-arg call (`list.UniqueItems()`), or 1-arg predicate (`list.UniqueItems(xs)`). Rejects duplicate concrete elements using CUE typed deep equality: integer and decimal kinds remain distinct (for example `1` versus `1.0`), recursively in composite elements. JSON Schema `uniqueItems` instead uses mathematical numeric equality; see the lossless conversion boundary in `language-support.md`. |
 | `list.MinItems` | `(n: int) -> validator([..._])` | Validator | Requires `n >= 0`. Passes once fixed prefix length `>= n`; fails on a closed list shorter than `n`. |
 | `list.MaxItems` | `(n: int) -> validator([..._])` | Validator | Requires `n >= 0`. Fails immediately if fixed prefix length `> n`; passes on a closed list with `<= n` elements. |
 | `list.MatchN` | `(n: int_constraint, schema: _) -> validator([..._])` / `(xs: [..._], n: int_constraint, schema: _) -> bool` | Validator & Function | Checks whether the number of elements in a closed list matching `schema` satisfies integer constraint `n` (concrete `int`, bound such as `>=1`, or disjunction). Also powers JSON Schema `contains` / `minContains` / `maxContains`. |

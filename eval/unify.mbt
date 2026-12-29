@@ -244,10 +244,10 @@ fn unify_structs(
   validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
 ) -> Value {
   let merged_fields : Array[StructField] = []
-  for fa in a.fields {
+  for fa in a.iteration_fields() {
     merged_fields.push(fa)
   }
-  for fb in b.fields {
+  for fb in b.iteration_fields() {
     match find_field_index(merged_fields, fb.kind, fb.name) {
       Some(idx) => {
         let fa = merged_fields[idx]
@@ -313,7 +313,7 @@ fn unify_structs(
     all_rules,
     a.allow_ellipsis && b.allow_ellipsis,
     deferred_ids=all_deferred,
-  )
+  ).with_merged_registration(a, b)
   let final_fields = norm.fields.copy()
   for i, f in final_fields {
     if f.kind != Regular {

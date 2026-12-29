@@ -12,6 +12,26 @@ priv enum ScopedDecl {
   PatternField(Scope, String?, @syntax.Expr, @syntax.Expr)
   ScopedEmbed(Scope, @syntax.Expr, Int32, @syntax.Span)
   ScopedEllipsis
+  FieldReservation(@syntax.IdentKind, String)
+}
+
+///|
+/// Static arcs in the immediate yield body reserve their place when its clause
+/// is registered; dynamic labels, embeds and nested clauses wait for a yield.
+fn comp_direct_field_labels(
+  body : Array[@syntax.Decl],
+) -> Array[(@syntax.IdentKind, String)] {
+  let names : Array[(@syntax.IdentKind, String)] = []
+  for decl in body {
+    if decl is Field(labels, _, _, _) && !labels.is_empty() {
+      match labels[0].label {
+        Ident(name, kind, _) => names.push((kind, name))
+        StringLit(name, _) => names.push((Regular, name))
+        _ => ()
+      }
+    }
+  }
+  names
 }
 
 ///|
@@ -229,7 +249,11 @@ fn register_decls_scoped(
         out.push(ScopedEmbed(decl_scope, expr, idx, span))
       }
       Ellipsis(_) => out.push(ScopedEllipsis)
-      Attribute(_) | Comprehension(_, _, _) => ()
+      Comprehension(_, body, _) =>
+        for label in comp_direct_field_labels(body) {
+          out.push(FieldReservation(label.0, label.1))
+        }
+      Attribute(_) => ()
     }
   }
 }
@@ -971,7 +995,11 @@ fn Evaluator::eval_struct_comp_clauses(
                   }
                 Struct(s) => {
                   let mut res_loop : Result[Unit, Value] = Ok(())
-                  for f in s.fields {
+                  for f in s.iteration_fields() {
+                    if struct_iter_required_error(f, cspan) is Some(err) {
+                      res_loop = Err(err)
+                      break
+                    }
                     if f.kind != Regular || f.constraint != Normal {
                       continue
                     }
@@ -1159,7 +1187,11 @@ fn Evaluator::eval_struct_comp_clauses(
               }
             Struct(s) => {
               let mut res_loop : Result[Unit, Value] = Ok(())
-              for f in s.fields {
+              for f in s.iteration_fields() {
+                if struct_iter_required_error(f, cspan) is Some(err) {
+                  res_loop = Err(err)
+                  break
+                }
                 if f.kind != Regular || f.constraint != Normal {
                   continue
                 }
@@ -1667,7 +1699,11 @@ fn Evaluator::eval_list_comp_clauses(
             }
           Struct(s) => {
             let mut res_loop : Result[Unit, Value] = Ok(())
-            for f in s.fields {
+            for f in s.iteration_fields() {
+              if struct_iter_required_error(f, span) is Some(err) {
+                res_loop = Err(err)
+                break
+              }
               if f.kind != Regular || f.constraint != Normal {
                 continue
               }

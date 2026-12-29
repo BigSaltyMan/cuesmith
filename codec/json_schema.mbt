@@ -3319,6 +3319,19 @@ priv struct SchemaImporter {
   root : JsonNode
   budget : @eval.EvalBudget
   mut validate_only : Bool
+  // A lexical ancestor can introduce another provider at this value or a
+  // descendant. Reference targets can be compiled before a later call site
+  // exposes that hazard, so retain per-definition obligations and edges.
+  mut unique_overlay : Bool
+  unique_ref_edges : Map[String, Array[String]]
+  unique_tainted_defs : Map[String, Bool]
+  unique_obligations : Map[String, Array[Array[String]]]
+  // Track actual static assertions after dialect/vocabulary/branch selection.
+  // Used definitions are compiled by the same importer; unused definitions
+  // and validate-only/native paths never acquire these obligations.
+  mut carried_unique_path : Array[String]?
+  mut unproven_contains_path : Array[String]?
+  contains_obligations : Map[String, Array[String]]
   direct_eval_mode : Bool
   allow_openapi_nullable : Bool
   allow_unevaluated : Bool
@@ -3718,6 +3731,13 @@ fn SchemaImporter::new_with_store(
     root,
     budget,
     validate_only,
+    unique_overlay: false,
+    unique_ref_edges: Map([]),
+    unique_tainted_defs: Map([]),
+    unique_obligations: Map([]),
+    carried_unique_path: None,
+    unproven_contains_path: None,
+    contains_obligations: Map([]),
     direct_eval_mode,
     allow_openapi_nullable,
     allow_unevaluated,
@@ -5365,6 +5385,7 @@ fn SchemaImporter::register_ref(
   if fast_single_root {
     match self.raw_ref_cache.get(ref_str) {
       Some((ptr_key, existing)) => {
+        self.record_unique_ref_context(current_def_key, ptr_key, is_dynamic)
         if is_unguarded {
           self.record_unguarded_edge(current_def_key, ptr_key, path, span)
         }
@@ -5374,6 +5395,7 @@ fn SchemaImporter::register_ref(
     }
     let segs = parse_ref_pointer(ref_str, path, span, self.budget)
     let ptr_key = make_node_key(self.current_doc_id, segs)
+    self.record_unique_ref_context(current_def_key, ptr_key, is_dynamic)
     if is_unguarded {
       self.record_unguarded_edge(current_def_key, ptr_key, path, span)
     }
@@ -5430,6 +5452,7 @@ fn SchemaImporter::register_ref(
   }
   let bindings_key = self.compute_dynamic_bindings_key(target_scope)
   let memo_key = make_memo_key(target_ptr_key, bindings_key)
+  self.record_unique_ref_context(current_def_key, memo_key, is_dynamic)
   if is_unguarded {
     self.record_unguarded_edge(current_def_key, memo_key, path, span)
   }
@@ -5537,6 +5560,11 @@ fn SchemaImporter::check_unguarded_cycles(
       dfs(k, self.unguarded_graph, state, self.budget)
     }
   }
+  // This is the shared final static-compilation gate (JSON Schema and
+  // OpenAPI). Do not let a later use of an already compiled $ref invalidate
+  // the uniqueItems proof silently.
+  self.check_unique_reference_contexts()
+  self.check_unique_contains_context()
 }
 
 ///|
@@ -6200,6 +6228,7 @@ fn SchemaImporter::compile_schema(
   current_def_key : String,
   is_unguarded : Bool,
   shadowed : Map[String, Bool],
+  unique_external~ : Bool = false,
 ) -> CueChunk raise SchemaError {
   match self.budget.consume_step() {
     Err(e) => raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
@@ -6279,6 +6308,20 @@ fn SchemaImporter::compile_schema(
         span=other.span(),
       )
     None => ()
+  }
+  let saved_unique_overlay = self.unique_overlay
+  defer {
+    self.unique_overlay = saved_unique_overlay
+  }
+  if !self.validate_only && !self.direct_eval_mode {
+    self.unique_overlay = saved_unique_overlay ||
+      unique_external ||
+      unique_same_value_overlay(
+        entries,
+        index,
+        self.current_dialect,
+        self.current_vocab,
+      )
   }
   // Validate $id when resources were not indexed upfront (e.g. OpenAPI wrapper)
   if !self.resources_indexed {
@@ -7382,7 +7425,13 @@ fn SchemaImporter::compile_schema(
       Some((cnode, cpath)) =>
         Some(
           self.compile_schema(
-            cnode, cpath, false, current_def_key, false, shadowed,
+            cnode,
+            cpath,
+            false,
+            current_def_key,
+            false,
+            shadowed,
+            unique_external=true,
           ),
         )
     }
@@ -7648,9 +7697,73 @@ fn SchemaImporter::compile_schema(
       branches.push(self.combine_conj_chunks(sparts))
     }
     if allow_array {
+      let unique_proof = if unique_items && !self.validate_only {
+        self.unique_import_portability(
+          is_tuple_mode, prefix_items_nodes, single_items_node, tail_schema_node,
+          max_items_opt,
+        )
+      } else {
+        Vacuous
+      }
+      if unique_items && !self.validate_only && !self.direct_eval_mode {
+        if self.carried_unique_path is None {
+          self.carried_unique_path = Some(push_path(path, "uniqueItems"))
+        }
+      }
+      // A single scalar matcher over raw scalar items has no compound
+      // providers. A closed, scalar tuple using the explicit shape matcher
+      // has no open homogeneous base to prematurely count its empty prefix.
+      let contains_proven = match contains_node_opt {
+        Some((node, _)) =>
+          unique_contains_matcher_scalar(node) &&
+          (if is_tuple_mode {
+            let closed = tail_schema_node is Some((JBool(false, _), _))
+            let scalar_prefix = prefix_items_nodes
+              .iter()
+              .all(fn(pair) { unique_contains_scalar_domain(pair.0) })
+            closed &&
+            scalar_prefix &&
+            (
+              unique_proof is Equivalent ||
+              (match min_items_opt {
+                Some(n) => n >= BigInt::from_int(prefix_items_nodes.length())
+                None => prefix_items_nodes.is_empty()
+              })
+            )
+          } else {
+            let eff_min = min_contains_opt.unwrap_or(BigInt::from_int(1))
+            eff_min == BigInt::from_int(0) &&
+            (match single_items_node {
+              Some((e, _)) => unique_contains_scalar_domain(e)
+              None => false
+            })
+          })
+        None => true
+      }
+      match unique_proof {
+        Equivalent | FiniteDomain(_) =>
+          self.require_unique_context(
+            current_def_key,
+            push_path(path, "uniqueItems"),
+          )
+        _ => ()
+      }
       let arr_chunk = self.build_array_branch(
-        is_tuple_mode, compiled_prefix, compiled_single_items, compiled_tail, min_items_opt,
-        max_items_opt, unique_items, compiled_contains, min_contains_opt, max_contains_opt,
+        is_tuple_mode,
+        compiled_prefix,
+        compiled_single_items,
+        compiled_tail,
+        min_items_opt,
+        max_items_opt,
+        unique_proof,
+        compiled_contains,
+        min_contains_opt,
+        max_contains_opt,
+        push_path(path, "uniqueItems"),
+        push_path(path, "contains"),
+        contains_proven && !self.unique_overlay,
+        current_def_key,
+        shadowed,
       )
       branches.push(arr_chunk)
     }
@@ -8187,6 +8300,723 @@ fn SchemaImporter::make_matchn1_pair(
 }
 
 ///|
+priv enum UniqueItemsPortability {
+  Equivalent
+  Vacuous
+  FiniteDomain(Array[JsonNode])
+  NotProven
+}
+
+///|
+fn unique_proof_step(budget : @eval.EvalBudget) -> Unit raise SchemaError {
+  match budget.consume_step() {
+    Err(e) => raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+  match budget.enter_depth() {
+    Err(e) => raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+    Ok(_) => ()
+  }
+}
+
+///|
+fn json_literal_number_free(
+  node : JsonNode,
+  budget : @eval.EvalBudget,
+) -> Bool raise SchemaError {
+  unique_proof_step(budget)
+  defer budget.leave_depth()
+  match node {
+    JNull(_) | JBool(_, _) | JString(_, _) => true
+    JNumber(_, _) => false
+    JArray(elems, _) => {
+      for e in elems {
+        if !json_literal_number_free(e, budget) {
+          return false
+        }
+      }
+      true
+    }
+    JObject(entries, _, _) => {
+      for e in entries {
+        if !json_literal_number_free(e.1, budget) {
+          return false
+        }
+      }
+      true
+    }
+  }
+}
+
+///|
+fn unique_neutral_keyword(k : String, v : JsonNode) -> Bool {
+  // Annotations, unused definitions, and cardinality-only constraints cannot
+  // introduce an independent element or property provider. All other
+  // keywords are conservatively considered potentially refining.
+  match k {
+    "$defs"
+    | "definitions"
+    | "$schema"
+    | "$id"
+    | "$anchor"
+    | "$dynamicAnchor"
+    | "$vocabulary"
+    | "$comment"
+    | "title"
+    | "description"
+    | "default"
+    | "examples"
+    | "deprecated"
+    | "readOnly"
+    | "writeOnly" => true
+    "minItems" | "maxItems" => true
+    "type" => v is JString("array", _)
+    "uniqueItems" => v is JBool(false, _)
+    _ => false
+  }
+}
+
+///|
+fn unique_provider_neutral_schema(node : JsonNode) -> Bool {
+  // Single-level lookahead only; each inspected entry/branch is already
+  // accounted for by the existing schema parse/compile budgets. Do not
+  // impose additional evaluation limits on schemas without uniqueness.
+  match node {
+    JBool(_, _) => true
+    JObject(entries, _, _) => {
+      for e in entries {
+        if !unique_neutral_keyword(e.0, e.1) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn unique_same_value_overlay(
+  entries : Array[(String, JsonNode)],
+  idx : Map[String, JsonNode],
+  dialect : JsonSchemaDialect,
+  vocab : Draft2020VocabSet,
+) -> Bool {
+  // Draft-07 ref ignores siblings. Propagate any *ancestor* overlay into the
+  // referenced definition but do not treat ignored siblings as refinements.
+  if dialect == Draft07 && idx.get("$ref") is Some(JString(_, _)) {
+    return false
+  }
+  if vocab.core && idx.contains("$dynamicRef") {
+    return true
+  }
+  if vocab.applicator {
+    // Pattern/schema dependencies at an enclosing object may enter the same
+    // property or descendant through multiple declarations. A pattern on an
+    // array-only node is irrelevant; excluded subtrees stay validate-only.
+    let possible_object = !vocab.validation ||
+      (match idx.get("type") {
+        Some(JString(t, _)) => t == "object"
+        Some(JArray(ts, _)) =>
+          ts.iter().any(fn(v) { v is JString("object", _) })
+        _ => true
+      })
+    if possible_object {
+      match idx.get("patternProperties") {
+        Some(JObject(ps, _, _)) if !ps.is_empty() => return true
+        _ => ()
+      }
+      match idx.get("dependentSchemas") {
+        Some(JObject(ds, _, _)) if !ds.is_empty() => return true
+        _ => ()
+      }
+      if dialect == Draft07 {
+        match idx.get("dependencies") {
+          Some(JObject(ds, _, _)) =>
+            for d in ds {
+              if d.1 is JObject(_, _, _) || d.1 is JBool(_) {
+                return true
+              }
+            }
+          _ => ()
+        }
+      }
+    }
+    // A matcher may see an already refined candidate from another branch;
+    // condition/disjunction/negation do not provide an isolated domain proof.
+    for kw in ["anyOf", "oneOf", "not", "if"] {
+      if idx.contains(kw) {
+        return true
+      }
+    }
+  }
+  let has_ref = vocab.core && idx.contains("$ref")
+  let has_all = vocab.applicator && idx.contains("allOf")
+  // A direct const/enum on the same instance may introduce a separate
+  // concrete provider tree, not just a scalar item's finite-domain bound.
+  if vocab.validation && (idx.contains("const") || idx.contains("enum")) {
+    return true
+  }
+  if !has_ref && !has_all {
+    return false
+  }
+  let mut total = if has_ref { 1 } else { 0 }
+  let mut local_provider = false
+  for e in entries {
+    if (e.0 == "$ref" && has_ref) || (e.0 == "allOf" && has_all) {
+      continue
+    }
+    if !unique_neutral_keyword(e.0, e.1) {
+      local_provider = true
+      break
+    }
+  }
+  if local_provider {
+    total += 1
+  }
+  if total > 1 {
+    return true
+  }
+  if has_all {
+    match idx.get("allOf") {
+      Some(JArray(branches, _)) =>
+        for br in branches {
+          if !unique_provider_neutral_schema(br) {
+            total += 1
+          }
+          if total > 1 {
+            return true
+          }
+        }
+      _ => return true
+    }
+  }
+  false
+}
+
+///|
+fn reject_unique_composed(path : Array[String]) -> Unit raise SchemaError {
+  raise_schema_err(
+    path,
+    InvalidArg,
+    "JSON Schema uniqueItems cannot be losslessly imported: JSON numeric equality differs from CUE, and intersected/refined list or descendant providers and ambiguous alternatives can change CUE equality even in a nonnumeric or finite domain. No equivalent whole constraint context was proven. Use vet_json_schema or cuesmith vet --schema-format json-schema on the original schema.",
+  )
+}
+
+///|
+fn SchemaImporter::record_unique_ref_context(
+  self : SchemaImporter,
+  from : String,
+  target : String,
+  is_dynamic : Bool,
+) -> Unit {
+  if self.validate_only || self.direct_eval_mode {
+    return
+  }
+  match self.unique_ref_edges.get(from) {
+    Some(edges) => edges.push(target)
+    None => self.unique_ref_edges[from] = [target]
+  }
+  if self.unique_overlay || is_dynamic {
+    self.unique_tainted_defs[target] = true
+  }
+}
+
+///|
+fn SchemaImporter::require_unique_context(
+  self : SchemaImporter,
+  current_def_key : String,
+  path : Array[String],
+) -> Unit raise SchemaError {
+  if self.unique_overlay {
+    reject_unique_composed(path)
+  }
+  match self.unique_obligations.get(current_def_key) {
+    Some(paths) => paths.push(path.copy())
+    None => self.unique_obligations[current_def_key] = [path.copy()]
+  }
+}
+
+///|
+fn SchemaImporter::check_unique_reference_contexts(
+  self : SchemaImporter,
+) -> Unit raise SchemaError {
+  if self.validate_only ||
+    self.direct_eval_mode ||
+    (
+      self.unique_obligations.is_empty() &&
+      (self.carried_unique_path is None || self.contains_obligations.is_empty())
+    ) ||
+    self.unique_tainted_defs.is_empty() {
+    return
+  }
+  let heads : Array[String] = []
+  for entry in self.unique_tainted_defs {
+    heads.push(entry.0)
+  }
+  heads.sort_by(fn(a, b) { @eval.compare_cue_string(a, b) })
+  let visited : Map[String, Bool] = Map([])
+  let mut cursor = 0
+  for h in heads {
+    visited[h] = true
+  }
+  while cursor < heads.length() {
+    let def_key = heads[cursor]
+    cursor += 1
+    match self.budget.consume_step() {
+      Err(e) =>
+        raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    match self.unique_obligations.get(def_key) {
+      Some(paths) if !paths.is_empty() => reject_unique_composed(paths[0])
+      _ => ()
+    }
+    if self.carried_unique_path is Some(_) &&
+      self.unproven_contains_path is None {
+      match self.contains_obligations.get(def_key) {
+        Some(cp) => self.unproven_contains_path = Some(cp)
+        None => ()
+      }
+    }
+    match self.unique_ref_edges.get(def_key) {
+      Some(edges) =>
+        for edge in edges {
+          match self.budget.consume_step() {
+            Err(e) =>
+              raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+            Ok(_) => ()
+          }
+          if !visited.contains(edge) {
+            visited[edge] = true
+            heads.push(edge)
+          }
+        }
+      None => ()
+    }
+  }
+}
+
+///|
+fn unique_contains_scalar_literal(v : JsonNode) -> Bool {
+  match v {
+    JNull(_) | JBool(_, _) | JNumber(_, _) | JString(_, _) => true
+    _ => false
+  }
+}
+
+///|
+fn unique_contains_scalar_type(v : JsonNode) -> Bool {
+  match v {
+    JString(t, _) =>
+      t == "string" ||
+      t == "boolean" ||
+      t == "null" ||
+      t == "number" ||
+      t == "integer"
+    _ => false
+  }
+}
+
+///|
+fn unique_contains_scalar_domain(node : JsonNode) -> Bool {
+  // No recursive inspection or additional budget on ordinary schemas.
+  // Restrict to a direct scalar type or explicit scalar literal classes,
+  // with no references/branch providers or overlapping structural matchers.
+  match node {
+    JBool(false, _) => true
+    JObject(entries, idx, _) => {
+      if !unique_local_schema(idx) {
+        return false
+      }
+      let mut proven = false
+      for e in entries {
+        match e.0 {
+          "type" =>
+            match e.1 {
+              JArray(ts, _) if !ts.is_empty() &&
+                ts.iter().all(fn(t) { unique_contains_scalar_type(t) }) =>
+                proven = true
+              v if unique_contains_scalar_type(v) => proven = true
+              _ => return false
+            }
+          "const" =>
+            if unique_contains_scalar_literal(e.1) {
+              proven = true
+            } else {
+              return false
+            }
+          "enum" =>
+            match e.1 {
+              JArray(xs, _) if xs
+                .iter()
+                .all(fn(x) { unique_contains_scalar_literal(x) }) =>
+                proven = true
+              _ => return false
+            }
+          _ => if !unique_neutral_keyword(e.0, e.1) { return false }
+        }
+      }
+      proven
+    }
+    _ => false
+  }
+}
+
+///|
+fn unique_contains_matcher_scalar(node : JsonNode) -> Bool {
+  match node {
+    JBool(_, _) => true
+    JObject(entries, _, _) if entries.is_empty() => true
+    _ => unique_contains_scalar_domain(node)
+  }
+}
+
+///|
+fn SchemaImporter::check_unique_contains_context(
+  self : SchemaImporter,
+) -> Unit raise SchemaError {
+  if self.validate_only || self.direct_eval_mode {
+    return
+  }
+  match (self.carried_unique_path, self.unproven_contains_path) {
+    (Some(up), Some(cp)) => {
+      let loc = js_error_at(cp, InvalidArg, "").format_path()
+      raise_schema_err(
+        up,
+        InvalidArg,
+        "JSON Schema uniqueItems cannot be losslessly imported: contains at \{loc} generates a count matcher whose interaction with incomplete lists or compound providers (and hence whole-schema uniqueness) is not proven equivalent in both CUE engines. JSON and CUE also compare numeric kinds differently. Use vet_json_schema or cuesmith vet --schema-format json-schema on the original schema.",
+      )
+    }
+    _ => ()
+  }
+}
+
+///|
+fn unique_local_schema(idx : Map[String, JsonNode]) -> Bool {
+  // A nested resource can change dialect/vocabulary, and Draft-07 $ref
+  // ignores siblings.  Do not infer a type from ignored keywords.
+  for
+    kw in [
+      "$ref", "$dynamicRef", "$id", "$schema", "$vocabulary", "allOf", "anyOf", "oneOf",
+      "not", "if", "patternProperties", "dependentSchemas", "dependencies",
+    ] {
+    if idx.contains(kw) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn unique_json_max(idx : Map[String, JsonNode]) -> BigInt? {
+  match idx.get("maxItems") {
+    Some(JNumber(n, _)) =>
+      match n.to_exact_bigint() {
+        Ok(v) if v >= BigInt::from_int(0) => Some(v)
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn unique_max_le(max_items : BigInt?, n : Int32) -> Bool {
+  match max_items {
+    Some(m) => m <= BigInt::from_int(n)
+    None => false
+  }
+}
+
+///|
+fn unique_json_type_number_free(
+  typ : String,
+  idx : Map[String, JsonNode],
+  dialect : JsonSchemaDialect,
+  vocab : Draft2020VocabSet,
+  budget : @eval.EvalBudget,
+) -> Bool raise SchemaError {
+  match typ {
+    "string" | "boolean" | "null" => true
+    "array" => {
+      // For nested values, maxItems=1 alone doesn't exclude numbers.
+      let max_items = unique_json_max(idx)
+      if unique_max_le(max_items, 0) {
+        return true
+      }
+      if !vocab.applicator {
+        return false
+      }
+      let prefix = match dialect {
+        Draft07 => idx.get("items")
+        Draft2020_12 => idx.get("prefixItems")
+      }
+      match prefix {
+        Some(JArray(elems, _)) => {
+          for i, e in elems {
+            if unique_max_le(max_items, i) {
+              return true
+            }
+            if !unique_json_domain_number_free(e, dialect, vocab, budget) {
+              return false
+            }
+          }
+          if unique_max_le(max_items, elems.length()) {
+            return true
+          }
+          let tail = if dialect == Draft07 {
+            idx.get("additionalItems")
+          } else {
+            idx.get("items")
+          }
+          match tail {
+            Some(e) => unique_json_domain_number_free(e, dialect, vocab, budget)
+            None => false
+          }
+        }
+        _ =>
+          match idx.get("items") {
+            Some(e) => unique_json_domain_number_free(e, dialect, vocab, budget)
+            None => false
+          }
+      }
+    }
+    "object" => {
+      // Only a statically closed explicit field set is proven here.  Do not
+      // approximate property patterns or an open object to closed JSON.
+      if !vocab.applicator ||
+        !(idx.get("additionalProperties") is Some(JBool(false, _))) ||
+        idx.contains("patternProperties") {
+        return false
+      }
+      match idx.get("properties") {
+        None => true
+        Some(JObject(entries, _, _)) => {
+          for e in entries {
+            if !unique_json_domain_number_free(e.1, dialect, vocab, budget) {
+              return false
+            }
+          }
+          true
+        }
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn unique_json_domain_number_free(
+  node : JsonNode,
+  dialect : JsonSchemaDialect,
+  vocab : Draft2020VocabSet,
+  budget : @eval.EvalBudget,
+) -> Bool raise SchemaError {
+  unique_proof_step(budget)
+  defer budget.leave_depth()
+  match node {
+    JBool(false, _) => true
+    JObject(_, idx, _) => {
+      if !vocab.validation || !unique_local_schema(idx) {
+        return false
+      }
+      // A direct const or enum is an upper bound on the admitted domain.
+      match idx.get("const") {
+        Some(c) if json_literal_number_free(c, budget) => return true
+        _ => ()
+      }
+      match idx.get("enum") {
+        Some(JArray(elems, _)) => {
+          let mut safe = true
+          for e in elems {
+            if !json_literal_number_free(e, budget) {
+              safe = false
+              break
+            }
+          }
+          if safe {
+            return true
+          }
+        }
+        _ => ()
+      }
+      match idx.get("type") {
+        Some(JString(typ, _)) =>
+          unique_json_type_number_free(typ, idx, dialect, vocab, budget)
+        Some(JArray(ts, _)) => {
+          for ty in ts {
+            match ty {
+              JString(typ, _) if unique_json_type_number_free(
+                  typ, idx, dialect, vocab, budget,
+                ) => ()
+              _ => return false
+            }
+          }
+          true
+        }
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn unique_finite_scalar_domain(
+  node : JsonNode,
+  budget : @eval.EvalBudget,
+) -> UniqueItemsPortability raise SchemaError {
+  // Explicit homogeneous scalar const/enum only. The existing exact JSON
+  // constant emitter denotes integral numbers with inclusive singleton
+  // bounds (both CUE numeric kinds), fractional numbers with exact decimals,
+  // and other scalar kinds with literals. Classes are mathematical, not raw
+  // token spellings, and disjoint. Do not infer an arbitrary finite domain.
+  let elems = match node {
+    JObject(_, idx, _) if unique_local_schema(idx) =>
+      match idx.get("const") {
+        Some(c) => [c]
+        None =>
+          match idx.get("enum") {
+            Some(JArray(es, _)) => es
+            _ => return NotProven
+          }
+      }
+    _ => return NotProven
+  }
+  let representatives : Array[JsonNode] = []
+  let buckets : Map[Int32, Array[JsonNode]] = Map([])
+  for e in elems {
+    match e {
+      JNull(_) | JBool(_, _) | JString(_, _) | JNumber(_, _) => ()
+      _ => return NotProven
+    }
+    let h = json_node_hash(e, budget)
+    match buckets.get(h) {
+      Some(xs) => {
+        let mut duplicate = false
+        for x in xs {
+          if json_nodes_equal(x, e, budget) {
+            duplicate = true
+            break
+          }
+        }
+        if !duplicate {
+          xs.push(e)
+          representatives.push(e)
+        }
+      }
+      None => {
+        buckets[h] = [e]
+        representatives.push(e)
+      }
+    }
+  }
+  FiniteDomain(representatives)
+}
+
+///|
+fn SchemaImporter::unique_import_portability(
+  self : SchemaImporter,
+  tuple_mode : Bool,
+  prefix : Array[(JsonNode, Array[String])],
+  single : (JsonNode, Array[String])?,
+  tail : (JsonNode, Array[String])?,
+  max_items : BigInt?,
+) -> UniqueItemsPortability raise SchemaError {
+  if unique_max_le(max_items, 1) {
+    return Vacuous
+  }
+  if tuple_mode {
+    // Ignore positions provably unreachable by the explicit maxItems.
+    if prefix.length() <= 1 && tail is Some((JBool(false, _), _)) {
+      return Vacuous
+    }
+    for i, pair in prefix {
+      if unique_max_le(max_items, i) {
+        return Equivalent
+      }
+      if !unique_json_domain_number_free(
+          pair.0,
+          self.current_dialect,
+          self.current_vocab,
+          self.budget,
+        ) {
+        return NotProven
+      }
+    }
+    if unique_max_le(max_items, prefix.length()) {
+      return Equivalent
+    }
+    match tail {
+      Some((e, _)) if unique_json_domain_number_free(
+          e,
+          self.current_dialect,
+          self.current_vocab,
+          self.budget,
+        ) => Equivalent
+      _ => NotProven
+    }
+  } else {
+    match single {
+      Some((JBool(false, _), _)) => Vacuous
+      Some((e, _)) =>
+        if unique_json_domain_number_free(
+            e,
+            self.current_dialect,
+            self.current_vocab,
+            self.budget,
+          ) {
+          Equivalent
+        } else {
+          unique_finite_scalar_domain(e, self.budget)
+        }
+      None => NotProven
+    }
+  }
+}
+
+///|
+fn SchemaImporter::emit_unique_items_portable(
+  self : SchemaImporter,
+  proof : UniqueItemsPortability,
+  parts : Array[CueChunk],
+  path : Array[String],
+  shadowed : Map[String, Bool],
+) -> Unit raise SchemaError {
+  match proof {
+    Equivalent => {
+      let l_pkg = self.pkg_ident("list")
+      parts.push(self.chunk_leaf("\{l_pkg}.UniqueItems()"))
+    }
+    Vacuous => ()
+    FiniteDomain(classes) => {
+      // For every allowed mathematical class, at most one member may match.
+      // Standard CUE source remains usable by official CUE, without private
+      // tags or dependence on the spelling of the input number.
+      let l_pkg = self.pkg_ident("list")
+      for c in classes {
+        let cc = self.emit_json_const_cue(c, path, shadowed)
+        let prefix = "\{l_pkg}.MatchN(<=1, "
+        let extra = utf8_string_byte_len(prefix) + 1
+        self.charge_output(extra)
+        parts.push({
+          text: "\{prefix}\{cc.text})",
+          prec: Atom,
+          bytes: cc.bytes + extra,
+        })
+      }
+    }
+    NotProven =>
+      raise_schema_err(
+        path,
+        InvalidArg,
+        "JSON Schema uniqueItems cannot be losslessly imported: JSON numeric equality merges 1 and 1.0, while CUE list.UniqueItems distinguishes numeric kinds; no equivalent item domain was proven. Use vet_json_schema or cuesmith vet --schema-format json-schema on the original schema.",
+      )
+  }
+}
+
+///|
 fn SchemaImporter::build_array_branch(
   self : SchemaImporter,
   is_tuple_mode : Bool,
@@ -8195,10 +9025,15 @@ fn SchemaImporter::build_array_branch(
   tail_info : (Bool, CueChunk?),
   min_items : BigInt?,
   max_items : BigInt?,
-  unique_items : Bool,
+  unique_proof : UniqueItemsPortability,
   compiled_contains : CueChunk?,
   min_contains : BigInt?,
   max_contains : BigInt?,
+  unique_path : Array[String],
+  contains_path : Array[String],
+  contains_proven : Bool,
+  current_def_key : String,
+  shadowed : Map[String, Bool],
 ) -> CueChunk raise SchemaError {
   let zero = BigInt::from_int(0)
   if self.validate_only {
@@ -8319,7 +9154,17 @@ fn SchemaImporter::build_array_branch(
           total_branch_bytes += uses[i].to_int64() *
             prefix_chunks[i].bytes.to_int64()
         }
-        let mut wrapper_bytes : Int64 = if active_lens.length() > 1 {
+        // CUE v0.12.1 can reject valid instances when list.UniqueItems
+        // constrains a length disjunction, or accept duplicate composite
+        // instances when independent fixed-prefix providers survive
+        // unification. Validate the tuple's shape via matchN instead of
+        // imposing its provider metadata on the raw input list. Only use
+        // this encoding for proven non-vacuous uniqueness; other tuples
+        // retain the existing representation.
+        let matchn_tuple = unique_proof is Equivalent
+        let mut wrapper_bytes : Int64 = if matchn_tuple {
+          15L + (active_lens.length() - 1).to_int64() * 2L
+        } else if active_lens.length() > 1 {
           (active_lens.length() - 1).to_int64() * 3L
         } else {
           0L
@@ -8351,9 +9196,12 @@ fn SchemaImporter::build_array_branch(
         total_branch_bytes += wrapper_bytes
         // Safe to materialize branches now that exact total output fits budget
         let disj_buf = StringBuilder()
+        if matchn_tuple {
+          disj_buf.write_string("matchN(>=1, [")
+        }
         for bi, len in active_lens {
           if bi > 0 {
-            disj_buf.write_string(" | ")
+            disj_buf.write_string(if matchn_tuple { ", " } else { " | " })
           }
           let is_open_final = len == k && tail_open
           disj_buf.write_char('[')
@@ -8383,11 +9231,19 @@ fn SchemaImporter::build_array_branch(
           }
           disj_buf.write_char(']')
         }
-        let prec : CuePrec = if active_lens.length() > 1 { Disj } else { Atom }
-        {
-          text: disj_buf.to_string(),
-          prec,
-          bytes: total_branch_bytes.to_int(),
+        if matchn_tuple {
+          disj_buf.write_string("])")
+        }
+        let text = disj_buf.to_string()
+        if matchn_tuple && shadowed.contains("matchN") {
+          self.alloc_hoisted_def(text)
+        } else {
+          let prec : CuePrec = if active_lens.length() > 1 && !matchn_tuple {
+            Disj
+          } else {
+            Atom
+          }
+          { text, prec, bytes: total_branch_bytes.to_int(), }
         }
       }
     }
@@ -8426,10 +9282,7 @@ fn SchemaImporter::build_array_branch(
     }
     None => ()
   }
-  if unique_items {
-    let l_pkg = self.pkg_ident("list")
-    parts.push(self.chunk_leaf("\{l_pkg}.UniqueItems()"))
-  }
+  self.emit_unique_items_portable(unique_proof, parts, unique_path, shadowed)
   match compiled_contains {
     Some(cc) => {
       let eff_min = min_contains.unwrap_or(BigInt::from_int(1))
@@ -8446,6 +9299,15 @@ fn SchemaImporter::build_array_branch(
       } else if cc.text == "_|_" || (eff_min == zero && max_contains is None) {
         self.refund_output(cc.bytes)
       } else {
+        if !self.direct_eval_mode {
+          if contains_proven {
+            if !self.contains_obligations.contains(current_def_key) {
+              self.contains_obligations[current_def_key] = contains_path.copy()
+            }
+          } else if self.unproven_contains_path is None {
+            self.unproven_contains_path = Some(contains_path.copy())
+          }
+        }
         let count_expr = match max_contains {
           Some(mx) =>
             if mx == eff_min {
@@ -8790,7 +9652,11 @@ fn SchemaImporter::build_object_branch(
 /// `$anchor` / `$dynamicAnchor` / `$dynamicRef` (and Draft-07 `$id: "#anchor"`),
 /// and fails closed on unknown dialects, external/dangling `$ref` / `$dynamicRef`
 /// targets, unsupported validation keywords, and unguarded reference cycles
-/// while enforcing `limits`.
+/// while enforcing `limits`. `uniqueItems: true` is converted only when
+/// equivalent equality is proven, when uniqueness is vacuous, or for an
+/// explicit finite scalar item domain (exact mathematical classes via
+/// `list.MatchN`). Otherwise `InvalidArg` directs callers to native
+/// `vet_json_schema`, which preserves JSON numeric equality.
 pub fn import_json_schema(
   schema_json : String,
   def_name~ : String = "#Schema",
@@ -10357,6 +11223,7 @@ priv struct SchemaExporter {
   needed_defs : Array[String]
   needed_set : Map[String, Bool]
   mut active_def : String?
+  mut exported_unique_path : Array[String]?
   mut min_output_bytes : Int64
   has_dynamic_root_decls : Bool
   scopes : Array[LocalDefScope]
@@ -10401,6 +11268,7 @@ fn SchemaExporter::new(
     needed_defs: [],
     needed_set: Map([]),
     active_def: None,
+    exported_unique_path: None,
     min_output_bytes: 0L,
     has_dynamic_root_decls: top_info.has_dynamic_decls,
     scopes: [empty_local_def_scope()],
@@ -12078,6 +12946,572 @@ fn is_matchn_at_least_one(nb : @eval.NumBounds) -> Bool {
 }
 
 ///|
+fn unique_cue_scalar_domain(
+  v : @eval.Value,
+  budget : @eval.EvalBudget,
+) -> Bool raise SchemaError {
+  unique_proof_step(budget)
+  defer budget.leave_depth()
+  match v {
+    Null | BoolKind | Bool(_) | StringKind(_, _) | String(_) => true
+    Disjunction(d) => {
+      if d.default_eliminated || d.items.is_empty() {
+        return false
+      }
+      for item in d.items {
+        if item.is_default || !unique_cue_scalar_domain(item.value, budget) {
+          return false
+        }
+      }
+      true
+    }
+    Constrained(inner, cs) => {
+      // Known string validators can only restrict an already string-only
+      // domain; they don't add composite provider identity or numeric kinds.
+      match inner {
+        StringKind(_, _) | String(_) => ()
+        _ => return false
+      }
+      for c in cs {
+        match budget.consume_step() {
+          Err(e) =>
+            raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+        match c {
+          Builtin("strings", "MinRunes", _)
+          | Builtin("strings", "MaxRunes", _) => ()
+          _ => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn unique_cue_domain_number_free(
+  v : @eval.Value,
+  budget : @eval.EvalBudget,
+) -> Bool raise SchemaError {
+  unique_proof_step(budget)
+  defer budget.leave_depth()
+  match v {
+    Null | BoolKind | Bool(_) | StringKind(_, _) | String(_) => true
+    List(l) => {
+      for e in l.elems {
+        if !unique_cue_domain_number_free(e, budget) {
+          return false
+        }
+      }
+      match l.tail {
+        None => true
+        Some(e) => unique_cue_domain_number_free(e, budget)
+      }
+    }
+    Struct(s) => {
+      // Only closed explicit field domains, with no unresolved providers or
+      // pattern constraints.  An open struct may contain numeric values even
+      // though all currently visible fields are strings.
+      if s.allow_ellipsis ||
+        s.closed_rules.is_empty() ||
+        !s.patterns.is_empty() ||
+        !s.deferred_ids.is_empty() {
+        return false
+      }
+      let known : Map[String, Bool] = Map([])
+      for f in s.fields {
+        if f.kind != Regular || !unique_cue_domain_number_free(f.value, budget) {
+          return false
+        }
+        known[f.name] = true
+      }
+      for rule in s.closed_rules {
+        if rule.allow_all || !rule.patterns.is_empty() {
+          return false
+        }
+        for name in rule.fields {
+          match budget.consume_step() {
+            Err(e) =>
+              raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+            Ok(_) => ()
+          }
+          if !known.contains(name) {
+            return false
+          }
+        }
+      }
+      true
+    }
+    // Only primitive disjunctions and known scalar constraints have an
+    // equality proof independent of which provider alternative was chosen.
+    Disjunction(_) | Constrained(_, _) => unique_cue_scalar_domain(v, budget)
+    _ => false
+  }
+}
+
+///|
+fn unique_cue_list_portability(
+  v : @eval.Value,
+  max_items : BigInt?,
+  budget : @eval.EvalBudget,
+) -> UniqueItemsPortability raise SchemaError {
+  // A bound on the number of elements does not solve an ambiguous outer
+  // CUE disjunction. Only a single list domain is vacuous by maxItems alone.
+  if unique_max_le(max_items, 1) && !(v is Disjunction(_)) {
+    return Vacuous
+  }
+  unique_proof_step(budget)
+  defer budget.leave_depth()
+  match v {
+    List(l) => {
+      if l.tail is None && l.elems.length() <= 1 {
+        return Vacuous
+      }
+      for i, e in l.elems {
+        if unique_max_le(max_items, i) {
+          return Equivalent
+        }
+        // CUE equality compares provider identity for composite values.
+        // Independent explicit list-prefix positions do not share a proof,
+        // even if they normalize to equal-looking closed records/lists.
+        // A homogeneous tail shares the same template; scalar prefixes
+        // have no compound provider identity and are safe.
+        if !unique_cue_scalar_domain(e, budget) {
+          return NotProven
+        }
+      }
+      if unique_max_le(max_items, l.elems.length()) {
+        return Equivalent
+      }
+      match l.tail {
+        None => Equivalent
+        Some(e) if unique_cue_domain_number_free(e, budget) => Equivalent
+        _ => NotProven
+      }
+    }
+    Disjunction(d) => {
+      if d.default_eliminated || d.items.is_empty() {
+        return NotProven
+      }
+      let seen_lengths : Map[Int32, Bool] = Map([])
+      for item in d.items {
+        if item.is_default {
+          return NotProven
+        }
+        match item.value {
+          List(l) if l.tail is None && l.elems.length() <= 1 => {
+            if seen_lengths.contains(l.elems.length()) {
+              return NotProven
+            }
+            seen_lengths[l.elems.length()] = true
+          }
+          _ => return NotProven
+        }
+      }
+      // Disjoint fixed lengths 0/1 have no competing branch nor any pair
+      // to compare. Independent open-list alternatives are unproven even
+      // under MaxItems(1): the official CUE engine can reject [] as ambiguous.
+      Vacuous
+    }
+    _ => NotProven
+  }
+}
+
+///|
+fn unique_cue_repr_portable(
+  v : @eval.Value,
+  budget : @eval.EvalBudget,
+) -> Bool raise SchemaError {
+  unique_proof_step(budget)
+  defer budget.leave_depth()
+  match v {
+    // JSON Schema integer/const compares mathematically; it cannot reject
+    // an alternative integer/decimal spelling that CUE's kind disallows.
+    Int(_) => false
+    Float(d) => !d.is_exact_int()
+    NumKind(nb) => nb.kind == Number
+    List(l) => {
+      for e in l.elems {
+        if !unique_cue_repr_portable(e, budget) {
+          return false
+        }
+      }
+      match l.tail {
+        Some(e) => unique_cue_repr_portable(e, budget)
+        None => true
+      }
+    }
+    Struct(s) => {
+      // A deferred recursive/provider field may still refine a placeholder
+      // Top to an integer kind during actual validation; no static proof.
+      if !s.deferred_ids.is_empty() {
+        return false
+      }
+      for f in s.fields {
+        if !unique_cue_repr_portable(f.value, budget) {
+          return false
+        }
+      }
+      for p in s.patterns {
+        if !unique_cue_repr_portable(p.value_constraint, budget) {
+          return false
+        }
+      }
+      true
+    }
+    Disjunction(d) => {
+      for item in d.items {
+        if !unique_cue_repr_portable(item.value, budget) {
+          return false
+        }
+      }
+      true
+    }
+    Constrained(inner, cs) =>
+      unique_cue_repr_portable(inner, budget) &&
+      unique_cue_match_patterns_repr_portable(cs, budget)
+    _ => true
+  }
+}
+
+///|
+fn unique_cue_match_patterns_repr_portable(
+  cs : Array[@eval.ValidatorConstraint],
+  budget : @eval.EvalBudget,
+) -> Bool raise SchemaError {
+  for c in cs {
+    match budget.consume_step() {
+      Err(e) =>
+        raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    match c {
+      MatchN(_, pats) =>
+        for p in pats {
+          if !unique_cue_repr_portable(p, budget) {
+            return false
+          }
+        }
+      _ => ()
+    }
+  }
+  true
+}
+
+///|
+fn unique_raw_matchn_domain(
+  inner : @eval.Value,
+  cs : Array[@eval.ValidatorConstraint],
+  budget : @eval.EvalBudget,
+) -> Bool raise SchemaError {
+  // This proof is for a matcher applied to an otherwise raw list, not an
+  // item-refining tuple. In that case a positive match count ensures every
+  // admitted value matches at least one of the candidate schemas without
+  // retaining the schema's compound providers in the compared list.
+  match inner {
+    Top => ()
+    List(l) if l.elems.is_empty() && l.tail is Some(Top) => ()
+    _ => return false
+  }
+  for c in cs {
+    match budget.consume_step() {
+      Err(e) =>
+        raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+      Ok(_) => ()
+    }
+    match c {
+      MatchN(count, pats) => {
+        let positive = match count {
+          Int(n) => n == BigInt::from_int(1)
+          NumKind(nb) => is_matchn_at_least_one(nb)
+          _ => false
+        }
+        if !positive || pats.is_empty() {
+          continue
+        }
+        let mut all_safe = true
+        for p in pats {
+          match p {
+            List(_) if unique_cue_domain_number_free(p, budget) => ()
+            _ => {
+              all_safe = false
+              break
+            }
+          }
+        }
+        if all_safe {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn unique_export_risk(
+  unique_path : Array[String],
+  path : Array[String],
+  detail : String,
+) -> Unit raise SchemaError {
+  let loc = js_error_at(path, InvalidArg, "").format_path()
+  raise_schema_err(
+    unique_path,
+    InvalidArg,
+    "CUE list.UniqueItems cannot be losslessly exported as JSON Schema uniqueItems: whole-schema constraint at \{loc}: \{detail}. Validate against the original CUE definition (cuesmith vet -d NAME).",
+  )
+}
+
+///|
+fn unique_unwrap_constraint(v : @eval.Value) -> @eval.Value {
+  match v {
+    Constrained(inner, _) => inner
+    _ => v
+  }
+}
+
+///|
+fn unique_has_compound_pat(
+  v : @eval.Value,
+  budget : @eval.EvalBudget,
+) -> Bool raise SchemaError {
+  unique_proof_step(budget)
+  defer budget.leave_depth()
+  match v {
+    Struct(_) | List(_) | Top => true
+    Constrained(inner, _) => unique_has_compound_pat(inner, budget)
+    Disjunction(d) =>
+      for item in d.items {
+        if unique_has_compound_pat(item.value, budget) {
+          break true
+        }
+      } nobreak {
+        false
+      }
+    _ => false
+  }
+}
+
+///|
+// Only called after the exporter actually emitted a UniqueItems assertion.
+// Inspect selected value trees (regular fields/patterns) and the bodies of
+// definitions actually exported below. Private/unused declarations are not
+// a JSON domain. Do not change ordinary exporter paths.
+fn check_unique_export_value_context(
+  v : @eval.Value,
+  path : Array[String],
+  up : Array[String],
+  budget : @eval.EvalBudget,
+) -> Unit raise SchemaError {
+  unique_proof_step(budget)
+  defer budget.leave_depth()
+  match v {
+    Int(_) =>
+      unique_export_risk(
+        up, path, "CUE integer literal has a numeric-kind distinction that JSON mathematical equality cannot preserve",
+      )
+    Float(d) if d.is_exact_int() =>
+      unique_export_risk(
+        up, path, "CUE integral decimal literal has a numeric-kind distinction that JSON mathematical equality cannot preserve",
+      )
+    NumKind(nb) if nb.kind != Number =>
+      unique_export_risk(
+        up, path, "CUE numeric-kind restriction cannot be preserved by JSON mathematical numeric validation",
+      )
+    Struct(st) => {
+      for f in st.fields {
+        if f.kind == Regular {
+          check_unique_export_value_context(
+            f.value,
+            push_path(path, f.name),
+            up,
+            budget,
+          )
+        }
+      }
+      for p in st.patterns {
+        check_unique_export_value_context(
+          p.value_constraint,
+          push_path(path, "patternProperties"),
+          up,
+          budget,
+        )
+      }
+    }
+    List(l) => {
+      for i, e in l.elems {
+        check_unique_export_value_context(
+          e,
+          push_path(path, i.to_string()),
+          up,
+          budget,
+        )
+      }
+      match l.tail {
+        Some(e) =>
+          check_unique_export_value_context(
+            e,
+            push_path(path, "items"),
+            up,
+            budget,
+          )
+        None => ()
+      }
+    }
+    Disjunction(d) => {
+      // Concrete JSON may belong to two independently provided compound
+      // alternatives even when the corresponding CUE value is nonconcrete.
+      // Distinct fixed lengths are proven disjoint. Scalars and distinct
+      // instance kinds cannot create this compound ambiguity.
+      let mut has_object = false
+      let mut has_list = false
+      let mut open_list = false
+      let mut unknown = false
+      let lengths : Map[Int32, Bool] = Map([])
+      for i, item in d.items {
+        match unique_unwrap_constraint(item.value) {
+          Struct(_) => {
+            if has_object || unknown {
+              unique_export_risk(
+                up, path, "overlapping compound object alternatives have no concrete-provider equivalence proof",
+              )
+            }
+            has_object = true
+          }
+          List(l) => {
+            if unknown ||
+              open_list ||
+              (
+                has_list &&
+                (l.tail is Some(_) || lengths.contains(l.elems.length()))
+              ) {
+              unique_export_risk(
+                up, path, "overlapping compound list alternatives have no concrete-provider equivalence proof",
+              )
+            }
+            has_list = true
+            if l.tail is Some(_) {
+              open_list = true
+            } else {
+              lengths[l.elems.length()] = true
+            }
+          }
+          Top => {
+            if has_list || has_object {
+              unique_export_risk(
+                up, path, "unbounded alternative overlaps a compound provider",
+              )
+            }
+            unknown = true
+          }
+          _ => ()
+        }
+        check_unique_export_value_context(
+          item.value,
+          push_path(path, i.to_string()),
+          up,
+          budget,
+        )
+      }
+    }
+    Constrained(inner, cs) => {
+      let mut max_zero = false
+      for c in cs {
+        match budget.consume_step() {
+          Err(e) =>
+            raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+        match c {
+          Builtin("list", "MaxItems", [Int(n)]) if n == BigInt::from_int(0) =>
+            max_zero = true
+          MatchN(count, pats) => {
+            let raw = match inner {
+              Top => true
+              List(l) if l.elems.is_empty() && l.tail is Some(Top) => true
+              _ => false
+            }
+            let positive = match count {
+              NumKind(nb) => is_matchn_at_least_one(nb)
+              Int(n) => n == BigInt::from_int(1) && pats.length() == 1
+              _ => false
+            }
+            for pat in pats {
+              if unique_has_compound_pat(pat, budget) && !(raw && positive) {
+                unique_export_risk(
+                  up, path, "compound matchN count over a refined or multiply matching value is unproven",
+                )
+              }
+              check_unique_export_value_context(
+                pat,
+                push_path(path, "matchN"),
+                up,
+                budget,
+              )
+            }
+          }
+          _ => ()
+        }
+      }
+      // Zero maximum makes item numeric kinds unreachable, but unrelated
+      // sibling constraints and actual matcher patterns are still checked.
+      if !max_zero || !(inner is List(_)) {
+        check_unique_export_value_context(inner, path, up, budget)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn reject_unique_export(path : Array[String]) -> Unit raise SchemaError {
+  raise_schema_err(
+    push_path(path, "uniqueItems"),
+    InvalidArg,
+    "CUE list.UniqueItems cannot be losslessly exported as JSON Schema uniqueItems: CUE distinguishes numeric kinds such as 1 and 1.0; JSON numeric equality merges them. CUE compound comparisons can also preserve different source providers. No equivalent item domain was proven. Validate against the original CUE definition (cuesmith vet -d NAME).",
+  )
+}
+
+///|
+fn unique_disj_branch_length(
+  v : @eval.Value,
+  budget : @eval.EvalBudget,
+) -> (Bool, Int32?) raise SchemaError {
+  // Normalization can distribute the constraint among disjuncts. Report
+  // whether the branch carries uniqueness and only a provably fixed 0/1
+  // length. A general MaxItems(1) guard does not disambiguate providers.
+  match v {
+    Constrained(inner, cs) => {
+      let mut unique = false
+      for c in cs {
+        match budget.consume_step() {
+          Err(e) =>
+            raise SchemaError(@eval.CueError::new(ResourceLimit, e.message()))
+          Ok(_) => ()
+        }
+        match c {
+          Builtin("list", "UniqueItems", args) if args.is_empty() =>
+            unique = true
+          _ => ()
+        }
+      }
+      let len = match inner {
+        List(l) if l.tail is None && l.elems.length() <= 1 =>
+          Some(l.elems.length())
+        _ => None
+      }
+      (unique, len)
+    }
+    List(l) if l.tail is None && l.elems.length() <= 1 =>
+      (false, Some(l.elems.length()))
+    _ => (false, None)
+  }
+}
+
+///|
 fn SchemaExporter::export_constrained(
   self : SchemaExporter,
   inner : @eval.Value,
@@ -12149,6 +13583,7 @@ fn SchemaExporter::export_constrained(
     Some(req_t) => intersect_schema_obj_with_type(obj, req_t, path)
     None => ()
   }
+  let mut needs_unique_proof = false
   let drop_int_mult_one = has_int_mult_one &&
     (match js_obj_get(obj, "type") {
       Some(JsString("integer")) => true
@@ -12199,7 +13634,7 @@ fn SchemaExporter::export_constrained(
             )
         }
       Builtin("list", "UniqueItems", args) if args.is_empty() =>
-        js_obj_set(obj, "uniqueItems", JsBool(true))
+        needs_unique_proof = true
       Builtin("struct", "MinFields", args) if args.length() == 1 =>
         match args[0] {
           Int(n) if n >= BigInt::from_int(0) =>
@@ -12326,6 +13761,37 @@ fn SchemaExporter::export_constrained(
         )
     }
   }
+  if needs_unique_proof {
+    // At most one element removes the equality test, not the numeric-kind
+    // restrictions on that element. Preserve this stricter conversion
+    // contract only for schemas carrying UniqueItems, without changing the
+    // existing standalone integer/constant export policy.
+    let max_items = match js_obj_get(obj, "maxItems") {
+      Some(JsInt(n)) => Some(n)
+      _ => None
+    }
+    // A zero-item list never exposes an element's numeric kind; the old
+    // integer/number distinction is observable as soon as one item is legal.
+    if !unique_max_le(max_items, 0) &&
+      (
+        !unique_cue_repr_portable(inner, self.budget) ||
+        !unique_cue_match_patterns_repr_portable(cs, self.budget)
+      ) {
+      reject_unique_export(path)
+    }
+    if self.exported_unique_path is None {
+      self.exported_unique_path = Some(push_path(path, "uniqueItems"))
+    }
+    match unique_cue_list_portability(inner, max_items, self.budget) {
+      Equivalent | Vacuous => js_obj_set(obj, "uniqueItems", JsBool(true))
+      _ =>
+        if unique_raw_matchn_domain(inner, cs, self.budget) {
+          js_obj_set(obj, "uniqueItems", JsBool(true))
+        } else {
+          reject_unique_export(path)
+        }
+    }
+  }
   JsObject(obj)
 }
 
@@ -12375,6 +13841,23 @@ fn SchemaExporter::export_disjunction(
   }
   if d.items.length() == 1 {
     return self.export_value(d.items[0].value, ast_hint, path, local_scope)
+  }
+  let mut has_unique = false
+  let mut disjoint_vacuous = !d.default_eliminated
+  let lengths : Map[Int32, Bool] = Map([])
+  for item in d.items {
+    let (unique, len) = unique_disj_branch_length(item.value, self.budget)
+    has_unique = has_unique || unique
+    if item.is_default {
+      disjoint_vacuous = false
+    }
+    match len {
+      Some(n) if !lengths.contains(n) => lengths[n] = true
+      _ => disjoint_vacuous = false
+    }
+  }
+  if has_unique && !disjoint_vacuous {
+    reject_unique_export(path)
   }
   // Extract unique concrete default if present (charging min_output_bytes incrementally)
   let mut default_val : JsVal? = None
@@ -12781,6 +14264,9 @@ fn JsonWriter::write_js_val(
 /// pattern key or multi-clause closedness rules. Evaluation errors such as
 /// `SyntaxError`, `UndefinedRef`, `CycleError`, `ResourceLimit`, `InvalidArg`,
 /// and `InvalidOp` always return `Err`, never JSON Schema `false`.
+/// `list.UniqueItems` is mapped only for proven number-free element domains
+/// or vacuous uniqueness. CUE's typed numeric comparison cannot in general
+/// be represented by JSON Schema's mathematical `uniqueItems` equality.
 pub fn export_json_schema_files_with_config(
   files : Array[@syntax.File],
   config : @eval.EvalConfig,
@@ -12998,6 +14484,7 @@ pub fn export_json_schema_files_with_config(
     }
     // Drain all referenced `$defs` transitively
     let defs_entries : Array[(String, JsVal)] = []
+    let unique_context_defs : Array[(@eval.Value, Array[String])] = []
     let mut di = 0
     while di < exporter.needed_defs.length() {
       let dname = exporter.needed_defs[di]
@@ -13043,6 +14530,17 @@ pub fn export_json_schema_files_with_config(
       }
       exporter.active_def = None
       defs_entries.push((dkey, exported_def))
+      unique_context_defs.push((dval, [dname]))
+    }
+    match (body_val, exporter.exported_unique_path) {
+      (JsBool(false), _) => ()
+      (_, Some(up)) => {
+        check_unique_export_value_context(target_val, [], up, budget)
+        for pair in unique_context_defs {
+          check_unique_export_value_context(pair.0, pair.1, up, budget)
+        }
+      }
+      _ => ()
     }
     match body_val {
       JsBool(false) => JsBool(false)

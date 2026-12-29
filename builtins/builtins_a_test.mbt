@@ -423,7 +423,7 @@ test "strings ByteSlice MinRunes MaxRunes and errors" {
 ///|
 test "list Contains Concat FlattenN Slice Repeat" {
   let b = ta_budget()
-  // Contains deep equality: Int(1) == Float(1.0), nested List/Struct
+  // Member equality preserves the CUE number kind, including nested fields.
   assert_eq(
     @builtins.eval_list_call(
       "Contains",
@@ -433,7 +433,7 @@ test "list Contains Concat FlattenN Slice Repeat" {
       ],
       b,
     ),
-    Some(Bool(true)),
+    Some(Bool(false)),
   )
   let s1 = @eval.Value::Struct(
     @eval.StructValue::normalized(
@@ -464,17 +464,15 @@ test "list Contains Concat FlattenN Slice Repeat" {
       [List({ elems: [s1], tail: None, }), s2],
       b,
     ),
-    Some(Bool(true)),
+    Some(Bool(false)),
   )
-  assert_true(
-    ta_has_err_kind(
-      @builtins.eval_list_call(
-        "Contains",
-        [List({ elems: [ta_int(1)], tail: Some(Top), }), ta_int(1)],
-        b,
-      ).unwrap(),
-      Incomplete,
+  assert_eq(
+    @builtins.eval_list_call(
+      "Contains",
+      [List({ elems: [ta_int(1)], tail: Some(Top), }), ta_int(1)],
+      b,
     ),
+    Some(Bool(true)),
   )
   assert_true(
     ta_has_err_kind(
@@ -658,7 +656,7 @@ test "list Sort SortStrings stability and comparator checks" {
 ///|
 test "list UniqueItems MinItems MaxItems validators" {
   let b = ta_budget()
-  // Direct 1-arg UniqueItems: 1 and 1.0 are duplicates!
+  // Direct and validator calls distinguish an int from a decimal of the same magnitude.
   assert_eq(
     @builtins.eval_list_call(
       "UniqueItems",
@@ -673,17 +671,15 @@ test "list UniqueItems MinItems MaxItems validators" {
       [List({ elems: [ta_int(1), @eval.Value::float(1.0)], tail: None, })],
       b,
     ),
-    Some(Bool(false)),
+    Some(Bool(true)),
   )
-  assert_true(
-    ta_has_err_kind(
-      @builtins.eval_list_call(
-        "UniqueItems",
-        [List({ elems: [ta_int(1)], tail: Some(Top), })],
-        b,
-      ).unwrap(),
-      Incomplete,
+  assert_eq(
+    @builtins.eval_list_call(
+      "UniqueItems",
+      [List({ elems: [ta_int(1)], tail: Some(Top), })],
+      b,
     ),
+    Some(Bool(true)),
   )
   // Validator mode: 0-arg call and bare value both return Constrained
   assert_eq(
@@ -699,15 +695,27 @@ test "list UniqueItems MinItems MaxItems validators" {
     ),
     Pass,
   )
-  match
+  assert_eq(
     @builtins.validate_list_builtin(
       "UniqueItems",
       [],
       List({ elems: [ta_int(1), @eval.Value::float(1.0)], tail: None, }),
       b,
+    ),
+    Pass,
+  )
+  match
+    @builtins.validate_list_builtin(
+      "UniqueItems",
+      [],
+      List({
+        elems: [@eval.Value::float(1.0), @eval.Value::float(1.0)],
+        tail: None,
+      }),
+      b,
     ) {
     Fail(errs) => assert_eq(errs[0].kind, ValueConflict)
-    _ => fail("expected ValueConflict for duplicate 1 and 1.0")
+    _ => fail("expected ValueConflict for equal decimal values")
   }
   assert_eq(
     @builtins.validate_list_builtin(
@@ -1257,10 +1265,15 @@ test "end-to-end CUE eval and vet with Wave 2A builtins" {
     Ok(_) => fail("expected vet to reject open struct failing MinFields(2)")
     Err(_) => ()
   }
-  // Failing validator caught in eval immediately
-  let bad_src =
+  // Keep the mixed-kind case and the immediate failure control.
+  let mixed_src =
     #|import "list"
     #|x: list.UniqueItems & [1, 1.0]
+    #|
+  assert_eq(@eval.collect_errors(ta_eval(mixed_src)), [])
+  let bad_src =
+    #|import "list"
+    #|x: list.UniqueItems & [1.0, 1.00]
     #|
   assert_true(ta_has_err_kind(ta_eval(bad_src), ValueConflict))
 }
@@ -1905,16 +1918,14 @@ test "round3 regressions: KMP early impossible-match, incremental LPS budget, an
     #|x: [[1, 2, 3, ...] & list.MaxItems(2), ...] & list.UniqueItems
     #|
   assert_true(ta_has_err_kind(ta_eval(bad_open_nested_src), ValueConflict))
-  // Direct call: open nested element -> Incomplete; concrete duplicate prefix -> Bool(false)
-  assert_true(
-    ta_has_err_kind(
-      @builtins.eval_list_call(
-        "UniqueItems",
-        [List({ elems: [open_nested_elem], tail: None, })],
-        b,
-      ).unwrap(),
-      Incomplete,
+  // A singleton has no duplicate pair, even for an open item. A duplicate prefix is false.
+  assert_eq(
+    @builtins.eval_list_call(
+      "UniqueItems",
+      [List({ elems: [open_nested_elem], tail: None, })],
+      b,
     ),
+    Some(Bool(true)),
   )
   assert_eq(
     @builtins.eval_list_call(
@@ -2063,4 +2074,56 @@ test "math: high-precision Decimal MultipleOf and rounding" {
     ),
     Pass,
   )
+}
+
+///|
+test "BA02 terminal uniqueness projection keeps schema refinable after a successful export" {
+  let session = @eval.SchemaSession::from_sources(
+    ["import \"list\"\nx: list.UniqueItems() & [*1|2,1]\n"],
+    ta_config(),
+  )
+  let projected = session.resolve_for_concrete()
+  assert_true(@eval.collect_errors(projected).is_empty())
+  let same = session
+    .unify_file(@syntax.parse_file("x: [1,1]").unwrap())
+    .resolve_for_concrete()
+  let distinct = session
+    .unify_file(@syntax.parse_file("x: [2,1]").unwrap())
+    .resolve_for_concrete()
+  assert_true(ta_has_err_kind(same, ValueConflict))
+  assert_true(@eval.collect_errors(distinct).is_empty())
+}
+
+///|
+test "BA02 terminal prefix projection does not erase uniqueness from open-list refinements" {
+  let session = @eval.SchemaSession::from_sources(
+    ["import \"list\"\nx: list.UniqueItems() & [1,...number]\n"],
+    ta_config(),
+  )
+  assert_true(@eval.collect_errors(session.resolve_for_concrete()).is_empty())
+  let mixed = @syntax.parse_file("x: [1,1.0]").unwrap()
+  let equal = @syntax.parse_file("x: [1,1]").unwrap()
+  assert_true(
+    @eval.collect_errors(session.unify_file(mixed).resolve_for_concrete()).is_empty(),
+  )
+  assert_true(
+    ta_has_err_kind(
+      session.unify_file(equal).resolve_for_concrete(),
+      ValueConflict,
+    ),
+  )
+}
+
+///|
+test "BA02 retains previously decidable marked defaults and shared patterned records" {
+  let src =
+    #|import "list"
+    #|_P: {[string]: int}
+    #|shared: list.UniqueItems([_P,_P]) & false
+    #|differentPattern: list.UniqueItems([_P,{[string]:number}]) & true
+    #|marked: list.UniqueItems([*1|2,2|*1]) & false
+    #|otherBranch: list.UniqueItems([*1|2,*1|3]) & true
+    #|otherKind: list.UniqueItems([*1|2,*1|2.0]) & true
+  let value = @eval.SchemaSession::from_sources([src], ta_config()).resolve_for_concrete()
+  assert_true(@eval.collect_errors(value).is_empty())
 }

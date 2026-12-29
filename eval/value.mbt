@@ -104,14 +104,357 @@ pub(all) struct StructField {
 }
 
 ///|
+// A frozen registration schedule contains only labels. A phase can therefore
+// never resurrect a source expression, default, hidden value, pattern or scope.
+priv enum FrozenArc {
+  FrozenLabel(@syntax.IdentKind, String)
+  FrozenDynamic(Array[FrozenArc])
+  FrozenYield(Array[FrozenArc])
+  FrozenLate(Array[FrozenArc])
+}
+
+///|
+priv struct FrozenArcs {
+  events : Array[FrozenArc]
+  has_deferred : Bool
+}
+
+///|
+/// Freeze an owned, bounded-by-distinct-labels registration forest. Within
+/// each operand every label's earliest effective registration dominates later
+/// occurrences even when another operand is interleaved at the same waves.
+/// Retaining all occurrences would double the snapshot at every v & v.
+/// The wave traversal matches flatten_frozen_arcs; it never evaluates CUE.
+fn FrozenArcs::compact(
+  self : FrozenArcs,
+  public_only~ : Bool = false,
+) -> FrozenArcs {
+  let result : Array[FrozenArc] = []
+  let vectors : Array[Array[FrozenArc]] = [result]
+  let seen : Map[(Int32, String), Bool] = Map([])
+  let jobs : Array[(FrozenArc, Array[FrozenArc])] = []
+  let dyns : Array[(Array[FrozenArc], Array[FrozenArc])] = []
+  let yields : Array[(Array[FrozenArc], Array[FrozenArc])] = []
+  let late : Array[(Array[FrozenArc], Array[FrozenArc])] = []
+  fn feed(src : Array[FrozenArc], dst : Array[FrozenArc]) {
+    for i = src.length() - 1; i >= 0; i = i - 1 {
+      jobs.push((src[i], dst))
+    }
+  }
+  fn advance(xs : Array[(Array[FrozenArc], Array[FrozenArc])]) {
+    for i = xs.length() - 1; i >= 0; i = i - 1 {
+      let (src, dst) = xs[i]
+      feed(src, dst)
+    }
+    xs.clear()
+  }
+  feed(self.events, result)
+  for ;; {
+    while jobs.pop() is Some((node, dst)) {
+      match node {
+        FrozenLabel(kind, name) =>
+          if (!public_only || (kind != Hidden && kind != HiddenDef)) &&
+            !seen.contains((ident_kind_rank(kind), name)) {
+            seen.set((ident_kind_rank(kind), name), true)
+            dst.push(node)
+          }
+        FrozenDynamic(src) => {
+          let child = []
+          dst.push(FrozenDynamic(child))
+          vectors.push(child)
+          dyns.push((src, child))
+        }
+        FrozenYield(src) => {
+          let child = []
+          dst.push(FrozenYield(child))
+          vectors.push(child)
+          yields.push((src, child))
+        }
+        FrozenLate(src) => {
+          let child = []
+          dst.push(FrozenLate(child))
+          vectors.push(child)
+          late.push((src, child))
+        }
+      }
+    }
+    if dyns.is_empty() && yields.is_empty() {
+      if late.is_empty() {
+        break
+      }
+      advance(late)
+    } else {
+      advance(yields)
+      advance(dyns)
+    }
+  }
+  // The vectors above are new and private to this freeze. Remove every empty
+  // stage bottom-up; no reference into the input forest is ever mutated.
+  for i = vectors.length() - 1; i >= 0; i = i - 1 {
+    let vec = vectors[i]
+    let mut n = 0
+    for j in 0..<vec.length() {
+      let nonempty = match vec[j] {
+        FrozenLabel(_, _) => true
+        FrozenDynamic(y) | FrozenYield(y) | FrozenLate(y) => !y.is_empty()
+      }
+      if nonempty {
+        if n != j {
+          vec[n] = vec[j]
+        }
+        n = n + 1
+      }
+    }
+    while vec.length() > n {
+      ignore(vec.pop())
+    }
+  }
+  { events: result, has_deferred: self.has_deferred, }
+}
+
+///|
+// Do not retain private label names across a visibility boundary. The worklist
+// only walks the already-produced arc tree and never enters an evaluator frame.
+fn FrozenArcs::without_hidden(self : FrozenArcs) -> FrozenArcs {
+  self.compact(public_only=true)
+}
+
+///|
+fn flatten_frozen_arcs(
+  roots : Array[Array[FrozenArc]],
+) -> Array[(@syntax.IdentKind, String)] {
+  let names = []
+  for root in roots {
+    let stack : Array[FrozenArc] = []
+    let dyns : Array[Array[FrozenArc]] = []
+    let yields : Array[Array[FrozenArc]] = []
+    let choices : Array[Array[FrozenArc]] = []
+    fn push_rev(xs : Array[FrozenArc]) {
+      for i = xs.length() - 1; i >= 0; i = i - 1 {
+        stack.push(xs[i])
+      }
+    }
+    push_rev(root)
+    for ;; {
+      while stack.pop() is Some(node) {
+        match node {
+          FrozenLabel(k, n) => names.push((k, n))
+          FrozenDynamic(xs) => dyns.push(xs)
+          FrozenYield(xs) => yields.push(xs)
+          FrozenLate(xs) => choices.push(xs)
+        }
+      }
+      if dyns.is_empty() && yields.is_empty() {
+        if choices.is_empty() {
+          break
+        }
+        for i = choices.length() - 1; i >= 0; i = i - 1 {
+          push_rev(choices[i])
+        }
+        choices.clear()
+        continue
+      }
+      for i = yields.length() - 1; i >= 0; i = i - 1 {
+        push_rev(yields[i])
+      }
+      for i = dyns.length() - 1; i >= 0; i = i - 1 {
+        push_rev(dyns[i])
+      }
+      dyns.clear()
+      yields.clear()
+    }
+  }
+  names
+}
+
+///|
+/// Read-only structure iteration metadata. The registration schedule only
+/// carries field labels and phases, never CUE values, AST or evaluator scope.
+/// It is owned by the value and can be shared safely by detached snapshots.
+struct StructIteration {
+  indices : Array[Int32]
+  registration : FrozenArcs?
+}
+
+///|
+/// Supplies a caller-defined index permutation. Never retains the caller's array.
+pub fn StructIteration::from_indices(indices : Array[Int32]) -> StructIteration {
+  { indices: indices.copy(), registration: None, }
+}
+
+///|
+/// Returns an independent copy of the observable permutation.
+pub fn StructIteration::indices(self : StructIteration) -> Array[Int32] {
+  self.indices.copy()
+}
+
+///|
+impl @debug.Debug for StructIteration with fn to_repr(self) {
+  @debug.Debug::to_repr(self.indices)
+}
+
+///|
+fn StructValue::with_registration(
+  self : StructValue,
+  arcs : FrozenArcs,
+) -> StructValue {
+  let registration = if arcs.has_deferred { Some(arcs.compact()) } else { None }
+  {
+    ..self,
+    iteration_order: { indices: self.iteration_order.indices, registration, },
+  }
+}
+
+///|
+fn StructValue::inherit_registration(
+  self : StructValue,
+  src : StructValue,
+) -> StructValue {
+  match src.iteration_order.registration {
+    Some(_) =>
+      {
+        ..self,
+        iteration_order: {
+          indices: self.iteration_order.indices,
+          registration: src.iteration_order.registration,
+        },
+      }
+    None => self
+  }
+}
+
+///|
+fn StructValue::arc_events(self : StructValue) -> Array[FrozenArc] {
+  if self.iteration_order.registration is Some(a) {
+    return a.events
+  }
+  let events = []
+  for f in self.iteration_fields() {
+    events.push(FrozenLabel(f.kind, f.name))
+  }
+  events
+}
+
+///|
+fn StructValue::with_merged_registration(
+  self : StructValue,
+  a : StructValue,
+  b : StructValue,
+) -> StructValue {
+  if a.iteration_order.registration is None &&
+    b.iteration_order.registration is None {
+    return self
+  }
+  let events = a.arc_events().copy()
+  for e in b.arc_events() {
+    events.push(e)
+  }
+  self
+  .observe_as(flatten_frozen_arcs([events]))
+  .with_registration({ events, has_deferred: true, })
+}
+
+///|
 /// Canonical CUE struct value with fields, pattern constraints, and closedness rules.
-#derive(Eq, Debug)
+#derive(Debug)
 pub(all) struct StructValue {
   fields : Array[StructField]
+  /// Observable CUE iteration as indices into the canonical fields array.
+  /// normalized builds this automatically. For a manually constructed value,
+  /// StructIteration::from_indices([]) uses the existing fields sequence.
+  iteration_order : StructIteration
   patterns : Array[PatternConstraint]
   closed_rules : Array[AllowedSet]
   allow_ellipsis : Bool
   deferred_ids : Array[Int32]
+}
+
+///|
+/// Field iteration is metadata, not part of the canonical CUE value.
+pub impl Eq for StructValue with fn equal(self, other) {
+  self.fields == other.fields &&
+  self.patterns == other.patterns &&
+  self.closed_rules == other.closed_rules &&
+  self.allow_ellipsis == other.allow_ellipsis &&
+  self.deferred_ids == other.deferred_ids
+}
+
+///|
+/// Never reevaluate a field to enumerate it. Manually constructed values can
+/// lack a permutation; malformed metadata cannot index off the end or lose
+/// fields. This is not used by equality, hashing, diagnostics or lookup.
+fn StructValue::iteration_fields(self : StructValue) -> Iter[StructField] {
+  let n = self.fields.length()
+  if n < 2 || self.iteration_order.indices.length() != n {
+    return self.fields.iter()
+  }
+  let seen : FixedArray[Bool] = FixedArray::make(n, false)
+  for i in self.iteration_order.indices {
+    if i < 0 || i >= n || seen[i] {
+      return self.fields.iter()
+    }
+    seen[i] = true
+  }
+  self.iteration_order.indices.iter().map(fn(i) { self.fields[i] })
+}
+
+///|
+/// Apply only to a completed instance. Registration can reserve a label that
+/// never materializes. It never manufactures a field or looks up its value.
+fn StructValue::observe_as(
+  self : StructValue,
+  names : Array[(@syntax.IdentKind, String)],
+) -> StructValue {
+  let n = self.fields.length()
+  if n < 2 || names.is_empty() {
+    return self
+  }
+  let positions : Map[(Int32, String), Int32] = Map([])
+  for i, f in self.fields {
+    positions.set((ident_kind_rank(f.kind), f.name), i)
+  }
+  let taken : FixedArray[Bool] = FixedArray::make(n, false)
+  let order : Array[Int32] = []
+  let append = fn(i) {
+    if !taken[i] {
+      taken[i] = true
+      order.push(i)
+    }
+  }
+  for label in names {
+    if positions.get((ident_kind_rank(label.0), label.1)) is Some(i) {
+      append(i)
+    }
+  }
+  if order.length() < n {
+    for f in self.iteration_fields() {
+      if positions.get((ident_kind_rank(f.kind), f.name)) is Some(i) {
+        append(i)
+      }
+    }
+  }
+  {
+    ..self,
+    iteration_order: {
+      indices: order,
+      registration: self.iteration_order.registration,
+    },
+  }
+}
+
+///|
+fn struct_iter_required_error(f : StructField, span : @syntax.Span) -> Value? {
+  if f.kind == Regular && f.constraint == Required {
+    Some(
+      bottom_err(
+        Incomplete,
+        "missing required field \{f.name} in for comprehension",
+        span~,
+      ),
+    )
+  } else {
+    None
+  }
 }
 
 ///|
@@ -1292,6 +1635,24 @@ pub fn StructValue::normalized(
       a.name.compare(b.name)
     }
   })
+  // Preserve input contributions separately; keep stable canonical layout.
+  // Use full label identity (kind bits + unmodified label) rather than names
+  // alone. Separate occurrences keep the result a permutation even for
+  // callers constructing raw values with a repeated label.
+  let next : Map[(Int32, String), Int32] = Map([])
+  for i, f in norm_fields {
+    let key = (ident_kind_rank(f.kind), f.name)
+    if !next.contains(key) {
+      next[key] = i
+    }
+  }
+  let iteration_order : Array[Int32] = []
+  for f in fields {
+    let key = (ident_kind_rank(f.kind), f.name)
+    let i = next[key]
+    iteration_order.push(i)
+    next[key] = i + 1
+  }
   let sorted_pats = patterns.copy()
   sorted_pats.sort_by(fn(a, b) {
     pattern_sort_key(a).compare(pattern_sort_key(b))
@@ -1330,6 +1691,7 @@ pub fn StructValue::normalized(
   }
   {
     fields: norm_fields,
+    iteration_order: { indices: iteration_order, registration: None, },
     patterns: norm_pats,
     closed_rules: norm_rules,
     allow_ellipsis,
@@ -1363,7 +1725,7 @@ pub fn close_value(val : Value, budget : EvalBudget) -> Value {
   let res = match val {
     Struct(s) => {
       let new_fields : Array[StructField] = []
-      for f in s.fields {
+      for f in s.iteration_fields() {
         let closed_v = match f.kind {
           Regular => close_value(f.value, budget)
           Def | Hidden | HiddenDef => f.value
@@ -1408,7 +1770,7 @@ pub fn close_value(val : Value, budget : EvalBudget) -> Value {
           rules,
           s.allow_ellipsis,
           deferred_ids=s.deferred_ids,
-        ),
+        ).inherit_registration(s),
       )
     }
     List(l) => {
@@ -3035,6 +3397,7 @@ fn clone_value_detached_rec(
       Ok(
         Struct({
           fields,
+          iteration_order: s.iteration_order,
           patterns,
           closed_rules,
           allow_ellipsis: s.allow_ellipsis,

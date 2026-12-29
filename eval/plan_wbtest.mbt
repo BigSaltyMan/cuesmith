@@ -9141,7 +9141,12 @@ fn r3_f1_view(ev : Evaluator, key : String) -> PlanSourceView {
     scope,
     kind: PlanSourceProjection(@syntax.parse_expr("z").unwrap()),
   }
+  let root_arcs = []
   {
+    root_arcs,
+    arc_cursor: root_arcs,
+    embed_arcs: Map([]),
+    participant_arc_starts: [0],
     slot_groups: [],
     slot_owner_scopes: [],
     slot_index: Map([]),
@@ -9190,7 +9195,7 @@ fn r3_f1_result(expr_text : String) -> SourceResult {
         pattern_generated: false,
       },
     ],
-    value_contributions: [],
+    value_contributions: StoredContributions::new(),
     embed_sources: [],
     embed_lists: [],
     patterns: [],

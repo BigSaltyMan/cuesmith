@@ -272,13 +272,14 @@ fn is_absolute_path(path : String) -> Bool {
 }
 
 ///|
-fn normalize_path(path : String) -> String {
-  let slash = normalize_slashes(path)
+fn normalize_path(path : String, slash_only~ : Bool = false) -> String {
+  let slash = if slash_only { path } else { normalize_slashes(path) }
   if slash.is_empty() {
     return "."
   }
   let chars = slash.to_array()
-  let (prefix, rest_start) = if chars.length() >= 2 &&
+  let (prefix, rest_start) = if !slash_only &&
+    chars.length() >= 2 &&
     is_ascii_alpha(chars[0]) &&
     chars[1] == ':' &&
     (chars.length() == 2 || chars[2] == '/') {
@@ -1296,6 +1297,87 @@ fn load_all_inputs(
     }
   }
   Ok(loaded)
+}
+
+///|
+/// Compare the explicitly named CUE *source files* in package order. CUE v0.12.1
+/// loader normalizes the full filenames, then compares path depth before
+/// lexicographic UTF-8 bytes (including the host's pathname separator).
+fn explicit_cue_order_key(spec : InputSpec, cwd : String) -> (Int32, String) {
+  // CUE's stdin filename is "-" rather than an absolute filesystem path.
+  if spec.is_stdin {
+    return (-1, "-")
+  }
+  let cs = cwd.to_array()
+  let drive_cwd = cs.length() >= 2 && is_ascii_alpha(cs[0]) && cs[1] == ':'
+  let windows = drive_cwd || cwd.has_prefix("\\\\")
+  let path = if windows {
+    let raw = normalize_slashes(spec.path)
+    let norm = if drive_cwd && raw.has_prefix("/") && !raw.has_prefix("//") {
+      normalize_path("\{cs[0]}:\{raw}")
+    } else {
+      resolve_against_cwd(cwd, raw)
+    }
+    // Existing CLI path resolution uses '/' internally. Restore Windows
+    // separators *before* lexical comparison to preserve their byte value.
+    let restored = StringBuilder()
+    if raw.has_prefix("//") ||
+      (!is_absolute_path(raw) && cwd.has_prefix("\\\\")) {
+      restored.write_char('\\')
+    }
+    for ch in norm {
+      restored.write_char(if ch == '/' { '\\' } else { ch })
+    }
+    restored.to_string()
+  } else {
+    // On POSIX, a backslash in a filename is a literal character.
+    let full_path = if spec.path.has_prefix("/") {
+      spec.path
+    } else {
+      "\{cwd}/\{spec.path}"
+    }
+    normalize_path(full_path, slash_only=true)
+  }
+  let separator = if windows { '\\' } else { '/' }
+  let mut depth = 0
+  for ch in path {
+    if ch == separator {
+      depth += 1
+    }
+  }
+  (depth, path)
+}
+
+///|
+/// Read inputs and charge byte budgets in original argv order. Reorder only
+/// CUE slots of the already-loaded package inputs; data docs retain their
+/// exact positions and relative order. SDK file-array entry points do not
+/// call this CLI-only helper.
+fn order_explicit_cue_inputs(loaded : Array[LoadedInput], cwd : String) -> Unit {
+  let order : Array[(Int32, String, Int32, LoadedInput)] = []
+  let slots : Array[Int32] = []
+  for i, item in loaded {
+    if item.spec.kind == Cue {
+      let (depth, key) = explicit_cue_order_key(item.spec, cwd)
+      order.push((depth, key, i, item))
+      slots.push(i)
+    }
+  }
+  order.sort_by(fn(a, b) {
+    if a.0 != b.0 {
+      a.0.compare(b.0)
+    } else {
+      let c = @eval.compare_cue_string(a.1, b.1)
+      if c != 0 {
+        c
+      } else {
+        a.2.compare(b.2)
+      }
+    }
+  })
+  for i, slot in slots {
+    loaded[slot] = order[i].3
+  }
 }
 
 ///|
@@ -3075,6 +3157,7 @@ fn run_eval_or_def(
         Err((code, disp, io_err)) =>
           return exit_with_stderr(io, format_io_error(disp, io_err), code)
       }
+      order_explicit_cue_inputs(loaded, cwd)
       for item in loaded {
         match parse_cue_loaded(item) {
           Ok(f) => files.push(f)
@@ -3335,6 +3418,7 @@ fn run_export(
       }
     }
     _ => {
+      order_explicit_cue_inputs(loaded, cwd)
       for item in loaded {
         match item.spec.kind {
           Cue =>
@@ -4592,6 +4676,7 @@ fn run_vet(
       }
     }
   }
+  order_explicit_cue_inputs(cue_loaded, cwd)
   let mut cue_files : Array[@syntax.File] = []
   let mut cue_parse_failed = false
   for item in cue_loaded {
@@ -6145,6 +6230,7 @@ fn run_export_schema(
         Err((code, disp, io_err)) =>
           return exit_with_stderr(io, format_io_error(disp, io_err), code)
       }
+      order_explicit_cue_inputs(loaded, cwd)
       let parse_errs : Array[TaggedError] = []
       for item in loaded {
         match parse_cue_loaded(item) {

@@ -1324,6 +1324,7 @@ test "commit 3 hardening: unsorted AllowedSet, iterative collect_errors, scan_re
     closed_rules: [unsorted_rule],
     allow_ellipsis: false,
     deferred_ids: [],
+    iteration_order: @eval.StructIteration::from_indices([]),
   }
   assert_false(
     @eval.check_struct_closedness(raw_ok, fresh_budget()).is_bottom(),
@@ -1334,6 +1335,7 @@ test "commit 3 hardening: unsorted AllowedSet, iterative collect_errors, scan_re
     closed_rules: [unsorted_rule],
     allow_ellipsis: false,
     deferred_ids: [],
+    iteration_order: @eval.StructIteration::from_indices([]),
   }
   let bad_res = @eval.check_struct_closedness(raw_bad, fresh_budget())
   assert_true(bad_res.is_bottom())
@@ -1559,6 +1561,7 @@ test "check_struct_closedness handles unsorted AllowedSet.fields at first, middl
       closed_rules: rules,
       allow_ellipsis: false,
       deferred_ids: [],
+      iteration_order: @eval.StructIteration::from_indices([]),
     }
     assert_false(
       @eval.check_struct_closedness(ok_s, fresh_budget()).is_bottom(),
@@ -1570,6 +1573,7 @@ test "check_struct_closedness handles unsorted AllowedSet.fields at first, middl
         closed_rules: rules,
         allow_ellipsis: false,
         deferred_ids: [],
+        iteration_order: @eval.StructIteration::from_indices([]),
       }
       let res = @eval.check_struct_closedness(bad_s, fresh_budget())
       assert_true(res.is_bottom())

@@ -393,6 +393,7 @@ priv struct Evaluator {
   plan_projection_active : Map[String, Bool]
   plan_constraint_head_active : Map[String, Bool]
   plan_choice_meta : Map[Int32, PlanChoiceMeta]
+  plan_arc_choice_delay : Map[Int32, Map[Int32, Bool]]
   mut plan_choice_selection : Map[String, Int32]
   mut plan_choice_request : PlanChoiceRequest?
   mut plan_choice_selected_fields : Map[Int32, Array[String]]
@@ -454,6 +455,7 @@ fn Evaluator::new_with_config_and_budget(
     plan_projection_active: Map([]),
     plan_constraint_head_active: Map([]),
     plan_choice_meta: Map([]),
+    plan_arc_choice_delay: Map([]),
     plan_choice_selection: Map([]),
     plan_choice_request: None,
     plan_choice_selected_fields: Map([]),
@@ -1124,7 +1126,7 @@ fn Evaluator::instantiate_aliased_pattern(
     raw_val
   }
   if rp.owner_pkg_id != prev_pkg_id {
-    match strip_hidden_fields(inst_val, self.budget) {
+    match self.strip_hidden_fields(inst_val) {
       Ok(stripped) => stripped
       Err(ev) => ev
     }
@@ -1145,7 +1147,7 @@ fn Evaluator::close_value_with_deferred(self : Evaluator, v : Value) -> Value {
   let res = match v {
     Struct(s) => {
       let new_fields : Array[StructField] = []
-      for f in s.fields {
+      for f in s.iteration_fields() {
         let closed_v = match f.kind {
           Regular => self.close_value_with_deferred(f.value)
           Def | Hidden | HiddenDef => f.value
@@ -1205,7 +1207,7 @@ fn Evaluator::close_value_with_deferred(self : Evaluator, v : Value) -> Value {
           rules,
           s.allow_ellipsis,
           deferred_ids=new_deferred_ids,
-        ),
+        ).inherit_registration(s),
       )
     }
     List(l) => {
@@ -1280,7 +1282,7 @@ fn Evaluator::expand_deferred_on_struct(
   if deferred.is_empty() {
     return Struct(sv)
   }
-  let fields = sv.fields.copy()
+  let fields = sv.iteration_fields().to_array()
   let remaining : Array[DeferredOptField] = []
   let mut errs : Array[CueError] = []
   let mut expanded_any = false
@@ -1323,7 +1325,7 @@ fn Evaluator::expand_deferred_on_struct(
         }
         self.current_pkg_id = prev_pkg_id
         if df.owner_pkg_id != prev_pkg_id {
-          match strip_hidden_fields(cval, self.budget) {
+          match self.strip_hidden_fields(cval) {
             Err(ev) => {
               self.budget.leave_depth()
               return ev
@@ -1374,7 +1376,7 @@ fn Evaluator::expand_deferred_on_struct(
       sv.closed_rules,
       sv.allow_ellipsis,
       deferred_ids=next_ids,
-    ),
+    ).inherit_registration(sv),
   )
 }
 
@@ -2179,10 +2181,11 @@ fn check_package_ast_budget_count(
 }
 
 ///|
-fn strip_hidden_fields(
+fn Evaluator::strip_hidden_fields(
+  self : Evaluator,
   val : Value,
-  budget : EvalBudget,
 ) -> Result[Value, Value] {
+  let budget = self.budget
   match budget.consume_step() {
     Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
     Ok(_) => ()
@@ -2201,7 +2204,7 @@ fn strip_hidden_fields(
           f.kind == @syntax.IdentKind::HiddenDef {
           continue
         }
-        match strip_hidden_fields(f.value, budget) {
+        match self.strip_hidden_fields(f.value) {
           Err(ev) => {
             err_v = Some(ev)
             break
@@ -2211,14 +2214,14 @@ fn strip_hidden_fields(
       }
       if err_v is None {
         for pat in s.patterns {
-          let new_kc = match strip_hidden_fields(pat.key_constraint, budget) {
+          let new_kc = match self.strip_hidden_fields(pat.key_constraint) {
             Err(ev) => {
               err_v = Some(ev)
               break
             }
             Ok(nk) => nk
           }
-          let new_vc = match strip_hidden_fields(pat.value_constraint, budget) {
+          let new_vc = match self.strip_hidden_fields(pat.value_constraint) {
             Err(ev) => {
               err_v = Some(ev)
               break
@@ -2234,14 +2237,37 @@ fn strip_hidden_fields(
       }
       match err_v {
         Some(ev) => Err(ev)
-        None => Ok(Struct({ ..s, fields: new_fields, patterns: new_patterns, }))
+        None => {
+          let out = { ..s, fields: new_fields, patterns: new_patterns, }
+          let removed = new_fields.length() != s.fields.length()
+          let projected = if !removed {
+            out
+          } else {
+            let visible = []
+            for f in s.iteration_fields() {
+              if f.kind != Hidden && f.kind != HiddenDef {
+                visible.push((f.kind, f.name))
+              }
+            }
+            out.observe_as(visible)
+          }
+          if s.iteration_order.registration is Some(arcs) {
+            let iter = {
+              indices: projected.iteration_order.indices,
+              registration: Some(arcs.without_hidden()),
+            }
+            Ok(Struct({ ..projected, iteration_order: iter, }))
+          } else {
+            Ok(Struct(projected))
+          }
+        }
       }
     }
     List(l) => {
       let new_elems : Array[Value] = []
       let mut err_v : Value? = None
       for elem in l.elems {
-        match strip_hidden_fields(elem, budget) {
+        match self.strip_hidden_fields(elem) {
           Err(ev) => {
             err_v = Some(ev)
             break
@@ -2255,7 +2281,7 @@ fn strip_hidden_fields(
           match l.tail {
             None => Ok(List({ elems: new_elems, tail: None, }))
             Some(t) =>
-              match strip_hidden_fields(t, budget) {
+              match self.strip_hidden_fields(t) {
                 Err(ev) => Err(ev)
                 Ok(nt) => Ok(List({ elems: new_elems, tail: Some(nt), }))
               }
@@ -2266,7 +2292,7 @@ fn strip_hidden_fields(
       let new_items : Array[Disjunct] = []
       let mut err_v : Value? = None
       for item in d.items {
-        match strip_hidden_fields(item.value, budget) {
+        match self.strip_hidden_fields(item.value) {
           Err(ev) => {
             err_v = Some(ev)
             break
@@ -2280,7 +2306,7 @@ fn strip_hidden_fields(
       }
     }
     Constrained(inner, cs) =>
-      match strip_hidden_fields(inner, budget) {
+      match self.strip_hidden_fields(inner) {
         Err(ev) => Err(ev)
         Ok(new_inner) => Ok(Constrained(new_inner, cs))
       }
@@ -2319,7 +2345,7 @@ fn Evaluator::preload_package_deps(
       self.current_pkg_id = 0
       return Err(Bottom(errs))
     }
-    let stripped = match strip_hidden_fields(checked, self.budget) {
+    let stripped = match self.strip_hidden_fields(checked) {
       Err(ev) => {
         self.current_pkg_id = 0
         return Err(ev)
@@ -2609,14 +2635,19 @@ fn Evaluator::validate_determined_in_eval(
 }
 
 ///|
-fn Evaluator::resolve_default_in_eval(self : Evaluator, val : Value) -> Value {
+fn Evaluator::resolve_default_in_eval(
+  self : Evaluator,
+  val : Value,
+  final_projection~ : Bool = false,
+) -> Value {
   self.with_eval_ctx(fn() {
-    resolve_default_impl(val, self.budget, validator?=self.validator_resolver, unify_fn=fn(
-      a,
-      b,
-    ) {
-      self.unify_with_deferred(a, b)
-    })
+    resolve_default_impl(
+      val,
+      self.budget,
+      final_projection~,
+      validator?=self.validator_resolver,
+      unify_fn=fn(a, b) { self.unify_with_deferred(a, b) },
+    )
   })
 }
 
@@ -2838,7 +2869,7 @@ fn Evaluator::resolve_for_concrete_rec(
       let all_fields : Array[StructField] = []
       let mut all_ok = true
       let mut rl_opt : Value? = None
-      for f in s.fields {
+      for f in s.iteration_fields() {
         match f.kind {
           Def | Hidden | HiddenDef =>
             match scan_val(f.value) {
@@ -2927,7 +2958,11 @@ fn Evaluator::resolve_for_concrete_rec(
         None =>
           if all_ok {
             (
-              Struct(StructValue::normalized(concrete_fields, [], [], false)),
+              Struct(
+                StructValue::normalized(concrete_fields, [], [], false).inherit_registration(
+                  s,
+                ),
+              ),
               true,
             )
           } else {
@@ -2939,7 +2974,7 @@ fn Evaluator::resolve_for_concrete_rec(
                   s.closed_rules,
                   s.allow_ellipsis,
                   deferred_ids=s.deferred_ids,
-                ),
+                ).inherit_registration(s),
               ),
               false,
             )
@@ -3006,7 +3041,7 @@ pub fn SchemaSession::resolve_for_concrete(self : SchemaSession) -> Value {
     Some(pid) => self.ev.materialize_plan(pid)
     None => self.schema
   }
-  let resolved = self.ev.resolve_default_in_eval(base)
+  let resolved = self.ev.resolve_default_in_eval(base, final_projection=true)
   clone_value_detached(
     self.ev.resolve_for_concrete_rec(resolved).0,
     self.ev.snapshot_max_depth(),
@@ -5537,7 +5572,7 @@ fn Evaluator::combine_struct_with_embeds_raw(
   let all_raw_patterns : Array[RawPattern] = []
   let all_deferred_ids : Array[Int32] = []
   for emb in structs {
-    for f in emb.fields {
+    for f in emb.iteration_fields() {
       all_fields.push(f)
     }
     for p in emb.patterns {
@@ -6194,6 +6229,15 @@ fn Evaluator::eval_struct_decls_raw(
   let local_deferred : Array[DeferredOptField] = []
   let embed_values : Array[Value] = []
   let mut allow_ellipsis = false
+  let ordered_labels : Array[(@syntax.IdentKind, String)] = []
+  let dynamic_labels : Array[(@syntax.IdentKind, String)] = []
+  let raw_events : Array[FrozenArc] = []
+  let mut deferred_embed = false
+  fn record_fixed(kind : @syntax.IdentKind, name : String) {
+    ordered_labels.push((kind, name))
+    raw_events.push(FrozenLabel(kind, name))
+  }
+  let observed_embeds : Map[Int32, Value] = Map([])
   let seen_static : Array[String] = []
   if errs.is_empty() {
     for sd in scoped_decls {
@@ -6291,7 +6335,10 @@ fn Evaluator::eval_struct_decls_raw(
               self.budget.leave_depth()
               return Ok({ items: branch_results, had_default: any_def, })
             }
-            _ => embed_values.push(ev)
+            _ => {
+              observed_embeds.set(cur_idx, ev)
+              embed_values.push(ev)
+            }
           }
         }
         _ => ()
@@ -6300,8 +6347,22 @@ fn Evaluator::eval_struct_decls_raw(
     for sd in scoped_decls {
       match sd {
         ScopedEllipsis => allow_ellipsis = true
-        ScopedEmbed(_, _, _, _) => ()
+        FieldReservation(kind, name) => record_fixed(kind, name)
+        ScopedEmbed(_, _, idx, _) =>
+          if observed_embeds.get(idx) is Some(Struct(embedded)) {
+            if embedded.iteration_order.registration is Some(saved) {
+              for event in saved.events {
+                raw_events.push(event)
+              }
+              deferred_embed = true
+            } else {
+              for f in embedded.iteration_fields() {
+                record_fixed(f.kind, f.name)
+              }
+            }
+          }
         StaticField(dscope, kind, name, decl_constraint, rhs, span) => {
+          record_fixed(kind, name)
           let key = field_active_key(kind, name)
           if !seen_static.contains(key) {
             seen_static.push(key)
@@ -6383,6 +6444,7 @@ fn Evaluator::eval_struct_decls_raw(
                   errs = merge_errors(errs, kerrs)
                 }
                 String(dyn_name) => {
+                  dynamic_labels.push((Regular, dyn_name))
                   let v = self.eval_field_rhs_for_constraint(
                     first.constraint,
                     dyn_name,
@@ -6432,6 +6494,7 @@ fn Evaluator::eval_struct_decls_raw(
                   errs = merge_errors(errs, kerrs)
                 }
                 String(dyn_name) => {
+                  dynamic_labels.push((Regular, dyn_name))
                   let v = self.eval_field_rhs_for_constraint(
                     first.constraint,
                     dyn_name,
@@ -6543,7 +6606,39 @@ fn Evaluator::eval_struct_decls_raw(
     )
   }
   self.budget.leave_depth()
-  res
+  let has_deferred = deferred_embed || !dynamic_labels.is_empty()
+  if !dynamic_labels.is_empty() {
+    let dyns = []
+    for x in dynamic_labels {
+      dyns.push(FrozenLabel(x.0, x.1))
+    }
+    raw_events.push(FrozenDynamic(dyns))
+  }
+  let names = if deferred_embed {
+    flatten_frozen_arcs([raw_events])
+  } else {
+    for label in dynamic_labels {
+      ordered_labels.push(label)
+    }
+    ordered_labels
+  }
+  match res {
+    Ok(result) => {
+      for i, arm in result.items {
+        if arm.value is Struct(s) {
+          let observed = s.observe_as(names)
+          result.items[i] = {
+            ..arm,
+            value: Struct(
+              observed.with_registration({ events: raw_events, has_deferred, }),
+            ),
+          }
+        }
+      }
+      Ok(result)
+    }
+    Err(v) => Err(v)
+  }
 }
 
 ///|
@@ -7792,7 +7887,10 @@ fn Evaluator::expand_list_comp_variants(
               }
             Struct(s) => {
               let mut acc : Array[ListExpansionState] = [start]
-              for f in s.fields {
+              for f in s.iteration_fields() {
+                if struct_iter_required_error(f, cspan) is Some(err) {
+                  return Err(err)
+                }
                 if f.kind != Regular || f.constraint != Normal {
                   continue
                 }
@@ -12072,7 +12170,7 @@ fn document_projection_copy(
   match v {
     Struct(s) => {
       let fields : Array[StructField] = []
-      for f in s.fields {
+      for f in s.iteration_fields() {
         if f.kind != Hidden && f.kind != HiddenDef {
           fields.push({ ..f, value: document_projection_copy(f.value, b), })
         }
@@ -12098,13 +12196,14 @@ fn document_projection_copy(
         }
         closed_rules.push({ ..rule, fields: allowed, patterns: ps, })
       }
-      Struct({
-        fields,
-        patterns,
-        closed_rules,
-        allow_ellipsis: s.allow_ellipsis,
-        deferred_ids: [],
-      })
+      Struct(
+        StructValue::normalized(
+          fields,
+          patterns,
+          closed_rules,
+          s.allow_ellipsis,
+        ).inherit_registration(s),
+      )
     }
     List(l) => {
       let elems : Array[Value] = []

@@ -94,8 +94,14 @@ pub fn make_disjunction_with_flag(
         match key_to_idx.get(key) {
           Some(idx) => {
             let (ek, existing) = live[idx]
-            let merged_val = match
-              merge_deferred_value_pair(existing.value, item.value, budget) {
+            let merged_pair = if item.is_default && !existing.is_default {
+              // Equal values can still enumerate their fields differently.
+              // Keep the marked arm's observation and merge the same evidence.
+              merge_deferred_value_pair(item.value, existing.value, budget)
+            } else {
+              merge_deferred_value_pair(existing.value, item.value, budget)
+            }
+            let merged_val = match merged_pair {
               Ok(v) => v
               Err(limit_err) => return Bottom([limit_err])
             }
@@ -393,8 +399,10 @@ fn resolve_default_impl(
   budget : EvalBudget,
   validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
   unify_fn? : (Value, Value) -> Value,
+  final_projection~ : Bool = false,
 ) -> Value {
-  match resolve_default_rec(val, budget, validator?, unify_fn?) {
+  match
+    resolve_default_rec(val, budget, validator?, unify_fn?, final_projection~) {
     Resolved(v) => v
     Fatal(errs) => {
       budget.record_matcher_fatal(errs)
@@ -409,6 +417,7 @@ fn resolve_default_rec(
   budget : EvalBudget,
   validator? : (String, String, Array[Value], Value, EvalBudget) -> BuiltinValidationResult,
   unify_fn? : (Value, Value) -> Value,
+  final_projection~ : Bool = false,
 ) -> ResolveDefaultOut {
   match budget.enter_depth() {
     Err(e) => return Fatal([CueError::new(ResourceLimit, e.message())])
@@ -435,7 +444,13 @@ fn resolve_default_rec(
         }
       }
       if d.items.length() == 1 {
-        resolve_default_rec(d.items[0].value, budget, validator?, unify_fn?)
+        resolve_default_rec(
+          d.items[0].value,
+          budget,
+          validator?,
+          unify_fn?,
+          final_projection~,
+        )
       } else {
         let surviving_defaults : Array[Value] = []
         let pruned_default_bottoms : Array[Value] = []
@@ -448,7 +463,13 @@ fn resolve_default_rec(
               continue
             }
             let rv = match
-              resolve_default_rec(item.value, budget, validator?, unify_fn?) {
+              resolve_default_rec(
+                item.value,
+                budget,
+                validator?,
+                unify_fn?,
+                final_projection~,
+              ) {
               Fatal(errs) => {
                 budget.leave_depth()
                 return Fatal(errs)
@@ -526,7 +547,13 @@ fn resolve_default_rec(
               continue
             }
             let rv = match
-              resolve_default_rec(item.value, budget, validator?, unify_fn?) {
+              resolve_default_rec(
+                item.value,
+                budget,
+                validator?,
+                unify_fn?,
+                final_projection~,
+              ) {
               Fatal(errs) => {
                 budget.leave_depth()
                 return Fatal(errs)
@@ -599,8 +626,45 @@ fn resolve_default_rec(
         }
         None => ()
       }
+      // Final output drops defaults, closedness, pattern arcs and list tails.
+      // A structural uniqueness verdict on the refined CUE values must not
+      // be recomputed on that lossy output. A pending verdict stays attached.
+      let cs = match (final_projection, inner, validator) {
+        (true, List(l), Some(check)) => {
+          let rest : Array[ValidatorConstraint] = []
+          for c in cs {
+            match c {
+              Builtin("list", "UniqueItems", args) => {
+                // Only the outer list is projected to its known output prefix;
+                // its elements still carry the original CUE comparison evidence.
+                let prefix : Value = List({ ..l, tail: None, })
+                match check("list", "UniqueItems", args, prefix, budget) {
+                  Pass => ()
+                  Pending | Unknown => rest.push(c)
+                  Fail(errs) => {
+                    budget.leave_depth()
+                    return match extract_match_fatal_errors(errs) {
+                      Some(fatal) => Fatal(fatal)
+                      None => Resolved(Bottom(errs))
+                    }
+                  }
+                }
+              }
+              _ => rest.push(c)
+            }
+          }
+          rest
+        }
+        _ => cs
+      }
       let inner_res = match
-        resolve_default_rec(inner, budget, validator?, unify_fn?) {
+        resolve_default_rec(
+          inner,
+          budget,
+          validator?,
+          unify_fn?,
+          final_projection~,
+        ) {
         Fatal(errs) => {
           budget.leave_depth()
           return Fatal(errs)
@@ -657,7 +721,13 @@ fn resolve_default_rec(
                 }
               Normal =>
                 match
-                  resolve_default_rec(f.value, budget, validator?, unify_fn?) {
+                  resolve_default_rec(
+                    f.value,
+                    budget,
+                    validator?,
+                    unify_fn?,
+                    final_projection~,
+                  ) {
                   Fatal(errs) => {
                     budget.leave_depth()
                     return resolve_default_prefix_fatal(errs, f.name)
@@ -685,7 +755,13 @@ fn resolve_default_rec(
       let new_elems : Array[Value] = []
       for i, elem in l.elems {
         let re = match
-          resolve_default_rec(elem, budget, validator?, unify_fn?) {
+          resolve_default_rec(
+            elem,
+            budget,
+            validator?,
+            unify_fn?,
+            final_projection~,
+          ) {
           Fatal(errs) => {
             budget.leave_depth()
             return resolve_default_prefix_fatal(errs, i.to_string())

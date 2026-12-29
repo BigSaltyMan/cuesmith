@@ -2681,53 +2681,45 @@ fn Evaluator::plan_term_for_expr_body(
                 match cache.get(cache_key) {
                   Some(pid) => Ok(Some(pid))
                   None =>
-                    match
-                      (
-                        self.imported_plan_scopes.get(full_path),
-                        self.imported_plan_roots.get(full_path),
-                      ) {
-                      (Some(dep_scope), Some(root_pid)) =>
-                        match self.plan_nodes[root_pid] {
-                          PStruct(root_node) =>
-                            match find_field_group(dep_scope, kind, def_name) {
-                              Some(fg) => {
-                                let mut has_hidden = false
-                                for entry in fg.entries {
-                                  match entry.payload {
-                                    FieldExpr(expr) =>
-                                      if plan_expr_has_hidden(expr) {
-                                        has_hidden = true
-                                      }
-                                    FieldValue(value, _, _) =>
-                                      if plan_value_has_hidden(value) {
-                                        has_hidden = true
-                                      }
+                    match self.imported_field_scope(full_path) {
+                      Some((dep_scope, dep_owner)) =>
+                        match find_field_group(dep_scope, kind, def_name) {
+                          Some(fg) => {
+                            let mut has_hidden = false
+                            for entry in fg.entries {
+                              match entry.payload {
+                                FieldExpr(expr) =>
+                                  if plan_expr_has_hidden(expr) {
+                                    has_hidden = true
                                   }
-                                }
-                                if has_hidden && kind == Regular {
-                                  Ok(None)
-                                } else {
-                                  let saved_pkg = self.current_pkg_id
-                                  self.current_pkg_id = root_node.owner_pkg_id
-                                  let planned = self.plan_from_field_group_with_cache(
-                                    fg, cache,
-                                  )
-                                  self.current_pkg_id = saved_pkg
-                                  match planned {
-                                    Ok(Some(pid)) => {
-                                      cache.set(cache_key, pid)
-                                      Ok(Some(pid))
-                                    }
-                                    Ok(None) => Ok(None)
-                                    Err(v) => Err(v)
+                                FieldValue(value, _, _) =>
+                                  if plan_value_has_hidden(value) {
+                                    has_hidden = true
                                   }
-                                }
                               }
-                              None => Ok(None)
                             }
-                          _ => Ok(None)
+                            if has_hidden && kind == Regular {
+                              Ok(None)
+                            } else {
+                              let saved_pkg = self.current_pkg_id
+                              self.current_pkg_id = dep_owner
+                              let planned = self.plan_from_field_group_with_cache(
+                                fg, cache,
+                              )
+                              self.current_pkg_id = saved_pkg
+                              match planned {
+                                Ok(Some(pid)) => {
+                                  cache.set(cache_key, pid)
+                                  Ok(Some(pid))
+                                }
+                                Ok(None) => Ok(None)
+                                Err(v) => Err(v)
+                              }
+                            }
+                          }
+                          None => Ok(None)
                         }
-                      _ => Ok(None)
+                      None => Ok(None)
                     }
                 }
               }
@@ -4205,6 +4197,39 @@ fn Evaluator::materialize_projection(
 }
 
 ///|
+// Map a distributed choice's already-compiled operand to contributing struct
+// plans, without forcing an arm or reading any field value. This provenance is
+// immutable for the allocated conjunction node. It never crosses evaluator
+// sessions and does not identify evaluated Value instances.
+fn Evaluator::collect_arc_participants(
+  self : Evaluator,
+  root : Int32,
+  into : Map[Int32, Bool],
+) -> Unit {
+  let work = [root]
+  let seen : Map[Int32, Bool] = Map([])
+  while work.pop() is Some(pid) {
+    if seen.contains(pid) {
+      continue
+    }
+    seen.set(pid, true)
+    match self.plan_nodes[pid] {
+      PStruct(_) | PValue(Struct(_), _, _) => into.set(pid, true)
+      PConjunction(children) =>
+        for id in children {
+          work.push(id)
+        }
+      PBinding(id, _) | PClosed(id, _) | PShallowClosed(id, _) => work.push(id)
+      PSelectedHost(roots, _) =>
+        for id in roots {
+          work.push(id)
+        }
+      _ => ()
+    }
+  }
+}
+
+///|
 fn Evaluator::normalize_meet_inner(
   self : Evaluator,
   terms : Array[Int32],
@@ -4556,6 +4581,26 @@ fn Evaluator::normalize_meet_inner(
       let result_pid = match self.normalize_meet(combo) {
         Err(v) => return Err(v)
         Ok(id) => id
+      }
+      if self.plan_nodes[result_pid] is PConjunction(_) {
+        let early : Map[Int32, Bool] = Map([])
+        let late : Map[Int32, Bool] = Map([])
+        let mut cursor = 0
+        for fi, pid in combo {
+          if cursor < choice_positions.length() &&
+            choice_positions[cursor] == fi {
+            self.collect_arc_participants(pid, late)
+            cursor += 1
+          } else {
+            self.collect_arc_participants(pid, early)
+          }
+        }
+        for id in early.keys() {
+          late.remove(id)
+        }
+        if !late.is_empty() && !early.is_empty() {
+          self.plan_arc_choice_delay.set(result_pid, late)
+        }
       }
       let new_len = result_arms.length().to_int64() + 1
       if new_len > limit64 {
@@ -7321,6 +7366,16 @@ fn Evaluator::collect_plan_dep_slots(
 }
 
 ///|
+// Solving direct-reference SCCs groups equality constraints by owner. Preserve
+// operand occurrences separately: the topological work queue is not a source
+// order. The integers refer to already compiled slots/pieces, not syntax spans.
+priv enum ArcOperand {
+  ArcDependency(Int32)
+  ArcPiece(Int32)
+  ArcValue(Int32)
+}
+
+///|
 fn Evaluator::build_plan_context(
   self : Evaluator,
   slot_groups : Array[FieldGroup],
@@ -7337,12 +7392,15 @@ fn Evaluator::build_plan_context(
   let slot_direct_targets : Array[Array[Int32]] = []
   let slot_pieces : Array[Array[(Scope, @syntax.Expr)]] = []
   let slot_value_units : Array[Array[Int32]] = []
+  let slot_occurrences : Array[Array[ArcOperand]] = []
   let cache : Map[String, Int32] = Map([])
   for si in 0..<n {
     let g = slot_groups[si]
     let targets : Array[Int32] = []
     let pieces : Array[(Scope, @syntax.Expr)] = []
     let value_units : Array[Int32] = []
+    let occurrences = []
+    slot_occurrences.push(occurrences)
     for entry in g.entries {
       match entry.payload {
         FieldValue(value, origin, owner_pkg) => {
@@ -7358,6 +7416,7 @@ fn Evaluator::build_plan_context(
           } else {
             raw
           }
+          occurrences.push(ArcValue(value_units.length()))
           value_units.push(pid)
         }
         FieldExpr(expr) => {
@@ -7392,9 +7451,14 @@ fn Evaluator::build_plan_context(
                 }
             }
             match target {
-              Some(ti) if slot_groups[ti].constraint != Optional =>
+              Some(ti) if slot_groups[ti].constraint != Optional => {
+                occurrences.push(ArcDependency(ti))
                 targets.push(ti)
-              _ => pieces.push((entry.scope, operand))
+              }
+              _ => {
+                occurrences.push(ArcPiece(pieces.length()))
+                pieces.push((entry.scope, operand))
+              }
             }
           }
         }
@@ -7577,12 +7641,15 @@ fn Evaluator::build_plan_context(
       }
     }
   }
+  let compiled_pieces : Array[Array[Int32]] = []
   let own_units : Array[Array[PlanConstraintUnit]] = []
   for _ in 0..<n {
     own_units.push([])
   }
   for m in 0..<n {
     let root = comp_root[m]
+    let compiled = []
+    compiled_pieces.push(compiled)
     for piece in slot_pieces[m] {
       let (pscope, pexpr) = piece
       let raw_pid = match self.plan_or_expr(pscope, pexpr, cache) {
@@ -7635,6 +7702,7 @@ fn Evaluator::build_plan_context(
           }
         }
       }
+      compiled.push(pid)
       own_units[root].push({ plan: pid, deps: deps_roots, })
     }
     for vid in slot_value_units[m] {
@@ -7856,6 +7924,10 @@ fn Evaluator::build_plan_context(
       root_close[comp_root[si]] = true
     }
   }
+  let occurrence_plans : Array[Array[Int32]] = []
+  for _ in 0..<n {
+    occurrence_plans.push([])
+  }
   let mut dqi = 0
   while dqi < d_queue.length() {
     match self.budget.consume_step() {
@@ -7875,9 +7947,25 @@ fn Evaluator::build_plan_context(
     }
     comp_units[root] = units
     let ids : Array[Int32] = []
-    for unit in units {
-      ids.push(unit.plan)
+    let expanded_deps : Map[Int32, Bool] = Map([])
+    for owner_index in comp_members[root] {
+      for occurrence in slot_occurrences[owner_index] {
+        match occurrence {
+          ArcPiece(index) => ids.push(compiled_pieces[owner_index][index])
+          ArcValue(index) => ids.push(slot_value_units[owner_index][index])
+          ArcDependency(slot) => {
+            let dep = comp_root[slot]
+            if dep != root && !expanded_deps.contains(dep) {
+              expanded_deps.set(dep, true)
+              for pid in occurrence_plans[dep] {
+                ids.push(pid)
+              }
+            }
+          }
+        }
+      }
     }
+    occurrence_plans[root] = ids
     let pid = match self.combine_constraint_plans(ids) {
       Err(v) => return Err(v)
       Ok(id) => id
@@ -8739,7 +8827,12 @@ fn Evaluator::materialize_plan_inner_result(
         },
       )
     PConjunction(ids) =>
-      return self.materialize_plan_mixed_conjunction_result(ids, host~, owner~)
+      return self.materialize_plan_mixed_conjunction_result(
+        ids,
+        host~,
+        owner~,
+        late_arcs=self.plan_arc_choice_delay.get(plan_id),
+      )
     _ => ()
   }
   self.materialize_struct_result([plan_id], host~)
@@ -8828,6 +8921,7 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
   ids : Array[Int32],
   host~ : HostBinding? = None,
   owner~ : ListOwnerContext? = None,
+  late_arcs~ : Map[Int32, Bool]? = None,
 ) -> PlanEvalResult {
   let mut flat_ids : Array[Int32] = []
   match self.flatten_plan_conjunction_ids(ids, flat_ids) {
@@ -9003,7 +9097,11 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
   let saved_sel = self.plan_choice_selection
   let saved_req = self.plan_choice_request
   self.plan_choice_request = None
-  let prep_res = self.prepare_plan_instance_roots_typed(flat_ids, host~)
+  let prep_res = self.prepare_plan_instance_roots_typed(
+    flat_ids,
+    host~,
+    late_arcs~,
+  )
   let req = self.plan_choice_request
   self.plan_choice_request = None
   match req {
@@ -9109,6 +9207,10 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
   let mut acc : Value = Top
   let mut acc_explicit = false
   let mut have_acc = false
+  // Other terms (notably fields of a value-only import) become available later
+  // than the struct solver. Preserve their already materialized registration
+  // position separately; do not turn frozen imports into live expressions.
+  let captured_other : Map[Int32, FrozenArcs] = Map([])
   let mut pending_struct = struct_present
   let mut pending_list = match list_plan {
     Some(_) => true
@@ -9256,6 +9358,19 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
         match outcome {
           PlanPending => ()
           PlanReady(v, scope) => {
+            if v is Struct(vs) {
+              let arcs = match vs.iteration_order.registration {
+                Some(existing) => existing
+                None => {
+                  let events = []
+                  for f in vs.iteration_fields() {
+                    events.push(FrozenLabel(f.kind, f.name))
+                  }
+                  { events, has_deferred: false, }
+                }
+              }
+              captured_other.set(other_terms[i], arcs)
+            }
             other_pending[i] = false
             loop_changed = true
             out_scope = scope
@@ -9303,11 +9418,60 @@ fn Evaluator::materialize_plan_mixed_conjunction_result(
   if !have_acc {
     return plan_eval_plain(PlanReady(Top, out_scope))
   }
+  if acc is Struct(result) && !captured_other.is_empty() {
+    let ordered : Array[FrozenArc] = []
+    let late : Array[FrozenArc] = []
+    let mut has_deferred = false
+    let seen_plans : Map[Int32, Bool] = Map([])
+    for id in flat_ids {
+      let bare = self.plan_unwrap_bindings(id)
+      let target = if late_arcs is Some(m) &&
+        (m.contains(bare) || m.contains(id)) {
+        late
+      } else {
+        ordered
+      }
+      let work = [bare]
+      while work.pop() is Some(pid) {
+        if seen_plans.contains(pid) {
+          continue
+        }
+        seen_plans.set(pid, true)
+        let found = match captured_other.get(pid) {
+          Some(v) => Some(v)
+          None => prep.observed_arcs.by_plan.get(pid)
+        }
+        if found is Some(v) {
+          for e in v.events {
+            target.push(e)
+          }
+          has_deferred = has_deferred || v.has_deferred
+          continue
+        }
+        match self.plan_nodes[pid] {
+          PBinding(child, _) | PClosed(child, _) | PShallowClosed(child, _) =>
+            work.push(child)
+          PConjunction(children) =>
+            for i = children.length() - 1; i >= 0; i = i - 1 {
+              work.push(children[i])
+            }
+          _ => ()
+        }
+      }
+    }
+    if !late.is_empty() {
+      ordered.push(FrozenLate(late))
+      has_deferred = true
+    }
+    let observed = result.observe_as(flatten_frozen_arcs([ordered]))
+    acc = Struct(observed.with_registration({ events: ordered, has_deferred, }))
+  }
   plan_eval_plain(PlanReady(acc, out_scope))
 }
 
 ///|
 priv struct PreparedInstance {
+  observed_arcs : MaterializedOrder
   id : Int32
   slot_groups : Array[FieldGroup]
   slot_owner_scopes : Array[Scope]
@@ -9443,6 +9607,7 @@ fn Evaluator::prepare_plan_instance_roots_typed(
   root_ids : Array[Int32],
   view_out? : Ref[PlanSourceView?],
   host~ : HostBinding? = None,
+  late_arcs~ : Map[Int32, Bool]? = None,
 ) -> PreparedCheckOutcome {
   let parts = match self.collect_plan_instance_parts(root_ids) {
     Err(v) => return PreparedCheckErr(v, self.new_scope(None))
@@ -9771,7 +9936,16 @@ fn Evaluator::prepare_plan_instance_roots_typed(
     }
     None => ()
   }
+  // The source solver may retry yields and create temporary slots. Commit only
+  // the converged contributions in registration order, not its worklist order.
+  let observed_arcs = plan_observed_arcs(
+    view,
+    solution.results,
+    participants,
+    late_arcs,
+  )
   let prep : PreparedInstance = {
+    observed_arcs,
     id,
     slot_groups: view.slot_groups,
     slot_owner_scopes: view.slot_owner_scopes,
@@ -10151,6 +10325,10 @@ fn Evaluator::force_prepared_instance_inner(
       }
     }
     final_value = acc
+  }
+  if final_value is Struct(s) {
+    let observed = s.observe_as(prep.observed_arcs.names)
+    final_value = Struct(observed.with_registration(prep.observed_arcs.frozen))
   }
   PlanReady(final_value, prep.result_scope)
 }
@@ -10838,6 +11016,22 @@ priv struct PlanValueContribution {
 }
 
 ///|
+/// Expanding a previously materialized struct into a source produces two
+/// distinct results. Slot contributions carry values for unification, while
+/// the label-only registration forest retains their original admission phases.
+/// A zero-field struct may still reserve a later-concretized label.
+priv struct StoredContributions {
+  fields : Array[PlanValueContribution]
+  registration : Array[FrozenArc]
+  mut has_deferred : Bool
+}
+
+///|
+fn StoredContributions::new() -> StoredContributions {
+  { fields: [], registration: [], has_deferred: false, }
+}
+
+///|
 priv enum SlotContributionOrigin {
   StaticDeclaration
   ActiveYield
@@ -11054,7 +11248,7 @@ fn combine_contribution_shape(
 priv struct SourceResult {
   list_uses : Array[ListSourceUse]
   contributions : Array[PlanContribution]
-  value_contributions : Array[PlanValueContribution]
+  value_contributions : StoredContributions
   embed_sources : Array[PlanEmbedSourceDesc]
   embed_lists : Array[PlanEmbedListDesc]
   patterns : Array[PatternConstraint]
@@ -11075,7 +11269,7 @@ fn pending_source_result() -> SourceResult {
   {
     list_uses: [],
     contributions: [],
-    value_contributions: [],
+    value_contributions: StoredContributions::new(),
     embed_sources: [],
     embed_lists: [],
     patterns: [],
@@ -11093,7 +11287,27 @@ fn pending_source_result() -> SourceResult {
 }
 
 ///|
+priv struct MaterializedOrder {
+  names : Array[(@syntax.IdentKind, String)]
+  frozen : FrozenArcs
+  by_plan : Map[Int32, FrozenArcs]
+}
+
+///|
+priv enum StructArcEvent {
+  FixedArc(@syntax.IdentKind, String)
+  RetainedArcs(Array[FrozenArc])
+  StaticEmbed(String)
+  DynamicArc(String)
+  YieldArcs(String)
+}
+
+///|
 priv struct PlanSourceView {
+  root_arcs : Array[StructArcEvent]
+  participant_arc_starts : Array[Int32]
+  mut arc_cursor : Array[StructArcEvent]
+  embed_arcs : Map[String, Array[StructArcEvent]]
   slot_groups : Array[FieldGroup]
   slot_owner_scopes : Array[Scope]
   slot_index : Map[String, Int32]
@@ -11120,6 +11334,140 @@ priv struct PlanSourceView {
   participant_list_terms : Array[Array[Int32]]
   mut current_allow_ellipsis : Bool
   mut pending : Bool
+}
+
+///|
+// Traverse the converged view's registration graph. Embeddings splice their
+// fixed arcs in place; computed names are scheduled after fixed arcs. A later
+// comprehension wave may itself embed a source with more computed names.
+// The explicit stacks avoid allocating recursive host frames for long inputs.
+fn plan_observed_arcs(
+  view : PlanSourceView,
+  results : Map[String, SourceResult],
+  participants : Array[Int32],
+  late : Map[Int32, Bool]?,
+) -> MaterializedOrder {
+  // Build a detached label-only registration tree from final solver outputs,
+  // then run it by waves. Frozen values contribute at their original wave;
+  // semantic evaluation continues to use their unchanged captured Value.
+  let roots : Array[Array[FrozenArc]] = []
+  let by_plan : Map[Int32, FrozenArcs] = Map([])
+  let mut any_deferred = false
+  let seen : Map[String, Bool] = Map([])
+  for delayed in [false, true] {
+    if delayed && late is None {
+      break
+    }
+    let root : Array[FrozenArc] = []
+    roots.push(root)
+    let jobs : Array[(StructArcEvent, Array[FrozenArc])] = []
+    fn feed(xs : Array[StructArcEvent], target : Array[FrozenArc]) {
+      for j = xs.length() - 1; j >= 0; j = j - 1 {
+        jobs.push((xs[j], target))
+      }
+    }
+    for i, participant in participants {
+      if late is Some(choice) && choice.contains(participant) != delayed {
+        continue
+      }
+      let part : Array[FrozenArc] = []
+      let mut part_deferred = false
+      let end = if i + 1 < participants.length() {
+        view.participant_arc_starts[i + 1]
+      } else {
+        view.root_arcs.length()
+      }
+      for j = end - 1; j >= view.participant_arc_starts[i]; j = j - 1 {
+        jobs.push((view.root_arcs[j], part))
+      }
+      while jobs.pop() is Some((job, target)) {
+        match job {
+          FixedArc(kind, name) => target.push(FrozenLabel(kind, name))
+          RetainedArcs(events) =>
+            for e in events {
+              target.push(e)
+              if !(e is FrozenLabel(_, _)) {
+                part_deferred = true
+              }
+            }
+          StaticEmbed(key) | DynamicArc(key) | YieldArcs(key) => {
+            if seen.contains(key) {
+              continue
+            }
+            seen.set(key, true)
+            guard results.get(key) is Some(res) else { continue }
+            let branch = match job {
+              DynamicArc(_) => {
+                let q = []
+                target.push(FrozenDynamic(q))
+                part_deferred = true
+                q
+              }
+              YieldArcs(_) => {
+                let q = []
+                target.push(FrozenYield(q))
+                part_deferred = true
+                q
+              }
+              _ => target
+            }
+            if view.embed_arcs.get(key) is Some(segment) && !segment.is_empty() {
+              feed(segment, branch)
+            } else {
+              for late_key in [false, true] {
+                for c in res.contributions {
+                  if c.dynamic_key == late_key {
+                    branch.push(FrozenLabel(c.kind, c.name))
+                  }
+                }
+                if !late_key {
+                  for ev in res.value_contributions.registration {
+                    branch.push(ev)
+                  }
+                  if res.value_contributions.has_deferred {
+                    part_deferred = true
+                  }
+                }
+              }
+              for value in res.embed_values {
+                if value is Struct(s) {
+                  if s.iteration_order.registration is Some(saved) {
+                    for e in saved.events {
+                      branch.push(e)
+                    }
+                    if saved.has_deferred {
+                      part_deferred = true
+                    }
+                  } else {
+                    for f in s.iteration_fields() {
+                      branch.push(FrozenLabel(f.kind, f.name))
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if part_deferred {
+        any_deferred = true
+      }
+      for e in part {
+        root.push(e)
+      }
+      by_plan.set(participant, { events: part, has_deferred: part_deferred, })
+    }
+  }
+  let frozen = roots[0]
+  if roots.length() > 1 && !roots[1].is_empty() {
+    frozen.push(FrozenLate(roots[1]))
+    any_deferred = true
+  }
+  {
+    names: flatten_frozen_arcs([frozen]),
+    frozen: { events: frozen, has_deferred: any_deferred, },
+    by_plan,
+  }
 }
 
 ///|
@@ -11317,7 +11665,7 @@ priv struct PlanEmbedActiveState {
   steps_prefix : Array[PlanScopeStep]
   closed : PlanActiveClosed
   out_contribs : Array[PlanContribution]
-  out_value_contribs : Array[PlanValueContribution]
+  out_value_contribs : StoredContributions
   out_embed_sources : Array[PlanEmbedSourceDesc]
   out_embed_lists : Array[PlanEmbedListDesc]
   out_patterns : Array[PatternConstraint]
@@ -13948,7 +14296,22 @@ fn Evaluator::expand_plan_source_active_value_embed(
       for p in sv.patterns {
         act.out_patterns.push(p)
       }
-      for fi, f in sv.fields {
+      // Do not turn the incoming structure's complete projection into new
+      // fixed declarations. The source streams the original label events once,
+      // separately from the fields below, even for an empty reserved shape.
+      let saved_registration = sv.iteration_order.registration
+      if saved_registration is Some(trace) {
+        for ev in trace.events {
+          act.out_value_contribs.registration.push(ev)
+        }
+        if trace.has_deferred {
+          act.out_value_contribs.has_deferred = true
+        }
+      }
+      for fi, f in sv.iteration_fields().collect() {
+        if saved_registration is None {
+          act.out_value_contribs.registration.push(FrozenLabel(f.kind, f.name))
+        }
         match self.budget.consume_step() {
           Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
           Ok(_) => ()
@@ -13961,7 +14324,7 @@ fn Evaluator::expand_plan_source_active_value_embed(
           plan_ident_kind_tag(f.kind),
           f.name,
         ])
-        act.out_value_contribs.push({
+        act.out_value_contribs.fields.push({
           source_key: sk,
           spec_key: act.spec.key,
           field_key: fkey,
@@ -14424,7 +14787,7 @@ fn Evaluator::expand_plan_source_active_fallback(
       let fb_key = plan_encoded_key([
         act.spec.key,
         "fallback",
-        (act.out_embed_values.length() + act.out_value_contribs.length()).to_string(),
+        (act.out_embed_values.length() + act.out_value_contribs.fields.length()).to_string(),
       ])
       self.emit_plan_source_active_value_result(
         act,
@@ -15142,6 +15505,7 @@ fn Evaluator::expand_plan_source_embed_expr(
             None => {
               // A projection contributes the same constraints whether written
               // directly inside a literal or emitted by a comprehension.
+              vs.view.arc_cursor.push(StaticEmbed(path_prefix))
               vs.view.sources.push({
                 key: path_prefix,
                 participant: vs.participant,
@@ -15452,7 +15816,8 @@ fn Evaluator::expand_plan_source_struct_scope(
                 None => first.constraint
               }
               match first.label {
-                DynamicExpr(_, _) | DynamicInterp(_, _) =>
+                DynamicExpr(_, _) | DynamicInterp(_, _) => {
+                  view.arc_cursor.push(DynamicArc(key))
                   view.sources.push({
                     key,
                     participant,
@@ -15472,6 +15837,7 @@ fn Evaluator::expand_plan_source_struct_scope(
                       span,
                     ),
                   })
+                }
                 Pattern(alias_opt, key_expr, _) =>
                   view.sources.push({
                     key,
@@ -15482,10 +15848,17 @@ fn Evaluator::expand_plan_source_struct_scope(
                     scope: pscope,
                     kind: PlanSourcePattern(alias_opt, key_expr, rhs, span),
                   })
-                _ => ()
+                Ident(name, kind, _) =>
+                  view.arc_cursor.push(FixedArc(kind, name))
+                StringLit(name, _) =>
+                  view.arc_cursor.push(FixedArc(Regular, name))
               }
             }
-          Comprehension(clauses, body, span) =>
+          Comprehension(clauses, body, span) => {
+            for name in comp_direct_field_labels(body) {
+              view.arc_cursor.push(FixedArc(name.0, name.1))
+            }
+            view.arc_cursor.push(YieldArcs(path_prefix + "/d" + di.to_string()))
             view.sources.push({
               key: path_prefix + "/d" + di.to_string(),
               participant,
@@ -15495,6 +15868,7 @@ fn Evaluator::expand_plan_source_struct_scope(
               scope: pscope,
               kind: PlanSourceComp(clauses, body, span),
             })
+          }
           Embed(expr, _, _) =>
             match
               self.expand_plan_source_embed_expr(
@@ -16374,7 +16748,12 @@ fn Evaluator::build_plan_source_view(
   participant_selections : Array[Array[(String, Int32)]],
   host~ : HostBinding? = None,
 ) -> Result[PlanSourceView, Value] {
+  let root_arcs = []
   let view : PlanSourceView = {
+    root_arcs,
+    arc_cursor: root_arcs,
+    embed_arcs: Map([]),
+    participant_arc_starts: [],
     slot_groups: [],
     slot_owner_scopes: [],
     slot_index: Map([]),
@@ -16435,6 +16814,7 @@ fn Evaluator::build_plan_source_view_into(
   self.plan_choice_selected_fields = Map([])
   let pid_seen : Map[Int32, Int32] = Map([])
   for idx, pid in participants {
+    view.participant_arc_starts.push(view.root_arcs.length())
     match self.budget.consume_step() {
       Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
       Ok(_) => ()
@@ -16559,7 +16939,16 @@ fn Evaluator::expand_plan_value_struct_into_view(
           view.value_deferred_ids.push(id)
         }
       }
+      let retained = sv.iteration_order.registration
+      if retained is Some(arcs) {
+        view.arc_cursor.push(RetainedArcs(arcs.events))
+      }
       for fi, f in sv.fields {
+        if retained is None && fi == 0 {
+          for ordered in sv.iteration_fields() {
+            view.arc_cursor.push(FixedArc(ordered.kind, ordered.name))
+          }
+        }
         match self.budget.consume_step() {
           Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
           Ok(_) => ()
@@ -17407,7 +17796,7 @@ fn Evaluator::inject_plan_previous_results(
             }
             record.push((c.spec_key, entry_scope, c.expr))
           }
-          for vc in res.value_contributions {
+          for vc in res.value_contributions.fields {
             match self.budget.consume_step() {
               Err(e) => return Err(bottom_err(ResourceLimit, e.message()))
               Ok(_) => ()
@@ -17492,8 +17881,21 @@ fn Evaluator::inject_plan_previous_results(
             if view.pending {
               break
             }
-            match
-              self.inject_plan_embed_descriptor(view, spec, desc, scope_by_key) {
+            let segment = match view.embed_arcs.get(spec.key) {
+              Some(arcs) => arcs
+              None => {
+                let arcs = []
+                view.embed_arcs.set(spec.key, arcs)
+                arcs
+              }
+            }
+            let previous_cursor = view.arc_cursor
+            view.arc_cursor = segment
+            let outcome = self.inject_plan_embed_descriptor(
+              view, spec, desc, scope_by_key,
+            )
+            view.arc_cursor = previous_cursor
+            match outcome {
               Err(v) => return Err(v)
               Ok(EmbedInjected) | Ok(EmbedNoContribution) => ()
               Ok(EmbedWaiting) | Ok(EmbedRequiresResolution) => {
@@ -17646,7 +18048,7 @@ fn Evaluator::eval_plan_source_spec_inner(
   let res : SourceResult = {
     list_uses: [],
     contributions: [],
-    value_contributions: [],
+    value_contributions: StoredContributions::new(),
     embed_sources: [],
     embed_lists: [],
     patterns: [],
@@ -17897,7 +18299,7 @@ fn Evaluator::eval_plan_source_comp_clauses(
   path_key : String,
   steps : Array[PlanScopeStep],
   out_contribs : Array[PlanContribution],
-  out_value_contribs : Array[PlanValueContribution],
+  out_value_contribs : StoredContributions,
   out_embed_sources : Array[PlanEmbedSourceDesc],
   out_embed_lists : Array[PlanEmbedListDesc],
   out_patterns : Array[PatternConstraint],
@@ -17968,7 +18370,7 @@ fn Evaluator::eval_list_source_clauses_inner(
   path_key : String,
   steps : Array[PlanScopeStep],
   out_contribs : Array[PlanContribution],
-  out_value_contribs : Array[PlanValueContribution],
+  out_value_contribs : StoredContributions,
   out_embed_sources : Array[PlanEmbedSourceDesc],
   out_embed_lists : Array[PlanEmbedListDesc],
   out_patterns : Array[PatternConstraint],
@@ -18270,7 +18672,10 @@ fn Evaluator::eval_list_source_clauses_inner(
             Ok(ContributionNoContribution)
           }
           Struct(s) => {
-            for fi, f in s.fields {
+            for fi, f in s.iteration_fields().collect() {
+              if struct_iter_required_error(f, cspan) is Some(err) {
+                return Err(err)
+              }
               if f.kind != Regular || f.constraint != Normal {
                 continue
               }
@@ -19360,7 +19765,7 @@ fn Evaluator::plan_source_results_signature(
           plan_sig_push(buf, line)
         }
         let value_lines : Array[String] = []
-        for vc in r.value_contributions {
+        for vc in r.value_contributions.fields {
           value_lines.push(plan_value_contribution_signature_line(vc))
         }
         value_lines.sort()
@@ -21902,7 +22307,7 @@ fn Evaluator::collect_closed_rules(
                 pats.push(p.key_constraint)
               }
             }
-            for vc in r.value_contributions {
+            for vc in r.value_contributions.fields {
               if vc.field_key.kind == Regular &&
                 !fields.contains(vc.field_key.name) {
                 fields.push(vc.field_key.name)
@@ -21929,7 +22334,7 @@ fn Evaluator::collect_closed_rules(
                 fields.push(c.name)
               }
             }
-            for vc in r.value_contributions {
+            for vc in r.value_contributions.fields {
               if vc.field_key.kind == Regular &&
                 !fields.contains(vc.field_key.name) {
                 fields.push(vc.field_key.name)
@@ -23062,7 +23467,7 @@ fn Evaluator::close_value_shallow(self : Evaluator, val : Value) -> Value {
   match val {
     Struct(s) => {
       let fields : Array[StructField] = []
-      for f in s.fields {
+      for f in s.iteration_fields() {
         fields.push(f)
       }
       let patterns : Array[PatternConstraint] = []
@@ -23085,7 +23490,7 @@ fn Evaluator::close_value_shallow(self : Evaluator, val : Value) -> Value {
           rules,
           s.allow_ellipsis,
           deferred_ids=s.deferred_ids,
-        ),
+        ).inherit_registration(s),
       )
     }
     _ => val
@@ -31840,4 +32245,18 @@ fn Evaluator::list_check_active_field_contribution(
     check,
     span=contribution.expr.span(),
   )
+}
+
+///|
+fn Evaluator::imported_field_scope(
+  self : Evaluator,
+  path : String,
+) -> (Scope, Int32)? {
+  if self.imported_plan_scopes.get(path) is Some(scope) &&
+    self.imported_plan_roots.get(path) is Some(id) &&
+    self.plan_nodes[id] is PStruct(node) {
+    Some((scope, node.owner_pkg_id))
+  } else {
+    None
+  }
 }

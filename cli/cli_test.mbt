@@ -6320,3 +6320,49 @@ test "cli v0.3.4 Batch 1C: unified exit codes (SymlinkRejected/PathEscape/IoErro
   )
   assert_true(e_host_io.stdout.to_string().contains("\"kind\":\"IoError\""))
 }
+
+///|
+test "CLI reads explicit CUE files in package depth/path order, independent of argv" {
+  let obs = "package p\nobs: [for k,_ in s {k}]\n"
+  let pairs = [
+    ("obs.cue", obs),
+    ("zz/z.cue", "package p\ns:{shallow:1}\n"),
+    ("aa/deep/a.cue", "package p\ns:{deep:1}\n"),
+    ("da/same.cue", "package p\ns:{first:1}\n"),
+    ("db/same.cue", "package p\ns:{second:1}\n"),
+  ]
+  for
+    paths in [
+      ["aa/deep/a.cue", "db/same.cue", "zz/z.cue", "obs.cue", "da/same.cue"],
+      ["da/same.cue", "obs.cue", "zz/z.cue", "db/same.cue", "aa/deep/a.cue"],
+    ] {
+    let env = MockEnv::new(files=pairs)
+    let args = ["export", "-e", "obs", "--indent", "0"]
+    for path in paths {
+      args.push(path)
+    }
+    assert_eq(@cli.run_cli(args, env.io(), cwd="/work"), 0)
+    assert_eq(
+      env.stdout.to_string(),
+      "[\"first\",\"second\",\"shallow\",\"deep\"]\n",
+    )
+  }
+}
+
+///|
+test "CLI sorts CUE stdin before file sources, independent of argv" {
+  let pairs = [
+    ("a.cue", "package p\ns:{first:1}\n"),
+    ("obs.cue", "package p\nobs:[for k,_ in s {k}]\n"),
+  ]
+  let env = MockEnv::new(files=pairs, stdin="package p\ns:{fromStdin:1}\n")
+  assert_eq(
+    @cli.run_cli(
+      ["export", "-e", "obs", "--indent", "0", "a.cue", "obs.cue", "-"],
+      env.io(),
+      cwd="/work",
+    ),
+    0,
+  )
+  assert_eq(env.stdout.to_string(), "[\"fromStdin\",\"first\"]\n")
+}
