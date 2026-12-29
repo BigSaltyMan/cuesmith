@@ -4,7 +4,7 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.5] - Unreleased
+## [0.3.5] - 2026-12-29
 
 ### Constraint evaluation, reproducible verification, and release preparation
 
@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Preserve official CUE v0.12.1 differential fixtures and the Deep30K framework. The frozen pre-version-bump native candidate `04f4ff2fc8d182023afd92a8157e624841f6bb94cf4de5eb5c3337b8bad2a8eb` matched acceptance/rejection and successful JSON values on the fixed 30,000-case corpus (seed `2026122601`). Diagnostic categories remain non-identical and 46 generator relations were invalid under the official oracle; this is not universal language compatibility or strict campaign success.
 - Close the clean-checkout Deep30K execution-fingerprint dependency with the original canonical UTF-8 SHA-256 protocol, without incorporating unrelated random-harness changes.
 - Pin the official MoonBit host/core toolchain to `1.0.0-rc3+59b6157b9`; regenerate interface declarations according to rc3 and update the corresponding documented version and legal notices.
-- Prepare version-consistent local examples and prospective release metadata. Public GitHub and Mooncakes release actions are pending.
+- Fix cross-package definition round trips and preserve predeclared bindings during inlining. Quote literal field names such as `"_"` and `"__name"` to avoid reserved labels. See the [release record](docs/release-0.3.5.md).
 
 ## [0.3.4] - 2026-12-16
 

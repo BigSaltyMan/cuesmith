@@ -4,7 +4,7 @@
 
 | Version | Status | Notes |
 | --- | --- | --- |
-| `0.3.x` | Supported | Active release line (published `v0.3.4`; `v0.3.5` is an unreleased source candidate) |
+| `0.3.x` | Supported | Active release line, latest release `v0.3.5` |
 | `< 0.3.0` | Unsupported | Please upgrade to the latest `0.3.x` release |
 
 ## Reporting a Vulnerability
