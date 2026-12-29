@@ -3,5 +3,5 @@ name = "example/basic_vet"
 version = "0.1.0"
 
 import {
-  "BigSaltyMan/cuesmith@0.3.5",
+  "BigSaltyMan/cuesmith@0.4.0",
 }

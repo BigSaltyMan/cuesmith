@@ -4,6 +4,18 @@ All notable changes to **CueSmith (`BigSaltyMan/cuesmith`)** are documented in t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-29
+
+### Fixed
+
+- Preserve CUE field iteration order across unification, list transport and repeated materialization. Structural equality remains independent of iteration order.
+- Distinguish integer and decimal kinds in CUE list comparisons, including nested values. Native JSON Schema validation still treats mathematically equal numbers as equal.
+
+### Compatibility
+
+- Code constructing `StructValue` literals must supply `iteration_order`. Use `StructIteration::from_indices([])` for the existing field sequence or use the unchanged `StructValue::normalized` constructor.
+- Static JSON Schema import and export reject conversions between `uniqueItems` and `list.UniqueItems()` when the converter cannot establish equivalence. For example, JSON Schema rejects the duplicate pair `[1, 1.0]` while CUE distinguishes its numeric kinds. Use native JSON Schema validation for such inputs.
+
 ## [0.3.5] - 2026-12-29
 
 ### Constraint evaluation, reproducible verification, and release preparation
