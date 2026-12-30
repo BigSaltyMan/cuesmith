@@ -4,23 +4,23 @@ This document provides a reproducible, judge-friendly verification path for **Cu
 
 ---
 
-## December 2026 submission · v0.3.5
+## December 2026 submission · v0.4.0
 
-Use [the release record](release-0.3.5.md) and [machine-readable evidence](../testdata/release/0.3.5.json) for the nine organizer requirements. Sections 2 and 3 give additional project checks.
+Use [the release record](release-0.4.0.md) and [machine-readable evidence](../testdata/release/0.4.0.json) for the nine organizer requirements. Sections 2 and 3 give additional project checks.
 
 | Requirement | Evidence to verify |
 |---|---|
 | MoonBit primary language, moonc >= rc3 | `moon version --all` reports the actual isolated compiler; current pin is `1.0.0-rc3+59b6157b9`. |
-| Public repository and clear commits | [Source and history at 96ed66f](https://github.com/BigSaltyMan/cuesmith/commits/v0.3.5/) |
+| Public repository and clear commits | [Source and history at 527e1c8](https://github.com/BigSaltyMan/cuesmith/commits/v0.4.0/) |
 | Core features and structure | Inspect source and run the four target tests and approved fixed oracle regressions. |
 | README and installation | [Quickstart](../README.md) and [verified downloads](cli-install.md) |
-| CI | [CI #24](https://github.com/BigSaltyMan/cuesmith/actions/runs/52430224502) failed to acquire a hosted macOS runner. Pages was skipped. [Release](https://github.com/BigSaltyMan/cuesmith/actions/runs/52435396378) passed on all four platforms. |
+| CI | [CI #27](https://github.com/BigSaltyMan/cuesmith/actions/runs/52656438876) passed all four CLI platforms, core tests, differential oracle, Web IDE, release audit and Pages deployment. [Release](https://github.com/BigSaltyMan/cuesmith/actions/runs/52657570888) published seven assets from the same commit. |
 | Runnable examples | [Basic validation](../examples/basic-vet/) and eight more examples passed the example suite. |
-| Core test coverage | Compare four-target local results and fixed regressions; historical frozen 30K result is a separate fixed-corpus proof. |
-| Mooncakes publication | Public 0.3.5 ZIP verified on wasm-gc, JS and native with an empty registry cache. |
+| Core test coverage | 33/33 local gates, 3,915 test executions across four targets and both fixed oracle modes passed. The earlier 30K corpus was not rerun for this tag. |
+| Mooncakes publication | [Public 0.4.0 package](https://mooncakes.io/docs/BigSaltyMan/cuesmith) verified (148 files) on wasm-gc, JS and native with an empty registry cache. |
 | OSI-approved license and third-party attribution | [Apache-2.0](../LICENSE), [NOTICE](../NOTICE) and [third-party terms](../LICENSES/) passed the remote tag audit. |
 
-The organizer uses the repository snapshot at 2026-12-31 23:59. These results cover the December 29 tag. Check later commits separately.
+The organizer uses the repository snapshot at 2026-12-31 23:59. The evidence here covers the December 30 release at `527e1c8`. For the final snapshot, compare its commit with `v0.4.0` and verify any later changes separately.
 
 ## 1. Judge Quickstart
 
@@ -73,6 +73,19 @@ For the exact release, serve the extracted Web IDE archive from GitHub Releases 
 
 The demonstration verifies the intended workflow, not every language feature. For source/packaging/CI/regression acceptance, follow the full gates below.
 
+### Verify the two v0.4.0 fixes
+
+Save this as `order.cue` and run `cuesmith export --out json order.cue` with v0.4.0.
+
+```cue
+import "list"
+source: {z: 1, a: 2}
+keys: [for k, _ in source {k}]
+distinct: list.UniqueItems([1, 1.0])
+```
+
+Expect `keys` to be `["z", "a"]` even if the JSON object displays `a` first. Expect `distinct` to be `true` because CUE distinguishes the two numeric kinds. A native JSON Schema with `uniqueItems: true` rejects the same array. See [compatibility and migration](release-0.4.0.md#compatibility).
+
 ### Option A — Zero-Install Live Web IDE (Browser, Offline-Capable Worker)
 
 Open **[https://bigsaltyman.github.io/cuesmith/](https://bigsaltyman.github.io/cuesmith/)** (EN / 中文 switcher, zero backend, zero CDN) to interactively test:
@@ -107,16 +120,16 @@ On Windows PowerShell, substitute `python` for `python3`.
 | # | Acceptance Self-Check Item | CueSmith Implementation & Evidence | Local Verification Command |
 | ---: | :--- | :--- | :--- |
 | 1 | **Valid MoonBit Project** | Standard `moon.mod` (`BigSaltyMan/cuesmith`), 10 pure 3-target library packages with locked `.mbti` interfaces + 2 host entrypoints (`cmd/cuesmith`, `cmd/studio`), zero external dependencies beyond `moonbitlang/core`. | `moon check --frozen --deny-warn --target wasm-gc` |
-| 2 | **Passes `moon check` & `moon test`** | Strict `--frozen --deny-warn` passes with zero warnings and zero failures across all 4 targets (v0.3.5 totals of 927 wasm, 927 wasm-gc, 955 JS and 930 native). | `python3 scripts/acceptance.py --run-moon-test wasm-gc` (and `wasm`, `js`, `native`) |
+| 2 | **Passes `moon check` & `moon test`** | Strict `--frozen --deny-warn` passes with zero warnings and zero failures across all 4 targets (v0.4.0 totals of 971 wasm, 971 wasm-gc, 999 JS and 974 native). | `python3 scripts/acceptance.py --run-moon-test wasm-gc` (and `wasm`, `js`, `native`) |
 | 3 | **CI Check / Build / Test** | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs 4-target zero-test-guarded tests, 3-target verbatim README Quickstart compilation, 4-arch CLI matrix (`linux-x86_64`, `linux-arm64`, `windows-x86_64`, `macos-arm64`) with native strict tests + CLI/LSP E2E + all 9 examples, official `cue v0.12.1` oracle, Web IDE Node tests, strict `release_audit.py` + `verify_registry_consumer.py --candidate`, and CI-gated Pages deployment; [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds, SHA-256-verifies, and isolated-smoke-tests all 4 CLI archives and the Web IDE archive. | Inspect `.github/workflows/ci.yml` & `.github/workflows/release.yml` |
 | 4 | **Published to `mooncakes.io`** | Published **`BigSaltyMan/cuesmith`** live on [mooncakes.io](https://mooncakes.io/docs/BigSaltyMan/cuesmith) (`moon add BigSaltyMan/cuesmith`, verified across `wasm-gc`, `js`, and `native`); clean `git archive HEAD` -> `moon package` -> isolated 3-target consumer build/run audited via `scripts/release_audit.py` and `scripts/verify_registry_consumer.py` (`--candidate` offline and `--registry <VER>` zero-cache live check). | `python3 scripts/verify_registry_consumer.py --candidate --json` |
 | 5 | **Production-Grade Scope & Boundaries** | Full CUE value lattice (exact `BigInt` + 34-digit `Decimal`, AND-of-ORs closedness, comprehensions, subsumption, RE2 NFA + UCD 16.0.0), 22/22 stdlib packages (`337/337` symbols), JSON Schema Draft-07/2020-12 direct validation & translation, OpenAPI 3.0/3.1 import, `cue.mod` + `@embed`, equivalence-self-proved `trim`, cross-format `diff-schema` (Markdown/SARIF 2.1.0), `graph`, and 11-capability LSP 3.17. Explicit boundaries documented in [`docs/language-support.md`](./language-support.md) and [`SECURITY.md`](../SECURITY.md). | Read [`docs/language-support.md`](./language-support.md) & [`SECURITY.md`](../SECURITY.md) |
 | 6 | **Substantially Covers Core Proposal Promises** | Every major subsystem (lexer/parser/formatter, value lattice, 22-package stdlib, JSON/YAML/JSON Schema/OpenAPI codecs, sandboxed `cue.mod`, `trim`, `compat` SARIF/Markdown, 11-capability LSP 3.17, standalone native CLI, and offline Web IDE) is implemented with real working code and automated tests. | `python3 scripts/test_examples.py` + `python3 scripts/test_lsp_e2e.py` |
 | 7 | **Clear Conflict-Free Open-Source License** | `Apache-2.0` (`LICENSE`), section-scoped [`NOTICE`](../NOTICE), and all 13 verbatim third-party license texts under [`LICENSES/`](../LICENSES/) (UCD 16.0.0 `Unicode-3.0`, WHATWG `BSD-3-Clause`, JSON Schema `BSD-3-Clause`, JSON Schema Test Suite `MIT`, Go/Google UUID/fdlibm/Cephes, `moonbitlang/core`, `simdutf`, `libbacktrace`, `mimalloc`), programmatically audited by `scripts/legal_manifest.py` and `scripts/release_audit.py`. | `python3 scripts/release_audit.py --self-test` |
 | 8 | **Clean Repo Structure (No Artifacts/Caches)** | `.moonignore` and `release_audit.py` enforce zero `_build/`, `target/`, `__pycache__/`, binary blobs, symlinks, secrets, or generated bundle artifacts in `git archive HEAD` and Mooncakes `.zip`. | `python3 scripts/release_audit.py --json` |
-| 9 | **Commit history and interfaces** | Inspect the tagged history and generated API changes. | `git diff v0.3.4 v0.3.5 -- "*.mbti"` |
+| 9 | **Commit history and interfaces** | Inspect the tagged history and generated API changes. | `git diff v0.3.5 v0.4.0 -- "*.mbti"` |
 | 10 | **Runnable via `moon run` / Repo Scripts** | All 9 example directories (3 standalone MoonBit library executables: `basic-vet`, `lib-modsys-graph`, `lib-schema-diff`, plus `k8s-template`, `json-schema-import`, `multi-pkg-mod`, `schema-compat-gate`, `editor-lsp`, `web-ide`) and both bilingual README Quickstarts compile and run end-to-end. | `python3 scripts/test_docs_examples.py --all-targets` & `python3 scripts/test_examples.py` |
-| 11 | **No Severe Correctness or Performance Issues** | `334/334` `common` vectors match official `cue v0.12.1` (`23/23` `cuesmith_ext`, `0` `known_diff`), 100% pass on JSON Schema Draft 2020-12 Root (`1,302/0/0`) and Draft-07 Root (`929/0/0`) plus `optional/format` with `--format-assertion` (`890/0/0` Draft 2020-12, `809/0/0` Draft-07), no-follow CLI I/O, bounded LSP JSON-RPC & 16 MiB workspaces, and 20-run verified benchmarks ([`docs/benchmarks.md`](./benchmarks.md)). | `python3 scripts/differential_oracle.py --mode self` (or `--mode oracle`) |
+| 11 | **Correctness and performance evidence** | Both fixed oracle modes passed. The [language coverage tables](language-support.md) and [benchmarks](benchmarks.md) identify their original test versions. No new performance claim is made for v0.4.0. | `python3 scripts/differential_oracle.py --mode self` |
 
 ---
 
@@ -139,15 +152,15 @@ CueSmith's public distribution channels are **GitHub** (source repository, CI, R
 
 | Distribution Channel | Status | Reproducible Verification Command |
 | --- | --- | --- |
-| **GitHub** | [v0.3.5 at 96ed66f](release-0.3.5.md), seven release assets | In a clean tag checkout run `python3 scripts/release_audit.py --verify-remote --json`. |
-| **Mooncakes** | [BigSaltyMan/cuesmith@0.3.5](https://mooncakes.io/docs/BigSaltyMan/cuesmith) | `python3 scripts/verify_registry_consumer.py --registry 0.3.5 --json` |
-| **Web IDE** | [Download the tagged bundle](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.3.5) | Run `python3 scripts/test_studio.py` in the source checkout. |
+| **GitHub** | [v0.4.0 at 527e1c8](release-0.4.0.md), seven release assets | In a clean tag checkout run `python3 scripts/release_audit.py --verify-remote --json`. |
+| **Mooncakes** | [BigSaltyMan/cuesmith@0.4.0](https://mooncakes.io/docs/BigSaltyMan/cuesmith) | `python3 scripts/verify_registry_consumer.py --registry 0.4.0 --json` |
+| **Web IDE** | [Download the tagged bundle](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.4.0) | Run `python3 scripts/test_studio.py` in the source checkout. |
 
 ---
 
 ## 5. Transparent Scope & Deferred Items
 
-To preserve strict `.mbti` API stability and correctness across `0.3.x` (including `v0.3.5`), the following capabilities remain explicitly out of scope for `0.3.x` and deferred to future releases:
+The following features remain outside v0.4.0. See the [public interface change](release-0.4.0.md#compatibility) before upgrading from 0.3.x.
 
 - Persistent cross-request LSP workspace/binding caches (avoids stale-buffer and disk-drift bugs on cross-file rename).
 - CLI `--max-*` / `--show-limits` runtime override flags and `EvalLimits::validate()`.

@@ -4,7 +4,7 @@
 
 | Version | Status | Notes |
 | --- | --- | --- |
-| `0.4.x` | Supported | Current release line |
+| `0.4.x` | Supported | Current release line, latest release `v0.4.0` |
 | `0.3.x` | Supported | Previous release line |
 | `< 0.3.0` | Unsupported | Please upgrade to the latest supported release |
 

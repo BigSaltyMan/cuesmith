@@ -4,7 +4,7 @@
 
 **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** 的纯 MoonBit（`moonc >= 1.0.0-rc3`）实现——基于数学值格（Value Lattice）的配置、校验与数据约束语言工具链，除 `moonbitlang/core` 外**零外部库依赖**，完整支持 `wasm`、`wasm-gc`、`js` 与 `native` 目标。
 
-> **[CueSmith v0.4.0](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.4.0) · 2026-12-29**
+> **[CueSmith v0.4.0](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.4.0) · 2026-12-30** · [查看发布验收记录](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-0.4.0.md)
 >
 > 本版修复结构字段遍历顺序与 CUE 列表数值比较。直接构造 `StructValue` 时须补充 `iteration_order`，沿用字段顺序可传 `StructIteration::from_indices([])`。静态转换无法保证唯一性语义一致时会拒绝转换，原生 JSON Schema 校验仍按数学值比较。
 >

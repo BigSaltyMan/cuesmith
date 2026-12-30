@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "module": "BigSaltyMan/cuesmith",
+  "version": "0.4.0",
+  "tag": "v0.4.0",
+  "tag_object_sha": "987ed6e941d26f9a0c05958e4fd53f761fe3cc1b",
+  "release_commit_sha": "527e1c83d0a70e934390cf8ce42c8e88cbcce585",
+  "toolchain": [
+    "moon 0.1.20261218 (6ec65ea 2026-12-18)",
+    "moonc v1.0.0-rc3+59b6157b9 (2026-12-22)"
+  ],
+  "acceptance": {
+    "passed": 33,
+    "failed": 0,
+    "skipped": 0,
+    "total": 33
+  },
+  "tests": {
+    "wasm": {
+      "total": 971,
+      "passed": 971,
+      "failed": 0
+    },
+    "wasm-gc": {
+      "total": 971,
+      "passed": 971,
+      "failed": 0
+    },
+    "js": {
+      "total": 999,
+      "passed": 999,
+      "failed": 0
+    },
+    "native": {
+      "total": 974,
+      "passed": 974,
+      "failed": 0
+    }
+  },
+  "ci": {
+    "url": "https://github.com/BigSaltyMan/cuesmith/actions/runs/52656438876",
+    "status": "success",
+    "deploy_pages": "success",
+    "passed": [
+      "check-and-test",
+      "differential-oracle",
+      "web-ide",
+      "release-audit",
+      "windows-latest",
+      "ubuntu-latest",
+      "ubuntu-24.04-arm",
+      "macos-latest"
+    ]
+  },
+  "release": {
+    "url": "https://github.com/BigSaltyMan/cuesmith/actions/runs/52657570888",
+    "status": "success",
+    "assets": 7,
+    "checksums_url": "https://github.com/BigSaltyMan/cuesmith/releases/download/v0.4.0/SHA256SUMS",
+    "published_sha256": {
+      "cuesmith-v0.4.0-linux-arm64.tar.gz": "d977b44b19d0ac1f860c7108d75a3d6a055daa7052f4b299808e543abd338136",
+      "cuesmith-v0.4.0-linux-x86_64.tar.gz": "b53151107a8763b9b74f87602a6056a7886bbc85db90005dd9b805e721dfb44b",
+      "cuesmith-v0.4.0-macos-arm64.tar.gz": "d0da2b462bec1db493becde894728ed4b5cc9a77b4a49a803cef7ef40ae95315",
+      "cuesmith-v0.4.0-web-ide.tar.gz": "4808f00e6fa39232e39e3352468be3c3029b76d384eab89357453b1fb78c39b7",
+      "cuesmith-v0.4.0-windows-x86_64.zip": "6409519a83106f7c3bc1dc80ae366385cf124c030eca9bc427211bc0777d5439"
+    },
+    "metadata_sha256": {
+      "SHA256SUMS": "6bf44410de45f8c774497b73a91997674febebf09333015d48dedd7b2a7b9e37",
+      "build-info.json": "62c8ff6adb6d5719515dcba06c5bb8cc6445ca3ba59182853ad96132f0fa21e5"
+    }
+  },
+  "registry": {
+    "index": {
+      "version": "0.4.0",
+      "checksum": "d41644999e5ab7b26fd41027e0d0450605fe3a4198a2c52335586f2ad02463d8",
+      "created_at": "2026-12-30T01:53:49.090061+00:00",
+      "license": "Apache-2.0",
+      "yanked": false
+    },
+    "verified_files": 148,
+    "zip_sha256": "d41644999e5ab7b26fd41027e0d0450605fe3a4198a2c52335586f2ad02463d8",
+    "zip_bytes": 1526215,
+    "targets": [
+      "wasm-gc",
+      "js",
+      "native"
+    ]
+  },
+  "candidate_zip_sha256": "d41644999e5ab7b26fd41027e0d0450605fe3a4198a2c52335586f2ad02463d8",
+  "remote_audit": true
+}

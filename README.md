@@ -4,7 +4,7 @@
 
 Pure MoonBit (`moonc >= 1.0.0-rc3`) implementation of **[CUE (Configure, Unify, Execute)](https://cuelang.org/)** — a typed configuration, validation, and data constraint language toolchain built on a mathematical value lattice with **zero external library dependencies** beyond `moonbitlang/core`, compiling cleanly across `wasm`, `wasm-gc`, `js`, and `native`.
 
-> **[CueSmith v0.4.0](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.4.0) · 2026-12-29**
+> **[CueSmith v0.4.0](https://github.com/BigSaltyMan/cuesmith/releases/tag/v0.4.0) · 2026-12-30** · [Verification record](https://github.com/BigSaltyMan/cuesmith/blob/master/docs/release-0.4.0.md)
 >
 > This release fixes field iteration order and CUE list comparisons. When constructing `StructValue` directly, supply `iteration_order` using `StructIteration::from_indices([])` to retain field order. Static schema conversion rejects unproven uniqueness mappings. Native JSON Schema validation retains mathematical equality.
 >
